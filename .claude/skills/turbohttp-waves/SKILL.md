@@ -46,7 +46,8 @@ the repository specifics are turboHTTP's.
   context once, from the worklog or the review files. At the end of each wave, every track meets
   at a file barrier, then the next wave starts.
 - **merger** (one Workflow): one Haiku CI/merge agent per merge request, one at a time across all
-  tracks. It checks that the head is still the one the reviewer approved, updates the branch when
+  tracks. It checks that the head is still the one the reviewer approved (or that approved head plus
+  clean merges of main: `wave_mail.py head-check`), updates the branch when
   behind, waits for the aggregate `ci` check, reruns known flakes, and squash-merges. It never edits
   code or runs tests. A real CI failure or a conflict goes back to the review agent, which sends it
   to the implementation agent. A Unity license/activation failure is answered `retry`, not
@@ -118,6 +119,11 @@ called by absolute path, quoted because of the `~`):
   each verdict; the merge agent answers `threads_open` instead of merging while any is open.
 - `wave_mail.py pr-state --pr N` and `ci-wait --head SHA` — compact PR state (with `behind_by`)
   and an in-process CI wait for the merge agent.
+- `wave_mail.py head-check --run R --lane S --approved SHA --head SHA` — for the merge agent when
+  the PR head is not the approved one: `{"ok": true}` only if every first-parent commit after the
+  approved head is a merge whose second parent is on `origin/main` and whose tree is exactly
+  `git merge-tree --write-tree` of its parents (a branch update); a hand-resolved conflict, extra
+  edits in a merge or any other commit is `{"ok": false, "reason": ...}` (answered `head_moved`).
 - STOP reaches agents through commands they run anyway: every `wave_mail.py` output of a stopping
   run carries `"stop": true`, `look.py` prints `### STOP`, and the gate command in every prompt runs
   `wave_mail.py stopcheck <worktree>` first, which prints `### STOP` and exits 3 inside a lane or
@@ -255,12 +261,13 @@ for the first, and a new value for every relaunch of the whole run. Optional arg
 | `reviewCiFixes` | true | a CI fix gets a delta review before the next merge attempt |
 | `waitCalls` | 6 | recv calls (~9.5 min each) per first-push watcher agent |
 | `takeCalls` | 6 | take polls (~9.5 min each) per broker poller agent before it returns |
-| `maxIdleMin` | 240 | minutes without a mailbox message before a lane ends `stalled` |
+| `maxIdleMin` | 240 | after the first push: minutes without a mailbox message before a lane ends `stalled` |
+| `maxImplMin` | 720 | before the first push: minutes the implementation side may work (watcher returns, ~`waitCalls` × 9.5 min each; checkpoints and replacements reset it) before the lane ends `stalled` |
 | `restarts` | 2 | replacements per lane for the review agent, and separately for the implementation side, when an agent dies or exits early (checkpoints do not count) |
 | `researcherPerLane` | 1 | rfc-researcher requests per lane (impl and review combined) |
 | `agentTypes` | `{coord: 'wave-coord', deliver: 'wave-deliver', merge: 'wave-merge', impl: 'wave-impl', review: 'wave-review', runner: 'wave-runner', scout: 'wave-scout', researcher: 'wave-researcher', brief: 'wave-brief'}` | agent type per role; `null` falls back to the default workflow subagent |
 | `models` | `{merge, coord, deliver, scout, runner: "haiku", brief, researcher: "sonnet"}` | model overrides per role (`impl`, `review` included, for every lane; a lane's `implModel`/`reviewModel` wins) |
-| `retry` | [] | slugs to run again even though saved state says they finished; a retried lane gets a fresh `maxRounds` budget |
+| `retry` | [] | slugs to run again even though saved state says they finished; a retried lane gets a fresh `maxRounds` budget, and its stale `final` (box/impl) and `no_change`/`blocked` (box/review) messages are drained before any agent starts |
 | `brief` | true | a `wave-brief` agent writes `lanes/<slug>/brief.md` before a fresh lane's implementation agent starts; it is put in that agent's prompt |
 | `maxCheckpoints` | 6 | hand-overs per lane; checkpoints do not use `restarts`; once spent, the next agent's prompt says none are left |
 
@@ -272,8 +279,9 @@ for the first, and a new value for every relaunch of the whole run. Optional arg
 - Each lane directory has the implementation agent's `worklog.md`, `brief.md`, `reviews/r<N>.md`,
   `ci/c<N>.md` and its mailboxes `box/impl` and `box/review`.
 - Terminal lane statuses: `merged`, `no_change`, `blocked`; `unresolved` (findings left after
-  `maxRounds`; the PR stays open); `stalled` (idle for `maxIdleMin`); `merge_blocked` (the
-  permission system or the ruleset denied the merge: merge it by hand, then
+  `maxRounds`; the PR stays open; `retry` resumes it at stage `fix` with the last review file);
+  `stalled` (idle for `maxIdleMin` after the first push, or no first push within `maxImplMin`);
+  `merge_blocked` (the permission system or the ruleset denied the merge: merge it by hand, then
   `'<tool>' state --run R --lane S --set status=merged` so later deps pass); `failed`, `skipped`
   (a dep did not merge), `stopped`.
 - Drain (finish what is under way, start nothing new): `'<tool>' stop --run <run> --drain`.
@@ -323,4 +331,6 @@ replacement of dying agents; retry with a fresh round budget; serial merges and 
 merge agent; the rfc-researcher limit and helper agent types/models; turboHTTP gate/skill/rubric
 paths in the prompts; the example plan on both tracks; slim agent types and the fallback when a
 type is missing; STOP mid-wave; lane brief, checkpoints and per-lane model/effort; the checkpoint
-budget; STOP seen by a brief agent; and an implementation agent exiting right after its first push.
+budget; STOP seen by a brief agent; an implementation agent exiting right after its first push;
+retrying an `unresolved` lane (stage `fix`, no second `final` behind the reviewer's, stale
+messages drained first); and `maxImplMin` instead of `maxIdleMin` before the first push.

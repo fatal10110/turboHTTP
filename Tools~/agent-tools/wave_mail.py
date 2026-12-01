@@ -204,6 +204,16 @@ def cmd_send(a):
     bd = box_dir(a.run, a.lane, a.box)
     data = parse_data(a.data)
     with flock(bd / ".seq.lock"):
+        if a.once:
+            # The box's newest message, read or not, is already of this kind (the review agent sent
+            # its own final): a second one would stay queued for the next run of the lane to read.
+            last = sorted(bd.glob("[0-9]*.json"))
+            if last and (read_json(last[-1], None) or {}).get("kind") == a.kind:
+                sets = parse_sets(a.set)
+                if sets:
+                    update_state(a.run, a.lane, sets)
+                out({"skipped": True, "reason": f"the newest message is already a {a.kind}"})
+                return
         seq = read_json(bd / ".seq", 0) + 1
         msg = {"seq": seq, "kind": a.kind, "data": data, "ts": round(now())}
         write_atomic(bd / f"{seq:06d}.json", json.dumps(msg, ensure_ascii=False))
@@ -655,6 +665,51 @@ def cmd_pr_state(a):
         out({"error": str(e)})
 
 
+SHA_RE = re.compile(r"[0-9a-f]{7,40}")
+
+
+def clean_update(repo, base_ref, approved, head):
+    """Why head is not the approved head plus only clean branch updates, or None when it is.
+
+    Each commit on the branch's own line (first parents) after the approved head must be a merge
+    of the base that adds nothing: two parents, the second one on the base, and a tree exactly
+    the automatic merge of the two. A hand-resolved conflict, extra edits inside a merge, or any
+    other commit is content the reviewer has not seen.
+    """
+    for sha in (approved, head):
+        if git("-C", repo, "rev-parse", "-q", "--verify", f"{sha}^{{commit}}", check_rc=False).returncode:
+            return f"{sha} is not a known commit"
+    if git("-C", repo, "merge-base", "--is-ancestor", approved, head, check_rc=False).returncode:
+        return f"{approved[:12]} is not an ancestor of {head[:12]}"
+    for line in git("-C", repo, "log", "--first-parent", "--format=%H %P", f"{approved}..{head}").stdout.splitlines():
+        sha, *parents = line.split()
+        if len(parents) != 2:
+            return f"{sha[:12]} is not a merge of {base_ref}"
+        if git("-C", repo, "merge-base", "--is-ancestor", parents[1], base_ref, check_rc=False).returncode:
+            return f"{sha[:12]} merges {parents[1][:12]}, which is not on {base_ref}"
+        auto = git("-C", repo, "merge-tree", "--write-tree", "--no-messages", parents[0], parents[1], check_rc=False)
+        tree = git("-C", repo, "rev-parse", f"{sha}^{{tree}}").stdout.strip()
+        if auto.returncode or auto.stdout.split("\n")[0].strip() != tree:
+            return f"{sha[:12]} differs from the automatic merge of its parents (a hand-resolved conflict or extra edits)"
+    return None
+
+
+def cmd_head_check(a):
+    """Is --head the --approved head plus only clean branch updates of main (see clean_update)?
+
+    The merge agent runs it when the PR head is not the head the reviewer approved: a branch
+    update brings main's own commits into approved..head, so listing that range is not enough.
+    """
+    slug = check(a.lane, SLUG_RE, "lane slug")
+    for v in (a.approved, a.head):
+        check(v, SHA_RE, "commit sha")
+    repo = REPO_ROOT
+    git("-C", repo, "fetch", "-q", "origin", "main", check_rc=False)
+    git("-C", repo, "fetch", "-q", "origin", f"wf/{slug}:refs/remotes/origin/wf/{slug}", check_rc=False)
+    reason = None if a.approved == a.head else clean_update(repo, "origin/main", a.approved, a.head)
+    out({"ok": True} if reason is None else {"ok": False, "reason": reason})
+
+
 # Code scanning posts its alerts as review threads a few minutes after a push, once the CodeQL
 # analysis has uploaded; the reviewer waits for these check runs before triaging threads.
 CODE_SCANNING_CHECKS = ("CodeQL", "analyze")
@@ -971,6 +1026,7 @@ def main(argv=None):
     s.add_argument("--kind", required=True)
     s.add_argument("--data", help="JSON object, or - for stdin")
     s.add_argument("--set", action="extend", nargs="+", help="also update lane state: key=value [key=value ...]")
+    s.add_argument("--once", action="store_true", help="send nothing (still apply --set) if the box's newest message is already of this kind")
 
     s = add("recv", cmd_recv)
     s.add_argument("--lane", required=True)
@@ -1047,6 +1103,11 @@ def main(argv=None):
 
     s = add("pr-state", cmd_pr_state, run=False)
     s.add_argument("--pr", required=True, type=int)
+
+    s = add("head-check", cmd_head_check)
+    s.add_argument("--lane", required=True)
+    s.add_argument("--approved", required=True, help="the head the reviewer approved")
+    s.add_argument("--head", required=True, help="the head now on the PR")
 
     s = add("threads", cmd_threads, run=False)
     s.add_argument("--pr", required=True, type=int)
