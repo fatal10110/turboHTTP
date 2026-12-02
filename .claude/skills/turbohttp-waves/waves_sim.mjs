@@ -20,9 +20,10 @@ function world(cap, scen) {
   let active = 0
   let peak = 0
   const q = []
-  const lane = slug => (boxes[slug] ||= { impl: [], review: [], wake: {} })
+  const lane = slug => (boxes[slug] ||= { impl: [], review: [], wake: {}, last: {} })
   const post = (slug, b, kind, data) => {
     lane(slug)[b].push({ kind, data })
+    lane(slug).last[b] = kind // the newest message, read or not (what send --once compares with)
     const w = lane(slug).wake[b]
     if (w) { lane(slug).wake[b] = null; w() }
   }
@@ -44,6 +45,12 @@ function world(cap, scen) {
     if (sc.implNoChange) { post(slug, 'review', 'no_change', { summary: 'already fixed' }); return { status: 'no_change', summary: 'x' } }
     const resume = /RESUME:/.test(prompt)
     sc.prompts = (sc.prompts || []).concat(prompt)
+    // Implements for a long time: the first push comes only after this many watcher timeouts.
+    while (sc.slowWatches && (scen.$watches || 0) < sc.slowWatches) {
+      const fin = lane(slug).impl.find(m => m.kind === 'final')
+      if (fin) return { status: fin.data.reason, summary: 'told to stop before the push' }
+      await tick(1)
+    }
     if (sc.checkpoints) {
       // Checkpoint once before the first push, once right after it, then serve the rounds.
       sc.n = (sc.n || 0) + 1
@@ -68,7 +75,10 @@ function world(cap, scen) {
       if (m.kind === 'review') post(slug, 'review', 'ready', { reason: 'review-fix', head: 'h' + head })
       if (m.kind === 'ci') post(slug, 'review', 'ready', { reason: 'ci-fix', head: 'h' + head })
       if (m.kind === 'conflict') post(slug, 'review', 'ready', { reason: 'conflict', head: 'h' + head, semantic: false })
-      if (m.kind === 'final') return { status: m.data.reason, summary: 'done ' + slug }
+      if (m.kind === 'final') {
+        if (sc.slowFinal) await tick(20) // updates its worklog: the review agent returns first
+        return { status: m.data.reason, summary: 'done ' + slug }
+      }
     }
   }
 
@@ -109,10 +119,17 @@ function world(cap, scen) {
     const [kind, rest] = label.split(':')
     const slug = (rest || '').split('#')[0]
     if (kind === 'status') return { lines: scen.$status || [] }
+    if (kind === 'drain') {
+      assert.ok(/--box impl --kinds final/.test(prompt) && /--box review --kinds no_change,blocked/.test(prompt))
+      lane(slug).impl = lane(slug).impl.filter(m => m.kind !== 'final')
+      lane(slug).review = lane(slug).review.filter(m => m.kind !== 'no_change' && m.kind !== 'blocked')
+      return { lines: [] }
+    }
     if (kind === 'brief' && scen.$stopBrief) return 'STOP'
     if (kind === 'impl') return fakeImpl(slug, prompt)
     if (kind === 'review') return fakeReviewer(slug, prompt)
     if (kind === 'watch') {
+      scen.$watches = (scen.$watches || 0) + 1
       if (scen.$stop) return { messages: [], timeout: false, stop: true }
       if (/ drain /.test(prompt)) lane(slug).review = lane(slug).review.filter(m => m.kind !== 'no_change' && m.kind !== 'blocked')
       for (let i = 0; i < 20 && !lane(slug).review.length; i++) await tick()
@@ -120,8 +137,8 @@ function world(cap, scen) {
       return { messages: msgs, timeout: msgs.length === 0 }
     }
     if (kind === 'final') {
-      const m = prompt.match(/--kind final --data '(.*?)'/)
-      post(slug, 'impl', 'final', JSON.parse(m[1]))
+      const m = prompt.match(/--kind final (--once )?--data '(.*?)'/)
+      if (!(m[1] && lane(slug).last.impl === 'final')) post(slug, 'impl', 'final', JSON.parse(m[2]))
       return 'ok'
     }
     if (kind === 'barrier') return { passed: !scen.$stop, stop: !!scen.$stop, lines: Object.entries(state).map(([k, v]) => `${k}|${v.status || 'active'}|${v.stage || ''}|${v.pr || ''}|${v.round || ''}`) }
@@ -154,14 +171,14 @@ function world(cap, scen) {
     }
   }
   const parallel = thunks => Promise.all(thunks.map(t => t().catch(() => null)))
-  return { agent, parallel, labels, prompts, types, refused, state, rev, models, peak: () => peak, preload: (slug, b, kind) => post(slug, b, kind, {}) }
+  return { agent, parallel, labels, prompts, types, refused, state, rev, models, boxes, peak: () => peak, preload: (slug, b, kind, data) => post(slug, b, kind, data || {}) }
 }
 
 async function run(args, scen, cap = 2) {
   // The script defaults to 6 slots (the dev box); the simulation runs under a 2-slot cap.
   args = Object.assign({ slots: cap }, args)
   const w = world(cap, scen)
-  for (const [slug, kind] of scen.$preload || []) w.preload(slug, 'review', kind)
+  for (const [slug, kind, box, data] of scen.$preload || []) w.preload(slug, box || 'review', kind, data)
   const fn = new AsyncFunction('args', 'agent', 'parallel', 'log', 'phase', SRC)
   const res = await Promise.race([
     fn(args, w.agent, w.parallel, () => {}, () => {}),
@@ -435,6 +452,34 @@ const count = (w, prefix) => w.labels.filter(l => l === prefix || l.startsWith(p
   assert.equal(count(p1.w, 'review:a'), 1)
   const p2 = await run({ run: 'sim', track: 'A', plan: one, restarts: 1 }, { a: { implDies: true, implExitsAfterPush: true } })
   assert.equal(p2.res[0].status, 'merged', JSON.stringify(p2.res[0]))
+}
+
+// 14. Retrying an unresolved lane: the round limit leaves stage fix, the engine never queues a second
+//     final behind the reviewer's, and the retry drains stale finals before any agent starts.
+{
+  const one = { tracks: ['A'], waves: [{ name: '1', lanes: [lane('u', 'A')] }] }
+  const r1 = await run({ run: 'sim', track: 'A', plan: one, maxRounds: 2, brief: false }, { u: { reviewRounds: 9, slowFinal: true } })
+  assert.equal(r1.res[0].status, 'unresolved')
+  assert.ok(r1.w.rev.u.prompts[0].includes('--set status=unresolved --set stage=fix'), 'the round limit leaves a stage a retry can act on')
+  assert.ok(r1.w.labels.includes('final:u'), 'the engine delivered its final while the implementation agent was alive')
+  assert.deepEqual(r1.w.boxes.u.impl, [], 'no stale final left in box/impl')
+  const { res, w } = await run({ run: 'sim', track: 'A', plan: one, retry: ['u'] }, {
+    $status: ['u|unresolved|fix|100|2'], $preload: [['u', 'final', 'impl', { reason: 'unresolved' }], ['u', 'blocked']], u: { reviewRounds: 1 },
+  })
+  assert.equal(res[0].status, 'merged', JSON.stringify(res[0]))
+  assert.ok(w.labels.indexOf('drain:u') >= 0 && w.labels.indexOf('drain:u') < w.labels.indexOf('impl:u'), 'drained before the agents start')
+  const fresh = await run({ run: 'sim', track: 'A', plan: one }, { u: { reviewRounds: 1 } })
+  assert.equal(count(fresh.w, 'drain:u'), 0, 'a lane that is not retried drains nothing')
+}
+
+// 15. Before the first push the implementation agent is working, not idle: watcher timeouts count
+//     against maxImplMin, not maxIdleMin.
+{
+  const one = { tracks: ['A'], waves: [{ name: '1', lanes: [lane('a', 'A')] }] }
+  const ok = await run({ run: 'sim', track: 'A', plan: one, brief: false, maxIdleMin: 60 }, { a: { slowWatches: 8 } })
+  assert.equal(ok.res[0].status, 'merged', 'eight watcher returns (456 min) under maxIdleMin 60 are not a stall')
+  const stall = await run({ run: 'sim', track: 'A', plan: one, brief: false, maxImplMin: 100 }, { a: { slowWatches: 50 } })
+  assert.equal(stall.res[0].status, 'stalled', 'maxImplMin still bounds it')
 }
 
 console.log('waves_sim: all scenarios passed')
