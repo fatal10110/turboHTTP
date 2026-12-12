@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-12
+
+The first stable release. It is 1.0.0-pre.2 plus the fixes and validation below.
+
+### Release status
+Validated on: the Unity 2021.3 Editor, Windows Mono and IL2CPP players, macOS Mono and IL2CPP players,
+Android IL2CPP ARM64 (an Android 12 phone and API 23-36 emulators) and iOS IL2CPP ARM64 (an iPhone on iOS 27,
+and the iOS 26.4 simulator). The full suites last ran on the commit whose package code this release ships
+(Android and Windows), or on one that differs from it by a single device-only test (iOS and macOS).
+
+Not verified in 1.0.0:
+- IPv6-only and NAT64 networks (#1283).
+- iOS versions older than the current one (#1302).
+- On Android, a switch between Wi-Fi and mobile data (#1284). Losing and regaining Wi-Fi was checked.
+- Linux players: the last full-suite runs did not include one.
+- The Phase 22a latency budget for buffered small bodies (#1265).
+
+Known issues:
+- HTTP/2: resetting a stream while its data is still arriving can send an extra
+  `RST_STREAM(STREAM_CLOSED)` (#1308).
+- On an Android phone, an HTTP/2 download left unread across app suspension often failed with a network
+  error on resume; the next request succeeded (#1314).
+- A BouncyCastle handshake stall with a restricted thread pool was seen on the iOS simulator (#447).
+- A Windows IL2CPP test player hung once at the end of a full run; the cause is not known (#1309).
+
+Android is ARM64 only; ARMv7 is not supported (#1257).
+
+### Fixed
+- IL2CPP players that report raw errno values in `SocketException.SocketErrorCode` (Android, iOS) now
+  classify those socket errors correctly (#1290).
+- Windows IL2CPP: a refused connect is reported as a connection failure, not a timeout, when many sockets
+  are pending (#1295).
+- HTTP/2: a stream active when its connection is disposed reports the dispose, not a cancellation (#1298).
+- Stripped players keep the WebSocket resume listener when the app uses only `TurboHTTP.WebSocket` (#1280).
+- `MessagesReceived` already counts a message when `ReceiveAsync` returns it (#1271).
+
+### Changed
+- Buffered responses read the body straight into the response buffer, with fewer reads and one copy less
+  (#1265).
+
 ## [1.0.0-pre.2] - 2026-11-22
 
 The first tagged pre-release. It contains every change since the 1.0.0-pre.1 entry below, which was never
