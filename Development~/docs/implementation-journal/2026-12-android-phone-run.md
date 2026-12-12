@@ -40,6 +40,11 @@ The four `Loop384_*` tests (NetworkStream and SAEA, one and two silent idle conn
 and B (same APK) and D (new build): 3 launches, 200/200 each. This is an arm64 phone, not the Android emulator #1184
 names.
 
+The iOS simulator half (#1184 criterion 2) ran on 2026-11-23 and was recorded only on the issue; kept here:
+iPhone 17 Pro simulator, iOS 26.4 (x86_64 under Rosetta 2), Unity 2021.3.45f2, IL2CPP, Managed Stripping High,
+on an Apple M2 with macOS 26.7.1; one build, three launches, both SAEA loops and both NetworkStream loops
+200/200 in every launch. That build carried a local copy of the variants, logically identical to #1270.
+
 ### WebSocket keep-alive across suspension (#1132), run B
 
 `DeviceSuspendResumeTests`: 5 process freezes, 3 started with a Ping outstanding, longest 31.7 s (one thaw was

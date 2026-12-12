@@ -51,6 +51,7 @@ Unity 2021.3.45f2 unless noted.
 | #67 OAuth refresh at Stripping High | PASS: `OAuth*` suites | PASS |
 | #95 `GetJsonCoroutine<T>` class and struct at High | PASS: coroutine JSON bridge suites | PASS |
 | #141 re-vendored BouncyCastle handshakes; AES-GCM/ChaCha20 throughput on Android | PASS (handshakes on iOS-H and iOS-L) | handshakes PASS; throughput recorded 2026-12-12: AES-128-GCM 16.8, AES-256-GCM 15.0, ChaCha20-Poly1305 71.9 MiB/s (`2026-12-android-phone-run.md`) |
+| #633 stalled HTTP/1.1 upload ends at the request timeout (`RawSocketTransport_UploadBlockedByPeerNotReading_RequestTimeoutIsTimeout`) | PASS (iOS-H, iOS-L, 2026-11-23) | PASS (And-H, full suite 2026-11-28, main da42982) |
 
 ## Minimum devices
 - iOS ARM64 at Stripping Low and High: PASS (iOS-L, iOS-H). The only full-suite failure in both, #1251, was a test defect, since replaced by #1264.
