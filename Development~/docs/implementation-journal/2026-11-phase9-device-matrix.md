@@ -52,6 +52,11 @@ Unity 2021.3.45f2 unless noted.
 | #95 `GetJsonCoroutine<T>` class and struct at High | PASS: coroutine JSON bridge suites | PASS |
 | #141 re-vendored BouncyCastle handshakes; AES-GCM/ChaCha20 throughput on Android | PASS (handshakes on iOS-H and iOS-L) | handshakes PASS; throughput recorded 2026-12-12: AES-128-GCM 16.8, AES-256-GCM 15.0, ChaCha20-Poly1305 71.9 MiB/s (`2026-12-android-phone-run.md`) |
 | #633 stalled HTTP/1.1 upload ends at the request timeout (`RawSocketTransport_UploadBlockedByPeerNotReading_RequestTimeoutIsTimeout`) | PASS (iOS-H, iOS-L, 2026-11-23) | PASS (And-H, full suite 2026-11-28, main da42982) |
+| #162 header, CONNECT and HTTP/2 preface reads honour cancellation (`RawSocketTransportCancellationTests`) | PASS (iPhone full suite, 2026-11-24) | PASS (full suites, 2026-11-28) |
+| #344 BouncyCastle handshake bound and `WebSocketBouncyCastleTlsTests` | PASS (iPhone full suite, 2026-11-24), and the simulator | PASS (full suites, 2026-11-28) |
+| #821 first-byte bound on retries (`RetrySlowFirstByteTests`, `RetryLeaseFirstByteWatchdogTests`) | PASS (iPhone full suite, 2026-11-24) | PASS (full suites, 2026-11-28) |
+| #846 cancellation close order (`SocketCancelCloseSequenceTests`) | PASS (iPhone full suite, 2026-11-24) | PASS (full suites, 2026-11-28) |
+| #1290 refused connect classified with raw errno (`RefusingLoopbackPortTests.Connect_IsRefused`) | PASS (iPhone full suite, 2026-11-24) | PASS (full suites, 2026-11-28) |
 
 ## Minimum devices
 - iOS ARM64 at Stripping Low and High: PASS (iOS-L, iOS-H). The only full-suite failure in both, #1251, was a test defect, since replaced by #1264.
@@ -83,3 +88,8 @@ Every FAIL above has an issue: #323 / #416 (arm64 allocation budgets, documented
 fixed by #1288; the 2026-11-24 reruns pass. Runtime finding from the same runs: IL2CPP on Darwin reports raw errno values in
 `SocketException.SocketErrorCode` (#1287, v1.1, together with NAT64 #1283). The slow HTTP/2 recovery
 after a network change is a PASS with a known limitation, #717.
+
+## Sign-off for 1.0.0 (#99)
+Owner decision 2026-12-12: 1.0.0 ships without the checks still open above (Wi-Fi to mobile data on Android,
+#1284) and without the iOS and benchmark work left on #364, #447, #1265 and #102, which move to v1.1. NAT64
+(#1283) and the oldest supported iOS (#1302) were deferred earlier.

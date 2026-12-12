@@ -24,14 +24,14 @@
 
 TurboHTTP is a UPM package (`com.turbohttp.complete`, Unity 2021.3+). Install a tagged release: the
 [releases](https://github.com/fatal10110/turboHTTP/releases) and [CHANGELOG.md](CHANGELOG.md) list the versions
-(`v1.0.0-pre.N` before 1.0.0). The current pre-release is `v1.0.0-pre.2`.
+(`vX.Y.Z`). The current release is `v1.0.0`.
 
 ### Git URL
 
 In **Window > Package Manager**, click **+**, select **Add package from git URL...** and enter:
 
 ```text
-https://github.com/fatal10110/turboHTTP.git#v1.0.0-pre.2
+https://github.com/fatal10110/turboHTTP.git#v1.0.0
 ```
 
 Or add it to `Packages/manifest.json`:
@@ -39,7 +39,7 @@ Or add it to `Packages/manifest.json`:
 ```json
 {
   "dependencies": {
-    "com.turbohttp.complete": "https://github.com/fatal10110/turboHTTP.git#v1.0.0-pre.2"
+    "com.turbohttp.complete": "https://github.com/fatal10110/turboHTTP.git#v1.0.0"
   }
 }
 ```
@@ -66,7 +66,7 @@ Or add the scoped registry to `Packages/manifest.json`:
     }
   ],
   "dependencies": {
-    "com.turbohttp.complete": "1.0.0-pre.2"
+    "com.turbohttp.complete": "1.0.0"
   }
 }
 ```
