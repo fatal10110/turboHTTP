@@ -56,14 +56,15 @@ A POST is never replayed and keeps waiting until the request timeout. `Timeout.I
 
 Recorded against www.google.com on Unity 2021.3.45f2:
 - Android API 23 emulator (run w1108);
+- an Android 12 / API 31 arm64 phone, IL2CPP player, 2026-12-12;
 - macOS arm64, 2026-11-23 (#607): the Editor (Mono), a Mono standalone player and an IL2CPP standalone player. The provider tests log `TLS <backend> host=... version=...`.
 
 `SslStream` (UnityTls, with the TLS 1.2 floor that TurboHTTP enforces) negotiated TLS 1.2 everywhere it was recorded, even though the server offers TLS 1.3. The BouncyCastle backend negotiated TLS 1.3. No TLS 1.3 negotiation by `SslStream` is claimed on any Unity 2021.3 runtime.
 
-| Backend | Android API 23 emulator | macOS (Editor, Mono and IL2CPP players) | Windows, Linux, iOS, Android devices |
-| :--- | :--- | :--- | :--- |
-| `SslStream` | TLS 1.2 (recorded) | TLS 1.2 (recorded) | not recorded |
-| BouncyCastle | TLS 1.3 (recorded) | TLS 1.3 (recorded) | not recorded |
+| Backend | Android API 23 emulator | Android API 31 phone | macOS (Editor, Mono and IL2CPP players) | Windows, Linux, iOS devices |
+| :--- | :--- | :--- | :--- | :--- |
+| `SslStream` | TLS 1.2 (recorded) | TLS 1.2 (recorded) | TLS 1.2 (recorded) | not recorded |
+| BouncyCastle | TLS 1.3 (recorded) | TLS 1.3 (recorded) | TLS 1.3 (recorded) | not recorded |
 
 ## HTTP/2 needs the BouncyCastle backend
 
