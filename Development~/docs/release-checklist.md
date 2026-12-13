@@ -11,7 +11,7 @@ TurboHTTP is an open-source UPM package (owner decision 2026-11-02, #6, #4). Use
   `Samples~`/`Documentation~`, which the Package Manager exposes as samples and docs) and dot folders
   (`.claude`, `.github`, `.githooks`, `.config`).
 - **OpenUPM:** `com.turbohttp.complete` on `https://package.openupm.com`, built by OpenUPM from the same tags
-  (`npm pack`, filtered by `.npmignore`). Submitting the package is described in [`openupm.md`](openupm.md).
+  (`npm pack`, filtered by `.npmignore`). The listing is described in [`openupm.md`](openupm.md).
 
 What a user receives is `Runtime/`, `Editor/` (customer-facing build hooks and settings), `Plugins/`, `Tests/`,
 `Samples~/`, `Documentation~/`, `package.json`, `README.md`, `CHANGELOG.md`, `LICENSE.md`,
@@ -129,7 +129,7 @@ Work from a clean worktree of the commit you will tag (normally `origin/main`).
 
 9. **Install check.** In a new Unity 2021.3 project, add `https://github.com/fatal10110/turboHTTP.git#vX.Y.Z`
    through **Add package from git URL...**. It should compile with no console errors. Import one sample.
-10. **OpenUPM.** Once the package is listed, OpenUPM builds new tags on its own. Check the build status on
+10. **OpenUPM.** OpenUPM builds new tags on its own. Check the build status on
     `https://openupm.com/packages/com.turbohttp.complete/`. A failed build there needs a new version.
 11. **Announce.** Link the GitHub Release from the milestone or tracking issue, and close the milestone when
     it is complete.

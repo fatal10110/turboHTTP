@@ -1,47 +1,22 @@
 # OpenUPM submission
 
-How to list `com.turbohttp.complete` on [OpenUPM](https://openupm.com) (#101). Submitting is an owner
-action and has not been done yet. Once the package is listed, OpenUPM builds every new semver tag on its own.
+`com.turbohttp.complete` is listed on [OpenUPM](https://openupm.com) (#101, submitted 2026-12-13 in
+[openupm/openupm#7399](https://github.com/openupm/openupm/pull/7399)). OpenUPM builds every new semver tag on
+its own, so a release needs no submission step.
 
-## Requirements (all met by the repository)
+## Listing
 
-- A public GitHub repository with `package.json` at the root: `https://github.com/fatal10110/turboHTTP`.
-- A valid UPM `name` (`com.turbohttp.complete`), `version`, `unity` (`2021.3`) and an SPDX license (`MIT`).
-- Git tags in semver form. The tags are `vX.Y.Z[-pre.N]` ([`release-checklist.md`](release-checklist.md)).
-  OpenUPM reads the version from `package.json` at each tag, so every tag must match its `package.json`.
-  The Release workflow enforces this.
-- At least one tag pushed before submission (the first is `v1.0.0-pre.1`).
+The entry is `data/packages/com.turbohttp.complete.yml` in
+[`openupm/openupm`](https://github.com/openupm/openupm); change it by pull request there. It tracks git tags
+with `minVersion: '1.0.0'`, so the `1.0.0-pre.2` pre-release is not published.
+
+What keeps a release publishable:
+
+- `package.json` at the repository root, with a matching version at each tag. The Release workflow enforces this.
+- Semver tags, `vX.Y.Z[-pre.N]` ([`release-checklist.md`](release-checklist.md)).
 - Package contents filtered by `.npmignore`. Preview them with `npm pack --dry-run` from the repository root.
 
-## Submit
-
-1. Open the package form at `https://openupm.com/packages/add/` and enter the repository URL. The form
-   fills in the package name, display name and license from `package.json`. Or open a pull request against
-   [`openupm/openupm`](https://github.com/openupm/openupm) that adds `data/packages/com.turbohttp.complete.yml`:
-
-   ```yaml
-   name: com.turbohttp.complete
-   displayName: TurboHTTP - Complete HTTP Client
-   description: HTTP/1.1, HTTP/2 and WebSocket client for Unity on raw sockets, with retry, caching, observability and Unity asset handlers.
-   repoUrl: 'https://github.com/fatal10110/turboHTTP'
-   parentRepoUrl: null
-   licenseSpdxId: MIT
-   licenseName: MIT License
-   topics:
-     - network
-   hunter: fatal10110
-   gitTagPrefix: ''
-   gitTagIgnore: ''
-   minVersion: '1.0.0-pre.1'
-   image: null
-   createdAt: <epoch milliseconds, filled by the form>
-   ```
-
-   Copy the field set from a recent entry in `data/packages/` when you open the PR. The form and the schema
-   may change, and OpenUPM's own guide (`https://openupm.com/docs/adding-upm-package.html`) is authoritative.
-2. After the PR merges, the OpenUPM build pipeline packs each matching tag and publishes it to
-   `https://package.openupm.com`. Check the result at `https://openupm.com/packages/com.turbohttp.complete/`.
-3. Update the README "Installation" section: drop "once the package is listed".
+Check a release's build at `https://openupm.com/packages/com.turbohttp.complete/`.
 
 ## Install (for users)
 
