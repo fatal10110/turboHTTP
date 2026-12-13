@@ -48,7 +48,7 @@ Keep the `#v<version>` suffix: without it Unity tracks the moving `main` branch.
 
 ### OpenUPM
 
-Once the package is listed on [OpenUPM](https://openupm.com), install it with the CLI:
+The package is on [OpenUPM](https://openupm.com) from 1.0.0. Install it with the CLI:
 
 ```text
 openupm add com.turbohttp.complete
