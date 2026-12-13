@@ -45,7 +45,7 @@ namespace TurboHTTP.Editor
             }
 
             // Obsolete on newer editors, where the incremental pipeline leaves the folder empty and the
-            // probe answers "unknown". There is no replacement, and older builds still fill it.
+            // probe answers "unknown". Unity names no replacement, and 2021.3 builds still fill it.
 #pragma warning disable CS0618
             var inputDirectory = data?.inputDirectory;
 #pragma warning restore CS0618
