@@ -380,7 +380,7 @@ namespace TurboHTTP.Transport.Http2
             if (bitCount > 0)
             {
                 int pad = 8 - bitCount;
-                output[outIndex] = (byte)((bitBuffer << pad) | ((1 << pad) - 1));
+                output[outIndex] = (byte)((bitBuffer << pad) | ((1L << pad) - 1));
             }
         }
 

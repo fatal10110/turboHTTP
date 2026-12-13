@@ -14,15 +14,11 @@ CA2016|Runtime/Transport/Http2/Http2Connection.cs|_readLoopTask = Task.Run(() =>
 CA2016|Runtime/Transport/Http2/Http2Stream.cs|source.TrySetCanceled();
 CA2255|Runtime/Transport/TransportModuleInitializer.cs|[ModuleInitializer]
 CA2255|Runtime/WebSocket.Transport/WebSocketTransportModuleInitializer.cs|[ModuleInitializer]
-CS0162|Runtime/Unity/Decoders/NLayerMp3Decoder.cs|if (!string.IsNullOrWhiteSpace(contentType) &&
-CS0162|Runtime/Unity/Decoders/NVorbisDecoder.cs|if (!string.IsNullOrWhiteSpace(contentType) &&
-CS0162|Runtime/Unity/Decoders/StbImageSharpDecoder.cs|if (!string.IsNullOrWhiteSpace(contentType))
 CS0169|Runtime/Unity/MainThreadDispatcher.cs|private static int _editorHooksRegistered;
 CS0649|Runtime/Unity.WebSocket/UnityWebSocketClient.cs|private bool _autoConnect;
 CS0649|Runtime/Unity.WebSocket/UnityWebSocketClient.cs|private bool _autoReconnect;
 CS0649|Runtime/Unity.WebSocket/UnityWebSocketClient.cs|private string _subProtocol;
 CS0649|Runtime/Unity.WebSocket/UnityWebSocketClient.cs|private string _uri;
-CS0675|Runtime/Transport/Http2/HpackHuffman.cs|output[outIndex] = (byte)((bitBuffer << pad) | ((1 << pad) - 1));
 CS1030|Runtime/Transport/BouncyCastle/TurboTlsAuthentication.cs|#warning "Phase 3C: Certificate chain validation is NOT implemented — accepting any chain with valid hostname/dates. See Phase 6."
 # Sync-over-async sites (#181). IL2CPPCompatibility: internal self-test (only tests call ValidateAll); the caller waits one
 # Task.Run hop that has no SynchronizationContext, so it cannot deadlock, and no request path runs it.

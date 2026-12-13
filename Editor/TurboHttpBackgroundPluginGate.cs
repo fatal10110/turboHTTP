@@ -95,7 +95,7 @@ namespace TurboHTTP.Editor
         private static bool ShouldIncludeInBuild(string assetPath)
         {
             var group = BuildPipeline.GetBuildTargetGroup(EditorUserBuildSettings.activeBuildTarget);
-            return IsDefined(PlayerSettings.GetScriptingDefineSymbolsForGroup(group));
+            return IsDefined(PlayerSettings.GetScriptingDefineSymbols(NamedBuildTarget.FromBuildTargetGroup(group)));
         }
     }
 }
