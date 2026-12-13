@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-13
+
+A maintenance release with no intended behavior change.
+
+### Fixed
+- Unity 6 no longer reports compiler warnings for the package's runtime, editor and sample code in the
+  default configuration (#1318). With `TURBOHTTP_BOUNCYCASTLE` defined, the bundled BouncyCastle
+  library still reports warnings.
+
+The known issues listed under 1.0.0 still apply, as do the items not verified there. The physical-device
+checks of 1.0.0 were not repeated for this release.
+
 ## [1.0.0] - 2026-12-12
 
 The first stable release. It is 1.0.0-pre.2 plus the fixes and validation below.
