@@ -12,9 +12,9 @@ namespace TurboHTTP.Unity.Decoders
     public sealed class NVorbisDecoder : IAudioDecoder
     {
 #if TURBOHTTP_NVORBIS
-        private const bool ProviderAvailable = true;
+        private static readonly bool ProviderAvailable = true;
 #else
-        private const bool ProviderAvailable = false;
+        private static readonly bool ProviderAvailable = false;
 #endif
 
         public string Id => "nvorbis";

@@ -44,7 +44,12 @@ namespace TurboHTTP.Editor
                     "rules cannot be passed to UnityLinker and stripped reflection targets would fail at runtime.");
             }
 
-            var merged = BuildMergedLinkXml(packageRoot, CreateAssemblyProbe(data?.inputDirectory));
+            // Obsolete on newer editors, where the incremental pipeline leaves the folder empty and the
+            // probe answers "unknown". Unity names no replacement, and 2021.3 builds still fill it.
+#pragma warning disable CS0618
+            var inputDirectory = data?.inputDirectory;
+#pragma warning restore CS0618
+            var merged = BuildMergedLinkXml(packageRoot, CreateAssemblyProbe(inputDirectory));
 
             var outputDirectory = Path.Combine(Path.GetFullPath("Temp"), "TurboHTTP");
             Directory.CreateDirectory(outputDirectory);

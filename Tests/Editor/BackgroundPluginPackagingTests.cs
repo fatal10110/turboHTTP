@@ -96,7 +96,7 @@ namespace TurboHTTP.Tests.Editor
         {
             // The test project does not define it, so this normally checks the "left out" case.
             var group = BuildPipeline.GetBuildTargetGroup(EditorUserBuildSettings.activeBuildTarget);
-            var defined = TurboHttpBackgroundPluginGate.IsDefined(PlayerSettings.GetScriptingDefineSymbolsForGroup(group));
+            var defined = TurboHttpBackgroundPluginGate.IsDefined(PlayerSettings.GetScriptingDefineSymbols(NamedBuildTarget.FromBuildTargetGroup(group)));
 
             TurboHttpBackgroundPluginGate.Register();
             var included = PluginImporter.GetImporters(BuildTarget.Android).Select(i => i.assetPath).ToArray();

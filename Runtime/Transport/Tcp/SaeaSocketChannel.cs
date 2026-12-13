@@ -468,7 +468,7 @@ namespace TurboHTTP.Transport.Tcp
         /// </summary>
         private bool TryRelease()
         {
-            if (Volatile.Read(ref _recvActive) != 0 || Volatile.Read(ref _sendActive) != 0)
+            if (_recvActive != 0 || _sendActive != 0)
                 return false;
             if (Interlocked.Exchange(ref _released, 1) != 0)
                 return true;
@@ -491,7 +491,7 @@ namespace TurboHTTP.Transport.Tcp
         /// </summary>
         private void ReleaseAtBound()
         {
-            if (Volatile.Read(ref _recvActive) == 0 && Volatile.Read(ref _sendActive) == 0)
+            if (_recvActive == 0 && _sendActive == 0)
             {
                 TryRelease();
                 return;
