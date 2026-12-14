@@ -41,8 +41,10 @@ settings allow `Bash(gh api -X PUT repos/fatal10110/turboHTTP/pulls/*/merge *)`.
   `sonnet` implementation model. Never label transport, TLS, HTTP/2, WebSocket or pooling lanes
   with them.
 - Concurrency: the Workflow tool caps concurrent agents per workflow at `min(16, CPUs - 2)`; a
-  lane needs two. The local gate's shadow build is CPU-heavy: with more than about 4 lanes
-  building at once pass `slots: 4`.
+  lane needs two, and lanewright's `slots` run arg defaults to 2 (one lane per worker). On the
+  8-CPU dev box pass `slots: 6` (three lanes per workflow); the local gate's shadow build is
+  CPU-heavy, so with more than about 4 lanes building at once pass `slots: 4`. `slots` is a run
+  arg of the `lanewright:run` launch, not a profile field.
 
 ## After a run
 
