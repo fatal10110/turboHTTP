@@ -14,7 +14,7 @@ cloud agent containers).
 | Fuzz corpus replay: every committed seed of every target in `Tools~/fuzz/corpus` against the shadow-built DLLs; a crash or hang fails (#880) | `"Tools~/ci/check.sh" --full` (or `"Tools~/fuzz/run.sh"`) | `lint` | yes |
 | Coverage-guided fuzzing (SharpFuzz + libFuzzer, one job per target) on PRs touching the parsers, weekly and on demand (#112) | `"Tools~/fuzz/run.sh" --driver libfuzzer` | `fuzz` (path-filtered, so it cannot be required) | no; advisory, findings become issues (#880) |
 | actionlint, shellcheck, Python tool tests, issue-seed validation | `"Tools~/ci/check.sh" --full` | `lint` | yes |
-| Unity Test Runner, EditMode + PlayMode (Unity 2021.3.45f2); skip baseline and minimum totals `Tools~/unity/skip-baseline.txt` (#903) | `"Tools~/unity/run-tests.sh" --platform EditMode\|PlayMode [--filter X]` (full runs only in the host editor) | none: CI has no Unity license (#188) | no; host-editor gate, `testing.md` "Host-editor gates" |
+| Unity Test Runner, EditMode + PlayMode (Unity 2022.3.62f3); skip baseline and minimum totals `Tools~/unity/skip-baseline.txt` (#903) | `"Tools~/unity/run-tests.sh" --platform EditMode\|PlayMode [--filter X]` (full runs only in the host editor) | none: CI has no Unity license (#188) | no; host-editor gate, `testing.md` "Host-editor gates" |
 | Internet-facing tests (`ExternalNetwork`, incl. the `TURBOHTTP_INTEGRATION_TESTS` blocks, #263) | `"Tools~/unity/run-tests.sh" --platform PlayMode --category ExternalNetwork` | none | no; host-editor gate |
 | PlayMode suite in a Windows x86_64 standalone test player, Mono or IL2CPP (#404) | `"Tools~/unity/run-tests.sh" --platform StandaloneWindows64 --backend Mono\|IL2CPP [--filter X]` | Windows editor (from WSL); IL2CPP: Windows IL2CPP module and Visual Studio C++ toolchain | no; release-candidate matrix, `testing.md` "Host-editor gates" item 8 |
 | Certification matrix JSON from the result files, `--gate` on red or incomplete cells (Phase 15.6, #105, #404) | `python3 "Tools~/unity/platform_matrix.py" [--fresh] [--gate] <results.xml>...` | none | no; release-candidate gate, `release-checklist.md` step 4 |
@@ -49,7 +49,7 @@ Why a shadow build: Unity compiles the package itself, but CI and agents need co
 and analyzers without a Unity install or license. `Tools~/ci/shadow_build.py` generates one
 `.csproj` per asmdef (references, `allowUnsafeCode`, `noEngineReferences`, define constraints,
 include/exclude platforms) under `.build/shadow/<variant>/`, references Unity's managed DLLs,
-and mirrors Unity 2021.3's compiler setup (.NET Standard 2.1, C# 9, `NETSTANDARD2_1` without the
+and mirrors Unity 2022.3's compiler setup (.NET Standard 2.1, C# 9, `NETSTANDARD2_1` without the
 SDK's `*_OR_GREATER` symbols).
 
 The `Tests/` asmdefs are compiled too (#297), with `UNITY_INCLUDE_TESTS` defined, in every variant:
@@ -60,7 +60,7 @@ The `Tests/` asmdefs are compiled too (#297), with `UNITY_INCLUDE_TESTS` defined
 - **TestRunner comes from source.** `UnityEngine.TestRunner` and `UnityEditor.TestRunner` are
   generated as projects from the source of `com.unity.test-framework-1.1.33.tgz`, the same versions
   that `Tools~/unity/*.sh` pins.
-- **Where the packages come from.** Unity 2021.3 bundles both tarballs in
+- **Where the packages come from.** Unity 2022.3 bundles both tarballs in
   `Editor/Data/Resources/PackageManager/Editor`. `fetch-unity-dlls.sh` copies them into
   `.tools/unity-managed/<ver>/packages/`; with `UNITY_PATH`, the build reads them from the editor.
   They are extracted into `.build/unity-packages/`.
@@ -105,7 +105,7 @@ does not run (`async Task` test methods).
 | actionlint | 1.7+ | `check.sh --full` |
 | shellcheck | 0.9+ | `check.sh --full` |
 | Node.js | 18+ | `turbohttp-waves` simulation (`waves_sim.mjs`) |
-| Unity | 2021.3.45f2 (optional locally) | `run-tests.sh`, `build-player.sh`; CI does not run Unity (no license, #188), they run in a host editor (testing.md, "Host-editor gates") |
+| Unity | 2022.3.62f3 (optional locally) | `run-tests.sh`, `build-player.sh`; CI does not run Unity (no license, #188), they run in a host editor (testing.md, "Host-editor gates") |
 
 ### macOS (Homebrew)
 
@@ -140,7 +140,7 @@ sudo usermod -aG docker "$USER"   # then log out/in so docker runs without sudo
 ### Windows
 
 Use WSL2 (Ubuntu) and follow the Ubuntu steps; the scripts are bash. Native Windows works for
-`dotnet format` and Unity only. Unity for Windows: Unity Hub → Installs → 2021.3.45f2.
+`dotnet format` and Unity only. Unity for Windows: Unity Hub → Installs → 2022.3.62f3.
 
 ### Environments without Docker (some cloud agent sandboxes)
 
@@ -168,8 +168,8 @@ Optional, for local Unity tests:
 
 ```bash
 # Unity Hub CLI (macOS path shown); installs the editor without the Hub UI.
-"/Applications/Unity Hub.app/Contents/MacOS/Unity Hub" -- --headless install --version 2021.3.45f2 --changeset <changeset>
-export UNITY_PATH="/Applications/Unity/Hub/Editor/2021.3.45f2/Unity.app/Contents/MacOS/Unity"
+"/Applications/Unity Hub.app/Contents/MacOS/Unity Hub" -- --headless install --version 2022.3.62f3 --changeset <changeset>
+export UNITY_PATH="/Applications/Unity/Hub/Editor/2022.3.62f3/Unity.app/Contents/MacOS/Unity"
 "Tools~/unity/run-tests.sh" --platform EditMode --filter 'TurboHTTP.Tests.Core'
 ```
 
@@ -270,7 +270,7 @@ To bump:
    commit is the `^{}` line for an annotated tag, else the only line.
 2. Change `TAG` and `SHA` together in `Tools~/ci/unitask_pin.py`.
 3. `"Tools~/ci/check.sh"` (fetches the new commit into `.tools/unitask/<sha>/`; fix any adapter
-   compile error, remembering that the build has Unity 2021.3's defines: no `UNITASK_NETCORE`, no
+   compile error, remembering that the build has Unity 2022.3's defines: no `UNITASK_NETCORE`, no
    `UNITY_2022_3_OR_NEWER`).
 4. Host editor: `'./Tools~/unity/run-tests.sh' --platform PlayMode --with-unitask --filter
    'UniTaskCancellationTests'` (`testing.md`, "Running Unity tests"); `--with-unitask=local` when the

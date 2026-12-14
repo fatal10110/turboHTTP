@@ -27,7 +27,7 @@
     <RunAnalyzers>false</RunAnalyzers>
     <NoWarn>$(NoWarn);CS0618;CS1591;NU1701</NoWarn>
     <!-- The editor variant of the shadow build (shadow_build.py COMMON_DEFINES, VARIANTS["editor"], OPT_IN_DEFINES, UNITY_INCLUDE_TESTS). -->
-    <DefineConstants>$(DefineConstants);UNITY_EDITOR;UNITY_EDITOR_64;DEBUG;ENABLE_MONO;UNITY_INCLUDE_TESTS;UNITY_2021_3_OR_NEWER;UNITY_2021_3;UNITY_2021;TURBOHTTP_BOUNCYCASTLE;TURBOHTTP_BACKGROUND_NETWORKING</DefineConstants>
+    <DefineConstants>$(DefineConstants);UNITY_EDITOR;UNITY_EDITOR_64;DEBUG;ENABLE_MONO;UNITY_INCLUDE_TESTS;UNITY_2021_3_OR_NEWER;UNITY_2022_1_OR_NEWER;UNITY_2022_3_OR_NEWER;UNITY_2022_3;UNITY_2022;TURBOHTTP_BOUNCYCASTLE;TURBOHTTP_BACKGROUND_NETWORKING</DefineConstants>
     <RepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../'))</RepoRoot>
     <ShadowBin Condition="'$(ShadowBin)' == ''">$(RepoRoot).build/shadow/editor/bin/Debug/netstandard2.1/</ShadowBin>
     <UnityManaged Condition="'$(UnityManaged)' == ''">$(RepoRoot).tools/unity-managed/$([System.IO.File]::ReadAllText('$(RepoRoot)Tools~/ci/unity-version').Trim())/</UnityManaged>

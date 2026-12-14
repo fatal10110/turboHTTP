@@ -31,7 +31,7 @@ in `tooling.md`.
   under test inside the test and assert on your own copy.
 - Deterministic only: no wall-clock sleeps as synchronization, tolerances on scheduler-dependent
   counts (a storm test asserting ≥250 saw 249). Use `CancelAfter`, completion sources, virtual time.
-- Unity 2021.3's NUnit profile:
+- Unity 2022.3's NUnit profile:
   - no `async Task` test methods ("Method has non-void return value"): write `void` tests that wrap
     the body in `AssertAsync.Run(...)`;
   - no `Assert.ThrowsAsync`: use `AssertAsync.ThrowsAsync`; it matches the exact exception type, so
@@ -150,7 +150,7 @@ The required check `ci` needs the `unit` job, which runs the engine-free part of
 
 CI never runs Unity: the repository has no `UNITY_LICENSE` and will not get one (owner decision
 2026-11-02, #188), so ci.yml has no `unity-tests` job and the required check `ci` covers `lint`,
-`tls-interop`, `h2-interop` and `unit` (the Unity-free tests on .NET 8, above). The Unity gates are these runs in a licensed local Unity 2021.3
+`tls-interop`, `h2-interop` and `unit` (the Unity-free tests on .NET 8, above). The Unity gates are these runs in a licensed local Unity 2022.3
 editor (WSL + Windows editor: `UNITY_PATH=/mnt/<drive>/.../Editor/Unity.exe`), done:
 
 - after every `turbohttp-waves` run (its Step 5), before ticking a milestone's tracking issue, and
@@ -161,7 +161,7 @@ editor (WSL + Windows editor: `UNITY_PATH=/mnt/<drive>/.../Editor/Unity.exe`), d
 From a clean worktree of the commit under test (e.g. `origin/main`), one Unity process at a time:
 
 ```bash
-export UNITY_PATH=<Unity 2021.3.45f2 editor binary>
+export UNITY_PATH=<Unity 2022.3.62f3 editor binary>
 './Tools~/unity/run-tests.sh' --platform EditMode                       # 1. full suites + skip gate
 './Tools~/unity/run-tests.sh' --platform PlayMode
 './Tools~/unity/run-tests.sh' --platform PlayMode --category ExternalNetwork   # 2. internet tests

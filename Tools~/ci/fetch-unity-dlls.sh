@@ -5,7 +5,7 @@
 # Run once per Unity version; an older cache without packages/ is completed in place.
 #
 #   Tools~/ci/fetch-unity-dlls.sh            # -> .tools/unity-managed/<version> (+ packages/*.tgz)
-#   UNITY_VERSION=2021.3.45f2 UNITY_DLLS=/some/dir Tools~/ci/fetch-unity-dlls.sh
+#   UNITY_VERSION=2022.3.62f3 UNITY_DLLS=/some/dir Tools~/ci/fetch-unity-dlls.sh
 #   Tools~/ci/fetch-unity-dlls.sh --prune    # also delete the ~4 GB image afterwards
 set -euo pipefail
 
@@ -13,7 +13,7 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 version="${UNITY_VERSION:-$(cat "$root/Tools~/ci/unity-version")}"
 out="${UNITY_DLLS:-$root/.tools/unity-managed/$version}"
 image="unityci/editor:ubuntu-${version}-base-3.2.2"
-# The versions Unity 2021.3 bundles (Editor/Data/Resources/PackageManager/Editor); keep in sync with
+# The versions Unity 2022.3 bundles (Editor/Data/Resources/PackageManager/Editor); keep in sync with
 # NUNIT_PACKAGE / TEST_FRAMEWORK_PACKAGE in shadow_build.py and the com.unity.test-framework pin in Tools~/unity/*.sh.
 packages=(com.unity.ext.nunit-1.0.6.tgz com.unity.test-framework-1.1.33.tgz)
 

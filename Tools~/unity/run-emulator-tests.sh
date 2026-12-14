@@ -4,7 +4,7 @@
 # other emulators (--skip-build). Emulators complement the phone run (#99); they are not ARM, not a real
 # radio and not real vendor TLS/network stacks, so device rows stay needs-device-validation.
 #
-#   UNITY_PATH=<Unity 2021.3 editor binary> \
+#   UNITY_PATH=<Unity 2022.3 editor binary> \
 #     Tools~/unity/run-emulator-tests.sh [--api 23,26,29,33,36] [--jobs 2] [--stripping Low|High]
 #       [--filter <regex>] [--category <name>] [--integration]
 #

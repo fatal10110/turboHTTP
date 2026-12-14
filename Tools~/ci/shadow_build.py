@@ -11,7 +11,7 @@ Tools~/ci/analyzer-baseline.txt fails the build. Fix it, or (for a deliberate
 exception) run with --update-baseline and justify the new line in review.
 
 The Tests/ asmdefs (#297) compile with UNITY_INCLUDE_TESTS against the NUnit and Test Framework
-packages Unity 2021.3 bundles (fetch-unity-dlls.sh copies them next to the DLLs), so a compile
+packages Unity 2022.3 bundles (fetch-unity-dlls.sh copies them next to the DLLs), so a compile
 error or an NUnit API Unity's NUnit lacks fails here. Tests are outside the analyzer ratchet.
 
 With the tests, the UniTask adapters (TurboHTTP.UniTask, TurboHTTP.UniTask.WebSocket and
@@ -71,7 +71,7 @@ SOURCE_DIRS = ["Runtime", "Editor", "Samples~", "Tests"]
 # compile errors still fail. Unity's own NUnit (com.unity.ext.nunit 1.0.6, not NuGet NUnit) is the
 # reference, so Assert.Multiple / Assert.ThrowsAsync and other APIs it lacks fail to compile.
 TEST_DIRS = ("Tests",)
-# The packages Unity 2021.3 bundles in Editor/Data/Resources/PackageManager/Editor; keep in sync with
+# The packages Unity 2022.3 bundles in Editor/Data/Resources/PackageManager/Editor; keep in sync with
 # fetch-unity-dlls.sh and the com.unity.test-framework pin in Tools~/unity/*.sh.
 NUNIT_PACKAGE = "com.unity.ext.nunit-1.0.6.tgz"
 TEST_FRAMEWORK_PACKAGE = "com.unity.test-framework-1.1.33.tgz"
@@ -84,9 +84,9 @@ VENDORED = ("Runtime/Transport/BouncyCastle/Lib/",)
 
 UNITY_VERSIONS = ["5_3", "5_4", "5_5", "5_6", "2017_1", "2017_2", "2017_3", "2017_4", "2018_1", "2018_2",
                   "2018_3", "2018_4", "2019_1", "2019_2", "2019_3", "2019_4", "2020_1", "2020_2", "2020_3",
-                  "2021_1", "2021_2", "2021_3"]
+                  "2021_1", "2021_2", "2021_3", "2022_1", "2022_2", "2022_3"]
 COMMON_DEFINES = ["UNITY_" + v + "_OR_NEWER" for v in UNITY_VERSIONS] + [
-    "UNITY_2021", "UNITY_2021_3", "NET_STANDARD_2_1", "NET_STANDARD", "NETSTANDARD2_1", "NETSTANDARD", "CSHARP_7_3_OR_NEWER", "TRACE"]
+    "UNITY_2022", "UNITY_2022_3", "NET_STANDARD_2_1", "NET_STANDARD", "NETSTANDARD2_1", "NETSTANDARD", "CSHARP_7_3_OR_NEWER", "TRACE"]
 # The package's opt-in defines, set in every regular variant and dropped by the *-defaults variants (#870):
 #   TURBOHTTP_BOUNCYCASTLE           (#196) compiles the BouncyCastle glue and the vendored TurboHTTP.SecureProtocol
 #   TURBOHTTP_BACKGROUND_NETWORKING  (#106) compiles the iOS/Android native background bridge code paths
@@ -107,7 +107,7 @@ DEFINE_VARIANTS = {
     "editor-defaults": ("editor", [], OPT_IN_DEFINES),
     "android-defaults": ("android", [], OPT_IN_DEFINES),
 }
-# NuGet packages an opt-in define needs to compile (#898). Unity 2021.3 ships no System.Text.Json; a project
+# NuGet packages an opt-in define needs to compile (#898). Unity 2022.3 ships no System.Text.Json; a project
 # that defines TURBOHTTP_USE_SYSTEM_TEXT_JSON adds the DLL itself. Keep the version patched.
 DEFINE_PACKAGES = {"TURBOHTTP_USE_SYSTEM_TEXT_JSON": [("System.Text.Json", "8.0.5")]}
 ALL_VARIANTS = list(VARIANTS) + list(DEFINE_VARIANTS)

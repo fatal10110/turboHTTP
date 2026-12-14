@@ -95,7 +95,7 @@ before concluding either way. "Looks intentional" is not a clearance.
   (never half-written); tokens observed where the operation is safe to abandon.
 - **IL2CPP/AOT and platform** — no new reflection/`MakeGenericMethod`/`Expression.Compile`/emit;
   link.xml/[Preserve] for anything reached only by reflection; no API missing on .NET Standard 2.1 /
-  Unity 2021.3; mobile networking (ATS, cleartext, IPv6, suspension).
+  Unity 2022.3; mobile networking (ATS, cleartext, IPv6, suspension).
 - **Every caller** — for each changed method, list all call sites and re-derive its invariants at
   each.
 - **Tests** — every new branch has a deterministic regression test that fails on the old code;
