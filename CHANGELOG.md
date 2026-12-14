@@ -9,15 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.1.0] - 2026-12-14
 
-Raises the minimum Unity version and fixes one problem found on it.
+Raises the minimum Unity version. The runtime and editor code is the same as in 1.0.1.
 
 ### Changed
 - The minimum supported Unity version is now 2022.3 LTS; it was 2021.3 LTS. Projects on Unity 2021.3 stay
   on 1.0.1.
-
-### Fixed
-- Windows IL2CPP players on Unity 2022.3: disposing a client with `DisposeInterceptors` set no longer throws,
-  or leaves components undisposed, when an interceptor's `Dispose` throws (#1324).
 
 The known issues listed under 1.0.0 still apply, as do the items not verified there. No physical iOS device
 and no macOS machine was used to check this release on Unity 2022.3.
