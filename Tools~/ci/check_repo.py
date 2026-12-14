@@ -9,7 +9,7 @@ Checks (all on git-tracked files):
             constrained to UNITY_INCLUDE_TESTS, a TURBOHTTP_UNITASK constraint comes with its versionDefines
             entry, and an assembly builds on no platform an assembly it references excludes (#877)
   json      every .json/.asmdef parses; package.json has the required UPM fields
-  unitynunit  tests use only what Unity 2021.3's NUnit (com.unity.ext.nunit 1.0.6) provides; PR CI
+  unitynunit  tests use only what Unity 2022.3's NUnit (com.unity.ext.nunit 1.0.6) provides; PR CI
             cannot compile the Unity test assemblies without a license, so this is the only guard
   ignores   every skipped test says why: Assert.Ignore/Assert.Inconclusive/[Ignore] carry an issue reference
             (#123) or the [env] marker (TestRequirements.IgnoreEnvironment adds it) in their message (#190)
@@ -292,7 +292,7 @@ def check_json(files):
     return errors
 
 
-# APIs missing from Unity 2021.3's NUnit (checked against com.unity.ext.nunit 1.0.6's nunit.framework.dll).
+# APIs missing from Unity 2022.3's NUnit (checked against com.unity.ext.nunit 1.0.6's nunit.framework.dll).
 UNITY_NUNIT_MISSING = [
     # Any position in an attribute list: [NonParallelizable], [TestFixture, NonParallelizable], [...Attribute].
     (re.compile(r"\[[^\]]*?\b(?:[\w.]+\.)?NonParallelizable(?:Attribute)?\b"), "[NonParallelizable] (Unity runs tests serially; drop it)"),

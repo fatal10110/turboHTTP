@@ -2,7 +2,7 @@
 # Runs TurboHTTP's Unity Test Runner suites from a throwaway Unity project that consumes
 # a synced copy of this package (keeps Library/ and .meta churn out of the repo).
 #
-#   UNITY_PATH=<Unity 2021.3 editor binary> \
+#   UNITY_PATH=<Unity 2022.3 editor binary> \
 #     Tools~/unity/run-tests.sh --platform EditMode|PlayMode [--filter <regex>] [--category <name>] [--integration] [--with-unitask[=local]]
 #     Tools~/unity/run-tests.sh --platform StandaloneWindows64 --backend Mono|IL2CPP [--filter <regex>] [--category <name>]
 #     Tools~/unity/run-tests.sh --platform StandaloneOSX --backend Mono|IL2CPP [--filter <regex>] [--category <name>]
@@ -23,7 +23,7 @@
 # test project, results and log then live under %LOCALAPPDATA%\turbohttp (Unity cannot run a project
 # from a \\wsl$ path) and every path handed to Unity is converted with wslpath -m.
 #
-#   UNITY_PATH=/mnt/<drive>/<Unity 2021.3 editor>/Editor/Unity.exe Tools~/unity/run-tests.sh --platform EditMode
+#   UNITY_PATH=/mnt/<drive>/<Unity 2022.3 editor>/Editor/Unity.exe Tools~/unity/run-tests.sh --platform EditMode
 #
 # --integration (implied by --category ExternalNetwork) defines TURBOHTTP_INTEGRATION_TESTS for the run so the
 # internet-facing blocks guarded by it compile (TLS integration, BouncyCastle/SslStream providers, pool tests,

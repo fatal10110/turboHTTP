@@ -58,7 +58,7 @@ dismissing them). Every non-empty review body with actionable content is also a 
   that makes the interleaving impossible, at every call site.
 - A security or limits claim: state reachability concretely (what a hostile peer sends, how often,
   what it gains or what the client exposes).
-- An IL2CPP/platform claim: check the API against .NET Standard 2.1 / Unity 2021.3 and the stripping
+- An IL2CPP/platform claim: check the API against .NET Standard 2.1 / Unity 2022.3 and the stripping
   setup; if it needs a device to settle, say so and track it (`needs-device-validation`).
 
 Classify only after verification:

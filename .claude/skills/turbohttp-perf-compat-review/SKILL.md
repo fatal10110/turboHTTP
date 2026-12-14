@@ -1,7 +1,7 @@
 ---
 name: turbohttp-perf-compat-review
 description: >
-  Performance and compatibility pass over a fatal10110/turboHTTP diff (hot-path cost; Unity 2021.3,
+  Performance and compatibility pass over a fatal10110/turboHTTP diff (hot-path cost; Unity 2022.3,
   .NET Standard 2.1, C# 9, IL2CPP, mobile, public API, wire interop). Run by turbohttp-pr-review §5
   and the turbohttp-waves reviewer, or when asked for a perf/compat review. Findings feed
   turbohttp-pr-review §6; it gives no verdict of its own.

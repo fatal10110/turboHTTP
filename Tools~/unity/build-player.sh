@@ -3,7 +3,7 @@
 # this package, inspects which TurboHTTP assemblies survived into the build, and runs the player and
 # checks its marker lines (Windows targets always; Android with --run, on an adb device or emulator).
 #
-#   UNITY_PATH=<Unity 2021.3 editor binary> \
+#   UNITY_PATH=<Unity 2022.3 editor binary> \
 #     Tools~/unity/build-player.sh --target win64-mono|win64-il2cpp|android-il2cpp [--stripping Disabled|Low|Medium|High]
 #       [--bouncycastle] [--background] [--network]
 #     Tools~/unity/build-player.sh --target android-il2cpp [--bouncycastle] --run [--serial <adb serial>] [--arch arm64|x86_64] [--network] [--suspend]

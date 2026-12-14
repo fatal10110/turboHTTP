@@ -54,7 +54,7 @@ Work from a clean worktree of the commit you will tag (normally `origin/main`).
    player builds.
 
    ```bash
-   export UNITY_PATH=<Unity 2021.3.45f2 editor binary>
+   export UNITY_PATH=<Unity 2022.3.62f3 editor binary>
    './Tools~/unity/run-tests.sh' --platform EditMode
    './Tools~/unity/run-tests.sh' --platform PlayMode
    './Tools~/unity/run-tests.sh' --platform PlayMode --category ExternalNetwork
@@ -127,7 +127,7 @@ Work from a clean worktree of the commit you will tag (normally `origin/main`).
 
 ## After the tag
 
-9. **Install check.** In a new Unity 2021.3 project, add `https://github.com/fatal10110/turboHTTP.git#vX.Y.Z`
+9. **Install check.** In a new Unity 2022.3 project, add `https://github.com/fatal10110/turboHTTP.git#vX.Y.Z`
    through **Add package from git URL...**. It should compile with no console errors. Import one sample.
 10. **OpenUPM.** OpenUPM builds new tags on its own. Check the build status on
     `https://openupm.com/packages/com.turbohttp.complete/`. A failed build there needs a new version.

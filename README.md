@@ -1,6 +1,6 @@
 # TurboHTTP
 
-[![Unity 2021.3+](https://img.shields.io/badge/unity-2021.3%2B-blue.svg)](https://unity3d.com/get-unity/download)
+[![Unity 2022.3+](https://img.shields.io/badge/unity-2022.3%2B-blue.svg)](https://unity3d.com/get-unity/download)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE.md)
 [![Platform: All](https://img.shields.io/badge/Platform-Win%20%7C%20Mac%20%7C%20Linux%20%7C%20iOS%20%7C%20Android-lightgrey)](Documentation~/PlatformNotes.md)
 
@@ -22,7 +22,7 @@
 
 ## Installation
 
-TurboHTTP is a UPM package (`com.turbohttp.complete`, Unity 2021.3+). Install a tagged release: the
+TurboHTTP is a UPM package (`com.turbohttp.complete`, Unity 2022.3+). Install a tagged release: the
 [releases](https://github.com/fatal10110/turboHTTP/releases) and [CHANGELOG.md](CHANGELOG.md) list the versions
 (`vX.Y.Z`). The current release is `v1.0.1`.
 

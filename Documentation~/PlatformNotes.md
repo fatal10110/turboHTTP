@@ -172,8 +172,8 @@ App Store submission requires IPv6 support. TurboHTTP uses standard C# sockets w
 #### Target architecture: ARM64 only
 v1.0 supports Android on ARM64 (`arm64-v8a`) only. ARMv7 (`armeabi-v7a`, 32-bit) has not been
 tested on a device and is not supported in this release (#1257). In **Player Settings > Other
-Settings > Target Architectures**, select **ARM64** and clear **ARMv7** (a new Unity 2021.3 project
-may have ARMv7 selected).
+Settings > Target Architectures**, select **ARM64** and clear **ARMv7** (a new Unity project may have
+ARMv7 selected).
 
 #### Background Networking (experimental, opt-in)
 With the Android Player Settings define `TURBOHTTP_BACKGROUND_NETWORKING`, the build includes

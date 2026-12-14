@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The minimum supported Unity version is now 2022.3 LTS; it was 2021.3 LTS. Projects on Unity 2021.3 stay
+  on 1.0.1.
+
 ## [1.0.1] - 2026-12-13
 
 A maintenance release with no intended behavior change.
