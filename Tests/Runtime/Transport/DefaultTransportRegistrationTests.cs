@@ -146,6 +146,21 @@ namespace TurboHTTP.Tests.Transport
             Assert.That(next, Is.Not.SameAs(previous));
         }
 
+        [Test]
+        public void ClientKeptAcrossBootstrap_IsUnusable()
+        {
+            // The documented limit of Enter Play Mode without a domain reload (#1328): a client keeps
+            // the transport the next session's bootstrap disposes.
+            RawSocketTransport.EnsureRegistered();
+            using var kept = new UHttpClient(new UHttpClientOptions { AllowCleartext = true });
+
+            TurboHttpBootstrap.RegisterDefaultTransports();
+
+            var ex = AssertAsync.ThrowsAsync<UHttpException>(
+                async () => await kept.Get("http://127.0.0.1:9/").SendBufferedAsync());
+            Assert.That(ex.Message, Does.Contain("disposed"));
+        }
+
         private sealed class CountingTransport : IHttpTransport
         {
             public int DisposeCount;

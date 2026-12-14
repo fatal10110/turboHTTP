@@ -52,7 +52,7 @@ namespace TurboHTTP.Tests.Core
             foreach (var reference in dropped)
                 (reference.Target as UHttpStreamingResponse)?.Dispose();
 
-#if DEBUG || UNITY_EDITOR || DEVELOPMENT_BUILD
+#if DEBUG || UNITY_EDITOR
             // The Mono GC scans stacks conservatively and may keep a few instances alive; most go.
             Assert.Greater(counted, ResponseCount / 2);
             lock (_messages)

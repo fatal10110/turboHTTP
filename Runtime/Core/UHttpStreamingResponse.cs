@@ -1,3 +1,4 @@
+#pragma warning disable UAL0010, UAL0013 // Unity 6.7 domain-reload analyzer (#1327)
 using System;
 using System.Net;
 using System.Threading;
@@ -14,7 +15,7 @@ namespace TurboHTTP.Core
         private readonly object _disposeCallbackGate = new object();
         private Action _onDispose;
         private int _disposed;
-#if DEBUG || UNITY_EDITOR || DEVELOPMENT_BUILD
+#if DEBUG || UNITY_EDITOR
         private static int s_undisposedFinalizedCount;
 #endif
 
@@ -54,7 +55,7 @@ namespace TurboHTTP.Core
         {
             get
             {
-#if DEBUG || UNITY_EDITOR || DEVELOPMENT_BUILD
+#if DEBUG || UNITY_EDITOR
                 return Volatile.Read(ref s_undisposedFinalizedCount);
 #else
                 return 0;
@@ -96,7 +97,7 @@ namespace TurboHTTP.Core
             if (Volatile.Read(ref _disposed) != 0)
                 return;
 
-#if DEBUG || UNITY_EDITOR || DEVELOPMENT_BUILD
+#if DEBUG || UNITY_EDITOR
             Interlocked.Increment(ref s_undisposedFinalizedCount);
             TurboDiagnostics.Log(
                 "[TurboHTTP] UHttpStreamingResponse was not disposed. Response bodies must be disposed to release transport resources.");

@@ -36,6 +36,29 @@ Common issues and solutions for TurboHTTP.
 4.  **Structure:** Verify the JSON response matches your class structure.
 5.  **IL2CPP:** Ensure your DTO class isn't being stripped (see [Platform Notes](PlatformNotes.md)).
 
+### "Cannot access a disposed object" on the second Play
+
+With Enter Play Mode set to skip domain reload (the default for new projects from Unity 6.6), static fields keep their values between Play sessions, but TurboHTTP replaces its default transport when a session starts. A `UHttpClient` kept in a static field from an earlier session is then unusable. Create it once per session:
+
+```csharp
+using TurboHTTP.Core;
+using UnityEngine;
+
+public static class Api
+{
+    private static UHttpClient _client;
+
+    public static UHttpClient Client => _client ??= new UHttpClient();
+
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+    private static void ResetClient()
+    {
+        _client?.Dispose();
+        _client = null;
+    }
+}
+```
+
 ## Platform-Specific
 
 ### iOS
