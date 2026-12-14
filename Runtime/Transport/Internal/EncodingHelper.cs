@@ -1,3 +1,4 @@
+#pragma warning disable UAL0010, UAL0013 // Unity 6.7 domain-reload analyzer (#1327)
 using System;
 using System.Diagnostics;
 using System.Text;
