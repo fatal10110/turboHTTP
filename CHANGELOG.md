@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-14
+
+A maintenance release for Unity 6.7.
+
+### Fixed
+- Unity 6000.7 no longer reports static-state (`UAL0010`, `UAL0013`) or deprecated-symbol (`UAC0009`)
+  warnings for the package in the default configuration (#1327). 1.0.1 and 1.1.0 show them there, so the
+  1.0.1 entry about Unity 6 warnings does not hold for 6000.7. With `TURBOHTTP_BOUNCYCASTLE` defined, the
+  bundled BouncyCastle library still reports warnings.
+
+### Known issues
+- With Enter Play Mode set to skip domain reload (the default for new projects from Unity 6.6), a
+  `UHttpClient` kept in a `static` field is unusable in the next Play session. Create it once per session,
+  as Troubleshooting shows ([#1328](https://github.com/fatal10110/turboHTTP/issues/1328)).
+- The Windows IL2CPP disposal issue listed under 1.1.0 remains
+  ([#1324](https://github.com/fatal10110/turboHTTP/issues/1324)).
+
+The known issues listed under 1.0.0 still apply, as do the items not verified there. No physical iOS device
+and no macOS machine was used to check this release.
+
 ## [1.1.0] - 2026-12-14
 
 Raises the minimum Unity version. The runtime and editor code is the same as in 1.0.1.
