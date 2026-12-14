@@ -7,7 +7,6 @@ first use and rebuilt with --sync. Matching issues are refreshed live before pri
 import argparse
 import json
 import re
-import os
 import subprocess
 import sys
 from pathlib import Path

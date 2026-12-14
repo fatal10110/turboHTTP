@@ -39,7 +39,7 @@ gh api repos/fatal10110/turboHTTP/pulls/<N>/comments --paginate      # existing 
 - Code-scanning threads (CodeQL alerts posted by `github-advanced-security`) are not "raised" by
   anyone who will act on them: triage every unresolved one. A real defect becomes a finding of
   yours; noise gets a one-line reason, is resolved and its alert dismissed. List them with the
-  PR's review threads (`gh api graphql` `reviewThreads`, or `gh api repos/fatal10110/turboHTTP/pulls/<N>/comments`
+  PR's review threads (`gh api graphql` `reviewThreads`, or `gh api repos/fatal10110/turboHTTP/pulls/<N>/ccr/review_threads`
   where GraphQL is refused) once the head's CodeQL check run has finished; resolve one with
   `resolveReviewThread` (or `gh api -X POST repos/fatal10110/turboHTTP/pulls/<N>/ccr/comments/<id>/resolve`)
   and dismiss its alert with `gh api -X PATCH repos/fatal10110/turboHTTP/code-scanning/alerts/<n> -f state=dismissed

@@ -88,7 +88,7 @@ with an RFC, follow the RFC and record the conflict in the PR.
 | C# declaration, ranges, several lookups at once | `Tools~/agent-tools/look.py` |
 | issue or PR history | `Tools~/agent-tools/issue_search.py`, `pr_search.py`; live state via `gh -R fatal10110/turboHTTP` |
 | one issue with its references | `Tools~/agent-tools/issue_slice.py <n>` |
-| multi-PR run state | `lw status --run <run>` (the lanewright CLI; [`.lanewright/README.md`](.lanewright/README.md)) |
+| multi-PR run state | `node <plugin>/cli/lw.mjs --state <state> status --run <run>` (the lanewright CLI; [`.lanewright/README.md`](.lanewright/README.md)) |
 
 Batch lookups: every tool call re-sends the whole context. GitHub is the only authority for issue
 state.

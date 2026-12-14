@@ -46,7 +46,7 @@
     "review": "@prompts/review.md",
     "merge": "@prompts/merge.md",
     "pr": "@prompts/pr.md",
-    "implOverrides": "- turbohttp-issue's \"full suite\" and journal steps do not apply: the TEST SCOPE block and the environment rules win.",
+    "implOverrides": "- turbohttp-pr-review-comments says to resolve a thread after rebutting it: here a rebutted thread gets the evidence reply and STAYS OPEN, for the reviewer to accept and resolve. Resolve only threads you fixed (after the push), and never a human's.\n- turbohttp-issue's \"full suite\" and journal steps do not apply: the TEST SCOPE block and the environment rules win.",
     "reviewOverrides": "- Only [blocker]/[must-fix]/[should-fix]/non-optional [nit] items count as action required.",
     "stopTools": "python3 '{{tools}}/look.py' prints \"### STOP\" for a stopping run (it asks `lw stopcheck`)."
   }

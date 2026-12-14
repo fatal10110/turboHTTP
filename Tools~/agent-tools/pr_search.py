@@ -13,7 +13,6 @@ rewritten with the fresh label set.
 import argparse
 import json
 import re
-import os
 import subprocess
 import sys
 from pathlib import Path
