@@ -15,6 +15,12 @@ Raises the minimum Unity version. The runtime and editor code is the same as in 
 - The minimum supported Unity version is now 2022.3 LTS; it was 2021.3 LTS. Projects on Unity 2021.3 stay
   on 1.0.1.
 
+### Known issues
+- Windows IL2CPP players built with Unity 2022.3: when `DisposeInterceptors` is set and an interceptor's
+  `Dispose` throws, `UHttpClient.Dispose()` can leave other interceptors undisposed or throw. Make sure
+  interceptor `Dispose` methods do not throw. 1.0.1 does the same on Unity 2022.3
+  ([#1324](https://github.com/fatal10110/turboHTTP/issues/1324)).
+
 The known issues listed under 1.0.0 still apply, as do the items not verified there. No physical iOS device
 and no macOS machine was used to check this release on Unity 2022.3.
 
