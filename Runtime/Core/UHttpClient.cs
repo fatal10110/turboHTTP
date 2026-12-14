@@ -896,6 +896,9 @@ namespace TurboHTTP.Core
             }
         }
 
+        // Not inlined: Unity 2022.3 Windows IL2CPP miscompiles the caller's loop when this catch is folded
+        // into it, so one throwing Dispose breaks the disposal of the others (#1324).
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         private static void DisposeComponent(object component, string label)
         {
             if (!(component is IDisposable disposable))
