@@ -153,7 +153,7 @@ CI never runs Unity: the repository has no `UNITY_LICENSE` and will not get one 
 `tls-interop`, `h2-interop` and `unit` (the Unity-free tests on .NET 8, above). The Unity gates are these runs in a licensed local Unity 2022.3
 editor (WSL + Windows editor: `UNITY_PATH=/mnt/<drive>/.../Editor/Unity.exe`), done:
 
-- after every `turbohttp-waves` run (its Step 5), before ticking a milestone's tracking issue, and
+- after every lanewright run (`.lanewright/README.md`, "After a run"), before ticking a milestone's tracking issue, and
   before closing a milestone;
 - otherwise once in a while (about weekly while PRs are merging), and whenever a change touches
   test infrastructure, asmdefs or `#if` platform guards.

@@ -36,7 +36,7 @@ only when `lint`, `tls-interop`, `h2-interop` and `unit` pass. None of them need
 no Unity license and CI never gets one (owner decision 2026-11-02, #188), so there is no
 `unity-tests` job that could report a pass it never earned. The Unity gates (full EditMode/PlayMode
 runs with the skip baseline, the `ExternalNetwork` run, player builds) are run by hand in a host editor
-(`testing.md`, "Host-editor gates") after each waves run and before a milestone closes.
+(`testing.md`, "Host-editor gates") after each lanewright run and before a milestone closes.
 
 `unit` (#879) runs the Unity-free part of the NUnit suite on .NET 8: `Tools~/unit-tests/run.sh` builds the
 editor shadow variant, compiles every `Tests/Runtime` file that mentions none of `UnityEngine`,
@@ -104,7 +104,7 @@ does not run (`async Task` test methods).
 | ripgrep `rg` | any | agent tools |
 | actionlint | 1.7+ | `check.sh --full` |
 | shellcheck | 0.9+ | `check.sh --full` |
-| Node.js | 18+ | `turbohttp-waves` simulation (`waves_sim.mjs`) |
+| Node.js | 22.13+ | the lanewright `lw` CLI (multi-PR runs, `.lanewright/README.md`); `look.py` asks it for the STOP signal |
 | Unity | 2022.3.62f3 (optional locally) | `run-tests.sh`, `build-player.sh`; CI does not run Unity (no license, #188), they run in a host editor (testing.md, "Host-editor gates") |
 
 ### macOS (Homebrew)

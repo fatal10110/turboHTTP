@@ -5,16 +5,16 @@ description: >
   RFC sections it names and the 2026-10 review, work in a linked worktree, write a failing
   regression test first, fix, run the local gates, apply both specialist rubrics, and open a PR
   that closes the issue. Use when the user says
-  "implement #N", "fix issue N", "pick up <issue>", or when a turbohttp-waves lane prompt names
+  "implement #N", "fix issue N", "pick up <issue>", or when a lanewright lane prompt names
   this skill. Do not use for reviewing a PR (turbohttp-pr-review), for answering review comments
-  (turbohttp-pr-review-comments), or for multi-issue fan-out (turbohttp-waves).
+  (turbohttp-pr-review-comments), or for multi-issue fan-out (the lanewright plugin, `.lanewright/README.md`).
 ---
 
 # turboHTTP issue implementation
 
 Repository rules live in `CLAUDE.md` and the scoped guides it lists (module rules, design constraints, known
 risk areas, review requirements); nothing here repeats them — read the sections your
-change touches. A turbohttp-waves prompt overrides this file on test scope, worktree commands and
+change touches. A lanewright prompt overrides this file on test scope, worktree commands and
 GitHub tooling.
 
 ## Authority
@@ -67,7 +67,7 @@ Every change answers three questions in the PR body, from evidence:
    git -C <repo> worktree add ../turboHTTP-worktrees/issue-<n>-<slug> -b wf/issue-<n>-<slug> origin/main
    ```
 
-   (turbohttp-waves lanes use `wave_mail.py worktree` instead.) All paths below are relative to the
+   (lanewright lanes use `lw worktree` instead.) All paths below are relative to the
    worktree root.
 5. **Test first.** Write the regression test that fails on the old code: NUnit under
    `Tests/Runtime/<Area>/` (or `Tests/Editor/`), in a new or small file. Use the existing fixtures
@@ -101,7 +101,7 @@ Every change answers three questions in the PR body, from evidence:
    and record any deliberate deferral with rationale and target milestone (and a follow-up issue).
 9. **Docs.** No journal entry (decisions and verification go in the PR body). Update CLAUDE.md or
    the guides in `Development~/docs/agents/` only when phase status, architecture or conventions
-   change and you are not in a turbohttp-waves lane (lanes leave them alone).
+   change and you are not in a lanewright lane (lanes leave them alone).
 10. **Deliver.**
     - Audit the final diff (`git diff origin/main...`): only in-scope files; no debug code; every
       acceptance checkbox maps to a hunk or a test.

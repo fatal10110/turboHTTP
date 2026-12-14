@@ -2,19 +2,19 @@
 name: turbohttp-pr-review-comments
 description: >
   Address review comments on an open fatal10110/turboHTTP pull request (human reviewer, the
-  turbohttp-waves review agent, or an automated reviewer): fetch every unresolved inline thread
+  lanewright review agent, or an automated reviewer): fetch every unresolved inline thread
   and top-level review body, verify each claim against the code, the RFC and the phase docs before
   touching anything, fix only confirmed in-scope findings with regression tests, reply with
   evidence to the rest, file follow-ups for valid out-of-scope items, and resolve threads. Use when
-  the user says "address the review on PR N", "fix the comments", or when a turbohttp-waves
+  the user says "address the review on PR N", "fix the comments", or when a lanewright
   implementation prompt hands over a review round. Do not use to produce a review
   (turbohttp-pr-review).
 ---
 
 # turboHTTP review-comment handling
 
-Verify first, fix second. A reviewer's prose is a claim, not a fact. A turbohttp-waves prompt
-overrides this file on test scope, worktrees and GitHub tooling (a waves review round arrives as a
+Verify first, fix second. A reviewer's prose is a claim, not a fact. A lanewright prompt
+overrides this file on test scope, worktrees and GitHub tooling (a lane review round arrives as a
 review file plus the PR's threads).
 
 ## 0. What comments are ranked against

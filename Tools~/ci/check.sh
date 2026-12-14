@@ -72,9 +72,6 @@ if [ "$full" = 1 ]; then
   python3 "Tools~/unity/test_platform_matrix.py" -q || fail "Unity platform matrix tool test"
   python3 "Tools~/unity/test_summarize_heartbeats.py" -q || fail "device heartbeat stall summarizer test"
   python3 .github/issue-seed/create_issues.py --dry-run >/dev/null || fail "issue seed validation"
-  step "waves orchestration simulation"
-  if command -v node >/dev/null; then node .claude/skills/turbohttp-waves/waves_sim.mjs >/dev/null || fail "waves_sim"
-  else echo "skip: node not installed"; fi
 fi
 
 if [ "$status" = 0 ]; then echo "check.sh: OK"; else echo "check.sh: FAILED"; fi

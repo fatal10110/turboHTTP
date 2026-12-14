@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Search the cached fatal10110/turboHTTP issues without dumping the cache.
 
-The cache (<waves root>/.cache/github/issues.json, outside the repository) is built on
+The cache (<lanewright state>/.cache/github/issues.json, outside the repository) is built on
 first use and rebuilt with --sync. Matching issues are refreshed live before printing."""
 
 import argparse
@@ -13,10 +13,10 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import wave_mail  # noqa: E402
+import agent_env  # noqa: E402
 
-DEFAULT_CACHE = Path(os.environ.get("WAVES_ROOT", wave_mail.DEFAULT_ROOT)) / ".cache/github/issues.json"
-REPOSITORY = wave_mail.GH_REPO
+DEFAULT_CACHE = agent_env.cache_root() / "github/issues.json"
+REPOSITORY = agent_env.GH_REPO
 ISSUE_FIELDS = "number,title,state,body,comments,labels,milestone,url"
 
 

@@ -1,0 +1,53 @@
+{
+  "repo": "fatal10110/turboHTTP",
+  "root": ".",
+  "base": "main",
+  "branch": "wf/{slug}",
+  "requiredChecks": ["ci"],
+  "gates": ["ci", "threads"],
+  "toolsDir": "Tools~/agent-tools",
+  "skills": {
+    "dir": ".claude/skills",
+    "implement": "turbohttp-issue",
+    "review": "turbohttp-pr-review",
+    "fixComments": "turbohttp-pr-review-comments"
+  },
+  "models": {
+    "brief": "sonnet",
+    "merge": "haiku",
+    "coord": "haiku",
+    "deliver": "haiku",
+    "scout": "haiku",
+    "runner": "haiku"
+  },
+  "laneModels": [
+    {"when": {"labels": "^(docs|metadata|test-tagging)$"}, "implModel": "sonnet", "implEffort": "high"}
+  ],
+  "helpers": {
+    "cs-scout": {
+      "describe": "locate C# code in a given worktree (read-only): declarations, callers, implementations, asmdef membership; returns file:line with one line each.",
+      "role": "scout",
+      "task": "Locate the C# code the question asks about, in the worktree it names (read-only): rg -n -w with -g '*.cs' bounded to Runtime/, Tests/ or Editor/ (never Runtime/Transport/BouncyCastle/Lib), and python3 '{{tools}}/look.py' --root <worktree> cs:PATH:Type.Member for declarations. Report file:line locations with one line each on what is there; no file dumps."
+    },
+    "rfc-researcher": {
+      "describe": "one batched protocol or platform investigation (RFC 9110/9111/9112/9113/7541/6455/7692/8441/6265, TLS RFCs, Unity/IL2CPP platform docs) against the repo's phase docs and code. Put the whole question in one request.",
+      "agentType": "rfc-researcher",
+      "perLane": 1,
+      "task": "Investigate the protocol or platform question as one batched report. Sources, in order: the RFC/spec text (fetch https://www.rfc-editor.org/rfc/rfcNNNN.txt with WebFetch, or the official spec page), the repo's phase docs under <worktree>/Development~/docs/phases, Development~/docs/review-2026-10-full-library-review.md, and the code the question names. Cite RFC section numbers and quote at most one sentence per rule; cite file:line for code. Say MUST/SHOULD/MAY precisely and what the client must do on violation (connection vs stream error, close code, retry rule)."
+    }
+  },
+  "commitTrailer": "Co-Authored-By: Claude <noreply@anthropic.com>",
+  "prFooter": "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+  "text": {
+    "checks": "@prompts/checks.md",
+    "env": "@prompts/env.md",
+    "brief": "@prompts/brief.md",
+    "implement": "@prompts/implement.md",
+    "review": "@prompts/review.md",
+    "merge": "@prompts/merge.md",
+    "pr": "@prompts/pr.md",
+    "implOverrides": "- Where a skill names mcp__github__* tools, use the gh equivalents from the environment rules.\n- turbohttp-issue's \"full suite\" and journal steps do not apply: the TEST SCOPE block and the environment rules win.",
+    "reviewOverrides": "- Only [blocker]/[must-fix]/[should-fix]/non-optional [nit] items count as action required.",
+    "stopTools": "python3 '{{tools}}/look.py' prints \"### STOP\" for a stopping run (it asks `lw stopcheck`)."
+  }
+}

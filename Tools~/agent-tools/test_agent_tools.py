@@ -1,5 +1,5 @@
-"""Tests for the token-saving lane tools: wave_mail worktree/pr-state/ci-wait/stop
-signalling, look.py (C# lookups) and issue_slice.py. GitHub is replaced by a fake gh script."""
+"""Tests for the token-saving lane tools: agent_env's stop signalling (through `lw stopcheck`),
+look.py (C# lookups) and issue_slice.py. GitHub is replaced by a fake gh script."""
 import json
 import os
 import shutil
@@ -11,7 +11,6 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-MB = HERE / "wave_mail.py"
 LOOK = HERE / "look.py"
 SLICE = HERE / "issue_slice.py"
 
@@ -30,14 +29,13 @@ FAKE_GH = textwrap.dedent('''\
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()).resolve()
-        self.waves = self.tmp / "wt" / ".waves"
-        self.waves.mkdir(parents=True)
+        self.state = self.tmp / "wt" / ".lanewright"
+        self.state.mkdir(parents=True)
         gh = self.tmp / "gh"
         gh.write_text(FAKE_GH)
         gh.chmod(0o755)
         self.gh_data = self.tmp / "gh.json"
-        self.env = dict(os.environ, WAVES_ROOT=str(self.waves), WAVES_GH=str(gh), FAKE_GH_DATA=str(self.gh_data),
-                        WAVES_POLL="0.05", WAVES_CI_POLL="0.05")
+        self.env = dict(os.environ, LW_STATE=str(self.state), AGENT_TOOLS_GH=str(gh), FAKE_GH_DATA=str(self.gh_data))
 
     def tearDown(self):
         shutil.rmtree(self.tmp)
@@ -51,109 +49,56 @@ class Base(unittest.TestCase):
             self.fail(f"{script.name} {args}: rc={r.returncode} {r.stderr}")
         return r
 
-    def mb(self, *args, check=True):
-        r = self.run_py(MB, *args, check=check)
-        return json.loads(r.stdout) if r.stdout.strip() else None
+
+FAKE_LW = textwrap.dedent('''\
+    import sys
+    # lw --state S stopcheck PATH...: the banner and exit 3 for a path inside a stopping worktree.
+    paths = sys.argv[4:]
+    if any(p == "/stopping" or p.startswith("/stopping/") for p in paths):
+        print("### STOP: run r1 is stopping. Update your worklog, push nothing more, and return status stopped.")
+        sys.exit(3)
+''')
 
 
-class WaveMailTools(Base):
-    def test_set_takes_several_pairs(self):
-        st = self.mb("state", "--run", "r", "--lane", "a", "--set", "round=4", "stage=merge")
-        self.assertEqual((st["round"], st["stage"]), (4, "merge"))
+class StopBanner(Base):
+    """agent_env.stop_banner asks the lw CLI the resolved profile names; with none it says nothing."""
 
-    def test_every_output_of_a_stopping_run_says_stop(self):
-        self.mb("state", "--run", "r", "--lane", "a", "--set", "stage=impl")
-        self.assertNotIn("stop", self.mb("state", "--run", "r", "--lane", "a"))
-        self.mb("stop", "--run", "r")
-        self.assertTrue(self.mb("state", "--run", "r", "--lane", "a")["stop"])
+    def setUp(self):
+        super().setUp()
+        sys.path.insert(0, str(HERE))
+        import agent_env
+        self.agent_env = agent_env
+        self._state = os.environ.get("LW_STATE")
+        os.environ["LW_STATE"] = str(self.state)
 
-    def test_stop_banner_names_lane_worktrees_only(self):
-        wt = self.tmp / "wt" / "wf-a"
-        (wt / "x").mkdir(parents=True)
-        self.mb("state", "--run", "r", "--lane", "a", "--set", f"worktree={wt}")
-        self.assertEqual(self.run_py(MB, "stopcheck", wt / "x").returncode, 0)
-        self.mb("stop", "--run", "r")
-        r = self.run_py(MB, "stopcheck", wt / "x", check=False)
-        self.assertEqual(r.returncode, 3)
-        self.assertIn("### STOP", r.stdout)
-        self.assertEqual(self.run_py(MB, "stopcheck", self.tmp, check=False).returncode, 0)
-        review = self.tmp / "wt" / "review-a"
-        review.mkdir()
-        self.assertEqual(self.run_py(MB, "stopcheck", review, check=False).returncode, 3)
+    def tearDown(self):
+        if self._state is None:
+            os.environ.pop("LW_STATE", None)
+        else:
+            os.environ["LW_STATE"] = self._state
+        super().tearDown()
 
-    def test_worktree_creates_reuses_and_removes(self):
-        origin = self.tmp / "origin.git"
-        go = self.tmp / "go"
-        git = lambda *a, cwd=None: subprocess.run(["git", *map(str, a)], cwd=cwd, check=True, capture_output=True)
-        git("init", "-q", "--bare", "-b", "main", origin)
-        git("clone", "-q", origin, go)
-        git("-C", go, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init")
-        git("-C", go, "push", "-q", "origin", "main")
-        self.env["WAVES_REPO"] = str(go)
-        r = self.mb("worktree", "--run", "r", "--lane", "a")
-        self.assertTrue(r["created"])
-        self.assertEqual(r["worktree"], str(self.tmp / "wt" / "wf-a"))
-        st = self.mb("state", "--run", "r", "--lane", "a")
-        self.assertEqual((st["stage"], st["branch"]), ("impl", "wf/a"))
-        self.mb("state", "--run", "r", "--lane", "a", "--set", "stage=review")
-        r = self.mb("worktree", "--run", "r", "--lane", "a")
-        self.assertFalse(r["created"])
-        self.assertEqual(self.mb("state", "--run", "r", "--lane", "a")["stage"], "review", "reuse keeps the stage")
-        wt = Path(r["worktree"])
-        git("-C", wt, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "work")
-        git("-C", wt, "push", "-q", "origin", "wf/a")
-        rv = self.mb("worktree", "--run", "r", "--lane", "a", "--review")
-        self.assertEqual(rv["head"], self.mb("worktree", "--run", "r", "--lane", "a")["head"])
-        self.assertEqual(rv["ahead_of_main"], 1)
-        self.mb("worktree", "--run", "r", "--lane", "a", "--remove")
-        self.assertFalse(wt.exists())
+    def test_no_profile_no_banner(self):
+        self.assertEqual(self.agent_env.stop_banner(["/stopping"]), "")
 
-    def test_drain_refuses_only_new_lanes(self):
-        origin = self.tmp / "origin.git"
-        go = self.tmp / "go"
-        git = lambda *a: subprocess.run(["git", *map(str, a)], check=True, capture_output=True)
-        git("init", "-q", "--bare", "-b", "main", origin)
-        git("clone", "-q", origin, go)
-        git("-C", go, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init")
-        git("-C", go, "push", "-q", "origin", "main")
-        self.env["WAVES_REPO"] = str(go)
-        self.assertTrue(self.mb("worktree", "--run", "r", "--lane", "a")["created"])
-        self.mb("stop", "--run", "r", "--drain")
-        self.assertFalse(self.mb("worktree", "--run", "r", "--lane", "a")["created"], "a lane under way keeps working")
-        r = self.mb("worktree", "--run", "r", "--lane", "b")
-        self.assertTrue(r["stop"] and r["drain"])
-        self.assertFalse((self.tmp / "wt" / "wf-b").exists())
-        self.assertNotIn("stop", self.mb("state", "--run", "r", "--lane", "a"), "draining is not a stop for running lanes")
+    def test_banner_only_for_a_stopping_worktree(self):
+        cli = self.tmp / "lw.py"
+        cli.write_text(FAKE_LW)
+        node = self.tmp / "node"
+        node.write_text("#!/bin/sh\nexec %s \"$@\"\n" % sys.executable)
+        node.chmod(0o755)
+        (self.state / "profile.json").write_text(json.dumps({"cli": str(cli)}))
+        old_path = os.environ["PATH"]
+        os.environ["PATH"] = f"{self.tmp}{os.pathsep}{old_path}"
+        try:
+            self.assertTrue(self.agent_env.stop_banner(["/stopping/x"]).startswith("### STOP: run r1"))
+            self.assertEqual(self.agent_env.stop_banner(["/elsewhere"]), "")
+            self.assertEqual(self.agent_env.stop_banner([]), "")
+        finally:
+            os.environ["PATH"] = old_path
 
-    def test_pr_state_is_compact(self):
-        self.gh({"api repos/fatal10110/turboHTTP/pulls/7": {"state": "open", "merged": False, "draft": False,
-                 "head": {"sha": "h1", "ref": "wf/a"}, "base": {"ref": "main"}, "mergeable_state": "behind"},
-                 "api repos/fatal10110/turboHTTP/compare/main...h1": {"behind_by": 3}})
-        self.assertEqual(self.mb("pr-state", "--pr", "7"), {"pr": 7, "state": "open", "merged": False, "merge_sha": "", "draft": False,
-                         "head": "h1", "branch": "wf/a", "mergeable_state": "behind", "behind_by": 3})
-
-    def runs(self, *rows):
-        return {"api repos/fatal10110/turboHTTP/commits/h1/check-runs": {"check_runs": [
-            {"id": i, "name": n, "status": s, "conclusion": c, "details_url": f"https://x/actions/runs/9/job/{i}"}
-            for i, (n, s, c) in enumerate(rows, 1)]}}
-
-    def test_ci_wait_success_needs_the_required_checks(self):
-        self.gh(self.runs(("CodeQL", "completed", "success")))
-        r = self.mb("ci-wait", "--run", "r", "--head", "h1", "--wait", "0.2")
-        self.assertEqual((r["state"], r["missing"]), ("pending", ["ci"]))
-        self.gh(self.runs(("lint", "completed", "success"), ("unity (EditMode)", "completed", "success"), ("ci", "completed", "success")))
-        self.assertEqual(self.mb("ci-wait", "--run", "r", "--head", "h1", "--wait", "1")["state"], "success")
-
-    def test_ci_wait_reports_failures_once_all_finished(self):
-        self.gh(self.runs(("ci", "in_progress", None), ("lint", "completed", "success"),
-                          ("unity (EditMode)", "completed", "failure"), ("unity (PlayMode)", "in_progress", None)))
-        self.assertEqual(self.mb("ci-wait", "--run", "r", "--head", "h1", "--wait", "0.2")["state"], "pending")
-        self.gh(self.runs(("ci", "completed", "failure"), ("lint", "completed", "success"),
-                          ("unity (EditMode)", "completed", "failure"), ("unity (PlayMode)", "completed", "success")))
-        r = self.mb("ci-wait", "--run", "r", "--head", "h1", "--wait", "1")
-        self.assertEqual(r["state"], "failure")
-        self.assertEqual([f["name"] for f in r["failed"]], ["ci", "unity (EditMode)"])
-        self.assertEqual(r["failed"][1], {"name": "unity (EditMode)", "conclusion": "failure", "run_id": "9", "job_id": "3"})
+    def test_cache_root_follows_the_state_dir(self):
+        self.assertEqual(self.agent_env.cache_root(), self.state / ".cache")
 
 
 class LookTool(Base):

@@ -1,0 +1,55 @@
+# lanewright profile for TurboHTTP
+
+Multi-PR runs use the [lanewright](https://github.com/fatal10110/lanewright) plugin (this
+profile targets lanewright 0.6.5; it replaced the in-repo `turbohttp-waves` runner). The
+profile is `profile.json`; its prompt texts are in `prompts/`. `plan.example.json` is a
+waves-and-tracks plan in lanewright's format (its issue numbers are historical).
+
+```text
+/plugin marketplace add fatal10110/lanewright
+/plugin install lanewright@lanewright
+```
+
+Needs Node.js 22.13+ (the `lw` CLI) and an authenticated `gh`. Ask Claude to "plan" an epic or
+to "run the lanes"; the `lanewright:plan` and `lanewright:run` skills do the rest. Resolve the
+profile with `node <plugin>/cli/lw.mjs profile --write --file .lanewright/profile.json`. Run
+state is `<repo-parent>/turboHTTP-worktrees/.lanewright/<run>/`, lane worktrees are
+`turboHTTP-worktrees/wf-<slug>` on `wf/<slug>`. Single issues still go through `turbohttp-issue`,
+PR reviews through `turbohttp-pr-review`.
+
+Before launching: `'./Tools~/ci/check.sh'` is green on a clean `origin/main` worktree (fetch the
+Unity DLLs once with `'./Tools~/ci/fetch-unity-dlls.sh'`), main's CI is green (`gh run list -R
+fatal10110/turboHTTP -b main -L 3`; the ruleset requires the `ci` check), and the project's
+settings allow `Bash(gh api -X PUT repos/fatal10110/turboHTTP/pulls/*/merge *)`.
+
+## Planning rules
+
+- **Lane** = one PR. Combine issues that touch the same function or file for the same reason
+  (the HPACK encoder/decoder issues, the Http2Connection write-path issues). One reviewable
+  change per lane.
+- **hot** groups: lanes that share a hot file never run together. Use `http2-conn`
+  (Runtime/Transport/Http2/Http2Connection*.cs), `raw-socket-transport`
+  (Runtime/Transport/RawSocketTransport.cs), `http1-parser`, `tls`, `websocket`, `cache`,
+  `uhttpclient` (Runtime/Core/UHttpClient.cs), `asmdef` (any asmdef change) and `claude-md`
+  (lanes whose note lets them edit CLAUDE.md or the guides in Development~/docs/agents/).
+- Leave out (list under `exclusions`): issues that need an owner decision (license, package
+  metadata, distribution format, roadmap re-baseline), need device validation the agents cannot
+  do, belong to another session's uncommitted work, or are `[Tracking]` issues.
+- An audit-only lane (close already-fixed issues, file follow-ups) says so in `note`; it ends
+  `no_change`.
+- Labels that `laneModels` reads: `docs`, `metadata`, `test-tagging` put a lane on the cheaper
+  `sonnet` implementation model. Never label transport, TLS, HTTP/2, WebSocket or pooling lanes
+  with them.
+- Concurrency: the Workflow tool caps concurrent agents per workflow at `min(16, CPUs - 2)`; a
+  lane needs two. The local gate's shadow build is CPU-heavy: with more than about 4 lanes
+  building at once pass `slots: 4`.
+
+## After a run
+
+- Each "Closes" issue is closed, the milestone's `[Tracking]` issue checkboxes of merged lanes
+  are ticked, and no `wf-<slug>` worktree remains for a merged lane.
+- If phase status changed, update `Development~/docs/agents/project-status.md` in one follow-up
+  PR (lanes never edit it).
+- Run the full Unity suites in the host editor on the new `origin/main` (`testing.md`, "Periodic
+  host-editor runs"): PR CI skips Unity tests, so this is the first time a run's Unity tests run.
+  File or fix every failure before reporting the run done.

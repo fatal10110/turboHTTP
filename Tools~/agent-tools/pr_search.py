@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Search the cached fatal10110/turboHTTP closed-PR cache without dumping it.
 
-The cache (<waves root>/.cache/github/prs.json, outside the repository) is built on first
+The cache (<lanewright state>/.cache/github/prs.json, outside the repository) is built on first
 use and rebuilt with --sync.
 
 PRs are already closed, so their state never changes; the only field that may
@@ -19,10 +19,10 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import wave_mail  # noqa: E402
+import agent_env  # noqa: E402
 
-DEFAULT_CACHE = Path(os.environ.get("WAVES_ROOT", wave_mail.DEFAULT_ROOT)) / ".cache/github/prs.json"
-REPOSITORY = wave_mail.GH_REPO
+DEFAULT_CACHE = agent_env.cache_root() / "github/prs.json"
+REPOSITORY = agent_env.GH_REPO
 PR_FIELDS = "number,title,author,labels,body,mergedAt,additions,deletions,closingIssuesReferences,comments,reviews"
 REVIEW_RANK = {"none": 0, "bot-only": 1, "self": 2, "human": 3}
 

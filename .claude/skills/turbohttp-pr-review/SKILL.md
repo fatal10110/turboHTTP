@@ -6,7 +6,7 @@ description: >
   mobile safety, thread safety and the ARM64 memory model, pooling/ownership, module boundaries,
   and tests — apply both specialist rubrics and the turbohttp-perf-compat-review pass, submit every evidence-backed defect as an inline
   GitHub review comment, and end with an explicit bottom line saying whether anything must change
-  before merge. Use when the user says "review PR N" for turboHTTP, or when a turbohttp-waves
+  before merge. Use when the user says "review PR N" for turboHTTP, or when a lanewright
   review prompt names this skill. Do not use for answering comments on your own PR
   (turbohttp-pr-review-comments).
 ---
@@ -21,7 +21,7 @@ that says unambiguously whether any change is required — including when the on
 
 Protocol correctness, security, and IL2CPP/mobile safety lead the review, then: acceptance criteria
 met → should-this-exist design → correctness (concurrency, ownership, cancellation) → tests →
-reuse/style. A turbohttp-waves prompt overrides this file on test scope, worktrees and GitHub
+reuse/style. A lanewright prompt overrides this file on test scope, worktrees and GitHub
 tooling.
 
 ## 1. Gather
@@ -38,12 +38,14 @@ gh api repos/fatal10110/turboHTTP/pulls/<N>/comments --paginate      # existing 
   pass on what earlier reviews never questioned, then diff since the last reviewed head.
 - Code-scanning threads (CodeQL alerts posted by `github-advanced-security`) are not "raised" by
   anyone who will act on them: triage every unresolved one. A real defect becomes a finding of
-  yours; noise gets a one-line reason, is resolved and its alert dismissed. List them with
-  `python3 'Tools~/agent-tools/wave_mail.py' threads --pr <N> --head <sha> --wait 570` (re-run
-  while `code_scanning` is `pending` or `settling`); answer one with `resolve-thread --id <id>
-  --reply '<text>'`, adding one of `--dismiss 'false positive'`, `--dismiss "won't fix"` or
-  `--dismiss 'used in tests'` for an alert on lines the PR changes. Resolving threads and
-  dismissing alerts is the one exception to "do not modify anything on the PR" in section 7.
+  yours; noise gets a one-line reason, is resolved and its alert dismissed. List them with the
+  PR's review threads (`gh api graphql` `reviewThreads`, or `gh api repos/fatal10110/turboHTTP/pulls/<N>/comments`
+  where GraphQL is refused) once the head's CodeQL check run has finished; resolve one with
+  `resolveReviewThread` (or `gh api -X POST repos/fatal10110/turboHTTP/pulls/<N>/ccr/comments/<id>/resolve`)
+  and dismiss its alert with `gh api -X PATCH repos/fatal10110/turboHTTP/code-scanning/alerts/<n> -f state=dismissed
+  -f dismissed_reason='false positive'|"won't fix"|'used in tests' -f dismissed_comment='<reason>'`
+  for an alert on lines the PR changes. Resolving threads and dismissing alerts is the one
+  exception to "do not modify anything on the PR" in section 7.
 - Linked issues: every `Closes/Fixes/Resolves #X`, cross-checked with `closingIssuesReferences`.
   For each, `'Tools~/agent-tools/issue_slice.py' <X>` and copy its **Acceptance criteria** into
   your checklist before reading the diff. Read its entry in
