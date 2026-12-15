@@ -3,10 +3,29 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
+using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Unity.Mobile
 {
-    public sealed class BackgroundNetworkingInterceptor : IHttpInterceptor
+    /// <summary>
+    /// Holds a platform background-execution scope while each request runs and, when the platform
+    /// expires that scope, copies a replayable request into a bounded in-memory replay queue.
+    /// </summary>
+    /// <remarks>
+    /// <para>The library does not replay the queue by itself. A queued request fails with
+    /// <see cref="BackgroundRequestQueuedException"/> and raises <see cref="RequestQueued"/>; the app
+    /// drains the queue when it is back in the foreground: <see cref="TryDequeueReplayable"/> hands
+    /// over the oldest queued copy, the app sends it (for example with
+    /// <see cref="UHttpClient.SendBufferedAsync(UHttpRequest, CancellationToken)"/>), calls
+    /// <see cref="CompleteReplay"/> once the replay has a final outcome, and disposes the copy.</para>
+    /// <para>Every queued copy owns a detached copy of the request body. <see cref="Dispose"/>
+    /// disposes the copies still queued. A client disposes this interceptor only when
+    /// <see cref="UHttpClientOptions.DisposeInterceptors"/> is <see langword="true"/>; otherwise the
+    /// code that created it (or called
+    /// <see cref="MobileNetworkingOptionsExtensions.UseBackgroundNetworking"/>) disposes it after the
+    /// last client that uses it.</para>
+    /// </remarks>
+    public sealed class BackgroundNetworkingInterceptor : IHttpInterceptor, IDisposable
     {
         private readonly BackgroundNetworkingPolicy _policy;
         private readonly IBackgroundExecutionBridge _bridge;
@@ -14,7 +33,29 @@ namespace TurboHTTP.Unity.Mobile
         private int _replayed;
         private int _expired;
         private int _dropped;
+        private int _disposed;
 
+        /// <summary>
+        /// Raised after an expired request was copied into the replay queue, just before the request
+        /// fails with <see cref="BackgroundRequestQueuedException"/>.
+        /// </summary>
+        /// <remarks>
+        /// Raised on the thread that completed the request (usually a thread-pool thread, not the
+        /// Unity main thread); marshal to the main thread before touching Unity objects. An exception
+        /// thrown by a handler is logged without the request details and does not change the
+        /// request's outcome. Use it to schedule a drain with <see cref="TryDequeueReplayable"/>.
+        /// </remarks>
+        public event EventHandler<BackgroundRequestQueuedEventArgs> RequestQueued;
+
+        /// <summary>
+        /// Creates the interceptor.
+        /// </summary>
+        /// <param name="policy">Policy to apply; it is used as is, not copied.</param>
+        /// <param name="bridge">Platform bridge that provides background-execution scopes, or
+        /// <see langword="null"/> for none (requests then keep foreground semantics).</param>
+        /// <exception cref="ArgumentNullException"><paramref name="policy"/> is null.</exception>
+        /// <exception cref="ArgumentOutOfRangeException"><see cref="BackgroundNetworkingPolicy.MaxQueuedRequests"/>
+        /// is not positive.</exception>
         public BackgroundNetworkingInterceptor(
             BackgroundNetworkingPolicy policy,
             IBackgroundExecutionBridge bridge = null)
@@ -29,11 +70,20 @@ namespace TurboHTTP.Unity.Mobile
             _queue = new BoundedRequestQueue(_policy.MaxQueuedRequests);
         }
 
+        /// <summary>Number of requests currently in the replay queue.</summary>
         public int Queued => _queue.Count;
+
+        /// <summary>Number of <see cref="CompleteReplay"/> calls: replays the app reported as finished.</summary>
         public int Replayed => Volatile.Read(ref _replayed);
+
+        /// <summary>Number of requests the background expiry ended while queueing was allowed.</summary>
         public int Expired => Volatile.Read(ref _expired);
+
+        /// <summary>Number of expired requests that were not queued (not replayable, queue full, or
+        /// the interceptor disposed).</summary>
         public int Dropped => Volatile.Read(ref _dropped);
 
+        /// <inheritdoc />
         public DispatchFunc Wrap(DispatchFunc next)
         {
             if (next == null)
@@ -48,23 +98,91 @@ namespace TurboHTTP.Unity.Mobile
             };
         }
 
+        /// <summary>
+        /// Removes the oldest request from the replay queue and hands it to the caller.
+        /// </summary>
+        /// <remarks>
+        /// The caller owns the returned request: send it, call <see cref="CompleteReplay"/> once the
+        /// replay has a final outcome, and dispose it on every path. Dequeuing does not release the
+        /// request's deferred background work (the Android WorkManager job); <see cref="CompleteReplay"/>
+        /// does.
+        /// </remarks>
+        /// <param name="request">The dequeued request, or <see langword="null"/>.</param>
+        /// <returns><see langword="false"/> when the queue is empty or the interceptor is disposed.</returns>
         public bool TryDequeueReplayable(out UHttpRequest request)
         {
-            if (_queue.TryDequeue(out request))
-            {
-                Interlocked.Increment(ref _replayed);
-                if (_bridge is IDeferredBackgroundWorkBridge deferredBridge)
-                {
-                    var replayKey = GetReplayDedupeKey(request);
-                    if (!string.IsNullOrWhiteSpace(replayKey))
-                        deferredBridge.TryMarkReplayComplete(replayKey);
-                }
+            return _queue.TryDequeue(out request);
+        }
 
-                return true;
+        /// <summary>
+        /// Reports that the replay of a request returned by <see cref="TryDequeueReplayable"/> has a
+        /// final outcome (a response, or a failure the app will not retry). Counts it in
+        /// <see cref="Replayed"/> and, when the bridge implements
+        /// <see cref="IDeferredBackgroundWorkBridge"/>, releases its deferred background work through
+        /// <see cref="IDeferredBackgroundWorkBridge.TryMarkReplayComplete"/>.
+        /// </summary>
+        /// <remarks>
+        /// Call it once per dequeued request, before disposing the request. Do not call it when the
+        /// replay itself failed with <see cref="BackgroundRequestQueuedException"/>: the request was
+        /// queued again and the new entry keeps the deferred work; still dispose the dequeued request.
+        /// Deferred work is keyed by the replay dedupe key, so queued requests that share a key share
+        /// one deferred job.
+        /// </remarks>
+        /// <param name="request">The dequeued request.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="request"/> is null.</exception>
+        public void CompleteReplay(UHttpRequest request)
+        {
+            if (request == null)
+                throw new ArgumentNullException(nameof(request));
+
+            if (_bridge is IDeferredBackgroundWorkBridge deferredBridge)
+            {
+                var replayKey = GetReplayDedupeKey(request);
+                if (!string.IsNullOrWhiteSpace(replayKey))
+                    deferredBridge.TryMarkReplayComplete(replayKey);
             }
 
-            request = null;
-            return false;
+            Interlocked.Increment(ref _replayed);
+        }
+
+        /// <summary>
+        /// Disposes every request still in the replay queue and releases their deferred background
+        /// work. Afterwards nothing is queued: an expired request fails as an unqueued expiry. Requests
+        /// already dequeued stay with their caller. Calling it more than once is a no-op.
+        /// </summary>
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+
+            var discarded = _queue.Close();
+            var deferredBridge = _bridge as IDeferredBackgroundWorkBridge;
+            for (int i = 0; i < discarded.Length; i++)
+            {
+                var request = discarded[i];
+                if (deferredBridge != null)
+                {
+                    try
+                    {
+                        var replayKey = GetReplayDedupeKey(request);
+                        if (!string.IsNullOrWhiteSpace(replayKey))
+                            deferredBridge.TryMarkReplayComplete(replayKey);
+                    }
+                    catch (Exception ex)
+                    {
+                        TurboDiagnostics.Log("[TurboHTTP] Background replay: releasing deferred work failed", ex);
+                    }
+                }
+
+                try
+                {
+                    request.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    TurboDiagnostics.Log("[TurboHTTP] Background replay: disposing a queued request failed", ex);
+                }
+            }
         }
 
         private async Task InvokeWithBackgroundPolicyAsync(
@@ -114,8 +232,11 @@ namespace TurboHTTP.Unity.Mobile
                     throw CreateExpiredNotQueuedException(ex);
                 }
 
-                if (!_queue.TryEnqueue(request.Clone()))
+                // The queue owns the clone once it is enqueued; a refused clone is disposed here.
+                var clone = request.Clone();
+                if (!_queue.TryEnqueue(clone))
                 {
+                    clone.Dispose();
                     Interlocked.Increment(ref _dropped);
                     throw CreateExpiredNotQueuedException(ex);
                 }
@@ -127,6 +248,8 @@ namespace TurboHTTP.Unity.Mobile
                 {
                     context.RecordEvent("mobile.bg.deferred.enqueued");
                 }
+
+                RaiseRequestQueued(replayKey, scope?.ScopeId);
 
                 throw new BackgroundRequestQueuedException(
                     replayKey,
@@ -141,6 +264,23 @@ namespace TurboHTTP.Unity.Mobile
                     context.RecordEvent("mobile.bg.release");
                     await scope.DisposeAsync().ConfigureAwait(false);
                 }
+            }
+        }
+
+        private void RaiseRequestQueued(string replayKey, string scopeId)
+        {
+            var handler = RequestQueued;
+            if (handler == null)
+                return;
+
+            try
+            {
+                handler(this, new BackgroundRequestQueuedEventArgs(replayKey, scopeId));
+            }
+            catch (Exception ex)
+            {
+                // The replay key may carry the request URI (query secrets): it is not logged.
+                TurboDiagnostics.Log("[TurboHTTP] Background replay: a RequestQueued handler threw", ex);
             }
         }
 
@@ -247,6 +387,7 @@ namespace TurboHTTP.Unity.Mobile
             private readonly int _capacity;
             private readonly object _gate = new object();
             private readonly Queue<UHttpRequest> _inner = new Queue<UHttpRequest>();
+            private bool _closed;
 
             internal BoundedRequestQueue(int capacity)
             {
@@ -270,7 +411,7 @@ namespace TurboHTTP.Unity.Mobile
             {
                 lock (_gate)
                 {
-                    if (_inner.Count >= _capacity)
+                    if (_closed || _inner.Count >= _capacity)
                         return false;
 
                     _inner.Enqueue(request);
@@ -290,6 +431,18 @@ namespace TurboHTTP.Unity.Mobile
 
                     request = _inner.Dequeue();
                     return true;
+                }
+            }
+
+            // Refuses every later enqueue and hands the queued requests to the caller, who disposes them.
+            internal UHttpRequest[] Close()
+            {
+                lock (_gate)
+                {
+                    _closed = true;
+                    var drained = _inner.ToArray();
+                    _inner.Clear();
+                    return drained;
                 }
             }
         }
