@@ -2,7 +2,6 @@ using System;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
-using System.Security.Authentication;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -18,7 +17,7 @@ namespace TurboHTTP.Tests.Transport.Tls
     /// #164: a fatal alert received from the server during the BouncyCastle handshake is
     /// classified by its AlertDescription (RFC 8446 section 6.2, RFC 5246 section 7.2.2):
     /// certificate/negotiation/protocol verdicts are non-retryable TLS errors; internal_error
-    /// stays a retryable network error.
+    /// stays a retryable network error. Only a certificate alert is a CertificateError (#906).
     /// </summary>
     [TestFixture]
     public class BouncyCastleFatalAlertTests
@@ -55,19 +54,21 @@ namespace TurboHTTP.Tests.Transport.Tls
                 .ConfigureAwait(false);
         }
 
-        [TestCase(HandshakeFailure, "handshake_failure")]
-        [TestCase(ProtocolVersion, "protocol_version")]
-        [TestCase(BadCertificate, "bad_certificate")]
-        public void ReceivedNonTransientAlert_ThrowsAuthenticationException(int description, string name)
+        [TestCase(HandshakeFailure, "handshake_failure", TlsFailureCategory.Negotiation)]
+        [TestCase(ProtocolVersion, "protocol_version", TlsFailureCategory.Negotiation)]
+        [TestCase(BadCertificate, "bad_certificate", TlsFailureCategory.Certificate)]
+        public void ReceivedNonTransientAlert_ThrowsTlsHandshakeException(
+            int description, string name, TlsFailureCategory category)
         {
             var provider = BouncyCastleLoopbackServer.GetProviderOrFail();
             using var server = StartAlertServer((byte)description);
 
-            var ex = AssertAsync.ThrowsAsync<AuthenticationException>(
+            var ex = AssertAsync.ThrowsAsync<TlsHandshakeException>(
                 async () => await HandshakeAsync(provider, server.Port));
 
             StringAssert.Contains(name + "(" + description + ")", ex.Message);
             StringAssert.Contains("received from the server", ex.Message);
+            Assert.AreEqual(category, ex.Category);
         }
 
         [Test]
@@ -90,8 +91,8 @@ namespace TurboHTTP.Tests.Transport.Tls
             StringAssert.Contains("internal_error(80)", failure?.Message);
         }
 
-        [TestCase(HandshakeFailure, UHttpErrorType.CertificateError, 1)]
-        [TestCase(ProtocolVersion, UHttpErrorType.CertificateError, 1)]
+        [TestCase(HandshakeFailure, UHttpErrorType.Unknown, 1)]
+        [TestCase(ProtocolVersion, UHttpErrorType.Unknown, 1)]
         [TestCase(BadCertificate, UHttpErrorType.CertificateError, 1)]
         [TestCase(InternalError, UHttpErrorType.NetworkError, 3)]
         public void RetryInterceptor_RetriesOnlyTransientAlerts(

@@ -696,75 +696,72 @@ namespace TurboHTTP.Transport.Http1
         }
 
         /// <summary>
-        /// Parses one response header field line (RFC 9112 Section 5). Unlike the lenient trailer
-        /// path, malformed lines are rejected: obs-fold or a whitespace-led line (Section 5.2,
-        /// Section 2.2), whitespace between name and colon (Section 5.1), a missing colon, or a
-        /// field name that is not a token (RFC 9110 Section 5.1). Messages never echo the line.
+        /// Parses one response header field line (RFC 9112 Section 5) and rejects it unless
+        /// <see cref="ResponseFieldValidator"/> accepts it. A header field is never dropped.
         /// </summary>
         private static void ParseResponseHeaderLine(string line, out string name, out string value)
         {
+            ParseFieldLine(line, ResponseFieldSection.Header, out name, out value);
+            if (ResponseFieldValidator.Validate(name, value, ResponseFieldProtocol.Http11,
+                    ResponseFieldSection.Header, out var reason) != ResponseFieldVerdict.Accept)
+            {
+                throw Http11ResponseException.Malformed("Response header " + reason);
+            }
+        }
+
+        /// <summary>
+        /// Splits one header or trailer field line; both sections share the field-line grammar
+        /// (RFC 9112 Sections 5 and 7.1.2), so both reject the same framing faults: obs-fold or a
+        /// whitespace-led line (Section 5.2, Section 2.2), a missing colon, an empty name, and
+        /// whitespace between name and colon (Section 5.1). The value has its OWS removed.
+        /// Name and value rules are <see cref="ResponseFieldValidator"/>'s. Messages never echo
+        /// the line.
+        /// </summary>
+        private static void ParseFieldLine(string line, ResponseFieldSection section, out string name, out string value)
+        {
+            string kind = section == ResponseFieldSection.Trailer ? "trailer" : "header";
             var lineSpan = line.AsSpan();
-            if (lineSpan[0] == ' ' || lineSpan[0] == '\t')
-                throw Http11ResponseException.Malformed("Obsolete line folding (obs-fold) in response headers is not supported");
+            if (lineSpan.Length > 0 && (lineSpan[0] == ' ' || lineSpan[0] == '\t'))
+                throw Http11ResponseException.Malformed($"Obsolete line folding (obs-fold) in response {kind}s is not supported");
 
             int colonIndex = lineSpan.IndexOf(':');
             if (colonIndex < 0)
-                throw Http11ResponseException.Malformed("Response header line has no ':' separator");
+                throw Http11ResponseException.Malformed($"Response {kind} line has no ':' separator");
             if (colonIndex == 0)
-                throw Http11ResponseException.Malformed("Response header field name is empty");
+                throw Http11ResponseException.Malformed($"Response {kind} field name is empty");
 
             var nameSpan = lineSpan.Slice(0, colonIndex);
             char last = nameSpan[nameSpan.Length - 1];
             if (last == ' ' || last == '\t')
-                throw Http11ResponseException.Malformed("Whitespace between response header field name and colon");
-
-            for (int i = 0; i < nameSpan.Length; i++)
-            {
-                if (!EncodingHelper.IsRfc9110TChar(nameSpan[i]))
-                    throw Http11ResponseException.Malformed("Response header field name is not a valid token");
-            }
-
-            var valueSpan = HttpFieldSyntax.TrimOws(lineSpan.Slice(colonIndex + 1));
-            ValidateFieldValue(valueSpan, "header");
+                throw Http11ResponseException.Malformed($"Whitespace between response {kind} field name and colon");
 
             name = nameSpan.ToString();
-            value = valueSpan.ToString();
-        }
-
-        private static bool TryParseHeaderLine(string line, out string name, out string value)
-        {
-            var lineSpan = line.AsSpan();
-            int colonIndex = lineSpan.IndexOf(':');
-            if (colonIndex <= 0)
-            {
-                name = null;
-                value = null;
-                return false;
-            }
-
-            name = HttpFieldSyntax.TrimOws(lineSpan.Slice(0, colonIndex)).ToString();
             value = HttpFieldSyntax.TrimOws(lineSpan.Slice(colonIndex + 1)).ToString();
-            return true;
         }
 
+        /// <summary>
+        /// Parses one trailer field line into <paramref name="trailers"/>. A malformed line throws
+        /// <see cref="Http11FailureKind.MalformedResponse"/> exactly as in the header section; a
+        /// well-formed prohibited trailer is dropped (<see cref="ResponseFieldValidator"/>).
+        /// Returns true when the field was kept.
+        /// </summary>
         internal static bool AddResponseTrailer(HttpHeaders trailers, string line)
         {
             if (trailers == null)
                 throw new ArgumentNullException(nameof(trailers));
 
-            if (!TryParseHeaderLine(line, out var name, out var value))
-                return false;
-
-            if (!IsValidHeaderFieldName(name))
-                return false;
-
-            ValidateFieldValue(value.AsSpan(), "trailer");
-
-            if (TrailerFieldValidator.IsProhibitedResponseTrailer(name))
-                return false;
-
-            trailers.Add(name, value);
-            return true;
+            ParseFieldLine(line, ResponseFieldSection.Trailer, out var name, out var value);
+            switch (ResponseFieldValidator.Validate(name, value, ResponseFieldProtocol.Http11,
+                        ResponseFieldSection.Trailer, out var reason))
+            {
+                case ResponseFieldVerdict.Accept:
+                    trailers.Add(name, value);
+                    return true;
+                case ResponseFieldVerdict.Drop:
+                    return false;
+                default:
+                    throw Http11ResponseException.Malformed("Response trailer " + reason);
+            }
         }
 
         internal static long ParseChunkSizeLine(string sizeLine)
@@ -927,48 +924,14 @@ namespace TurboHTTP.Transport.Http1
                     throw Http11ResponseException.Malformed("Response trailers exceed maximum size");
 
                 trailers ??= new HttpHeaders();
-                // Invalid names and prohibited trailers are skipped for wire compatibility with
-                // permissive servers/proxies; malformed framing and control characters in a
-                // value still throw (ValidateFieldValue).
+                // ResponseFieldValidator: a malformed line throws as in the header section; a
+                // well-formed prohibited trailer is dropped.
                 AddResponseTrailer(trailers, line);
             }
 
             return trailers == null || trailers.Count == 0
                 ? HttpHeaders.Empty
                 : trailers;
-        }
-
-        /// <summary>
-        /// The one rule for received header and trailer field values (#652): a value holding NUL,
-        /// CR, LF, another C0 control (HTAB excepted) or DEL rejects the whole message with a
-        /// <see cref="Http11FailureKind.MalformedResponse"/> failure, which the transport maps to a network error. RFC 9110
-        /// Section 5.5 lets a recipient either reject or replace CR/LF/NUL with SP; rejecting is
-        /// the conservative choice and also covers the other controls the grammar excludes. The
-        /// message names the character code, never the value.
-        /// </summary>
-        private static void ValidateFieldValue(ReadOnlySpan<char> value, string section)
-        {
-            int invalid = HttpFieldSyntax.IndexOfInvalidFieldValueChar(value);
-            if (invalid >= 0)
-            {
-                throw Http11ResponseException.Malformed(
-                    $"Response {section} field value contains control character 0x{(int)value[invalid]:X2}");
-            }
-        }
-
-        private static bool IsValidHeaderFieldName(string name)
-        {
-            if (string.IsNullOrWhiteSpace(name))
-                return false;
-
-            var nameSpan = name.AsSpan();
-            for (int i = 0; i < nameSpan.Length; i++)
-            {
-                if (!EncodingHelper.IsRfc9110TChar(nameSpan[i]))
-                    return false;
-            }
-
-            return true;
         }
 
         private static async Task<(ReadOnlyMemory<byte> Body, bool BodyFromPool)> ReadFixedBodyAsync(

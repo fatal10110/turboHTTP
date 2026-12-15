@@ -5,7 +5,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
-using System.Security.Authentication;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -887,7 +886,7 @@ namespace TurboHTTP.Tests.Transport
                     }
 
                     var provider = TlsProviderSelector.GetProvider(TlsBackend.SslStream);
-                    var exThrown = AssertAsync.ThrowsAsync<AuthenticationException>(async () =>
+                    var exThrown = AssertAsync.ThrowsAsync<TlsHandshakeException>(async () =>
                     {
                         await provider.WrapAsync(stream, "tls-v1-0.badssl.com", new[] { "http/1.1" }, cts.Token);
                     });

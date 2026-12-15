@@ -851,12 +851,13 @@ namespace TurboHTTP.Transport.Tcp
                 {
                     var tlsProvider = _tlsProviderResolver != null
                         ? _tlsProviderResolver(_tlsBackend)
-                        : TlsProviderSelector.GetProvider(_tlsBackend);
+                        : TlsProviderSelector.ResolveProvider(_tlsBackend);
                     var tlsResult = await tlsProvider.WrapAsync(
                         stream, host, AlpnProtocols.H2AndHttp11, ct).ConfigureAwait(false);
 
-                    // Only mark SslStream as viable when it was actually used.
-                    if (_tlsBackend == TlsBackend.Auto && tlsResult.ProviderName == "SslStream")
+                    // Only mark SslStream as viable when it was actually used: identity by property,
+                    // never by ProviderName (#933).
+                    if (_tlsBackend == TlsBackend.Auto && TlsProviderSelector.IsSslStreamProvider(tlsProvider))
                         TlsProviderSelector.MarkSslStreamViable();
 
                     stream = tlsResult.SecureStream;
@@ -871,7 +872,10 @@ namespace TurboHTTP.Transport.Tcp
                     if (_tlsBackend == TlsBackend.Auto && TlsProviderSelector.IsPlatformTlsException(ex))
                         TlsProviderSelector.MarkSslStreamBroken(ex);
 
-                    stream.Dispose(); // Cascades to NetworkStream -> Socket
+                    // ITlsProvider ownership rule (#933): the provider already disposed the stream on
+                    // failure; this covers a resolver failure (no provider got it) and a provider that
+                    // predates the rule. Idempotent. Cascades to NetworkStream -> Socket.
+                    stream.Dispose();
                     throw;
                 }
             }

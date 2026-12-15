@@ -11,13 +11,15 @@ namespace TurboHTTP.Transport.Tls
     /// </summary>
     public static class TlsProviderSelector
     {
-        // The BouncyCastle provider, registered by the TurboHTTP.Transport.BouncyCastle assembly at
-        // startup (BouncyCastleModuleRegistration, #196). No by-name type lookup: that assembly
-        // compiles only when the project defines TURBOHTTP_BOUNCYCASTLE, and a lookup by string is
-        // invisible to UnityLinker (#186). Written with Interlocked.Exchange, read with
-        // Volatile.Read: registration runs on the main thread, reads on connection threads
-        // (ARM64 / 32-bit IL2CPP memory model).
-        private static ITlsProvider _bouncyCastleProvider;
+        // Provider registry keyed by backend (#933), indexed by the TlsBackend value; the Auto slot
+        // stays empty (Auto is a selection policy, not a provider). The BouncyCastle provider is
+        // registered by the TurboHTTP.Transport.BouncyCastle assembly at startup
+        // (BouncyCastleModuleRegistration, #196). No by-name type lookup: that assembly compiles
+        // only when the project defines TURBOHTTP_BOUNCYCASTLE, and a lookup by string is invisible
+        // to UnityLinker (#186). An empty SslStream slot means the built-in SslStreamTlsProvider.
+        // Elements are written with Interlocked.Exchange and read with Volatile.Read: registration
+        // runs on the main thread, reads on connection threads (ARM64 / 32-bit IL2CPP memory model).
+        private static readonly ITlsProvider[] s_registered = new ITlsProvider[(int)TlsBackend.BouncyCastle + 1];
 
         internal const string BouncyCastleDefine = "TURBOHTTP_BOUNCYCASTLE";
 
@@ -70,7 +72,7 @@ namespace TurboHTTP.Transport.Tls
 
         private static ITlsProvider GetSslStreamProvider()
         {
-            return SslStreamTlsProvider.Instance;
+            return Volatile.Read(ref s_registered[(int)TlsBackend.SslStream]) ?? SslStreamTlsProvider.Instance;
         }
 
         /// <summary>
@@ -80,12 +82,12 @@ namespace TurboHTTP.Transport.Tls
         /// </summary>
         public static bool IsBouncyCastleAvailable()
         {
-            return Volatile.Read(ref _bouncyCastleProvider) != null;
+            return Volatile.Read(ref s_registered[(int)TlsBackend.BouncyCastle]) != null;
         }
 
         private static ITlsProvider GetBouncyCastleProvider()
         {
-            var provider = Volatile.Read(ref _bouncyCastleProvider);
+            var provider = Volatile.Read(ref s_registered[(int)TlsBackend.BouncyCastle]);
             if (provider == null)
             {
                 throw new InvalidOperationException(
@@ -99,29 +101,84 @@ namespace TurboHTTP.Transport.Tls
         }
 
         /// <summary>
-        /// Registers the BouncyCastle provider. Called by the TurboHTTP.Transport.BouncyCastle
-        /// assembly at startup; idempotent. It only makes <see cref="TlsBackend.BouncyCastle"/>
-        /// resolvable: <see cref="TlsBackend.Auto"/> never selects it.
+        /// Registers the provider for <paramref name="backend"/> (#933); idempotent. The
+        /// TurboHTTP.Transport.BouncyCastle assembly registers <see cref="TlsBackend.BouncyCastle"/>
+        /// at startup. Registering only makes the backend resolvable when it is selected:
+        /// <see cref="TlsBackend.Auto"/> never selects BouncyCastle. A provider registered for
+        /// <see cref="TlsBackend.SslStream"/> replaces the built-in one, also for Auto, so it must
+        /// validate certificates as strictly as the platform does.
         /// </summary>
-        internal static void RegisterBouncyCastleProvider(ITlsProvider provider)
+        /// <exception cref="ArgumentNullException"><paramref name="provider"/> is null.</exception>
+        /// <exception cref="ArgumentException"><paramref name="backend"/> is Auto or not a defined backend.</exception>
+        internal static void Register(TlsBackend backend, ITlsProvider provider)
         {
             if (provider == null)
                 throw new ArgumentNullException(nameof(provider));
-
-            if (!ReferenceEquals(Interlocked.Exchange(ref _bouncyCastleProvider, provider), provider))
+            int slot = SlotOf(backend);
+            if (!ReferenceEquals(Interlocked.Exchange(ref s_registered[slot], provider), provider))
                 TlsPlatformCapabilities.Invalidate();
+        }
+
+        /// <summary>
+        /// Replaces the provider registered for <paramref name="backend"/> (null clears it) and
+        /// returns the previous one. Internal, for testing only.
+        /// </summary>
+        internal static ITlsProvider ExchangeProviderForTesting(TlsBackend backend, ITlsProvider provider)
+        {
+            var previous = Interlocked.Exchange(ref s_registered[SlotOf(backend)], provider);
+            TlsPlatformCapabilities.Invalidate();
+            return previous;
         }
 
         /// <summary>
         /// Replaces the registered BouncyCastle provider (null clears it) and returns the previous
         /// one. Internal, for testing only.
         /// </summary>
-        internal static ITlsProvider ExchangeBouncyCastleProviderForTesting(ITlsProvider provider)
+        internal static ITlsProvider ExchangeBouncyCastleProviderForTesting(ITlsProvider provider) =>
+            ExchangeProviderForTesting(TlsBackend.BouncyCastle, provider);
+
+        private static int SlotOf(TlsBackend backend)
         {
-            var previous = Interlocked.Exchange(ref _bouncyCastleProvider, provider);
-            TlsPlatformCapabilities.Invalidate();
-            return previous;
+            switch (backend)
+            {
+                case TlsBackend.SslStream:
+                case TlsBackend.BouncyCastle:
+                    return (int)backend;
+                default:
+                    throw new ArgumentException(
+                        "A provider is registered for a concrete backend, not " + backend + ".", nameof(backend));
+            }
         }
+
+        /// <summary>
+        /// <see cref="GetProvider"/> for a connection (#906): a backend that cannot be resolved
+        /// fails as a <see cref="TlsHandshakeException"/>, so the transport reports it without
+        /// switching on BCL types. A BouncyCastle selection without the module is
+        /// <see cref="TlsFailureCategory.Configuration"/>; Auto without a usable SslStream is
+        /// <see cref="TlsFailureCategory.PlatformCapability"/>. Auto never falls back to another provider.
+        /// </summary>
+        internal static ITlsProvider ResolveProvider(TlsBackend backend)
+        {
+            try
+            {
+                return GetProvider(backend);
+            }
+            catch (InvalidOperationException ex)
+            {
+                throw new TlsHandshakeException(TlsFailureCategory.Configuration, ex.Message, ex);
+            }
+            catch (PlatformNotSupportedException ex)
+            {
+                throw new TlsHandshakeException(TlsFailureCategory.PlatformCapability, ex.Message, ex);
+            }
+        }
+
+        /// <summary>
+        /// True only for the built-in SslStream provider (#933): identity by
+        /// <see cref="IBuiltInTlsProvider.Backend"/>, never by <see cref="ITlsProvider.ProviderName"/>.
+        /// </summary>
+        internal static bool IsSslStreamProvider(ITlsProvider provider) =>
+            provider is IBuiltInTlsProvider builtIn && builtIn.Backend == TlsBackend.SslStream;
 
         /// <summary>
         /// Returns true if a previous Auto-mode TLS handshake failed with a platform-level
@@ -175,6 +232,10 @@ namespace TurboHTTP.Transport.Tls
             if (ex == null)
                 return false;
 
+            // A provider that already classified the failure (#906) is the authority.
+            if (ex is TlsHandshakeException classified)
+                return classified.Category == TlsFailureCategory.PlatformCapability;
+
             ex = UnwrapPlatformException(ex);
 
             // NotSupportedException is a supertype of PlatformNotSupportedException; it is included
@@ -200,6 +261,9 @@ namespace TurboHTTP.Transport.Tls
                 return tie.InnerException;
             if (ex is AggregateException agg && agg.InnerExceptions.Count == 1)
                 return agg.InnerExceptions[0];
+            // The diagnostic label names the platform failure a provider classified (#906).
+            if (ex is TlsHandshakeException classified && classified.InnerException != null)
+                return classified.InnerException;
             return ex;
         }
 

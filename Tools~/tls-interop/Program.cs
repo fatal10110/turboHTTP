@@ -142,8 +142,9 @@ namespace TurboHTTP.Tools.TlsInterop
                 rows.Add((p + "/reject/ip-host-without-ip-san", () => ExpectCertificateErrorAsync(backend, "127.0.0.1", "ip-in-dns-san")));
                 rows.Add((p + "/reject/missing-intermediate", () => ExpectCertificateErrorAsync(backend, "localhost", "via-intermediate")));
                 rows.Add((p + "/reject/tld-wildcard@example.com", () => ExpectProviderRejectsAsync(backend, "example.com", "tld-wildcard")));
-                rows.Add((p + "/reject/tls1.1-server", () => ExpectCertificateErrorAsync(
-                    backend, "localhost", "valid", "-tls1_1", "-cipher", "DEFAULT:@SECLEVEL=0")));
+                // #906: a version below TLS 1.2 is a negotiation failure (non-retryable Unknown).
+                rows.Add((p + "/reject/tls1.1-server", () => ExpectErrorAsync(
+                    UHttpErrorType.Unknown, backend, "localhost", "valid", "-tls1_1", "-cipher", "DEFAULT:@SECLEVEL=0")));
             }
 
             return rows;
@@ -225,7 +226,11 @@ namespace TurboHTTP.Tools.TlsInterop
             return "HTTP " + status;
         }
 
-        private static async Task<string> ExpectCertificateErrorAsync(TlsBackend backend, string host, string leaf, params string[] extra)
+        private static Task<string> ExpectCertificateErrorAsync(TlsBackend backend, string host, string leaf, params string[] extra) =>
+            ExpectErrorAsync(UHttpErrorType.CertificateError, backend, host, leaf, extra);
+
+        private static async Task<string> ExpectErrorAsync(
+            UHttpErrorType expected, TlsBackend backend, string host, string leaf, params string[] extra)
         {
             // -naccept 1: a retry or a provider fallback on a second connection is refused, which surfaces
             // as a network error, not as the certificate error this row requires.
@@ -238,16 +243,17 @@ namespace TurboHTTP.Tools.TlsInterop
             }
             catch (UHttpException ex)
             {
-                Check(ex.HttpError.Type == UHttpErrorType.CertificateError, "error " + ex.HttpError.Type + ": " + ex.Message);
+                Check(ex.HttpError.Type == expected, "error " + ex.HttpError.Type + ": " + ex.Message);
+                Check(!ex.HttpError.IsRetryable(), "retryable: " + ex.Message);
                 server.WaitForExit();
-                return "CertificateError: " + FirstLine(ex.Message);
+                return expected + ": " + FirstLine(ex.Message);
             }
         }
 
         /// <summary>
         /// #248: without test anchors (production), BouncyCastle on Linux rejects even a valid chain with the
-        /// Linux-unsupported detail (driven through the provider: the alert detail is on the
-        /// <see cref="AuthenticationException"/> chain).
+        /// Linux-unsupported detail, which the provider puts in the message of its
+        /// <see cref="TlsHandshakeException"/> (#906).
         /// </summary>
         private static async Task<string> LinuxUnsupportedAsync()
         {
@@ -265,10 +271,11 @@ namespace TurboHTTP.Tools.TlsInterop
                     result.SecureStream.Dispose();
                     throw new InvalidOperationException("accepted a chain without a platform verifier");
                 }
-                catch (AuthenticationException ex)
+                catch (TlsHandshakeException ex)
                 {
-                    Check(ex.ToString().Contains(ServerCertificateVerifier.LinuxUnsupportedDetail, StringComparison.Ordinal),
-                        "no Linux-unsupported detail: " + FirstLine(ex.ToString()));
+                    Check(ex.Category == TlsFailureCategory.Certificate, "category " + ex.Category);
+                    Check(ex.Message.Contains(ServerCertificateVerifier.LinuxUnsupportedDetail, StringComparison.Ordinal),
+                        "no Linux-unsupported detail in the message: " + FirstLine(ex.ToString()));
                     server.WaitForExit();
                     return "AuthenticationException: Linux unsupported";
                 }

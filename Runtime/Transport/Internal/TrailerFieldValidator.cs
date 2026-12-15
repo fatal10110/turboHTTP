@@ -4,6 +4,10 @@ using System.Collections.Generic;
 
 namespace TurboHTTP.Transport.Internal
 {
+    /// <summary>
+    /// The trailer names TurboHTTP never sends (request side) and never keeps (response side,
+    /// through <see cref="ResponseFieldValidator"/>, which owns the received-field verdicts).
+    /// </summary>
     internal static class TrailerFieldValidator
     {
         internal static readonly HashSet<string> ProhibitedResponseTrailers =
@@ -49,11 +53,6 @@ namespace TurboHTTP.Transport.Internal
         // either path. Narrowing this set later should happen as an explicit transport decision.
         internal static readonly HashSet<string> ProhibitedRequestTrailers =
             new HashSet<string>(ProhibitedResponseTrailers, StringComparer.OrdinalIgnoreCase);
-
-        internal static bool IsProhibitedResponseTrailer(string name)
-        {
-            return ProhibitedResponseTrailers.Contains(name);
-        }
 
         internal static bool IsProhibitedRequestTrailer(string name)
         {

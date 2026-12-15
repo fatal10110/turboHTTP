@@ -42,7 +42,7 @@ namespace TurboHTTP.Tests.Transport.Tls
         [TestCase(SslProtocols.Tls11)]
         public void EnsureMinimumTlsVersion_RejectsBelowTls12(SslProtocols negotiated)
         {
-            Assert.Throws<AuthenticationException>(
+            Assert.Throws<TlsHandshakeException>(
                 () => SslStreamTlsProvider.EnsureMinimumTlsVersion(negotiated));
         }
 #pragma warning restore SYSLIB0039, CS0618
@@ -83,13 +83,17 @@ namespace TurboHTTP.Tests.Transport.Tls
         }
 
         [Test]
-        public void WrapAsync_SimulatedNoAlpn_H2Only_ThrowsPlatformNotSupported()
+        public void WrapAsync_SimulatedNoAlpn_H2Only_ThrowsPlatformCapabilityFailure()
         {
             var provider = new SslStreamTlsProvider(simulateNoAlpn: true);
             Exception failure = CaptureFailure(() =>
                 provider.WrapAsync(new MemoryStream(), "localhost", new[] { "h2" }, CancellationToken.None));
 
-            Assert.IsInstanceOf<PlatformNotSupportedException>(failure);
+            // #906: the provider's one exception type, classified, with the platform cause inside.
+            var tls = failure as TlsHandshakeException;
+            Assert.IsNotNull(tls, "Expected TlsHandshakeException, got " + failure);
+            Assert.AreEqual(TlsFailureCategory.PlatformCapability, tls.Category);
+            Assert.IsInstanceOf<PlatformNotSupportedException>(tls.InnerException);
         }
 
         [Test]

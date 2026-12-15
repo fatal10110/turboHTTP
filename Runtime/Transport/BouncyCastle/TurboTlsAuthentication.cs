@@ -14,7 +14,8 @@ namespace TurboHTTP.Transport.BouncyCastle
     /// </summary>
     /// <remarks>
     /// <para>Order, each step failing closed with a fatal alert the provider maps to
-    /// <c>AuthenticationException</c> (and the transport to <c>UHttpErrorType.CertificateError</c>):</para>
+    /// <c>TlsHandshakeException</c> with category Certificate, its message carrying the reason given
+    /// here (and the transport to <c>UHttpErrorType.CertificateError</c>, #906):</para>
     /// <list type="number">
     /// <item>Host identity (RFC 6125 section 6, RFC 9525 section 6) against the leaf's
     /// subjectAltName only; the subject CN is never used, so a leaf without a subjectAltName fails:
