@@ -62,7 +62,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await body.DisposeAsync();
                 handler.Fail(new InvalidOperationException("late handler failure"));
 
-                PoolLeakAssertReleased(conn, new[] { stream }, "after the late handler failure");
+                await PoolLeakAssertReleasedAsync(conn, new[] { stream }, "after the late handler failure");
                 Assert.AreEqual(0, GetActiveStreams(conn).Count);
 
                 // The next request rents the same pooled object (the pool is LIFO); a signal raised for
@@ -130,7 +130,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.AreEqual(0, ReadConnectionBufferedBytes(conn), "the faulted body released its buffered bytes");
 
                 handler.Complete();
-                PoolLeakAssertReleased(conn, new[] { stream }, "after the faulted body was disposed");
+                await PoolLeakAssertReleasedAsync(conn, new[] { stream }, "after the faulted body was disposed");
                 Assert.IsTrue(conn.IsAlive, "a request-body failure is stream-scoped");
                 conn.Dispose();
             });

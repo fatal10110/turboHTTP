@@ -87,6 +87,7 @@ namespace TurboHTTP.Tests.WebSocket
                         options,
                         CancellationToken.None).ConfigureAwait(false);
 
+                    // delay-ok: measurement window, the connection stays open across several keep-alive intervals
                     await Task.Delay(TimeSpan.FromMilliseconds(180)).ConfigureAwait(false);
 
                     Assert.AreEqual(WebSocketState.Open, connection.State);

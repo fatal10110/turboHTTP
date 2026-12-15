@@ -27,6 +27,7 @@ namespace TurboHTTP.Tests.Transport
                 using var channel = new PollSelectSocketChannel(pair.Client);
 
                 long before = channel.PollIterations;
+                // delay-ok: measurement window, counts poll iterations over a fixed time
                 await Task.Delay(Window);
                 long iterations = channel.PollIterations - before;
 
@@ -45,6 +46,7 @@ namespace TurboHTTP.Tests.Transport
                 var pending = channel.ReceiveAsync(new byte[64], 0, 64, CancellationToken.None).AsTask();
 
                 long before = channel.PollIterations;
+                // delay-ok: measurement window, counts poll iterations over a fixed time
                 await Task.Delay(Window);
                 long iterations = channel.PollIterations - before;
 

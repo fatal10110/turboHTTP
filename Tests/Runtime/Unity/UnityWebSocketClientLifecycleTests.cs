@@ -28,6 +28,7 @@ namespace TurboHTTP.Tests.UnityModule
         private List<int> _disconnectCodes;
         private bool _holdNextConnect;
         private bool _ignoreConnectToken;
+        private ErrorLogRecorder _errorLog;
 
         [SetUp]
         public void SetUp()
@@ -66,6 +67,8 @@ namespace TurboHTTP.Tests.UnityModule
         [TearDown]
         public void TearDown()
         {
+            _errorLog?.Dispose();
+            _errorLog = null;
             if (_go != null)
                 Object.DestroyImmediate(_go);
         }
@@ -202,6 +205,9 @@ namespace TurboHTTP.Tests.UnityModule
         [UnityTest]
         public IEnumerator DisableThenDestroyInConsecutiveFrames_RaisesNoError_AndClosesTheSocket()
         {
+            // Errors only, from any thread: LogAssert.NoUnexpectedReceived also failed on the device runner's
+            // heartbeat Log line (#1306). LogAssert still fails the test on an unexpected error log.
+            _errorLog = new ErrorLogRecorder();
             var connect = _component.ConnectAsync();
             yield return WaitFor(() => connect.IsCompleted);
             var first = ClientAt(0);
@@ -222,7 +228,7 @@ namespace TurboHTTP.Tests.UnityModule
             Assert.GreaterOrEqual(first.AbortCalls, 1, "The socket is aborted.");
             Assert.IsTrue(first.IsDisposed);
             Assert.AreEqual(0, _disconnectCodes.Count, "No UnityEvent is raised after OnDestroy.");
-            LogAssert.NoUnexpectedReceived();
+            _errorLog.AssertNone("Disable then Destroy logs no error");
         }
 
         private ScriptedWebSocketClient ClientAt(int index)

@@ -75,6 +75,7 @@ namespace TurboHTTP.Tests.WebSocket
                 await client.CloseAsync(WebSocketCloseCode.NormalClosure, "client-close", CancellationToken.None)
                     .ConfigureAwait(false);
 
+                // delay-ok: must-not-happen window, no reconnect after a normal close; no scheduling hook yet (#1333)
                 await Task.Delay(200).ConfigureAwait(false);
                 Assert.AreEqual(0, Volatile.Read(ref reconnectingCount));
             });
@@ -145,6 +146,7 @@ namespace TurboHTTP.Tests.WebSocket
                 await using var enumerator = client.ReceiveAllAsync(CancellationToken.None).GetAsyncEnumerator();
                 var moveNextTask = enumerator.MoveNextAsync().AsTask();
 
+                // delay-ok: must-not-happen window, MoveNextAsync waits for data; no hook yet (#1333)
                 await Task.Delay(50).ConfigureAwait(false);
                 Assert.IsFalse(moveNextTask.IsCompleted, "Expected MoveNextAsync to wait for inbound data.");
 
