@@ -46,7 +46,7 @@ namespace TurboHTTP.Tests.Transport.Tls
         public void RegisteredProvider_IsReturnedForExplicitBouncyCastle_WithoutTheBouncyCastleAssembly()
         {
             var stub = new StubTlsProvider();
-            TlsProviderSelector.RegisterBouncyCastleProvider(stub);
+            TlsProviderSelector.Register(TlsBackend.BouncyCastle, stub);
 
             Assert.That(TlsProviderSelector.IsBouncyCastleAvailable(), Is.True);
             Assert.That(TlsProviderSelector.GetProvider(TlsBackend.BouncyCastle), Is.SameAs(stub));
@@ -57,11 +57,11 @@ namespace TurboHTTP.Tests.Transport.Tls
         public void Register_IsIdempotent_AndRejectsNull()
         {
             var stub = new StubTlsProvider();
-            TlsProviderSelector.RegisterBouncyCastleProvider(stub);
-            TlsProviderSelector.RegisterBouncyCastleProvider(stub);
+            TlsProviderSelector.Register(TlsBackend.BouncyCastle, stub);
+            TlsProviderSelector.Register(TlsBackend.BouncyCastle, stub);
 
             Assert.That(TlsProviderSelector.GetProvider(TlsBackend.BouncyCastle), Is.SameAs(stub));
-            Assert.Throws<ArgumentNullException>(() => TlsProviderSelector.RegisterBouncyCastleProvider(null));
+            Assert.Throws<ArgumentNullException>(() => TlsProviderSelector.Register(TlsBackend.BouncyCastle, null));
             Assert.That(TlsProviderSelector.GetProvider(TlsBackend.BouncyCastle), Is.SameAs(stub));
         }
 
@@ -69,7 +69,7 @@ namespace TurboHTTP.Tests.Transport.Tls
         public void RegisteredProvider_IsNeverSelectedByAuto()
         {
             var stub = new StubTlsProvider();
-            TlsProviderSelector.RegisterBouncyCastleProvider(stub);
+            TlsProviderSelector.Register(TlsBackend.BouncyCastle, stub);
 
             Assert.That(TlsProviderSelector.GetProvider(TlsBackend.Auto), Is.Not.SameAs(stub));
             Assert.That(TlsProviderSelector.GetProvider(TlsBackend.SslStream), Is.Not.SameAs(stub));
@@ -80,7 +80,7 @@ namespace TurboHTTP.Tests.Transport.Tls
         {
             Assert.That(TlsPlatformCapabilities.GetSummary().IsBouncyCastleAvailable, Is.False);
 
-            TlsProviderSelector.RegisterBouncyCastleProvider(new StubTlsProvider());
+            TlsProviderSelector.Register(TlsBackend.BouncyCastle, new StubTlsProvider());
 
             Assert.That(TlsPlatformCapabilities.GetSummary().IsBouncyCastleAvailable, Is.True);
         }

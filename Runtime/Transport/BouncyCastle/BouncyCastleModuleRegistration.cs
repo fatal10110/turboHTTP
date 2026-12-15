@@ -1,3 +1,4 @@
+using TurboHTTP.Core;
 using TurboHTTP.Transport.Tls;
 using UnityEngine;
 using UnityEngine.Scripting;
@@ -31,7 +32,7 @@ namespace TurboHTTP.Transport.BouncyCastle
 #endif
         public static void EnsureRegistered()
         {
-            TlsProviderSelector.RegisterBouncyCastleProvider(BouncyCastleTlsProvider.Instance);
+            TlsProviderSelector.Register(TlsBackend.BouncyCastle, BouncyCastleTlsProvider.Instance);
 #if UNITY_ANDROID && !UNITY_EDITOR
             // Only stores a delegate (no JNI call here); the handshake path registers it too (#897).
             AndroidTrustManagerVerifier.EnsureRegistered();

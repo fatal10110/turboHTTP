@@ -825,7 +825,13 @@ namespace TurboHTTP.Transport
                     return timedOut
                         ? CreateRequestTimeout(request, null)
                         : new OperationCanceledException("Request was cancelled", cancellationToken);
+                case TlsHandshakeException tls:
+                    // A classified handshake failure (#906): only a certificate verdict is a
+                    // CertificateError; none is retryable, and the message carries the detail.
+                    return new UHttpException(new UHttpError(MapTlsFailure(tls.Category), tls.Message, tls));
                 case AuthenticationException authentication:
+                    // An unclassified AuthenticationException (a third-party provider): the
+                    // historical certificate verdict.
                     return new UHttpException(new UHttpError(
                         UHttpErrorType.CertificateError, authentication.Message, authentication));
                 case HttpFieldValidationException invalidField:
@@ -838,6 +844,25 @@ namespace TurboHTTP.Transport
                     // faults (by kind) and I/O failures are NetworkError.
                     return Http11Failure.TryMap(ex) ??
                         new UHttpException(new UHttpError(UHttpErrorType.Unknown, ex.Message, ex));
+            }
+        }
+
+        /// <summary>
+        /// The error type of a classified TLS handshake failure (#906). UHttpErrorType has no TLS
+        /// value: a negotiation or platform failure is <see cref="UHttpErrorType.Unknown"/> (not
+        /// retryable; the same handshake gets the same answer), a backend the build lacks is
+        /// <see cref="UHttpErrorType.InvalidRequest"/> (client configuration).
+        /// </summary>
+        internal static UHttpErrorType MapTlsFailure(TlsFailureCategory category)
+        {
+            switch (category)
+            {
+                case TlsFailureCategory.Certificate:
+                    return UHttpErrorType.CertificateError;
+                case TlsFailureCategory.Configuration:
+                    return UHttpErrorType.InvalidRequest;
+                default:
+                    return UHttpErrorType.Unknown;
             }
         }
 
@@ -1674,7 +1699,7 @@ namespace TurboHTTP.Transport
                 // block; Content-Length / Transfer-Encoding in a 2xx reply are ignored (#44).
                 if (response.IsTunnelEstablished)
                 {
-                    var tlsProvider = TlsProviderSelector.GetProvider(_tlsBackend);
+                    var tlsProvider = TlsProviderSelector.ResolveProvider(_tlsBackend);
                     // HTTP/2 is offered inside the tunnel only when enabled (#103); RFC 9113
                     // section 3.2 selects h2 over TLS only through ALPN.
                     var tlsResult = await tlsProvider.WrapAsync(
@@ -1683,7 +1708,7 @@ namespace TurboHTTP.Transport
                         ConnectTunnelAlpnProtocols,
                         ct).ConfigureAwait(false);
 
-                    MarkSslStreamViableIfAuto(_tlsBackend, tlsResult);
+                    MarkSslStreamViableIfAuto(_tlsBackend, tlsProvider);
                     return tlsResult;
                 }
 
@@ -1737,9 +1762,10 @@ namespace TurboHTTP.Transport
             }
         }
 
-        private static void MarkSslStreamViableIfAuto(TlsBackend tlsBackend, TlsResult tlsResult)
+        private static void MarkSslStreamViableIfAuto(TlsBackend tlsBackend, ITlsProvider tlsProvider)
         {
-            if (tlsBackend == TlsBackend.Auto && tlsResult.ProviderName == "SslStream")
+            // Identity by property, never by ProviderName (#933).
+            if (tlsBackend == TlsBackend.Auto && TlsProviderSelector.IsSslStreamProvider(tlsProvider))
                 TlsProviderSelector.MarkSslStreamViable();
         }
 
