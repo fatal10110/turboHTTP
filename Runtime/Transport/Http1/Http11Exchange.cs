@@ -1,0 +1,651 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.ExceptionServices;
+using System.Threading;
+using System.Threading.Tasks;
+using TurboHTTP.Core;
+using TurboHTTP.Core.Internal;
+using TurboHTTP.Transport.Internal;
+
+namespace TurboHTTP.Transport.Http1
+{
+    /// <summary>
+    /// What an <see cref="Http11Exchange"/> needs beyond the stream, the reader and the request: the
+    /// streaming options (body write buffers, the Expect: 100-continue wait), the first-byte
+    /// watchdog of a reused connection, and how to close the connection when a pending read must end.
+    /// </summary>
+    internal readonly struct Http11ExchangeOptions
+    {
+        /// <param name="streamingOptions">Request body buffers and <see cref="StreamingOptions.ExpectContinueTimeoutMs"/>; must not be null.</param>
+        /// <param name="firstByteTimeout">
+        /// The reused-connection first-byte watchdog (#47); zero, negative or
+        /// <see cref="Timeout.InfiniteTimeSpan"/> = not armed.
+        /// </param>
+        /// <param name="abortConnection">
+        /// Closes the connection so a pending read ends (Mono and IL2CPP ignore a read token once the
+        /// read is pending), called with <paramref name="connectionState"/>; null disposes the stream.
+        /// </param>
+        /// <param name="connectionState">State passed to <paramref name="abortConnection"/>.</param>
+        internal Http11ExchangeOptions(
+            StreamingOptions streamingOptions,
+            TimeSpan firstByteTimeout = default,
+            Action<object> abortConnection = null,
+            object connectionState = null)
+        {
+            StreamingOptions = streamingOptions ?? throw new ArgumentNullException(nameof(streamingOptions));
+            FirstByteTimeout = firstByteTimeout;
+            AbortConnection = abortConnection;
+            ConnectionState = connectionState;
+        }
+
+        internal StreamingOptions StreamingOptions { get; }
+        internal TimeSpan FirstByteTimeout { get; }
+        internal Action<object> AbortConnection { get; }
+        internal object ConnectionState { get; }
+
+        internal bool IsFirstByteWatchdogArmed =>
+            FirstByteTimeout > TimeSpan.Zero && FirstByteTimeout != Timeout.InfiniteTimeSpan;
+    }
+
+    /// <summary>
+    /// One HTTP/1.1 request/response-head exchange over a connected stream (#675): writes the request
+    /// (one shot, or head first and the body after 100 Continue, RFC 9110 Section 10.1.1), reads past
+    /// interim 1xx responses (RFC 9110 Section 15.2) and returns the final head. It knows no pool,
+    /// lease or retry: the caller decides about stale-connection retries, the 417 repeat and where
+    /// the connection goes.
+    /// </summary>
+    internal static class Http11Exchange
+    {
+        // Upper bound on waiting for a read the exchange aborted by closing its connection.
+        internal static readonly TimeSpan AbortedReadDrainTimeout = TimeSpan.FromSeconds(2);
+
+        private static readonly Action<object> DisposeStream = static state => ((Stream)state).Dispose();
+
+        /// <summary>
+        /// Sends <paramref name="request"/> on <paramref name="stream"/> and reads the final response head
+        /// through <paramref name="reader"/> (a reader over the same stream). Takes ownership of the reader:
+        /// on success the returned head owns it, on failure it is released (or, when a read it could
+        /// not stop still writes into it, left to the GC).
+        /// </summary>
+        internal static Task<ParsedResponseHead> SendAsync(
+            Stream stream,
+            Http11ResponseParser.BufferedStreamReader reader,
+            UHttpRequest request,
+            Http11ExchangeOptions options,
+            RequestContext context,
+            Http11RequestWriteState requestWriteState,
+            CancellationToken ct)
+        {
+            if (reader == null)
+                throw new ArgumentNullException(nameof(reader));
+            if (stream == null || request == null || options.StreamingOptions == null)
+            {
+                reader.Dispose(); // owned from the start, so released on this path too
+                if (stream == null)
+                    throw new ArgumentNullException(nameof(stream));
+                if (request == null)
+                    throw new ArgumentNullException(nameof(request));
+                throw new ArgumentException("The exchange options carry no StreamingOptions.", nameof(options));
+            }
+
+            return ExpectContinueHelper.ShouldAwaitExpectContinue(request)
+                ? SendWithExpectContinueAsync(stream, reader, request, options, context, requestWriteState, ct)
+                : SendOneShotAsync(stream, reader, request, options, context, requestWriteState, ct);
+        }
+
+        private static async Task<ParsedResponseHead> SendOneShotAsync(
+            Stream stream,
+            Http11ResponseParser.BufferedStreamReader reader,
+            UHttpRequest request,
+            Http11ExchangeOptions options,
+            RequestContext context,
+            Http11RequestWriteState requestWriteState,
+            CancellationToken ct)
+        {
+            bool readerOwned = true;
+            try
+            {
+                context?.RecordEvent("TransportSending");
+                Exception sendException = null;
+                try
+                {
+                    await Http11RequestSerializer.SerializeAsync(
+                            request,
+                            stream,
+                            ct,
+                            requestWriteState,
+                            options.StreamingOptions)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested
+                    && !(requestWriteState?.BodySourceFailed ?? false)
+                    && IsConnectionWriteFailure(ex))
+                {
+                    sendException = ex;
+                }
+                finally
+                {
+                    RecordRequestBodyBytesSent(context, requestWriteState);
+                }
+
+                context?.RecordEvent("TransportReceiving");
+                ParsedResponseHead head;
+                if (sendException != null)
+                {
+                    head = await ReadFinalHeadAfterSendFailureAsync(reader, request, context, sendException, ct)
+                        .ConfigureAwait(false);
+                }
+                else
+                {
+                    if (options.IsFirstByteWatchdogArmed)
+                        await AwaitFirstResponseByteAsync(stream, reader, options, ct).ConfigureAwait(false);
+
+                    head = await Http11ResponseParser.ParseHeadAsync(reader, request.Method, ct, context)
+                        .ConfigureAwait(false);
+                }
+
+                readerOwned = false; // the head owns the reader now
+                return head;
+            }
+            finally
+            {
+                // Idempotent: a helper that disposed a head it had built also released the reader.
+                if (readerOwned)
+                    reader.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Waits for the first response byte on a reused connection (#47). Mono and IL2CPP ignore a
+        /// read token once the read is pending, so expiry closes the connection
+        /// (<see cref="Http11ExchangeOptions.AbortConnection"/>) and surfaces as an
+        /// <see cref="IOException"/>, which the stale-connection retry treats like a connection the
+        /// server closed while idle. The head read the watchdog abandoned keeps the old socket's
+        /// descriptor open until it ended (HoldingNetworkStream, #384), so the retry socket cannot reuse
+        /// its number while IL2CPP's selector still holds the read's job; the read is also recorded by
+        /// the race (AbandonedSocketIo), which delays the retry socket by at most its settle bound.
+        /// Caller cancellation and the request timeout keep their own handling.
+        /// </summary>
+        private static async Task AwaitFirstResponseByteAsync(
+            Stream stream,
+            Http11ResponseParser.BufferedStreamReader reader,
+            Http11ExchangeOptions options,
+            CancellationToken ct)
+        {
+            var firstByteTimeout = options.FirstByteTimeout;
+            using var watchdog = new CancellationTokenSource(firstByteTimeout);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, watchdog.Token);
+            Exception silentFailure = null;
+            try
+            {
+                using (RegisterAbortOnCancel(stream, options, watchdog.Token))
+                {
+                    // false = EOF: ParseHeadAsync then reports the ClosedBeforeStatusLine stale case.
+                    await reader.EnsureBufferedAsync(linked.Token).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex) when (watchdog.IsCancellationRequested && !ct.IsCancellationRequested)
+            {
+                silentFailure = ex;
+            }
+
+            if (silentFailure != null)
+            {
+                ct.ThrowIfCancellationRequested();
+                throw new IOException(
+                    "Reused connection sent no response byte within " +
+                    firstByteTimeout.TotalMilliseconds.ToString(System.Globalization.CultureInfo.InvariantCulture) + " ms.",
+                    silentFailure);
+            }
+
+            // The watchdog may have fired (and closed the connection) just after the first byte.
+            if (watchdog.IsCancellationRequested && !ct.IsCancellationRequested)
+                throw new IOException(
+                    "Reused connection was closed by the first-byte timeout.");
+        }
+
+        private static async Task<ParsedResponseHead> SendWithExpectContinueAsync(
+            Stream stream,
+            Http11ResponseParser.BufferedStreamReader reader,
+            UHttpRequest request,
+            Http11ExchangeOptions options,
+            RequestContext context,
+            Http11RequestWriteState requestWriteState,
+            CancellationToken ct)
+        {
+            bool readerOwned = true;
+            int interim1xxCount = 0;
+            Task pendingHeadRead = null;
+            try
+            {
+                context?.RecordEvent("TransportSending");
+                await Http11RequestSerializer.SerializeHeadersAsync(request, stream, ct)
+                    .ConfigureAwait(false);
+                await stream.FlushAsync(ct).ConfigureAwait(false);
+
+                context?.RecordEvent("TransportReceiving");
+
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeoutCts.CancelAfter(options.StreamingOptions.ExpectContinueTimeoutMs);
+                var timeoutTask = Task.Delay(Timeout.InfiniteTimeSpan, timeoutCts.Token);
+
+                while (true)
+                {
+                    var initialHeadTask = Http11ResponseParser.ParseNextHeadDataAsync(
+                        reader,
+                        request.Method,
+                        ct,
+                        context);
+                    pendingHeadRead = initialHeadTask;
+
+                    var winner = await Task.WhenAny(timeoutTask, initialHeadTask).ConfigureAwait(false);
+                    if (winner == initialHeadTask)
+                    {
+                        var initialHead = await initialHeadTask.ConfigureAwait(false);
+                        if (ShouldReturnExpectContinueHead(initialHead.StatusCode))
+                        {
+                            // Early final response: no body byte was sent.
+                            timeoutCts.Cancel();
+                            readerOwned = false;
+                            return CompleteExpectContinueHead(
+                                Http11ResponseParser.CreateParsedResponseHead(reader, initialHead),
+                                bodyComplete: false,
+                                bodySendException: null,
+                                context);
+                        }
+
+                        interim1xxCount = IncrementExpectContinueInterimCount(interim1xxCount);
+                        if ((int)initialHead.StatusCode != 100)
+                        {
+                            // Non-100 informational responses do not satisfy Expect: 100-continue.
+                            // Keep the original deadline running so a server cannot extend the wait
+                            // indefinitely by streaming additional interim responses.
+                            continue;
+                        }
+
+                        timeoutCts.Cancel();
+
+                        var bodySendException = await TrySendRequestBodyAsync(
+                                stream,
+                                request,
+                                requestWriteState,
+                                options.StreamingOptions,
+                                ct)
+                            .ConfigureAwait(false);
+
+                        var continuedHead = await ReadExpectContinueFinalHeadAsync(
+                                reader,
+                                request,
+                                context,
+                                interim1xxCount,
+                                bodySendException,
+                                ct)
+                            .ConfigureAwait(false);
+
+                        // A throw inside the helper disposes the head and its reader; the finally block's
+                        // reader.Dispose is then a no-op (Dispose is idempotent).
+                        readerOwned = false;
+                        return continuedHead;
+                    }
+
+                    // This is the caller's request-scoped cancellation token, not timeoutCts.Token.
+                    // The expect-continue timeout already expired if we reached this branch.
+                    // A cancellation here leaves initialHeadTask pending; the finally block closes
+                    // the connection and waits for that read before the reader buffer is returned.
+                    ct.ThrowIfCancellationRequested();
+
+                    var timeoutBodySendException = await TrySendRequestBodyAsync(
+                            stream,
+                            request,
+                            requestWriteState,
+                            options.StreamingOptions,
+                            ct)
+                        .ConfigureAwait(false);
+
+                    Http11ResponseParser.ParsedResponseHeadData timedHead;
+                    try
+                    {
+                        timedHead = await initialHeadTask.ConfigureAwait(false);
+                    }
+                    catch when (timeoutBodySendException != null)
+                    {
+                        ExceptionDispatchInfo.Capture(timeoutBodySendException).Throw();
+                        throw;
+                    }
+
+                    if (ShouldReturnExpectContinueHead(timedHead.StatusCode))
+                    {
+                        readerOwned = false;
+                        return CompleteExpectContinueHead(
+                            Http11ResponseParser.CreateParsedResponseHead(reader, timedHead),
+                            bodyComplete: timeoutBodySendException == null,
+                            timeoutBodySendException,
+                            context);
+                    }
+
+                    interim1xxCount = IncrementExpectContinueInterimCount(interim1xxCount);
+
+                    var finalHead = await ReadExpectContinueFinalHeadAsync(
+                            reader,
+                            request,
+                            context,
+                            interim1xxCount,
+                            timeoutBodySendException,
+                            ct)
+                        .ConfigureAwait(false);
+
+                    // A throw inside the helper disposes the head and its reader; the finally block's
+                    // reader.Dispose is then a no-op (Dispose is idempotent).
+                    readerOwned = false;
+                    return finalHead;
+                }
+            }
+            finally
+            {
+                RecordRequestBodyBytesSent(context, requestWriteState);
+                if (readerOwned && pendingHeadRead != null && !pendingHeadRead.IsCompleted)
+                {
+                    // A head read is still in flight (caller cancellation during the
+                    // expect-continue wait; some platform streams ignore the token once a read
+                    // started). Close the connection so the read faults, and return the pooled
+                    // buffer only after the read stopped writing into it. A read that outlives
+                    // the bounded wait keeps its buffer: it is abandoned to the GC, never pooled.
+                    AbortConnection(stream, options);
+                    readerOwned = await WaitForAbortedReadAsync(pendingHeadRead).ConfigureAwait(false);
+                }
+
+                if (readerOwned)
+                    reader.Dispose();
+            }
+        }
+
+        private static void AbortConnection(Stream stream, Http11ExchangeOptions options)
+        {
+            if (options.AbortConnection != null)
+                options.AbortConnection(options.ConnectionState);
+            else
+                DisposeStream(stream);
+        }
+
+        private static CancellationTokenRegistration RegisterAbortOnCancel(
+            Stream stream,
+            Http11ExchangeOptions options,
+            CancellationToken ct)
+        {
+            return options.AbortConnection != null
+                ? ct.Register(options.AbortConnection, options.ConnectionState)
+                : ct.Register(DisposeStream, stream);
+        }
+
+        private static async Task<bool> WaitForAbortedReadAsync(Task read)
+        {
+            using var delayCts = new CancellationTokenSource();
+            var winner = await Task.WhenAny(read, Task.Delay(AbortedReadDrainTimeout, delayCts.Token))
+                .ConfigureAwait(false);
+            delayCts.Cancel();
+            if (winner == read)
+            {
+                _ = read.Exception;
+                return true;
+            }
+
+            _ = read.ContinueWith(
+                static t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            return false;
+        }
+
+        private static async Task<ParsedResponseHead> ReadExpectContinueFinalHeadAsync(
+            Http11ResponseParser.BufferedStreamReader reader,
+            UHttpRequest request,
+            RequestContext context,
+            int interim1xxCount,
+            Exception bodySendException,
+            CancellationToken ct)
+        {
+            ParsedResponseHead finalHead;
+            try
+            {
+                finalHead = await Http11ResponseParser.ParseHeadAsync(
+                        reader,
+                        request.Method,
+                        ct,
+                        context,
+                        initialInterim1xxCount: interim1xxCount)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception responseReadException) when (bodySendException != null)
+            {
+                ThrowCapturedBodySendException(
+                    bodySendException,
+                    context,
+                    responseReadException);
+                throw;
+            }
+
+            return CompleteExpectContinueHead(
+                finalHead,
+                bodyComplete: bodySendException == null,
+                bodySendException,
+                context);
+        }
+
+        /// <summary>
+        /// The one-shot path's answer to a failed request write (RFC 9112 Section 9.5, #837): a
+        /// server that rejects an upload early (413, 401, ...) and closes has usually sent its final
+        /// response before the reset, so the exchange tries to read it (bounded by the request
+        /// token) before it surfaces the send failure. The rule for the head is the expect-continue
+        /// one: a non-2xx head is returned with KeepAlive=false, a 1xx/2xx head or no head at all
+        /// rethrows the original send failure, which keeps the caller's stale-connection replay
+        /// decision unchanged.
+        /// </summary>
+        private static async Task<ParsedResponseHead> ReadFinalHeadAfterSendFailureAsync(
+            Http11ResponseParser.BufferedStreamReader reader,
+            UHttpRequest request,
+            RequestContext context,
+            Exception sendException,
+            CancellationToken ct)
+        {
+            ParsedResponseHead finalHead;
+            try
+            {
+                finalHead = await Http11ResponseParser.ParseHeadAsync(reader, request.Method, ct, context)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception responseReadException)
+            {
+                ThrowCapturedBodySendException(sendException, context, responseReadException);
+                throw;
+            }
+
+            return CompleteExpectContinueHead(finalHead, bodyComplete: false, sendException, context);
+        }
+
+        /// <summary>
+        /// True when <paramref name="ex"/> looks like a failed write to the connection (a reset or
+        /// broken pipe carries a <see cref="SocketException"/> somewhere in its chain). The caller
+        /// also requires <see cref="Http11RequestWriteState.BodySourceFailed"/> to be unset: a body
+        /// source backed by another socket fails with the same exception shape, and a source
+        /// failure leaves the server waiting for the rest of the body, so reading a response would
+        /// only wait for the request timeout.
+        /// </summary>
+        private static bool IsConnectionWriteFailure(Exception ex)
+        {
+            for (var current = ex; current != null; current = current.InnerException)
+            {
+                if (current is SocketException)
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Applies the single "send failure vs early final response" rule of the expect-continue
+        /// path (phase 22b.1). A request whose body was not completely sent never leaves its
+        /// connection reusable: the server may still read and discard the declared body
+        /// (RFC 9110 sec 10.1.1), so the next request would be consumed as body (RFC 9112 sec 9.3,
+        /// 9.6). A non-2xx final response is the server declining the request and is returned to the
+        /// caller (RFC 9112 sec 9.5); a 1xx/2xx head cannot vouch for a request whose body failed
+        /// to send, so the send failure surfaces instead.
+        /// </summary>
+        private static ParsedResponseHead CompleteExpectContinueHead(
+            ParsedResponseHead head,
+            bool bodyComplete,
+            Exception bodySendException,
+            RequestContext context)
+        {
+            if (bodyComplete)
+                return head;
+
+            head.KeepAlive = false;
+            if (bodySendException == null)
+                return head;
+
+            if ((int)head.StatusCode < 300)
+            {
+                using (head)
+                {
+                    ThrowCapturedBodySendException(
+                        bodySendException,
+                        context,
+                        responseStatusCode: head.StatusCode);
+                }
+            }
+
+            RecordExpectContinueBodySendFailure(
+                bodySendException,
+                context,
+                responseReadException: null,
+                responseStatusCode: head.StatusCode);
+            return head;
+        }
+
+        private static bool ShouldReturnExpectContinueHead(HttpStatusCode statusCode)
+        {
+            int code = (int)statusCode;
+            return code == 101 || code < 100 || code >= 200;
+        }
+
+        private static int IncrementExpectContinueInterimCount(int interim1xxCount)
+        {
+            interim1xxCount++;
+            if (interim1xxCount > Http11ResponseParser.Max1xxResponses)
+                throw Http11ResponseException.Malformed("Too many 1xx interim responses");
+
+            return interim1xxCount;
+        }
+
+        private static void ThrowCapturedBodySendException(
+            Exception bodySendException,
+            RequestContext context,
+            Exception responseReadException = null,
+            HttpStatusCode? responseStatusCode = null)
+        {
+            if (bodySendException == null)
+                return;
+
+            RecordExpectContinueBodySendFailure(
+                bodySendException,
+                context,
+                responseReadException,
+                responseStatusCode);
+            ExceptionDispatchInfo.Capture(bodySendException).Throw();
+        }
+
+        private static void RecordExpectContinueBodySendFailure(
+            Exception bodySendException,
+            RequestContext context,
+            Exception responseReadException,
+            HttpStatusCode? responseStatusCode)
+        {
+            if (responseReadException != null)
+            {
+                bodySendException.Data["TurboHTTP.ExpectContinue.ResponseReadFailureType"] =
+                    responseReadException.GetType().FullName ?? responseReadException.GetType().Name;
+                bodySendException.Data["TurboHTTP.ExpectContinue.ResponseReadFailureMessage"] =
+                    responseReadException.Message;
+            }
+
+            Dictionary<string, object> eventData = null;
+            if (context != null)
+            {
+                eventData = new Dictionary<string, object>
+                {
+                    ["bodyExceptionType"] = bodySendException.GetType().FullName ?? bodySendException.GetType().Name,
+                    ["bodyExceptionMessage"] = bodySendException.Message
+                };
+
+                if (responseReadException != null)
+                {
+                    eventData["responseReadExceptionType"] =
+                        responseReadException.GetType().FullName ?? responseReadException.GetType().Name;
+                    eventData["responseReadExceptionMessage"] = responseReadException.Message;
+                }
+
+                if (responseStatusCode.HasValue)
+                    eventData["responseStatusCode"] = (int)responseStatusCode.Value;
+
+                context.RecordEvent("TransportExpectContinueBodySendFailed", eventData);
+            }
+        }
+
+        private static async Task<Exception> TrySendRequestBodyAsync(
+            Stream stream,
+            UHttpRequest request,
+            Http11RequestWriteState requestWriteState,
+            StreamingOptions streamingOptions,
+            CancellationToken ct)
+        {
+            try
+            {
+                // Body-send faults are captured so the expect-continue path can finish any
+                // in-flight response parsing and then re-surface the original send failure.
+                RequestBodyReadSession openedSession;
+                try
+                {
+                    openedSession = await request.Content.OpenReadSessionAsync(ct).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    requestWriteState?.MarkBodySourceFailed();
+                    return Http11RequestException.FromBodySource(ex);
+                }
+
+                using var session = openedSession;
+                await Http11RequestSerializer.SerializeBodyAsync(
+                        stream,
+                        request.Content,
+                        session,
+                        ct,
+                        requestWriteState,
+                        streamingOptions)
+                    .ConfigureAwait(false);
+                await stream.FlushAsync(ct).ConfigureAwait(false);
+                return null;
+            }
+            catch (Exception ex)
+            {
+                return ex;
+            }
+        }
+
+        /// <summary>Publishes the request body bytes written so far (TransportBehaviorFlags.RequestBodyBytesSent).</summary>
+        internal static void RecordRequestBodyBytesSent(
+            RequestContext context,
+            Http11RequestWriteState requestWriteState)
+        {
+            if (context == null || requestWriteState == null)
+                return;
+
+            context.SetState(
+                TransportBehaviorFlags.RequestBodyBytesSent,
+                requestWriteState.BodyBytesWritten);
+        }
+    }
+}

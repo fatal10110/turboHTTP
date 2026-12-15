@@ -10,6 +10,8 @@ namespace TurboHTTP.Unity.Mobile
     /// </summary>
     public sealed class AdaptiveInterceptor : IHttpInterceptor
     {
+        private static readonly TimeSpan MaxCancelAfter = TimeSpan.FromMilliseconds(int.MaxValue);
+
         private readonly AdaptivePolicy _policy;
         private readonly NetworkQualityDetector _detector;
 
@@ -50,11 +52,7 @@ namespace TurboHTTP.Unity.Mobile
 
             if (!explicitTimeout)
             {
-                var adapted = request.Timeout.TotalMilliseconds * timeoutMultiplier;
-                adapted = Math.Max(_policy.MinTimeout.TotalMilliseconds, adapted);
-                adapted = Math.Min(_policy.MaxTimeout.TotalMilliseconds, adapted);
-
-                var adaptedTimeout = TimeSpan.FromMilliseconds(adapted);
+                var adaptedTimeout = AdaptTimeout(request.Timeout, timeoutMultiplier, _policy.MinTimeout, _policy.MaxTimeout);
                 if (adaptedTimeout != request.Timeout)
                 {
                     requestForNext = request.CopyWithSharedContent();
@@ -89,6 +87,39 @@ namespace TurboHTTP.Unity.Mobile
             }
 
             await dispatchTask.ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Scales <paramref name="timeout"/> by <paramref name="multiplier"/> within bounds relative to
+        /// the timeout itself: <paramref name="maxTimeout"/> caps a lengthened timeout but never
+        /// shortens one (a non-positive value means no fixed cap), and <paramref name="minTimeout"/>
+        /// floors a shortened timeout but never lengthens one. So a multiplier &gt;= 1 never returns
+        /// less than <paramref name="timeout"/>. Infinite (<see cref="Timeout.InfiniteTimeSpan"/>)
+        /// and other non-positive timeouts are returned unchanged.
+        /// </summary>
+        internal static TimeSpan AdaptTimeout(TimeSpan timeout, double multiplier, TimeSpan minTimeout, TimeSpan maxTimeout)
+        {
+            if (timeout <= TimeSpan.Zero)
+                return timeout;
+
+            var upper = maxTimeout <= TimeSpan.Zero
+                ? TimeSpan.MaxValue
+                : (maxTimeout > timeout ? maxTimeout : timeout);
+            var lower = minTimeout < timeout ? minTimeout : timeout;
+
+            // The transport's CancellationTokenSource.CancelAfter accepts at most int.MaxValue ms:
+            // lengthening never pushes a valid timeout past it (one already above it is left as is).
+            var ceiling = timeout > MaxCancelAfter ? timeout : MaxCancelAfter;
+            if (upper > ceiling)
+                upper = ceiling;
+
+            // In ticks as a double so a large timeout times the multiplier cannot overflow TimeSpan.
+            var scaledTicks = timeout.Ticks * multiplier;
+            if (scaledTicks >= upper.Ticks)
+                return upper;
+            if (scaledTicks <= lower.Ticks)
+                return lower;
+            return TimeSpan.FromTicks((long)scaledTicks);
         }
 
         private static double GetTimeoutMultiplier(NetworkQuality quality)
