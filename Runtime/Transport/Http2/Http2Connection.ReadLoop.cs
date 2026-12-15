@@ -33,10 +33,10 @@ namespace TurboHTTP.Transport.Http2
             {
                 while (!ct.IsCancellationRequested)
                 {
-                    // Fix 3: Use local max frame size for inbound validation, not remote.
-                    // _localSettings.MaxFrameSize is what WE are willing to receive.
+                    // Inbound frames are bounded by what WE advertised, and only once the peer has
+                    // acknowledged it (_inboundMaxFrameSize, RFC 9113 Sections 4.2 and 6.5.3).
                     // _remoteSettings.MaxFrameSize is what the PEER is willing to receive.
-                    using (var frameLease = await _codec.ReadFrameLeaseAsync(_localSettings.MaxFrameSize, ct))
+                    using (var frameLease = await _codec.ReadFrameLeaseAsync(_inboundMaxFrameSize, ct))
                     {
                         var frame = frameLease.Frame;
 
@@ -570,7 +570,7 @@ namespace TurboHTTP.Transport.Http2
         // Encoded block cap: the advertised header list size (bounded by 256 KB), never below one
         // full frame so a single-frame block that is accepted is also accepted when split.
         private int HeaderBlockByteLimit =>
-            Math.Max(_localSettings.MaxFrameSize, Math.Min(_localSettings.MaxHeaderListSize, MaxHeaderBlockBytesCeiling));
+            Math.Max(_inboundMaxFrameSize, Math.Min(_localSettings.MaxHeaderListSize, MaxHeaderBlockBytesCeiling));
 
         private Http2ProtocolException HeaderBlockTooLarge(int length)
         {
@@ -880,6 +880,10 @@ namespace TurboHTTP.Transport.Http2
                 if (frame.Length != 0)
                     throw new Http2ProtocolException(Http2ErrorCode.FrameSizeError,
                         "SETTINGS ACK with non-zero payload");
+                // The client sends one SETTINGS frame, so this ACK covers it: a larger MAX_FRAME_SIZE
+                // applies from the next frame on (RFC 9113 Section 6.5.3); frames before it were
+                // bounded by the default (Section 4.2).
+                _inboundMaxFrameSize = _localSettings.MaxFrameSize;
                 // A no-op when the timeout, cancellation or a connection failure completed it first.
                 TryCompleteSettingsAck(null);
                 return;

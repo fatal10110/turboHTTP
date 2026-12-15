@@ -39,8 +39,10 @@ namespace TurboHTTP.Core
         }
 
         /// <summary>
-        /// Advertised MAX_CONCURRENT_STREAMS setting in the initial SETTINGS frame.
-        /// RFC 7540 Section 6.5.2. Defaults to 100.
+        /// Advertised as SETTINGS_MAX_CONCURRENT_STREAMS in the initial SETTINGS frame
+        /// (RFC 9113 Section 6.5.2). It limits only the streams the server may open towards this
+        /// client (server push), not the requests the client sends: those are limited by the server's
+        /// own MAX_CONCURRENT_STREAMS and <see cref="MaxConnectionsPerOrigin"/>. Defaults to 100.
         /// </summary>
         public int MaxConcurrentStreams
         {
@@ -84,8 +86,10 @@ namespace TurboHTTP.Core
         }
 
         /// <summary>
-        /// Advertised MAX_FRAME_SIZE in the initial SETTINGS frame.
-        /// RFC 7540 Section 6.5.2. Defaults to 16384.
+        /// Advertised as SETTINGS_MAX_FRAME_SIZE in the initial SETTINGS frame when it differs from the
+        /// protocol default of 16384 (RFC 9113 Section 6.5.2): the largest frame payload the server may
+        /// send. Frames above 16384 bytes are accepted only once the server has acknowledged the
+        /// SETTINGS frame (RFC 9113 Section 4.2). Defaults to 16384.
         /// </summary>
         public int MaxFrameSize
         {
