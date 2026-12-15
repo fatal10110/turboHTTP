@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Runtime.ExceptionServices;
 using System.Threading;
@@ -62,6 +63,10 @@ namespace TurboHTTP.Transport.Http2
         // Settings
         private readonly Http2Settings _localSettings = new Http2Settings();
         private readonly Http2Settings _remoteSettings = new Http2Settings();
+        // Largest inbound frame accepted (RFC 9113 Section 4.2). The protocol default until the peer
+        // ACKs our SETTINGS, then _localSettings.MaxFrameSize (Section 6.5.3: a value applies once
+        // acknowledged). Written and read only by the read loop.
+        private int _inboundMaxFrameSize = Http2Constants.DefaultMaxFrameSize;
 
         // Flow control
         private int _connectionSendWindow = Http2Constants.DefaultInitialWindowSize;
@@ -320,7 +325,11 @@ namespace TurboHTTP.Transport.Http2
             try
             {
                 bool shouldWaitForExpectContinue = ExpectContinueHelper.ShouldAwaitExpectContinue(request);
-                bool hasBody = shouldWaitForExpectContinue || ExpectContinueHelper.HasRequestBody(request.Content);
+                // One body-mode decision with the HTTP/1.1 serializer (RequestBodyFraming): it sets both
+                // END_STREAM on HEADERS and the only content-length sent (RFC 9113 Section 8.1.1).
+                var bodyWriteMode = RequestBodyFraming.Resolve(request.Content);
+                bool hasBody = shouldWaitForExpectContinue || bodyWriteMode.Kind != RequestBodyWriteKind.None;
+                long contentLengthHeader = RequestBodyFraming.GetContentLengthHeaderValue(request.Method, bodyWriteMode);
                 bool hasRequestTrailers = request.Content != null && request.Content.TrailerProvider != null;
 
                 // The request token only gates acquiring the write lock. Stream-id allocation and the
@@ -382,7 +391,10 @@ namespace TurboHTTP.Transport.Http2
 
                     foreach (var name in request.Headers.Names)
                     {
+                        // content-length is transport-owned (added below), as on HTTP/1.1: a caller
+                        // value that disagrees with the DATA total makes the request malformed.
                         if (IsHttp2ForbiddenHeader(name) ||
+                            string.Equals(name, "content-length", StringComparison.OrdinalIgnoreCase) ||
                             (hasRequestTrailers &&
                              string.Equals(name, "trailer", StringComparison.OrdinalIgnoreCase)))
                         {
@@ -407,6 +419,13 @@ namespace TurboHTTP.Transport.Http2
 
                     if (hasRequestTrailers)
                         AppendRequestTrailerDeclarationHeader(_headerListScratch, request.Content.DeclaredTrailerNames);
+
+                    if (contentLengthHeader != RequestBodyFraming.NoContentLength)
+                    {
+                        _headerListScratch.Add((
+                            "content-length",
+                            contentLengthHeader.ToString(CultureInfo.InvariantCulture)));
+                    }
 
                     if (!request.Headers.Contains("user-agent"))
                         _headerListScratch.Add(("user-agent", "TurboHTTP/1.0"));

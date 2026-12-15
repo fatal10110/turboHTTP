@@ -124,6 +124,11 @@ namespace TurboHTTP.Cache
         private int _variantIndexCapacity;
         private int _maxVariantsPerBaseKey = DefaultMaxVariantsPerBaseKey;
         private readonly object _pendingMutationLock = new object();
+        // Base keys with a stale-while-revalidate background revalidation in flight (#475), guarded by
+        // _backgroundRevalidationLock. Bounded by _maxBackgroundRevalidations; each key is released by its task's finally.
+        private readonly object _backgroundRevalidationLock = new object();
+        private readonly HashSet<string> _backgroundRevalidations = new HashSet<string>(StringComparer.Ordinal);
+        private int _maxBackgroundRevalidations = DefaultMaxBackgroundRevalidations;
         private readonly Dictionary<string, Task> _pendingMutations = new Dictionary<string, Task>(StringComparer.Ordinal);
         private readonly CancellationTokenSource _backgroundWorkCancellation = new CancellationTokenSource();
         // Captured once: CancellationTokenSource.Token throws after Dispose, the captured token does not.
@@ -385,8 +390,10 @@ namespace TurboHTTP.Cache
                             });
                             await ServeCachedEntryAsync(handler, lookup.Entry, request, context, "STALE").ConfigureAwait(false);
 
-                            var revalidationRequest = request.Clone();
-                            StartBackgroundRevalidation(revalidationRequest, next, baseKey, lookup);
+                            // One background revalidation per base key and at most _maxBackgroundRevalidations in total
+                            // (#475); a stale hit that finds its key in flight or the bound reached is served STALE only.
+                            if (TryBeginBackgroundRevalidation(baseKey))
+                                StartBackgroundRevalidation(request, next, baseKey, lookup);
                             return;
                         }
 
@@ -403,8 +410,8 @@ namespace TurboHTTP.Cache
                             return;
                         }
 
-                        await _policy.Storage.RemoveAsync(lookup.StorageKey, cancellationToken).ConfigureAwait(false);
-                        UnregisterStoredVariant(baseKey, lookup.StorageKey);
+                        await RemoveUnusableEntryBestEffortAsync(baseKey, lookup.StorageKey, cancellationToken)
+                            .ConfigureAwait(false);
                     }
                 }
 
@@ -479,20 +486,54 @@ namespace TurboHTTP.Cache
             }
         }
 
+        // Called with the base key's background slot held (TryBeginBackgroundRevalidation); the slot passes to the
+        // background task, which releases it in its finally, or is released here when the task cannot start.
         private void StartBackgroundRevalidation(
             UHttpRequest request,
             DispatchFunc next,
             string baseKey,
             CacheLookupResult lookup)
         {
+            UHttpRequest revalidationRequest;
+            try
+            {
+                revalidationRequest = request.Clone();
+            }
+            catch
+            {
+                EndBackgroundRevalidation(baseKey);
+                throw;
+            }
+
             QueueBackgroundWork(
                 RunBackgroundRevalidationAsync(
-                    request,
+                    revalidationRequest,
                     next,
                     baseKey,
                     lookup,
                     _backgroundWorkToken),
                 "revalidation");
+        }
+
+        // Claims the background-revalidation slot of baseKey. False when one is already in flight for it, the global
+        // bound is reached or the interceptor is disposed. Every true result is paired with EndBackgroundRevalidation.
+        private bool TryBeginBackgroundRevalidation(string baseKey)
+        {
+            lock (_backgroundRevalidationLock)
+            {
+                if (Volatile.Read(ref _disposed) != 0 || _backgroundRevalidations.Count >= _maxBackgroundRevalidations)
+                    return false;
+
+                return _backgroundRevalidations.Add(baseKey);
+            }
+        }
+
+        private void EndBackgroundRevalidation(string baseKey)
+        {
+            lock (_backgroundRevalidationLock)
+            {
+                _backgroundRevalidations.Remove(baseKey);
+            }
         }
 
         private async Task RunBackgroundRevalidationAsync(
@@ -502,13 +543,13 @@ namespace TurboHTTP.Cache
             CacheLookupResult lookup,
             CancellationToken cancellationToken)
         {
-            // Detach from the foreground cache-hit path onto the thread pool. Task.Yield would resume
-            // on the caller's SynchronizationContext (Unity main thread), which may not be pumping (#245).
-            await new ThreadPoolHop();
-
             RequestContext context = null;
             try
             {
+                // Detach from the foreground cache-hit path onto the thread pool. Task.Yield would resume
+                // on the caller's SynchronizationContext (Unity main thread), which may not be pumping (#245).
+                await new ThreadPoolHop();
+
                 // Checked inside the try so the cloned request is disposed on cancel-before-start too.
                 if (cancellationToken.IsCancellationRequested)
                     return;
@@ -532,9 +573,17 @@ namespace TurboHTTP.Cache
             }
             finally
             {
-                context?.Stop();
-                context?.Clear();
-                request.Dispose();
+                try
+                {
+                    context?.Stop();
+                    context?.Clear();
+                    request.Dispose();
+                }
+                finally
+                {
+                    // Released even if cleanup throws, or the base key stays blocked and the global count leaks.
+                    EndBackgroundRevalidation(baseKey);
+                }
             }
         }
 
@@ -570,7 +619,19 @@ namespace TurboHTTP.Cache
                 var varyKey = BuildVaryKey(request.Headers, varyHeaders);
                 var storageKey = BuildStorageKey(baseKey, varyKey);
 
-                var entry = await _policy.Storage.GetAsync(storageKey, cancellationToken).ConfigureAwait(false);
+                CacheEntry entry;
+                try
+                {
+                    entry = await _policy.Storage.GetAsync(storageKey, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
+                {
+                    // RFC 9111 section 3: a cache may always decline to use a stored response, so a storage
+                    // fault is a miss and the request goes to the network (#462).
+                    TurboDiagnostics.Log("[TurboHTTP][Cache] Lookup failed; treating as a miss", ex);
+                    return default;
+                }
+
                 if (entry == null)
                 {
                     UnregisterStoredVariant(baseKey, storageKey);
@@ -658,10 +719,13 @@ namespace TurboHTTP.Cache
             var eTag = responseHeadersForStorage.Get("ETag");
             var lastModified = responseHeadersForStorage.Get("Last-Modified");
             var pragmaNoCache = HasPragmaNoCache(responseHeadersForStorage);
-            var mustRevalidate = responseCacheControl.NoCache || responseCacheControl.MustRevalidate || pragmaNoCache;
+            // no-cache validates before every reuse (RFC 9111 section 5.2.2.4); must-revalidate only forbids stale reuse
+            // (section 5.2.2.2), so a fresh must-revalidate response is a HIT.
+            var alwaysValidate = responseCacheControl.NoCache || pragmaNoCache;
+            var noStaleReuse = responseCacheControl.MustRevalidate;
 
             if (!expiresAtUtc.HasValue
-                && !TryResolveMissingFreshness(nowUtc, mustRevalidate, eTag, lastModified, out expiresAtUtc))
+                && !TryResolveMissingFreshness(nowUtc, alwaysValidate, noStaleReuse, eTag, lastModified, out expiresAtUtc))
             {
                 return default;
             }
@@ -692,14 +756,18 @@ namespace TurboHTTP.Cache
                 varyHeaders: varyHeaders,
                 varyKey: varyKey,
                 staleWhileRevalidate: responseCacheControl.StaleWhileRevalidate,
-                mustRevalidate: mustRevalidate,
+                alwaysValidate: alwaysValidate,
+                noStaleReuse: noStaleReuse,
                 trailers: trailers);
 
             return new PreparedCacheEntry(entry, signature);
         }
 
         // A response without explicit freshness (no max-age/s-maxage/Expires). Returns false when it must not be stored.
-        // - no-cache/must-revalidate with a validator: stored without an expiry; MustRevalidate makes every use revalidate.
+        // - no-cache with a validator: stored without an expiry; AlwaysValidate makes every use revalidate.
+        // - must-revalidate with a validator: stored even under DoNotCacheWithoutFreshness, with a zero lifetime (or the
+        //   heuristic one once DoNotCacheWithoutFreshness is off); never a null expiry: must-revalidate alone allows
+        //   fresh HITs, so null would be a HIT forever.
         // - DoNotCacheWithoutFreshness: not stored.
         // - heuristic freshness on: the configured lifetime (RFC 9111 section 4.2.2).
         // - otherwise the freshness lifetime is zero (RFC 9111 section 4.2: no explicit or heuristic lifetime means stale),
@@ -707,18 +775,21 @@ namespace TurboHTTP.Cache
         //   mean "never expires" (CacheEntry.IsExpired) and serve the response as a HIT forever.
         private bool TryResolveMissingFreshness(
             DateTime nowUtc,
-            bool mustRevalidate,
+            bool alwaysValidate,
+            bool noStaleReuse,
             string eTag,
             string lastModified,
             out DateTime? expiresAtUtc)
         {
             expiresAtUtc = null;
             var hasValidator = !string.IsNullOrEmpty(eTag) || !string.IsNullOrEmpty(lastModified);
-            var revalidateOnEveryUse = mustRevalidate && hasValidator;
-            if (!revalidateOnEveryUse && _policy.DoNotCacheWithoutFreshness)
+            var revalidateOnEveryUse = alwaysValidate && hasValidator;
+            if (!(hasValidator && (alwaysValidate || noStaleReuse)) && _policy.DoNotCacheWithoutFreshness)
                 return false;
 
-            if (_policy.EnableHeuristicFreshness)
+            // Heuristics apply only once DoNotCacheWithoutFreshness is off (documented on the policy). Under it, a
+            // must-revalidate response stored through the validator bypass gets a zero lifetime below, not a fresh HIT.
+            if (_policy.EnableHeuristicFreshness && !_policy.DoNotCacheWithoutFreshness)
             {
                 expiresAtUtc = AddClamped(nowUtc, _policy.HeuristicFreshnessLifetime);
                 return true;
@@ -791,10 +862,11 @@ namespace TurboHTTP.Cache
             var expiresAtUtc = ResolveExpiry(nowUtc, cacheControl, mergedHeaders, isSharedCache: false);
             var eTag = mergedHeaders.Get("ETag");
             var lastModified = mergedHeaders.Get("Last-Modified");
-            var mustRevalidate = cacheControl.NoCache || cacheControl.MustRevalidate || HasPragmaNoCache(mergedHeaders);
+            var alwaysValidate = cacheControl.NoCache || HasPragmaNoCache(mergedHeaders);
+            var noStaleReuse = cacheControl.MustRevalidate;
 
             if (!expiresAtUtc.HasValue
-                && !TryResolveMissingFreshness(nowUtc, mustRevalidate, eTag, lastModified, out expiresAtUtc))
+                && !TryResolveMissingFreshness(nowUtc, alwaysValidate, noStaleReuse, eTag, lastModified, out expiresAtUtc))
             {
                 return default;
             }
@@ -816,7 +888,8 @@ namespace TurboHTTP.Cache
                 varyHeaders: varyHeaders,
                 varyKey: varyKey,
                 staleWhileRevalidate: cacheControl.StaleWhileRevalidate,
-                mustRevalidate: mustRevalidate,
+                alwaysValidate: alwaysValidate,
+                noStaleReuse: noStaleReuse,
                 trailers: existing.Trailers);
 
             return new PreparedCacheEntry(mergedEntry, signature);
@@ -1156,6 +1229,34 @@ namespace TurboHTTP.Cache
             UnregisterStoredVariant(baseKey, storageKey);
         }
 
+        // Caller cancellation propagates; every other storage fault is best-effort on the foreground path (#462).
+        // One filtered clause instead of a rethrowing OperationCanceledException clause before a catch-all (#320).
+        private static bool IsCallerCancellation(Exception exception, CancellationToken cancellationToken)
+        {
+            return exception is OperationCanceledException && cancellationToken.IsCancellationRequested;
+        }
+
+        // A stale entry that cannot be revalidated is dropped before the request goes to the network. Storage is
+        // best-effort on the foreground path (#462): a failed removal is logged and the entry stays indexed, so
+        // unsafe-method invalidation still reaches it and the network response's store replaces it.
+        private async Task RemoveUnusableEntryBestEffortAsync(
+            string baseKey,
+            string storageKey,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                await _policy.Storage.RemoveAsync(storageKey, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
+            {
+                TurboDiagnostics.Log("[TurboHTTP][Cache] Removal of an unusable entry failed", ex);
+                return;
+            }
+
+            UnregisterStoredVariant(baseKey, storageKey);
+        }
+
         private async Task InvalidateBaseKeyCoreAsync(string baseKey, CancellationToken cancellationToken)
         {
             var keys = new HashSet<string>(StringComparer.Ordinal)
@@ -1166,8 +1267,18 @@ namespace TurboHTTP.Cache
             foreach (var key in TakeStorageKeys(baseKey))
                 keys.Add(key);
 
+            // Every key is attempted: one failed removal must not leave the remaining variants stored (#462).
             foreach (var key in keys)
-                await _policy.Storage.RemoveAsync(key, cancellationToken).ConfigureAwait(false);
+            {
+                try
+                {
+                    await _policy.Storage.RemoveAsync(key, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
+                {
+                    TurboDiagnostics.Log("[TurboHTTP][Cache] Invalidation removal failed", ex);
+                }
+            }
         }
 
         private Task QueueMutationAndWaitAsync(
@@ -1316,6 +1427,41 @@ namespace TurboHTTP.Cache
 
         /// <summary>Background token; stays cancelled (not throwing) after <see cref="Dispose"/>. For tests.</summary>
         internal CancellationToken BackgroundWorkToken => _backgroundWorkToken;
+
+        /// <summary>Global bound on concurrent stale-while-revalidate background revalidations.</summary>
+        internal const int DefaultMaxBackgroundRevalidations = 8;
+
+        /// <summary>Test seam: the global background-revalidation bound. Set before the first request.</summary>
+        internal int MaxBackgroundRevalidations
+        {
+            get
+            {
+                lock (_backgroundRevalidationLock)
+                {
+                    return _maxBackgroundRevalidations;
+                }
+            }
+            set
+            {
+                if (value < 1)
+                    throw new ArgumentOutOfRangeException(nameof(value));
+                lock (_backgroundRevalidationLock)
+                {
+                    _maxBackgroundRevalidations = value;
+                }
+            }
+        }
+
+        internal int BackgroundRevalidationCount
+        {
+            get
+            {
+                lock (_backgroundRevalidationLock)
+                {
+                    return _backgroundRevalidations.Count;
+                }
+            }
+        }
 
         internal int PendingMutationCount
         {

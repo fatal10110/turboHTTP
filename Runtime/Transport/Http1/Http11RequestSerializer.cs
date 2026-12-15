@@ -233,32 +233,7 @@ namespace TurboHTTP.Transport.Http1
 
         private static RequestBodyWriteMode ResolveBodyWriteMode(UHttpRequestBody content)
         {
-            if (content == null)
-                return RequestBodyWriteMode.None;
-
-            bool hasRequestTrailers = content.TrailerProvider != null;
-            if (content.TryGetBufferedData(out var bufferedBody))
-            {
-                if (bufferedBody.IsEmpty)
-                    return hasRequestTrailers
-                        ? RequestBodyWriteMode.Chunked
-                        : RequestBodyWriteMode.None;
-
-                return RequestBodyWriteMode.FromKnownLength(bufferedBody.Length, bufferedBody);
-            }
-
-            var contentLength = content.Length;
-            if (!contentLength.HasValue)
-                return RequestBodyWriteMode.Chunked;
-
-            if (contentLength.Value <= 0)
-            {
-                return hasRequestTrailers
-                    ? RequestBodyWriteMode.Chunked
-                    : RequestBodyWriteMode.None;
-            }
-
-            return RequestBodyWriteMode.FromKnownLength(contentLength.Value, default);
+            return RequestBodyFraming.Resolve(content);
         }
 
         private static void ValidateTrailerCompatibility(
@@ -375,24 +350,20 @@ namespace TurboHTTP.Transport.Http1
                 }
             }
 
-            // 4. Transport-owned framing headers.
-            if (bodyWriteMode.Kind == RequestBodyWriteKind.KnownLength)
+            // 4. Transport-owned framing headers. The Content-Length value is the decision HTTP/2 shares
+            // (RequestBodyFraming): the body's known length, or 0 for a method that defines content
+            // but has none (RFC 9110 Section 8.6, #631). A caller-set Content-Length was skipped
+            // above, so the head carries exactly one.
+            long contentLengthHeader = RequestBodyFraming.GetContentLengthHeaderValue(request.Method, bodyWriteMode);
+            if (contentLengthHeader != RequestBodyFraming.NoContentLength)
             {
                 headerWriter.Append("Content-Length: ");
-                headerWriter.AppendLong(bodyWriteMode.KnownLength.Value);
+                headerWriter.AppendLong(contentLengthHeader);
                 headerWriter.Append("\r\n");
             }
             else if (bodyWriteMode.Kind == RequestBodyWriteKind.Chunked)
             {
                 headerWriter.Append("Transfer-Encoding: chunked\r\n");
-            }
-            else if (request.Method.HasBody())
-            {
-                // RFC 9110 Section 8.6: a method that defines content (POST, PUT, PATCH) sends
-                // Content-Length: 0 when there is none, so the server does not have to guess the
-                // framing (#631). A caller-set Content-Length was skipped above, so the head
-                // carries exactly one. Other methods keep sending no framing header.
-                headerWriter.Append("Content-Length: 0\r\n");
             }
 
             if (hasRequestTrailers)
@@ -724,45 +695,6 @@ namespace TurboHTTP.Transport.Http1
                 else
                     _writer.Dispose();
             }
-        }
-
-        private readonly struct RequestBodyWriteMode
-        {
-            private RequestBodyWriteMode(
-                RequestBodyWriteKind kind,
-                long? knownLength,
-                ReadOnlyMemory<byte> bufferedBody)
-            {
-                Kind = kind;
-                KnownLength = knownLength;
-                BufferedBody = bufferedBody;
-            }
-
-            public RequestBodyWriteKind Kind { get; }
-
-            public long? KnownLength { get; }
-
-            public ReadOnlyMemory<byte> BufferedBody { get; }
-
-            public static RequestBodyWriteMode None => new RequestBodyWriteMode(
-                RequestBodyWriteKind.None,
-                null,
-                ReadOnlyMemory<byte>.Empty);
-
-            public static RequestBodyWriteMode Chunked => new RequestBodyWriteMode(
-                RequestBodyWriteKind.Chunked,
-                null,
-                ReadOnlyMemory<byte>.Empty);
-
-            public static RequestBodyWriteMode FromKnownLength(long length, ReadOnlyMemory<byte> bufferedBody) =>
-                new RequestBodyWriteMode(RequestBodyWriteKind.KnownLength, length, bufferedBody);
-        }
-
-        private enum RequestBodyWriteKind
-        {
-            None,
-            Chunked,
-            KnownLength
         }
     }
 }

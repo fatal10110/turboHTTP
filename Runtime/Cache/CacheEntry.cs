@@ -35,11 +35,25 @@ namespace TurboHTTP.Cache
         /// <summary> Gets the duration this entry can be served stale while revalidating in the background. </summary>
         public TimeSpan? StaleWhileRevalidate { get; }
         /// <summary>
-        /// Gets a value indicating whether this entry must be revalidated with the origin before every reuse
-        /// (<c>must-revalidate</c> or <c>no-cache</c>, RFC 9111 section 5.2.2). When true the entry is never served fresh and
+        /// Gets a value indicating whether this entry needs validation with the origin before some reuse: true when
+        /// <see cref="AlwaysValidate"/> or <see cref="NoStaleReuse"/> is true. A custom <see cref="ICacheStorage"/> that
+        /// round-trips only this value through the constructor taking <c>mustRevalidate</c> rebuilds an entry that is
+        /// validated before every reuse (the conservative reading); copy <see cref="AlwaysValidate"/> and
+        /// <see cref="NoStaleReuse"/> instead to keep a <c>must-revalidate</c> entry servable while fresh.
+        /// </summary>
+        public bool MustRevalidate => AlwaysValidate || NoStaleReuse;
+        /// <summary>
+        /// Gets a value indicating whether this entry must be validated with the origin before every reuse, fresh or not
+        /// (response <c>no-cache</c> or <c>Pragma: no-cache</c>, RFC 9111 section 5.2.2.4). When true the entry is never
+        /// served fresh and <see cref="StaleWhileRevalidate"/> does not apply.
+        /// </summary>
+        public bool AlwaysValidate { get; }
+        /// <summary>
+        /// Gets a value indicating whether this entry must not be served stale (<c>must-revalidate</c>, RFC 9111 sections
+        /// 4.2.4 and 5.2.2.2). The entry is served while fresh; once stale it is validated with the origin or not used, and
         /// <see cref="StaleWhileRevalidate"/> does not apply.
         /// </summary>
-        public bool MustRevalidate { get; }
+        public bool NoStaleReuse { get; }
         /// <summary>
         /// Gets the response trailer fields, kept apart from <see cref="Headers"/> (RFC 9111 section 3.1) and replayed on
         /// cache hits. Empty when the response had none. A custom <see cref="ICacheStorage"/> that rebuilds entries field
@@ -84,6 +98,11 @@ namespace TurboHTTP.Cache
         }
 
         /// <summary> Initializes a new instance of the <see cref="CacheEntry"/> class. </summary>
+        /// <param name="mustRevalidate">
+        /// True when the entry needs validation before reuse. It sets both <see cref="AlwaysValidate"/> and
+        /// <see cref="NoStaleReuse"/>; use the overload that takes them separately to serve a <c>must-revalidate</c> entry
+        /// while it is fresh.
+        /// </param>
         /// <param name="trailers">The response trailer fields to replay on hits, or null for none. The entry keeps a copy.</param>
         public CacheEntry(
             string key,
@@ -100,6 +119,53 @@ namespace TurboHTTP.Cache
             TimeSpan? staleWhileRevalidate,
             bool mustRevalidate,
             HttpHeaders trailers)
+            : this(
+                key,
+                statusCode,
+                headers,
+                body,
+                cachedAtUtc,
+                expiresAtUtc,
+                eTag,
+                lastModified,
+                responseUrl,
+                varyHeaders,
+                varyKey,
+                staleWhileRevalidate,
+                alwaysValidate: mustRevalidate,
+                noStaleReuse: mustRevalidate,
+                trailers: trailers)
+        {
+        }
+
+        /// <summary>
+        /// Initializes a new instance of the <see cref="CacheEntry"/> class with separate validation requirements.
+        /// </summary>
+        /// <param name="alwaysValidate">
+        /// True when the entry must be validated before every reuse (response <c>no-cache</c> or <c>Pragma: no-cache</c>,
+        /// RFC 9111 section 5.2.2.4). See <see cref="AlwaysValidate"/>.
+        /// </param>
+        /// <param name="noStaleReuse">
+        /// True when the entry must not be served stale (<c>must-revalidate</c>, RFC 9111 section 5.2.2.2). See
+        /// <see cref="NoStaleReuse"/>.
+        /// </param>
+        /// <param name="trailers">The response trailer fields to replay on hits, or null for none. The entry keeps a copy.</param>
+        public CacheEntry(
+            string key,
+            HttpStatusCode statusCode,
+            HttpHeaders headers,
+            ReadOnlyMemory<byte> body,
+            DateTime cachedAtUtc,
+            DateTime? expiresAtUtc,
+            string eTag,
+            string lastModified,
+            Uri responseUrl,
+            IReadOnlyList<string> varyHeaders,
+            string varyKey,
+            TimeSpan? staleWhileRevalidate,
+            bool alwaysValidate,
+            bool noStaleReuse,
+            HttpHeaders trailers)
         {
             Key = key ?? throw new ArgumentNullException(nameof(key));
             StatusCode = statusCode;
@@ -113,7 +179,8 @@ namespace TurboHTTP.Cache
             VaryHeaders = NormalizeVaryHeaders(varyHeaders);
             VaryKey = varyKey ?? string.Empty;
             StaleWhileRevalidate = staleWhileRevalidate;
-            MustRevalidate = mustRevalidate;
+            AlwaysValidate = alwaysValidate;
+            NoStaleReuse = noStaleReuse;
             Trailers = trailers == null || trailers.Count == 0 ? HttpHeaders.Empty : trailers.Clone();
         }
 
@@ -122,7 +189,7 @@ namespace TurboHTTP.Cache
         /// </summary>
         public bool IsFresh(DateTime utcNow)
         {
-            return !MustRevalidate && !IsExpired(utcNow);
+            return !AlwaysValidate && !IsExpired(utcNow);
         }
 
         /// <summary>
@@ -157,7 +224,7 @@ namespace TurboHTTP.Cache
         /// </summary>
         public bool IsStaleWhileRevalidate(DateTime utcNow)
         {
-            if (MustRevalidate || !ExpiresAtUtc.HasValue || !StaleWhileRevalidate.HasValue || !CanRevalidate())
+            if (AlwaysValidate || NoStaleReuse || !ExpiresAtUtc.HasValue || !StaleWhileRevalidate.HasValue || !CanRevalidate())
                 return false;
 
             var now = EnsureUtc(utcNow);
@@ -190,7 +257,8 @@ namespace TurboHTTP.Cache
                 varyHeaders: VaryHeaders,
                 varyKey: VaryKey,
                 staleWhileRevalidate: StaleWhileRevalidate,
-                mustRevalidate: MustRevalidate,
+                alwaysValidate: AlwaysValidate,
+                noStaleReuse: NoStaleReuse,
                 trailers: Trailers);
         }
 
