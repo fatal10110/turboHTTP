@@ -94,11 +94,14 @@ namespace TurboHTTP.Unity.Mobile
             {
                 await next(request, handler, context, effectiveToken).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException ex)
             {
                 if (!_policy.QueueOnAppPause
                     || !ShouldQueueOnCancellation(scope, cancellationToken, _policy.GracePeriodBeforeQueue))
                 {
+                    if (IsExpiryCancellation(scope, cancellationToken))
+                        throw CreateExpiredNotQueuedException(ex);
+
                     throw;
                 }
 
@@ -108,13 +111,13 @@ namespace TurboHTTP.Unity.Mobile
                 if (!IsReplayable(request))
                 {
                     Interlocked.Increment(ref _dropped);
-                    throw;
+                    throw CreateExpiredNotQueuedException(ex);
                 }
 
                 if (!_queue.TryEnqueue(request.Clone()))
                 {
                     Interlocked.Increment(ref _dropped);
-                    throw;
+                    throw CreateExpiredNotQueuedException(ex);
                 }
 
                 var replayKey = GetReplayDedupeKey(request);
@@ -172,6 +175,26 @@ namespace TurboHTTP.Unity.Mobile
                 return true;
 
             return request.Content.Replayability != RequestBodyReplayability.NonReplayable;
+        }
+
+        // The platform ended background execution, not the caller: the cancellation is the scope's.
+        private static bool IsExpiryCancellation(IBackgroundExecutionScope scope, CancellationToken requestToken)
+        {
+            return scope != null
+                && !requestToken.IsCancellationRequested
+                && scope.ExpirationToken.IsCancellationRequested;
+        }
+
+        // A request the caller did not cancel fails as a fault, not as an OperationCanceledException
+        // (#985), so callers that drop cancellations silently (the buffered bridge, SendCoroutine)
+        // still report it. Cancelled, not NetworkError: the retry policy must not re-send while the
+        // platform has ended background execution.
+        private static UHttpException CreateExpiredNotQueuedException(OperationCanceledException cancellation)
+        {
+            return new UHttpException(new UHttpError(
+                UHttpErrorType.Cancelled,
+                "Background execution time expired before the request completed, and the request was not queued for replay.",
+                cancellation));
         }
 
         private static bool ShouldQueueOnCancellation(
