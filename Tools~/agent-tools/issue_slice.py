@@ -12,7 +12,7 @@ and the phase document path. This prints:
   issue_slice.py <n> --full       the whole body and every comment
   issue_slice.py <n> --no-refs    skip the referenced-issue lookups
 
-Results are cached for --ttl minutes (default 30) under the waves root, so the
+Results are cached for --ttl minutes (default 30) under the agent-tools cache root (<lanewright state>/.cache), so the
 implementation and the review agent of a lane fetch an issue once. --refresh refetches.
 """
 
@@ -26,11 +26,11 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import wave_mail  # noqa: E402
+import agent_env  # noqa: E402
 
-REPO = wave_mail.GH_REPO
-CACHE = Path(os.environ.get("WAVES_ROOT", wave_mail.DEFAULT_ROOT)) / ".cache"
-GH = os.environ.get("WAVES_GH", "gh")
+REPO = agent_env.GH_REPO
+CACHE = agent_env.cache_root()
+GH = agent_env.gh_binary()
 COMMENT_CHARS = 900
 SEED_MARKER = re.compile(r"<!-- seed-key: [^>]+ -->\n?")
 

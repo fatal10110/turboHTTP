@@ -1,0 +1,2 @@
+- The PR body follows .github/pull_request_template.md: Summary, Acceptance criteria (each criterion with its hunk or test), Decisions, Wire / concurrency / limits, Local gates, Specialist rubrics (both rubrics applied by you, findings fixed), Follow-ups (each deferral with its issue number). Anything you will not deliver becomes (or amends) a follow-up issue in the owning milestone before you push (CLAUDE.md section 7, gap gate).
+- Leave a lane note's `audit-only` mark alone: such a lane closes already-fixed issues and files follow-ups, and returns no_change with no PR.

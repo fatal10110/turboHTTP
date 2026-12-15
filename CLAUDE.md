@@ -16,7 +16,7 @@ Scoped guides (bottom table) are loaded only when the task needs them.
 | `Runtime/Transport/BouncyCastle/Lib/` | vendored BouncyCastle (re-namespaced) | never, except `Lib/TurboHTTP.SecureProtocol.asmdef` (+ `.meta`): TurboHTTP-owned, kept by the re-vendor sync |
 | `Samples~/`, `Documentation~/` | customer samples and docs | yes, through a worktree |
 | `Development~/docs/` | phase plans, implementation journal, agent guides, reviews | yes |
-| `Tools~/`, `.github/`, `.githooks/`, `.claude/` | dev tooling, CI, agent skills (Unity ignores `~`/hidden folders) | yes |
+| `Tools~/`, `.github/`, `.githooks/`, `.claude/`, `.lanewright/` | dev tooling, CI, agent skills, the lanewright profile (Unity ignores `~`/hidden folders) | yes |
 | `../turboHTTP-worktrees/<task>/` | one linked worktree per task | yes |
 
 - The primary checkout is for reading. Code changes go through a worktree on a non-`main` branch.
@@ -75,7 +75,7 @@ with an RFC, follow the RFC and record the conflict in the PR.
   the fix. No wall-clock sleeps as synchronization, no public network outside `[Category("ExternalNetwork")]`.
 - Unity tests per change only scoped: `'./Tools~/unity/run-tests.sh' --platform EditMode|PlayMode --filter <regex>`
   (exit 3 = Unity not installed). PR CI does not run Unity tests (no license, #188): the full suites run
-  only in the periodic host-editor run (`testing.md`, after each waves run and before a milestone closes).
+  only in the periodic host-editor run (`testing.md`, after each lanewright run and before a milestone closes).
 - Device-only behavior (ALPN, ATS, NAT64, suspension) is marked `needs-device-validation`, never
   claimed as verified from the Editor.
 - Details: `testing.md`, `tooling.md`.
@@ -88,7 +88,7 @@ with an RFC, follow the RFC and record the conflict in the PR.
 | C# declaration, ranges, several lookups at once | `Tools~/agent-tools/look.py` |
 | issue or PR history | `Tools~/agent-tools/issue_search.py`, `pr_search.py`; live state via `gh -R fatal10110/turboHTTP` |
 | one issue with its references | `Tools~/agent-tools/issue_slice.py <n>` |
-| multi-PR run state | `Tools~/agent-tools/wave_mail.py status --run <run>` |
+| multi-PR run state | `node <plugin>/cli/lw.mjs --state <state> status --run <run>` (the lanewright CLI; [`.lanewright/README.md`](.lanewright/README.md)) |
 
 Batch lookups: every tool call re-sends the whole context. GitHub is the only authority for issue
 state.
@@ -113,7 +113,7 @@ Work comes from GitHub issues, ordered by milestone (v1.0-alpha â†’ v1.0-beta â†
    platform.md); its older "fixed"/"PASS" claims are leads, not evidence.
 6. **Deliver.** One PR per issue (or wave lane) against `main`, body per
    `.github/pull_request_template.md`, `Closes #N` only for fully met criteria. Never merge without
-   authorization (a `turbohttp-waves` invocation authorizes its merges).
+   authorization (starting a lanewright run authorizes the merges of its lanes).
 
 **Done** means: acceptance criteria met with tests, rubrics clean, gates pass, every gap has a
 milestone-assigned issue, the diff is scoped and the PR is open.
@@ -122,8 +122,11 @@ milestone-assigned issue, the diff is scoped and the PR is open.
 
 - Skills (`.claude/skills/`): `turbohttp-issue` (one issue), `turbohttp-pr-review` (review a PR),
   `turbohttp-perf-compat-review` (perf/compat pass of every review),
-  `turbohttp-pr-review-comments` (answer review comments), `turbohttp-waves` (multi-PR fan-out with
-  the `wave-*` agent types).
+  `turbohttp-pr-review-comments` (answer review comments).
+- Multi-PR fan-out is the [lanewright](https://github.com/fatal10110/lanewright) plugin
+  (`lanewright:plan`, `lanewright:run`) configured by `.lanewright/profile.json`; planning rules,
+  hot groups and the post-run checklist are in [`.lanewright/README.md`](.lanewright/README.md).
+  Its helper agent type is `rfc-researcher` (`.claude/agents/`).
 - Specialist reviewers: `unity-infrastructure-architect`, `unity-network-architect` (`.claude/agents/`).
 - Delegate only independent, bounded work; report back conclusions with file:line evidence.
 

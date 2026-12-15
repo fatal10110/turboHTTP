@@ -1,0 +1,2 @@
+- Title: imperative, under 70 characters, no model names.
+- Body: .github/pull_request_template.md filled in; `Closes #<issue>` only for fully met acceptance criteria, `Part of #<issue>` otherwise.
