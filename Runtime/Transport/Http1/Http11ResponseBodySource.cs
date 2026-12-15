@@ -28,6 +28,9 @@ namespace TurboHTTP.Transport.Http1
         // Buffered collectors pass the request-timeout token here; streaming callers pass None
         // once headers are delivered so body reads are governed only by the consumer token.
         private readonly CancellationToken _transportReadToken;
+        // The owning transport's lifetime (linked into _transportReadToken): once it is cancelled, a read
+        // ended by _transportReadToken was ended by the transport's Dispose, not by the deadline (#858).
+        private readonly CancellationToken _transportLifetimeToken;
         private readonly double _requestTimeoutSeconds;
         private readonly long? _length;
         private readonly TaskCompletionSource<HttpHeaders> _trailersSource;
@@ -51,7 +54,8 @@ namespace TurboHTTP.Transport.Http1
             ConnectionLease lease,
             CancellationToken transportReadToken,
             TimeSpan requestTimeout,
-            StreamingOptions streamingOptions = null)
+            StreamingOptions streamingOptions = null,
+            CancellationToken transportLifetimeToken = default)
         {
             if (head == null)
                 throw new ArgumentNullException(nameof(head));
@@ -63,6 +67,7 @@ namespace TurboHTTP.Transport.Http1
             _bodyKind = head.BodyKind;
             _keepAlive = head.KeepAlive;
             _transportReadToken = transportReadToken;
+            _transportLifetimeToken = transportLifetimeToken;
             _requestTimeoutSeconds = requestTimeout.TotalSeconds;
             _drainBufferBytes = streamingOptions?.DefaultStreamingReceiveBufferBytes ?? DefaultDrainBufferBytes;
             _bufferedDrainReuseThresholdBytes = streamingOptions?.BufferedDrainReuseThresholdBytes ?? BufferedDrainReuseThresholdBytes;
@@ -726,6 +731,15 @@ namespace TurboHTTP.Transport.Http1
 
         private UHttpException CreateTimeoutException(Exception inner)
         {
+            if (_transportLifetimeToken.IsCancellationRequested)
+            {
+                // The transport was disposed: the deadline did not fire, so this is not a Timeout (#858).
+                return new UHttpException(new UHttpError(
+                    UHttpErrorType.NetworkError,
+                    "The transport was disposed while the request was in flight.",
+                    inner));
+            }
+
             return new UHttpException(new UHttpError(
                 UHttpErrorType.Timeout,
                 $"Request timed out after {_requestTimeoutSeconds}s",

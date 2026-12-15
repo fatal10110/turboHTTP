@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -187,6 +188,7 @@ namespace TurboHTTP.Transport.Tcp
                     return;
                 _released = true;
             }
+            _pool?.UntrackLease(this);
             ReleaseSemaphoreOnce();
         }
 
@@ -227,6 +229,7 @@ namespace TurboHTTP.Transport.Tcp
 
             if (shouldReturn)
             {
+                _pool?.UntrackLease(this);
                 try
                 {
                     _pool.EnqueueConnection(connectionToReturn);
@@ -257,6 +260,7 @@ namespace TurboHTTP.Transport.Tcp
                     Connection?.Dispose();
                 }
             }
+            _pool?.UntrackLease(this);
             // Release semaphore OUTSIDE the lock to avoid holding lock during Release().
             // Only release if not already released by TransferOwnership or ReturnToPool.
             ReleaseSemaphoreOnce();
@@ -278,7 +282,7 @@ namespace TurboHTTP.Transport.Tcp
             }
             catch (ObjectDisposedException)
             {
-                // Pool was disposed while connection was in flight — safe to ignore.
+                // The pool never disposes its semaphores (#858); kept for a caller-supplied semaphore.
             }
         }
     }
@@ -322,6 +326,15 @@ namespace TurboHTTP.Transport.Tcp
         private readonly CancellationTokenSource _scavengeCts;
         private readonly Task _scavengeTask;
         private int _disposed;
+
+        // Cancelled first by Dispose: wakes the requests waiting for a per-host permit (#858). Never
+        // disposed itself, so an acquire racing Dispose can still link to its token.
+        private readonly CancellationTokenSource _lifetimeCts = new CancellationTokenSource();
+
+        // Leases handed out and not yet disposed, returned or transferred: Dispose closes their
+        // connections (#858). Guarded by _leaseLock; Dispose snapshots it after setting _disposed.
+        private readonly object _leaseLock = new object();
+        private readonly HashSet<ConnectionLease> _activeLeases = new HashSet<ConnectionLease>();
 
         private readonly ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>> _idleConnections
             = new ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>(StringComparer.OrdinalIgnoreCase);
@@ -527,14 +540,16 @@ namespace TurboHTTP.Transport.Tcp
 
             EvictSemaphoresIfNeeded(semaphoreKey);
 
-            var waitTask = semaphore.WaitAsync(ct);
-            if (waitTask.IsCompletedSuccessfully)
+            if (ct.IsCancellationRequested)
+                return new ValueTask<ConnectionLease>(Task.FromCanceled<ConnectionLease>(ct));
+
+            // A free permit is taken without blocking or allocating; ct was checked just above.
+            if (semaphore.Wait(0, CancellationToken.None))
             {
                 return AcquireConnectionWithOwnedPermit(poolKey, host, port, secure, semaphore, skipIdle, ct);
             }
 
             return new ValueTask<ConnectionLease>(AcquireConnectionAfterWaitAsync(
-                waitTask,
                 poolKey,
                 host,
                 port,
@@ -546,7 +561,6 @@ namespace TurboHTTP.Transport.Tcp
         }
 
         private async Task<ConnectionLease> AcquireConnectionAfterWaitAsync(
-            Task waitTask,
             string poolKey,
             string host,
             int port,
@@ -556,7 +570,21 @@ namespace TurboHTTP.Transport.Tcp
             Func<string, int, bool> skipAfterPermitWait,
             CancellationToken ct)
         {
-            await waitTask.ConfigureAwait(false);
+            // The pool lifetime is linked in: Dispose completes this wait with ObjectDisposedException
+            // instead of leaving it on a semaphore nobody releases again (#858).
+            using (var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetimeCts.Token))
+            {
+                try
+                {
+                    await semaphore.WaitAsync(waitCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    if (!ct.IsCancellationRequested && Volatile.Read(ref _disposed) != 0)
+                        throw new ObjectDisposedException(nameof(TcpConnectionPool));
+                    throw;
+                }
+            }
 
             // The permit is owned from here: a skip returns it at once.
             if (skipAfterPermitWait != null)
@@ -594,6 +622,9 @@ namespace TurboHTTP.Transport.Tcp
             // From this point, the semaphore permit is owned. ALL paths must release it.
             try
             {
+                if (Volatile.Read(ref _disposed) != 0)
+                    throw new ObjectDisposedException(nameof(TcpConnectionPool));
+
                 // Try to dequeue an idle connection
                 if (!skipIdle && _idleConnections.TryGetValue(poolKey, out var queue))
                 {
@@ -612,7 +643,7 @@ namespace TurboHTTP.Transport.Tcp
 
                             candidate.IsReused = true;
                             candidate.LastUsed = DateTime.UtcNow;
-                            return new ValueTask<ConnectionLease>(new ConnectionLease(this, semaphore, candidate));
+                            return new ValueTask<ConnectionLease>(TrackLease(semaphore, candidate));
                         }
                         candidate.Dispose();
                     }
@@ -658,12 +689,52 @@ namespace TurboHTTP.Transport.Tcp
                         connection.NegotiatedAlpnProtocol);
                 }
 
-                return new ConnectionLease(this, semaphore, connection);
+                return TrackLease(semaphore, connection);
             }
             catch
             {
                 semaphore.Release();
                 throw;
+            }
+        }
+
+        /// <summary>
+        /// Wraps <paramref name="connection"/> in a lease Dispose can find. After Dispose the connection is
+        /// closed and <see cref="ObjectDisposedException"/> thrown; the caller still owns the permit.
+        /// </summary>
+        private ConnectionLease TrackLease(SemaphoreSlim semaphore, PooledConnection connection)
+        {
+            var lease = new ConnectionLease(this, semaphore, connection);
+            lock (_leaseLock)
+            {
+                if (Volatile.Read(ref _disposed) == 0)
+                {
+                    _activeLeases.Add(lease);
+                    return lease;
+                }
+            }
+
+            connection.Dispose();
+            throw new ObjectDisposedException(nameof(TcpConnectionPool));
+        }
+
+        /// <summary>Forgets <paramref name="lease"/> once it no longer owns a connection of this pool.</summary>
+        internal void UntrackLease(ConnectionLease lease)
+        {
+            lock (_leaseLock)
+            {
+                _activeLeases.Remove(lease);
+            }
+        }
+
+        internal int ActiveLeaseCountForTest
+        {
+            get
+            {
+                lock (_leaseLock)
+                {
+                    return _activeLeases.Count;
+                }
             }
         }
 
@@ -685,6 +756,14 @@ namespace TurboHTTP.Transport.Tcp
                 : connection.PoolKey;
             var queue = _idleConnections.GetOrAdd(key, _ => new ConcurrentQueue<PooledConnection>());
             queue.Enqueue(connection);
+
+            // Raced with Dispose (#858): it set _disposed before draining, so either its drain saw this
+            // connection or this read sees _disposed (the CAS is a full fence on both sides).
+            if (Interlocked.CompareExchange(ref _disposed, 0, 0) != 0)
+            {
+                while (queue.TryDequeue(out var raced))
+                    raced.Dispose();
+            }
         }
 
         internal bool TryGetTlsProviderName(string hostFragment, out string providerName)
@@ -1006,13 +1085,22 @@ namespace TurboHTTP.Transport.Tcp
         }
 
         /// <summary>
-        /// Stops the idle-connection scavenger and closes every idle pooled connection. Leases still
-        /// outstanding keep their connection until they are disposed. Idempotent.
+        /// Stops the idle-connection scavenger, fails every request waiting for a per-host permit with
+        /// <see cref="ObjectDisposedException"/>, and closes every idle pooled connection and the connection
+        /// of every outstanding lease (a lease whose connection moved to another owner keeps it).
+        /// Idempotent.
         /// </summary>
         public void Dispose()
         {
             if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0)
                 return;
+
+            // First: permit waiters complete instead of waiting on semaphores nobody releases (#858).
+            try
+            {
+                _lifetimeCts.Cancel();
+            }
+            catch { /* best effort: a linked callback threw */ }
 
             try
             {
@@ -1040,11 +1128,24 @@ namespace TurboHTTP.Transport.Tcp
             }
             _idleConnections.Clear();
 
-            // Dispose all semaphores
-            foreach (var kvp in _semaphores)
+            // Outstanding leases: close their connections; a read or write in flight fails (#858).
+            ConnectionLease[] outstanding;
+            lock (_leaseLock)
             {
-                kvp.Value.Dispose();
+                outstanding = new ConnectionLease[_activeLeases.Count];
+                _activeLeases.CopyTo(outstanding);
+                _activeLeases.Clear();
             }
+
+            foreach (var lease in outstanding)
+            {
+                try { lease.Dispose(); }
+                catch { /* best effort */ }
+            }
+
+            // The semaphores are dropped, never disposed: a lease still holding a permit releases it
+            // later, and SemaphoreSlim.Dispose neither completes async waiters nor tolerates a later
+            // Release (#858).
             _semaphores.Clear();
         }
     }
