@@ -238,9 +238,12 @@ namespace TurboHTTP.Unity
             {
                 _onSuccess(result);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                // Unchanged behavior: a throwing onSuccess is not routed to onError (#955).
+                // A fault in the caller's callback, not in the request: it is logged, never routed
+                // to onError (the terminal gate already chose onSuccess), and the coroutine step still
+                // returns so the binding is released (#955).
+                UnityEngine.Debug.LogException(ex);
             }
         }
 

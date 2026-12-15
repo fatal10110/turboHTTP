@@ -84,7 +84,8 @@ namespace TurboHTTP.Tests.Mobile
                 using var request = new UHttpRequest(HttpMethod.POST, new Uri("https://example.test/post"))
                     .WithStreamBody(stream, contentLength: 4, leaveOpen: true);
 
-                await TestHelpers.AssertThrowsAsync<OperationCanceledException>(async () =>
+                // The expiry, not the caller, ended the request: a fault, not a cancellation (#985).
+                var failure = await TestHelpers.AssertThrowsAsync<UHttpException>(async () =>
                 {
                     await TransportDispatchHelper.CollectResponseAsync(
                         interceptor.Wrap((req, handler, ctx, ct) =>
@@ -98,6 +99,8 @@ namespace TurboHTTP.Tests.Mobile
                         CancellationToken.None);
                 });
 
+                Assert.AreEqual(UHttpErrorType.Cancelled, failure.HttpError.Type);
+                Assert.IsInstanceOf<OperationCanceledException>(failure.InnerException);
                 Assert.AreEqual(0, interceptor.Queued);
                 Assert.AreEqual(1, interceptor.Dropped);
                 Assert.IsFalse(plugin.Calls.Exists(call => call.StartsWith("enqueue:", StringComparison.Ordinal)));
