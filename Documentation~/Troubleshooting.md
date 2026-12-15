@@ -38,9 +38,14 @@ Common issues and solutions for TurboHTTP.
 
 ### "Cannot access a disposed object" on the second Play
 
-With Enter Play Mode set to skip domain reload (the default for new projects from Unity 6.6), static fields keep their values between Play sessions, but TurboHTTP replaces its default transport when a session starts. A `UHttpClient` kept in a static field from an earlier session is then unusable. Create it once per session:
+With Enter Play Mode set to skip domain reload (the default for new projects from Unity 6.6), static fields keep their values between Play sessions, and TurboHTTP disposes the previous session's default transport when a new session starts.
+
+A `UHttpClient` that uses the shared default transport (no `UHttpClientOptions.Transport`, and default `TlsBackend`, `ConnectionPool`, `Http2` and `Streaming` options) sends each request through the current default, so a client kept in a static field keeps working in the next session.
+
+A client with its own transport keeps that transport, and the connections it opened, for its lifetime: one created with `UHttpClientOptions.Transport`, or with a non-default `TlsBackend`, `ConnectionPool`, `Http2` or `Streaming` option (the client then creates and owns a dedicated transport). TurboHTTP does not replace or dispose it between sessions, and if your code disposes it, the kept client fails with "Cannot access a disposed object". Create such clients once per session and dispose them when the next one starts:
 
 ```csharp
+using System;
 using TurboHTTP.Core;
 using UnityEngine;
 
@@ -48,7 +53,14 @@ public static class Api
 {
     private static UHttpClient _client;
 
-    public static UHttpClient Client => _client ??= new UHttpClient();
+    public static UHttpClient Client => _client ??= CreateClient();
+
+    private static UHttpClient CreateClient()
+    {
+        var options = new UHttpClientOptions();
+        options.ConnectionPool.ConnectionIdleTimeout = TimeSpan.FromMinutes(5);
+        return new UHttpClient(options);
+    }
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
     private static void ResetClient()

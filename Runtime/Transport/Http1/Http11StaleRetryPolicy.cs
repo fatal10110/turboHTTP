@@ -105,6 +105,29 @@ namespace TurboHTTP.Transport.Http1
                 Http11Failure.IsConnectionFailure(ex);
         }
 
+        /// <summary>
+        /// The one classification of a failed attempt for the single filtered catch clause of the stale
+        /// retry (#320, #826): a retry on a new connection (<see cref="ShouldRetryOnNewConnection"/>), a
+        /// committed non-replayable body failure to surface
+        /// (<see cref="ShouldSurfaceCommittedNonReplayableBodyFailure"/>), or neither. The two exclude
+        /// each other (a retry needs a replayable body, the surfaced failure a non-replayable one), and
+        /// the retry is checked first, as the former clause order did.
+        /// </summary>
+        internal Http11AttemptFailure ClassifyAttemptFailure(
+            Exception ex,
+            bool connectionIsReused,
+            UHttpRequest request,
+            Http11RequestWriteState writeState,
+            CancellationToken transportToken)
+        {
+            if (ShouldRetryOnNewConnection(ex, connectionIsReused, request, writeState))
+                return Http11AttemptFailure.RetryOnNewConnection;
+
+            return ShouldSurfaceCommittedNonReplayableBodyFailure(request, writeState, transportToken, ex)
+                ? Http11AttemptFailure.CommittedNonReplayableBody
+                : Http11AttemptFailure.Rethrow;
+        }
+
         internal static UHttpException CreateCommittedNonReplayableBodyFailure(Exception ex)
         {
             return new UHttpException(new UHttpError(
@@ -112,5 +135,18 @@ namespace TurboHTTP.Transport.Http1
                 "Connection failed after a non-replayable request body started sending. The request cannot be retried.",
                 ex));
         }
+    }
+
+    /// <summary>What the stale-retry dispatch does with a failed attempt (<see cref="Http11StaleRetryPolicy.ClassifyAttemptFailure"/>).</summary>
+    internal enum Http11AttemptFailure
+    {
+        /// <summary>The failure propagates unchanged.</summary>
+        Rethrow,
+
+        /// <summary>The request is sent once more on a new connection.</summary>
+        RetryOnNewConnection,
+
+        /// <summary>A non-replayable body was committed: surfaces as a network error that says so.</summary>
+        CommittedNonReplayableBody
     }
 }

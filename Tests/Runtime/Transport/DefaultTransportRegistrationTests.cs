@@ -147,23 +147,113 @@ namespace TurboHTTP.Tests.Transport
         }
 
         [Test]
-        public void ClientKeptAcrossBootstrap_IsUnusable()
+        public void ClientKeptAcrossBootstrap_FollowsTheNewDefault()
         {
-            // The documented limit of Enter Play Mode without a domain reload (#1328): a client keeps
-            // the transport the next session's bootstrap disposes.
+            // Enter Play Mode without a domain reload (#1328): a client kept in a static field from the
+            // previous session sends through the default the new session's bootstrap registered, not
+            // through the transport it disposed.
             RawSocketTransport.EnsureRegistered();
             using var kept = new UHttpClient(new UHttpClientOptions { AllowCleartext = true });
+            var previous = kept.Transport;
 
             TurboHttpBootstrap.RegisterDefaultTransports();
 
+            Assert.That(kept.Transport, Is.InstanceOf<RawSocketTransport>());
+            Assert.That(kept.Transport, Is.Not.SameAs(previous), "the disposed default is not kept");
+            Assert.That(kept.Transport, Is.SameAs(HttpTransportFactory.Default));
+
+            // Nothing listens on the loopback discard port: the new transport reports a connection
+            // failure instead of the old one's ObjectDisposedException.
             var ex = AssertAsync.ThrowsAsync<UHttpException>(
                 async () => await kept.Get("http://127.0.0.1:9/").SendBufferedAsync());
-            Assert.That(ex.Message, Does.Contain("disposed"));
+            Assert.That(ex.Message, Does.Not.Contain("disposed"));
+        }
+
+        [Test]
+        public void ClientKeptAcrossDefaultReplacement_DispatchesOnlyToTheNewDefault()
+        {
+            var old = new CountingTransport();
+            HttpTransportFactory.Register(() => old);
+            using var kept = new UHttpClient(new UHttpClientOptions());
+            AssertCountedSend(kept);
+            Assert.That(old.DispatchCount, Is.EqualTo(1), "precondition");
+
+            // What the bootstrap does on a new Play session: detach and dispose the created default,
+            // register the factory of the next one.
+            var next = new CountingTransport();
+            HttpTransportFactory.DetachCreatedDefault()?.Dispose();
+            HttpTransportFactory.Register(() => next);
+
+            AssertCountedSend(kept);
+
+            Assert.That(next.DispatchCount, Is.EqualTo(1), "the new default received the dispatch");
+            Assert.That(old.DispatchCount, Is.EqualTo(1), "the disposed default received none");
+            Assert.That(old.DisposeCount, Is.EqualTo(1));
+            Assert.That(kept.Transport, Is.SameAs(next));
+
+            kept.Dispose();
+            Assert.That(next.DisposeCount, Is.Zero, "a client never disposes the shared default");
+        }
+
+        [Test]
+        public void ClientWithAnOwnedOptionsTransport_KeepsIt_AndDisposesIt()
+        {
+            var shared = new CountingTransport();
+            HttpTransportFactory.Register(() => shared);
+            var owned = new CountingTransport();
+            var client = new UHttpClient(new UHttpClientOptions { Transport = owned, DisposeTransport = true });
+
+            HttpTransportFactory.DetachCreatedDefault()?.Dispose();
+            HttpTransportFactory.Register(() => new CountingTransport());
+            AssertCountedSend(client);
+
+            Assert.That(client.Transport, Is.SameAs(owned));
+            Assert.That(owned.DispatchCount, Is.EqualTo(1));
+            Assert.That(shared.DispatchCount, Is.Zero);
+
+            client.Dispose();
+            Assert.That(owned.DisposeCount, Is.EqualTo(1), "an owned transport is disposed with its client");
+        }
+
+        [Test]
+        public void ClientWithNonDefaultOptions_KeepsItsOwnTransport_AndDisposesIt()
+        {
+            var shared = new CountingTransport();
+            var dedicated = new CountingTransport();
+            HttpTransportFactory.Register(
+                () => shared,
+                _ => throw new AssertionException("backend factory used"),
+                (Func<TlsBackend, ConnectionPoolOptions, Http2Options, StreamingOptions, IHttpTransport>)
+                ((_, _, _, _) => dedicated));
+            var options = new UHttpClientOptions();
+            options.ConnectionPool.ConnectionIdleTimeout = TimeSpan.FromMinutes(10);
+            var client = new UHttpClient(options);
+
+            HttpTransportFactory.DetachCreatedDefault()?.Dispose();
+            HttpTransportFactory.Register(() => new CountingTransport());
+            AssertCountedSend(client);
+
+            Assert.That(client.Transport, Is.SameAs(dedicated));
+            Assert.That(dedicated.DispatchCount, Is.EqualTo(1));
+            Assert.That(shared.DispatchCount, Is.Zero);
+
+            client.Dispose();
+            Assert.That(dedicated.DisposeCount, Is.EqualTo(1), "a client-created transport is disposed with its client");
+        }
+
+        private static void AssertCountedSend(UHttpClient client)
+        {
+            var ex = AssertAsync.ThrowsAsync<UHttpException>(
+                async () => await client.Get("https://example.invalid/").SendBufferedAsync());
+            Assert.That(ex.Message, Does.Contain(CountingTransport.DispatchMessage));
         }
 
         private sealed class CountingTransport : IHttpTransport
         {
+            public const string DispatchMessage = "counted dispatch";
+
             public int DisposeCount;
+            public int DispatchCount;
 
             public Task DispatchAsync(
                 UHttpRequest request,
@@ -171,7 +261,9 @@ namespace TurboHTTP.Tests.Transport
                 RequestContext context,
                 CancellationToken cancellationToken = default)
             {
-                throw new NotSupportedException("not dispatched in this test");
+                Interlocked.Increment(ref DispatchCount);
+                return Task.FromException(new UHttpException(
+                    new UHttpError(UHttpErrorType.NetworkError, DispatchMessage)));
             }
 
             public void Dispose()
