@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 
 namespace TurboHTTP.Transport.Tls
@@ -17,7 +16,7 @@ namespace TurboHTTP.Transport.Tls
         private const string SubjectAltNameOid = "2.5.29.17";
 
         /// <summary>
-        /// Throws <see cref="AuthenticationException"/> when <paramref name="host"/> is an IP literal
+        /// Throws <see cref="TlsHandshakeException"/> (<see cref="TlsFailureCategory.Certificate"/>) when <paramref name="host"/> is an IP literal
         /// and <paramref name="certificate"/> has no iPAddress subjectAltName entry for it. A DNS host
         /// is left to the platform's check.
         /// </summary>
@@ -44,7 +43,8 @@ namespace TurboHTTP.Transport.Tls
 
             if (!TlsCertificateNameMatcher.Matches(host, Array.Empty<string>(), Read(extension)))
             {
-                throw new AuthenticationException(
+                throw new TlsHandshakeException(
+                    TlsFailureCategory.Certificate,
                     "The server certificate has no iPAddress subjectAltName for " + TlsHostName.StripBrackets(host) +
                     "; a dNSName or CN that spells an address does not identify it (RFC 6125 1.7.2).");
             }

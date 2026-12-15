@@ -531,10 +531,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             TlsProviderSelector.ResetProbeState();
             try
             {
-                using var stream = new MemoryStream();
-                var tlsResult = new TlsResult(stream, "h2", "1.3", providerName: "SslStream");
-
-                InvokeMarkSslStreamViableIfAuto(TlsBackend.Auto, tlsResult);
+                InvokeMarkSslStreamViableIfAuto(TlsBackend.Auto, SslStreamTlsProvider.Instance);
 
                 Assert.AreEqual(1, GetSslStreamViabilityState());
                 Assert.IsFalse(TlsProviderSelector.IsSslStreamKnownBroken());
@@ -551,10 +548,12 @@ namespace TurboHTTP.Tests.Transport.Http1
             TlsProviderSelector.ResetProbeState();
             try
             {
-                using var stream = new MemoryStream();
-                var tlsResult = new TlsResult(stream, "h2", "1.3", providerName: "BouncyCastle");
+                // Identity by property (#933): a provider that only reports the name "SslStream" is not
+                // the platform provider.
+                InvokeMarkSslStreamViableIfAuto(TlsBackend.Auto, new NamedOnlyTlsProvider("SslStream"));
+                Assert.AreEqual(0, GetSslStreamViabilityState());
 
-                InvokeMarkSslStreamViableIfAuto(TlsBackend.Auto, tlsResult);
+                InvokeMarkSslStreamViableIfAuto(TlsBackend.Auto, new NamedOnlyTlsProvider("BouncyCastle"));
 
                 Assert.AreEqual(0, GetSslStreamViabilityState());
                 Assert.IsFalse(TlsProviderSelector.IsSslStreamKnownBroken());
@@ -1220,14 +1219,29 @@ namespace TurboHTTP.Tests.Transport.Http1
             queue.Enqueue(connection);
         }
 
-        private static void InvokeMarkSslStreamViableIfAuto(TlsBackend tlsBackend, TlsResult tlsResult)
+        private sealed class NamedOnlyTlsProvider : ITlsProvider
+        {
+            public NamedOnlyTlsProvider(string name)
+            {
+                ProviderName = name;
+            }
+
+            public string ProviderName { get; }
+
+            public bool IsAlpnSupported() => true;
+
+            public Task<TlsResult> WrapAsync(Stream innerStream, string host, string[] alpnProtocols, CancellationToken ct) =>
+                Task.FromResult(new TlsResult(innerStream, null, "1.3", providerName: ProviderName));
+        }
+
+        private static void InvokeMarkSslStreamViableIfAuto(TlsBackend tlsBackend, ITlsProvider tlsProvider)
         {
             var method = typeof(RawSocketTransport).GetMethod(
                 "MarkSslStreamViableIfAuto",
                 BindingFlags.NonPublic | BindingFlags.Static);
             Assert.IsNotNull(method);
 
-            method.Invoke(null, new object[] { tlsBackend, tlsResult });
+            method.Invoke(null, new object[] { tlsBackend, tlsProvider });
         }
 
         private static Task<TlsResult> InvokeEstablishConnectTunnelAsync(

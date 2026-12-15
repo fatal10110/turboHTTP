@@ -8,6 +8,7 @@ using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
+using TurboHTTP.Core;
 using TurboHTTP.Transport.Internal;
 
 namespace TurboHTTP.Transport.Tls
@@ -28,7 +29,7 @@ namespace TurboHTTP.Transport.Tls
     /// The protocol version is OS-negotiated (<see cref="HandshakeProtocols"/>) and anything
     /// below TLS 1.2 is rejected after the handshake.
     /// </summary>
-    internal sealed class SslStreamTlsProvider : ITlsProvider
+    internal sealed class SslStreamTlsProvider : ITlsProvider, IBuiltInTlsProvider
     {
         private const string Http11Protocol = "http/1.1";
 
@@ -72,12 +73,10 @@ namespace TurboHTTP.Transport.Tls
             _handshakeOverride = handshakeOverride ?? throw new ArgumentNullException(nameof(handshakeOverride));
         }
 
-        // Cached static delegate — eliminates per-WrapAsync delegate allocation since
-        // ValidateServerCertificate has no instance state.
-        private static readonly RemoteCertificateValidationCallback s_validateCertCallback =
-            new RemoteCertificateValidationCallback(ValidateServerCertificate);
-
         public string ProviderName => "SslStream";
+
+        /// <inheritdoc />
+        public TlsBackend Backend => TlsBackend.SslStream;
 
         // Set once by the type initializer: true when this runtime can build the ALPN options
         // (the same builder every connection uses; false when it throws, #303) and can report the
@@ -161,10 +160,46 @@ namespace TurboHTTP.Transport.Tls
 
         public bool IsAlpnSupported() => (_alpnSupported || _handshakeOverride != null) && !_alpnDisabled;
 
+        /// <summary>
+        /// Performs the handshake. Ownership (ITlsProvider remarks, #933): every failure disposes
+        /// <paramref name="innerStream"/>, including the argument and ALPN checks that run before the
+        /// <see cref="SslStream"/> exists. Failures are classified (#906): a handshake that cannot
+        /// succeed when repeated throws <see cref="TlsHandshakeException"/>, transport failures stay
+        /// <see cref="IOException"/>, cancellation stays <see cref="OperationCanceledException"/>.
+        /// </summary>
         public async Task<TlsResult> WrapAsync(
             Stream innerStream,
             string host,
             string[] alpnProtocols,
+            CancellationToken ct)
+        {
+            // One per handshake: records whether the certificate callback rejected the chain, the only
+            // evidence that tells a certificate verdict from any other AuthenticationException.
+            var certificateCheck = new CertificateCheck();
+            try
+            {
+                return await WrapCoreAsync(innerStream, host, alpnProtocols, certificateCheck, ct)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                if (innerStream != null)
+                {
+                    try { innerStream.Dispose(); } catch { }
+                }
+
+                var classified = ClassifyHandshakeFailure(ex, certificateCheck.RejectedErrors);
+                if (classified == null)
+                    throw;
+                throw classified;
+            }
+        }
+
+        private async Task<TlsResult> WrapCoreAsync(
+            Stream innerStream,
+            string host,
+            string[] alpnProtocols,
+            CertificateCheck certificateCheck,
             CancellationToken ct)
         {
             if (innerStream == null)
@@ -199,7 +234,7 @@ namespace TurboHTTP.Transport.Tls
             var sslStream = new SslStream(
                 innerStream,
                 leaveInnerStreamOpen: false,
-                userCertificateValidationCallback: s_validateCertCallback);
+                userCertificateValidationCallback: certificateCheck.Callback);
 
             try
             {
@@ -423,7 +458,8 @@ namespace TurboHTTP.Transport.Tls
         {
             if ((int)negotiated < (int)SslProtocols.Tls12)
             {
-                throw new AuthenticationException(
+                throw new TlsHandshakeException(
+                    TlsFailureCategory.Negotiation,
                     "TLS handshake negotiated " + negotiated +
                     "; TurboHTTP requires TLS 1.2 or newer.");
             }
@@ -443,8 +479,7 @@ namespace TurboHTTP.Transport.Tls
             return false;
         }
 
-        // Static: no instance state. Cached via s_validateCertCallback to avoid
-        // per-connection delegate allocation.
+        // The verdict of every handshake; CertificateCheck only records a rejection (#906).
         // Strict by design: only accepts chains with zero policy errors.
         // Certificate validation failures, hostname mismatches, and untrusted roots
         // all set sslPolicyErrors != None and propagate as AuthenticationException
@@ -456,6 +491,98 @@ namespace TurboHTTP.Transport.Tls
             SslPolicyErrors sslPolicyErrors)
         {
             return sslPolicyErrors == SslPolicyErrors.None;
+        }
+
+        /// <summary>
+        /// Classifies a handshake failure (#906). Returns null when <paramref name="ex"/> already is
+        /// the right exception: a <see cref="TlsHandshakeException"/>, a cancellation, an argument
+        /// error or a transport <see cref="IOException"/>.
+        /// </summary>
+        /// <param name="ex">What the handshake threw.</param>
+        /// <param name="rejectedErrors">
+        /// The policy errors the certificate callback rejected the chain for;
+        /// <see cref="SslPolicyErrors.None"/> when it accepted or never ran.
+        /// </param>
+        internal static Exception ClassifyHandshakeFailure(Exception ex, SslPolicyErrors rejectedErrors)
+        {
+            switch (ex)
+            {
+                case TlsHandshakeException _:
+                case OperationCanceledException _:
+                    return null;
+                case AuthenticationException authentication:
+                    if (rejectedErrors != SslPolicyErrors.None)
+                    {
+                        return new TlsHandshakeException(
+                            TlsFailureCategory.Certificate,
+                            "TLS handshake failed: the server certificate was rejected (" + rejectedErrors + "): " +
+                            authentication.Message,
+                            authentication);
+                    }
+
+                    // A runtime whose TLS stack cannot load reports it inside the AuthenticationException
+                    // (#450: TypeInitializationException under "A call to SSPI failed").
+                    return HasPlatformCause(authentication)
+                        ? new TlsHandshakeException(
+                            TlsFailureCategory.PlatformCapability,
+                            "TLS handshake failed: the platform TLS stack is unavailable: " + authentication.Message,
+                            authentication)
+                        : new TlsHandshakeException(
+                            TlsFailureCategory.Negotiation,
+                            "TLS handshake failed: " + authentication.Message,
+                            authentication);
+                default:
+                    // PlatformNotSupportedException from the ALPN decision (ShouldNegotiateAlpn,
+                    // ResolveAlpnOptions) and missing TLS APIs, metadata or AOT code.
+                    return TlsProviderSelector.IsPlatformTlsException(ex)
+                        ? new TlsHandshakeException(
+                            TlsFailureCategory.PlatformCapability,
+                            "TLS handshake failed: the platform cannot run it: " + ex.Message,
+                            ex)
+                        : null;
+            }
+        }
+
+        private static bool HasPlatformCause(Exception ex)
+        {
+            // Bounded: a cause chain is short, and a cyclic one must not hang the classifier.
+            var cause = ex.InnerException;
+            for (int depth = 0; cause != null && depth < 8; depth++, cause = cause.InnerException)
+            {
+                if (TlsProviderSelector.IsPlatformTlsException(cause))
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// The certificate callback of one handshake (#906): the same strict verdict as
+        /// <see cref="ValidateServerCertificate"/>, plus a record of the policy errors of a rejected
+        /// chain. The callback runs on the handshake's thread; the failure path reads the record after
+        /// awaiting the handshake (Volatile for the ARM64 / 32-bit IL2CPP memory model).
+        /// </summary>
+        private sealed class CertificateCheck
+        {
+            private int _rejectedErrors;
+
+            internal CertificateCheck()
+            {
+                Callback = Validate;
+            }
+
+            internal RemoteCertificateValidationCallback Callback { get; }
+
+            internal SslPolicyErrors RejectedErrors => (SslPolicyErrors)Volatile.Read(ref _rejectedErrors);
+
+            private bool Validate(object sender, X509Certificate certificate, X509Chain chain, SslPolicyErrors errors)
+            {
+                if (ValidateServerCertificate(sender, certificate, chain, errors))
+                    return true;
+
+                Volatile.Write(ref _rejectedErrors, (int)errors);
+                return false;
+            }
         }
 
         internal static string FormatTlsVersion(SslProtocols protocol)

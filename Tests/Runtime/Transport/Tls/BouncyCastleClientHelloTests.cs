@@ -119,7 +119,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 BouncyCastleLoopbackServer.DrainUntilClosed(stream);
             });
 
-            AssertAsync.ThrowsAsync<AuthenticationException>(
+            AssertAsync.ThrowsAsync<TlsHandshakeException>(
                 async () => await HandshakeAsync(provider, server.Port, host));
 
             var captured = Volatile.Read(ref clientHello);

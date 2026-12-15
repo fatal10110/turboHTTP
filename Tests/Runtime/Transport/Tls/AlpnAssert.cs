@@ -40,7 +40,7 @@ namespace TurboHTTP.Tests.Transport.Tls
         /// </summary>
         public static void FailIfProviderLostAlpn(ITlsProvider provider)
         {
-            if (provider.ProviderName == "SslStream" && SslStreamReportsAlpn && !provider.IsAlpnSupported())
+            if (TlsProviderSelector.IsSslStreamProvider(provider) && SslStreamReportsAlpn && !provider.IsAlpnSupported())
                 Assert.Fail("This runtime's SslStream has ALPN but the SslStream provider reports none (#303): h2 is never offered.");
         }
 

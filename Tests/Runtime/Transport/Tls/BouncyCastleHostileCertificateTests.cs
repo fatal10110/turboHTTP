@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Security.Authentication;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -14,7 +13,7 @@ namespace TurboHTTP.Tests.Transport.Tls
     /// provider against a scripted loopback server.
     /// <list type="bullet">
     /// <item>A server certificate nested 10,000 SEQUENCEs deep fails the handshake on the ASN.1
-    /// nesting bound (default depth 64) with a non-retryable <see cref="AuthenticationException"/>;
+    /// nesting bound (default depth 64) with a non-retryable <see cref="TlsHandshakeException"/>;
     /// the old library recursed without a bound.</item>
     /// <item>The ClientHello offers exactly the AEAD/ECDHE cipher suites of the strip (decision B:
     /// no CBC; no DHE, static RSA, PSK or SRP key exchange).</item>
@@ -59,7 +58,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 BouncyCastleLoopbackServer.DrainUntilClosed(stream);
             });
 
-            var ex = AssertAsync.ThrowsAsync<AuthenticationException>(
+            var ex = AssertAsync.ThrowsAsync<TlsHandshakeException>(
                 async () => await HandshakeAsync(provider, server.Port));
 
             StringAssert.Contains("bad_certificate(42)", ex.Message);
@@ -85,7 +84,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 BouncyCastleLoopbackServer.DrainUntilClosed(stream);
             });
 
-            AssertAsync.ThrowsAsync<AuthenticationException>(
+            AssertAsync.ThrowsAsync<TlsHandshakeException>(
                 async () => await HandshakeAsync(provider, server.Port));
 
             var captured = Volatile.Read(ref clientHello);

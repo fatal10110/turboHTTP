@@ -80,10 +80,10 @@ namespace TurboHTTP.Tests.Cache
                     TimeSpan.FromSeconds(10),
                     "Background cache mutations did not drain.");
 
-                // The index dropped /a; its Vary entry is unreachable through the index (and
-                // invalidation could no longer find it), so it must be removed from storage too.
+                // The index dropped /a; its Vary entry and its variant record (#470) are removed from
+                // storage too. /b and /c keep one variant and one record each.
                 Assert.AreEqual(2, middleware.VariantIndexCount);
-                Assert.AreEqual(2, await storage.GetCountAsync());
+                Assert.AreEqual(4, await storage.GetCountAsync());
                 middleware.Dispose();
             }).GetAwaiter().GetResult();
         }

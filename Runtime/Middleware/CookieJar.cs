@@ -459,7 +459,9 @@ namespace TurboHTTP.Middleware
                 return false;
 
             var name = nameValue.Substring(0, eqIndex).Trim();
-            var value = UnquoteCookieValue(nameValue.Substring(eqIndex + 1).Trim());
+            // RFC 6265 4.1.1: the DQUOTEs of a quoted cookie-value are part of the value, and the
+            // storage model (5.2) has no unquoting step, so the value is kept byte-for-byte.
+            var value = nameValue.Substring(eqIndex + 1).Trim();
             if (name.Length == 0)
                 return false;
 
@@ -869,17 +871,6 @@ namespace TurboHTTP.Middleware
                 return DateTime.SpecifyKind(value, DateTimeKind.Utc);
 
             return value.ToUniversalTime();
-        }
-
-        private static string UnquoteCookieValue(string value)
-        {
-            if (string.IsNullOrEmpty(value))
-                return string.Empty;
-
-            if (value.Length >= 2 && value[0] == '"' && value[value.Length - 1] == '"')
-                return value.Substring(1, value.Length - 2);
-
-            return value;
         }
 
         private bool ShadowsSecureCookieUnsafe(CookieRecord candidate)
