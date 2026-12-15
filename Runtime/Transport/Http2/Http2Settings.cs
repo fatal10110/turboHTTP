@@ -95,19 +95,22 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// Serialize client settings for the initial SETTINGS frame.
-        /// Sends ENABLE_PUSH according to <see cref="EnablePush"/> and
-        /// MAX_CONCURRENT_STREAMS=100.
+        /// Serialize client settings for the initial SETTINGS frame (RFC 9113 Section 6.5.2):
+        /// ENABLE_PUSH, MAX_CONCURRENT_STREAMS, INITIAL_WINDOW_SIZE and MAX_HEADER_LIST_SIZE from these
+        /// settings, and MAX_FRAME_SIZE when it differs from the protocol default of 16,384 (a peer
+        /// assumes the default for a setting that is not sent).
         /// </summary>
         public byte[] SerializeClientSettings()
         {
-            var settings = new List<(Http2SettingId, uint)>
+            var settings = new List<(Http2SettingId, uint)>(5)
             {
                 (Http2SettingId.EnablePush, EnablePush ? 1u : 0u),
-                (Http2SettingId.MaxConcurrentStreams, 100),
+                (Http2SettingId.MaxConcurrentStreams, (uint)MaxConcurrentStreams),
                 (Http2SettingId.InitialWindowSize, (uint)InitialWindowSize),
                 (Http2SettingId.MaxHeaderListSize, (uint)MaxHeaderListSize),
             };
+            if (MaxFrameSize != Http2Constants.DefaultMaxFrameSize)
+                settings.Add((Http2SettingId.MaxFrameSize, (uint)MaxFrameSize));
 
             byte[] payload = new byte[settings.Count * Http2Constants.SettingEntrySize];
             for (int i = 0; i < settings.Count; i++)
