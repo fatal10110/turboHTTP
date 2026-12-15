@@ -53,10 +53,14 @@ namespace TurboHTTP.Tests.Core
                     MinTimeout = TimeSpan.FromSeconds(1),
                     MaxTimeout = TimeSpan.FromSeconds(10)
                 };
+                // Two timeouts make the quality Poor, so the 4 s default is lengthened (x2, capped at 10 s).
+                var detector = new NetworkQualityDetector();
+                detector.AddSample(new NetworkQualitySample(4000, 4000, true, true, 0, false));
+                detector.AddSample(new NetworkQualitySample(4000, 4000, true, true, 0, false));
                 using var client = CreateClient(
                     transport,
-                    new AdaptiveInterceptor(policy, new NetworkQualityDetector()),
-                    defaultTimeout: TimeSpan.FromSeconds(20));
+                    new AdaptiveInterceptor(policy, detector),
+                    defaultTimeout: TimeSpan.FromSeconds(4));
                 var request = client.Post("https://shared.local/adaptive").WithStreamBody(new MemoryStream(new byte[] { 1, 2, 3 }));
                 var originalContent = request.Content;
                 var originalTimeout = request.Timeout;
