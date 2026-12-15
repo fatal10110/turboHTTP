@@ -13,7 +13,7 @@ namespace TurboHTTP.JSON
     /// <remarks>
     /// TurboHTTP's startup bootstrap (TurboHTTP.Complete) calls <see cref="EnsureRegistered"/>, so no
     /// startup code is needed normally. Call it yourself when that assembly is excluded from the
-    /// build (it is excluded on WebGL). User payloads (mock JSON responses, <c>GetJsonCoroutine&lt;T&gt;</c>,
+    /// build (it is excluded on WebGL, where builds need the <c>TURBOHTTP_ALLOW_WEBGL_BUILD</c> opt-out). User payloads (mock JSON responses, <c>GetJsonCoroutine&lt;T&gt;</c>,
     /// WebSocket JSON messages) go through <see cref="JsonSerializer"/>, so a serializer set with
     /// <see cref="JsonSerializer.SetDefault"/> is honored; record/replay files and OAuth token responses are
     /// parsed with <see cref="Lite.LiteJsonSerializer"/> whatever the default is. This call does not
