@@ -247,7 +247,8 @@ namespace TurboHTTP.Cache
                 varyHeaders: entry.VaryHeaders,
                 varyKey: entry.VaryKey,
                 staleWhileRevalidate: entry.StaleWhileRevalidate,
-                mustRevalidate: entry.MustRevalidate,
+                alwaysValidate: entry.AlwaysValidate,
+                noStaleReuse: entry.NoStaleReuse,
                 trailers: entry.Trailers);
         }
 
