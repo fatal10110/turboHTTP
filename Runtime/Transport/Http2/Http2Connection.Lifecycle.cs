@@ -51,25 +51,41 @@ namespace TurboHTTP.Transport.Http2
                 });
         }
 
+        /// <summary>
+        /// The read loop's GOAWAY before it fails the connection on a connection error (RFC 9113
+        /// Section 5.4.1, a SHOULD). Written only when <see cref="_writeLock"/> is free at once: the read
+        /// loop never waits for a writer (#686), whose write may be held by TCP back-pressure, so the
+        /// connection fails now and the GOAWAY is skipped when a write is in progress. Queued control
+        /// frames are not written after it.
+        /// </summary>
         private async Task SendGoAwayAsync(Http2ErrorCode errorCode)
         {
-            await SendFrameWithPooledPayloadAsync(
-                Http2FrameType.GoAway,
-                0,
-                8,
-                payload =>
-                {
-                    // Client-initiated GOAWAY should use lastStreamId=0 when server push is disabled.
-                    int lastStreamId = 0;
-                    payload[0] = (byte)((lastStreamId >> 24) & 0x7F);
-                    payload[1] = (byte)((lastStreamId >> 16) & 0xFF);
-                    payload[2] = (byte)((lastStreamId >> 8) & 0xFF);
-                    payload[3] = (byte)(lastStreamId & 0xFF);
-                    payload[4] = (byte)(((uint)errorCode >> 24) & 0xFF);
-                    payload[5] = (byte)(((uint)errorCode >> 16) & 0xFF);
-                    payload[6] = (byte)(((uint)errorCode >> 8) & 0xFF);
-                    payload[7] = (byte)((uint)errorCode & 0xFF);
-                }).ConfigureAwait(false);
+            if (!_writeLock.Wait(0))
+                return;
+
+            try
+            {
+                // Client-initiated GOAWAY uses lastStreamId=0: server push is disabled.
+                var payload = _controlFramePayload;
+                payload[0] = 0;
+                payload[1] = 0;
+                payload[2] = 0;
+                payload[3] = 0;
+                payload[4] = (byte)(((uint)errorCode >> 24) & 0xFF);
+                payload[5] = (byte)(((uint)errorCode >> 16) & 0xFF);
+                payload[6] = (byte)(((uint)errorCode >> 8) & 0xFF);
+                payload[7] = (byte)((uint)errorCode & 0xFF);
+                await WriteFrameLockedAsync(
+                        Http2FrameType.GoAway,
+                        Http2FrameFlags.None,
+                        0,
+                        new ReadOnlyMemory<byte>(payload, 0, 8))
+                    .ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
         }
 
         private async Task SendRstStreamAsync(int streamId, Http2ErrorCode errorCode)
@@ -120,7 +136,7 @@ namespace TurboHTTP.Transport.Http2
                 }
                 finally
                 {
-                    _writeLock.Release();
+                    await ReleaseWriteLockAsync().ConfigureAwait(false);
                 }
 
                 return true;
@@ -372,34 +388,31 @@ namespace TurboHTTP.Transport.Http2
             }
         }
 
-        private async Task MaybeSendConnectionWindowUpdateAsync(CancellationToken ct)
+        /// <summary>
+        /// Queues a connection WINDOW_UPDATE once the receive window fell below half its target and the
+        /// buffered bytes are within MaxConnectionBufferedBytes. Never waits (#686): called by the read
+        /// loop and by body consumers. The credit is applied before the frame is queued (RFC 9113
+        /// Section 6.9: once it is on the wire the read loop must already count the DATA it allows); a
+        /// queued frame is dropped only when the connection fails, which never uses the window again.
+        /// Throws <see cref="Http2ProtocolException"/> (ENHANCE_YOUR_CALM) when the control-frame queue
+        /// is full.
+        /// </summary>
+        private void QueueConnectionWindowUpdateIfNeeded()
         {
-            int currentWindow = Interlocked.CompareExchange(ref _connectionRecvWindow, 0, 0);
-            if (currentWindow >= _connectionRecvWindowTarget / 2)
+            if (!ShouldScheduleConnectionWindowUpdate())
                 return;
 
-            if (Interlocked.Read(ref _connectionBufferedBytes) > _maxConnectionBufferedBytes)
-                return;
-
-            try
+            bool queued = false;
+            lock (_connectionRecvWindowUpdateGate)
             {
-                await _connectionRecvWindowUpdateLock.WaitAsync(ct).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (_cts.IsCancellationRequested || ct.IsCancellationRequested)
-            {
-                return;
-            }
-
-            try
-            {
-                currentWindow = Interlocked.CompareExchange(ref _connectionRecvWindow, 0, 0);
+                int currentWindow = Interlocked.CompareExchange(ref _connectionRecvWindow, 0, 0);
                 if (currentWindow >= _connectionRecvWindowTarget / 2)
                     return;
 
                 // The read loop can continue decrementing the receive window between the optimistic
                 // read above and this serialized update. That may slightly over-advertise capacity,
-                // but aggregate buffering remains bounded by MaxConnectionBufferedBytes and the lock
-                // prevents overlapping WINDOW_UPDATE writes from compounding the race.
+                // but aggregate buffering remains bounded by MaxConnectionBufferedBytes and the gate
+                // prevents overlapping WINDOW_UPDATE decisions from compounding the race.
                 if (Interlocked.Read(ref _connectionBufferedBytes) > _maxConnectionBufferedBytes)
                     return;
 
@@ -408,36 +421,27 @@ namespace TurboHTTP.Transport.Http2
                     return;
 
                 Interlocked.Add(ref _connectionRecvWindow, increment);
-                await SendWindowUpdateAsync(0, increment).ConfigureAwait(false);
+                queued = EnqueueControlFrame(CreateWindowUpdateFrame(0, increment));
             }
-            catch (OperationCanceledException) when (_cts.IsCancellationRequested || ct.IsCancellationRequested)
-            {
-            }
-            finally
-            {
-                _connectionRecvWindowUpdateLock.Release();
-            }
+
+            // Outside the gate: a drain that starts here may write synchronously.
+            if (queued)
+                TryStartControlFrameDrain();
         }
 
+        /// <summary>
+        /// Body consumers: queues the connection WINDOW_UPDATE that freed buffer space allows. Runs on the
+        /// consumer's thread and never waits for <see cref="_writeLock"/>; a full control-frame queue
+        /// fails the connection.
+        /// </summary>
         private void ScheduleConnectionWindowUpdate()
         {
             if (_cts.IsCancellationRequested)
                 return;
 
-            if (Interlocked.CompareExchange(ref _connectionWindowUpdateScheduled, 1, 0) != 0)
-                return;
-
-            _ = RunScheduledConnectionWindowUpdateAsync();
-        }
-
-        private async Task RunScheduledConnectionWindowUpdateAsync()
-        {
             try
             {
-                await MaybeSendConnectionWindowUpdateAsync(CancellationToken.None).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (_cts.IsCancellationRequested)
-            {
+                QueueConnectionWindowUpdateIfNeeded();
             }
             catch (ObjectDisposedException)
             {
@@ -445,13 +449,6 @@ namespace TurboHTTP.Transport.Http2
             catch (Exception ex)
             {
                 FailAllStreams(ex);
-            }
-            finally
-            {
-                Interlocked.Exchange(ref _connectionWindowUpdateScheduled, 0);
-
-                if (!_cts.IsCancellationRequested && ShouldScheduleConnectionWindowUpdate())
-                    ScheduleConnectionWindowUpdate();
             }
         }
 
@@ -721,7 +718,6 @@ namespace TurboHTTP.Transport.Http2
                 _ = shutdownTasks.Exception;
 
             _cts?.Dispose();
-            _connectionRecvWindowUpdateLock?.Dispose();
             // _writeLock is deliberately not disposed. A frame write blocked past the shutdown (a
             // socket write may ignore its token, #197) still holds it, and requests queued behind
             // that write wait on it: SemaphoreSlim.Dispose never completes async waiters, and a
