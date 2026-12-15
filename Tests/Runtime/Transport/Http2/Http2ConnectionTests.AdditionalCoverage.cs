@@ -54,7 +54,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.AreEqual(Http2FrameType.Settings, clientAck.Type);
                 Assert.IsTrue(clientAck.HasFlag(Http2FrameFlags.Ack));
 
-                await Task.Delay(200, cts.Token);
+                // The read loop has handled everything up to a PING it answered: still no server ACK.
+                await Http2TestSync.ReadLoopBarrierAsync(serverCodec, cts.Token);
                 Assert.IsFalse(initTask.IsCompleted);
 
                 await serverCodec.WriteFrameAsync(new Http2Frame
@@ -536,16 +537,12 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = 0
                 }, cts.Token);
 
-                await serverCodec.ReadFrameAsync(16384, cts.Token);
+                // RFC 9113 Section 6.10: CONTINUATION without an open field block is a PROTOCOL_ERROR.
+                Assert.AreEqual((uint)Http2ErrorCode.ProtocolError, await Http2TestSync.ReadGoAwayErrorCodeAsync(serverCodec));
 
-                try
-                {
-                    await task1;
-                    Assert.Fail("Expected exception");
-                }
-                catch (Exception)
-                {
-                }
+                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await task1);
+                Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+                Assert.IsInstanceOf<Http2ProtocolException>(ex.HttpError.InnerException);
 
                 var request2 = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/new-stream"));
                 var ctx2 = new RequestContext(request2);

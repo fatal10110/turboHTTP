@@ -287,15 +287,14 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = 0
                 }, CancellationToken.None);
 
-                try
-                {
-                    await initTask;
-                    await Task.Delay(500);
-                    Assert.IsFalse(conn.IsAlive);
-                }
-                catch (Exception)
-                {
-                }
+                // RFC 9113 Section 6.5: SETTINGS on a stream other than 0 is a connection error of type PROTOCOL_ERROR.
+                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await initTask);
+                Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+                var pex = ex.HttpError.InnerException as Http2ProtocolException;
+                Assert.IsNotNull(pex, ex.ToString());
+                Assert.AreEqual(Http2ErrorCode.ProtocolError, pex.ErrorCode);
+                Assert.IsFalse(conn.IsAlive, "a connection error cancels the connection before InitializeAsync fails");
+                Assert.AreEqual((uint)Http2ErrorCode.ProtocolError, await Http2TestSync.ReadGoAwayErrorCodeAsync(serverCodec));
 
                 conn.Dispose();
             });
@@ -751,7 +750,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                         endStream: false),
                     cts.Token);
 
-                await Task.Delay(100, cts.Token);
+                // The read loop handled the response HEADERS once it answers a later PING.
+                await Http2TestSync.ReadLoopBarrierAsync(serverCodec, cts.Token);
 
                 var activeStreamsField = typeof(Http2Connection).GetField(
                     "_activeStreams",

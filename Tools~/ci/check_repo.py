@@ -25,6 +25,14 @@ Checks (all on git-tracked files):
             throws: IL2CPP (Unity 2021.3) emits the clauses of such a try as nested C++ try blocks, so an
             exception thrown or rethrown by an earlier clause is caught by a later clause of the same try (#320).
             A clause whose body awaits is exempt (the compiler runs its body after the try)
+  swallowedassert  no test try block that asserts is followed by a catch (Exception) or bare catch that drops what
+            it caught: NUnit's AssertionException is an Exception, so such a catch turns a failing assertion into a
+            pass (#893). A clause with a `when` filter, a throw, an assertion, or a use of the caught variable passes
+  delayassert  no fixed `await Task.Delay(...)` statement in Tests/ is followed by an assertion before the next
+            await or the end of its block (#895): wait for the event (a frame, a completion source), poll with
+            TestWait.UntilAsync, or drive the next deterministic step. A measurement window or a must-not-happen
+            window with no observable event says so in a `// delay-ok: <reason>` comment on the line of the
+            delay or the line above it
   native    every DllImport("__Internal") resolves to a native plugin under Plugins/, and on each player
             platform the plugin importer (platforms + define constraints) includes the plugin exactly when
             the managed #if guard compiles its callers (#176): a caller without the plugin fails the
@@ -33,7 +41,7 @@ Checks (all on git-tracked files):
             be listed in GatedPluginPaths of Editor/TurboHttpBackgroundPluginGate.cs, which applies exactly
             its Define, and every listed path must be such a plugin (#877)
 
-Usage: Tools~/ci/check_repo.py [meta|asmdef|json|unitynunit|ignores|reflect|il2cppfilter|coreapi|native|docs ...]   (default: all)
+Usage: Tools~/ci/check_repo.py [meta|asmdef|json|unitynunit|ignores|reflect|il2cppfilter|swallowedassert|delayassert|coreapi|native|docs ...]   (default: all)
 """
 import json
 import os
@@ -547,6 +555,134 @@ def check_il2cpp_filters(files):
     return errors
 
 
+# A call on any *Assert* type or helper: Assert.X, StringAssert.X, LogAssert.X, AssertAsync.X, Http2FailureAssert.X ...
+# or of an *Assert* member: TestHelpers.AssertThrowsAsync<T>(...), recorder.AssertNone() ...
+_ASSERTION = re.compile(r"(?:\b\w*Assert\w*\s*\.\s*\w+|\.\s*Assert\w*)\s*[<(]")
+_CATCH_ALL_TYPES = ("Exception", "System.Exception")
+
+
+def swallowed_assertions(src):
+    """(line, clause) of every unfiltered catch (Exception)/bare catch after a try block that asserts, when the
+    clause neither rethrows, asserts nor uses the exception it caught: it would swallow an AssertionException."""
+    code, found = _blank_cs_literals(src), []
+    for m in re.finditer(r"\btry\b", code):
+        i = _skip_ws(code, m.end())
+        if i >= len(code) or code[i] != "{":
+            continue
+        try_end = _closing(code, i, "{", "}")
+        if try_end < 0:
+            continue
+        asserts = _ASSERTION.search(code, i, try_end) is not None
+        k = _skip_ws(code, try_end + 1)
+        while code.startswith("catch", k) and not re.match(r"\w", code[k + 5:k + 6]):
+            start, k, filtered, declaration = k, _skip_ws(code, k + 5), False, ""
+            if code[k] == "(":
+                close = _closing(code, k, "(", ")")
+                declaration = code[k + 1:close].strip()
+                k = _skip_ws(code, close + 1)
+            if code.startswith("when", k) and not re.match(r"\w", code[k + 4:k + 5]):
+                k = _skip_ws(code, k + 4)
+                k = _skip_ws(code, _closing(code, k, "(", ")") + 1)
+                filtered = True
+            if k >= len(code) or code[k] != "{":
+                break
+            end = _closing(code, k, "{", "}")
+            if end < 0:
+                break
+            body = code[k:end + 1]
+            parts = declaration.split()
+            catch_all = not parts or parts[0] in _CATCH_ALL_TYPES
+            variable = parts[1] if len(parts) > 1 else None
+            if asserts and catch_all and not filtered and not _THROWS.search(body) and not _ASSERTION.search(body) \
+                    and not (variable and re.search(r"\b%s\b" % re.escape(variable), body)):
+                found.append((src.count("\n", 0, start) + 1, " ".join(src[start:src.find("{", start)].split())))
+            k = _skip_ws(code, end + 1)
+    return found
+
+
+def check_swallowed_assertions(files):
+    errors = []
+    for f in files:
+        if not (f.startswith("Tests/") and f.endswith(".cs")) or not os.path.exists(os.path.join(ROOT, f)):
+            continue
+        for line, clause in swallowed_assertions(open(os.path.join(ROOT, f), encoding="utf-8-sig").read()):
+            errors.append(f"swallowedassert: {f}:{line}: `{clause}` drops what it caught after a try block that "
+                          "asserts, so a failing assertion passes (#893); assert the failure with "
+                          "TestHelpers.AssertThrowsAsync/AssertAsync.ThrowsAsync or catch the specific type")
+    return errors
+
+
+_DELAY_STATEMENT = re.compile(r"(?:(?<=[;{}])|^)\s*await\s+Task\s*\.\s*Delay\s*\(", re.M)
+_DELAY_OK = re.compile(r"//\s*delay-ok:\s*\S")
+_AWAIT = re.compile(r"\bawait\b")
+
+
+def _is_loop_body(code, i):
+    """True when the statement at i is the braceless body of a while/for/foreach loop."""
+    j = i - 1
+    while j >= 0 and code[j].isspace():
+        j -= 1
+    if j < 0 or code[j] != ")":
+        return False
+    depth = 0
+    while j >= 0:
+        if code[j] == ")":
+            depth += 1
+        elif code[j] == "(":
+            depth -= 1
+            if depth == 0:
+                break
+        j -= 1
+    return re.search(r"\b(?:while|for|foreach)\s*$", code[max(0, j - 20):max(0, j)]) is not None
+
+
+def delays_then_assert(src):
+    """Line of every `await Task.Delay(...);` statement followed by an assertion before the next await or the
+    end of its block, without a `// delay-ok: <reason>` comment on its line or the line above."""
+    code, found = _blank_cs_literals(src), []
+    lines = src.split("\n")
+    for m in _DELAY_STATEMENT.finditer(code):
+        if _is_loop_body(code, code.index("await", m.start())):
+            continue  # a bounded poll: `while (!condition) await Task.Delay(...);`
+        open_paren = code.index("(", m.end() - 1)
+        close = _closing(code, open_paren, "(", ")")
+        if close < 0:
+            continue
+        end_statement = code.find(";", close)
+        if end_statement < 0:
+            continue
+        next_await = _AWAIT.search(code, end_statement)
+        limit = next_await.start() if next_await else len(code)
+        depth = 0
+        for j in range(end_statement + 1, limit):
+            if code[j] == "{":
+                depth += 1
+            elif code[j] == "}":
+                depth -= 1
+                if depth < 0:
+                    limit = j
+                    break
+        if not _ASSERTION.search(code, end_statement + 1, limit):
+            continue
+        line = code.count("\n", 0, m.end()) + 1
+        if any(_DELAY_OK.search(lines[n - 1]) for n in (line, line - 1) if 0 < n <= len(lines)):
+            continue
+        found.append(line)
+    return found
+
+
+def check_delay_then_assert(files):
+    errors = []
+    for f in files:
+        if not (f.startswith("Tests/") and f.endswith(".cs")) or not os.path.exists(os.path.join(ROOT, f)):
+            continue
+        for line in delays_then_assert(open(os.path.join(ROOT, f), encoding="utf-8-sig").read()):
+            errors.append(f"delayassert: {f}:{line}: a fixed Task.Delay is followed by an assertion (#895); await the "
+                          "event, poll with TestWait.UntilAsync or drive the next step, or justify a measurement or "
+                          "must-not-happen window with `// delay-ok: <reason>`")
+    return errors
+
+
 CORE_API_BASELINE = "Tools~/ci/api-baseline/core-public-types.txt"
 CORE_PUBLIC_TYPE_CAP = 60  # #77 acceptance criterion; raising it needs an architecture decision
 _PUBLIC_TYPE = re.compile(
@@ -832,12 +968,13 @@ def check_docs(files):
 
 
 def main():
-    wanted = sys.argv[1:] or ["meta", "asmdef", "json", "unitynunit", "ignores", "reflect", "il2cppfilter", "coreapi",
-                              "native", "docs"]
+    wanted = sys.argv[1:] or ["meta", "asmdef", "json", "unitynunit", "ignores", "reflect", "il2cppfilter",
+                              "swallowedassert", "delayassert", "coreapi", "native", "docs"]
     files = tracked()
     checks = {"meta": check_meta, "asmdef": check_asmdef, "json": check_json, "unitynunit": check_unity_nunit,
               "ignores": check_ignores,
-              "reflect": check_reflect, "il2cppfilter": check_il2cpp_filters, "coreapi": check_core_api, "native": check_native, "docs": check_docs}
+              "reflect": check_reflect, "il2cppfilter": check_il2cpp_filters,
+              "swallowedassert": check_swallowed_assertions, "delayassert": check_delay_then_assert, "coreapi": check_core_api, "native": check_native, "docs": check_docs}
     errors = []
     for w in wanted:
         errors += checks[w](files)

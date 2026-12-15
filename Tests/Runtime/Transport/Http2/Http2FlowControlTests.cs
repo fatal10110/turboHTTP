@@ -147,8 +147,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = 4
                 }, cts.Token);
 
-                // Connection should still be alive (no error)
-                await Task.Delay(100);
+                // Connection should still be alive (no error) once the read loop handled the WINDOW_UPDATE.
+                await Http2TestSync.ReadLoopBarrierAsync(serverCodec, cts.Token);
                 Assert.IsTrue(conn.IsAlive);
 
                 conn.Dispose();
@@ -210,8 +210,10 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = 4
                 }, cts.Token);
 
-                await Task.Delay(300);
-                Assert.IsFalse(conn.IsAlive);
+                // RFC 9113 Section 6.9: a zero increment on stream 0 is a connection error (PROTOCOL_ERROR).
+                Assert.AreEqual((uint)Http2ErrorCode.ProtocolError, await Http2TestSync.ReadGoAwayErrorCodeAsync(serverCodec));
+                // The GOAWAY is written before FailAllStreams cancels the connection.
+                await TestWait.UntilAsync(() => !conn.IsAlive, "the connection stays alive after its GOAWAY");
 
                 conn.Dispose();
             });
@@ -297,8 +299,9 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = 4
                 }, cts.Token);
 
-                await Task.Delay(300);
-                Assert.IsFalse(conn.IsAlive);
+                // RFC 9113 Section 6.9.1: a connection window above 2^31-1 is a FLOW_CONTROL_ERROR.
+                Assert.AreEqual((uint)Http2ErrorCode.FlowControlError, await Http2TestSync.ReadGoAwayErrorCodeAsync(serverCodec));
+                await TestWait.UntilAsync(() => !conn.IsAlive, "the connection stays alive after its GOAWAY");
 
                 conn.Dispose();
             });
@@ -406,7 +409,10 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 // Now we've sent 49152 bytes, window is 65535-49152=16383 which is < 32767
                 // The client should send a WINDOW_UPDATE for the connection
-                var windowUpdate = await serverCodec.ReadFrameAsync(16384, cts.Token);
+                // RFC 9113 Section 6.9 leaves the order of the stream and connection WINDOW_UPDATEs open (#1305):
+                // skip a stream-level one, bounded by the read timeout.
+                var windowUpdate = await ReadMatchingFrameAsync(
+                    serverCodec, f => f.Type == Http2FrameType.WindowUpdate && f.StreamId == 0, 5000);
                 Assert.AreEqual(Http2FrameType.WindowUpdate, windowUpdate.Type);
                 Assert.AreEqual(0, windowUpdate.StreamId); // Connection-level
 

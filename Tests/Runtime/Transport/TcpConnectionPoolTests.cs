@@ -289,6 +289,7 @@ namespace TurboHTTP.Tests.Transport
                     BuildTunnelPoolKey(server, "second.test", 443),
                     CancellationToken.None).AsTask();
 
+                // delay-ok: must-not-happen window, the lease stays pending; no pool waiter hook yet (#1333)
                 await Task.Delay(100);
                 Assert.IsFalse(pendingLeaseTask.IsCompleted);
 
@@ -396,6 +397,7 @@ namespace TurboHTTP.Tests.Transport
                 using var lease1 = await pool.GetConnectionAsync("127.0.0.1", server.Port, false, CancellationToken.None);
                 var task = pool.GetConnectionAsync("127.0.0.1", server.Port, false, CancellationToken.None);
 
+                // delay-ok: must-not-happen window, the lease stays pending; no pool waiter hook yet (#1333)
                 await Task.Delay(100);
                 Assert.IsFalse(task.IsCompleted);
 
@@ -417,6 +419,7 @@ namespace TurboHTTP.Tests.Transport
                 using var lease2 = await pool.GetConnectionAsync("127.0.0.1", server.Port, false, CancellationToken.None);
 
                 var task = pool.GetConnectionAsync("127.0.0.1", server.Port, false, CancellationToken.None);
+                // delay-ok: must-not-happen window, the lease stays pending; no pool waiter hook yet (#1333)
                 await Task.Delay(100);
                 Assert.IsFalse(task.IsCompleted);
 

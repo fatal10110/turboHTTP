@@ -206,19 +206,15 @@ namespace TurboHTTP.Tests.Files
                 var downloader = new FileDownloader(client);
                 var dest = Path.Combine(_tempDir, "progress.txt");
 
-                DownloadProgress lastProgress = null;
-                var options = new DownloadOptions
-                {
-                    Progress = new Progress<DownloadProgress>(p => lastProgress = p)
-                };
+                // Records inline on the reporting thread: every report landed before the download returned
+                // (Progress<T> would post each one to the thread pool, #884).
+                var progress = new RecordingProgress<DownloadProgress>();
+                var options = new DownloadOptions { Progress = progress };
 
                 await downloader.DownloadFileAsync(
                     "https://test.com/file", dest, options);
 
-                // Progress may be reported asynchronously via Progress<T>
-                // Wait briefly for the Progress callback to fire
-                await Task.Delay(100);
-
+                var lastProgress = progress.Last;
                 Assert.IsNotNull(lastProgress);
                 Assert.AreEqual(content.Length, lastProgress.BytesDownloaded);
                 Assert.AreEqual(content.Length, lastProgress.TotalBytes);
@@ -255,30 +251,19 @@ namespace TurboHTTP.Tests.Files
                 var downloader = new FileDownloader(client);
                 var dest = Path.Combine(_tempDir, "stream-progress.txt");
 
-                int progressCount = 0;
-                long maxBytesDownloaded = 0;
-                long maxTotalBytes = 0;
-                var options = new DownloadOptions
-                {
-                    Progress = new Progress<DownloadProgress>(progress =>
-                    {
-                        progressCount++;
-                        if (progress.BytesDownloaded > maxBytesDownloaded)
-                            maxBytesDownloaded = progress.BytesDownloaded;
-                        if (progress.TotalBytes > maxTotalBytes)
-                            maxTotalBytes = progress.TotalBytes;
-                    })
-                };
+                var progress = new RecordingProgress<DownloadProgress>();
+                var options = new DownloadOptions { Progress = progress };
 
                 var result = await downloader.DownloadFileAsync(
                     "https://test.com/file", dest, options);
 
-                await Task.Delay(100).ConfigureAwait(false);
-
+                var reports = progress.Snapshot();
                 Assert.AreEqual(9, result.FileSize);
-                Assert.That(progressCount, Is.GreaterThanOrEqualTo(3));
-                Assert.AreEqual(9, maxBytesDownloaded);
-                Assert.AreEqual(9, maxTotalBytes);
+                Assert.That(reports.Count, Is.GreaterThanOrEqualTo(3), "one report per chunk");
+                for (int i = 1; i < reports.Count; i++)
+                    Assert.GreaterOrEqual(reports[i].BytesDownloaded, reports[i - 1].BytesDownloaded, "reports are ordered");
+                Assert.AreEqual(9, reports[reports.Count - 1].BytesDownloaded);
+                Assert.AreEqual(9, reports[reports.Count - 1].TotalBytes);
                 Assert.AreEqual("abcdefghi", Encoding.UTF8.GetString(File.ReadAllBytes(dest)));
             }).GetAwaiter().GetResult();
         }

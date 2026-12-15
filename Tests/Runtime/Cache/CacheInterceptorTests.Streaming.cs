@@ -97,6 +97,7 @@ namespace TurboHTTP.Tests.Cache
                 var context = new RequestContext(request);
 
                 await pipeline.Pipeline(request, new PartialReadAndDisposeHandler(5), context, CancellationToken.None);
+                // delay-ok: must-not-happen window, an abandoned stream stores nothing; no commit event to await yet (#1333)
                 await Task.Delay(50).ConfigureAwait(false);
 
                 Assert.AreEqual(0, await storage.GetCountAsync().ConfigureAwait(false));
@@ -239,6 +240,7 @@ namespace TurboHTTP.Tests.Cache
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/write-failure"));
 
                 using var first = await pipeline.ExecuteAsync(request, new RequestContext(request));
+                // delay-ok: must-not-happen window, a failed accumulator must not store in the background; no commit seam yet (#1333)
                 await Task.Delay(50).ConfigureAwait(false);
                 using var second = await pipeline.ExecuteAsync(request, new RequestContext(request));
 
