@@ -1,5 +1,4 @@
 using System;
-using System.Buffers;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
@@ -15,6 +14,15 @@ namespace TurboHTTP.Unity
         /// <summary>
         /// Downloads content into Application.persistentDataPath using a validated relative path.
         /// </summary>
+        /// <remarks>
+        /// The body is streamed to a temporary sibling file and promoted atomically, so it is not limited
+        /// by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 or integrity mismatch
+        /// throws <see cref="UHttpException"/> (<see cref="UHttpErrorType.Unknown"/>) and leaves the
+        /// destination untouched. There is no resume; an interrupted download starts over.
+        /// The client's request timeout covers only the time until the response headers arrive; the
+        /// body is not bounded by it, so bound a long or possibly stalled body with
+        /// <paramref name="cancellationToken"/>.
+        /// </remarks>
         public static Task<string> DownloadToPersistentDataAsync(
             this UHttpClient client,
             string url,
@@ -34,6 +42,15 @@ namespace TurboHTTP.Unity
         /// <summary>
         /// Downloads content into Application.persistentDataPath using optional atomic-write options.
         /// </summary>
+        /// <remarks>
+        /// The body is streamed to a temporary sibling file and promoted atomically, so it is not limited
+        /// by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 or integrity mismatch
+        /// throws <see cref="UHttpException"/> (<see cref="UHttpErrorType.Unknown"/>) and leaves the
+        /// destination untouched. There is no resume; an interrupted download starts over.
+        /// The client's request timeout covers only the time until the response headers arrive; the
+        /// body is not bounded by it, so bound a long or possibly stalled body with
+        /// <paramref name="cancellationToken"/>.
+        /// </remarks>
         public static Task<string> DownloadToPersistentDataAsync(
             this UHttpClient client,
             string url,
@@ -54,6 +71,15 @@ namespace TurboHTTP.Unity
         /// <summary>
         /// Downloads content into Application.temporaryCachePath using a validated relative path.
         /// </summary>
+        /// <remarks>
+        /// The body is streamed to a temporary sibling file and promoted atomically, so it is not limited
+        /// by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 or integrity mismatch
+        /// throws <see cref="UHttpException"/> (<see cref="UHttpErrorType.Unknown"/>) and leaves the
+        /// destination untouched. There is no resume; an interrupted download starts over.
+        /// The client's request timeout covers only the time until the response headers arrive; the
+        /// body is not bounded by it, so bound a long or possibly stalled body with
+        /// <paramref name="cancellationToken"/>.
+        /// </remarks>
         public static Task<string> DownloadToTempCacheAsync(
             this UHttpClient client,
             string url,
@@ -73,6 +99,15 @@ namespace TurboHTTP.Unity
         /// <summary>
         /// Downloads content into Application.temporaryCachePath using optional atomic-write options.
         /// </summary>
+        /// <remarks>
+        /// The body is streamed to a temporary sibling file and promoted atomically, so it is not limited
+        /// by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 or integrity mismatch
+        /// throws <see cref="UHttpException"/> (<see cref="UHttpErrorType.Unknown"/>) and leaves the
+        /// destination untouched. There is no resume; an interrupted download starts over.
+        /// The client's request timeout covers only the time until the response headers arrive; the
+        /// body is not bounded by it, so bound a long or possibly stalled body with
+        /// <paramref name="cancellationToken"/>.
+        /// </remarks>
         public static Task<string> DownloadToTempCacheAsync(
             this UHttpClient client,
             string url,
@@ -124,14 +159,17 @@ namespace TurboHTTP.Unity
                 relativePath,
                 nameof(relativePath));
 
-            using var response = await client.Get(url).SendBufferedAsync(cancellationToken).ConfigureAwait(false);
-            response.EnsureSuccessStatusCode();
+            // Stream the body to disk (#1003): no buffered collection, so the download is not
+            // capped by MaxBufferedResponseBodySize and never holds the whole body in memory.
+            using var response = await client.Get(url).SendStreamingAsync(cancellationToken).ConfigureAwait(false);
+            EnsureSuccessStatusCode(response);
             cancellationToken.ThrowIfCancellationRequested();
 
-            await PathSafety.WriteAtomicAsync(
+            await PathSafety.WriteAtomicFromStreamAsync(
                     resolvedPath,
-                    ToBodyMemory(response.Body),
+                    response.Body,
                     writeOptions,
+                    client.ClientOptions.MaxBufferedResponseBodySize,
                     cancellationToken)
                 .ConfigureAwait(false);
 
@@ -143,15 +181,17 @@ namespace TurboHTTP.Unity
             return "TurboHTTP/1.0 Unity/" + Application.unityVersion + " " + Application.platform;
         }
 
-        private static ReadOnlyMemory<byte> ToBodyMemory(ReadOnlySequence<byte> body)
+        private static void EnsureSuccessStatusCode(UHttpStreamingResponse response)
         {
-            if (body.IsEmpty)
-                return ReadOnlyMemory<byte>.Empty;
+            var status = (int)response.StatusCode;
+            if (status >= 200 && status < 300)
+                return;
 
-            if (body.IsSingleSegment)
-                return body.First;
-
-            return body.ToArray();
+            // Same error as UHttpResponse.EnsureSuccessStatusCode on the buffered path.
+            throw new UHttpException(new UHttpError(
+                UHttpErrorType.HttpError,
+                $"HTTP request failed with status {status} {response.StatusCode}",
+                statusCode: response.StatusCode));
         }
     }
 }
