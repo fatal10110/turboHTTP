@@ -55,18 +55,35 @@ namespace TurboHTTP.Cache
                 requestTimeUtc,
                 responseTimeUtc);
             var setCookies = notModifiedHeaders?.GetValues("Set-Cookie");
+            // Storage is best-effort here (#462): the validated response is in hand, so a failed merge or removal
+            // is logged and the entry is still served. Caller cancellation still propagates.
             if (merged.Entry != null)
             {
-                if (!string.Equals(lookup.StorageKey, merged.Entry.Key, StringComparison.Ordinal))
-                    await ReplaceStoredEntryAsync(baseKey, merged, lookup.StorageKey, cancellationToken).ConfigureAwait(false);
-                else
-                    await StorePreparedEntryQueuedAsync(baseKey, merged, cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    if (!string.Equals(lookup.StorageKey, merged.Entry.Key, StringComparison.Ordinal))
+                        await ReplaceStoredEntryAsync(baseKey, merged, lookup.StorageKey, cancellationToken).ConfigureAwait(false);
+                    else
+                        await StorePreparedEntryQueuedAsync(baseKey, merged, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
+                {
+                    TurboDiagnostics.Log("[TurboHTTP][Cache] 304 merge store failed", ex);
+                }
 
                 await ServeCachedEntryAsync(handler, merged.Entry, request, context, "REVALIDATED", setCookies).ConfigureAwait(false);
                 return;
             }
 
-            await RemoveStoredEntryAsync(baseKey, lookup.StorageKey, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await RemoveStoredEntryAsync(baseKey, lookup.StorageKey, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
+            {
+                TurboDiagnostics.Log("[TurboHTTP][Cache] 304 removal failed", ex);
+            }
+
             await ServeCachedEntryAsync(handler, lookup.Entry, request, context, "REVALIDATED", setCookies).ConfigureAwait(false);
         }
 
@@ -93,10 +110,16 @@ namespace TurboHTTP.Cache
                 // completes; storage is keyed by baseKey, so the queued removal runs before that store.
                 await RemoveStoredEntryAsync(baseKey, lookup.StorageKey, cancellationToken).ConfigureAwait(false);
             }
-            catch
+            catch (Exception ex)
             {
-                body?.Abort();
-                throw;
+                if (IsCallerCancellation(ex, cancellationToken))
+                {
+                    body?.Abort();
+                    throw;
+                }
+
+                // Best-effort (#462): the fresh response is delivered; its store below replaces the entry.
+                TurboDiagnostics.Log("[TurboHTTP][Cache] Revalidation removal failed", ex);
             }
 
             // Built after the response arrived: request_time is the conditional request's send time.
@@ -153,10 +176,17 @@ namespace TurboHTTP.Cache
                         await _owner.InvalidateAfterUnsafeResponseAsync(_requestUri, headers, context, _cancellationToken)
                             .ConfigureAwait(false);
                     }
-                    catch
+                    catch (Exception ex)
                     {
-                        body?.Abort();
-                        throw;
+                        if (IsCallerCancellation(ex, _cancellationToken))
+                        {
+                            body?.Abort();
+                            throw;
+                        }
+
+                        // Best-effort (#462): the server already processed the unsafe request, so its response
+                        // (a 201 stays a 201) reaches the caller unchanged; a failure here must not invite a retry.
+                        TurboDiagnostics.Log("[TurboHTTP][Cache] Unsafe-method invalidation failed", ex);
                     }
                 }
 

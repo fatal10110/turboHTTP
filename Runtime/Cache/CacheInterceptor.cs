@@ -403,8 +403,8 @@ namespace TurboHTTP.Cache
                             return;
                         }
 
-                        await _policy.Storage.RemoveAsync(lookup.StorageKey, cancellationToken).ConfigureAwait(false);
-                        UnregisterStoredVariant(baseKey, lookup.StorageKey);
+                        await RemoveUnusableEntryBestEffortAsync(baseKey, lookup.StorageKey, cancellationToken)
+                            .ConfigureAwait(false);
                     }
                 }
 
@@ -570,7 +570,19 @@ namespace TurboHTTP.Cache
                 var varyKey = BuildVaryKey(request.Headers, varyHeaders);
                 var storageKey = BuildStorageKey(baseKey, varyKey);
 
-                var entry = await _policy.Storage.GetAsync(storageKey, cancellationToken).ConfigureAwait(false);
+                CacheEntry entry;
+                try
+                {
+                    entry = await _policy.Storage.GetAsync(storageKey, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
+                {
+                    // RFC 9111 section 3: a cache may always decline to use a stored response, so a storage
+                    // fault is a miss and the request goes to the network (#462).
+                    TurboDiagnostics.Log("[TurboHTTP][Cache] Lookup failed; treating as a miss", ex);
+                    return default;
+                }
+
                 if (entry == null)
                 {
                     UnregisterStoredVariant(baseKey, storageKey);
@@ -1156,6 +1168,34 @@ namespace TurboHTTP.Cache
             UnregisterStoredVariant(baseKey, storageKey);
         }
 
+        // Caller cancellation propagates; every other storage fault is best-effort on the foreground path (#462).
+        // One filtered clause instead of a rethrowing OperationCanceledException clause before a catch-all (#320).
+        private static bool IsCallerCancellation(Exception exception, CancellationToken cancellationToken)
+        {
+            return exception is OperationCanceledException && cancellationToken.IsCancellationRequested;
+        }
+
+        // A stale entry that cannot be revalidated is dropped before the request goes to the network. Storage is
+        // best-effort on the foreground path (#462): a failed removal is logged and the entry stays indexed, so
+        // unsafe-method invalidation still reaches it and the network response's store replaces it.
+        private async Task RemoveUnusableEntryBestEffortAsync(
+            string baseKey,
+            string storageKey,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                await _policy.Storage.RemoveAsync(storageKey, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
+            {
+                TurboDiagnostics.Log("[TurboHTTP][Cache] Removal of an unusable entry failed", ex);
+                return;
+            }
+
+            UnregisterStoredVariant(baseKey, storageKey);
+        }
+
         private async Task InvalidateBaseKeyCoreAsync(string baseKey, CancellationToken cancellationToken)
         {
             var keys = new HashSet<string>(StringComparer.Ordinal)
@@ -1166,8 +1206,18 @@ namespace TurboHTTP.Cache
             foreach (var key in TakeStorageKeys(baseKey))
                 keys.Add(key);
 
+            // Every key is attempted: one failed removal must not leave the remaining variants stored (#462).
             foreach (var key in keys)
-                await _policy.Storage.RemoveAsync(key, cancellationToken).ConfigureAwait(false);
+            {
+                try
+                {
+                    await _policy.Storage.RemoveAsync(key, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
+                {
+                    TurboDiagnostics.Log("[TurboHTTP][Cache] Invalidation removal failed", ex);
+                }
+            }
         }
 
         private Task QueueMutationAndWaitAsync(
