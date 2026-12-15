@@ -48,6 +48,8 @@ namespace TurboHTTP.Tests.Transport.Http1
                 StringAssert.DoesNotContain("Expect:", written);
                 StringAssert.EndsWith("\r\n\r\n" + Body, written);
                 Assert.IsTrue(writeState.HasWrittenCompleteMessage);
+                Assert.AreEqual(0, stream.AbortCallbacks, "a successful exchange never aborts the connection");
+                Assert.AreEqual(0, stream.DisposeCount);
 
                 // The head hands its reader to the body: the bytes after the head are the body.
                 await using var body = new Http11ResponseBodySource(
@@ -111,6 +113,8 @@ namespace TurboHTTP.Tests.Transport.Http1
                 StringAssert.EndsWith("\r\n\r\n", headOnly);
                 Assert.AreEqual(headOnly + Body, stream.WrittenText);
                 Assert.IsTrue(writeState.HasCommittedBodyBytes);
+                Assert.AreEqual(0, stream.AbortCallbacks, "a successful exchange never aborts the connection");
+                Assert.AreEqual(0, stream.DisposeCount);
             }, Guard);
         }
 
@@ -271,6 +275,30 @@ namespace TurboHTTP.Tests.Transport.Http1
                 Assert.IsInstanceOf<IOException>(ex);
                 StringAssert.Contains("Reused connection", ex.Message);
                 Assert.IsTrue(Http11Failure.IsConnectionFailure(ex), "the stale-connection retry must see it");
+                // The reader also races the read against the token, so the exception alone does not
+                // prove the close: Mono/IL2CPP reads ignore the token and only the abort ends them (#47).
+                Assert.AreEqual(1, stream.AbortCallbacks, "the watchdog closes the connection once");
+                Assert.AreSame(stream, stream.LastAbortState, "the callback gets the ConnectionState");
+            }, Guard);
+        }
+
+        [Test]
+        public void FirstByteWatchdog_WithoutAbortCallback_DisposesStream()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var stream = new ScriptedDuplexStream();
+
+                var ex = await CatchAsync(SendAsync(
+                    stream,
+                    Post(),
+                    new Http11RequestWriteState(),
+                    firstByteTimeout: TimeSpan.FromMilliseconds(50),
+                    useAbortCallback: false));
+
+                Assert.IsInstanceOf<IOException>(ex);
+                Assert.AreEqual(0, stream.AbortCallbacks);
+                Assert.GreaterOrEqual(stream.DisposeCount, 1, "a null AbortConnection disposes the stream");
             }, Guard);
         }
 
@@ -283,13 +311,14 @@ namespace TurboHTTP.Tests.Transport.Http1
             Http11RequestWriteState writeState,
             RequestContext context = null,
             int expectContinueTimeoutMs = 30000,
-            TimeSpan firstByteTimeout = default)
+            TimeSpan firstByteTimeout = default,
+            bool useAbortCallback = true)
         {
             var options = new Http11ExchangeOptions(
                 new StreamingOptions { ExpectContinueTimeoutMs = expectContinueTimeoutMs },
                 firstByteTimeout,
-                static state => ((ScriptedDuplexStream)state).Abort(),
-                stream);
+                useAbortCallback ? static state => ((ScriptedDuplexStream)state).AbortFromCallback(state) : null,
+                useAbortCallback ? stream : null);
             return Http11Exchange.SendAsync(
                 stream,
                 new Http11ResponseParser.BufferedStreamReader(stream),
@@ -370,6 +399,9 @@ namespace TurboHTTP.Tests.Transport.Http1
             private TaskCompletionSource<bool> _dataArrived;
             private bool _aborted;
             private int _flushes;
+            private int _abortCallbacks;
+            private int _disposeCount;
+            private object _lastAbortState;
             private int _failWritesAfterFlushes = -1;
             private Exception _writeFailure;
 
@@ -405,6 +437,22 @@ namespace TurboHTTP.Tests.Transport.Http1
                     _failWritesAfterFlushes = flushes;
                     _writeFailure = failure;
                 }
+            }
+
+            /// <summary>Times <see cref="Http11ExchangeOptions.AbortConnection"/> ran.</summary>
+            public int AbortCallbacks => Volatile.Read(ref _abortCallbacks);
+
+            /// <summary>The state the last abort callback received.</summary>
+            public object LastAbortState => Volatile.Read(ref _lastAbortState);
+
+            /// <summary>Times the stream was disposed.</summary>
+            public int DisposeCount => Volatile.Read(ref _disposeCount);
+
+            public void AbortFromCallback(object state)
+            {
+                Volatile.Write(ref _lastAbortState, state);
+                Interlocked.Increment(ref _abortCallbacks);
+                Abort();
             }
 
             public void Abort()
@@ -518,7 +566,10 @@ namespace TurboHTTP.Tests.Transport.Http1
             protected override void Dispose(bool disposing)
             {
                 if (disposing)
+                {
+                    Interlocked.Increment(ref _disposeCount);
                     Abort();
+                }
                 base.Dispose(disposing);
             }
         }
