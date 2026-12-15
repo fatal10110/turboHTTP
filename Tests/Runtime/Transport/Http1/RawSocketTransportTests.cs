@@ -13,6 +13,7 @@ using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Transport;
 using TurboHTTP.Transport.Http1;
+using TurboHTTP.Transport.Internal;
 using TurboHTTP.Transport.Tcp;
 
 namespace TurboHTTP.Tests.Transport.Http1
@@ -917,7 +918,7 @@ namespace TurboHTTP.Tests.Transport.Http1
         }
 
         [Test]
-        public void RawSocketTransport_ExpectContinue_BodySendFailureAfterContinue_ThrowsTransportError()
+        public void RawSocketTransport_ExpectContinue_BodySourceFailureAfterContinue_ThrowsInvalidRequest()
         {
             AssertAsync.Run(async () =>
             {
@@ -963,9 +964,12 @@ namespace TurboHTTP.Tests.Transport.Http1
                         .WithExpectContinue()
                         .SendBufferedAsync());
 
-                Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
-                Assert.IsInstanceOf<IOException>(ex.HttpError.InnerException);
-                Assert.AreEqual("body-send-failure", ex.HttpError.InnerException.Message);
+                // #666/#669: the caller's body stream failed, not the connection: InvalidRequest, with
+                // the stream's own exception kept as the cause.
+                Assert.AreEqual(UHttpErrorType.InvalidRequest, ex.HttpError.Type);
+                Assert.IsInstanceOf<Http11RequestException>(ex.HttpError.InnerException);
+                Assert.IsInstanceOf<IOException>(ex.HttpError.InnerException.InnerException);
+                Assert.AreEqual("body-send-failure", ex.HttpError.InnerException.InnerException.Message);
                 Assert.AreEqual(bytesBeforeFailure, bytesReceived);
                 Assert.AreEqual(bytesBeforeFailure, bodyStream.BytesRead);
             });

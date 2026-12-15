@@ -10,6 +10,7 @@ using TurboHTTP.Core;
 using TurboHTTP.JSON.Lite;
 using TurboHTTP.Transport.Http1;
 using TurboHTTP.Transport.Http2;
+using TurboHTTP.Transport.Internal;
 using TurboHTTP.Transport.Tcp;
 using TurboHTTP.WebSocket;
 
@@ -158,7 +159,7 @@ namespace TurboHTTP.Tools.Fuzz
             if (ex is FuzzFindingException)
                 return false;
             var root = RootCause(ex);
-            return root is IOException || root is FormatException || root is NotSupportedException ||
+            return root is IOException || root is FormatException || root is NotSupportedException || root is Http11ResponseException ||
                 (root is UHttpException && root.InnerException == null);
         }
 

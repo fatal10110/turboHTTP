@@ -397,10 +397,9 @@ namespace TurboHTTP.Transport
         private static bool IsStaleReusedConnectionFailure(Exception ex)
         {
             // RFC 9112 sec 9.3.1: a persistent connection the server closed while idle shows up
-            // as a write/read fault or as EOF before the first status-line byte.
-            return ex is IOException ||
-                ex is SocketException ||
-                IsConnectionClosedBeforeStatusLine(ex);
+            // as a write/read fault or as EOF before the first status-line byte; a request fault
+            // (the caller's body source or request shape) never does (#666, #669).
+            return Http11Failure.IsConnectionFailure(ex);
         }
 
         private static bool ShouldSurfaceCommittedNonReplayableBodyFailure(
@@ -413,18 +412,7 @@ namespace TurboHTTP.Transport
                 request.Content.Replayability == RequestBodyReplayability.NonReplayable &&
                 writeState != null &&
                 writeState.HasCommittedBodyBytes &&
-                (ex is IOException ||
-                 ex is SocketException ||
-                 IsConnectionClosedBeforeStatusLine(ex));
-        }
-
-        private static bool IsConnectionClosedBeforeStatusLine(Exception ex)
-        {
-            return ex is FormatException formatException &&
-                string.Equals(
-                    formatException.Message,
-                    "Empty HTTP status line",
-                    StringComparison.Ordinal);
+                Http11Failure.IsConnectionFailure(ex);
         }
 
         private static UHttpException CreateCommittedNonReplayableBodyFailure(Exception ex)
@@ -833,20 +821,6 @@ namespace TurboHTTP.Transport
                     return timedOut
                         ? CreateRequestTimeout(request, null)
                         : new OperationCanceledException("Request was cancelled", cancellationToken);
-                case IOException io:
-                    return new UHttpException(new UHttpError(UHttpErrorType.NetworkError, io.Message, io));
-                case SocketException socketError:
-                    return new UHttpException(new UHttpError(UHttpErrorType.NetworkError, socketError.Message, socketError));
-                case FormatException format:
-                    // Malformed HTTP response (e.g., invalid chunk size, bad status line, header size exceeded)
-                    return new UHttpException(new UHttpError(
-                        UHttpErrorType.NetworkError,
-                        $"Malformed HTTP response: {format.Message}", format));
-                case NotSupportedException notSupported:
-                    // Unsupported Transfer-Encoding or other protocol feature — treat as broken response
-                    return new UHttpException(new UHttpError(
-                        UHttpErrorType.NetworkError,
-                        $"Unsupported HTTP response: {notSupported.Message}", notSupported));
                 case AuthenticationException authentication:
                     return new UHttpException(new UHttpError(
                         UHttpErrorType.CertificateError, authentication.Message, authentication));
@@ -856,7 +830,10 @@ namespace TurboHTTP.Transport
                     return new UHttpException(new UHttpError(
                         UHttpErrorType.InvalidRequest, invalidField.Message, invalidField));
                 default:
-                    return new UHttpException(new UHttpError(UHttpErrorType.Unknown, ex.Message, ex));
+                    // The shared HTTP/1.1 mapping (#669): request faults are InvalidRequest; response
+                    // faults (by kind) and I/O failures are NetworkError.
+                    return Http11Failure.TryMap(ex) ??
+                        new UHttpException(new UHttpError(UHttpErrorType.Unknown, ex.Message, ex));
             }
         }
 
@@ -2259,7 +2236,7 @@ namespace TurboHTTP.Transport
             {
                 using (RegisterDisposeOnCancel(connection, watchdog.Token))
                 {
-                    // false = EOF: ParseHeadAsync then reports the "Empty HTTP status line" stale case.
+                    // false = EOF: ParseHeadAsync then reports the ClosedBeforeStatusLine stale case.
                     await reader.EnsureBufferedAsync(linked.Token).ConfigureAwait(false);
                 }
             }
@@ -2606,7 +2583,7 @@ namespace TurboHTTP.Transport
         {
             interim1xxCount++;
             if (interim1xxCount > Http11ResponseParser.Max1xxResponses)
-                throw new FormatException("Too many 1xx interim responses");
+                throw Http11ResponseException.Malformed("Too many 1xx interim responses");
 
             return interim1xxCount;
         }
@@ -2675,7 +2652,18 @@ namespace TurboHTTP.Transport
             {
                 // Body-send faults are captured so the expect-continue path can finish any
                 // in-flight response parsing and then re-surface the original send failure.
-                using var session = await request.Content.OpenReadSessionAsync(ct).ConfigureAwait(false);
+                RequestBodyReadSession openedSession;
+                try
+                {
+                    openedSession = await request.Content.OpenReadSessionAsync(ct).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    requestWriteState?.MarkBodySourceFailed();
+                    return Http11RequestException.FromBodySource(ex);
+                }
+
+                using var session = openedSession;
                 await Http11RequestSerializer.SerializeBodyAsync(
                         stream,
                         request.Content,
