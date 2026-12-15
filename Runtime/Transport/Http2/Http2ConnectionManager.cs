@@ -30,8 +30,17 @@ namespace TurboHTTP.Transport.Http2
         private readonly ConcurrentDictionary<string, Http2Connection[]> _connections
             = new ConcurrentDictionary<string, Http2Connection[]>(StringComparer.OrdinalIgnoreCase);
 
+        // Never disposed (#718): SemaphoreSlim.Dispose neither completes async waiters nor tolerates the
+        // holder's later Release. Dispose only drops them; the lifetime token wakes their waiters.
         private readonly ConcurrentDictionary<string, SemaphoreSlim> _initLocks
             = new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.OrdinalIgnoreCase);
+
+        // Cancelled first by Dispose: fails the init-lock waits and the InitializeAsync calls in flight
+        // (#718). Never disposed itself, so an init racing Dispose can still link to its token.
+        private readonly CancellationTokenSource _lifetimeCts = new CancellationTokenSource();
+
+        /// <summary>Test seam: runs after a new connection's InitializeAsync, before it is published.</summary>
+        internal Action AfterInitializeForTest { get; set; }
 
         // Per key, the claim of the one request that currently dials an extra connection for a saturated
         // origin. TryAdd is the atomic claim: only its winner gets null from GetIfExists, every other
@@ -385,7 +394,7 @@ namespace TurboHTTP.Transport.Http2
             if (Volatile.Read(ref _disposed) != 0)
             {
                 tlsStream?.Dispose();
-                throw new ObjectDisposedException(nameof(Http2ConnectionManager));
+                return DisposedResult();
             }
 
             string key = $"{host}:{port}";
@@ -416,7 +425,7 @@ namespace TurboHTTP.Transport.Http2
             if (Volatile.Read(ref _disposed) != 0)
             {
                 tlsStream?.Dispose();
-                throw new ObjectDisposedException(nameof(Http2ConnectionManager));
+                return DisposedResult();
             }
 
             string key = BuildTunnelKey(originHost, originPort, proxyHost, proxyPort);
@@ -431,6 +440,19 @@ namespace TurboHTTP.Transport.Http2
 
             return GetOrCreateCoreAsync(key, originHost, originPort, tlsStream, ct);
         }
+
+        // A faulted ValueTask, never a synchronous throw, like every other failure of GetOrCreateAsync (#718).
+        private static ValueTask<Http2Connection> DisposedResult() =>
+            new ValueTask<Http2Connection>(Task.FromException<Http2Connection>(
+                new ObjectDisposedException(nameof(Http2ConnectionManager))));
+
+        // An init or init-lock wait that Dispose ended: a network failure of the request (CLAUDE.md
+        // section 3), not an ObjectDisposedException leaking from the manager's internals (#718).
+        private static UHttpException CreateDisposedDuringInitException(Exception inner) =>
+            new UHttpException(new UHttpError(
+                UHttpErrorType.NetworkError,
+                "The HTTP/2 connection manager was disposed while the connection was being established.",
+                inner));
 
         private ValueTask<Http2Connection> GetOrCreateCoreAsync(
             string key,
@@ -458,14 +480,21 @@ namespace TurboHTTP.Transport.Http2
             Http2Connection newConnection = null;
             bool published = false;
 
+            // The manager lifetime is linked in, so Dispose ends the lock wait and the init (#718).
+            using var initCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetimeCts.Token);
+            var initToken = initCts.Token;
+
             try
             {
                 // Slow path: create with per-key lock
                 var initLock = _initLocks.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
-                await initLock.WaitAsync(ct);
+                await initLock.WaitAsync(initToken).ConfigureAwait(false);
 
                 try
                 {
+                    if (Volatile.Read(ref _disposed) != 0)
+                        throw CreateDisposedDuringInitException(null);
+
                     // Double-check after acquiring lock (stale entries are evicted instance-exact; a
                     // draining one finishes its streams).
                     existing = SelectConnection(key, out bool openAnother);
@@ -488,8 +517,9 @@ namespace TurboHTTP.Transport.Http2
                         _streamingOptions);
                     tlsStream = null;
 
-                    await newConnection.InitializeAsync(ct);
+                    await newConnection.InitializeAsync(initToken).ConfigureAwait(false);
                     newConnection.ManagerKey = key;
+                    AfterInitializeForTest?.Invoke();
 
                     // The init lock is dropped from _initLocks after a publish, so a caller still queued
                     // on the old semaphore and one on a new semaphore can both get here: the cap is
@@ -503,6 +533,14 @@ namespace TurboHTTP.Transport.Http2
                             newConnection = null;
                             return existing;
                         }
+                    }
+
+                    // Raced with Dispose (#718): it set _disposed before walking _connections, so either it
+                    // saw this publish or this read sees _disposed (the CAS is a full fence on both sides).
+                    if (Interlocked.CompareExchange(ref _disposed, 0, 0) != 0)
+                    {
+                        TryRemoveExact(key, newConnection);
+                        throw CreateDisposedDuringInitException(null);
                     }
 
                     published = true;
@@ -520,12 +558,19 @@ namespace TurboHTTP.Transport.Http2
                         _initLocks.TryRemove(key, out _);
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 if (!published)
                 {
                     newConnection?.Dispose();
                     tlsStream?.Dispose();
+                }
+
+                if (ex is OperationCanceledException &&
+                    !ct.IsCancellationRequested &&
+                    _lifetimeCts.IsCancellationRequested)
+                {
+                    throw CreateDisposedDuringInitException(ex);
                 }
 
                 throw;
@@ -626,6 +671,13 @@ namespace TurboHTTP.Transport.Http2
             if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0)
                 return;
 
+            // First: the lock waits and inits in flight fail and dispose their own connection (#718).
+            try
+            {
+                _lifetimeCts.Cancel();
+            }
+            catch { /* best effort: a linked callback threw */ }
+
             foreach (var kvp in _connections)
             {
                 foreach (var connection in kvp.Value)
@@ -639,10 +691,7 @@ namespace TurboHTTP.Transport.Http2
             }
             _draining.Clear();
 
-            foreach (var kvp in _initLocks)
-            {
-                kvp.Value.Dispose();
-            }
+            // Dropped, not disposed: a holder still releases its lock (#718).
             _initLocks.Clear();
             _extraDials.Clear();
 

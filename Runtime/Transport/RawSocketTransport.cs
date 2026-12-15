@@ -41,6 +41,10 @@ namespace TurboHTTP.Transport
         private readonly bool _http2ThroughConnectTunnels;
         private int _disposed; // 0 = not disposed, 1 = disposed (Interlocked for atomic CAS)
 
+        // Linked into every dispatch's token and cancelled first by Dispose, so requests in flight fail
+        // promptly (#858). Never disposed itself: a dispatch racing Dispose may still link to its token.
+        private readonly CancellationTokenSource _lifetimeCts = new CancellationTokenSource();
+
         /// <summary>
         /// Backward-compatible constructor signature retained for binary compatibility.
         /// </summary>
@@ -472,8 +476,8 @@ namespace TurboHTTP.Transport
             if (Volatile.Read(ref _disposed) != 0)
                 throw new ObjectDisposedException(nameof(RawSocketTransport));
 
-            // 1. Create timeout enforcement
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            // 1. Create timeout enforcement (the transport lifetime is linked in: Dispose cancels it, #858)
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetimeCts.Token);
             timeoutCts.CancelAfter(request.Timeout);
             var ct = timeoutCts.Token;
 
@@ -755,7 +759,13 @@ namespace TurboHTTP.Transport
                 // one clause threw was caught by a later one (a replayable HTTP/2 failure lost its type and
                 // was not replayed, a cancellation became Unknown) (#320).
                 ExceptionDispatchInfo.Capture(
-                        MapDispatchAttemptFailure(ex, request, context, timeoutCts, cancellationToken))
+                        MapDispatchAttemptFailure(
+                            ex,
+                            request,
+                            context,
+                            timeoutCts,
+                            cancellationToken,
+                            transportDisposed: _lifetimeCts.IsCancellationRequested))
                     .Throw();
                 throw;
             }
@@ -767,17 +777,33 @@ namespace TurboHTTP.Transport
         /// without the caller's token) a <see cref="UHttpErrorType.Timeout"/>, anything else a
         /// <see cref="UHttpException"/>. An exception already mapped by the pool, TLS or HTTP/2 layer
         /// (including <see cref="Http2RetryableRequestException"/>) is returned as is, never re-wrapped;
-        /// a handler fault returns the handler's own exception.
+        /// a handler fault returns the handler's own exception. When <paramref name="transportDisposed"/>
+        /// (the transport lifetime, linked into <paramref name="timeoutCts"/>, was cancelled by Dispose)
+        /// and the caller did not cancel, a cancellation or I/O failure is a
+        /// <see cref="UHttpErrorType.NetworkError"/>, never a timeout (#858).
         /// </summary>
         internal static Exception MapDispatchAttemptFailure(
             Exception ex,
             UHttpRequest request,
             RequestContext context,
             CancellationTokenSource timeoutCts,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool transportDisposed = false)
         {
             bool callerCanceled = cancellationToken.IsCancellationRequested;
-            bool timedOut = timeoutCts.IsCancellationRequested && !callerCanceled;
+            bool disposed = transportDisposed && !callerCanceled;
+            bool timedOut = timeoutCts.IsCancellationRequested && !callerCanceled && !disposed;
+            // A timeout an inner layer derived from the cancelled dispatch token is the dispose too.
+            if (disposed &&
+                !(ex is HandlerCallbackException) &&
+                (!(ex is UHttpException inner) || inner.HttpError?.Type == UHttpErrorType.Timeout))
+            {
+                return new UHttpException(new UHttpError(
+                    UHttpErrorType.NetworkError,
+                    "The transport was disposed while the request was in flight.",
+                    ex));
+            }
+
             switch (ex)
             {
                 // UHttpException first: pool/TLS-thrown exceptions are already mapped (see the error
@@ -2724,13 +2750,21 @@ namespace TurboHTTP.Transport
         }
 
         /// <summary>
-        /// Closes the HTTP/2 connections and disposes the connection pool. Idempotent; requests in
-        /// flight fail.
+        /// Cancels every request in flight (they fail with <see cref="UHttpErrorType.NetworkError"/>), then
+        /// closes the HTTP/2 connections and disposes the connection pool, which closes the connections
+        /// of outstanding HTTP/1.1 exchanges, streamed response bodies included. Idempotent.
         /// </summary>
         public void Dispose()
         {
             if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0)
                 return;
+
+            // First, so the dispatches stop before their connections are torn down under them (#858).
+            try
+            {
+                _lifetimeCts.Cancel();
+            }
+            catch { /* best effort: a linked callback threw */ }
 
             _h2Manager?.Dispose();
             _pool?.Dispose();
