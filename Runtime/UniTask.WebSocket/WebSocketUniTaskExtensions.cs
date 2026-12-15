@@ -23,7 +23,7 @@ namespace TurboHTTP.UniTask
             CancellationToken cancellationToken = default)
         {
             if (client == null) throw new ArgumentNullException(nameof(client));
-            return client.ConnectAsync(uri, cancellationToken).AsUniTask();
+            return AwaitTask(client.ConnectAsync(uri, cancellationToken));
         }
 
         public static Cysharp.Threading.Tasks.UniTask ConnectAsUniTask(
@@ -34,7 +34,7 @@ namespace TurboHTTP.UniTask
         {
             if (client == null) throw new ArgumentNullException(nameof(client));
             if (options == null) throw new ArgumentNullException(nameof(options));
-            return client.ConnectAsync(uri, options, cancellationToken).AsUniTask();
+            return AwaitTask(client.ConnectAsync(uri, options, cancellationToken));
         }
 
         public static Cysharp.Threading.Tasks.UniTask SendAsUniTask(
@@ -43,7 +43,7 @@ namespace TurboHTTP.UniTask
             CancellationToken cancellationToken = default)
         {
             if (client == null) throw new ArgumentNullException(nameof(client));
-            return client.SendAsync(message, cancellationToken).AsUniTask();
+            return AwaitTask(client.SendAsync(message, cancellationToken));
         }
 
         public static Cysharp.Threading.Tasks.UniTask SendAsUniTask(
@@ -52,7 +52,7 @@ namespace TurboHTTP.UniTask
             CancellationToken cancellationToken = default)
         {
             if (client == null) throw new ArgumentNullException(nameof(client));
-            return client.SendAsync(data, cancellationToken).AsUniTask();
+            return AwaitTask(client.SendAsync(data, cancellationToken));
         }
 
         public static Cysharp.Threading.Tasks.UniTask SendAsUniTask(
@@ -61,7 +61,7 @@ namespace TurboHTTP.UniTask
             CancellationToken cancellationToken = default)
         {
             if (client == null) throw new ArgumentNullException(nameof(client));
-            return client.SendAsync(data, cancellationToken).AsUniTask();
+            return AwaitTask(client.SendAsync(data, cancellationToken));
         }
 
         public static UniTask<WebSocketMessage> ReceiveAsUniTask(
@@ -79,7 +79,7 @@ namespace TurboHTTP.UniTask
             CancellationToken cancellationToken = default)
         {
             if (client == null) throw new ArgumentNullException(nameof(client));
-            return client.CloseAsync(code, reason, cancellationToken).AsUniTask();
+            return AwaitTask(client.CloseAsync(code, reason, cancellationToken));
         }
 
         public static IUniTaskAsyncEnumerable<WebSocketMessage> ReceiveAllAsUniTaskEnumerable(
@@ -88,6 +88,14 @@ namespace TurboHTTP.UniTask
         {
             if (client == null) throw new ArgumentNullException(nameof(client));
             return new UniTaskAsyncEnumerableAdapter<WebSocketMessage>(client.ReceiveAllAsync(cancellationToken));
+        }
+
+        // Task.AsUniTask() schedules its continuation through TaskScheduler.FromCurrentSynchronizationContext(),
+        // which throws on a thread without a SynchronizationContext (a thread-pool caller) after the operation
+        // already started (#943). Awaiting here resumes wherever the Task completes instead, like the HTTP adapters.
+        private static async Cysharp.Threading.Tasks.UniTask AwaitTask(Task operation)
+        {
+            await operation;
         }
 
         // UniTask converts ValueTask only on Unity 2022.3+ (UniTask.AsValueTask.cs); await it here instead.
