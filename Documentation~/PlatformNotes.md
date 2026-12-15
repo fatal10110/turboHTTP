@@ -183,8 +183,8 @@ merged only then). `options.UseBackgroundNetworking()` then holds an in-process 
 When the app has been paused for `AndroidBackgroundWorkConfig.BackgroundBudgetMilliseconds`
 (default 5000; Android has no `backgroundTimeRemaining`, so the budget is yours to choose) the
 scopes expire: in-flight requests are cancelled, a replayable one (GET/HEAD, or a replayable body)
-is queued and handed to WorkManager, and a non-replayable one fails as it would in the foreground (a `UHttpException` of type `Cancelled`
-with the cancellation as inner, not an `OperationCanceledException`).
+is queued and handed to WorkManager, and a non-replayable one fails with a `UHttpException` of type
+`Cancelled` (the cancellation is its inner exception), not an `OperationCanceledException`.
 The budget starts at `OnApplicationPause` and is timed off the player loop. Without the define the
 library is left out of the build and requests keep foreground semantics. Device validation is
 pending (#266).
