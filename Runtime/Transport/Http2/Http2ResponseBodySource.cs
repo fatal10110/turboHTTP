@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
@@ -46,6 +47,10 @@ namespace TurboHTTP.Transport.Http2
         // Connection-level accounting separately tracks flow-controlled bytes, including padding.
         private int _bufferedBytes;
         private int _disposed;
+        // Set by the caller's own DisposeAsync. Until then a body the transport faulted and then aborted
+        // keeps reporting that fault instead of ObjectDisposedException (#691).
+        private int _callerDisposed;
+        private Exception _faultError;
         private int _hasReadData;
         // Set (before the trailers task completes) when the stream ended with a non-empty trailer
         // section; a detached body carries no trailers, so such a source never detaches (#539).
@@ -238,6 +243,10 @@ namespace TurboHTTP.Transport.Http2
 
         public async ValueTask DrainAsync(CancellationToken ct)
         {
+            // A body that already ended in a transport fault has nothing left to drain, as below.
+            if (Volatile.Read(ref _disposed) != 0 && GetTransportFault() != null)
+                return;
+
             ThrowIfDisposed();
             ct.ThrowIfCancellationRequested();
 
@@ -284,6 +293,7 @@ namespace TurboHTTP.Transport.Http2
 
         public ValueTask DisposeAsync()
         {
+            Volatile.Write(ref _callerDisposed, 1);
             return new ValueTask(BeginCleanup(sendRst: !_connection.IsStreamClosedForReceive(_stream.StreamId)));
         }
 
@@ -384,6 +394,9 @@ namespace TurboHTTP.Transport.Http2
                 return;
             }
 
+            // Published before the queue completes: a later transport abort (stall, #691) sets _disposed,
+            // and ThrowIfDisposed reports this error to the reader instead of ObjectDisposedException.
+            Volatile.Write(ref _faultError, error);
             _queue.Complete(error);
             FaultTrailers(error);
         }
@@ -530,9 +543,20 @@ namespace TurboHTTP.Transport.Http2
 
         private void ThrowIfDisposed()
         {
-            if (Volatile.Read(ref _disposed) != 0)
-                throw new ObjectDisposedException(nameof(Http2ResponseBodySource));
+            if (Volatile.Read(ref _disposed) == 0)
+                return;
+
+            // ObjectDisposedException only after the caller's own Dispose (#691): a body the transport
+            // faulted before aborting it (stall, cancellation, stream error) keeps reporting that fault.
+            var fault = GetTransportFault();
+            if (fault != null)
+                ExceptionDispatchInfo.Capture(fault).Throw();
+
+            throw new ObjectDisposedException(nameof(Http2ResponseBodySource));
         }
+
+        private Exception GetTransportFault() =>
+            Volatile.Read(ref _callerDisposed) == 0 ? Volatile.Read(ref _faultError) : null;
 
         private bool TryReadCurrentChunk(
             Memory<byte> destination,

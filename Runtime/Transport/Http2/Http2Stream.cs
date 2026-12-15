@@ -32,6 +32,11 @@ namespace TurboHTTP.Transport.Http2
         private const int RemoteClosedFlag = 2;
         private const int AbandonPendingFlag = 4;
 
+        // The attempt's first outcome (#728): claimed once, by TryStartResponse or by Fail/Cancel.
+        private const int OutcomePending = 0;
+        private const int OutcomeResponseStarted = 1;
+        private const int OutcomeFailed = 2;
+
         // Runs the response-start handler chain on the thread pool (#29). Static, so queueing a response
         // start allocates no delegate; the state is the stream itself.
         private static readonly WaitCallback s_invokeResponseStart = RunQueuedResponseStart;
@@ -50,7 +55,12 @@ namespace TurboHTTP.Transport.Http2
         private int _disposed;
         private int _sendWindowSize;
         private int _recvWindowSize;
-        private int _responseStarted;
+        /// <summary>
+        /// <see cref="OutcomePending"/>, <see cref="OutcomeResponseStarted"/> or <see cref="OutcomeFailed"/>;
+        /// moved off pending only by CompareExchange, so a handler never gets both OnResponseStart and
+        /// OnResponseError for one attempt (#728).
+        /// </summary>
+        private int _outcome;
         private int _handlerFaulted;
         private int _completionSignaled;
         private int _lifetimeRefCount;
@@ -112,7 +122,7 @@ namespace TurboHTTP.Transport.Http2
         public int ResponseBodyCapacity => ResponseBodySource?.BufferCapacity ?? 0;
 
         public bool HeadersReceived { get; set; }
-        public bool ResponseStarted => Volatile.Read(ref _responseStarted) != 0;
+        public bool ResponseStarted => Volatile.Read(ref _outcome) == OutcomeResponseStarted;
         public bool HasHandlerFault => Volatile.Read(ref _handlerFaulted) != 0;
         /// <summary>
         /// True once the request body must not be sent any further: the peer reset the stream, the stream
@@ -204,7 +214,7 @@ namespace TurboHTTP.Transport.Http2
                 _cancellationRegistrationReleased = false;
             }
             Interlocked.Exchange(ref _handlerFaulted, 0);
-            Interlocked.Exchange(ref _responseStarted, 0);
+            Interlocked.Exchange(ref _outcome, OutcomePending);
             Interlocked.Exchange(ref _completionSignaled, 0);
             Interlocked.Exchange(ref _responseErrorQueued, 0);
             _pendingResponseError = null;
@@ -243,7 +253,7 @@ namespace TurboHTTP.Transport.Http2
             _recvWindowSize = 0;
             TryCancelExpectContinueWait();
             Interlocked.Exchange(ref _handlerFaulted, 0);
-            Interlocked.Exchange(ref _responseStarted, 0);
+            Interlocked.Exchange(ref _outcome, OutcomePending);
             Interlocked.Exchange(ref _completionSignaled, 0);
             Interlocked.Exchange(ref _responseErrorQueued, 0);
             _pendingResponseError = null;
@@ -260,6 +270,10 @@ namespace TurboHTTP.Transport.Http2
             Interlocked.Add(ref _responseBodyLength, count);
         }
 
+        /// <summary>
+        /// Publishes the response body source and queues OnResponseStart, unless Fail or Cancel already
+        /// claimed this attempt's outcome: then nothing is queued and false is returned (#728).
+        /// </summary>
         public bool TryStartResponse(
             int statusCode,
             HttpHeaders headers,
@@ -278,8 +292,20 @@ namespace TurboHTTP.Transport.Http2
             Interlocked.Exchange(
                 ref _expectedResponseBodyLength,
                 contentLength.HasValue && !IsNoContentResponse(_request.Method, statusCode) ? contentLength.Value : -1);
-            ResponseBodySource = new Http2ResponseBodySource(_connection, this, contentLength, endStream);
-            Interlocked.Exchange(ref _responseStarted, 1);
+            var bodySource = new Http2ResponseBodySource(_connection, this, contentLength, endStream);
+
+            // Published before the outcome is claimed (#728): a Fail or Cancel that loses the claim
+            // faults this body source, so it must already be visible to it.
+            ResponseBodySource = bodySource;
+            if (Interlocked.CompareExchange(ref _outcome, OutcomeResponseStarted, OutcomePending) != OutcomePending)
+            {
+                // Fail or Cancel already took this attempt's outcome (and removed the stream from the
+                // active map): the handler must not also get OnResponseStart. The body source was never
+                // handed out and holds no buffers or lifetime references, so it is just dropped.
+                Interlocked.CompareExchange(ref _responseBodySource, null, bodySource);
+                return false;
+            }
+
             Interlocked.Increment(ref _lifetimeRefCount);
 
             // Request cancellation stays active while the upload may still be running (RFC 9113
@@ -539,11 +565,11 @@ namespace TurboHTTP.Transport.Http2
 
             // Once the response started, its body is read outside the transport's failure mapping, so the
             // cause is resolved here: the caller's cancellation keeps its cancellation shape, the request
-            // deadline is a Timeout, as in every earlier phase of the request.
-            var responseBodySource = ResponseBodySource;
-            if (responseBodySource != null)
+            // deadline is a Timeout, as in every earlier phase of the request. Losing the outcome claim to
+            // TryStartResponse means its body source is already published (#728).
+            if (Interlocked.CompareExchange(ref _outcome, OutcomeFailed, OutcomePending) == OutcomeResponseStarted)
             {
-                responseBodySource.Fault(CreateResponseBodyCancellation(cancellationToken));
+                ResponseBodySource?.Fault(CreateResponseBodyCancellation(cancellationToken));
                 return;
             }
 
@@ -585,11 +611,12 @@ namespace TurboHTTP.Transport.Http2
             TryFailExpectContinueWait(normalizedException);
 
             // Transport/protocol failures stay fault-shaped even after response start so
-            // middleware and callers continue to observe them as network errors.
-            var responseBodySource = ResponseBodySource;
-            if (responseBodySource != null)
+            // middleware and callers continue to observe them as network errors. Losing the outcome claim
+            // to TryStartResponse means its body source is already published (#728); winning it means
+            // no OnResponseStart can follow.
+            if (Interlocked.CompareExchange(ref _outcome, OutcomeFailed, OutcomePending) == OutcomeResponseStarted)
             {
-                responseBodySource.Fault(normalizedException);
+                ResponseBodySource?.Fault(normalizedException);
                 return;
             }
 
