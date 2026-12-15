@@ -14,16 +14,31 @@ namespace TurboHTTP.Transport.Http1
     // #639). Abort/Dispose may run while a read is pending: they never start another read, and the
     // reader fails the pending one with ObjectDisposedException and keeps its buffers out of the pool
     // (#656). Cancellation/error transitions are terminal.
+    //
+    // The framing lives in Http11BodyDecoder (pure, over the reader); this type owns the body's
+    // lifecycle: the single-read gate, the dispose-drain policy, the read deadline and its error
+    // mapping, the trailers task, and settling the connection exactly once through a callback (#675).
     internal sealed class Http11ResponseBodySource : IResponseBodySource
     {
-        private const int MaxChunkLineLength = 256;
         private const int DefaultDrainBufferBytes = 64 * 1024;
         private const int BufferedDrainReuseThresholdBytes = 64 * 1024;
         private const int ChunkedDrainWireBudgetMultiplier = 5;
         private static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(2);
 
-        private readonly Http11ResponseParser.BufferedStreamReader _reader;
-        private readonly ConnectionLease _lease;
+        // Settles a ConnectionLease: reusable = back to the pool, otherwise closed. Static, so the
+        // lease path allocates no delegate.
+        private static readonly Action<object, bool> SettleLease = static (state, reusable) =>
+        {
+            var lease = (ConnectionLease)state;
+            if (reusable)
+                lease.ReturnToPool();
+            else
+                lease.Dispose();
+        };
+
+        private readonly Http11BodyDecoder _decoder;
+        private readonly Action<object, bool> _settleConnection;
+        private readonly object _settleState;
         private readonly Http11ResponseBodyKind _bodyKind;
         private readonly bool _keepAlive;
         // Buffered collectors pass the request-timeout token here; streaming callers pass None
@@ -39,10 +54,6 @@ namespace TurboHTTP.Transport.Http1
         private readonly int _drainBufferBytes;
         private readonly int _bufferedDrainReuseThresholdBytes;
 
-        private long _remainingContentLength;
-        private long _chunkBytesRemaining;
-        private bool _awaitingChunkTerminator;
-        private bool _awaitingChunkTrailers;
         private int _hasReadData;
         private int _readInFlight; // 1 while ReadAsync owns the reader (#639); Interlocked
         private int _terminalState; // 0 = active, 1 = completed, 2 = aborted/closed
@@ -50,6 +61,11 @@ namespace TurboHTTP.Transport.Http1
         private CancellationToken _cachedCallerToken;
         private bool _hasCachedCallerToken;
 
+        /// <summary>
+        /// A body whose connection is <paramref name="lease"/>: returned to the pool after a complete
+        /// keep-alive message with no unread byte, disposed otherwise. Takes ownership of the head's
+        /// reader and of the lease.
+        /// </summary>
         internal Http11ResponseBodySource(
             ParsedResponseHead head,
             ConnectionLease lease,
@@ -57,14 +73,38 @@ namespace TurboHTTP.Transport.Http1
             TimeSpan requestTimeout,
             StreamingOptions streamingOptions = null,
             CancellationToken transportLifetimeToken = default)
+            : this(
+                head,
+                SettleLease,
+                lease ?? throw new ArgumentNullException(nameof(lease)),
+                transportReadToken,
+                requestTimeout,
+                streamingOptions,
+                transportLifetimeToken)
+        {
+        }
+
+        /// <summary>
+        /// A body whose connection is settled through <paramref name="settleConnection"/>, called at
+        /// most once with <paramref name="settleState"/>: <c>true</c> when the message completed on a
+        /// keep-alive connection with no unread byte (reusable), <c>false</c> otherwise (close it).
+        /// Null means the caller keeps the connection. Takes ownership of the head's reader.
+        /// </summary>
+        internal Http11ResponseBodySource(
+            ParsedResponseHead head,
+            Action<object, bool> settleConnection,
+            object settleState,
+            CancellationToken transportReadToken,
+            TimeSpan requestTimeout,
+            StreamingOptions streamingOptions = null,
+            CancellationToken transportLifetimeToken = default)
         {
             if (head == null)
                 throw new ArgumentNullException(nameof(head));
-            if (lease == null)
-                throw new ArgumentNullException(nameof(lease));
 
-            _reader = head.TransferReaderOwnership();
-            _lease = lease;
+            _decoder = new Http11BodyDecoder(head.TransferReaderOwnership(), head.BodyKind, head.ContentLength);
+            _settleConnection = settleConnection;
+            _settleState = settleState;
             _bodyKind = head.BodyKind;
             _keepAlive = head.KeepAlive;
             _transportReadToken = transportReadToken;
@@ -80,7 +120,6 @@ namespace TurboHTTP.Transport.Http1
 
             if (head.BodyKind == Http11ResponseBodyKind.ContentLength)
             {
-                _remainingContentLength = head.ContentLength.GetValueOrDefault();
                 _length = head.ContentLength.GetValueOrDefault();
             }
             else if (head.BodyKind == Http11ResponseBodyKind.Empty)
@@ -88,11 +127,8 @@ namespace TurboHTTP.Transport.Http1
                 _length = 0;
             }
 
-            if (_bodyKind == Http11ResponseBodyKind.Empty ||
-                (_bodyKind == Http11ResponseBodyKind.ContentLength && _remainingContentLength == 0))
-            {
+            if (_decoder.IsComplete)
                 CompleteBody();
-            }
         }
 
         public long? Length => _length;
@@ -148,29 +184,25 @@ namespace TurboHTTP.Transport.Http1
             {
                 try
                 {
-                    switch (_bodyKind)
+                    if (_bodyKind == Http11ResponseBodyKind.Empty)
+                        return 0;
+
+                    var read = await _decoder.ReadAsync(destination, GetEffectiveReadToken(ct), ct)
+                        .ConfigureAwait(false);
+                    if (_decoder.IsComplete)
                     {
-                        case Http11ResponseBodyKind.Empty:
-                            return 0;
-
-                        case Http11ResponseBodyKind.ContentLength:
-                            return await ReadContentLengthAsync(destination, ct).ConfigureAwait(false);
-
-                        case Http11ResponseBodyKind.Chunked:
-                            return await ReadChunkedAsync(destination, ct).ConfigureAwait(false);
-
-                        case Http11ResponseBodyKind.ReadToEnd:
-                            return await ReadToEndAsync(destination, ct).ConfigureAwait(false);
-
-                        default:
-                            throw new InvalidOperationException($"Unsupported HTTP/1.1 body kind: {_bodyKind}");
+                        TrySetTrailersResult(_decoder.Trailers);
+                        CompleteBody();
                     }
+
+                    return read;
                 }
                 catch (Exception ex)
                 {
                     // One clause (#320) and the shared HTTP/1.1 mapping (#669): the transport read
                     // deadline makes an I/O fault or a cancellation the caller did not request a
-                    // timeout; an unmapped exception escapes unchanged.
+                    // timeout; an unmapped exception escapes unchanged. A read the token cancelled
+                    // (the decoder's OperationCanceledException, #345) always closes the body here.
                     Exception terminalException = MapReadFailure(ex, ct);
                     if (terminalException == null)
                         throw;
@@ -277,126 +309,6 @@ namespace TurboHTTP.Transport.Http1
             }
         }
 
-        private async ValueTask<int> ReadContentLengthAsync(Memory<byte> destination, CancellationToken ct)
-        {
-            var remainingContentLength = Interlocked.Read(ref _remainingContentLength);
-            if (remainingContentLength == 0)
-                return 0;
-
-            var effectiveToken = GetEffectiveReadToken(ct);
-            var toRead = (int)Math.Min(destination.Length, remainingContentLength);
-            var read = await ReadFromReaderAsync(destination.Slice(0, toRead), effectiveToken, ct).ConfigureAwait(false);
-            if (read == 0)
-                throw new IOException("Unexpected end of stream");
-
-            if (Interlocked.Add(ref _remainingContentLength, -read) == 0)
-                CompleteBody();
-
-            return read;
-        }
-
-        private async ValueTask<int> ReadChunkedAsync(Memory<byte> destination, CancellationToken ct)
-        {
-            while (true)
-            {
-                if (_chunkBytesRemaining > 0)
-                {
-                    var readToken = GetEffectiveReadToken(ct);
-                    var toRead = (int)Math.Min(destination.Length, _chunkBytesRemaining);
-                    var read = await ReadFromReaderAsync(destination.Slice(0, toRead), readToken, ct).ConfigureAwait(false);
-                    if (read == 0)
-                        throw new IOException("Unexpected end of stream");
-
-                    _chunkBytesRemaining -= read;
-                    if (_chunkBytesRemaining == 0)
-                        _awaitingChunkTerminator = true;
-
-                    return read;
-                }
-
-                if (_awaitingChunkTerminator)
-                {
-                    var terminatorToken = GetEffectiveReadToken(ct);
-                    await ReadExpectedCrlfAsync(terminatorToken, ct).ConfigureAwait(false);
-                    _awaitingChunkTerminator = false;
-                    continue;
-                }
-
-                if (_awaitingChunkTrailers)
-                {
-                    var trailers = await ReadChunkedTrailersAsync(ct).ConfigureAwait(false);
-                    TrySetTrailersResult(trailers);
-                    CompleteBody();
-                    return 0;
-                }
-
-                var effectiveToken = GetEffectiveReadToken(ct);
-                var chunkSize = await ReadChunkSizeAsync(
-                        effectiveToken,
-                        ct,
-                        MaxChunkLineLength)
-                    .ConfigureAwait(false);
-                if (chunkSize == 0)
-                {
-                    _awaitingChunkTrailers = true;
-                    continue;
-                }
-
-                // No size cap on a streamed body: nothing accumulates here. Buffered responses are
-                // capped where they are collected (UHttpClientOptions.MaxBufferedResponseBodySize).
-                _chunkBytesRemaining = chunkSize;
-            }
-        }
-
-        private async ValueTask<int> ReadToEndAsync(Memory<byte> destination, CancellationToken ct)
-        {
-            var effectiveToken = GetEffectiveReadToken(ct);
-            var read = await ReadFromReaderAsync(destination, effectiveToken, ct).ConfigureAwait(false);
-            if (read == 0)
-            {
-                CompleteBody();
-                return 0;
-            }
-
-            return read;
-        }
-
-        private async ValueTask<HttpHeaders> ReadChunkedTrailersAsync(CancellationToken ct)
-        {
-            var effectiveToken = GetEffectiveReadToken(ct);
-            HttpHeaders trailers = null;
-            int totalTrailerBytes = 0;
-            while (true)
-            {
-                var line = await ReadLineAsync(
-                        effectiveToken,
-                        ct,
-                        Http11ResponseParser.MaxHeaderLineLength)
-                    .ConfigureAwait(false);
-                if (line == null)
-                {
-                    // RFC 9112 Sections 7.1, 8: the trailer section ends with an empty line.
-                    throw new IOException("Unexpected end of stream in HTTP response trailers");
-                }
-
-                if (line.Length == 0)
-                    break;
-
-                totalTrailerBytes += line.Length;
-                if (totalTrailerBytes > Http11ResponseParser.MaxTotalTrailerBytes)
-                    throw Http11ResponseException.Malformed("Response trailers exceed maximum size");
-
-                trailers ??= new HttpHeaders();
-                // Same rule as the buffered parser (ResponseFieldValidator): a malformed line throws,
-                // a well-formed prohibited trailer is dropped.
-                Http11ResponseParser.AddResponseTrailer(trailers, line);
-            }
-
-            return trailers == null || trailers.Count == 0
-                ? HttpHeaders.Empty
-                : trailers;
-        }
-
         private async ValueTask<HttpHeaders> DrainThenReturnEmptyAsync(CancellationToken ct)
         {
             await DrainAsync(ct).ConfigureAwait(false);
@@ -417,7 +329,7 @@ namespace TurboHTTP.Transport.Http1
             switch (_bodyKind)
             {
                 case Http11ResponseBodyKind.ContentLength:
-                    return Interlocked.Read(ref _remainingContentLength) <= _bufferedDrainReuseThresholdBytes;
+                    return _decoder.RemainingContentLength <= _bufferedDrainReuseThresholdBytes;
 
                 case Http11ResponseBodyKind.Chunked:
                     // Unread decoded length is not known up front for chunked bodies. Opt into
@@ -432,7 +344,7 @@ namespace TurboHTTP.Transport.Http1
         private async ValueTask<bool> DrainWithinBudgetAsync(CancellationToken ct)
         {
             if (_bodyKind == Http11ResponseBodyKind.ContentLength &&
-                Interlocked.Read(ref _remainingContentLength) > _bufferedDrainReuseThresholdBytes)
+                _decoder.RemainingContentLength > _bufferedDrainReuseThresholdBytes)
             {
                 return false;
             }
@@ -464,112 +376,6 @@ namespace TurboHTTP.Transport.Http1
             {
                 ByteArrayPool.Return(buffer);
             }
-        }
-
-        private ValueTask<int> ReadFromReaderAsync(
-            Memory<byte> destination,
-            CancellationToken effectiveToken,
-            CancellationToken callerToken)
-        {
-            return AwaitReaderOperationAsync(
-                _reader.ReadAsync(destination, effectiveToken),
-                effectiveToken,
-                callerToken);
-        }
-
-        private ValueTask<long> ReadChunkSizeAsync(
-            CancellationToken effectiveToken,
-            CancellationToken callerToken,
-            int maxLength)
-        {
-            return AwaitReaderOperationAsync(
-                _reader.ReadChunkSizeAsync(effectiveToken, maxLength),
-                effectiveToken,
-                callerToken);
-        }
-
-        private ValueTask<string> ReadLineAsync(
-            CancellationToken effectiveToken,
-            CancellationToken callerToken,
-            int maxLength)
-        {
-            return AwaitReaderOperationAsync(
-                new ValueTask<string>(_reader.ReadLineAsync(effectiveToken, maxLength)),
-                effectiveToken,
-                callerToken);
-        }
-
-        private ValueTask ReadExpectedCrlfAsync(
-            CancellationToken effectiveToken,
-            CancellationToken callerToken)
-        {
-            return AwaitReaderOperationAsync(
-                _reader.ReadExpectedCrlfAsync(effectiveToken),
-                effectiveToken,
-                callerToken);
-        }
-
-        private async ValueTask<T> AwaitReaderOperationAsync<T>(
-            ValueTask<T> pending,
-            CancellationToken effectiveToken,
-            CancellationToken callerToken)
-        {
-            if (!effectiveToken.CanBeCanceled || pending.IsCompleted)
-                return await pending.ConfigureAwait(false);
-
-            // The reader races a pending read against effectiveToken itself (#345): Mono and IL2CPP
-            // may never end a socket read after the connection is closed, so closing the body on
-            // the token is no longer what ends the wait. The body is closed once the read gave up.
-            try
-            {
-                return await pending.ConfigureAwait(false);
-            }
-            catch (Exception ex) when (IsCanceledRead(ex, effectiveToken))
-            {
-                CloseBody();
-                throw CreateCanceledReadException(effectiveToken, callerToken);
-            }
-        }
-
-        private async ValueTask AwaitReaderOperationAsync(
-            ValueTask pending,
-            CancellationToken effectiveToken,
-            CancellationToken callerToken)
-        {
-            if (!effectiveToken.CanBeCanceled || pending.IsCompleted)
-            {
-                await pending.ConfigureAwait(false);
-                return;
-            }
-
-            // The reader races a pending read against effectiveToken itself (#345): Mono and IL2CPP
-            // may never end a socket read after the connection is closed, so closing the body on
-            // the token is no longer what ends the wait. The body is closed once the read gave up.
-            try
-            {
-                await pending.ConfigureAwait(false);
-            }
-            catch (Exception ex) when (IsCanceledRead(ex, effectiveToken))
-            {
-                CloseBody();
-                throw CreateCanceledReadException(effectiveToken, callerToken);
-            }
-        }
-
-        // One filtered clause, not one per exception type: under IL2CPP an exception thrown by an
-        // earlier clause of a filtered try is caught by a later one (#320).
-        private static bool IsCanceledRead(Exception ex, CancellationToken effectiveToken) =>
-            effectiveToken.IsCancellationRequested &&
-            (ex is OperationCanceledException || ex is ObjectDisposedException || ex is IOException);
-
-        private static OperationCanceledException CreateCanceledReadException(
-            CancellationToken effectiveToken,
-            CancellationToken callerToken)
-        {
-            if (callerToken.CanBeCanceled && callerToken.IsCancellationRequested)
-                return new OperationCanceledException(callerToken);
-
-            return new OperationCanceledException(effectiveToken);
         }
 
         private long GetDrainBudgetCharge(int decodedBytesRead)
@@ -630,15 +436,9 @@ namespace TurboHTTP.Transport.Http1
             // unknown (a desync or a smuggled response), so it is closed, not reused (#643). Read
             // before Dispose, which leaves _start/_end as they are. Bytes still in the kernel or in
             // TLS are not visible here; TcpConnectionPool.HasUnexpectedData stays best effort.
-            bool unreadBytes = _reader.HasBufferedData;
-            _reader.Dispose();
-            if (_keepAlive && !unreadBytes)
-            {
-                _lease.ReturnToPool();
-                return;
-            }
-
-            _lease.Dispose();
+            bool unreadBytes = _decoder.HasUnreadBufferedBytes;
+            _decoder.Dispose();
+            _settleConnection?.Invoke(_settleState, _keepAlive && !unreadBytes);
         }
 
         private void CloseBody()
@@ -647,8 +447,8 @@ namespace TurboHTTP.Transport.Http1
                 return;
 
             DisposeCachedReadTokenSource();
-            _reader.Dispose();
-            _lease.Dispose();
+            _decoder.Dispose();
+            _settleConnection?.Invoke(_settleState, false);
         }
 
         private void ThrowIfClosed()

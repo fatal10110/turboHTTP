@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Transport.Http1;
@@ -220,6 +221,124 @@ namespace TurboHTTP.Tests.Transport.Http1
             });
         }
 
+        [Test]
+        public void Decoder_Chunked_DecodesDataAndTrailersWithoutAConnection()
+        {
+            AssertAsync.Run(async () =>
+            {
+                // The pure decoder (#675): framing over a reader, nothing to settle.
+                using var decoder = CreateDecoder(
+                    "3;ext=1\r\nabc\r\n4\r\ndefg\r\n0\r\nX-Sum: 7\r\n\r\n",
+                    Http11ResponseBodyKind.Chunked,
+                    contentLength: null);
+
+                Assert.AreEqual("abcdefg", await DecodeAllAsync(decoder, readSize: 2));
+                Assert.IsTrue(decoder.IsComplete);
+                Assert.IsFalse(decoder.HasUnreadBufferedBytes);
+                Assert.AreEqual("7", decoder.Trailers.Get("X-Sum"));
+            });
+        }
+
+        [Test]
+        public void Decoder_ContentLength_StopsAtTheLengthAndReportsTheRest()
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var decoder = CreateDecoder("HelloEXTRA", Http11ResponseBodyKind.ContentLength, contentLength: 5);
+
+                Assert.AreEqual(5, decoder.RemainingContentLength);
+                Assert.AreEqual("Hello", await DecodeAllAsync(decoder, readSize: 64));
+                Assert.IsTrue(decoder.IsComplete);
+                Assert.AreEqual(0, decoder.RemainingContentLength);
+                // RFC 9112 Section 9.3 (#643): bytes past the message are visible to the owner.
+                Assert.IsTrue(decoder.HasUnreadBufferedBytes);
+            });
+        }
+
+        [Test]
+        public void Decoder_TruncatedContentLength_FailsWithIOException()
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var decoder = CreateDecoder("Hel", Http11ResponseBodyKind.ContentLength, contentLength: 5);
+
+                try
+                {
+                    await DecodeAllAsync(decoder, readSize: 64);
+                    Assert.Fail("Expected IOException.");
+                }
+                catch (IOException)
+                {
+                }
+
+                Assert.IsFalse(decoder.IsComplete);
+            });
+        }
+
+        [Test]
+        public void SettleCallback_CompleteKeepAliveBody_SettlesOnceAsReusable()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var recorder = new SettleRecorder();
+                var state = new object();
+                await using var source = CreateBodySource(
+                    Encoding.ASCII.GetBytes("Hello"),
+                    Http11ResponseBodyKind.ContentLength,
+                    contentLength: 5,
+                    keepAlive: true,
+                    recorder.Settle,
+                    state);
+
+                var buffer = new byte[16];
+                Assert.AreEqual(5, await source.ReadAsync(buffer, CancellationToken.None));
+                Assert.AreEqual(1, recorder.Calls);
+                Assert.IsTrue(recorder.Reusable);
+                Assert.AreSame(state, recorder.State);
+
+                source.Abort();
+                Assert.AreEqual(1, recorder.Calls, "the connection is settled exactly once");
+            });
+        }
+
+        [Test]
+        public void SettleCallback_UnreadBytesAfterMessage_SettlesAsNotReusable()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var recorder = new SettleRecorder();
+                await using var source = CreateBodySource(
+                    Encoding.ASCII.GetBytes("HelloHTTP/1.1 200 OK\r\n"),
+                    Http11ResponseBodyKind.ContentLength,
+                    contentLength: 5,
+                    keepAlive: true,
+                    recorder.Settle);
+
+                var buffer = new byte[16];
+                Assert.AreEqual(5, await source.ReadAsync(buffer, CancellationToken.None));
+                Assert.AreEqual(1, recorder.Calls);
+                Assert.IsFalse(recorder.Reusable);
+            });
+        }
+
+        [Test]
+        public void SettleCallback_AbortBeforeEnd_SettlesOnceAsNotReusable()
+        {
+            var recorder = new SettleRecorder();
+            var source = CreateBodySource(
+                Encoding.ASCII.GetBytes("Hello"),
+                Http11ResponseBodyKind.ContentLength,
+                contentLength: 5,
+                keepAlive: true,
+                recorder.Settle);
+
+            source.Abort();
+            source.Abort();
+
+            Assert.AreEqual(1, recorder.Calls);
+            Assert.IsFalse(recorder.Reusable);
+        }
+
         private static Http11ResponseBodySource CreateEmptyBodySource(
             Http11ResponseBodyKind bodyKind,
             long? contentLength)
@@ -232,29 +351,66 @@ namespace TurboHTTP.Tests.Transport.Http1
             Http11ResponseBodyKind bodyKind,
             long? contentLength)
         {
-            var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            return CreateBodySource(bodyBytes, bodyKind, contentLength, keepAlive: false, settleConnection: null);
+        }
+
+        // No socket, pool or lease (#675): the connection is settled through the callback, or not at all.
+        private static Http11ResponseBodySource CreateBodySource(
+            byte[] bodyBytes,
+            Http11ResponseBodyKind bodyKind,
+            long? contentLength,
+            bool keepAlive,
+            Action<object, bool> settleConnection,
+            object settleState = null)
+        {
             var stream = new MemoryStream(bodyBytes ?? Array.Empty<byte>(), writable: false);
             var head = new ParsedResponseHead(new Http11ResponseParser.BufferedStreamReader(stream))
             {
                 StatusCode = HttpStatusCode.OK,
                 Headers = HttpHeaders.Empty,
-                KeepAlive = false,
+                KeepAlive = keepAlive,
                 BodyKind = bodyKind,
                 ContentLength = contentLength
             };
 
-            var lease = new ConnectionLease(
-                null,
-                new SemaphoreSlim(0, 1),
-                new PooledConnection(socket, stream, "example.test", 80, false));
-
             var source = new Http11ResponseBodySource(
                 head,
-                lease,
+                settleConnection,
+                settleState,
                 CancellationToken.None,
                 TimeSpan.FromSeconds(30));
             head.Dispose();
             return source;
+        }
+
+        private static Http11BodyDecoder CreateDecoder(string wire, Http11ResponseBodyKind bodyKind, long? contentLength)
+        {
+            var stream = new MemoryStream(Encoding.ASCII.GetBytes(wire), writable: false);
+            return new Http11BodyDecoder(new Http11ResponseParser.BufferedStreamReader(stream), bodyKind, contentLength);
+        }
+
+        private static async Task<string> DecodeAllAsync(Http11BodyDecoder decoder, int readSize)
+        {
+            var buffer = new byte[readSize];
+            var text = new StringBuilder();
+            int read;
+            while ((read = await decoder.ReadAsync(buffer, CancellationToken.None, CancellationToken.None)) > 0)
+                text.Append(Encoding.ASCII.GetString(buffer, 0, read));
+            return text.ToString();
+        }
+
+        private sealed class SettleRecorder
+        {
+            public int Calls;
+            public bool Reusable;
+            public object State;
+
+            public void Settle(object state, bool reusable)
+            {
+                Calls++;
+                Reusable = reusable;
+                State = state;
+            }
         }
 
         private sealed class RepeatingReadStream : Stream

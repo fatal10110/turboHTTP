@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
-using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -11,7 +10,6 @@ using TurboHTTP.JSON.Lite;
 using TurboHTTP.Transport.Http1;
 using TurboHTTP.Transport.Http2;
 using TurboHTTP.Transport.Internal;
-using TurboHTTP.Transport.Tcp;
 using TurboHTTP.WebSocket;
 
 namespace TurboHTTP.Tools.Fuzz
@@ -107,7 +105,6 @@ namespace TurboHTTP.Tools.Fuzz
                 return;
 
             int readSize = (data[0] % 64) + 1;
-            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             using var stream = new MemoryStream(data, 1, data.Length - 1, writable: false);
             using var head = new ParsedResponseHead(new Http11ResponseParser.BufferedStreamReader(stream))
             {
@@ -116,13 +113,9 @@ namespace TurboHTTP.Tools.Fuzz
                 KeepAlive = false,
                 BodyKind = Http11ResponseBodyKind.Chunked
             };
-            var lease = new ConnectionLease(
-                null,
-                new SemaphoreSlim(0, 1),
-                new PooledConnection(socket, stream, "fuzz.test", 80, false));
-
+            // No connection to settle: the decoder runs over the reader alone (#675).
             await using var source = new Http11ResponseBodySource(
-                head, lease, CancellationToken.None, TimeSpan.FromSeconds(30));
+                head, settleConnection: null, settleState: null, CancellationToken.None, TimeSpan.FromSeconds(30));
             try
             {
                 var buffer = new byte[readSize];
