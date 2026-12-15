@@ -112,9 +112,10 @@ namespace TurboHTTP.Cache
         private readonly CachePolicy _policy;
         private readonly bool _ownsStorage;
         private readonly object _indexLock = new object();
-        // Variant index is an in-memory accelerator only. Entries are ref-counted per
-        // signature and cleaned up as storage keys are removed or invalidated.
-        // This index is intentionally not persisted across process restarts in v1.
+        // Variant index: the only route from a base key to its Vary storage keys. Entries are ref-counted
+        // per signature and cleaned up as storage keys are removed or invalidated. Each bucket mirrors a
+        // variant record persisted through ICacheStorage, so a restarted interceptor (or an evicted bucket)
+        // finds its variants again (#470, CacheInterceptor.Variants.cs).
         // Storage evicts silently, so the index is also bounded LRU-style by
         // _variantIndexCapacity (#60); _variantLru orders the buckets (head = least recent).
         // Each bucket holds at most _maxVariantsPerBaseKey Vary variants (#469).
@@ -153,6 +154,9 @@ namespace TurboHTTP.Cache
             public readonly Dictionary<string, string> SignatureByStorageKey = new Dictionary<string, string>(StringComparer.Ordinal);
             public readonly Dictionary<string, int> SignatureRefCounts = new Dictionary<string, int>(StringComparer.Ordinal);
             public LinkedListNode<string> LruNode;
+            // True once the persisted variant record was loaded into this bucket (#470); until then the record
+            // is neither trusted to be complete nor rewritten.
+            public bool RecordSynced;
         }
 
         private sealed class PendingMutationState
@@ -608,12 +612,26 @@ namespace TurboHTTP.Cache
         {
             await AwaitPendingMutationAsync(baseKey, cancellationToken).ConfigureAwait(false);
 
-            var signatures = GetSignatureSnapshot(baseKey);
+            var signatures = GetSignatureSnapshot(baseKey, out var consultRecord);
             if (signatures.Length == 0)
                 signatures = new[] { string.Empty };
 
-            for (int i = 0; i < signatures.Length; i++)
+            for (int i = 0; ; i++)
             {
+                if (i == signatures.Length)
+                {
+                    // No synced bucket (e.g. after a restart): the persisted variant record names the Vary
+                    // signatures the index cannot know (#470). Read only after the indexed keys missed.
+                    if (!consultRecord)
+                        return default;
+
+                    consultRecord = false;
+                    signatures = await ReadRecordedSignaturesAsync(baseKey, signatures, cancellationToken)
+                        .ConfigureAwait(false);
+                    i = -1;
+                    continue;
+                }
+
                 var signature = signatures[i];
                 var varyHeaders = ParseSignature(signature);
                 var varyKey = BuildVaryKey(request.Headers, varyHeaders);
@@ -640,8 +658,6 @@ namespace TurboHTTP.Cache
 
                 return new CacheLookupResult(entry, storageKey, signature);
             }
-
-            return default;
         }
 
         private PreparedCacheEntry PrepareEntryForStorage(UHttpRequest request, UHttpResponse response, string baseKey)
@@ -1113,15 +1129,7 @@ namespace TurboHTTP.Cache
         {
             try
             {
-                if (!ShouldStoreVariant(baseKey, prepared.Signature, prepared.Entry.Key))
-                    return;
-
-                await _policy.Storage
-                    .SetAsync(prepared.Entry.Key, prepared.Entry, cancellationToken)
-                    .ConfigureAwait(false);
-                var evictedVariant = RegisterStoredVariant(baseKey, prepared.Signature, prepared.Entry.Key);
-                if (evictedVariant != null)
-                    await RemoveEvictedVariantAsync(evictedVariant).ConfigureAwait(false);
+                await StorePreparedEntryCoreAsync(baseKey, prepared, cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (
                 cancellationToken.IsCancellationRequested || _backgroundWorkToken.IsCancellationRequested)
@@ -1188,6 +1196,8 @@ namespace TurboHTTP.Cache
             PreparedCacheEntry prepared,
             CancellationToken cancellationToken)
         {
+            // Before the admission check, so the bound counts the variants stored before a restart (#470).
+            var recordSynced = await EnsureVariantRecordLoadedAsync(baseKey, cancellationToken).ConfigureAwait(false);
             if (!ShouldStoreVariant(baseKey, prepared.Signature, prepared.Entry.Key))
                 return;
 
@@ -1197,6 +1207,11 @@ namespace TurboHTTP.Cache
             var evictedVariant = RegisterStoredVariant(baseKey, prepared.Signature, prepared.Entry.Key);
             if (evictedVariant != null)
                 await RemoveEvictedVariantAsync(evictedVariant).ConfigureAwait(false);
+
+            // Rewritten on every Vary store, not only when the list changes, so an LRU store keeps the record at
+            // least as recent as the variant it lists.
+            if (recordSynced && (prepared.Signature.Length != 0 || evictedVariant != null))
+                await WriteVariantRecordAsync(baseKey).ConfigureAwait(false);
         }
 
         // The evicted variant has already left the index. A skipped storage removal would leave it
@@ -1225,8 +1240,11 @@ namespace TurboHTTP.Cache
             string storageKey,
             CancellationToken cancellationToken)
         {
+            var recordSynced = await EnsureVariantRecordLoadedAsync(baseKey, cancellationToken).ConfigureAwait(false);
             await _policy.Storage.RemoveAsync(storageKey, cancellationToken).ConfigureAwait(false);
             UnregisterStoredVariant(baseKey, storageKey);
+            if (recordSynced && !string.Equals(storageKey, BuildStorageKey(baseKey, string.Empty), StringComparison.Ordinal))
+                await WriteVariantRecordAsync(baseKey).ConfigureAwait(false);
         }
 
         // Caller cancellation propagates; every other storage fault is best-effort on the foreground path (#462).
@@ -1267,8 +1285,35 @@ namespace TurboHTTP.Cache
             foreach (var key in TakeStorageKeys(baseKey))
                 keys.Add(key);
 
+            // The persisted record lists the variants a fresh or partial index does not know (#470). Read even
+            // when the bucket is synced: it is the authority after a restart, and invalidation is rare.
+            var recordKey = BuildVariantRecordKey(baseKey);
+            bool removeRecord;
+            try
+            {
+                var record = await _policy.Storage.GetAsync(recordKey, cancellationToken).ConfigureAwait(false);
+                removeRecord = record != null;
+                var recorded = ParseVariantRecord(record);
+                if (recorded != null)
+                {
+                    for (int i = 0; i < recorded.Count; i++)
+                        keys.Add(BuildStorageKey(baseKey, recorded[i].VaryKey));
+                }
+            }
+            catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
+            {
+                // The record may still exist; removing it is all that is left to do.
+                TurboDiagnostics.Log("[TurboHTTP][Cache] Variant record read failed", ex);
+                removeRecord = true;
+            }
+
+            var removals = new List<string>(keys);
+            // Last, so a run cut short by cancellation leaves the record for the next invalidation.
+            if (removeRecord)
+                removals.Add(recordKey);
+
             // Every key is attempted: one failed removal must not leave the remaining variants stored (#462).
-            foreach (var key in keys)
+            foreach (var key in removals)
             {
                 try
                 {

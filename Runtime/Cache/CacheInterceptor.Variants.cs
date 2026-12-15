@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Net;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -237,11 +238,20 @@ namespace TurboHTTP.Cache
             }
         }
 
-        private string[] GetSignatureSnapshot(string baseKey)
+        // consultRecord is true when the bucket does not mirror the persisted variant record (no bucket yet, e.g.
+        // after a restart, or its record read failed), so the lookup must read the record too (#470).
+        private string[] GetSignatureSnapshot(string baseKey, out bool consultRecord)
         {
             lock (_indexLock)
             {
-                if (!_variantIndex.TryGetValue(baseKey, out var bucket) || bucket.Signatures.Count == 0)
+                if (!_variantIndex.TryGetValue(baseKey, out var bucket))
+                {
+                    consultRecord = true;
+                    return Array.Empty<string>();
+                }
+
+                consultRecord = !bucket.RecordSynced;
+                if (bucket.Signatures.Count == 0)
                     return Array.Empty<string>();
 
                 TouchVariantBucketUnsafe(bucket);
@@ -278,25 +288,8 @@ namespace TurboHTTP.Cache
             string evictedVariant = null;
             lock (_indexLock)
             {
-                if (!_variantIndex.TryGetValue(baseKey, out var bucket))
-                {
-                    bucket = new VariantBucket();
-                    bucket.LruNode = _variantLru.AddLast(baseKey);
-                    _variantIndex[baseKey] = bucket;
-                }
-                else
-                {
-                    TouchVariantBucketUnsafe(bucket);
-                }
-
-                var normalizedSignature = signature ?? string.Empty;
-                if (bucket.SignatureByStorageKey.TryGetValue(storageKey, out var previousSignature))
-                    ReleaseSignatureRefUnsafe(bucket, previousSignature);
-
-                bucket.SignatureByStorageKey[storageKey] = normalizedSignature;
-                AddSignatureRefUnsafe(bucket, normalizedSignature);
-                // Signature and vary key are empty together: an empty signature is the unvaried key.
-                AddStorageKeyUnsafe(bucket, storageKey, varied: normalizedSignature.Length != 0);
+                var bucket = GetOrAddVariantBucketUnsafe(baseKey);
+                SetStorageKeySignatureUnsafe(bucket, storageKey, signature ?? string.Empty);
 
                 // Each register adds at most one variant, so one eviction keeps the per-key bound. The
                 // just-registered variant is the most recent one and never the victim.
@@ -313,6 +306,31 @@ namespace TurboHTTP.Cache
                 QueueEvictedVariantRemoval(evictedBaseKey, evictedStorageKeys);
 
             return evictedVariant;
+        }
+
+        private VariantBucket GetOrAddVariantBucketUnsafe(string baseKey)
+        {
+            if (_variantIndex.TryGetValue(baseKey, out var bucket))
+            {
+                TouchVariantBucketUnsafe(bucket);
+                return bucket;
+            }
+
+            bucket = new VariantBucket();
+            bucket.LruNode = _variantLru.AddLast(baseKey);
+            _variantIndex[baseKey] = bucket;
+            return bucket;
+        }
+
+        private static void SetStorageKeySignatureUnsafe(VariantBucket bucket, string storageKey, string signature)
+        {
+            if (bucket.SignatureByStorageKey.TryGetValue(storageKey, out var previousSignature))
+                ReleaseSignatureRefUnsafe(bucket, previousSignature);
+
+            bucket.SignatureByStorageKey[storageKey] = signature;
+            AddSignatureRefUnsafe(bucket, signature);
+            // Signature and vary key are empty together: an empty signature is the unvaried key.
+            AddStorageKeyUnsafe(bucket, storageKey, varied: signature.Length != 0);
         }
 
         private static void AddStorageKeyUnsafe(VariantBucket bucket, string storageKey, bool varied)
@@ -435,6 +453,10 @@ namespace TurboHTTP.Cache
 
                 await _policy.Storage.RemoveAsync(storageKeys[i], cancellationToken).ConfigureAwait(false);
             }
+
+            // A bucket re-created since the eviction was loaded from the record and owns it now (#470).
+            if (!HasVariantBucket(baseKey))
+                await _policy.Storage.RemoveAsync(BuildVariantRecordKey(baseKey), cancellationToken).ConfigureAwait(false);
         }
 
         private bool IsStorageKeyRegistered(string baseKey, string storageKey)
@@ -443,6 +465,291 @@ namespace TurboHTTP.Cache
             {
                 return _variantIndex.TryGetValue(baseKey, out var bucket)
                        && bucket.StorageKeys.ContainsKey(storageKey);
+            }
+        }
+
+        private bool HasVariantBucket(string baseKey)
+        {
+            lock (_indexLock)
+            {
+                return _variantIndex.ContainsKey(baseKey);
+            }
+        }
+
+        // Persisted variant record (#470). Storage keys of Vary responses hold request header values, so a fresh
+        // index (after a restart, or for a bucket the index evicted) cannot derive them. Each base key with Vary
+        // variants keeps one record in ICacheStorage that lists them (signature and vary key, least recently stored
+        // first), the per-URI list of varying field names RFC 9111 section 4.1 lets a cache keep. Lookup reads it
+        // while the index has no synced bucket; every mutation loads it into the bucket first (they are serialized
+        // per base key) and rewrites it after changing the bucket's Vary variants; invalidation removes every
+        // variant it lists, then the record (RFC 9111 section 4.4).
+        //
+        // The record has its own key next to the unvaried response ("base|~"), so neither replaces the other.
+        // A response's vary part is "~" or ends with ';' (BuildVaryKey), so lookups never build the record key.
+        private const string VariantRecordToken = "~variants";
+        private const string VariantRecordFormatHeader = "X-TurboHTTP-Variant-Record";
+        private const string VariantRecordFormatVersion = "1";
+
+        private readonly struct RecordedVariant
+        {
+            public RecordedVariant(string signature, string varyKey)
+            {
+                Signature = signature;
+                VaryKey = varyKey;
+            }
+
+            public readonly string Signature;
+            public readonly string VaryKey;
+        }
+
+        internal static string BuildVariantRecordKey(string baseKey)
+        {
+            return baseKey + "|" + VariantRecordToken;
+        }
+
+        /// <summary>True for the storage key of a persisted variant record. For tests.</summary>
+        internal static bool IsVariantRecordKey(string storageKey)
+        {
+            return storageKey != null
+                   && storageKey.Length > VariantRecordToken.Length
+                   && storageKey[storageKey.Length - VariantRecordToken.Length - 1] == '|'
+                   && storageKey.EndsWith(VariantRecordToken, StringComparison.Ordinal);
+        }
+
+        private CacheEntry BuildVariantRecord(string baseKey, List<RecordedVariant> variants)
+        {
+            var sb = new StringBuilder(variants.Count * 64);
+            for (int i = 0; i < variants.Count; i++)
+            {
+                AppendRecordField(sb, variants[i].Signature);
+                AppendRecordField(sb, variants[i].VaryKey);
+            }
+
+            var headers = new HttpHeaders();
+            headers.Set(VariantRecordFormatHeader, VariantRecordFormatVersion);
+            return new CacheEntry(
+                BuildVariantRecordKey(baseKey),
+                HttpStatusCode.OK,
+                headers,
+                Encoding.UTF8.GetBytes(sb.ToString()),
+                _utcNow(),
+                expiresAtUtc: null,
+                eTag: null,
+                lastModified: null,
+                responseUrl: null,
+                varyHeaders: null,
+                varyKey: null,
+                staleWhileRevalidate: null,
+                mustRevalidate: false);
+        }
+
+        private static void AppendRecordField(StringBuilder sb, string value)
+        {
+            sb.Append(value.Length.ToString(CultureInfo.InvariantCulture));
+            sb.Append(':');
+            sb.Append(value);
+        }
+
+        // Null when the entry is missing or not a record this version wrote; a malformed record is ignored whole.
+        private static List<RecordedVariant> ParseVariantRecord(CacheEntry record)
+        {
+            if (record == null
+                || !string.Equals(record.Headers.Get(VariantRecordFormatHeader), VariantRecordFormatVersion, StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            var text = Encoding.UTF8.GetString(record.Body.Span);
+            var variants = new List<RecordedVariant>();
+            int position = 0;
+            while (position < text.Length)
+            {
+                if (!TryReadRecordField(text, ref position, out var signature)
+                    || !TryReadRecordField(text, ref position, out var varyKey)
+                    || signature.Length == 0
+                    || varyKey.Length == 0)
+                {
+                    return null;
+                }
+
+                variants.Add(new RecordedVariant(signature, varyKey));
+            }
+
+            return variants;
+        }
+
+        private static bool TryReadRecordField(string text, ref int position, out string value)
+        {
+            value = null;
+            int length = 0;
+            int digits = 0;
+            while (position < text.Length && text[position] != ':')
+            {
+                var c = text[position];
+                if (c < '0' || c > '9' || ++digits > 9)
+                    return false;
+
+                length = (length * 10) + (c - '0');
+                position++;
+            }
+
+            if (digits == 0 || position >= text.Length)
+                return false;
+
+            position++;
+            if (length > text.Length - position)
+                return false;
+
+            value = text.Substring(position, length);
+            position += length;
+            return true;
+        }
+
+        // Lookup path (not a mutation, so the index is left alone): signatures of the recorded variants that are
+        // not in alreadyTried, ordinal order. A storage fault is a miss (#462).
+        private async Task<string[]> ReadRecordedSignaturesAsync(
+            string baseKey,
+            string[] alreadyTried,
+            CancellationToken cancellationToken)
+        {
+            CacheEntry record;
+            try
+            {
+                record = await _policy.Storage.GetAsync(BuildVariantRecordKey(baseKey), cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
+            {
+                TurboDiagnostics.Log("[TurboHTTP][Cache] Lookup failed; treating as a miss", ex);
+                return Array.Empty<string>();
+            }
+
+            var recorded = ParseVariantRecord(record);
+            if (recorded == null || recorded.Count == 0)
+                return Array.Empty<string>();
+
+            var signatures = new List<string>(recorded.Count);
+            for (int i = 0; i < recorded.Count; i++)
+            {
+                var signature = recorded[i].Signature;
+                if (Array.IndexOf(alreadyTried, signature) < 0 && !signatures.Contains(signature))
+                    signatures.Add(signature);
+            }
+
+            signatures.Sort(StringComparer.Ordinal);
+            return signatures.ToArray();
+        }
+
+        // Runs inside a mutation of baseKey. Loads the record into the bucket unless the bucket already mirrors it,
+        // and returns true when it does afterwards, so the mutation may rewrite the record. False after a failed
+        // read: the record then stays as stored rather than being overwritten with a partial list.
+        private async Task<bool> EnsureVariantRecordLoadedAsync(string baseKey, CancellationToken cancellationToken)
+        {
+            lock (_indexLock)
+            {
+                if (_variantIndex.TryGetValue(baseKey, out var existing) && existing.RecordSynced)
+                    return true;
+            }
+
+            List<RecordedVariant> recorded;
+            try
+            {
+                recorded = ParseVariantRecord(
+                    await _policy.Storage.GetAsync(BuildVariantRecordKey(baseKey), cancellationToken).ConfigureAwait(false));
+            }
+            catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
+            {
+                TurboDiagnostics.Log("[TurboHTTP][Cache] Variant record read failed", ex);
+                return false;
+            }
+
+            List<string> evictedVariants = null;
+            string[] evictedBucketKeys = null;
+            string evictedBaseKey = null;
+            lock (_indexLock)
+            {
+                var bucket = GetOrAddVariantBucketUnsafe(baseKey);
+                if (recorded != null)
+                {
+                    for (int i = 0; i < recorded.Count; i++)
+                    {
+                        var storageKey = BuildStorageKey(baseKey, recorded[i].VaryKey);
+                        // A key registered in this process is newer than the record.
+                        if (!bucket.StorageKeys.ContainsKey(storageKey))
+                            SetStorageKeySignatureUnsafe(bucket, storageKey, recorded[i].Signature);
+                    }
+                }
+
+                bucket.RecordSynced = true;
+
+                // The record may list more variants than this process allows (#469).
+                while (bucket.VariedKeyOrder.Count > _maxVariantsPerBaseKey)
+                    (evictedVariants ??= new List<string>()).Add(EvictOldestVariantUnsafe(bucket));
+
+                // The bucket was just touched or added, so it is the most recent one and never the victim.
+                if (_variantIndex.Count > _variantIndexCapacity)
+                    evictedBucketKeys = EvictLeastRecentBucketUnsafe(out evictedBaseKey);
+            }
+
+            if (evictedBucketKeys != null)
+                QueueEvictedVariantRemoval(evictedBaseKey, evictedBucketKeys);
+
+            if (evictedVariants != null)
+            {
+                for (int i = 0; i < evictedVariants.Count; i++)
+                    await RemoveEvictedVariantAsync(evictedVariants[i]).ConfigureAwait(false);
+
+                await WriteVariantRecordAsync(baseKey).ConfigureAwait(false);
+            }
+
+            return true;
+        }
+
+        // Runs inside a mutation of baseKey whose EnsureVariantRecordLoadedAsync returned true. Rewrites the record
+        // from the bucket's Vary variants, or removes it when there are none. Like the evicted-variant removal it
+        // runs on the background token: a record that missed a stored variant would hide it from invalidation after
+        // a restart. Best-effort (#462): a failure is logged.
+        private async Task WriteVariantRecordAsync(string baseKey)
+        {
+            List<RecordedVariant> variants = null;
+            lock (_indexLock)
+            {
+                if (_variantIndex.TryGetValue(baseKey, out var bucket))
+                {
+                    if (!bucket.RecordSynced)
+                        return;
+
+                    if (bucket.VariedKeyOrder.Count != 0)
+                    {
+                        variants = new List<RecordedVariant>(bucket.VariedKeyOrder.Count);
+                        var prefixLength = baseKey.Length + 1;
+                        foreach (var storageKey in bucket.VariedKeyOrder)
+                        {
+                            variants.Add(new RecordedVariant(
+                                bucket.SignatureByStorageKey[storageKey],
+                                storageKey.Substring(prefixLength)));
+                        }
+                    }
+                }
+            }
+
+            var recordKey = BuildVariantRecordKey(baseKey);
+            try
+            {
+                if (variants == null)
+                {
+                    await _policy.Storage.RemoveAsync(recordKey, _backgroundWorkToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    await _policy.Storage
+                        .SetAsync(recordKey, BuildVariantRecord(baseKey, variants), _backgroundWorkToken)
+                        .ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex) when (!IsCallerCancellation(ex, _backgroundWorkToken))
+            {
+                TurboDiagnostics.Log("[TurboHTTP][Cache] Variant record update failed", ex);
             }
         }
 
