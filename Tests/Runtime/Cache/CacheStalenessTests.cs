@@ -104,7 +104,7 @@ namespace TurboHTTP.Tests.Cache
             {
                 var clock = new ManualClock();
                 var storage = new MemoryCacheStorage();
-                var cache = new CacheInterceptor(new CachePolicy { Storage = storage }) { UtcNowProvider = clock.Read };
+                using var cache = new CacheInterceptor(new CachePolicy { Storage = storage }) { UtcNowProvider = clock.Read };
                 var origin = new Origin();
                 var transport = new MockTransport((req, ctx, ct) =>
                 {
@@ -130,7 +130,6 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("payload", stale.Body);
                 Assert.AreEqual(2, origin.Calls, "A stale must-revalidate response must be validated before reuse.");
                 Assert.AreEqual("\"v1\"", origin.IfNoneMatch[1]);
-                cache.Dispose();
             }).GetAwaiter().GetResult();
         }
 
@@ -141,7 +140,7 @@ namespace TurboHTTP.Tests.Cache
             {
                 var clock = new ManualClock();
                 var storage = new MemoryCacheStorage();
-                var cache = new CacheInterceptor(new CachePolicy { Storage = storage }) { UtcNowProvider = clock.Read };
+                using var cache = new CacheInterceptor(new CachePolicy { Storage = storage }) { UtcNowProvider = clock.Read };
                 var origin = new Origin();
                 var transport = new MockTransport((req, ctx, ct) =>
                 {
@@ -161,7 +160,6 @@ namespace TurboHTTP.Tests.Cache
                 var after = await GetAsync(pipeline, uri);
                 Assert.AreEqual("body-2", after.Body, "An expired must-revalidate entry without a validator must not be served.");
                 Assert.AreEqual(2, origin.Calls);
-                cache.Dispose();
             }).GetAwaiter().GetResult();
         }
 
@@ -172,7 +170,7 @@ namespace TurboHTTP.Tests.Cache
             {
                 var clock = new ManualClock();
                 var storage = new MemoryCacheStorage();
-                var cache = new CacheInterceptor(new CachePolicy { Storage = storage }) { UtcNowProvider = clock.Read };
+                using var cache = new CacheInterceptor(new CachePolicy { Storage = storage }) { UtcNowProvider = clock.Read };
                 var origin = new Origin();
                 var transport = new MockTransport((req, ctx, ct) =>
                 {
@@ -191,7 +189,6 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreNotEqual("STALE", result.Cache, "must-revalidate forbids stale-while-revalidate (RFC 9111 4.2.4).");
                 Assert.AreEqual(2, origin.Calls, "The stale entry must be validated in the foreground.");
                 Assert.AreEqual(0, cache.BackgroundRevalidationCount);
-                cache.Dispose();
             }).GetAwaiter().GetResult();
         }
 
@@ -215,7 +212,7 @@ namespace TurboHTTP.Tests.Cache
                     DoNotCacheWithoutFreshness = doNotCacheWithoutFreshness,
                     HeuristicFreshnessLifetime = TimeSpan.FromMinutes(5),
                 };
-                var cache = new CacheInterceptor(policy) { UtcNowProvider = clock.Read };
+                using var cache = new CacheInterceptor(policy) { UtcNowProvider = clock.Read };
                 var origin = new Origin();
                 var transport = new MockTransport((req, ctx, ct) =>
                 {
@@ -246,7 +243,6 @@ namespace TurboHTTP.Tests.Cache
                 var later = await GetAsync(pipeline, uri);
                 Assert.AreNotEqual("HIT", later.Cache);
                 Assert.AreEqual(heuristicHit ? 2 : 3, origin.Calls, "A stale must-revalidate response must be validated.");
-                cache.Dispose();
             }).GetAwaiter().GetResult();
         }
 
@@ -257,7 +253,7 @@ namespace TurboHTTP.Tests.Cache
             {
                 var clock = new ManualClock();
                 var storage = new MemoryCacheStorage();
-                var cache = new CacheInterceptor(new CachePolicy { Storage = storage }) { UtcNowProvider = clock.Read };
+                using var cache = new CacheInterceptor(new CachePolicy { Storage = storage }) { UtcNowProvider = clock.Read };
                 var origin = new Origin();
                 var transport = new MockTransport((req, ctx, ct) =>
                 {
@@ -275,7 +271,6 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("payload", second.Body);
                 Assert.AreEqual(2, origin.Calls);
                 Assert.AreEqual("\"v1\"", origin.IfNoneMatch[1]);
-                cache.Dispose();
             }).GetAwaiter().GetResult();
         }
 
