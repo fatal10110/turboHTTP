@@ -102,6 +102,9 @@ namespace TurboHTTP.Unity
         {
         }
 
+        // How often Update looks for a missing PlayerLoop hook while the hook is not running (#966).
+        private const int PlayerLoopCheckIntervalFrames = 30;
+
         private static readonly object LifecycleLock = new object();
 
         private static MainThreadDispatcher _instance;
@@ -113,6 +116,14 @@ namespace TurboHTTP.Unity
         private static int _mainThreadManagedId;
         private static int _lastDispatchFrame = -1;
         private static int _playerLoopInstalled;
+
+        // Frame in which the PlayerLoop hook last ran (#966). Written by the hook and the installer,
+        // read by Update; all on the main thread, Volatile for the ARM64/32-bit IL2CPP memory model.
+        private static int _lastPlayerLoopFrame = -1;
+
+        // First frame at which Update may look for a missing PlayerLoop hook again. Main thread only;
+        // throttles the allocating PlayerLoop.GetCurrentPlayerLoop() call when the hook stays stale.
+        private static int _nextPlayerLoopCheckFrame;
         private static int _editorHooksRegistered;
 
         private static long _executedUserItems;
@@ -226,6 +237,8 @@ namespace TurboHTTP.Unity
             _unitySynchronizationContext = null;
             _instance = null;
             _lastDispatchFrame = -1;
+            Volatile.Write(ref _lastPlayerLoopFrame, -1);
+            _nextPlayerLoopCheckFrame = 0;
             Interlocked.Exchange(ref _playerLoopInstalled, 0);
 
             Interlocked.Exchange(ref _executedUserItems, 0);
@@ -287,11 +300,21 @@ namespace TurboHTTP.Unity
 
         private void Update()
         {
-            // Fallback dispatch path when PlayerLoop installation is unavailable.
-            if (Volatile.Read(ref _playerLoopInstalled) == 0)
+            // Fallback dispatch path when PlayerLoop installation is unavailable, or when the
+            // installed hook stopped running because a PlayerLoop.SetPlayerLoop call replaced the
+            // loop without it (#966). The hook runs at the end of every frame, so in a healthy loop
+            // it last ran in the previous frame; anything older means it is gone. The per-frame
+            // guard in DispatchQueuedWorkOncePerFrame keeps the two paths from draining twice.
+            if (Volatile.Read(ref _playerLoopInstalled) != 0)
             {
-                DispatchQueuedWorkOncePerFrame();
+                var frame = Time.frameCount;
+                if (frame - Volatile.Read(ref _lastPlayerLoopFrame) <= 1)
+                    return;
+
+                ReinstallPlayerLoopHookIfMissing(frame);
             }
+
+            DispatchQueuedWorkOncePerFrame();
         }
 
         private void OnApplicationQuit()
@@ -311,9 +334,41 @@ namespace TurboHTTP.Unity
 
             Application.lowMemory -= HandleLowMemory;
 
-            BeginShutdown(
-                "MainThreadDispatcher was destroyed; pending work was canceled.",
-                MainThreadDispatcherLifecycleState.Disposing);
+            // Application quit (OnApplicationQuit runs before OnDestroy) and Play Mode exit or domain
+            // reload move to a terminal state and clear _instance first, so they return above. Getting
+            // here means the object was destroyed while the application keeps running (#967): fail
+            // the queued work and go back to Uninitialized so the next main-thread access recreates it.
+            ResetAfterUnexpectedDestroy(this);
+        }
+
+        /// <summary>
+        /// Leaves the lifecycle after the dispatcher object was destroyed outside application quit and
+        /// domain reload (#967): queued work fails with <see cref="OperationCanceledException"/>, the
+        /// state returns to <see cref="MainThreadDispatcherLifecycleState.Uninitialized"/> and the work
+        /// queue rejects new work until the next main-thread access creates a fresh instance, which
+        /// re-opens the queue (<see cref="EnsureInstanceReady"/>).
+        /// </summary>
+        private static void ResetAfterUnexpectedDestroy(MainThreadDispatcher destroyed)
+        {
+            lock (LifecycleLock)
+            {
+                if (!ReferenceEquals(_instance, destroyed))
+                    return;
+
+                var current = State;
+                if (current == MainThreadDispatcherLifecycleState.Disposing ||
+                    current == MainThreadDispatcherLifecycleState.Reloading)
+                {
+                    return;
+                }
+
+                _instance = null;
+                Volatile.Write(ref _lastDispatchFrame, -1);
+                Volatile.Write(ref _state, (int)MainThreadDispatcherLifecycleState.Uninitialized);
+            }
+
+            WorkQueue.FailAll(new OperationCanceledException(
+                "MainThreadDispatcher was destroyed; pending work was canceled."));
         }
 
         /// <summary>
@@ -348,8 +403,9 @@ namespace TurboHTTP.Unity
                 return Task.FromCanceled(cancellationToken);
 
             EnsureInitializedIfMainThread();
-            RejectIfUnavailable();
 
+            // Inline main-thread work touches neither the queue nor the instance, so it runs in every
+            // lifecycle state; only queued work is rejected after quit or reload (#967).
             var settings = GetSettings();
             if (settings.AllowInlineExecutionOnMainThread && IsMainThread())
             {
@@ -364,6 +420,7 @@ namespace TurboHTTP.Unity
                 }
             }
 
+            RejectIfUnavailable();
             return ExecuteQueuedAsync(action, cancellationToken, MainThreadDispatcherWorkKind.User);
         }
 
@@ -380,7 +437,6 @@ namespace TurboHTTP.Unity
                 return Task.FromCanceled(cancellationToken);
 
             EnsureInitializedIfMainThread();
-            RejectIfUnavailable();
 
             if (IsMainThread())
             {
@@ -395,6 +451,7 @@ namespace TurboHTTP.Unity
                 }
             }
 
+            RejectIfUnavailable();
             return ExecuteQueuedAsync(action, cancellationToken, MainThreadDispatcherWorkKind.Control);
         }
 
@@ -423,7 +480,6 @@ namespace TurboHTTP.Unity
                 return Task.FromCanceled<T>(cancellationToken);
 
             EnsureInitializedIfMainThread();
-            RejectIfUnavailable();
 
             var settings = GetSettings();
             if (settings.AllowInlineExecutionOnMainThread && IsMainThread())
@@ -438,6 +494,7 @@ namespace TurboHTTP.Unity
                 }
             }
 
+            RejectIfUnavailable();
             return ExecuteQueuedAsync(func, releaseAbandoned, cancellationToken, MainThreadDispatcherWorkKind.User);
         }
 
@@ -453,8 +510,8 @@ namespace TurboHTTP.Unity
             if (action == null) throw new ArgumentNullException(nameof(action));
 
             EnsureInitializedIfMainThread();
-            RejectIfUnavailable();
 
+            // Always inline on the main thread, so it runs in every lifecycle state (#967).
             if (!IsMainThread())
             {
                 throw new InvalidOperationException(
@@ -477,8 +534,8 @@ namespace TurboHTTP.Unity
             if (func == null) throw new ArgumentNullException(nameof(func));
 
             EnsureInitializedIfMainThread();
-            RejectIfUnavailable();
 
+            // Always inline on the main thread, so it runs in every lifecycle state (#967).
             if (!IsMainThread())
             {
                 throw new InvalidOperationException(
@@ -693,6 +750,11 @@ namespace TurboHTTP.Unity
                         "Unity main thread during startup before dispatching background work.");
                 }
 
+                // After an unexpected destroy (#967) the queue was closed by FailAll; re-open it for the
+                // new instance. Terminal states never get here (RejectIfUnavailable throws above).
+                if (State == MainThreadDispatcherLifecycleState.Uninitialized)
+                    WorkQueue.Reset();
+
                 Volatile.Write(ref _state, (int)MainThreadDispatcherLifecycleState.Initializing);
 
                 var go = new GameObject("[TurboHTTP MainThreadDispatcher]");
@@ -833,7 +895,10 @@ namespace TurboHTTP.Unity
             {
                 var loop = PlayerLoop.GetCurrentPlayerLoop();
                 if (ContainsPlayerLoopType(loop, typeof(PlayerLoopDispatchMarker)))
+                {
+                    Volatile.Write(ref _lastPlayerLoopFrame, Time.frameCount);
                     return;
+                }
 
                 var subsystems = loop.subSystemList ?? Array.Empty<PlayerLoopSystem>();
                 var updated = new PlayerLoopSystem[subsystems.Length + 1];
@@ -847,6 +912,9 @@ namespace TurboHTTP.Unity
 
                 loop.subSystemList = updated;
                 PlayerLoop.SetPlayerLoop(loop);
+
+                // Counts as a run, so Update gives the new hook a frame before falling back again.
+                Volatile.Write(ref _lastPlayerLoopFrame, Time.frameCount);
             }
             catch (Exception ex)
             {
@@ -904,8 +972,43 @@ namespace TurboHTTP.Unity
             return false;
         }
 
+        /// <summary>
+        /// Called from Update once the PlayerLoop hook has not run for more than a frame (#966): a
+        /// PlayerLoop.SetPlayerLoop call replaced the loop without the marker, so install it again.
+        /// Throttled because PlayerLoop.GetCurrentPlayerLoop() allocates the whole loop tree; Update
+        /// drains the queue itself every frame until the hook runs again.
+        /// </summary>
+        private static void ReinstallPlayerLoopHookIfMissing(int frame)
+        {
+            if (frame < _nextPlayerLoopCheckFrame)
+                return;
+
+            _nextPlayerLoopCheckFrame = frame + PlayerLoopCheckIntervalFrames;
+
+            bool present;
+            try
+            {
+                present = ContainsPlayerLoopType(PlayerLoop.GetCurrentPlayerLoop(), typeof(PlayerLoopDispatchMarker));
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning(
+                    "[TurboHTTP] MainThreadDispatcher could not inspect the PlayerLoop: " + ex.Message);
+                return;
+            }
+
+            if (present)
+                return;
+
+            // TryInstallPlayerLoop only installs when the flag is 0; on failure it leaves it at 0 and
+            // Update stays the dispatch path.
+            Interlocked.Exchange(ref _playerLoopInstalled, 0);
+            TryInstallPlayerLoop();
+        }
+
         private static void PlayerLoopDispatch()
         {
+            Volatile.Write(ref _lastPlayerLoopFrame, Time.frameCount);
             DispatchQueuedWorkOncePerFrame();
         }
 
