@@ -273,7 +273,7 @@ The client disposes these interceptors only when `DisposeInterceptors` is `true`
 | `Timeout` | Request timeout |
 | `HttpError` | HTTP error status (4xx, 5xx), raised by `EnsureSuccessStatusCode()` |
 | `CertificateError` | TLS certificate rejection only (the platform or the certificate verifier rejected the server's chain or name, or the server rejected the client certificate). Other TLS handshake failures are a non-retryable `Unknown` whose `Message` carries the provider detail (the inner exception is a `TlsHandshakeException` with a `Category`); a TLS backend missing from the build is `InvalidRequest` |
-| `Cancelled` | Reserved: the client never raises it. Cancelling through your `CancellationToken` throws `OperationCanceledException` |
+| `Cancelled` | Not retryable. Raised only when background networking's expiry (not your token) ended a request that was not queued; the inner exception is the `OperationCanceledException`. Cancelling through your `CancellationToken` throws `OperationCanceledException` |
 | `InvalidRequest` | Bad request configuration (for example a refused cleartext request) |
 | `Unknown` | Unexpected error |
 
