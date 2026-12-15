@@ -191,6 +191,9 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         private void TryStartControlFrameDrain()
         {
+            // Full fence between the queue-count store (EnqueueControlFrame) and the semaphore probe:
+            // pairs with the fence after Release in the holder's re-check (Dekker handshake).
+            Interlocked.MemoryBarrier();
             if (_writeLock.Wait(0))
                 _ = DrainControlFramesAndReleaseAsync();
         }
@@ -199,14 +202,18 @@ namespace TurboHTTP.Transport.Http2
         /// Releases <see cref="_writeLock"/>, first writing every queued control frame. Every async
         /// holder releases through here, so a frame queued while the lock was held is written by that
         /// holder. A frame queued between the holder's last check and its release is not lost: the
-        /// queuer's <c>Wait(0)</c> failed before that release, so the re-check after the release sees
-        /// the frame and drains it (or the next holder does). Never throws.
+        /// queuer stores the count, then a full fence, then probes <c>Wait(0)</c>; the holder releases,
+        /// then a full fence, then re-reads the count. Neither lock release, a volatile write nor
+        /// <c>SemaphoreSlim.Wait(0)</c> orders a store before a later load (ECMA-335 I.12.6.5), so
+        /// both sides use <see cref="Interlocked.MemoryBarrier"/>: at least one of them sees the
+        /// other, and the frame is drained by the queuer, this holder, or the next holder. Never throws.
         /// </summary>
         private ValueTask ReleaseWriteLockAsync()
         {
             if (Volatile.Read(ref _queuedControlFrameCount) == 0)
             {
                 _writeLock.Release();
+                Interlocked.MemoryBarrier();
                 if (Volatile.Read(ref _queuedControlFrameCount) == 0 || !_writeLock.Wait(0))
                     return default;
             }
@@ -226,6 +233,8 @@ namespace TurboHTTP.Transport.Http2
                 finally
                 {
                     _writeLock.Release();
+                    // Full fence before the re-check below (see ReleaseWriteLockAsync).
+                    Interlocked.MemoryBarrier();
                 }
             }
             while (Volatile.Read(ref _queuedControlFrameCount) != 0 && _writeLock.Wait(0));
