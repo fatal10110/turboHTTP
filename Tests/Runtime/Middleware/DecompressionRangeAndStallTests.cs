@@ -15,9 +15,9 @@ namespace TurboHTTP.Tests.Middleware
 {
     /// <summary>
     /// Range requests and partial responses are never content-decoded (#784, RFC 9110 sections 8.4, 14.2,
-    /// 15.3.7), and a streamed compressed body whose source stalls still honours cancellation, the dispose drain
-    /// bound and Abort (#779). On Unity's class library the platform inflater pulls its input through the
-    /// synchronous Stream.Read path, so the held-source tests exercise that bridge there.
+    /// 15.3.7), and a streamed compressed body whose source stalls still honours cancellation and Abort (#779);
+    /// disposing it hands the inner source its own dispose without reading further (#777). The decoder awaits the
+    /// held source (#788); DecompressionAsyncFeedTests covers the feed and the Abort during the inner dispose.
     /// </summary>
     public class DecompressionRangeAndStallTests
     {
@@ -157,7 +157,7 @@ namespace TurboHTTP.Tests.Middleware
         }
 
         [Test]
-        public void DisposeAsync_HeldSource_CompletesWithinDrainBound()
+        public void DisposeAsync_HeldSource_DisposesInnerWithoutReading()
         {
             AssertAsync.Run(async () =>
             {
@@ -166,34 +166,11 @@ namespace TurboHTTP.Tests.Middleware
 
                 await WithinGuard(
                     capture.Body.DisposeAsync().AsTask(),
-                    "DisposeAsync must give up its drain of a stalled source after its bound.");
+                    "DisposeAsync must not wait on a stalled source.");
 
-                Assert.IsTrue(source.ReadHeld.Task.IsCompleted, "The drain must have reached the held source.");
-                Assert.AreEqual(1, source.AbortCount, "A drain that cannot finish aborts the inner source once.");
-            }, Guard + Guard);
-        }
-
-        [Test]
-        public void Abort_DuringDisposeDrain_AbortsInnerSource()
-        {
-            AssertAsync.Run(async () =>
-            {
-                var source = new HeldBodySource(GzipHeader);
-                var capture = await StartAsync(HttpStatusCode.OK, GzipHeaders(), source);
-                var body = capture.Body;
-
-                var dispose = body.DisposeAsync().AsTask();
-                await WithinGuard(source.ReadHeld.Task, "The dispose drain never reached the held source.");
-
-                body.Abort();
-                Assert.AreEqual(1, source.AbortCount, "Abort must reach the inner source while DisposeAsync drains.");
-
-                await WithinGuard(dispose, "DisposeAsync must complete once the drain is aborted.");
-                Assert.AreEqual(1, source.AbortCount, "The inner source is aborted exactly once.");
-                Assert.AreEqual(0, source.DisposeCount, "An aborted drain must not also dispose the inner source.");
-
-                body.Abort();
-                Assert.AreEqual(1, source.AbortCount, "Abort after dispose completed is a no-op.");
+                Assert.IsFalse(source.ReadHeld.Task.IsCompleted, "DisposeAsync must not read the body (#777).");
+                Assert.AreEqual(1, source.DisposeCount, "DisposeAsync delegates to the inner source once.");
+                Assert.AreEqual(0, source.AbortCount);
             }, Guard + Guard);
         }
 
