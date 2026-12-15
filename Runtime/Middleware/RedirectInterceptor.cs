@@ -21,7 +21,7 @@ namespace TurboHTTP.Middleware
         private readonly bool _defaultAllowHttpsToHttpDowngrade;
         private readonly bool _defaultEnforceRedirectTotalTimeout;
 
-        /// <summary>Creates the interceptor. The four arguments are defaults; a request overrides each through <see cref="RequestMetadataKeys"/> (<c>FollowRedirects</c>, <c>MaxRedirects</c>, <c>AllowHttpsToHttpDowngrade</c>, <c>EnforceRedirectTotalTimeout</c>), which <see cref="UHttpClient"/> fills from its options.</summary>
+        /// <summary>Creates the interceptor. The four arguments are defaults; a request overrides each through <see cref="RequestMetadataKeys"/> (<c>FollowRedirects</c>, <c>MaxRedirects</c>, <c>AllowHttpsToHttpDowngrade</c>, <c>EnforceRedirectTotalTimeout</c>), which <see cref="UHttpClient"/> fills only from the <see cref="UHttpClientOptions"/> values that were assigned explicitly (<see cref="UHttpClientOptions.FollowRedirects"/>, <see cref="UHttpClientOptions.MaxRedirects"/>), so for an option left unset these arguments apply.</summary>
         /// <param name="defaultFollowRedirects">Whether redirects are followed.</param>
         /// <param name="defaultMaxRedirects">Most hops followed before the request fails; 0 follows none.</param>
         /// <param name="defaultAllowHttpsToHttpDowngrade">Whether a redirect from <c>https://</c> to <c>http://</c> is followed; by default it is refused.</param>

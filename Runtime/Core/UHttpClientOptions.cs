@@ -103,14 +103,41 @@ namespace TurboHTTP.Core
         /// <c>TurboHTTP.Middleware.RedirectInterceptor</c>, which must be in <see cref="Interceptors"/>:
         /// without it a 3xx response is returned to the caller and the client writes a one-time
         /// diagnostic warning. Set it to <c>false</c> to opt out (and silence the warning).
+        /// <para>
+        /// Only a value that was assigned reaches the requests: while it is left unset, the client
+        /// writes no redirect policy and the interceptor's own constructor default applies (#806).
+        /// </para>
         /// </summary>
-        public bool FollowRedirects { get; set; } = true;
+        public bool FollowRedirects
+        {
+            get => _followRedirects ?? DefaultFollowRedirects;
+            set => _followRedirects = value;
+        }
 
         /// <summary>
         /// Maximum number of redirects to follow (default 10). Applied by
         /// <c>TurboHTTP.Middleware.RedirectInterceptor</c>; see <see cref="FollowRedirects"/>.
+        /// While it is left unset, the interceptor's own <c>defaultMaxRedirects</c> applies.
         /// </summary>
-        public int MaxRedirects { get; set; } = 10;
+        public int MaxRedirects
+        {
+            get => _maxRedirects ?? DefaultMaxRedirects;
+            set => _maxRedirects = value;
+        }
+
+        private const bool DefaultFollowRedirects = true;
+        private const int DefaultMaxRedirects = 10;
+
+        // Null until assigned: the client writes request metadata only for an explicit value, so an
+        // unset option leaves the redirect interceptor's constructor defaults in force (#806).
+        private bool? _followRedirects;
+        private int? _maxRedirects;
+
+        /// <summary>The explicitly assigned <see cref="FollowRedirects"/>, or null when it was left unset.</summary>
+        internal bool? ExplicitFollowRedirects => _followRedirects;
+
+        /// <summary>The explicitly assigned <see cref="MaxRedirects"/>, or null when it was left unset.</summary>
+        internal int? ExplicitMaxRedirects => _maxRedirects;
 
         /// <summary>
         /// Default for <see cref="MaxBufferedResponseBodySize"/>: 100 MB.
@@ -198,8 +225,9 @@ namespace TurboHTTP.Core
                 PluginShutdownTimeout = PluginShutdownTimeout,
                 Proxy = Proxy?.Clone(),
                 AllowCleartext = AllowCleartext,
-                FollowRedirects = FollowRedirects,
-                MaxRedirects = MaxRedirects,
+                // The backing fields, so an unset value stays unset in the clone (#806).
+                _followRedirects = _followRedirects,
+                _maxRedirects = _maxRedirects,
                 DisposeTransport = DisposeTransport,
                 DisposeInterceptors = DisposeInterceptors,
                 TlsBackend = TlsBackend,
