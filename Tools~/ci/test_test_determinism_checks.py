@@ -27,6 +27,8 @@ class SwallowedAssertTests(unittest.TestCase):
         self.assertEqual([8], [line for line, _ in found])
         self.assertEqual(1, len(swallowed('try { await t; Assert.Fail("x"); } catch (System.Exception e) { Log(); }')))
         self.assertEqual(1, len(swallowed("try { StringAssert.Contains(a, b); } catch { }")))
+        self.assertEqual(1, len(swallowed("try { await TestHelpers.AssertThrowsAsync<X>(f); } catch (Exception) { }")))
+        self.assertEqual(1, len(swallowed("try { recorder.AssertNone(); } catch { }")))
 
     def test_catch_that_rethrows_asserts_or_keeps_the_exception_passes(self):
         self.assertEqual([], swallowed("try { Assert.Fail(); } catch (Exception) { throw; }"))

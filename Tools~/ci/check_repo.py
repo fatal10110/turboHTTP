@@ -556,7 +556,8 @@ def check_il2cpp_filters(files):
 
 
 # A call on any *Assert* type or helper: Assert.X, StringAssert.X, LogAssert.X, AssertAsync.X, Http2FailureAssert.X ...
-_ASSERTION = re.compile(r"\b\w*Assert\w*\s*\.\s*\w+\s*[<(]")
+# or of an *Assert* member: TestHelpers.AssertThrowsAsync<T>(...), recorder.AssertNone() ...
+_ASSERTION = re.compile(r"(?:\b\w*Assert\w*\s*\.\s*\w+|\.\s*Assert\w*)\s*[<(]")
 _CATCH_ALL_TYPES = ("Exception", "System.Exception")
 
 

@@ -240,6 +240,7 @@ namespace TurboHTTP.Tests.Cache
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/write-failure"));
 
                 using var first = await pipeline.ExecuteAsync(request, new RequestContext(request));
+                // delay-ok: must-not-happen window, a failed accumulator must not store in the background; no commit seam yet (#1333)
                 await Task.Delay(50).ConfigureAwait(false);
                 using var second = await pipeline.ExecuteAsync(request, new RequestContext(request));
 
