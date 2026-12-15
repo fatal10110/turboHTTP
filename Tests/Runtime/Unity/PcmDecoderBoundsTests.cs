@@ -225,6 +225,31 @@ namespace TurboHTTP.Tests.UnityModule
             Assert.That(decoded.Samples, Is.EqualTo(Pcm16Expected));
         }
 
+        // A tiny file claiming a huge positive numSampleFrames must size the buffer from the SSND bytes
+        // actually present, never from the header (no int overflow, no multi-gigabyte allocation).
+        [TestCase((short)1, int.MaxValue)]
+        [TestCase((short)2, int.MaxValue)]
+        [TestCase((short)2, int.MaxValue / 2 + 1)]
+        public void AiffPcmDecoder_HugeDeclaredSampleFrames_ClampsToAvailableData(short channels, int declaredFrames)
+        {
+            var aiff = Aiff("AIFF", Chunk("COMM", Comm(channels, declaredFrames, 16, 8000)), Ssnd(Pcm16Be(Pcm16)));
+
+            var decoded = Decode(new AiffPcmDecoder(), aiff);
+
+            Assert.That(decoded.Channels, Is.EqualTo(channels));
+            Assert.That(decoded.Samples, Is.EqualTo(Pcm16Expected));
+        }
+
+        [Test]
+        public void AiffPcmDecoder_DeclaredSampleFramesBelowAvailable_DecodesDeclaredFramesOnly()
+        {
+            var aiff = Aiff("AIFF", Chunk("COMM", Comm(1, 2, 16, 8000)), Ssnd(Pcm16Be(Pcm16)));
+
+            var decoded = Decode(new AiffPcmDecoder(), aiff);
+
+            Assert.That(decoded.Samples, Is.EqualTo(new[] { Pcm16Expected[0], Pcm16Expected[1] }));
+        }
+
         // ── Assertions ─────────────────────────────────────────────────────────
 
         private static void AssertDefinedError(IAudioDecoder decoder, byte[] payload, string expectedMessage, string outerMessage)
