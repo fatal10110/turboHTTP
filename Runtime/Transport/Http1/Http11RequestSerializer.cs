@@ -123,10 +123,10 @@ namespace TurboHTTP.Transport.Http1
                 {
                     openedSession = await request.Content.OpenReadSessionAsync(ct).ConfigureAwait(false);
                 }
-                catch
+                catch (Exception ex)
                 {
                     writeState?.MarkBodySourceFailed();
-                    throw;
+                    throw Http11RequestException.FromBodySource(ex);
                 }
 
                 using var session = openedSession;
@@ -246,7 +246,8 @@ namespace TurboHTTP.Transport.Http1
             if (bodyWriteMode.Kind == RequestBodyWriteKind.Chunked)
                 return;
 
-            throw new InvalidOperationException(
+            // A request shape HTTP/1.1 cannot send: the caller's fault, InvalidRequest (#669).
+            throw new Http11RequestException(
                 "Request trailers require chunked transfer encoding. " +
                 "Use an unknown-length body or remove the trailer provider.");
         }
@@ -408,16 +409,18 @@ namespace TurboHTTP.Transport.Http1
                                 ct)
                             .ConfigureAwait(false);
                     }
-                    catch
+                    catch (Exception ex)
                     {
+                        // A body source fault is the request's, never the connection's: not a stale
+                        // connection, not retried (#666, #669).
                         writeState?.MarkBodySourceFailed();
-                        throw;
+                        throw Http11RequestException.FromBodySource(ex);
                     }
 
                     if (bytesRead <= 0)
                     {
                         writeState?.MarkBodySourceFailed();
-                        throw new IOException(
+                        throw new Http11RequestException(
                             "Request body ended before the declared Content-Length was fully produced.");
                     }
 
@@ -460,10 +463,12 @@ namespace TurboHTTP.Transport.Http1
                                 ct)
                             .ConfigureAwait(false);
                     }
-                    catch
+                    catch (Exception ex)
                     {
+                        // A body source fault is the request's, never the connection's: not a stale
+                        // connection, not retried (#666, #669).
                         writeState?.MarkBodySourceFailed();
-                        throw;
+                        throw Http11RequestException.FromBodySource(ex);
                     }
 
                     if (bytesRead == 0)

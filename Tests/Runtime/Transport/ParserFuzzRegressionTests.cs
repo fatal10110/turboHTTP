@@ -9,6 +9,7 @@ using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Transport.Http1;
 using TurboHTTP.Transport.Http2;
+using TurboHTTP.Transport.Internal;
 using TurboHTTP.Transport.Tcp;
 
 namespace TurboHTTP.Tests.Transport
@@ -237,7 +238,7 @@ namespace TurboHTTP.Tests.Transport
                 return false;
             while (ex is UHttpException http && http.HttpError?.InnerException != null)
                 ex = http.HttpError.InnerException;
-            return ex is IOException || ex is FormatException || ex is NotSupportedException ||
+            return ex is IOException || ex is FormatException || ex is NotSupportedException || ex is Http11ResponseException ||
                 (ex is UHttpException && ex.InnerException == null);
         }
     }
