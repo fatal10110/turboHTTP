@@ -11,7 +11,8 @@ namespace TurboHTTP.Tests.Editor
     /// <summary>
     /// #1009: the HTTP Monitor export (and the window's header masking) use the active capture policy plus
     /// the default sensitive headers, redact URLs in the URL, headers, error text and timeline, and omit
-    /// bodies unless the user opts in. #478 / #1059: the export redacts timeline values again.
+    /// bodies unless the user opts in. #478 / #1059: the export redacts timeline values again. #1058: included
+    /// bodies have sensitive JSON and form fields redacted whatever the capture policy was.
     /// </summary>
     [TestFixture]
     public class HttpMonitorExportRedactionTests
@@ -38,13 +39,106 @@ namespace TurboHTTP.Tests.Editor
         }
 
         [Test]
-        public void Export_IncludesBodiesOnlyWhenOptedIn()
+        public void Export_IncludesBodiesOnlyWhenOptedIn_WithSensitiveFieldsRedacted()
         {
-            var json = HttpMonitorWindow.BuildExportJson(CreateRawEvent(), RedactionPolicy.Default, includeBodies: true);
+            // #1058: the event was captured raw (policy None); the export still redacts body fields.
+            var json = HttpMonitorWindow.BuildExportJson(CreateRawEvent(), RedactionPolicy.None, includeBodies: true);
 
-            StringAssert.Contains(BodySecret, json);
+            Assert.That(json, Does.Not.Contain(BodySecret));
+            StringAssert.Contains("access_token", json);
+            StringAssert.Contains(RedactionPolicy.RedactedValue, json);
+            StringAssert.IsMatch("\"omitted\"\\s*:\\s*false", json);
             Assert.That(json, Does.Not.Contain(BearerSecret));
             Assert.That(json, Does.Not.Contain(QuerySecret));
+        }
+
+        [Test]
+        public void Export_RedactsLoginFormBodyAndTokenResponse()
+        {
+            var form = Encoding.UTF8.GetBytes("username=alice&password=" + BodySecret);
+            var token = Encoding.UTF8.GetBytes("{\"token_type\":\"bearer\",\"refresh_token\":\"" + BodySecret + "\"}");
+            var evt = new HttpMonitorEvent(
+                id: "login",
+                timestamp: new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc),
+                method: "POST",
+                url: "https://auth.example.test/token",
+                requestHeaders: new Dictionary<string, string> { { "Content-Type", "application/x-www-form-urlencoded" } },
+                requestBody: form,
+                requestBodyCaptureNote: string.Empty,
+                originalRequestBodySize: form.Length,
+                isRequestBodyTruncated: false,
+                isRequestBodyBinary: false,
+                statusCode: 200,
+                statusText: "OK",
+                responseHeaders: new Dictionary<string, string> { { "Content-Type", "application/json" } },
+                responseBody: token,
+                originalResponseBodySize: token.Length,
+                isResponseBodyTruncated: false,
+                isResponseBodyBinary: false,
+                elapsedTime: TimeSpan.FromMilliseconds(5),
+                timeline: new List<HttpMonitorTimelineEvent>(),
+                error: string.Empty,
+                errorType: null,
+                failureKind: HttpMonitorFailureKind.None);
+
+            var json = HttpMonitorWindow.BuildExportJson(evt, RedactionPolicy.None, includeBodies: true);
+
+            Assert.That(json, Does.Not.Contain(BodySecret));
+            Assert.That(json, Does.Not.Contain(Convert.ToBase64String(form)));
+            StringAssert.Contains("username=alice", json);
+            StringAssert.Contains("password=%5BREDACTED%5D", json);
+            StringAssert.Contains("token_type", json);
+        }
+
+        [TestCase("username=alice&password=%5BREDACTED%5D", "application/x-www-form-urlencoded", true)]
+        [TestCase("{\"user\":\"alice\",\"password\":\"[REDACTED]\"}", "application/json", true)]
+        [TestCase("[REDACTED]", "application/json", true)]
+        [TestCase("username=alice&password=hunter2", "application/x-www-form-urlencoded", false)]
+        public void Replay_BodyRedactedCapture_WarnsCapturedWithRedaction(
+            string capturedBody,
+            string contentType,
+            bool expectWarning)
+        {
+            // #1058: a login POST with no credential header or URL secret; only the body carries the
+            // placeholder, so the replay warning must come from the body.
+            var body = Encoding.UTF8.GetBytes(capturedBody);
+            var evt = new HttpMonitorEvent(
+                id: "login-replay",
+                timestamp: new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc),
+                method: "POST",
+                url: "https://auth.example.test/login",
+                requestHeaders: new Dictionary<string, string> { { "Content-Type", contentType } },
+                requestBody: body,
+                requestBodyCaptureNote: string.Empty,
+                originalRequestBodySize: body.Length,
+                isRequestBodyTruncated: false,
+                isRequestBodyBinary: false,
+                statusCode: 200,
+                statusText: "OK",
+                responseHeaders: new Dictionary<string, string>(),
+                responseBody: ReadOnlyMemory<byte>.Empty,
+                originalResponseBodySize: 0,
+                isResponseBodyTruncated: false,
+                isResponseBodyBinary: false,
+                elapsedTime: TimeSpan.FromMilliseconds(5),
+                timeline: new List<HttpMonitorTimelineEvent>(),
+                error: string.Empty,
+                errorType: null,
+                failureKind: HttpMonitorFailureKind.None);
+
+            var success = HttpMonitorWindow.TryBuildReplayRequest(evt, out var request, out var warning, out var error);
+
+            Assert.IsTrue(success, error);
+            Assert.IsNotNull(request);
+            if (expectWarning)
+            {
+                StringAssert.Contains("captured with redaction", warning);
+                StringAssert.Contains("request body", warning);
+            }
+            else
+            {
+                Assert.That(warning, Does.Not.Contain("captured with redaction"));
+            }
         }
 
         [Test]

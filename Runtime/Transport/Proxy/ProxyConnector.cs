@@ -1,0 +1,483 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using TurboHTTP.Core;
+using TurboHTTP.Core.Internal;
+using TurboHTTP.Transport.Http1;
+using TurboHTTP.Transport.Internal;
+using TurboHTTP.Transport.Tcp;
+using TurboHTTP.Transport.Tls;
+
+namespace TurboHTTP.Transport.Proxy
+{
+    /// <summary>
+    /// The connection side of an HTTP proxy hop (#826): the forward-proxy connection, the CONNECT
+    /// tunnel with its TLS session and pool key, the Basic proxy authentication of both (RFC 9110
+    /// sections 9.3.6 and 11.7, RFC 7617), and the request copies each mode sends. Routing (HTTP/2
+    /// hand-off, HTTP/1.1 dispatch with the stale retry) and the error mapping stay in
+    /// <see cref="RawSocketTransport"/>. <c>Proxy-Authorization</c> is built here only, from
+    /// <see cref="ProxySettings.Credentials"/>, and goes on the proxy hop only: never inside a tunnel
+    /// (CLAUDE.md section 3).
+    /// </summary>
+    internal sealed class ProxyConnector
+    {
+        /// <summary>
+        /// Largest 407 body drained so the forward-proxy retry can reuse the connection (#236);
+        /// a larger, chunked or close-delimited body closes the connection instead.
+        /// </summary>
+        internal const int MaxProxyChallengeDrainBytes = 64 * 1024;
+
+        private readonly TcpConnectionPool _pool;
+        private readonly TlsBackend _tlsBackend;
+        private readonly bool _http2ThroughConnectTunnels;
+
+        internal ProxyConnector(TcpConnectionPool pool, TlsBackend tlsBackend, bool http2ThroughConnectTunnels)
+        {
+            _pool = pool ?? throw new ArgumentNullException(nameof(pool));
+            _tlsBackend = tlsBackend;
+            _http2ThroughConnectTunnels = http2ThroughConnectTunnels;
+        }
+
+        /// <summary>True when the TLS session inside a CONNECT tunnel may negotiate HTTP/2 (#103).</summary>
+        internal bool Http2ThroughConnectTunnels => _http2ThroughConnectTunnels;
+
+        /// <summary>
+        /// The ALPN list offered by the TLS handshake inside a CONNECT tunnel: one of the shared
+        /// <see cref="AlpnProtocols"/> arrays, never a per-handshake allocation (#175).
+        /// </summary>
+        internal string[] ConnectTunnelAlpnProtocols =>
+            _http2ThroughConnectTunnels ? AlpnProtocols.H2AndHttp11 : AlpnProtocols.Http11Only;
+
+        /// <summary>
+        /// True when a tunnel lease negotiated <c>h2</c> and HTTP/2 through tunnels is enabled. With
+        /// the option off, h2 is never offered, so a provider reporting it anyway is not trusted
+        /// with an HTTP/2 connection: the lease stays on HTTP/1.1 (#103).
+        /// </summary>
+        internal bool IsHttp2Tunnel(ConnectionLease lease) =>
+            _http2ThroughConnectTunnels && lease.Connection.NegotiatedAlpnProtocol == "h2";
+
+        /// <summary>
+        /// The pool key of a CONNECT tunnel: the proxy connection and the tunneled origin, so a tunnel
+        /// is reused only for the target it was established to.
+        /// </summary>
+        internal static string BuildConnectTunnelPoolKey(
+            string proxyHost,
+            int proxyPort,
+            string targetHost,
+            int targetPort)
+        {
+            return "tunnel|" +
+                TcpConnectionPool.BuildConnectionKey(proxyHost, proxyPort, false) +
+                "|" +
+                TcpConnectionPool.BuildConnectionKey(targetHost, targetPort, true);
+        }
+
+        /// <summary>
+        /// Clones <paramref name="request"/> for absolute-form forwarding. A caller-supplied
+        /// Proxy-Authorization never goes out; with <paramref name="includeCredentials"/> the clone
+        /// carries Basic credentials from <paramref name="proxy"/> (the answer to a Basic 407, #236)
+        /// when they are configured and <see cref="ProxySettings.AllowPlaintextProxyAuth"/> is set.
+        /// The user's request is never modified.
+        /// </summary>
+        internal static UHttpRequest PrepareHttpProxyForwardRequest(
+            UHttpRequest request,
+            ProxySettings proxy,
+            bool includeCredentials)
+        {
+            var metadata = CloneMetadataWith(request.Metadata, RequestMetadataKeys.ProxyAbsoluteForm, true);
+            var headers = request.Headers.Clone();
+            headers.Remove("Proxy-Authorization");
+            if (includeCredentials && proxy != null && proxy.AllowPlaintextProxyAuth)
+            {
+                var proxyAuthValue = BuildProxyAuthorizationHeaderValue(proxy);
+                if (!string.IsNullOrEmpty(proxyAuthValue))
+                    headers.Set("Proxy-Authorization", proxyAuthValue);
+            }
+
+            return request
+                .CopyWithSharedContent()
+                .WithHeaders(headers)
+                .WithMetadata(metadata);
+        }
+
+        /// <summary>
+        /// Clones <paramref name="request"/> for a CONNECT tunnel: origin-form, and without any
+        /// Proxy-Authorization (the tunnel carries the request to the origin, not to the proxy).
+        /// </summary>
+        internal static UHttpRequest PrepareHttpsProxyTunnelRequest(UHttpRequest request)
+        {
+            var metadata = CloneMetadataWith(request.Metadata, RequestMetadataKeys.ProxyAbsoluteForm, false);
+            var headers = request.Headers.Clone();
+            headers.Remove("Proxy-Authorization");
+
+            return request
+                .CopyWithSharedContent()
+                .WithHeaders(headers)
+                .WithMetadata(metadata);
+        }
+
+        /// <summary>
+        /// A proxy connection ready for an HTTP/1.1 request: the forward-proxy connection, or a
+        /// connection with an established CONNECT tunnel to the target. <paramref name="skipIdle"/>
+        /// (the stale retry, #831) opens new proxy connections only, for the first connection and for
+        /// the authenticated reconnect after a Basic 407 alike.
+        /// </summary>
+        internal async Task<ConnectionLease> AcquirePreparedLeaseAsync(
+            string proxyHost,
+            int proxyPort,
+            string poolKeyOverride,
+            bool establishTunnel,
+            string targetHost,
+            int targetPort,
+            ProxySettings proxy,
+            RequestContext context,
+            CancellationToken ct,
+            bool skipIdle = false)
+        {
+            ConnectionLease lease = null;
+            try
+            {
+                // A CONNECT answered with a Basic 407 that cannot be reused (#229) is retried once,
+                // with credentials, on a fresh proxy connection.
+                var includeAuth = false;
+                while (true)
+                {
+                    lease = skipIdle
+                        ? await _pool.GetNewConnectionAsync(
+                                proxyHost,
+                                proxyPort,
+                                secure: false,
+                                poolKeyOverride,
+                                ct)
+                            .ConfigureAwait(false)
+                        : await _pool.GetConnectionAsync(
+                                proxyHost,
+                                proxyPort,
+                                secure: false,
+                                poolKeyOverride,
+                                ct)
+                            .ConfigureAwait(false);
+
+                    if (!establishTunnel)
+                        return lease;
+
+                    // Idle validation for TLS-wrapped tunnels is best-effort because the pool can
+                    // only observe the outer proxy TCP socket. The stale-retry path remains the
+                    // correctness backstop if the origin-side tunnel state has already gone bad.
+                    if (lease.Connection.IsSecure)
+                    {
+                        if (string.Equals(
+                                lease.Connection.PoolKey,
+                                poolKeyOverride,
+                                StringComparison.OrdinalIgnoreCase))
+                        {
+                            return lease;
+                        }
+
+                        throw new UHttpException(new UHttpError(
+                            UHttpErrorType.NetworkError,
+                            "Reused proxy tunnel connection was bound to an unexpected target."));
+                    }
+
+                    context.RecordEvent("TransportProxyConnect");
+                    TlsResult tlsResult;
+                    using (ConnectionCancellation.RegisterDisposeOnCancel(lease.Connection, ct))
+                    {
+                        try
+                        {
+                            tlsResult = await EstablishConnectTunnelAsync(
+                                    lease.Connection.Stream,
+                                    targetHost,
+                                    targetPort,
+                                    proxy,
+                                    includeAuth,
+                                    ct)
+                                .ConfigureAwait(false);
+                        }
+                        catch (Exception ex) when (ConnectionCancellation.IsFailureFromCancellation(ex, ct))
+                        {
+                            throw new OperationCanceledException("Proxy CONNECT tunnel setup was cancelled.", ex, ct);
+                        }
+                    }
+
+                    if (tlsResult == null)
+                    {
+                        // The proxy closes, or the 407 body cannot be delimited: drop this
+                        // connection (releasing its pool permit) and authenticate on a new one.
+                        lease.Dispose();
+                        lease = null;
+                        ct.ThrowIfCancellationRequested();
+                        includeAuth = true;
+                        context.RecordEvent("TransportProxyConnectAuthReconnect");
+                        continue;
+                    }
+
+                    context.RecordEvent("TransportProxyConnectTunnelEstablished");
+                    if (ct.IsCancellationRequested)
+                    {
+                        // The token fired after the handshake; the proxy socket may already be disposed.
+                        try { tlsResult.SecureStream?.Dispose(); } catch { /* best effort */ }
+                        ct.ThrowIfCancellationRequested();
+                    }
+                    RebindConnectTunnelLease(lease, targetHost, targetPort, poolKeyOverride, tlsResult);
+                    return lease;
+                }
+            }
+            catch
+            {
+                lease?.Dispose();
+                throw;
+            }
+        }
+
+        internal static void RebindConnectTunnelLease(
+            ConnectionLease lease,
+            string targetHost,
+            int targetPort,
+            string tunnelPoolKey,
+            TlsResult tlsResult)
+        {
+            if (lease == null)
+                throw new ArgumentNullException(nameof(lease));
+            if (string.IsNullOrEmpty(targetHost))
+                throw new ArgumentNullException(nameof(targetHost));
+            if (tlsResult == null)
+                throw new ArgumentNullException(nameof(tlsResult));
+
+            // Preserve IsReused through the rebind. It tracks whether the underlying proxy TCP
+            // socket came from the pool, not whether the CONNECT tunnel/TLS session is fresh.
+            lease.Connection.UpdateTransportBinding(
+                tlsResult.SecureStream,
+                targetHost,
+                targetPort,
+                isSecure: true,
+                tunnelPoolKey,
+                tlsResult.TlsVersion,
+                tlsResult.ProviderName,
+                tlsResult.NegotiatedAlpn);
+        }
+
+        /// <summary>
+        /// Sends CONNECT on <paramref name="proxyStream"/> and wraps the tunnel in TLS. A Basic 407
+        /// is answered once with credentials on the same stream when the reply is safely framed
+        /// (<see cref="ConnectReply.CanRetryOnSameConnection"/>); otherwise the method returns
+        /// <c>null</c> and the caller retries with <paramref name="includeAuth"/> on a fresh
+        /// connection (#229).
+        /// </summary>
+        internal async Task<TlsResult> EstablishConnectTunnelAsync(
+            Stream proxyStream,
+            string targetHost,
+            int targetPort,
+            ProxySettings proxy,
+            bool includeAuth,
+            CancellationToken ct)
+        {
+            var authority = BuildAuthority(targetHost, targetPort);
+            var attemptedAuth = includeAuth;
+
+            while (true)
+            {
+                var connectRequest = BuildConnectRequest(authority, proxy, attemptedAuth);
+                var buffer = Encoding.ASCII.GetBytes(connectRequest);
+                await proxyStream.WriteAsync(buffer, 0, buffer.Length, ct).ConfigureAwait(false);
+                await proxyStream.FlushAsync(ct).ConfigureAwait(false);
+
+                // The reader stops at the end of the header block, so the tunnel's first bytes
+                // stay on the stream for the TLS handshake.
+                var response = await ConnectReplyReader.ReadAsync(proxyStream, ct).ConfigureAwait(false);
+
+                // RFC 9110 section 9.3.6: any 2xx switches to tunnel mode right after the header
+                // block; Content-Length / Transfer-Encoding in a 2xx reply are ignored (#44).
+                if (response.IsTunnelEstablished)
+                {
+                    var tlsProvider = TlsProviderSelector.ResolveProvider(_tlsBackend);
+                    // HTTP/2 is offered inside the tunnel only when enabled (#103); RFC 9113
+                    // section 3.2 selects h2 over TLS only through ALPN.
+                    var tlsResult = await tlsProvider.WrapAsync(
+                        proxyStream,
+                        targetHost,
+                        ConnectTunnelAlpnProtocols,
+                        ct).ConfigureAwait(false);
+
+                    MarkSslStreamViableIfAuto(_tlsBackend, tlsProvider);
+                    return tlsResult;
+                }
+
+                // RFC 9110 section 11.7.1 / RFC 7617: Basic credentials answer only a Basic
+                // challenge (#85). The proxy leg itself already passed the cleartext policy.
+                var offersBasic = response.StatusCode == 407 &&
+                    AuthChallengeParser.OffersScheme(response.Headers.GetValues("Proxy-Authenticate"), "Basic");
+
+                if (response.StatusCode == 407 &&
+                    !attemptedAuth &&
+                    offersBasic &&
+                    proxy?.Credentials != null &&
+                    proxy.AllowPlaintextProxyAuth)
+                {
+                    // RFC 9112 sections 6.3 and 9.6: a 407 that closes the connection, has no
+                    // framing, or carries both Transfer-Encoding and Content-Length cannot be
+                    // followed by another CONNECT on this connection.
+                    if (!response.CanRetryOnSameConnection)
+                        return null;
+
+                    // Consume the 407 body so the retried CONNECT reads its own reply.
+                    await ConnectReplyReader.DrainBodyAsync(proxyStream, response, ct).ConfigureAwait(false);
+                    attemptedAuth = true;
+                    continue;
+                }
+
+                if (response.StatusCode == 407)
+                {
+                    // Distinguish the two failure modes so operators can diagnose correctly:
+                    //   - Credentials supplied but AllowPlaintextProxyAuth is disabled → retry was
+                    //     never attempted; tell the caller how to enable it.
+                    //   - Credentials were submitted (attemptedAuth = true) but rejected by the proxy.
+                    //   - No credentials were configured at all.
+                    //   - The proxy does not offer the Basic scheme, so credentials were not sent.
+                    string reason;
+                    if (proxy?.Credentials != null && !attemptedAuth && !offersBasic)
+                        reason = "the proxy does not offer the Basic scheme, so credentials were not sent";
+                    else if (proxy?.Credentials != null && !proxy.AllowPlaintextProxyAuth)
+                        reason = "credentials were supplied but AllowPlaintextProxyAuth is disabled";
+                    else
+                        reason = "credentials were not provided or were rejected";
+
+                    throw new UHttpException(new UHttpError(
+                        UHttpErrorType.InvalidRequest,
+                        $"Proxy authentication required (407); {reason}."));
+                }
+
+                throw new UHttpException(new UHttpError(
+                    UHttpErrorType.NetworkError,
+                    $"CONNECT tunnel failed with status {response.StatusCode}."));
+            }
+        }
+
+        internal static void MarkSslStreamViableIfAuto(TlsBackend tlsBackend, ITlsProvider tlsProvider)
+        {
+            // Identity by property, never by ProviderName (#933).
+            if (tlsBackend == TlsBackend.Auto && TlsProviderSelector.IsSslStreamProvider(tlsProvider))
+                TlsProviderSelector.MarkSslStreamViable();
+        }
+
+        /// <summary>True for a 407 that offers the Basic scheme (RFC 9110 section 11.7.1, RFC 7617).</summary>
+        internal static bool IsBasicProxyChallenge(ParsedResponseHead head)
+        {
+            return (int)head.StatusCode == 407 &&
+                AuthChallengeParser.OffersScheme(head.Headers.GetValues("Proxy-Authenticate"), "Basic");
+        }
+
+        /// <summary>
+        /// Consumes a forward-proxy 407 body so the connection can carry the authenticated retry.
+        /// Returns <c>false</c> when the connection must be closed instead: not keep-alive, a body
+        /// that is chunked, runs to close or exceeds <see cref="MaxProxyChallengeDrainBytes"/>, or
+        /// a read failure (cancellation included; the caller checks the token), or bytes left in the
+        /// reader after the body (RFC 9112 Section 9.3, #643). A pending read
+        /// ends as soon as <paramref name="ct"/> fires even when the platform never ends it (#345):
+        /// the reader races it into reader-owned memory, so <c>buffer</c> is never a read target
+        /// that outlives this call.
+        /// </summary>
+        internal static async Task<bool> TryDrainProxyChallengeBodyAsync(ParsedResponseHead head, CancellationToken ct)
+        {
+            if (!head.KeepAlive)
+                return false;
+            if (head.BodyKind == Http11ResponseBodyKind.Empty)
+                return !head.Reader.HasBufferedData;
+            if (head.BodyKind != Http11ResponseBodyKind.ContentLength)
+                return false;
+
+            var remaining = head.ContentLength.GetValueOrDefault();
+            if (remaining == 0)
+                return !head.Reader.HasBufferedData;
+            if (remaining < 0 || remaining > MaxProxyChallengeDrainBytes)
+                return false;
+
+            var buffer = ByteArrayPool.Rent((int)Math.Min(remaining, 16 * 1024));
+            try
+            {
+                while (remaining > 0)
+                {
+                    var read = await head.Reader
+                        .ReadAsync(buffer.AsMemory(0, (int)Math.Min(remaining, buffer.Length)), ct)
+                        .ConfigureAwait(false);
+                    if (read <= 0)
+                        return false;
+                    remaining -= read;
+                }
+
+                // Bytes past the 407 body: the connection state is unknown, so it is not reused.
+                return !head.Reader.HasBufferedData;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+            finally
+            {
+                ByteArrayPool.Return(buffer);
+            }
+        }
+
+        private static string BuildConnectRequest(
+            string authority,
+            ProxySettings proxy,
+            bool includeAuth)
+        {
+            var sb = new StringBuilder(256);
+            sb.Append("CONNECT ");
+            sb.Append(authority);
+            sb.Append(" HTTP/1.1\r\n");
+            sb.Append("Host: ");
+            sb.Append(authority);
+            sb.Append("\r\n");
+            sb.Append("Connection: keep-alive\r\n");
+
+            if (includeAuth)
+            {
+                var auth = BuildProxyAuthorizationHeaderValue(proxy);
+                if (!string.IsNullOrEmpty(auth))
+                {
+                    sb.Append("Proxy-Authorization: ");
+                    sb.Append(auth);
+                    sb.Append("\r\n");
+                }
+            }
+
+            sb.Append("\r\n");
+            return sb.ToString();
+        }
+
+        // RFC 9110 Section 9.3.6 authority-form: the same ASCII host as Host / :authority (#46).
+        private static string BuildAuthority(string host, int port)
+        {
+            return HttpAuthority.FormatHost(host) + ":" + port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        private static string BuildProxyAuthorizationHeaderValue(ProxySettings proxy)
+        {
+            if (proxy?.Credentials == null)
+                return null;
+
+            var user = proxy.Credentials.UserName ?? string.Empty;
+            var pass = proxy.Credentials.Password ?? string.Empty;
+            var token = Convert.ToBase64String(Encoding.UTF8.GetBytes(user + ":" + pass));
+            return "Basic " + token;
+        }
+
+        private static IReadOnlyDictionary<string, object> CloneMetadataWith(
+            IReadOnlyDictionary<string, object> source,
+            string key,
+            object value)
+        {
+            var clone = source != null
+                ? new Dictionary<string, object>(source)
+                : new Dictionary<string, object>();
+
+            clone[key] = value;
+            return clone;
+        }
+    }
+}

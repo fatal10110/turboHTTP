@@ -186,9 +186,19 @@ namespace TurboHTTP.Observability
         /// <summary>
         /// Redaction applied at capture time to URLs (query values, user-info) and header values: the request
         /// half is captured when the request enters the interceptor, the response half when it completes.
+        /// While the policy <see cref="Observability.RedactionPolicy.IsEnabled"/>, sensitive fields of JSON and
+        /// <c>application/x-www-form-urlencoded</c> bodies (passwords, tokens, client secrets; the RecordReplay
+        /// field list) are replaced too, and a JSON or form body that cannot be parsed (truncated, malformed,
+        /// still content-coded) is kept only as the placeholder.
         /// Default <see cref="Observability.RedactionPolicy.Default"/>; setting <c>null</c> restores it.
         /// Opt out explicitly with <see cref="Observability.RedactionPolicy.None"/>.
         /// </summary>
+        /// <remarks>
+        /// Application code owns this value once it sets it: the Editor preferences apply
+        /// "Redact Captured Secrets" on load and when the preference changes, and then only while the active
+        /// policy is <see cref="Observability.RedactionPolicy.Default"/> or
+        /// <see cref="Observability.RedactionPolicy.None"/>, so they never replace a custom policy (#1014).
+        /// </remarks>
         public static RedactionPolicy RedactionPolicy
         {
             get => Volatile.Read(ref _redactionPolicy);
@@ -348,11 +358,14 @@ namespace TurboHTTP.Observability
                 var redactionPolicy = RedactionPolicy;
                 var requestHeaders = CopyHeaders(request.Headers, redactionPolicy);
                 var requestBodyCaptured = request.TryGetBufferedContent(out var requestBody);
-                var requestSnapshot = CreateBodySnapshot(
-                    requestBodyCaptured
-                        ? requestBody
-                        : ReadOnlyMemory<byte>.Empty,
-                    requestHeaders);
+                var requestSnapshot = RedactBodySnapshot(
+                    CreateBodySnapshot(
+                        requestBodyCaptured
+                            ? requestBody
+                            : ReadOnlyMemory<byte>.Empty,
+                        requestHeaders),
+                    requestHeaders,
+                    redactionPolicy);
                 var requestBodyCaptureNote = requestBodyCaptured
                     ? string.Empty
                     : BuildRequestBodyCaptureNote(request.Content);
@@ -417,11 +430,14 @@ namespace TurboHTTP.Observability
             request ??= RequestCapture.Empty;
             var redactionPolicy = RedactionPolicy;
             var copiedResponseHeaders = CopyHeaders(responseHeaders, redactionPolicy);
-            var responseSnapshot = CreateBodySnapshot(
-                responseBody,
+            var responseSnapshot = RedactBodySnapshot(
+                CreateBodySnapshot(
+                    responseBody,
+                    copiedResponseHeaders,
+                    originalResponseBodySize,
+                    responseBodyWasTruncated),
                 copiedResponseHeaders,
-                originalResponseBodySize,
-                responseBodyWasTruncated);
+                redactionPolicy);
 
             var (error, errorType, failureKind) = ResolveError(statusCode, exception);
             // Error text and timeline values can carry URLs (redirect hops, cache keys, exception
@@ -522,6 +538,30 @@ namespace TurboHTTP.Observability
             }
 
             return copy;
+        }
+
+        // #1058: sensitive JSON and form fields of the captured copy are redacted while the policy redacts
+        // anything (RedactionPolicy.None opts out); a body that cannot be redacted is kept as the placeholder.
+        // The redacted copy stays within the text capture limit, so the history budget still bounds it.
+        private static BodySnapshot RedactBodySnapshot(
+            BodySnapshot snapshot,
+            IReadOnlyDictionary<string, string> headers,
+            RedactionPolicy redactionPolicy)
+        {
+            if (snapshot.Body.IsEmpty || redactionPolicy == null || !redactionPolicy.IsEnabled)
+                return snapshot;
+
+            if (!MonitorBodyRedaction.TryRedact(
+                    snapshot.Body,
+                    headers,
+                    snapshot.IsTruncated,
+                    GetBodyCaptureLimit(isBinary: false),
+                    out var redacted))
+            {
+                return snapshot;
+            }
+
+            return new BodySnapshot(redacted, snapshot.OriginalSize, snapshot.IsTruncated, isBinary: false);
         }
 
         private static BodySnapshot CreateBodySnapshot(
