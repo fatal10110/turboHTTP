@@ -78,6 +78,43 @@ namespace TurboHTTP.Tests.Mobile
             });
         }
 
+        [TestCase(UHttpErrorType.InvalidRequest)]
+        [TestCase(UHttpErrorType.CertificateError)]
+        [TestCase(UHttpErrorType.Unknown)]
+        [TestCase(UHttpErrorType.HttpError)]
+        [TestCase(UHttpErrorType.Cancelled)]
+        public void Handler_NonNetworkError_RecordsNoSample(UHttpErrorType errorType)
+        {
+            var detector = new NetworkQualityDetector();
+            var handler = new AdaptiveHandler(new ThrowingHandler(), detector, requestBytes: 0, started: TimeSpan.Zero);
+            var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/bad"));
+            var context = new RequestContext(request);
+
+            handler.OnResponseError(new UHttpException(new UHttpError(errorType, "rejected")), context);
+
+            var snapshot = detector.GetSnapshot();
+            Assert.AreEqual(0, snapshot.SampleCount, "an error that is not a timeout or transport failure is not network evidence");
+            Assert.AreEqual(1d, snapshot.SuccessRatio);
+            Assert.IsFalse(detector.TryGetLatestSample(out _));
+        }
+
+        [TestCase(UHttpErrorType.Timeout)]
+        [TestCase(UHttpErrorType.NetworkError)]
+        public void Handler_NetworkError_RecordsFailedSample(UHttpErrorType errorType)
+        {
+            var detector = new NetworkQualityDetector();
+            var handler = new AdaptiveHandler(new ThrowingHandler(), detector, requestBytes: 0, started: TimeSpan.Zero);
+            var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/net"));
+            var context = new RequestContext(request);
+
+            handler.OnResponseError(new UHttpException(new UHttpError(errorType, "network")), context);
+
+            Assert.IsTrue(detector.TryGetLatestSample(out var sample));
+            Assert.IsFalse(sample.WasSuccess);
+            Assert.AreEqual(errorType == UHttpErrorType.Timeout, sample.WasTimeout);
+            Assert.AreEqual(errorType == UHttpErrorType.NetworkError, sample.WasTransportFailure);
+        }
+
         [Test]
         public void Detector_HealthyGoodWindow_OneTimeout_KeepsGood()
         {

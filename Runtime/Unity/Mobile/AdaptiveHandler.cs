@@ -14,9 +14,10 @@ namespace TurboHTTP.Unity.Mobile
     /// counted at the head; any other body (multi-segment decoded or streamed) is counted as it is
     /// read, detached or drained, and the sample is recorded when the body completes (#261).
     /// A response with a status line is a successful sample whatever its status (4xx and 5xx are
-    /// normal responses, not network failures, and so is an inner handler that throws after the head);
-    /// only an error before or during the response (timeout, transport failure) records an
-    /// unsuccessful one.
+    /// normal responses, not network failures, and so is an inner handler that throws after the head).
+    /// Only a <see cref="UHttpErrorType.Timeout"/> or <see cref="UHttpErrorType.NetworkError"/>
+    /// records an unsuccessful sample; any other error type (invalid request, certificate or TLS
+    /// negotiation failure, unknown) records no sample at all.
     /// </summary>
     internal sealed class AdaptiveHandler : IHttpHandler
     {
@@ -87,10 +88,20 @@ namespace TurboHTTP.Unity.Mobile
                 Interlocked.Exchange(ref _latencyTicks, (context.Elapsed - _started).Ticks);
 
             var errorType = error?.HttpError?.Type ?? UHttpErrorType.Unknown;
-            RecordSample(
-                wasTimeout: errorType == UHttpErrorType.Timeout,
-                wasTransportFailure: errorType == UHttpErrorType.NetworkError,
-                wasSuccess: false);
+            if (errorType == UHttpErrorType.Timeout || errorType == UHttpErrorType.NetworkError)
+            {
+                RecordSample(
+                    wasTimeout: errorType == UHttpErrorType.Timeout,
+                    wasTransportFailure: errorType == UHttpErrorType.NetworkError,
+                    wasSuccess: false);
+            }
+            else
+            {
+                // Not network evidence (a request the transport rejected locally, a certificate or
+                // TLS negotiation failure, a handler or unexpected failure): claim the request's
+                // sample slot without a sample, so a later body completion cannot add one either.
+                Interlocked.Exchange(ref _sampleRecorded, 1);
+            }
 
             _inner.OnResponseError(error, context);
         }
