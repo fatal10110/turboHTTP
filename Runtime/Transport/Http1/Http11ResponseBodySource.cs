@@ -387,8 +387,8 @@ namespace TurboHTTP.Transport.Http1
                     throw Http11ResponseException.Malformed("Response trailers exceed maximum size");
 
                 trailers ??= new HttpHeaders();
-                // Match the buffered parser path: invalid/prohibited trailers are ignored for
-                // interoperability once the chunk framing itself has been validated.
+                // Same rule as the buffered parser (ResponseFieldValidator): a malformed line throws,
+                // a well-formed prohibited trailer is dropped.
                 Http11ResponseParser.AddResponseTrailer(trailers, line);
             }
 

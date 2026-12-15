@@ -206,22 +206,19 @@ namespace TurboHTTP.Tests.Transport
             }).GetAwaiter().GetResult();
         }
 
-        [Test]
-        public void Parse_ChunkedBody_MalformedTrailers_AreSkipped()
+        // #653: a trailer line follows the header field-line grammar, so a malformed one rejects
+        // the response as it does in the header section (ResponseFieldValidatorTests covers more).
+        [TestCase("MissingColon")]
+        [TestCase(": empty-name")]
+        public void Parse_ChunkedBody_MalformedTrailers_Throw(string line)
         {
-            Task.Run(async () =>
-            {
-                var response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" +
-                               "1\r\nA\r\n" +
-                               "0\r\n" +
-                               "MissingColon\r\n" +
-                               ": empty-name\r\n" +
-                               "X-Allowed: yes\r\n\r\n";
+            var response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" +
+                           "1\r\nA\r\n" +
+                           "0\r\n" +
+                           line + "\r\n" +
+                           "X-Allowed: yes\r\n\r\n";
 
-                var parsed = await ParseAsync(response);
-                Assert.AreEqual("yes", parsed.Trailers.Get("X-Allowed"));
-                Assert.AreEqual(1, parsed.Trailers.Count);
-            }).GetAwaiter().GetResult();
+            AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(response));
         }
 
         [Test]
