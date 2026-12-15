@@ -147,7 +147,8 @@ v1.0 was validated on current iOS only: an iPhone on iOS 27.0.1 and the iOS 26.4
 
 #### Background Networking (experimental, opt-in)
 `options.UseBackgroundNetworking()` holds a `UIApplication` background task while each request runs
-and queues replayable requests that iOS expires. It is **experimental and off by default**: the native
+and queues replayable requests that iOS expires (see
+[Replaying queued requests](#replaying-queued-requests)). It is **experimental and off by default**: the native
 bridge is built in only when the iOS Player Settings define `TURBOHTTP_BACKGROUND_NETWORKING` (see
 [Background networking opt-in](#background-networking-opt-in)). Without the define nothing native is
 linked and requests keep foreground semantics. A request is expired only by iOS's expiration handler
@@ -183,7 +184,8 @@ merged only then). `options.UseBackgroundNetworking()` then holds an in-process 
 When the app has been paused for `AndroidBackgroundWorkConfig.BackgroundBudgetMilliseconds`
 (default 5000; Android has no `backgroundTimeRemaining`, so the budget is yours to choose) the
 scopes expire: in-flight requests are cancelled, a replayable one (GET/HEAD, or a replayable body)
-is queued and handed to WorkManager, and a non-replayable one fails with a `UHttpException` of type
+is queued (see [Replaying queued requests](#replaying-queued-requests)) and handed to WorkManager,
+and a non-replayable one fails with a `UHttpException` of type
 `Cancelled` (the cancellation is its inner exception), not an `OperationCanceledException`.
 The budget starts at `OnApplicationPause` and is timed off the player loop. Without the define the
 library is left out of the build and requests keep foreground semantics. Device validation is
@@ -194,13 +196,72 @@ on its first run instead of retrying, and every deferred job carries the `turboh
 When the bridge is created (`UseBackgroundNetworking()`), the plugin's first initialization in the
 process cancels all tagged jobs an earlier process left behind, before anything new is enqueued, so
 a killed app does not leave jobs rescheduled across restarts and reboots (#940). Jobs enqueued by
-an older TurboHTTP version have no tag; they run the new worker once and end.
+an older TurboHTTP version have no tag; they run the new worker once and end. A request's job is
+cancelled when the app reports its replay finished (`CompleteReplay`) or when the interceptor is
+disposed, not when the request is dequeued. The WorkManager behaviour needs device validation (#266).
 
 #### Background networking opt-in
 1. Add `TURBOHTTP_BACKGROUND_NETWORKING` to **Player Settings > Other Settings > Scripting Define
    Symbols** for each target (iOS, Android). Defines passed only through
    `BuildPlayerOptions.extraScriptingDefines` are not seen by the plugin gate; use Player Settings.
 2. Call `options.UseBackgroundNetworking()` on the client options.
+
+#### Replaying queued requests
+TurboHTTP does not replay the queue by itself. When a request expires and is queued it fails with
+`BackgroundRequestQueuedException`, and the interceptor raises `RequestQueued` (on a thread-pool
+thread, so do not touch Unity objects in the handler). Drain the queue when the app is back in the
+foreground:
+
+- `TryDequeueReplayable` hands over the oldest queued copy; you own it and dispose it on every path.
+- Send it, then call `CompleteReplay` once the replay has a final outcome (a response or a failure
+  you will not retry). That counts it in `Replayed` and cancels its Android WorkManager job; dequeuing
+  alone does not. A replay that fails with `BackgroundRequestQueuedException` again was queued as a
+  new entry: dispose the copy and do not complete it.
+- `Dispose` the interceptor to release the copies still queued (and their WorkManager jobs). A client
+  disposes it only with `UHttpClientOptions.DisposeInterceptors = true`; otherwise the code that called
+  `UseBackgroundNetworking()` disposes it after the last client that uses it.
+
+The replay dedupe key in `RequestQueued` and in the exception is `METHOD:uri` unless the request sets
+`RequestMetadataKeys.BackgroundReplayDedupeKey`; it can carry query parameters, so do not log it.
+
+```csharp
+using TurboHTTP.Unity.Mobile;
+
+var options = new UHttpClientOptions();
+var background = options.UseBackgroundNetworking();
+using var client = new UHttpClient(options);
+var replayDue = 0;
+background.RequestQueued += (sender, e) => Interlocked.Exchange(ref replayDue, 1);
+
+// Later, back in the foreground:
+if (Interlocked.Exchange(ref replayDue, 0) == 1)
+{
+    while (background.TryDequeueReplayable(out var replay))
+    {
+        using (replay)
+        {
+            try
+            {
+                using var response = await client.SendBufferedAsync(replay);
+                Debug.Log((int)response.StatusCode);
+            }
+            catch (BackgroundRequestQueuedException)
+            {
+                break; // expired again: a new copy is queued and keeps its deferred work
+            }
+            catch (UHttpException ex)
+            {
+                Debug.LogWarning(ex.Message); // a final failure
+            }
+
+            background.CompleteReplay(replay);
+        }
+    }
+}
+
+// After the last client that uses it:
+background.Dispose();
+```
 
 The API is experimental: behavior and types may change before it is promoted.
 
