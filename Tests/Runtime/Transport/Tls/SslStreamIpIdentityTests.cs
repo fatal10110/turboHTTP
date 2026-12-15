@@ -1,5 +1,4 @@
 using System;
-using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using NUnit.Framework;
 using TurboHTTP.Transport.Tls;
@@ -62,7 +61,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 return;
             }
 
-            var ex = Assert.Throws<AuthenticationException>(
+            var ex = Assert.Throws<TlsHandshakeException>(
                 () => SubjectAltNameIpAddresses.EnsureIpLiteralIdentity("127.0.0.1", cert));
             StringAssert.Contains("iPAddress", ex.Message);
         }
@@ -73,9 +72,9 @@ namespace TurboHTTP.Tests.Transport.Tls
             using var localhost = new X509Certificate2(Chain.LeafLocalhost);
             using var cnOnly = new X509Certificate2(Chain.LeafCnOnly);
 
-            Assert.Throws<AuthenticationException>(() => SubjectAltNameIpAddresses.EnsureIpLiteralIdentity("10.0.0.1", localhost));
-            Assert.Throws<AuthenticationException>(() => SubjectAltNameIpAddresses.EnsureIpLiteralIdentity("127.0.0.1", cnOnly));
-            Assert.Throws<AuthenticationException>(() => SubjectAltNameIpAddresses.EnsureIpLiteralIdentity("127.0.0.1", null));
+            Assert.Throws<TlsHandshakeException>(() => SubjectAltNameIpAddresses.EnsureIpLiteralIdentity("10.0.0.1", localhost));
+            Assert.Throws<TlsHandshakeException>(() => SubjectAltNameIpAddresses.EnsureIpLiteralIdentity("127.0.0.1", cnOnly));
+            Assert.Throws<TlsHandshakeException>(() => SubjectAltNameIpAddresses.EnsureIpLiteralIdentity("127.0.0.1", null));
         }
 
         [Test]

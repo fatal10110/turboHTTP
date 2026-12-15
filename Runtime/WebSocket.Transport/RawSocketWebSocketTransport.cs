@@ -233,10 +233,12 @@ namespace TurboHTTP.WebSocket.Transport
             if (!secure)
                 return stream;
 
-            ITlsProvider tlsProvider = ResolveTlsProvider(options);
-
             try
             {
+                // Inside the try: a resolver failure (backend missing from the build, no platform TLS,
+                // an options.TlsProvider that is not an ITlsProvider) still closes the connected socket (#933).
+                ITlsProvider tlsProvider = ResolveTlsProvider(options);
+
                 // IMPORTANT: WebSocket uses HTTP/1.1 Upgrade; ALPN must remain empty.
                 var tlsResult = await tlsProvider.WrapAsync(
                     stream,

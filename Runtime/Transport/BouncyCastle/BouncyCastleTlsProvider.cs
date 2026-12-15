@@ -3,9 +3,9 @@
 
 using System;
 using System.IO;
-using System.Security.Authentication;
 using System.Threading;
 using System.Threading.Tasks;
+using TurboHTTP.Core;
 using TurboHTTP.SecureProtocol.Org.BouncyCastle.Security;
 using TurboHTTP.SecureProtocol.Org.BouncyCastle.Tls;
 using TurboHTTP.SecureProtocol.Org.BouncyCastle.Tls.Crypto.Impl.BC;
@@ -22,13 +22,16 @@ namespace TurboHTTP.Transport.BouncyCastle
     /// the macOS, iOS and Android verifiers are not device-validated (iOS IL2CPP stalls: #447).
     /// </summary>
     [Preserve]  // Registered with TlsProviderSelector by BouncyCastleModuleRegistration at startup
-    internal sealed class BouncyCastleTlsProvider : ITlsProvider
+    internal sealed class BouncyCastleTlsProvider : ITlsProvider, IBuiltInTlsProvider
     {
         public static readonly BouncyCastleTlsProvider Instance = new();
 
         private readonly int _handshakeTimeoutMillis;
 
         public string ProviderName => "BouncyCastle";
+
+        /// <inheritdoc />
+        public TlsBackend Backend => TlsBackend.BouncyCastle;
 
         private BouncyCastleTlsProvider()
             : this(TurboTlsClient.DefaultHandshakeTimeoutMillis)
@@ -61,8 +64,8 @@ namespace TurboHTTP.Transport.BouncyCastle
         /// </para>
         /// <para>
         /// Cancellation disposes <paramref name="innerStream"/>, which normally fails any pending
-        /// I/O, and surfaces as <see cref="OperationCanceledException"/>. On any failure the inner
-        /// stream is disposed. The call does not wait for the handshake to notice the dispose: Mono
+        /// I/O, and surfaces as <see cref="OperationCanceledException"/>. On any failure, including
+        /// the argument checks, the inner stream is disposed (ITlsProvider ownership rule, #933). The call does not wait for the handshake to notice the dispose: Mono
         /// and IL2CPP may never end a pending read after its stream was disposed (#344), so the
         /// handshake is raced against the token and the deadline and abandoned when either fires.
         /// The abandoned handshake keeps running on the disposed stream until its pending I/O ends;
@@ -83,11 +86,32 @@ namespace TurboHTTP.Transport.BouncyCastle
         /// </para>
         /// <para>
         /// A fatal TLS alert (sent or received) that reports a certificate, negotiation or protocol
-        /// verdict throws <see cref="AuthenticationException"/> (not retryable); transient alerts
-        /// such as internal_error and transport failures throw <see cref="IOException"/>.
+        /// verdict throws <see cref="TlsHandshakeException"/> (not retryable) whose category the alert
+        /// decides (<see cref="ClassifyAlert"/>) and whose message carries the reason the sender gave
+        /// (#906); transient alerts such as internal_error and transport failures throw
+        /// <see cref="IOException"/>.
         /// </para>
         /// </remarks>
         public async Task<TlsResult> WrapAsync(
+            Stream innerStream,
+            string host,
+            string[] alpnProtocols,
+            CancellationToken ct)
+        {
+            try
+            {
+                return await WrapCoreAsync(innerStream, host, alpnProtocols, ct).ConfigureAwait(false);
+            }
+            catch when (innerStream != null)
+            {
+                // Ownership rule: every failure disposes the inner stream; the paths below that already
+                // did are unaffected (Dispose is idempotent).
+                DisposeStream(innerStream);
+                throw;
+            }
+        }
+
+        private async Task<TlsResult> WrapCoreAsync(
             Stream innerStream,
             string host,
             string[] alpnProtocols,
@@ -230,9 +254,64 @@ namespace TurboHTTP.Transport.BouncyCastle
         {
             string message =
                 $"TLS handshake failed: fatal alert {AlertDescription.GetText(alertDescription)} {direction} the server";
-            return IsNonTransientAlert(alertDescription)
-                ? new AuthenticationException(message, ex)
+            // The reason this client gave for an alert it sent (host-name mismatch, untrusted chain,
+            // "unsupported on Linux") belongs in the message the caller sees, not only in the cause.
+            string detail = AlertDetail(alertDescription, ex);
+            if (detail != null)
+                message += ": " + detail;
+
+            var category = ClassifyAlert(alertDescription);
+            return category.HasValue
+                ? new TlsHandshakeException(category.Value, message, ex)
                 : new IOException(message, ex);
+        }
+
+        /// <summary>
+        /// The detail text of a fatal alert: BouncyCastle formats a <see cref="TlsFatalAlert"/>
+        /// message as "description(code); detail". Null when the alert carries none (an alert
+        /// received from the server never does).
+        /// </summary>
+        internal static string AlertDetail(short alertDescription, Exception alert)
+        {
+            string text = alert?.Message;
+            string prefix = AlertDescription.GetText(alertDescription) + "; ";
+            if (text == null || text.Length <= prefix.Length || !text.StartsWith(prefix, StringComparison.Ordinal))
+                return null;
+            return text.Substring(prefix.Length);
+        }
+
+        /// <summary>
+        /// The category of a non-transient alert (#906), null for a transient one
+        /// (<see cref="IsNonTransientAlert"/>). Certificate: the alerts RFC 8446 section 6.2 and
+        /// RFC 5246 section 7.2.2 define for a certificate (or its status) that was missing, rejected,
+        /// expired, revoked, unknown or untrusted, and access_denied (the peer's identity was refused);
+        /// every verdict of <c>TurboTlsAuthentication</c> is one of them. Every other non-transient
+        /// alert is a negotiation failure: version, cipher suite, extension, ALPN, PSK, message
+        /// format and handshake cryptography (decrypt_error).
+        /// </summary>
+        internal static TlsFailureCategory? ClassifyAlert(short alertDescription)
+        {
+            if (!IsNonTransientAlert(alertDescription))
+                return null;
+
+            switch (alertDescription)
+            {
+                case AlertDescription.no_certificate:
+                case AlertDescription.bad_certificate:
+                case AlertDescription.unsupported_certificate:
+                case AlertDescription.certificate_revoked:
+                case AlertDescription.certificate_expired:
+                case AlertDescription.certificate_unknown:
+                case AlertDescription.unknown_ca:
+                case AlertDescription.access_denied:
+                case AlertDescription.certificate_unobtainable:
+                case AlertDescription.bad_certificate_status_response:
+                case AlertDescription.bad_certificate_hash_value:
+                case AlertDescription.certificate_required:
+                    return TlsFailureCategory.Certificate;
+                default:
+                    return TlsFailureCategory.Negotiation;
+            }
         }
 
         /// <summary>

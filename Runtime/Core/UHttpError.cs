@@ -17,7 +17,13 @@ namespace TurboHTTP.Core
         /// <summary>HTTP error status code (4xx, 5xx)</summary>
         HttpError,
 
-        /// <summary>SSL/TLS certificate validation or handshake (authentication) failure</summary>
+        /// <summary>
+        /// TLS certificate rejection: the platform or the certificate verifier rejected the server's
+        /// chain or name, or the server rejected the client's certificate. Other TLS handshake failures
+        /// (protocol version, cipher suite, a fatal alert unrelated to certificates, a TLS capability the
+        /// platform lacks) are a non-retryable <see cref="Unknown"/> whose message carries the provider
+        /// detail; a TLS backend missing from the build is <see cref="InvalidRequest"/>.
+        /// </summary>
         CertificateError,
 
         /// <summary>Reserved: the client never raises this type. Cancelling through a <see cref="System.Threading.CancellationToken"/> throws <see cref="OperationCanceledException"/>.</summary>

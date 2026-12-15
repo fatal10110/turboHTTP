@@ -1,6 +1,5 @@
 using System;
 using System.IO;
-using System.Security.Authentication;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -123,7 +122,7 @@ namespace TurboHTTP.Tests.Transport.Tls
             // The production configuration has no test anchor.
             ServerCertificateVerifier.RestoreTestTrustAnchors(null);
 
-            var ex = AssertAsync.ThrowsAsync<AuthenticationException>(() => HandshakeAsync(provider, server.Port, "localhost"));
+            var ex = AssertAsync.ThrowsAsync<TlsHandshakeException>(() => HandshakeAsync(provider, server.Port, "localhost"));
             StringAssert.Contains("unknown_ca", ex.ToString());
         }
 
@@ -158,7 +157,7 @@ namespace TurboHTTP.Tests.Transport.Tls
             if (server == null)
                 return;
 
-            var ex = AssertAsync.ThrowsAsync<AuthenticationException>(() => HandshakeAsync(provider, server.Port, "wrong.example"));
+            var ex = AssertAsync.ThrowsAsync<TlsHandshakeException>(() => HandshakeAsync(provider, server.Port, "wrong.example"));
             StringAssert.Contains("bad_certificate", ex.ToString());
         }
 

@@ -110,7 +110,7 @@ namespace TurboHTTP.Tests.Transport.Tls
             var provider = RequireProvider(backend);
             using var server = StartServer(Certs.TldWildcard);
 
-            var rejected = AssertAsync.ThrowsAsync<AuthenticationException>(async () =>
+            var rejected = AssertAsync.ThrowsAsync<TlsHandshakeException>(async () =>
             {
                 var stream = await BouncyCastleLoopbackServer.ConnectAsync(server.Port).ConfigureAwait(false);
                 TlsResult result;
@@ -133,7 +133,7 @@ namespace TurboHTTP.Tests.Transport.Tls
         }
 
         [Test]
-        public void ServerBelowTls12_IsCertificateError(
+        public void ServerBelowTls12_IsNonRetryableNegotiationFailure(
             [Values(TlsBackend.SslStream, TlsBackend.BouncyCastle, TlsBackend.Auto)] TlsBackend backend)
         {
             RequireProvider(backend);
@@ -153,7 +153,15 @@ namespace TurboHTTP.Tests.Transport.Tls
 
             var ex = AssertAsync.ThrowsAsync<UHttpException>(() => SendAsync(backend, server.Port, "localhost"));
 
-            CertificateErrorAssert.IsCertificateRejection(ex, $"TLS 1.1 server over {backend}");
+            // #906: a protocol version below TLS 1.2 (RFC 8996) is a negotiation failure, not a
+            // certificate verdict: non-retryable Unknown, classified by the provider.
+            string context = $"TLS 1.1 server over {backend}";
+            Assert.AreEqual(UHttpErrorType.Unknown, ex.HttpError.Type, context + ": " + ex);
+            Assert.IsFalse(ex.HttpError.IsRetryable(), context);
+            var tls = ex.HttpError.InnerException as TlsHandshakeException;
+            Assert.IsNotNull(tls, context + ": expected TlsHandshakeException, got " + ex.HttpError.InnerException);
+            Assert.AreEqual(TlsFailureCategory.Negotiation, tls.Category, context);
+            CertificateErrorAssert.IsNotBrokenTlsStack(ex, context);
             Assert.AreEqual(1, server.AcceptedConnections, "One handshake, no retry on another provider.");
         }
 
