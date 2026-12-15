@@ -120,25 +120,27 @@ namespace TurboHTTP.Tests.Transport
                 using var server = new SilentServer(
                     "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: keep-alive\r\n\r\nx");
                 var transport = new RawSocketTransport();
-                using var client = new UHttpClient(new UHttpClientOptions
-                {
-                    AllowCleartext = true,
-                    Transport = transport,
-                    DisposeTransport = false
-                });
+                var request = TestHelpers.AllowLoopbackCleartext(new UHttpRequest(
+                        HttpMethod.GET,
+                        new Uri($"http://127.0.0.1:{server.Port}/partial"))
+                    .WithTimeout(TimeSpan.FromMinutes(5)));
+                var handler = new BodyReadingHandler();
 
-                var send = client.Get($"http://127.0.0.1:{server.Port}/partial")
-                    .WithTimeout(TimeSpan.FromMinutes(5))
-                    .SendBufferedAsync()
-                    .AsTask();
-                await server.WaitForRequestHeadAsync(Bound);
+                var dispatch = transport.DispatchAsync(request, handler, new RequestContext(request), CancellationToken.None);
+                // The head was parsed and the first body byte consumed: only the handler's body read, inside
+                // the dispatch, can observe the Dispose now (the phase before the head is covered above).
+                await handler.WaitForFirstBodyByteAsync(Bound);
 
                 transport.Dispose();
 
-                // Before or after the head was parsed, a dispose is never a timeout.
-                var error = await AwaitFailureAsync(send);
-                Assert.IsInstanceOf<UHttpException>(error, error.ToString());
-                Assert.AreEqual(UHttpErrorType.NetworkError, ((UHttpException)error).HttpError.Type, error.ToString());
+                // DispatchAsync reports a mapped failure through OnResponseError, as the buffering handler sees it.
+                var winner = await Task.WhenAny(dispatch, Task.Delay(Bound));
+                Assert.AreSame(dispatch, winner, "the dispatch did not end after Dispose");
+                await dispatch;
+                Assert.IsTrue(handler.BodyReadFailed, "the dispatch did not fail through the body read");
+                var error = handler.Error;
+                Assert.IsNotNull(error, "the dispatch failure did not reach OnResponseError");
+                Assert.AreEqual(UHttpErrorType.NetworkError, error.HttpError.Type, error.ToString());
             });
         }
 
@@ -169,7 +171,8 @@ namespace TurboHTTP.Tests.Transport
                 transport.Dispose();
 
                 var error = await AwaitFailureAsync(pendingRead);
-                Assert.IsNotNull(error);
+                Assert.IsInstanceOf<UHttpException>(error, error.ToString());
+                Assert.AreEqual(UHttpErrorType.NetworkError, ((UHttpException)error).HttpError.Type, error.ToString());
             });
         }
 
@@ -188,6 +191,61 @@ namespace TurboHTTP.Tests.Transport
 
             Assert.Fail("the operation succeeded after Dispose");
             return null;
+        }
+
+        /// <summary>
+        /// Reads the body inside <see cref="IHttpHandler.OnResponseStartAsync"/>, as the buffering handler does,
+        /// and signals once the first body byte was consumed.
+        /// </summary>
+        private sealed class BodyReadingHandler : IHttpHandler
+        {
+            private readonly TaskCompletionSource<bool> _firstByte =
+                new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            private int _bodyReadFailed;
+
+            public bool BodyReadFailed => Volatile.Read(ref _bodyReadFailed) != 0;
+
+            public async Task WaitForFirstBodyByteAsync(TimeSpan bound)
+            {
+                var winner = await Task.WhenAny(_firstByte.Task, Task.Delay(bound)).ConfigureAwait(false);
+                Assert.AreSame(_firstByte.Task, winner, "the handler never received the first body byte");
+            }
+
+            public void OnRequestStart(UHttpRequest request, RequestContext context)
+            {
+            }
+
+            public async ValueTask OnResponseStartAsync(
+                int statusCode,
+                HttpHeaders headers,
+                IResponseBodySource body,
+                RequestContext context)
+            {
+                var buffer = new byte[16];
+                try
+                {
+                    int read;
+                    do
+                    {
+                        read = await body.ReadAsync(buffer, CancellationToken.None).ConfigureAwait(false);
+                        if (read > 0)
+                            _firstByte.TrySetResult(true);
+                    }
+                    while (read > 0);
+                }
+                catch
+                {
+                    Volatile.Write(ref _bodyReadFailed, 1);
+                    throw;
+                }
+            }
+
+            public UHttpException Error { get; private set; }
+
+            public void OnResponseError(UHttpException error, RequestContext context)
+            {
+                Error = error;
+            }
         }
 
         /// <summary>

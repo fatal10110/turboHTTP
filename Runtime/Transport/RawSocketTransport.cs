@@ -2084,7 +2084,8 @@ namespace TurboHTTP.Transport
                     context,
                     transportBodyReadToken,
                     request.Timeout,
-                    _streamingOptions)
+                    _streamingOptions,
+                    _lifetimeCts.Token)
                 .ConfigureAwait(false);
 
             context.RecordEvent("TransportComplete");
@@ -2112,7 +2113,8 @@ namespace TurboHTTP.Transport
             RequestContext context,
             CancellationToken transportBodyReadToken,
             TimeSpan requestTimeout,
-            StreamingOptions streamingOptions)
+            StreamingOptions streamingOptions,
+            CancellationToken transportLifetimeToken)
         {
             if (head == null)
                 throw new ArgumentNullException(nameof(head));
@@ -2132,7 +2134,8 @@ namespace TurboHTTP.Transport
                     lease,
                     transportBodyReadToken,
                     requestTimeout,
-                    streamingOptions);
+                    streamingOptions,
+                    transportLifetimeToken);
 
                 await safeHandler.OnResponseStartAsync(
                         (int)head.StatusCode,
