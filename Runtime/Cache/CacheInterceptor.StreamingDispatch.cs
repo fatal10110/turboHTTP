@@ -118,7 +118,7 @@ namespace TurboHTTP.Cache
                     throw;
                 }
 
-                // Best-effort (#462): the fresh response is delivered; its store below replaces the entry.
+                // Best-effort (#462): the fresh response is delivered; its store below may replace the entry.
                 TurboDiagnostics.Log("[TurboHTTP][Cache] Revalidation removal failed", ex);
             }
 

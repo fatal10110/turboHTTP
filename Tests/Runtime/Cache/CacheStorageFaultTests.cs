@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Cache;
 using TurboHTTP.Core;
+using TurboHTTP.Core.Internal;
 using TurboHTTP.Testing;
 
 namespace TurboHTTP.Tests.Cache
@@ -26,7 +27,7 @@ namespace TurboHTTP.Tests.Cache
             Task.Run(async () =>
             {
                 using var storage = new FaultInjectingCacheStorage { FailGet = true };
-                var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
+                using var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
 
                 var headers = new HttpHeaders();
                 headers.Set("Cache-Control", "max-age=60");
@@ -49,7 +50,7 @@ namespace TurboHTTP.Tests.Cache
             Task.Run(async () =>
             {
                 using var storage = new FaultInjectingCacheStorage { FailRemove = true };
-                var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
+                using var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
 
                 var transport = new MockTransport(
                     HttpStatusCode.Created,
@@ -74,7 +75,7 @@ namespace TurboHTTP.Tests.Cache
             Task.Run(async () =>
             {
                 using var storage = new FaultInjectingCacheStorage();
-                var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
+                using var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
 
                 int callCount = 0;
                 var transport = new MockTransport((req, ctx, ct) =>
@@ -110,7 +111,7 @@ namespace TurboHTTP.Tests.Cache
             Task.Run(async () =>
             {
                 using var storage = new FaultInjectingCacheStorage();
-                var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
+                using var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
 
                 int callCount = 0;
                 var transport = new MockTransport((req, ctx, ct) =>
@@ -144,7 +145,7 @@ namespace TurboHTTP.Tests.Cache
             Task.Run(async () =>
             {
                 using var storage = new FaultInjectingCacheStorage();
-                var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
+                using var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
 
                 int callCount = 0;
                 var transport = new MockTransport((req, ctx, ct) =>
@@ -169,6 +170,82 @@ namespace TurboHTTP.Tests.Cache
                 Assert.GreaterOrEqual(storage.FailedRemoveCalls, 1, "The stale-entry removal must have been attempted.");
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
                 Assert.AreEqual("network", response.GetBodyAsString());
+            }).GetAwaiter().GetResult();
+        }
+
+        [Test]
+        public void Post201_CallerCancelledDuringInvalidation_PropagatesCancellationAndAbortsBody()
+        {
+            Task.Run(async () =>
+            {
+                using var requestCts = new CancellationTokenSource();
+                using var storage = new FaultInjectingCacheStorage
+                {
+                    // The caller cancels while the invalidation removal is in flight; the storage honours it.
+                    OnRemove = (key, ct) =>
+                    {
+                        requestCts.Cancel();
+                        return Task.FromCanceled(requestCts.Token);
+                    }
+                };
+                using var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
+
+                var body = new AbortProbeBodySource(Encoding.UTF8.GetBytes("created"));
+                int responseStarts = 0;
+                var transport = new CallbackTransport((req, handler, ctx, ct) =>
+                {
+                    Interlocked.Increment(ref responseStarts);
+                    return handler.OnResponseStartAsync((int)HttpStatusCode.Created, new HttpHeaders(), body, ctx)
+                        .AsTask();
+                });
+                var pipeline = new TestInterceptorPipeline(new[] { middleware }, transport);
+
+                var request = new UHttpRequest(HttpMethod.POST, new Uri("https://example.test/orders-cancelled"));
+                OperationCanceledException cancellation = null;
+                try
+                {
+                    using var response = await TestHelpers.AssertCompletesWithinAsync(
+                        pipeline.ExecuteAsync(request, new RequestContext(request), requestCts.Token),
+                        Timeout,
+                        "The cancelled request did not complete.");
+                    Assert.Fail($"Caller cancellation was swallowed; the response {response.StatusCode} was delivered.");
+                }
+                catch (OperationCanceledException ex)
+                {
+                    cancellation = ex;
+                }
+
+                Assert.IsNotNull(cancellation, "Caller cancellation must propagate, not be logged as a storage fault.");
+                Assert.AreEqual(1, Volatile.Read(ref responseStarts));
+                Assert.AreEqual(1, body.AbortCount, "The undelivered response body must be aborted.");
+                Assert.AreEqual(1, storage.RemoveHookCalls, "Cancellation stops the remaining invalidation keys.");
+            }).GetAwaiter().GetResult();
+        }
+
+        [Test]
+        public void Post201_StorageInternalCancellation_IsFault_AndStillReturns201()
+        {
+            Task.Run(async () =>
+            {
+                using var storage = new FaultInjectingCacheStorage
+                {
+                    // An operation-cancelled exception the caller did not request (e.g. a storage-internal timeout).
+                    OnRemove = (key, ct) => Task.FromCanceled(new CancellationToken(canceled: true))
+                };
+                using var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
+
+                var transport = new MockTransport(
+                    HttpStatusCode.Created,
+                    new HttpHeaders(),
+                    Encoding.UTF8.GetBytes("created"));
+                var pipeline = new TestInterceptorPipeline(new[] { middleware }, transport);
+
+                var request = new UHttpRequest(HttpMethod.POST, new Uri("https://example.test/orders-internal"));
+                using var response = await pipeline.ExecuteAsync(request, new RequestContext(request));
+
+                Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
+                Assert.AreEqual("created", response.GetBodyAsString());
+                Assert.AreEqual(2, storage.RemoveHookCalls, "The GET and HEAD keys are both attempted.");
             }).GetAwaiter().GetResult();
         }
 
@@ -201,6 +278,7 @@ namespace TurboHTTP.Tests.Cache
             private int _getCalls;
             private int _failedSetCalls;
             private int _failedRemoveCalls;
+            private int _removeHookCalls;
 
             public bool FailGet
             {
@@ -245,8 +323,20 @@ namespace TurboHTTP.Tests.Cache
                 _firstSetCompleted.TrySetResult(true);
             }
 
+            /// <summary>When set, replaces every <see cref="RemoveAsync"/> call.</summary>
+            public Func<string, CancellationToken, Task> OnRemove { get; set; }
+
+            public int RemoveHookCalls => Volatile.Read(ref _removeHookCalls);
+
             public Task RemoveAsync(string key, CancellationToken cancellationToken = default)
             {
+                var onRemove = OnRemove;
+                if (onRemove != null)
+                {
+                    Interlocked.Increment(ref _removeHookCalls);
+                    return onRemove(key, cancellationToken);
+                }
+
                 if (FailRemove)
                 {
                     Interlocked.Increment(ref _failedRemoveCalls);
@@ -274,6 +364,89 @@ namespace TurboHTTP.Tests.Cache
             public void Dispose()
             {
                 _inner.Dispose();
+            }
+        }
+
+        private sealed class CallbackTransport : IHttpTransport
+        {
+            private readonly Func<UHttpRequest, IHttpHandler, RequestContext, CancellationToken, Task> _dispatch;
+
+            internal CallbackTransport(Func<UHttpRequest, IHttpHandler, RequestContext, CancellationToken, Task> dispatch)
+            {
+                _dispatch = dispatch ?? throw new ArgumentNullException(nameof(dispatch));
+            }
+
+            public Task DispatchAsync(
+                UHttpRequest request,
+                IHttpHandler handler,
+                RequestContext context,
+                CancellationToken cancellationToken = default)
+            {
+                return _dispatch(request, handler, context, cancellationToken);
+            }
+
+            public ValueTask<UHttpResponse> SendAsync(
+                UHttpRequest request,
+                RequestContext context,
+                CancellationToken cancellationToken = default)
+            {
+                throw new NotSupportedException();
+            }
+
+            public void Dispose()
+            {
+            }
+        }
+
+        /// <summary>A buffered body that counts <see cref="Abort"/> calls.</summary>
+        private sealed class AbortProbeBodySource : IResponseBodySource
+        {
+            private readonly BufferedResponseBodySource _inner;
+            private int _abortCount;
+
+            internal AbortProbeBodySource(byte[] data)
+            {
+                _inner = new BufferedResponseBodySource(data, HttpHeaders.Empty);
+            }
+
+            public int AbortCount => Volatile.Read(ref _abortCount);
+
+            public long? Length => _inner.Length;
+
+            public bool TryGetBufferedData(out ReadOnlyMemory<byte> data)
+            {
+                return _inner.TryGetBufferedData(out data);
+            }
+
+            public bool TryDetachBufferedBody(out DetachedBufferedBody body)
+            {
+                return _inner.TryDetachBufferedBody(out body);
+            }
+
+            public ValueTask<int> ReadAsync(Memory<byte> destination, CancellationToken ct)
+            {
+                return _inner.ReadAsync(destination, ct);
+            }
+
+            public ValueTask DrainAsync(CancellationToken ct)
+            {
+                return _inner.DrainAsync(ct);
+            }
+
+            public void Abort()
+            {
+                Interlocked.Increment(ref _abortCount);
+                _inner.Abort();
+            }
+
+            public ValueTask<HttpHeaders> GetTrailersAsync(CancellationToken ct)
+            {
+                return _inner.GetTrailersAsync(ct);
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                return _inner.DisposeAsync();
             }
         }
     }
