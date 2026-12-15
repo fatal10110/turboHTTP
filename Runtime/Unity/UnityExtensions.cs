@@ -19,6 +19,9 @@ namespace TurboHTTP.Unity
         /// by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 or integrity mismatch
         /// throws <see cref="UHttpException"/> (<see cref="UHttpErrorType.Unknown"/>) and leaves the
         /// destination untouched. There is no resume; an interrupted download starts over.
+        /// The client's request timeout covers only the time until the response headers arrive; the
+        /// body is not bounded by it, so bound a long or possibly stalled body with
+        /// <paramref name="cancellationToken"/>.
         /// </remarks>
         public static Task<string> DownloadToPersistentDataAsync(
             this UHttpClient client,
@@ -44,6 +47,9 @@ namespace TurboHTTP.Unity
         /// by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 or integrity mismatch
         /// throws <see cref="UHttpException"/> (<see cref="UHttpErrorType.Unknown"/>) and leaves the
         /// destination untouched. There is no resume; an interrupted download starts over.
+        /// The client's request timeout covers only the time until the response headers arrive; the
+        /// body is not bounded by it, so bound a long or possibly stalled body with
+        /// <paramref name="cancellationToken"/>.
         /// </remarks>
         public static Task<string> DownloadToPersistentDataAsync(
             this UHttpClient client,
@@ -70,6 +76,9 @@ namespace TurboHTTP.Unity
         /// by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 or integrity mismatch
         /// throws <see cref="UHttpException"/> (<see cref="UHttpErrorType.Unknown"/>) and leaves the
         /// destination untouched. There is no resume; an interrupted download starts over.
+        /// The client's request timeout covers only the time until the response headers arrive; the
+        /// body is not bounded by it, so bound a long or possibly stalled body with
+        /// <paramref name="cancellationToken"/>.
         /// </remarks>
         public static Task<string> DownloadToTempCacheAsync(
             this UHttpClient client,
@@ -95,6 +104,9 @@ namespace TurboHTTP.Unity
         /// by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 or integrity mismatch
         /// throws <see cref="UHttpException"/> (<see cref="UHttpErrorType.Unknown"/>) and leaves the
         /// destination untouched. There is no resume; an interrupted download starts over.
+        /// The client's request timeout covers only the time until the response headers arrive; the
+        /// body is not bounded by it, so bound a long or possibly stalled body with
+        /// <paramref name="cancellationToken"/>.
         /// </remarks>
         public static Task<string> DownloadToTempCacheAsync(
             this UHttpClient client,

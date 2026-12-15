@@ -61,7 +61,7 @@ How the file is written:
 
 - **Streaming.** The body is streamed to a temporary file next to the destination through a fixed 32 KB buffer. A large asset pack is never held in memory, and `MaxBufferedResponseBodySize` (100 MB by default) does not apply. The temporary file is then promoted to the destination atomically.
 - **Integrity.** Set `ExpectedSha256Hex` in `UnityAtomicWriteOptions` to verify the SHA-256 while streaming. A mismatch throws `UHttpException` with `UHttpErrorType.Unknown`. That is the same base type and error type as `FileDownloader`'s `ChecksumMismatchException`, so catch `UHttpException` to handle both. A custom `IntegrityValidator` receives the whole payload, so the downloaded file is read back into memory to call it. That read is bounded by `MaxBufferedResponseBodySize`; prefer `ExpectedSha256Hex` for large files.
-- **Failures.** On a non-2xx status nothing is written. On a checksum mismatch, a failure or a cancellation, the temporary file is deleted and an existing destination is left untouched.
+- **Failures.** On a non-2xx status nothing is written. On a checksum mismatch, a failure or a cancellation, the temporary file is deleted and an existing destination is left untouched. The client's request timeout (`DefaultTimeout` or the per-request timeout) ends when the response headers arrive and does not bound the body stream; pass a `CancellationToken` with a deadline (for example `CancellationTokenSource.CancelAfter`) to bound a long or stalled download.
 - **No resume.** An interrupted download starts over. For resumable downloads of large files use `FileDownloader` from the Files module. It resumes from a `.part` file when the server sends a strong validator.
 
 ### AssetBundles

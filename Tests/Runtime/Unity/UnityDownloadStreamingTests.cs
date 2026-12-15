@@ -150,6 +150,110 @@ namespace TurboHTTP.Tests.UnityModule
             }
         }
 
+        [Test]
+        public void DownloadToTempCacheAsync_AcceptingIntegrityValidator_ReceivesWholePayloadAndPromotes()
+        {
+            var expected = PatternBodySource.Generate(4096);
+            var relativePath = NewRelativePath();
+            byte[] seen = null;
+            string writtenPath = null;
+
+            try
+            {
+                var transport = new MockTransport(HttpStatusCode.OK, body: expected);
+                using var client = CreateClient(transport, maxBufferedBytes: 8192);
+
+                AssertAsync.Run(async () =>
+                {
+                    writtenPath = await client.DownloadToTempCacheAsync(
+                        "https://example.test/pack.bin",
+                        relativePath,
+                        new UnityAtomicWriteOptions
+                        {
+                            IntegrityValidator = payload =>
+                            {
+                                seen = payload.ToArray();
+                                return true;
+                            }
+                        });
+                });
+
+                Assert.IsNotNull(seen, "the validator was called");
+                CollectionAssert.AreEqual(expected, seen, "the validator receives the whole payload");
+                CollectionAssert.AreEqual(expected, File.ReadAllBytes(writtenPath));
+                AssertNoTempSiblings(writtenPath);
+            }
+            finally
+            {
+                TryDeleteDirectory(RootDirectory(relativePath));
+            }
+        }
+
+        [Test]
+        public void DownloadToTempCacheAsync_RejectingIntegrityValidator_ThrowsUHttpExceptionAndKeepsDestination()
+        {
+            var relativePath = NewRelativePath();
+            var destination = Path.Combine(Application.temporaryCachePath, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(destination));
+            File.WriteAllText(destination, "old", Encoding.UTF8);
+
+            try
+            {
+                var transport = new MockTransport(HttpStatusCode.OK, body: PatternBodySource.Generate(4096));
+                using var client = CreateClient(transport, maxBufferedBytes: 8192);
+
+                var ex = AssertAsync.ThrowsAsync<UHttpException>(() => client.DownloadToTempCacheAsync(
+                    "https://example.test/pack.bin",
+                    relativePath,
+                    new UnityAtomicWriteOptions { IntegrityValidator = _ => false }));
+
+                Assert.AreEqual(UHttpErrorType.Unknown, ex.HttpError.Type);
+                StringAssert.Contains("custom integrity validator rejected payload", ex.HttpError.Message);
+                Assert.AreEqual("old", File.ReadAllText(destination, Encoding.UTF8));
+                AssertNoTempSiblings(destination);
+            }
+            finally
+            {
+                TryDeleteDirectory(RootDirectory(relativePath));
+            }
+        }
+
+        [Test]
+        public void DownloadToTempCacheAsync_IntegrityValidatorWithBodyAboveBufferedCap_ThrowsWithoutCallingValidator()
+        {
+            var relativePath = NewRelativePath();
+            var destination = Path.Combine(Application.temporaryCachePath, relativePath);
+            var validatorCalls = 0;
+
+            try
+            {
+                var transport = new MockTransport(HttpStatusCode.OK, body: PatternBodySource.Generate(4096));
+                using var client = CreateClient(transport, maxBufferedBytes: 1024);
+
+                var ex = AssertAsync.ThrowsAsync<UHttpException>(() => client.DownloadToTempCacheAsync(
+                    "https://example.test/pack.bin",
+                    relativePath,
+                    new UnityAtomicWriteOptions
+                    {
+                        IntegrityValidator = _ =>
+                        {
+                            validatorCalls++;
+                            return true;
+                        }
+                    }));
+
+                Assert.AreEqual(UHttpErrorType.Unknown, ex.HttpError.Type);
+                StringAssert.Contains("MaxBufferedResponseBodySize", ex.HttpError.Message);
+                Assert.AreEqual(0, validatorCalls, "the validator is not handed a payload above the cap");
+                Assert.IsFalse(File.Exists(destination), "the destination is not created");
+                AssertNoTempSiblings(destination);
+            }
+            finally
+            {
+                TryDeleteDirectory(RootDirectory(relativePath));
+            }
+        }
+
         private static UHttpClient CreateClient(IHttpTransport transport, long maxBufferedBytes)
         {
             return new UHttpClient(new UHttpClientOptions
