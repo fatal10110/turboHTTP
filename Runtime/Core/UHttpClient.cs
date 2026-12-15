@@ -858,15 +858,19 @@ namespace TurboHTTP.Core
 
         /// <summary>
         /// Adds the client's redirect, cleartext and proxy policy for every key the request does not set
-        /// itself; values the request already carries are per-request overrides and win.
+        /// itself; values the request already carries are per-request overrides and win. The redirect keys
+        /// are written only when the option was assigned explicitly, so an unset option leaves the
+        /// redirect interceptor's constructor defaults in force (#806).
         /// </summary>
         internal void ApplyDefaultMetadata(UHttpRequest request)
         {
             var metadata = request.Metadata;
-            if (!metadata.ContainsKey(RequestMetadataKeys.FollowRedirects))
-                request.WithMetadata(RequestMetadataKeys.FollowRedirects, _options.FollowRedirects);
-            if (!metadata.ContainsKey(RequestMetadataKeys.MaxRedirects))
-                request.WithMetadata(RequestMetadataKeys.MaxRedirects, _options.MaxRedirects);
+            var followRedirects = _options.ExplicitFollowRedirects;
+            if (followRedirects.HasValue && !metadata.ContainsKey(RequestMetadataKeys.FollowRedirects))
+                request.WithMetadata(RequestMetadataKeys.FollowRedirects, followRedirects.Value);
+            var maxRedirects = _options.ExplicitMaxRedirects;
+            if (maxRedirects.HasValue && !metadata.ContainsKey(RequestMetadataKeys.MaxRedirects))
+                request.WithMetadata(RequestMetadataKeys.MaxRedirects, maxRedirects.Value);
             if (!metadata.ContainsKey(RequestMetadataKeys.AllowCleartext))
                 request.WithMetadata(RequestMetadataKeys.AllowCleartext, _options.AllowCleartext);
 

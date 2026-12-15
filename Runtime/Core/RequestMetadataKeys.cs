@@ -5,9 +5,9 @@ namespace TurboHTTP.Core
     /// </summary>
     public static class RequestMetadataKeys
     {
-        /// <summary><see cref="bool"/>: whether redirects are followed. <see cref="UHttpClient"/> sets it from <see cref="UHttpClientOptions.FollowRedirects"/> unless the request sets it.</summary>
+        /// <summary><see cref="bool"/>: whether redirects are followed. <see cref="UHttpClient"/> sets it from <see cref="UHttpClientOptions.FollowRedirects"/> when that option was assigned, unless the request sets it. Absent means the redirect interceptor's default.</summary>
         public const string FollowRedirects = "turbohttp.follow_redirects";
-        /// <summary><see cref="int"/>: maximum redirect hops. <see cref="UHttpClient"/> sets it from <see cref="UHttpClientOptions.MaxRedirects"/> unless the request sets it.</summary>
+        /// <summary><see cref="int"/>: maximum redirect hops. <see cref="UHttpClient"/> sets it from <see cref="UHttpClientOptions.MaxRedirects"/> when that option was assigned, unless the request sets it. Absent means the redirect interceptor's default.</summary>
         public const string MaxRedirects = "turbohttp.max_redirects";
         /// <summary><see cref="bool"/>: set by the redirect interceptor on a hop to another origin; the cookie interceptor uses it for SameSite decisions.</summary>
         public const string IsCrossSiteRequest = "turbohttp.is_cross_site";
