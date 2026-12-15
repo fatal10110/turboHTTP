@@ -142,6 +142,9 @@ namespace TurboHTTP.Tests.Core
                 Assert.AreEqual(1, interceptor.Expired);
                 Assert.IsTrue(interceptor.TryDequeueReplayable(out var replay));
                 Assert.AreEqual(HttpMethod.GET, replay.Method);
+                Assert.AreEqual(0, interceptor.Replayed, "dequeue alone is not a replay");
+                interceptor.CompleteReplay(replay);
+                replay.Dispose();
                 Assert.AreEqual(1, interceptor.Replayed);
             }).GetAwaiter().GetResult();
         }
@@ -262,7 +265,10 @@ namespace TurboHTTP.Tests.Core
                 });
 
                 Assert.AreEqual(1, bridge.EnqueueCalls);
-                Assert.IsTrue(interceptor.TryDequeueReplayable(out _));
+                Assert.IsTrue(interceptor.TryDequeueReplayable(out var replay));
+                Assert.AreEqual(0, bridge.CompleteCalls, "the deferred job stays until the replay completes");
+                interceptor.CompleteReplay(replay);
+                replay.Dispose();
                 Assert.AreEqual(1, bridge.CompleteCalls);
             }).GetAwaiter().GetResult();
         }

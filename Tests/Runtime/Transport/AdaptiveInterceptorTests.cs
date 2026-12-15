@@ -200,7 +200,9 @@ namespace TurboHTTP.Tests.Transport
 
             Assert.AreEqual(NetworkQuality.Poor, detector.GetSnapshot().Quality);
 
-            for (int i = 0; i < 12; i++)
+            // The ratios are proportions over the 64-sample window (#976): recovery comes once the
+            // timeouts leave the window, then after promoteAfterConsecutiveWindows better samples.
+            for (int i = 0; i < 70; i++)
             {
                 detector.AddSample(new NetworkQualitySample(
                     latencyMs: 90,

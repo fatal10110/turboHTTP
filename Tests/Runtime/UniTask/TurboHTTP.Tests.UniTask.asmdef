@@ -6,6 +6,7 @@
     "TurboHTTP.Testing",
     "TurboHTTP.UniTask",
     "TurboHTTP.UniTask.WebSocket",
+    "TurboHTTP.WebSocket",
     "UniTask",
     "UnityEngine.TestRunner",
     "UnityEditor.TestRunner"

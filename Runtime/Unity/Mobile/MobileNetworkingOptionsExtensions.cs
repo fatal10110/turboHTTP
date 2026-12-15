@@ -56,6 +56,12 @@ namespace TurboHTTP.Unity.Mobile
         /// built with the <c>TURBOHTTP_BACKGROUND_NETWORKING</c> scripting define, which also makes the
         /// Editor include the native plugins in the build. Without it (and in the Editor and on desktop)
         /// no scope is acquired and requests keep foreground semantics. See PlatformNotes.
+        /// <para>The library does not replay the queue: drain it through the returned interceptor
+        /// (<see cref="BackgroundNetworkingInterceptor.RequestQueued"/>,
+        /// <see cref="BackgroundNetworkingInterceptor.TryDequeueReplayable"/>,
+        /// <see cref="BackgroundNetworkingInterceptor.CompleteReplay"/>). The caller owns the returned
+        /// interceptor and disposes it after the last client that uses it, which releases the requests
+        /// still queued, unless <see cref="UHttpClientOptions.DisposeInterceptors"/> lets the client do so.</para>
         /// </remarks>
         /// <param name="options">Options to configure.</param>
         /// <param name="policy">Policy to apply (cloned). <see langword="null"/> uses a default

@@ -4,9 +4,18 @@ namespace TurboHTTP.Unity.Mobile
 {
     /// <summary>
     /// Classifies network quality from a sliding window of request samples.
+    /// <para>Timeout and success ratios are true proportions over the last <c>windowSize</c> samples.
+    /// A sample is unsuccessful only when the request failed before or while receiving its response
+    /// (timeout or transport error); a response with any status line, 4xx and
+    /// 5xx included, is a success. Classification tolerates one isolated failure: a ratio counts
+    /// against a quality band only once the window holds at least two failing samples (or, for a
+    /// one-sample window, one), so a single timeout or failure in an otherwise healthy window does
+    /// not change the class at any sample count. Latency is an EWMA (<c>ewmaAlpha</c>) of the
+    /// time to the response head over successful samples only, because a failed request has no
+    /// response latency (a timed-out sample would otherwise contribute the whole timeout).</para>
     /// <para>Thread safety: every mutable field is owned by one lock (<c>_gate</c>);
     /// <see cref="AddSample"/> and <see cref="GetSnapshot"/> both take it, so a snapshot always
-    /// describes the state after one complete sample (quality, EWMA values and count agree).</para>
+    /// describes the state after one complete sample (quality, ratios, latency and count agree).</para>
     /// </summary>
     public sealed class NetworkQualityDetector
     {
@@ -17,16 +26,26 @@ namespace TurboHTTP.Unity.Mobile
         private readonly NetworkQualityThresholds _thresholds;
         private readonly int _promoteAfterConsecutiveWindows;
         private readonly double _ewmaAlpha;
+        // Failing samples the window must hold before a ratio counts against a band: 2 tolerates
+        // one isolated failure; a one-sample window has room for one only.
+        private readonly int _minFailuresToClassify;
 
         private int _count;
         private int _nextIndex;
+        private int _timeoutCount;
+        private int _failureCount;
+        private bool _hasLatency;
         private int _currentQualityCode;
         private int _consecutiveBetter;
         private int _consecutiveWorse;
         private double _ewmaLatencyMs;
-        private double _timeoutRatio;
-        private double _successRatio;
 
+        /// <summary>Creates a detector.</summary>
+        /// <param name="windowSize">Number of most recent samples the timeout and success ratios cover. Must be &gt; 0.</param>
+        /// <param name="promoteAfterConsecutiveWindows">Consecutive samples that must classify better (or worse)
+        /// than the current quality before it is promoted (or demoted one level). Must be &gt; 0.</param>
+        /// <param name="ewmaAlpha">Weight of the newest successful sample in the latency EWMA, in (0, 1].</param>
+        /// <param name="thresholds">Band thresholds; the defaults when <see langword="null"/>.</param>
         public NetworkQualityDetector(
             int windowSize = 64,
             int promoteAfterConsecutiveWindows = 3,
@@ -44,8 +63,8 @@ namespace TurboHTTP.Unity.Mobile
             _thresholds = thresholds ?? new NetworkQualityThresholds();
             _promoteAfterConsecutiveWindows = promoteAfterConsecutiveWindows;
             _ewmaAlpha = ewmaAlpha;
+            _minFailuresToClassify = Math.Min(2, windowSize);
             _currentQualityCode = (int)NetworkQuality.Good;
-            _successRatio = 1d;
         }
 
         /// <summary>Adds one completed-request sample and reclassifies the quality.</summary>
@@ -53,12 +72,35 @@ namespace TurboHTTP.Unity.Mobile
         {
             lock (_gate)
             {
+                if (_count == _samples.Length)
+                {
+                    // The oldest sample leaves the window.
+                    var evicted = _samples[_nextIndex];
+                    if (evicted.WasTimeout)
+                        _timeoutCount--;
+                    if (!evicted.WasSuccess)
+                        _failureCount--;
+                }
+                else
+                {
+                    _count++;
+                }
+
                 _samples[_nextIndex] = sample;
                 _nextIndex = (_nextIndex + 1) % _samples.Length;
-                if (_count < _samples.Length)
-                    _count++;
+                if (sample.WasTimeout)
+                    _timeoutCount++;
+                if (!sample.WasSuccess)
+                    _failureCount++;
 
-                RecomputeMetrics_NoLock();
+                if (sample.WasSuccess)
+                {
+                    _ewmaLatencyMs = _hasLatency
+                        ? (_ewmaAlpha * sample.LatencyMs) + ((1d - _ewmaAlpha) * _ewmaLatencyMs)
+                        : sample.LatencyMs;
+                    _hasLatency = true;
+                }
+
                 UpdateQuality_NoLock();
             }
         }
@@ -87,51 +129,32 @@ namespace TurboHTTP.Unity.Mobile
                 return new NetworkQualitySnapshot(
                     (NetworkQuality)_currentQualityCode,
                     _ewmaLatencyMs,
-                    _timeoutRatio,
-                    _successRatio,
+                    TimeoutRatio_NoLock(),
+                    SuccessRatio_NoLock(),
                     _count);
             }
         }
 
-        private void RecomputeMetrics_NoLock()
+        private double TimeoutRatio_NoLock()
         {
-            if (_count == 0)
-            {
-                _ewmaLatencyMs = 0d;
-                _timeoutRatio = 0d;
-                _successRatio = 1d;
-                return;
-            }
+            return _count == 0 ? 0d : (double)_timeoutCount / _count;
+        }
 
-            double latencyEwma = 0;
-            double timeoutEwma = 0;
-            double successEwma = 0;
-            var oldestIndex = _count == _samples.Length ? _nextIndex : 0;
+        private double SuccessRatio_NoLock()
+        {
+            return _count == 0 ? 1d : (double)(_count - _failureCount) / _count;
+        }
 
-            for (int offset = 0; offset < _count; offset++)
-            {
-                var index = (oldestIndex + offset) % _samples.Length;
-                var sample = _samples[index];
-                var timeoutValue = sample.WasTimeout ? 1d : 0d;
-                var successValue = sample.WasSuccess ? 1d : 0d;
+        // The ratios classification uses: an isolated failure (fewer failing samples than
+        // _minFailuresToClassify) does not count against a band.
+        private double ClassifiedTimeoutRatio_NoLock()
+        {
+            return _timeoutCount < _minFailuresToClassify ? 0d : TimeoutRatio_NoLock();
+        }
 
-                if (offset == 0)
-                {
-                    latencyEwma = sample.LatencyMs;
-                    timeoutEwma = timeoutValue;
-                    successEwma = successValue;
-                }
-                else
-                {
-                    latencyEwma = (_ewmaAlpha * sample.LatencyMs) + ((1d - _ewmaAlpha) * latencyEwma);
-                    timeoutEwma = (_ewmaAlpha * timeoutValue) + ((1d - _ewmaAlpha) * timeoutEwma);
-                    successEwma = (_ewmaAlpha * successValue) + ((1d - _ewmaAlpha) * successEwma);
-                }
-            }
-
-            _ewmaLatencyMs = latencyEwma;
-            _timeoutRatio = timeoutEwma;
-            _successRatio = successEwma;
+        private double ClassifiedSuccessRatio_NoLock()
+        {
+            return _failureCount < _minFailuresToClassify ? 1d : SuccessRatio_NoLock();
         }
 
         private void UpdateQuality_NoLock()
@@ -176,12 +199,15 @@ namespace TurboHTTP.Unity.Mobile
 
         private NetworkQuality Classify_NoLock()
         {
-            if (_count == 0)
-                return NetworkQuality.Good;
+            var timeoutRatio = ClassifiedTimeoutRatio_NoLock();
+            var successRatio = ClassifiedSuccessRatio_NoLock();
+
+            // No successful sample yet (so no latency) and no failure that counts: nothing to
+            // classify from, keep the current quality.
+            if (!_hasLatency && successRatio >= 1d)
+                return (NetworkQuality)_currentQualityCode;
 
             var ewmaLatencyMs = _ewmaLatencyMs;
-            var timeoutRatio = _timeoutRatio;
-            var successRatio = _successRatio;
 
             if (ewmaLatencyMs < _thresholds.ExcellentLatencyMs &&
                 timeoutRatio < _thresholds.ExcellentTimeoutRatio &&
@@ -215,7 +241,7 @@ namespace TurboHTTP.Unity.Mobile
         private bool ShouldDemoteImmediately_NoLock(NetworkQuality computed)
         {
             return computed == NetworkQuality.Poor &&
-                   _timeoutRatio >= _thresholds.FairTimeoutRatio;
+                   ClassifiedTimeoutRatio_NoLock() >= _thresholds.FairTimeoutRatio;
         }
 
         private static NetworkQuality DemoteOneLevel(NetworkQuality current, NetworkQuality computed)

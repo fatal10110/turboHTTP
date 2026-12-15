@@ -55,11 +55,18 @@ string path = await client.DownloadToPersistentDataAsync("https://example.com/pa
 string cached = await client.DownloadToTempCacheAsync("https://example.com/pack.zip", "pack.zip");
 ```
 
-The relative path is validated: it cannot leave `Application.persistentDataPath` or the temp cache. The file is written atomically.
+The relative path is validated: it cannot leave `Application.persistentDataPath` or the temp cache.
+
+How the file is written:
+
+- **Streaming.** The body is streamed to a temporary file next to the destination through a fixed 32 KB buffer. A large asset pack is never held in memory, and `MaxBufferedResponseBodySize` (100 MB by default) does not apply. The temporary file is then promoted to the destination atomically.
+- **Integrity.** Set `ExpectedSha256Hex` in `UnityAtomicWriteOptions` to verify the SHA-256 while streaming. A mismatch throws `UHttpException` with `UHttpErrorType.Unknown`. That is the same base type and error type as `FileDownloader`'s `ChecksumMismatchException`, so catch `UHttpException` to handle both. A custom `IntegrityValidator` receives the whole payload, so the downloaded file is read back into memory to call it. That read is bounded by `MaxBufferedResponseBodySize`; prefer `ExpectedSha256Hex` for large files.
+- **Failures.** On a non-2xx status nothing is written. On a checksum mismatch, a failure or a cancellation, the temporary file is deleted and an existing destination is left untouched. The client's request timeout (`DefaultTimeout` or the per-request timeout) ends when the response headers arrive and does not bound the body stream; pass a `CancellationToken` with a deadline (for example `CancellationTokenSource.CancelAfter`) to bound a long or stalled download.
+- **No resume.** An interrupted download starts over. For resumable downloads of large files use `FileDownloader` from the Files module. It resumes from a `.part` file when the server sends a strong validator.
 
 ### AssetBundles
 
-TurboHTTP does not load AssetBundles. Download the bundle with `DownloadToPersistentDataAsync` (or `FileDownloader`) and load it from disk with `AssetBundle.LoadFromFileAsync`. A dedicated AssetBundle handler is tracked in #122.
+TurboHTTP does not load AssetBundles. Download the bundle with `DownloadToPersistentDataAsync`, which streams to disk (or `FileDownloader` when you need resume) and load it from disk with `AssetBundle.LoadFromFileAsync`. A dedicated AssetBundle handler is tracked in #122.
 
 ## Coroutine integration
 
@@ -104,7 +111,7 @@ host.StopCoroutine(request);
 
 ## Mobile networking
 
-`options.UseAdaptiveNetworking(new AdaptivePolicy { Enable = true, ... })` adds an interceptor that adapts request timeouts from the measured network quality (timeouts only). It touches only requests without an explicit timeout, and the adapted value is clamped to `[MinTimeout, MaxTimeout]` (defaults 2 s and 30 s), so the default `MaxTimeout` can shorten the 45 s mobile default timeout; raise `MaxTimeout` to keep it. `options.UseBackgroundNetworking(new BackgroundNetworkingPolicy { Enable = true })` extends a request's lifetime with the platform background-execution grace period when the app is paused on iOS and Android. A replayable request that expires and fits the bounded in-memory queue (`MaxQueuedRequests`, default 256) is copied into it and fails with `BackgroundRequestQueuedException`; any other request the expiry ended (for example not replayable, queue full, or `QueueOnAppPause` off) fails with a `UHttpException` of type `Cancelled` whose inner exception is the cancellation, so `SendCoroutine` reports it to `onError`; cancelling through your own token still throws `OperationCanceledException`; nothing in the library replays that queue yet (#984), so retry it yourself. Background networking is experimental and needs the `TURBOHTTP_BACKGROUND_NETWORKING` define; see PlatformNotes.
+`options.UseAdaptiveNetworking(new AdaptivePolicy { Enable = true, ... })` adds an interceptor that adapts request timeouts from the measured network quality (timeouts only). It touches only requests without an explicit timeout: their `DefaultTimeout` is multiplied by 0.8 (Excellent), 1 (Good), 1.5 (Fair) or 2 (Poor). The bounds are relative to that timeout: `MinTimeout` (default 2 s) limits how far Excellent shortens it but never lengthens it, and `MaxTimeout` caps how far Fair and Poor lengthen it but never shortens it (default: no fixed cap, so at most twice `DefaultTimeout`). An infinite (`Timeout.InfiniteTimeSpan`) or non-positive timeout is left unchanged. Network quality counts only timeouts and transport failures against the network, as proportions over the last 64 requests with one isolated failure tolerated; a 4xx or 5xx response is a normal response. `options.UseBackgroundNetworking(new BackgroundNetworkingPolicy { Enable = true })` extends a request's lifetime with the platform background-execution grace period when the app is paused on iOS and Android. A replayable request that expires and fits the bounded in-memory queue (`MaxQueuedRequests`, default 256) is copied into it and fails with `BackgroundRequestQueuedException`; any other request the expiry ended (for example not replayable, queue full, or `QueueOnAppPause` off) fails with a `UHttpException` of type `Cancelled` whose inner exception is the cancellation, so `SendCoroutine` reports it to `onError`; cancelling through your own token still throws `OperationCanceledException`; the library does not replay that queue by itself: handle `RequestQueued`, drain it with `TryDequeueReplayable`, call `CompleteReplay` after each replay, and dispose the interceptor (see PlatformNotes, "Replaying queued requests"). Background networking is experimental and needs the `TURBOHTTP_BACKGROUND_NETWORKING` define; see PlatformNotes.
 
 <!-- snippet: with UHttpClientOptions options = new UHttpClientOptions(); -->
 ```csharp

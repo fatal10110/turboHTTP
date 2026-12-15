@@ -41,8 +41,10 @@ namespace TurboHTTP
         /// EditMode code outside play mode get the same defaults. With Enter Play Mode without a
         /// domain reload, static state survives from the previous session: the default HTTP
         /// transport that session created is disposed after the new registration, so its sockets
-        /// and HTTP/2 read loops do not leak. WebSocket transports are created per call and owned by
-        /// their callers, so there is no WebSocket singleton to dispose.
+        /// and HTTP/2 read loops do not leak. A <c>UHttpClient</c> on the shared default transport
+        /// (kept in a static field from that session) resolves the default per request, so it follows
+        /// the new one; a client with its own transport keeps it (#1328). WebSocket transports are
+        /// created per call and owned by their callers, so there is no WebSocket singleton to dispose.
         /// </summary>
         [Preserve]
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
