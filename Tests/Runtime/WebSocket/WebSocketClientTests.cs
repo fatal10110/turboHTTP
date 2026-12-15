@@ -77,6 +77,7 @@ namespace TurboHTTP.Tests.WebSocket
 
                 using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
                 var firstReceiveTask = client.ReceiveAsync(cts.Token).AsTask();
+                // delay-ok: head start for the first receive; no registration event to await yet (#1333)
                 await Task.Delay(10).ConfigureAwait(false);
 
                 AssertAsync.ThrowsAsync<InvalidOperationException>(async () =>
