@@ -40,8 +40,8 @@ namespace TurboHTTP.Tests.Cache
                 Assert.LessOrEqual(
                     middleware.GetVariantCount(HttpMethod.GET, VaryBoundUri),
                     CacheInterceptor.DefaultMaxVariantsPerBaseKey);
-                // Evicted variants leave storage too, not only the index.
-                Assert.LessOrEqual(await storage.GetCountAsync(), CacheInterceptor.DefaultMaxVariantsPerBaseKey);
+                // Evicted variants leave storage too, not only the index. The +1 is the variant record (#470).
+                Assert.LessOrEqual(await storage.GetCountAsync(), CacheInterceptor.DefaultMaxVariantsPerBaseKey + 1);
                 Assert.AreEqual(1, middleware.VariantIndexCount);
                 middleware.Dispose();
             }).GetAwaiter().GetResult();
@@ -66,7 +66,7 @@ namespace TurboHTTP.Tests.Cache
                     "Background cache mutations did not drain.");
 
                 Assert.AreEqual(2, middleware.GetVariantCount(HttpMethod.GET, VaryBoundUri));
-                Assert.AreEqual(2, await storage.GetCountAsync());
+                Assert.AreEqual(3, await storage.GetCountAsync(), "Two variants and their variant record (#470).");
 
                 var newest = await SendVaryBoundRequestAsync(pipeline, "c");
                 Assert.AreEqual("HIT", newest.Headers.Get("X-Cache"));
@@ -102,7 +102,7 @@ namespace TurboHTTP.Tests.Cache
                 }
 
                 Assert.AreEqual(2, middleware.GetVariantCount(HttpMethod.GET, VaryBoundUri));
-                Assert.AreEqual(2, await storage.GetCountAsync());
+                Assert.AreEqual(3, await storage.GetCountAsync(), "Two variants and their variant record (#470).");
 
                 var kept = await SendVaryBoundRequestAsync(pipeline, "v3");
                 Assert.AreEqual("HIT", kept.Headers.Get("X-Cache"));
@@ -115,7 +115,7 @@ namespace TurboHTTP.Tests.Cache
                     () => Task.FromResult(middleware.PendingMutationCount == 0),
                     TimeSpan.FromSeconds(10),
                     "Background cache mutations did not drain.");
-                Assert.AreEqual(2, await storage.GetCountAsync());
+                Assert.AreEqual(3, await storage.GetCountAsync(), "Two variants and their variant record (#470).");
                 middleware.Dispose();
             }).GetAwaiter().GetResult();
         }
@@ -189,8 +189,8 @@ namespace TurboHTTP.Tests.Cache
             }).GetAwaiter().GetResult();
         }
 
-        // Cancels a token right after the Nth SetAsync, and honours cancellation in RemoveAsync
-        // the way a real asynchronous storage would.
+        // Cancels a token right after the Nth SetAsync of a response entry (variant records are not
+        // counted, #470), and honours cancellation in RemoveAsync the way a real asynchronous storage would.
         private sealed class CancelOnSetStorage : ICacheStorage
         {
             private readonly MemoryCacheStorage _inner = new MemoryCacheStorage(maxEntries: 1000);
@@ -220,6 +220,9 @@ namespace TurboHTTP.Tests.Cache
             public async Task SetAsync(string key, CacheEntry entry, CancellationToken cancellationToken = default)
             {
                 await _inner.SetAsync(key, entry, cancellationToken).ConfigureAwait(false);
+                if (CacheInterceptor.IsVariantRecordKey(key))
+                    return;
+
                 int count;
                 lock (_gate)
                 {
