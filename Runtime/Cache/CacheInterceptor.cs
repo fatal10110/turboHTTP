@@ -573,10 +573,17 @@ namespace TurboHTTP.Cache
             }
             finally
             {
-                context?.Stop();
-                context?.Clear();
-                request.Dispose();
-                EndBackgroundRevalidation(baseKey);
+                try
+                {
+                    context?.Stop();
+                    context?.Clear();
+                    request.Dispose();
+                }
+                finally
+                {
+                    // Released even if cleanup throws, or the base key stays blocked and the global count leaks.
+                    EndBackgroundRevalidation(baseKey);
+                }
             }
         }
 
@@ -758,8 +765,9 @@ namespace TurboHTTP.Cache
 
         // A response without explicit freshness (no max-age/s-maxage/Expires). Returns false when it must not be stored.
         // - no-cache with a validator: stored without an expiry; AlwaysValidate makes every use revalidate.
-        // - must-revalidate with a validator: stored even under DoNotCacheWithoutFreshness, with the heuristic or zero
-        //   lifetime below (never a null expiry: must-revalidate alone allows fresh HITs, so null would be a HIT forever).
+        // - must-revalidate with a validator: stored even under DoNotCacheWithoutFreshness, with a zero lifetime (or the
+        //   heuristic one once DoNotCacheWithoutFreshness is off); never a null expiry: must-revalidate alone allows
+        //   fresh HITs, so null would be a HIT forever.
         // - DoNotCacheWithoutFreshness: not stored.
         // - heuristic freshness on: the configured lifetime (RFC 9111 section 4.2.2).
         // - otherwise the freshness lifetime is zero (RFC 9111 section 4.2: no explicit or heuristic lifetime means stale),
@@ -779,7 +787,9 @@ namespace TurboHTTP.Cache
             if (!(hasValidator && (alwaysValidate || noStaleReuse)) && _policy.DoNotCacheWithoutFreshness)
                 return false;
 
-            if (_policy.EnableHeuristicFreshness)
+            // Heuristics apply only once DoNotCacheWithoutFreshness is off (documented on the policy). Under it, a
+            // must-revalidate response stored through the validator bypass gets a zero lifetime below, not a fresh HIT.
+            if (_policy.EnableHeuristicFreshness && !_policy.DoNotCacheWithoutFreshness)
             {
                 expiresAtUtc = AddClamped(nowUtc, _policy.HeuristicFreshnessLifetime);
                 return true;

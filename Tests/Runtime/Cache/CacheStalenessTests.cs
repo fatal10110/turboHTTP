@@ -195,10 +195,15 @@ namespace TurboHTTP.Tests.Cache
             }).GetAwaiter().GetResult();
         }
 
-        [TestCase(false)]
-        [TestCase(true)]
-        public void MustRevalidate_WithoutExplicitFreshness_IsNeverAPermanentHit(bool heuristic)
+        // Heuristics apply only when DoNotCacheWithoutFreshness is off (policy docs); under it (the default) a
+        // must-revalidate response with a validator is stored with a zero lifetime and validated before every use.
+        [TestCase(false, true)]
+        [TestCase(true, true)]
+        [TestCase(false, false)]
+        [TestCase(true, false)]
+        public void MustRevalidate_WithoutExplicitFreshness_IsNeverAPermanentHit(bool heuristic, bool doNotCacheWithoutFreshness)
         {
+            var heuristicHit = heuristic && !doNotCacheWithoutFreshness;
             Task.Run(async () =>
             {
                 var clock = new ManualClock();
@@ -207,6 +212,7 @@ namespace TurboHTTP.Tests.Cache
                 {
                     Storage = storage,
                     EnableHeuristicFreshness = heuristic,
+                    DoNotCacheWithoutFreshness = doNotCacheWithoutFreshness,
                     HeuristicFreshnessLifetime = TimeSpan.FromMinutes(5),
                 };
                 var cache = new CacheInterceptor(policy) { UtcNowProvider = clock.Read };
@@ -224,7 +230,7 @@ namespace TurboHTTP.Tests.Cache
 
                 clock.Advance(TimeSpan.FromMinutes(1));
                 var second = await GetAsync(pipeline, uri);
-                if (heuristic)
+                if (heuristicHit)
                 {
                     Assert.AreEqual("HIT", second.Cache, "Heuristically fresh must-revalidate responses are reusable.");
                     Assert.AreEqual(1, origin.Calls);
@@ -239,7 +245,7 @@ namespace TurboHTTP.Tests.Cache
                 clock.Advance(TimeSpan.FromMinutes(10));
                 var later = await GetAsync(pipeline, uri);
                 Assert.AreNotEqual("HIT", later.Cache);
-                Assert.AreEqual(heuristic ? 2 : 3, origin.Calls, "A stale must-revalidate response must be validated.");
+                Assert.AreEqual(heuristicHit ? 2 : 3, origin.Calls, "A stale must-revalidate response must be validated.");
                 cache.Dispose();
             }).GetAwaiter().GetResult();
         }
