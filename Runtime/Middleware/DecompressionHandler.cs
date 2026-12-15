@@ -292,22 +292,19 @@ namespace TurboHTTP.Middleware
 
         private sealed class DecompressionBodySource : IResponseBodySource
         {
-            private const int ReadAheadBufferBytes = 8 * 1024;
-            private const int DrainBufferBytes = 16 * 1024;
-            private static readonly TimeSpan DisposeDrainTimeout = TimeSpan.FromSeconds(2);
+            private const int DecodeToEndBufferBytes = 16 * 1024;
 
             private readonly IResponseBodySource _inner;
             private readonly long _maxDecompressedBodySizeBytes;
             private readonly BodySourceStream _compressedStream;
-            private readonly BufferedStream _readAheadStream;
             private readonly Stream _decompressionStream;
             private readonly DecompressionBudget _budget;
 
-            // Lifecycle (#779): Open -> Draining (DisposeAsync) -> Closed, or Open/Draining -> Closed (Abort). Whoever
-            // moves it to Closed ends the inner source, so it is aborted or disposed exactly once, and Abort still
-            // reaches it while DisposeAsync drains.
+            // Lifecycle (#779, #777): Open -> Disposing (DisposeAsync) -> Closed, or Open/Disposing -> Closed (Abort).
+            // DisposeAsync hands the inner source its own DisposeAsync (which may drain the connection under the
+            // transport's bound); an Abort while that runs still reaches the inner source, once.
             private const int LifecycleOpen = 0;
-            private const int LifecycleDraining = 1;
+            private const int LifecycleDisposing = 1;
             private const int LifecycleClosed = 2;
 
             private long _bytesRead;
@@ -334,9 +331,10 @@ namespace TurboHTTP.Middleware
                 }
 
                 _maxDecompressedBodySizeBytes = maxDecompressedBodySizeBytes;
+                // No read-ahead stream in between: the wire layer buffers its own input, and every read reaches the
+                // inner source through BodySourceStream.ReadAsync (#788).
                 _compressedStream = new BodySourceStream(inner, budget);
-                _readAheadStream = new BufferedStream(_compressedStream, ReadAheadBufferBytes);
-                _decompressionStream = CreateDecompressionStream(_readAheadStream, compressionChain, budget);
+                _decompressionStream = CreateDecompressionStream(_compressedStream, compressionChain, budget);
             }
 
             public long? Length
@@ -419,6 +417,11 @@ namespace TurboHTTP.Middleware
                 }
             }
 
+            /// <summary>
+            /// Discards the rest of the body without decoding it (#777): the decoded bytes would be thrown away, so
+            /// the inner source drains its own framing (and decides about connection reuse) instead of the decoder
+            /// inflating the remainder. The skipped part is not validated, like an early dispose.
+            /// </summary>
             public async ValueTask DrainAsync(CancellationToken ct)
             {
                 ThrowIfDisposed();
@@ -427,17 +430,8 @@ namespace TurboHTTP.Middleware
                 if (Volatile.Read(ref _completed) != 0)
                     return;
 
-                var buffer = ByteArrayPool.Rent(DrainBufferBytes);
-                try
-                {
-                    while (await ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false) != 0)
-                    {
-                    }
-                }
-                finally
-                {
-                    ByteArrayPool.Return(buffer);
-                }
+                await _inner.DrainAsync(ct).ConfigureAwait(false);
+                Volatile.Write(ref _completed, 1);
             }
 
             public void Abort()
@@ -451,75 +445,76 @@ namespace TurboHTTP.Middleware
                     return;
                 }
 
-                // While DisposeAsync drains, Abort still tears the inner source down (#779): that ends the pending drain
-                // read at once instead of after the drain bound. DisposeAsync owns the decoder streams and disposes them
-                // once the drain has unwound.
-                if (previous == LifecycleDraining &&
-                    Interlocked.CompareExchange(ref _lifecycle, LifecycleClosed, LifecycleDraining) == LifecycleDraining)
+                // While DisposeAsync waits on the inner source's own dispose (which may drain the connection), Abort
+                // still tears the inner source down (#779). DisposeAsync already released the decoder streams.
+                if (previous == LifecycleDisposing &&
+                    Interlocked.CompareExchange(ref _lifecycle, LifecycleClosed, LifecycleDisposing) == LifecycleDisposing)
                 {
                     _inner.Abort();
                 }
             }
 
+            /// <summary>
+            /// Trailers end the message, so a body not read to its end is decoded to the end first: its CRC32/ISIZE
+            /// or Adler-32 trailer is checked and a truncated or corrupt body fails here instead of yielding the
+            /// trailers of a body that did not decode (#777 keeps decode-to-end only on this path).
+            /// </summary>
             public async ValueTask<HttpHeaders> GetTrailersAsync(CancellationToken ct)
             {
                 ThrowIfDisposed();
                 ct.ThrowIfCancellationRequested();
 
                 if (Volatile.Read(ref _completed) == 0)
-                    await DrainAsync(ct).ConfigureAwait(false);
+                    await DecodeToEndAsync(ct).ConfigureAwait(false);
 
                 return await _inner.GetTrailersAsync(ct).ConfigureAwait(false);
             }
 
+            /// <summary>
+            /// Releases the decoder and delegates to the inner source's <see cref="IResponseBodySource.DisposeAsync"/>
+            /// (#777): the transport decides between a bounded drain for reuse and closing the connection (RFC 9112
+            /// section 9.3), and nothing is inflated after the consumer stopped reading.
+            /// </summary>
             public async ValueTask DisposeAsync()
             {
-                if (Interlocked.CompareExchange(ref _lifecycle, LifecycleDraining, LifecycleOpen) != LifecycleOpen)
+                if (Interlocked.CompareExchange(ref _lifecycle, LifecycleDisposing, LifecycleOpen) != LifecycleOpen)
                     return;
 
-                var drained = false;
-                CancellationTokenSource drainTimeoutCts = null;
-                try
-                {
-                    if (Volatile.Read(ref _completed) == 0)
-                    {
-                        drainTimeoutCts = new CancellationTokenSource(DisposeDrainTimeout);
-                        await DrainAsync(drainTimeoutCts.Token).ConfigureAwait(false);
-                    }
+                Interlocked.Exchange(ref _disposed, 1);
+                DisposeStreams();
 
-                    drained = true;
-                }
-                catch
-                {
-                    // Handled below: a drain that cannot complete cleanly aborts the inner source.
-                }
-                finally
-                {
-                    drainTimeoutCts?.Dispose();
-                    Interlocked.Exchange(ref _disposed, 1);
-                    DisposeStreams();
-                }
-
-                // An Abort during the drain (from a caller, or from a failed drain read) already ended the inner source.
-                if (Interlocked.CompareExchange(ref _lifecycle, LifecycleClosed, LifecycleDraining) != LifecycleDraining)
-                    return;
-
-                if (!drained)
-                {
-                    // Abort is the terminal transport-side release primitive for failed drain paths.
-                    // The response-body source contract requires Abort() to tear down remaining
-                    // transport state when DisposeAsync cannot complete a clean drain.
-                    _inner.Abort();
-                    return;
-                }
-
+                var disposed = false;
                 try
                 {
                     await _inner.DisposeAsync().ConfigureAwait(false);
+                    disposed = true;
                 }
                 catch
                 {
+                    // Handled below: a dispose that cannot complete aborts the inner source.
+                }
+
+                // An Abort while the inner source disposed already ended it.
+                if (Interlocked.CompareExchange(ref _lifecycle, LifecycleClosed, LifecycleDisposing) != LifecycleDisposing)
+                    return;
+
+                // Abort is the terminal transport-side release primitive when DisposeAsync could not complete.
+                if (!disposed)
                     _inner.Abort();
+            }
+
+            private async ValueTask DecodeToEndAsync(CancellationToken ct)
+            {
+                var buffer = ByteArrayPool.Rent(DecodeToEndBufferBytes);
+                try
+                {
+                    while (await ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false) != 0)
+                    {
+                    }
+                }
+                finally
+                {
+                    ByteArrayPool.Return(buffer);
                 }
             }
 
@@ -549,15 +544,9 @@ namespace TurboHTTP.Middleware
                 Memory<byte> destination,
                 CancellationToken ct)
             {
-                if (SynchronizationContext.Current == null)
-                    return _decompressionStream.ReadAsync(destination, ct);
-
-                // Unity's compression streams may route ReadAsync through the synchronous
-                // Stream.Read path on some runtimes. Offload that path so async callers on a
-                // pumping thread do not block while the inner body source waits on network I/O.
-                return new ValueTask<int>(Task.Run(
-                    async () => await _decompressionStream.ReadAsync(destination, ct).ConfigureAwait(false),
-                    ct));
+                // The decoder awaits the inner source and runs the platform inflater only over buffered input
+                // (#788, #791), so no thread waits on the network and no offload is needed on a pumping thread.
+                return _decompressionStream.ReadAsync(destination, ct);
             }
 
             private void DisposeStreams()
@@ -573,15 +562,6 @@ namespace TurboHTTP.Middleware
                 catch (Exception ex)
                 {
                     TurboDiagnostics.Log("[TurboHTTP][Decompression] Decompression stream dispose failed", ex);
-                }
-
-                try
-                {
-                    _readAheadStream.Dispose();
-                }
-                catch (Exception ex)
-                {
-                    TurboDiagnostics.Log("[TurboHTTP][Decompression] Read-ahead stream dispose failed", ex);
                 }
 
                 try
@@ -636,53 +616,16 @@ namespace TurboHTTP.Middleware
                     return Task.CompletedTask;
                 }
 
+                // Asynchronous only (#788): the decoder awaits ReadAsync and never reads this stream synchronously, so
+                // there is no synchronous bridge that could park a thread on a pending network read.
                 public override int Read(byte[] buffer, int offset, int count)
                 {
-                    ValidateReadArguments(buffer, offset, count);
-                    ThrowIfDisposed();
-                    System.Diagnostics.Debug.Assert(
-                        SynchronizationContext.Current == null,
-                        "BodySourceStream.Read should not block a pumping SynchronizationContext.");
-                    // GZipStream/DeflateStream still call the synchronous Stream.Read path internally
-                    // on some runtimes. DecompressionBodySource.ReadAsync offloads those calls when it
-                    // detects a SynchronizationContext, so this sync bridge only blocks worker-thread
-                    // consumers or explicit synchronous callers. The wait observes the token of the read in
-                    // progress (#774).
-                    return _inner.ReadAsync(
-                            new Memory<byte>(buffer, offset, count),
-                            _budget.CancellationToken)
-                        .GetAwaiter()
-                        .GetResult();
+                    throw new NotSupportedException("The compressed body is read asynchronously only.");
                 }
 
                 public override int Read(Span<byte> buffer)
                 {
-                    ThrowIfDisposed();
-                    if (buffer.IsEmpty)
-                        return 0;
-
-                    System.Diagnostics.Debug.Assert(
-                        SynchronizationContext.Current == null,
-                        "BodySourceStream.Read should not block a pumping SynchronizationContext.");
-                    // Same invariant as Read(byte[],...): async callers with a SynchronizationContext
-                    // are offloaded before they reach this synchronous bridge.
-                    var rented = ByteArrayPool.Rent(buffer.Length);
-                    try
-                    {
-                        var read = _inner.ReadAsync(
-                                rented.AsMemory(0, buffer.Length),
-                                _budget.CancellationToken)
-                            .GetAwaiter()
-                            .GetResult();
-                        if (read > 0)
-                            rented.AsSpan(0, read).CopyTo(buffer);
-
-                        return read;
-                    }
-                    finally
-                    {
-                        ByteArrayPool.Return(rented);
-                    }
+                    throw new NotSupportedException("The compressed body is read asynchronously only.");
                 }
 
                 public override Task<int> ReadAsync(

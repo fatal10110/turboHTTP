@@ -40,6 +40,15 @@ namespace TurboHTTP.Middleware
     /// re-checks <see cref="_disposed"/>, and an inflater created after a racing dispose is disposed at once.
     /// <see cref="_in"/> is a plain array (not pooled), so a dispose racing a read never returns a buffer in use.
     /// </para>
+    /// <para>
+    /// Input feeding (#788, #791): the inflater never reads the source. Its feeder (<see cref="InflaterInput"/>)
+    /// hands out bytes already in <see cref="_in"/> and returns 0 when none are buffered; the layer's own read then
+    /// refills <see cref="_in"/> (awaiting the source on the async path) and runs the inflater again. Unity's class
+    /// library inflater loops natively until its output buffer is full or the feeder returns 0, so a feeder that
+    /// read the source would hold every read until the destination filled and park a thread in a synchronous wait
+    /// for each pending network read. The inflater only runs over buffered input, so its synchronous
+    /// <see cref="Stream.Read(Span{byte})"/> is CPU work on both paths.
+    /// </para>
     /// </remarks>
     internal sealed class InflateLayerStream : Stream
     {
@@ -68,6 +77,8 @@ namespace TurboHTTP.Middleware
         private const int StateValidated = 1;
         private const int StateFailed = 2;
 
+        private const int NeedsInput = -1;
+
         private static readonly uint[] Crc32Table = BuildCrc32Table();
 
         private readonly Stream _source;
@@ -92,6 +103,9 @@ namespace TurboHTTP.Middleware
 
         private DeflateStream _inflater;
         private bool _inflaterStarved;
+
+        // Set by the feeder when the inflater asked for input while _in was empty and the source has more.
+        private bool _inflaterNeedsInput;
 
         // Trailer search window: [_windowStart, _handEnd] in _in, the candidate positions of the member end.
         private int _windowStart;
@@ -192,14 +206,17 @@ namespace TurboHTTP.Middleware
                     ThrowIfDisposed();
                     if (_phase == Phase.Body)
                     {
-                        var read = CurrentInflater().Read(buffer);
+                        var read = InflateBuffered(buffer);
                         if (read > 0)
-                        {
-                            Observe(buffer.Slice(0, read));
                             return read;
+
+                        if (read == NeedsInput)
+                        {
+                            BeforeSourceRead(CancellationToken.None);
+                            var fillStart = PrepareInflaterFill();
+                            FillFromSource(_source.Read(_in, fillStart, _in.Length - fillStart));
                         }
 
-                        EndBody();
                         continue;
                     }
 
@@ -243,14 +260,20 @@ namespace TurboHTTP.Middleware
                     ThrowIfDisposed();
                     if (_phase == Phase.Body)
                     {
-                        var read = await CurrentInflater().ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+                        var read = InflateBuffered(buffer.Span);
                         if (read > 0)
-                        {
-                            Observe(buffer.Span.Slice(0, read));
                             return read;
+
+                        if (read == NeedsInput)
+                        {
+                            // The only wait of the body phase: the network read is awaited, never blocked on (#788).
+                            BeforeSourceRead(cancellationToken);
+                            var fillStart = PrepareInflaterFill();
+                            FillFromSource(
+                                await _source.ReadAsync(_in.AsMemory(fillStart, _in.Length - fillStart), cancellationToken)
+                                    .ConfigureAwait(false));
                         }
 
-                        EndBody();
                         continue;
                     }
 
@@ -293,9 +316,9 @@ namespace TurboHTTP.Middleware
 
         /// <summary>
         /// Checkpoint before every source read (#774). A body that decodes to nothing (empty stored blocks, empty
-        /// gzip members, an inner layer's zero output) loops through source reads inside the platform inflater
-        /// without returning to the caller, so disposal and cancellation are observed here, including on the
-        /// synchronous path, which takes the token of the read in progress from the budget.
+        /// gzip members, an inner layer's zero output) loops through source reads without returning to the
+        /// caller, so disposal and cancellation are observed here, including on the synchronous path, which takes
+        /// the token of the read in progress from the budget.
         /// </summary>
         private void BeforeSourceRead(CancellationToken cancellationToken)
         {
@@ -307,6 +330,28 @@ namespace TurboHTTP.Middleware
         private DeflateStream CurrentInflater()
         {
             return Volatile.Read(ref _inflater) ?? throw new ObjectDisposedException(nameof(InflateLayerStream));
+        }
+
+        /// <summary>
+        /// Runs the inflater over the buffered input only (the feeder never reads the source). Returns the decoded
+        /// byte count, 0 once the DEFLATE data ended (the phase moved on), or <see cref="NeedsInput"/> when the
+        /// inflater consumed every buffered byte before producing output and the source has more.
+        /// </summary>
+        private int InflateBuffered(Span<byte> buffer)
+        {
+            _inflaterNeedsInput = false;
+            var read = CurrentInflater().Read(buffer);
+            if (read > 0)
+            {
+                Observe(buffer.Slice(0, read));
+                return read;
+            }
+
+            if (_inflaterNeedsInput)
+                return NeedsInput;
+
+            EndBody();
+            return 0;
         }
 
         /// <summary>
@@ -632,7 +677,7 @@ namespace TurboHTTP.Middleware
             _handEnd = Math.Max(0, _handEnd - keepFrom);
         }
 
-        // Inflater input: hands out buffered bytes in chunks of at most MaxHandBytes and refills _in from the
+        // Inflater input: hands out buffered bytes in chunks of at most MaxHandBytes; the layer refills _in from the
         // source only when everything handed so far was pulled, keeping the last HistoryBytes for the trailer.
         private int HandToInflater(Span<byte> destination)
         {
@@ -655,52 +700,18 @@ namespace TurboHTTP.Middleware
 
             if (_inPos == _inEnd)
             {
-                if (!_sourceEnded)
-                {
-                    BeforeSourceRead(CancellationToken.None);
-                    var start = PrepareInflaterFill();
-                    FillFromSource(_source.Read(_in, start, _in.Length - start));
-                }
-
-                if (_inPos == _inEnd)
-                {
+                // Nothing buffered: report it instead of reading the source here (#788, #791). The inflater returns
+                // what it decoded so far; the layer's read refills _in and runs it again. After the source ended,
+                // an inflater still asking for input marks the body as truncated.
+                if (_sourceEnded)
                     _inflaterStarved = true;
-                    return 0;
-                }
-            }
+                else
+                    _inflaterNeedsInput = true;
 
-            return HandToInflater(destination);
-        }
-
-        private ValueTask<int> ReadForInflaterAsync(Memory<byte> destination, CancellationToken cancellationToken)
-        {
-            if (destination.IsEmpty)
-                return new ValueTask<int>(0);
-
-            if (_inPos < _inEnd)
-                return new ValueTask<int>(HandToInflater(destination.Span));
-
-            return RefillForInflaterAsync(destination, cancellationToken);
-        }
-
-        private async ValueTask<int> RefillForInflaterAsync(Memory<byte> destination, CancellationToken cancellationToken)
-        {
-            if (!_sourceEnded)
-            {
-                BeforeSourceRead(cancellationToken);
-                var start = PrepareInflaterFill();
-                FillFromSource(
-                    await _source.ReadAsync(_in.AsMemory(start, _in.Length - start), cancellationToken)
-                        .ConfigureAwait(false));
-            }
-
-            if (_inPos == _inEnd)
-            {
-                _inflaterStarved = true;
                 return 0;
             }
 
-            return HandToInflater(destination.Span);
+            return HandToInflater(destination);
         }
 
         private void Observe(ReadOnlySpan<byte> decoded)
@@ -834,14 +845,17 @@ namespace TurboHTTP.Middleware
                 return _owner.ReadForInflater(buffer);
             }
 
+            // The feeder never waits, so the async overloads complete synchronously (no thread pool hop).
             public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
             {
-                return _owner.ReadForInflaterAsync(new Memory<byte>(buffer, offset, count), cancellationToken).AsTask();
+                cancellationToken.ThrowIfCancellationRequested();
+                return Task.FromResult(_owner.ReadForInflater(new Span<byte>(buffer, offset, count)));
             }
 
             public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
             {
-                return _owner.ReadForInflaterAsync(buffer, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                return new ValueTask<int>(_owner.ReadForInflater(buffer.Span));
             }
 
             public override void Flush()
