@@ -22,8 +22,11 @@ namespace TurboHTTP.Core
         // BaseUrl parsed once, on the first relative URL (#563). _options is an immutable snapshot, so racing
         // first calls parse the same value; the reference is published through Volatile (ARM64).
         private Uri _baseUri;
+        // The pipeline terminal. For a client on the shared default it is a SharedDefaultTransport that
+        // resolves HttpTransportFactory.Default on every dispatch (#1328); otherwise the client's own transport.
         private readonly IHttpTransport _transport;
         private readonly bool _ownsTransport;
+        private readonly bool _usesSharedDefault;
         // Snapshot of UHttpClientOptions.DisposeInterceptors (#63): configured interceptors are
         // disposed by the client only when the caller handed their ownership to it.
         private readonly bool _ownsInterceptors;
@@ -52,7 +55,38 @@ namespace TurboHTTP.Core
         /// <summary>
         /// The transport instance used by this client.
         /// </summary>
-        public IHttpTransport Transport => _transport;
+        /// <remarks>
+        /// A client that has neither <see cref="UHttpClientOptions.Transport"/> nor transport-shaping
+        /// options uses the shared default: each request is sent through the current
+        /// <see cref="HttpTransportFactory.Default"/>, and this property returns that current instance. So a
+        /// client kept across Unity Play sessions with domain reload disabled follows the transport the new
+        /// session registered instead of keeping the disposed one; like that property, it throws
+        /// <see cref="InvalidOperationException"/> when no default transport is registered. Other clients
+        /// return the transport they were created with.
+        /// </remarks>
+        public IHttpTransport Transport => _usesSharedDefault ? HttpTransportFactory.Default : _transport;
+
+        /// <summary>
+        /// Pipeline terminal of a client on the shared default transport: it reads
+        /// <see cref="HttpTransportFactory.Default"/> on every dispatch, so the client follows a default the
+        /// startup bootstrap replaced (Enter Play Mode without a domain reload, #1328). It never disposes the
+        /// shared default; the factory and the bootstrap own it.
+        /// </summary>
+        private sealed class SharedDefaultTransport : IHttpTransport
+        {
+            public Task DispatchAsync(
+                UHttpRequest request,
+                IHttpHandler handler,
+                RequestContext context,
+                CancellationToken cancellationToken = default)
+            {
+                return HttpTransportFactory.Default.DispatchAsync(request, handler, context, cancellationToken);
+            }
+
+            public void Dispose()
+            {
+            }
+        }
 
         private sealed class PluginRegistration
         {
@@ -140,8 +174,12 @@ namespace TurboHTTP.Core
             }
             else
             {
-                _transport = HttpTransportFactory.Default;
+                // Read once so a build without a registered transport still fails here; requests then
+                // resolve the current default per dispatch (#1328).
+                _ = HttpTransportFactory.Default;
+                _transport = new SharedDefaultTransport();
                 _ownsTransport = false;
+                _usesSharedDefault = true;
             }
 
             _pipeline = new InterceptorPipeline(_baseInterceptors, _transport).Pipeline;
