@@ -1,0 +1,132 @@
+using System.Threading;
+using System.Threading.Tasks;
+using TurboHTTP.Core;
+using TurboHTTP.Transport.Proxy;
+using TurboHTTP.Transport.Tcp;
+
+namespace TurboHTTP.Transport.Http1
+{
+    /// <summary>
+    /// Where the one stale-connection retry of an HTTP/1.1 request gets its new connection (#830):
+    /// a newly connected socket to the origin, or a new proxy connection (with a new CONNECT tunnel
+    /// when <see cref="EstablishTunnel"/>), never the next idle one. It is the acquire-fresh-lease
+    /// strategy of the single stale retry (<see cref="AcquireFreshLeaseAsync"/>, #826) as a value, not
+    /// a delegate, so the request path allocates nothing for a retry it rarely takes.
+    /// </summary>
+    internal readonly struct Http11RetryRoute
+    {
+        private Http11RetryRoute(
+            bool viaProxy,
+            string host,
+            int port,
+            bool secure,
+            string proxyHost,
+            int proxyPort,
+            string poolKeyOverride,
+            bool establishTunnel,
+            ProxySettings proxy)
+        {
+            ViaProxyConnection = viaProxy;
+            Host = host;
+            Port = port;
+            Secure = secure;
+            ProxyHost = proxyHost;
+            ProxyPort = proxyPort;
+            PoolKeyOverride = poolKeyOverride;
+            EstablishTunnel = establishTunnel;
+            Proxy = proxy;
+        }
+
+        /// <summary>True through a forward proxy or CONNECT tunnel; false for a direct connection.</summary>
+        public bool ViaProxyConnection { get; }
+
+        /// <summary>The origin (direct) or the tunnel target (null for a forward proxy).</summary>
+        public string Host { get; }
+        public int Port { get; }
+        public bool Secure { get; }
+        public string ProxyHost { get; }
+        public int ProxyPort { get; }
+        public string PoolKeyOverride { get; }
+        public bool EstablishTunnel { get; }
+        public ProxySettings Proxy { get; }
+
+        public static Http11RetryRoute Direct(string host, int port, bool secure) =>
+            new Http11RetryRoute(false, host, port, secure, null, 0, null, false, null);
+
+        public static Http11RetryRoute ViaProxy(
+            string proxyHost,
+            int proxyPort,
+            string poolKeyOverride,
+            bool establishTunnel,
+            string targetHost,
+            int targetPort,
+            ProxySettings proxy) =>
+            new Http11RetryRoute(
+                true,
+                targetHost,
+                targetPort,
+                secure: false,
+                proxyHost,
+                proxyPort,
+                poolKeyOverride,
+                establishTunnel,
+                proxy);
+
+        /// <summary>
+        /// A proxy connection ready for the request on this route (<see cref="ViaProxyConnection"/>
+        /// only): the forward-proxy connection, or one with a CONNECT tunnel to <see cref="Host"/>.
+        /// <paramref name="skipIdle"/> opens a new proxy connection (the stale retry, #831).
+        /// </summary>
+        public Task<ConnectionLease> AcquirePreparedProxyLeaseAsync(
+            ProxyConnector proxyConnector,
+            bool skipIdle,
+            RequestContext context,
+            CancellationToken ct)
+        {
+            return proxyConnector.AcquirePreparedLeaseAsync(
+                ProxyHost,
+                ProxyPort,
+                PoolKeyOverride,
+                EstablishTunnel,
+                Host,
+                Port,
+                Proxy,
+                context,
+                ct,
+                skipIdle);
+        }
+
+        /// <summary>
+        /// The new connection of the stale retry: a newly connected socket, not the next idle one, to
+        /// the origin or to the proxy (with a new tunnel), because a NAT drop kills every idle
+        /// connection to the host or proxy at once (#47, #831). The lease is the caller's.
+        /// </summary>
+        public ValueTask<ConnectionLease> AcquireFreshLeaseAsync(
+            TcpConnectionPool pool,
+            ProxyConnector proxyConnector,
+            RequestContext context,
+            CancellationToken ct)
+        {
+            if (ViaProxyConnection)
+            {
+                return new ValueTask<ConnectionLease>(
+                    AcquirePreparedProxyLeaseAsync(proxyConnector, skipIdle: true, context, ct));
+            }
+
+            return pool.GetNewConnectionAsync(Host, Port, Secure, ct);
+        }
+
+        /// <summary>
+        /// True when <paramref name="lease"/>, acquired on this route, negotiated HTTP/2 and goes to
+        /// the HTTP/2 hand-off instead of the HTTP/1.1 exchange: a direct connection through ALPN, a
+        /// CONNECT tunnel only when HTTP/2 through tunnels is enabled (#103); never a forward proxy.
+        /// </summary>
+        public bool NegotiatedHttp2(ConnectionLease lease, ProxyConnector proxyConnector)
+        {
+            if (!ViaProxyConnection)
+                return lease.Connection.NegotiatedAlpnProtocol == "h2";
+
+            return EstablishTunnel && proxyConnector.IsHttp2Tunnel(lease);
+        }
+    }
+}
