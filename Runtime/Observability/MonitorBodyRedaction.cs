@@ -399,7 +399,7 @@ namespace TurboHTTP.Observability
             {
                 _text = text;
                 // A UTF-8 byte order mark is not part of the JSON text (RFC 8259 section 8.1).
-                _index = text.Length > 0 && text[0] == '﻿' ? 1 : 0;
+                _index = text.Length > 0 && text[0] == '\uFEFF' ? 1 : 0;
             }
 
             public List<ValueSpan> RedactedSpans { get; } = new List<ValueSpan>();

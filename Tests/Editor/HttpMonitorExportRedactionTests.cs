@@ -90,6 +90,57 @@ namespace TurboHTTP.Tests.Editor
             StringAssert.Contains("token_type", json);
         }
 
+        [TestCase("username=alice&password=%5BREDACTED%5D", "application/x-www-form-urlencoded", true)]
+        [TestCase("{\"user\":\"alice\",\"password\":\"[REDACTED]\"}", "application/json", true)]
+        [TestCase("[REDACTED]", "application/json", true)]
+        [TestCase("username=alice&password=hunter2", "application/x-www-form-urlencoded", false)]
+        public void Replay_BodyRedactedCapture_WarnsCapturedWithRedaction(
+            string capturedBody,
+            string contentType,
+            bool expectWarning)
+        {
+            // #1058: a login POST with no credential header or URL secret; only the body carries the
+            // placeholder, so the replay warning must come from the body.
+            var body = Encoding.UTF8.GetBytes(capturedBody);
+            var evt = new HttpMonitorEvent(
+                id: "login-replay",
+                timestamp: new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc),
+                method: "POST",
+                url: "https://auth.example.test/login",
+                requestHeaders: new Dictionary<string, string> { { "Content-Type", contentType } },
+                requestBody: body,
+                requestBodyCaptureNote: string.Empty,
+                originalRequestBodySize: body.Length,
+                isRequestBodyTruncated: false,
+                isRequestBodyBinary: false,
+                statusCode: 200,
+                statusText: "OK",
+                responseHeaders: new Dictionary<string, string>(),
+                responseBody: ReadOnlyMemory<byte>.Empty,
+                originalResponseBodySize: 0,
+                isResponseBodyTruncated: false,
+                isResponseBodyBinary: false,
+                elapsedTime: TimeSpan.FromMilliseconds(5),
+                timeline: new List<HttpMonitorTimelineEvent>(),
+                error: string.Empty,
+                errorType: null,
+                failureKind: HttpMonitorFailureKind.None);
+
+            var success = HttpMonitorWindow.TryBuildReplayRequest(evt, out var request, out var warning, out var error);
+
+            Assert.IsTrue(success, error);
+            Assert.IsNotNull(request);
+            if (expectWarning)
+            {
+                StringAssert.Contains("captured with redaction", warning);
+                StringAssert.Contains("request body", warning);
+            }
+            else
+            {
+                Assert.That(warning, Does.Not.Contain("captured with redaction"));
+            }
+        }
+
         [Test]
         public void ExportPolicy_KeepsCustomHeadersAndAlwaysAddsDefaults()
         {
