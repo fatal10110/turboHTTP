@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
 using TurboHTTP.Core.Internal;
+using TurboHTTP.Transport.Internal;
 
 namespace TurboHTTP.Transport.Http2
 {
@@ -692,15 +693,19 @@ namespace TurboHTTP.Transport.Http2
                     else if (!name.StartsWith(":", StringComparison.Ordinal))
                     {
                         sawRegularField = true;
-                        // RFC 9113 Section 8.2.1 / 8.2.2: malformed fields are a stream error.
-                        var malformed = GetMalformedResponseFieldReason(name, value);
-                        if (malformed != null)
+                        // RFC 9113 Section 8.2.1 / 8.2.2: malformed fields are a stream error; a
+                        // well-formed prohibited trailer is dropped (RFC 9110 Section 6.5.1).
+                        var verdict = ResponseFieldValidator.Validate(name, value, ResponseFieldProtocol.Http2,
+                            isTrailingHeaders ? ResponseFieldSection.Trailer : ResponseFieldSection.Header,
+                            out var malformed);
+                        if (verdict == ResponseFieldVerdict.Reject)
                         {
                             RejectMalformedResponse(stream, malformed);
                             return;
                         }
 
-                        responseHeaders.Add(name, value);
+                        if (verdict == ResponseFieldVerdict.Accept)
+                            responseHeaders.Add(name, value);
                     }
                     else if (isTrailingHeaders)
                     {
@@ -800,57 +805,16 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// RFC 9113 Section 8.2.1 and 8.2.2 checks for a decoded regular response field (headers or
-        /// trailers). Returns null when the field is valid, else a reason that never echoes the value.
+        /// The HTTP/2 header-section verdict of <see cref="ResponseFieldValidator"/> for a decoded
+        /// regular response field. Returns null when the field is valid, else a reason that never
+        /// echoes the value.
         /// </summary>
         internal static string GetMalformedResponseFieldReason(string name, string value)
         {
-            if (string.IsNullOrEmpty(name))
-                return "empty field name";
-
-            for (int i = 0; i < name.Length; i++)
-            {
-                char c = name[i];
-                if (c >= 'A' && c <= 'Z')
-                    return "uppercase character in field name";
-                if (c <= 0x20 || c >= 0x7F)
-                    return "invalid character in field name";
-            }
-
-            if (IsConnectionSpecificField(name))
-                return "connection-specific field '" + name + "'";
-
-            if (value != null && value.Length > 0)
-            {
-                for (int i = 0; i < value.Length; i++)
-                {
-                    char c = value[i];
-                    if (c == '\0' || c == '\r' || c == '\n')
-                        return "invalid character in value of field '" + name + "'";
-                }
-
-                char first = value[0];
-                char last = value[value.Length - 1];
-                if (first == ' ' || first == '\t' || last == ' ' || last == '\t')
-                    return "leading or trailing whitespace in value of field '" + name + "'";
-            }
-
-            return null;
-        }
-
-        private static bool IsConnectionSpecificField(string name)
-        {
-            switch (name)
-            {
-                case "connection":
-                case "keep-alive":
-                case "proxy-connection":
-                case "transfer-encoding":
-                case "upgrade":
-                    return true;
-                default:
-                    return false;
-            }
+            return ResponseFieldValidator.Validate(name, value, ResponseFieldProtocol.Http2,
+                ResponseFieldSection.Header, out var reason) == ResponseFieldVerdict.Reject
+                ? reason
+                : null;
         }
 
         private static long? GetContentLength(HttpHeaders headers)
