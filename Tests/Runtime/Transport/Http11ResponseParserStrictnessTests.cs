@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Transport.Http1;
+using TurboHTTP.Transport.Internal;
 using TurboHTTP.Transport.Tcp;
 
 namespace TurboHTTP.Tests.Transport
@@ -64,9 +65,10 @@ namespace TurboHTTP.Tests.Transport
         }
 
         [Test]
-        public void Parse_EofBeforeAnyStatusLineByte_KeepsEmptyStatusLineSignal()
+        public void Parse_EofBeforeAnyStatusLineByte_ReportsClosedBeforeStatusLine()
         {
-            var ex = AssertAsync.ThrowsAsync<FormatException>(async () => await ParseAsync(string.Empty));
+            var ex = AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(string.Empty));
+            Assert.AreEqual(Http11FailureKind.ClosedBeforeStatusLine, ex.Kind);
             Assert.AreEqual("Empty HTTP status line", ex.Message);
         }
 
@@ -138,7 +140,7 @@ namespace TurboHTTP.Tests.Transport
         {
             var response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n" +
                            "1\r\na\r\n0\r\n\r\n";
-            AssertAsync.ThrowsAsync<NotSupportedException>(async () => await ParseAsync(response));
+            AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(response));
         }
 
         [Test]
@@ -158,7 +160,7 @@ namespace TurboHTTP.Tests.Transport
         public void Parse_TransferEncodingChunkedTwice_ThrowsNotSupportedException()
         {
             var response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n1\r\na\r\n0\r\n\r\n";
-            AssertAsync.ThrowsAsync<NotSupportedException>(async () => await ParseAsync(response));
+            AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(response));
         }
 
         [Test]
@@ -227,56 +229,56 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void Parse_WhitespaceBetweenFieldNameAndColon_ThrowsFormatException()
         {
-            AssertAsync.ThrowsAsync<FormatException>(
+            AssertAsync.ThrowsAsync<Http11ResponseException>(
                 async () => await ParseAsync("HTTP/1.1 200 OK\r\nContent-Length : 0\r\n\r\n"));
         }
 
         [Test]
         public void Parse_TabBetweenFieldNameAndColon_ThrowsFormatException()
         {
-            AssertAsync.ThrowsAsync<FormatException>(
+            AssertAsync.ThrowsAsync<Http11ResponseException>(
                 async () => await ParseAsync("HTTP/1.1 200 OK\r\nX-A\t: 1\r\nContent-Length: 0\r\n\r\n"));
         }
 
         [Test]
         public void Parse_ObsFoldContinuationLine_ThrowsFormatException()
         {
-            AssertAsync.ThrowsAsync<FormatException>(
+            AssertAsync.ThrowsAsync<Http11ResponseException>(
                 async () => await ParseAsync("HTTP/1.1 200 OK\r\nX-A: one\r\n two\r\nContent-Length: 0\r\n\r\n"));
         }
 
         [Test]
         public void Parse_ObsFoldWithTab_ThrowsFormatException()
         {
-            AssertAsync.ThrowsAsync<FormatException>(
+            AssertAsync.ThrowsAsync<Http11ResponseException>(
                 async () => await ParseAsync("HTTP/1.1 200 OK\r\nX-A: one\r\n\tContent-Length: 0\r\n\r\n"));
         }
 
         [Test]
         public void Parse_WhitespaceLineBeforeFirstField_ThrowsFormatException()
         {
-            AssertAsync.ThrowsAsync<FormatException>(
+            AssertAsync.ThrowsAsync<Http11ResponseException>(
                 async () => await ParseAsync("HTTP/1.1 200 OK\r\n X-A: 1\r\nContent-Length: 0\r\n\r\n"));
         }
 
         [Test]
         public void Parse_NonTokenFieldName_ThrowsFormatException()
         {
-            AssertAsync.ThrowsAsync<FormatException>(
+            AssertAsync.ThrowsAsync<Http11ResponseException>(
                 async () => await ParseAsync("HTTP/1.1 200 OK\r\nX(Bad): 1\r\nContent-Length: 0\r\n\r\n"));
         }
 
         [Test]
         public void Parse_EmptyFieldName_ThrowsFormatException()
         {
-            AssertAsync.ThrowsAsync<FormatException>(
+            AssertAsync.ThrowsAsync<Http11ResponseException>(
                 async () => await ParseAsync("HTTP/1.1 200 OK\r\n: value\r\nContent-Length: 0\r\n\r\n"));
         }
 
         [Test]
         public void Parse_FieldLineWithoutColon_ThrowsFormatException()
         {
-            AssertAsync.ThrowsAsync<FormatException>(
+            AssertAsync.ThrowsAsync<Http11ResponseException>(
                 async () => await ParseAsync("HTTP/1.1 200 OK\r\nNoColonHere\r\nContent-Length: 0\r\n\r\n"));
         }
 
@@ -302,7 +304,7 @@ namespace TurboHTTP.Tests.Transport
         [TestCase("HTTP/1.1x 200 OK")]
         public void Parse_InvalidStatusLineVersion_ThrowsFormatException(string statusLine)
         {
-            AssertAsync.ThrowsAsync<FormatException>(
+            AssertAsync.ThrowsAsync<Http11ResponseException>(
                 async () => await ParseAsync(statusLine + "\r\nContent-Length: 0\r\n\r\n"));
         }
 

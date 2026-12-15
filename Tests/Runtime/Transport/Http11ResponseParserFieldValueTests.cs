@@ -54,7 +54,7 @@ namespace TurboHTTP.Tests.Transport
         [TestCase(" a\vb", TestName = "HeaderValue_Vt_Rejected")]
         public void HeaderValue_WithControlCharacter_ThrowsFormatException(string value)
         {
-            AssertAsync.ThrowsAsync<FormatException>(async () => await ParseAsync(HeaderResponse(value)));
+            AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(HeaderResponse(value)));
         }
 
         [TestCase(" a\0b", TestName = "TrailerValue_Nul_Rejected")]
@@ -66,7 +66,7 @@ namespace TurboHTTP.Tests.Transport
         [TestCase(" a\fb", TestName = "TrailerValue_Ff_Rejected")]
         public void TrailerValue_WithControlCharacter_ThrowsFormatException(string value)
         {
-            AssertAsync.ThrowsAsync<FormatException>(async () => await ParseAsync(TrailerResponse(value)));
+            AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(TrailerResponse(value)));
         }
 
         [Test]
@@ -134,7 +134,7 @@ namespace TurboHTTP.Tests.Transport
         [TestCase("Transfer-Encoding: chunked\v", TestName = "TransferEncoding_TrailingVt_Rejected")]
         public void FramingHeader_WithNonOwsWhitespace_ThrowsFormatException(string fieldLine)
         {
-            AssertAsync.ThrowsAsync<FormatException>(async () => await ParseAsync(
+            AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(
                 "HTTP/1.1 200 OK\r\n" + fieldLine + "\r\n\r\n0\r\n\r\n"));
         }
 
@@ -151,7 +151,7 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void StatusLine_StatusCodeFollowedByVt_ThrowsFormatException()
         {
-            AssertAsync.ThrowsAsync<FormatException>(async () => await ParseAsync(
+            AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(
                 "HTTP/1.1 200\v\r\nContent-Length: 0\r\n\r\n"));
         }
 
@@ -159,7 +159,7 @@ namespace TurboHTTP.Tests.Transport
         [TestCase("1\v", TestName = "ChunkSizeLine_TrailingVt_Rejected")]
         public void ChunkSizeLine_WithNonOwsWhitespace_ThrowsFormatException(string line)
         {
-            Assert.Throws<FormatException>(() => Http11ResponseParser.ParseChunkSizeLine(line));
+            Assert.Throws<Http11ResponseException>(() => Http11ResponseParser.ParseChunkSizeLine(line));
         }
 
         [Test]

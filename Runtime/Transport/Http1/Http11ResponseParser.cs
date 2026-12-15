@@ -251,7 +251,7 @@ namespace TurboHTTP.Transport.Http1
 
                 interim1xxCount++;
                 if (interim1xxCount > Max1xxResponses)
-                    throw new FormatException("Too many 1xx interim responses");
+                    throw Http11ResponseException.Malformed("Too many 1xx interim responses");
             }
         }
 
@@ -267,12 +267,16 @@ namespace TurboHTTP.Transport.Http1
             var scratch = HeaderParseScratchPool.Rent();
             try
             {
-                // null = the peer closed before sending any status-line byte. Keep the exact
-                // "Empty HTTP status line" FormatException: RawSocketTransport's
-                // IsConnectionClosedBeforeStatusLine matches on it.
+                // null = the peer closed before sending any status-line byte. The kind, not the
+                // message, makes RawSocketTransport retry it as a stale reused connection (RFC 9112
+                // Section 9.3.1, #669).
                 var statusLine = await reader.ReadLineAsync(ct, MaxHeaderLineLength).ConfigureAwait(false);
                 if (string.IsNullOrEmpty(statusLine))
-                    throw new FormatException("Empty HTTP status line");
+                {
+                    throw new Http11ResponseException(
+                        Http11FailureKind.ClosedBeforeStatusLine,
+                        "Empty HTTP status line");
+                }
 
                 ParseStatusLine(statusLine, out var httpVersion, out var statusCode);
 
@@ -292,7 +296,7 @@ namespace TurboHTTP.Transport.Http1
 
                     totalHeaderBytes += line.Length;
                     if (totalHeaderBytes > MaxTotalHeaderBytes)
-                        throw new FormatException("Response headers exceed maximum size");
+                        throw Http11ResponseException.Malformed("Response headers exceed maximum size");
 
                     ParseResponseHeaderLine(line, out var name, out var value);
                     scratch.RawHeaders.Add((name, value));
@@ -516,7 +520,7 @@ namespace TurboHTTP.Transport.Http1
                     // Other transfer codings (gzip, deflate, ...) are never decoded here, and a
                     // final coding other than chunked would need read-to-close framing of
                     // still-encoded content: reject instead of returning undecoded bytes.
-                    throw new NotSupportedException(
+                    throw Http11ResponseException.UnsupportedFraming(
                         "Unsupported Transfer-Encoding: only 'chunked' (and 'identity') are supported.");
             }
         }
@@ -578,18 +582,18 @@ namespace TurboHTTP.Transport.Http1
                 {
                     // Values are already SP/HTAB-trimmed by ParseResponseHeaderLine.
                     if (!string.Equals(clValues[i], clValues[0], StringComparison.Ordinal))
-                        throw new FormatException("Conflicting Content-Length values");
+                        throw Http11ResponseException.Malformed("Conflicting Content-Length values");
                 }
             }
 
             if (!long.TryParse(contentLengthStr, NumberStyles.None,
                 CultureInfo.InvariantCulture, out contentLength))
             {
-                throw new FormatException("Invalid Content-Length value");
+                throw Http11ResponseException.Malformed("Invalid Content-Length value");
             }
 
             if (contentLength < 0)
-                throw new FormatException("Negative Content-Length");
+                throw Http11ResponseException.Malformed("Negative Content-Length");
 
             // No size cap here: the head also frames streamed bodies, which never accumulate. The
             // buffered paths below cap what they collect.
@@ -666,7 +670,7 @@ namespace TurboHTTP.Transport.Http1
             var statusSpan = statusLine.AsSpan();
             int firstSpace = statusSpan.IndexOf(' ');
             if (firstSpace <= 0)
-                throw new FormatException("Invalid HTTP status line");
+                throw Http11ResponseException.Malformed("Invalid HTTP status line");
 
             // RFC 9112 Section 2.3: HTTP-version = "HTTP" "/" DIGIT "." DIGIT, case-sensitive.
             // This parser speaks HTTP/1.x only. RFC 9110 Section 2.5: a higher minor version
@@ -679,7 +683,7 @@ namespace TurboHTTP.Transport.Http1
                 && versionSpan[7] >= '1' && versionSpan[7] <= '9')
                 httpVersion = Http11Version;
             else
-                throw new FormatException("Invalid HTTP version in status line");
+                throw Http11ResponseException.Malformed("Invalid HTTP version in status line");
 
             var statusCodeSpan = statusSpan.Slice(firstSpace + 1);
             int secondSpace = statusCodeSpan.IndexOf(' ');
@@ -688,7 +692,7 @@ namespace TurboHTTP.Transport.Http1
             statusCodeSpan = HttpFieldSyntax.TrimOws(statusCodeSpan);
 
             if (!TryParseStatusCode(statusCodeSpan, out statusCode))
-                throw new FormatException($"Invalid HTTP status code: {statusCodeSpan.ToString()}");
+                throw Http11ResponseException.Malformed($"Invalid HTTP status code: {statusCodeSpan.ToString()}");
         }
 
         /// <summary>
@@ -701,23 +705,23 @@ namespace TurboHTTP.Transport.Http1
         {
             var lineSpan = line.AsSpan();
             if (lineSpan[0] == ' ' || lineSpan[0] == '\t')
-                throw new FormatException("Obsolete line folding (obs-fold) in response headers is not supported");
+                throw Http11ResponseException.Malformed("Obsolete line folding (obs-fold) in response headers is not supported");
 
             int colonIndex = lineSpan.IndexOf(':');
             if (colonIndex < 0)
-                throw new FormatException("Response header line has no ':' separator");
+                throw Http11ResponseException.Malformed("Response header line has no ':' separator");
             if (colonIndex == 0)
-                throw new FormatException("Response header field name is empty");
+                throw Http11ResponseException.Malformed("Response header field name is empty");
 
             var nameSpan = lineSpan.Slice(0, colonIndex);
             char last = nameSpan[nameSpan.Length - 1];
             if (last == ' ' || last == '\t')
-                throw new FormatException("Whitespace between response header field name and colon");
+                throw Http11ResponseException.Malformed("Whitespace between response header field name and colon");
 
             for (int i = 0; i < nameSpan.Length; i++)
             {
                 if (!EncodingHelper.IsRfc9110TChar(nameSpan[i]))
-                    throw new FormatException("Response header field name is not a valid token");
+                    throw Http11ResponseException.Malformed("Response header field name is not a valid token");
             }
 
             var valueSpan = HttpFieldSyntax.TrimOws(lineSpan.Slice(colonIndex + 1));
@@ -782,17 +786,17 @@ namespace TurboHTTP.Transport.Http1
         private static long ParseChunkSizeToken(ReadOnlySpan<char> sizeSpan)
         {
             if (sizeSpan.IsEmpty)
-                throw new FormatException("Invalid chunk size: empty");
+                throw Http11ResponseException.Malformed("Invalid chunk size: empty");
 
             long chunkSize = 0;
             for (int i = 0; i < sizeSpan.Length; i++)
             {
                 int value = HexValue(sizeSpan[i]);
                 if (value < 0)
-                    throw new FormatException($"Invalid chunk size: {sizeSpan.ToString()}");
+                    throw Http11ResponseException.Malformed($"Invalid chunk size: {sizeSpan.ToString()}");
 
                 if (chunkSize > ((long.MaxValue - value) / 16))
-                    throw new FormatException($"Invalid chunk size: {sizeSpan.ToString()}");
+                    throw Http11ResponseException.Malformed($"Invalid chunk size: {sizeSpan.ToString()}");
 
                 chunkSize = (chunkSize * 16) + value;
             }
@@ -803,17 +807,17 @@ namespace TurboHTTP.Transport.Http1
         private static long ParseChunkSizeToken(ReadOnlySpan<byte> sizeSpan)
         {
             if (sizeSpan.IsEmpty)
-                throw new FormatException("Invalid chunk size: empty");
+                throw Http11ResponseException.Malformed("Invalid chunk size: empty");
 
             long chunkSize = 0;
             for (int i = 0; i < sizeSpan.Length; i++)
             {
                 int value = HexValue((char)sizeSpan[i]);
                 if (value < 0)
-                    throw new FormatException($"Invalid chunk size: {EncodingHelper.Latin1.GetString(sizeSpan)}");
+                    throw Http11ResponseException.Malformed($"Invalid chunk size: {EncodingHelper.Latin1.GetString(sizeSpan)}");
 
                 if (chunkSize > ((long.MaxValue - value) / 16))
-                    throw new FormatException($"Invalid chunk size: {EncodingHelper.Latin1.GetString(sizeSpan)}");
+                    throw Http11ResponseException.Malformed($"Invalid chunk size: {EncodingHelper.Latin1.GetString(sizeSpan)}");
 
                 chunkSize = (chunkSize * 16) + value;
             }
@@ -920,7 +924,7 @@ namespace TurboHTTP.Transport.Http1
 
                 totalTrailerBytes += line.Length;
                 if (totalTrailerBytes > MaxTotalTrailerBytes)
-                    throw new FormatException("Response trailers exceed maximum size");
+                    throw Http11ResponseException.Malformed("Response trailers exceed maximum size");
 
                 trailers ??= new HttpHeaders();
                 // Invalid names and prohibited trailers are skipped for wire compatibility with
@@ -937,7 +941,7 @@ namespace TurboHTTP.Transport.Http1
         /// <summary>
         /// The one rule for received header and trailer field values (#652): a value holding NUL,
         /// CR, LF, another C0 control (HTAB excepted) or DEL rejects the whole message with a
-        /// <see cref="FormatException"/>, which the transport maps to a network error. RFC 9110
+        /// <see cref="Http11FailureKind.MalformedResponse"/> failure, which the transport maps to a network error. RFC 9110
         /// Section 5.5 lets a recipient either reject or replace CR/LF/NUL with SP; rejecting is
         /// the conservative choice and also covers the other controls the grammar excludes. The
         /// message names the character code, never the value.
@@ -947,7 +951,7 @@ namespace TurboHTTP.Transport.Http1
             int invalid = HttpFieldSyntax.IndexOfInvalidFieldValueChar(value);
             if (invalid >= 0)
             {
-                throw new FormatException(
+                throw Http11ResponseException.Malformed(
                     $"Response {section} field value contains control character 0x{(int)value[invalid]:X2}");
             }
         }
@@ -1206,7 +1210,7 @@ namespace TurboHTTP.Transport.Http1
                             }
 
                             if (accumulatorCount + segmentLength > maxLength + 2)
-                                throw new FormatException("HTTP header line exceeds maximum length");
+                                throw Http11ResponseException.Malformed("HTTP header line exceeds maximum length");
 
                             EnsureCapacity(ref accumulator, accumulatorCount + segmentLength, accumulatorCount);
                             Buffer.BlockCopy(_buffer, _start, accumulator, accumulatorCount, segmentLength);
@@ -1220,7 +1224,7 @@ namespace TurboHTTP.Transport.Http1
                         if (available > 0)
                         {
                             if (accumulatorCount + available > maxLength + 2)
-                                throw new FormatException("HTTP header line exceeds maximum length");
+                                throw Http11ResponseException.Malformed("HTTP header line exceeds maximum length");
 
                             EnsureCapacity(ref accumulator, accumulatorCount + available, accumulatorCount);
                             Buffer.BlockCopy(_buffer, _start, accumulator, accumulatorCount, available);
@@ -1274,7 +1278,7 @@ namespace TurboHTTP.Transport.Http1
                             }
 
                             if (accumulatorCount + segmentLength > maxLength + 2)
-                                throw new FormatException("HTTP header line exceeds maximum length");
+                                throw Http11ResponseException.Malformed("HTTP header line exceeds maximum length");
 
                             EnsureCapacity(ref accumulator, accumulatorCount + segmentLength, accumulatorCount);
                             Buffer.BlockCopy(_buffer, _start, accumulator, accumulatorCount, segmentLength);
@@ -1287,7 +1291,7 @@ namespace TurboHTTP.Transport.Http1
                         if (available > 0)
                         {
                             if (accumulatorCount + available > maxLength + 2)
-                                throw new FormatException("HTTP header line exceeds maximum length");
+                                throw Http11ResponseException.Malformed("HTTP header line exceeds maximum length");
 
                             EnsureCapacity(ref accumulator, accumulatorCount + available, accumulatorCount);
                             Buffer.BlockCopy(_buffer, _start, accumulator, accumulatorCount, available);
@@ -1299,7 +1303,7 @@ namespace TurboHTTP.Transport.Http1
                         if (read == 0)
                         {
                             if (accumulatorCount == 0)
-                                throw new FormatException("Invalid chunk size: empty");
+                                throw Http11ResponseException.Malformed("Invalid chunk size: empty");
 
                             return ParseChunkSizeFromBuffer(accumulator, 0, accumulatorCount, maxLength);
                         }
@@ -1317,7 +1321,7 @@ namespace TurboHTTP.Transport.Http1
                 var first = await ReadRequiredByteAsync(ct).ConfigureAwait(false);
                 var second = await ReadRequiredByteAsync(ct).ConfigureAwait(false);
                 if (first != (byte)'\r' || second != (byte)'\n')
-                    throw new FormatException("Unexpected data after chunk body (expected CRLF)");
+                    throw Http11ResponseException.Malformed("Unexpected data after chunk body (expected CRLF)");
             }
 
             public async Task ReadExactAsync(byte[] target, int offset, int count, CancellationToken ct)
@@ -1634,7 +1638,7 @@ namespace TurboHTTP.Transport.Http1
 
                 int payloadLength = end - offset;
                 if (payloadLength > maxLength)
-                    throw new FormatException("HTTP header line exceeds maximum length");
+                    throw Http11ResponseException.Malformed("HTTP header line exceeds maximum length");
                 if (payloadLength == 0)
                     return string.Empty;
 
@@ -1651,7 +1655,7 @@ namespace TurboHTTP.Transport.Http1
 
                 int payloadLength = end - offset;
                 if (payloadLength > maxLength)
-                    throw new FormatException("HTTP header line exceeds maximum length");
+                    throw Http11ResponseException.Malformed("HTTP header line exceeds maximum length");
 
                 var payload = new ReadOnlySpan<byte>(source, offset, payloadLength);
                 int semiIndex = payload.IndexOf((byte)';');

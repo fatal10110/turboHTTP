@@ -293,7 +293,7 @@ namespace TurboHTTP.Tests.Transport
         }
 
         [Test]
-        public void SerializePost_KnownLengthFactoryBody_WithRequestTrailers_ThrowsInvalidOperationException()
+        public void SerializePost_KnownLengthFactoryBody_WithRequestTrailers_ThrowsHttp11RequestException()
         {
             AssertAsync.Run(async () =>
             {
@@ -304,19 +304,19 @@ namespace TurboHTTP.Tests.Transport
                         body.Length)
                     .WithRequestTrailers(new[] { "Digest" }, CreateDigestTrailerProvider());
 
-                var ex = AssertAsync.ThrowsAsync<InvalidOperationException>(async () => await SerializeAsync(request));
+                var ex = AssertAsync.ThrowsAsync<Http11RequestException>(async () => await SerializeAsync(request));
                 StringAssert.Contains("chunked transfer encoding", ex.Message);
             });
         }
 
         [Test]
-        public void SerializePost_BufferedBody_WithRequestTrailers_ThrowsInvalidOperationException()
+        public void SerializePost_BufferedBody_WithRequestTrailers_ThrowsHttp11RequestException()
         {
             var request = new UHttpRequest(HttpMethod.POST, new Uri("http://example.com/"))
                 .WithBody("hello")
                 .WithRequestTrailers(new[] { "Digest" }, CreateDigestTrailerProvider());
 
-            var ex = AssertAsync.ThrowsAsync<InvalidOperationException>(async () => await SerializeAsync(request));
+            var ex = AssertAsync.ThrowsAsync<Http11RequestException>(async () => await SerializeAsync(request));
             StringAssert.Contains("chunked transfer encoding", ex.Message);
         }
 
