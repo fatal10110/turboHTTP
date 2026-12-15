@@ -106,6 +106,51 @@ namespace TurboHTTP.Tests.Transport.Http1
             Assert.AreEqual(UHttpErrorType.InvalidRequest, ((UHttpException)mapped).HttpError.Type);
         }
 
+        [TestCase(false)]
+        [TestCase(true)]
+        public void DispatchPath_BodySourceIOFault_UnderCallerCancel_IsOperationCanceled(bool socketFault)
+        {
+            Exception io = socketFault ? new SocketException((int)SocketError.OperationAborted) : new IOException("read aborted");
+            using var caller = new CancellationTokenSource();
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(caller.Token);
+            caller.Cancel();
+
+            var mapped = RawSocketTransport.MapDispatchAttemptFailure(
+                Http11RequestException.FromBodySource(io), Get, new RequestContext(Get), timeout, caller.Token);
+
+            Assert.IsInstanceOf<OperationCanceledException>(mapped, "The caller's cancellation is not a caller fault.");
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void DispatchPath_BodySourceIOFault_AfterDeadline_IsTimeout(bool socketFault)
+        {
+            Exception io = socketFault ? new SocketException((int)SocketError.OperationAborted) : new IOException("read aborted");
+            using var caller = new CancellationTokenSource();
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(caller.Token);
+            timeout.Cancel();
+
+            var mapped = RawSocketTransport.MapDispatchAttemptFailure(
+                Http11RequestException.FromBodySource(io), Get, new RequestContext(Get), timeout, caller.Token);
+
+            Assert.IsInstanceOf<UHttpException>(mapped);
+            Assert.AreEqual(UHttpErrorType.Timeout, ((UHttpException)mapped).HttpError.Type);
+        }
+
+        [Test]
+        public void DispatchPath_BodySourceNonIOFault_UnderCallerCancel_StaysInvalidRequest()
+        {
+            using var caller = new CancellationTokenSource();
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(caller.Token);
+            caller.Cancel();
+
+            var mapped = RawSocketTransport.MapDispatchAttemptFailure(
+                new Http11RequestException("short body"), Get, new RequestContext(Get), timeout, caller.Token);
+
+            Assert.IsInstanceOf<UHttpException>(mapped);
+            Assert.AreEqual(UHttpErrorType.InvalidRequest, ((UHttpException)mapped).HttpError.Type);
+        }
+
         [Test]
         public void TrailersOnKnownLengthBody_IsInvalidRequest_NotUnknown()
         {
@@ -209,6 +254,37 @@ namespace TurboHTTP.Tests.Transport.Http1
 
                 Assert.AreEqual(UHttpErrorType.InvalidRequest, ex.HttpError.Type);
                 Assert.AreEqual(1, Volatile.Read(ref opens));
+            });
+        }
+
+        [Test]
+        public void ExpectContinueBodyFactoryFailureOnReusedConnection_IsInvalidRequest_AndNotRetriedAsStale()
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var server = new KeepAliveServer();
+                using var client = CreateClient();
+                await WarmUpAsync(client, server);
+
+                int opens = 0;
+                var ex = AssertAsync.ThrowsAsync<UHttpException>(async () =>
+                {
+                    using var response = await client.Put(server.Url("/upload"))
+                        .WithBodyFactory(
+                            _ =>
+                            {
+                                Interlocked.Increment(ref opens);
+                                throw new FileNotFoundException("missing upload file");
+                            },
+                            contentLength: 100)
+                        .WithExpectContinue()
+                        .SendBufferedAsync();
+                });
+
+                Assert.AreEqual(UHttpErrorType.InvalidRequest, ex.HttpError.Type);
+                Assert.IsInstanceOf<Http11RequestException>(ex.HttpError.InnerException);
+                Assert.IsInstanceOf<FileNotFoundException>(ex.HttpError.InnerException.InnerException);
+                Assert.AreEqual(1, Volatile.Read(ref opens), "The expect-continue body open must not be replayed as stale.");
             });
         }
 
@@ -475,11 +551,21 @@ namespace TurboHTTP.Tests.Transport.Http1
                         if (head == null)
                             return;
 
+                        if (head.IndexOf("Expect: 100-continue", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            // Accept the body, then close without a final response.
+                            var continueHead = Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n");
+                            await stream.WriteAsync(continueHead, 0, continueHead.Length);
+                            await stream.FlushAsync();
+                            return;
+                        }
+
                         if (!head.StartsWith("GET ", StringComparison.Ordinal))
                         {
                             var sink = new byte[4096];
                             while (await stream.ReadAsync(sink, 0, sink.Length) > 0)
                             {
+                                // Discard the request body; the server never answers it.
                             }
 
                             return;

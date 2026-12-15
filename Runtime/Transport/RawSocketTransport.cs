@@ -818,6 +818,10 @@ namespace TurboHTTP.Transport
                 case OperationCanceledException _:
                 case IOException _ when timedOut || callerCanceled:
                 case SocketException _ when timedOut || callerCanceled:
+                // A body stream that reports the caller's cancellation or the deadline as an I/O
+                // fault is the cancellation or the timeout, not a caller fault (#669).
+                case Http11RequestException _ when (timedOut || callerCanceled) &&
+                    (ex.InnerException is IOException || ex.InnerException is SocketException):
                     return timedOut
                         ? CreateRequestTimeout(request, null)
                         : new OperationCanceledException("Request was cancelled", cancellationToken);
