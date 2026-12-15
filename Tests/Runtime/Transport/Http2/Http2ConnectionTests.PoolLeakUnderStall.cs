@@ -110,7 +110,7 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 Assert.IsTrue(conn.IsAlive, "stream-level failures must not fail the connection");
                 Assert.AreEqual(0, GetActiveStreams(conn).Count, "every stream left the active map");
-                PoolLeakAssertReleased(conn, streams, "after six stream outcomes");
+                await PoolLeakAssertReleasedAsync(conn, streams, "after six stream outcomes");
 
                 conn.Dispose();
             });
@@ -152,7 +152,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await streamed.DisposeAsync();
 
                 Assert.AreEqual(0, GetActiveStreams(conn).Count, "the drained connection holds no stream");
-                PoolLeakAssertReleased(conn, streams, "after GOAWAY and the drained stream");
+                await PoolLeakAssertReleasedAsync(conn, streams, "after GOAWAY and the drained stream");
 
                 conn.Dispose();
             });
@@ -296,18 +296,28 @@ namespace TurboHTTP.Tests.Transport.Http2
         /// Exact per-connection check: a stream that went back to the pool was reset (no connection, no
         /// lifetime reference); one still bound to this connection with a live reference leaked. The pool
         /// is process-wide, so a later rent of the same object by another connection does not count.
+        /// The last lifetime reference is dropped by the dispatch continuation after the outcome the test
+        /// observed (Http2Stream.ReleaseLifetime in a finally), so the check waits for it, bounded (#1307);
+        /// a stream that never comes back still fails it.
         /// </summary>
-        private static void PoolLeakAssertReleased(Http2Connection conn, Http2Stream[] streams, string when)
+        private static async Task PoolLeakAssertReleasedAsync(Http2Connection conn, Http2Stream[] streams, string when)
         {
             var connectionField = typeof(Http2Stream).GetField("_connection", BindingFlags.Instance | BindingFlags.NonPublic);
             var lifetimeField = typeof(Http2Stream).GetField("_lifetimeRefCount", BindingFlags.Instance | BindingFlags.NonPublic);
             Assert.IsNotNull(connectionField);
             Assert.IsNotNull(lifetimeField);
-            foreach (var stream in streams)
+
+            bool AllReleased()
             {
-                bool stillOwned = ReferenceEquals(connectionField.GetValue(stream), conn) && (int)lifetimeField.GetValue(stream) > 0;
-                Assert.IsFalse(stillOwned, "an Http2Stream was not returned to the pool " + when);
+                foreach (var stream in streams)
+                {
+                    if (ReferenceEquals(connectionField.GetValue(stream), conn) && (int)lifetimeField.GetValue(stream) > 0)
+                        return false;
+                }
+                return true;
             }
+
+            await TestWait.UntilAsync(AllReleased, "an Http2Stream was not returned to the pool " + when);
         }
     }
 }

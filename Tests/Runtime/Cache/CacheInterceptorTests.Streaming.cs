@@ -97,6 +97,7 @@ namespace TurboHTTP.Tests.Cache
                 var context = new RequestContext(request);
 
                 await pipeline.Pipeline(request, new PartialReadAndDisposeHandler(5), context, CancellationToken.None);
+                // delay-ok: must-not-happen window, an abandoned stream stores nothing; no commit event to await yet (#1333)
                 await Task.Delay(50).ConfigureAwait(false);
 
                 Assert.AreEqual(0, await storage.GetCountAsync().ConfigureAwait(false));

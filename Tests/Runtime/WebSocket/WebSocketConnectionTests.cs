@@ -95,7 +95,10 @@ namespace TurboHTTP.Tests.WebSocket
                     using var _ = await connection.ReceiveAsync(CancellationToken.None).ConfigureAwait(false);
                 });
 
-                await Task.Delay(50).ConfigureAwait(false);
+                // The receive fails before the close handshake finishes; wait for it, bounded (#895).
+                await TestWait.UntilAsync(
+                    () => connection.State == WebSocketState.Closed && connection.CloseStatus.HasValue,
+                    "the connection did not close after the invalid UTF-8 frame");
 
                 Assert.AreEqual(WebSocketState.Closed, connection.State);
                 Assert.IsTrue(connection.CloseStatus.HasValue);

@@ -67,6 +67,7 @@ if [ "$full" = 1 ]; then
   python3 "Tools~/ci/test_shadow_build_tests.py" -q || fail "shadow build of Tests/ (Unity NUnit) and define variant gate test"
   python3 "Tools~/ci/test_check_repo_asmdef.py" -q || fail "asmdef and native plugin invariant test"
   python3 "Tools~/ci/test_il2cpp_filter_check.py" -q || fail "il2cppfilter invariant test"
+  python3 "Tools~/ci/test_test_determinism_checks.py" -q || fail "swallowedassert and delayassert invariant test"
   python3 "Tools~/ci/test_unity_modules.py" -q || fail "package.json built-in module check test"
   python3 "Tools~/ci/test_unitask_pin.py" -q || fail "UniTask pin gate test"
   python3 "Tools~/unity/test_platform_matrix.py" -q || fail "Unity platform matrix tool test"

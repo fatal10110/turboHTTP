@@ -753,7 +753,9 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = 8
                 }, cts.Token);
 
-                await Task.Delay(200, cts.Token);
+                // A GOAWAY with no stream open closes the connection, so no PING barrier: wait, bounded,
+                // until the read loop handled it (#895).
+                await TestWait.UntilAsync(() => !conn.AcceptsNewStreams, "the GOAWAY was not handled");
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/"));
                 var context = new RequestContext(request);

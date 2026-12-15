@@ -456,15 +456,14 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = 1
                 }, CancellationToken.None);
 
-                try
-                {
-                    await initTask;
-                    await Task.Delay(500);
-                    Assert.IsFalse(conn.IsAlive);
-                }
-                catch (Exception)
-                {
-                }
+                // RFC 9113 Section 6.5: a SETTINGS ACK with a payload is a connection error of type FRAME_SIZE_ERROR.
+                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await initTask);
+                Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+                var pex = ex.HttpError.InnerException as Http2ProtocolException;
+                Assert.IsNotNull(pex, ex.ToString());
+                Assert.AreEqual(Http2ErrorCode.FrameSizeError, pex.ErrorCode);
+                Assert.IsFalse(conn.IsAlive, "a connection error cancels the connection before InitializeAsync fails");
+                Assert.AreEqual((uint)Http2ErrorCode.FrameSizeError, await Http2TestSync.ReadGoAwayErrorCodeAsync(serverCodec));
 
                 conn.Dispose();
             });
@@ -511,8 +510,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 Assert.IsInstanceOf<Http2ProtocolException>(ex.HttpError.InnerException);
 
-                await Task.Delay(200);
-                Assert.IsFalse(conn.IsAlive);
+                Assert.IsFalse(conn.IsAlive, "FailAllStreams cancels the connection before it fails the stream");
+                Assert.AreEqual((uint)Http2ErrorCode.ProtocolError, await Http2TestSync.ReadGoAwayErrorCodeAsync(serverCodec));
 
                 conn.Dispose();
             });
@@ -559,8 +558,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 Assert.IsInstanceOf<Http2ProtocolException>(ex.HttpError.InnerException);
 
-                await Task.Delay(200);
-                Assert.IsFalse(conn.IsAlive);
+                Assert.IsFalse(conn.IsAlive, "FailAllStreams cancels the connection before it fails the stream");
+                Assert.AreEqual((uint)Http2ErrorCode.ProtocolError, await Http2TestSync.ReadGoAwayErrorCodeAsync(serverCodec));
 
                 conn.Dispose();
             });
@@ -599,8 +598,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 Assert.IsInstanceOf<Http2ProtocolException>(ex.HttpError.InnerException);
 
-                await Task.Delay(200);
-                Assert.IsFalse(conn.IsAlive);
+                Assert.IsFalse(conn.IsAlive, "FailAllStreams cancels the connection before it fails the stream");
+                Assert.AreEqual((uint)Http2ErrorCode.ProtocolError, await Http2TestSync.ReadGoAwayErrorCodeAsync(serverCodec));
 
                 conn.Dispose();
             });
