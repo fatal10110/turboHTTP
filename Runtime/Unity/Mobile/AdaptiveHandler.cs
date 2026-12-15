@@ -13,6 +13,11 @@ namespace TurboHTTP.Unity.Mobile
     /// interceptor runs inside the adaptive one, which is the canonical order). A buffered body is
     /// counted at the head; any other body (multi-segment decoded or streamed) is counted as it is
     /// read, detached or drained, and the sample is recorded when the body completes (#261).
+    /// A response with a status line is a successful sample whatever its status (4xx and 5xx are
+    /// normal responses, not network failures, and so is an inner handler that throws after the head).
+    /// Only a <see cref="UHttpErrorType.Timeout"/> or <see cref="UHttpErrorType.NetworkError"/>
+    /// records an unsuccessful sample; any other error type (invalid request, certificate or TLS
+    /// negotiation failure, unknown) records no sample at all.
     /// </summary>
     internal sealed class AdaptiveHandler : IHttpHandler
     {
@@ -24,7 +29,6 @@ namespace TurboHTTP.Unity.Mobile
         private long _responseBytes;
         private long _latencyTicks;
         private long _headTimestamp;
-        private int _statusCode;
         private int _sampleRecorded;
 
         internal AdaptiveHandler(
@@ -50,7 +54,6 @@ namespace TurboHTTP.Unity.Mobile
             IResponseBodySource body,
             RequestContext context)
         {
-            Volatile.Write(ref _statusCode, statusCode);
             Interlocked.Exchange(ref _latencyTicks, (context.Elapsed - _started).Ticks);
             Interlocked.Exchange(ref _headTimestamp, Stopwatch.GetTimestamp());
 
@@ -69,12 +72,14 @@ namespace TurboHTTP.Unity.Mobile
             }
             catch
             {
-                RecordSample(wasTimeout: false, wasTransportFailure: false, wasSuccess: false);
+                // The status line arrived, so the network delivered a response: the inner
+                // handler's own failure (a decoder, the consumer) is not network evidence.
+                RecordSample(wasTimeout: false, wasTransportFailure: false, wasSuccess: true);
                 throw;
             }
 
             if (ReferenceEquals(forwarded, body))
-                RecordSample(wasTimeout: false, wasTransportFailure: false, wasSuccess: IsSuccessStatus());
+                RecordSample(wasTimeout: false, wasTransportFailure: false, wasSuccess: true);
         }
 
         public void OnResponseError(UHttpException error, RequestContext context)
@@ -83,10 +88,20 @@ namespace TurboHTTP.Unity.Mobile
                 Interlocked.Exchange(ref _latencyTicks, (context.Elapsed - _started).Ticks);
 
             var errorType = error?.HttpError?.Type ?? UHttpErrorType.Unknown;
-            RecordSample(
-                wasTimeout: errorType == UHttpErrorType.Timeout,
-                wasTransportFailure: errorType == UHttpErrorType.NetworkError,
-                wasSuccess: false);
+            if (errorType == UHttpErrorType.Timeout || errorType == UHttpErrorType.NetworkError)
+            {
+                RecordSample(
+                    wasTimeout: errorType == UHttpErrorType.Timeout,
+                    wasTransportFailure: errorType == UHttpErrorType.NetworkError,
+                    wasSuccess: false);
+            }
+            else
+            {
+                // Not network evidence (a request the transport rejected locally, a certificate or
+                // TLS negotiation failure, a handler or unexpected failure): claim the request's
+                // sample slot without a sample, so a later body completion cannot add one either.
+                Interlocked.Exchange(ref _sampleRecorded, 1);
+            }
 
             _inner.OnResponseError(error, context);
         }
@@ -94,13 +109,7 @@ namespace TurboHTTP.Unity.Mobile
         private void OnBodyComplete(long bodyBytes)
         {
             Interlocked.Add(ref _responseBytes, bodyBytes);
-            RecordSample(wasTimeout: false, wasTransportFailure: false, wasSuccess: IsSuccessStatus());
-        }
-
-        private bool IsSuccessStatus()
-        {
-            var statusCode = Volatile.Read(ref _statusCode);
-            return statusCode >= 200 && statusCode < 300;
+            RecordSample(wasTimeout: false, wasTransportFailure: false, wasSuccess: true);
         }
 
         // One sample per request: a body that completes after an error, or an error after a
