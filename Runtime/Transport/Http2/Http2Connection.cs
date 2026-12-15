@@ -76,12 +76,25 @@ namespace TurboHTTP.Transport.Http2
         // completes and clears it (WakeSendWindowWaiters); each waiter then re-checks its own windows,
         // stream completion and cancellation. Accessed only through Volatile/Interlocked.
         private TaskCompletionSource<bool> _sendWindowSignal;
-        private readonly SemaphoreSlim _connectionRecvWindowUpdateLock = new SemaphoreSlim(1, 1);
+        // Serializes the connection WINDOW_UPDATE decision (window check, credit, enqueue). Held only for
+        // synchronous work, never across an await (QueueConnectionWindowUpdateIfNeeded).
+        private readonly object _connectionRecvWindowUpdateGate = new object();
         private long _connectionBufferedBytes;
-        private int _connectionWindowUpdateScheduled;
 
         // Write serialization
         private readonly SemaphoreSlim _writeLock = new SemaphoreSlim(1, 1);
+
+        // Outbound control frames (#686). The read loop never waits for _writeLock: SETTINGS ACK, PING
+        // ACK, WINDOW_UPDATE and RST_STREAM it produces are queued here and written by the current or
+        // next _writeLock holder (ReleaseWriteLockAsync, TryStartControlFrameDrain). The bound is in
+        // frames; exceeding it is a connection error of type ENHANCE_YOUR_CALM (RFC 9113 Section 10.5).
+        internal const int MaxQueuedControlFrames = 256;
+        // Guarded by lock (_controlFrameQueue). Entries hold their payload inline (no pooled buffer).
+        private readonly Queue<QueuedControlFrame> _controlFrameQueue = new Queue<QueuedControlFrame>();
+        // _controlFrameQueue.Count, written under its lock and read with Volatile.Read without it.
+        private int _queuedControlFrameCount;
+        // Payload bytes of the control frame being written; used only by the _writeLock holder.
+        private readonly byte[] _controlFramePayload = new byte[8];
 
         // Lifecycle
         private Task _readLoopTask;
@@ -443,7 +456,7 @@ namespace TurboHTTP.Transport.Http2
                 }
                 finally
                 {
-                    _writeLock.Release();
+                    await ReleaseWriteLockAsync().ConfigureAwait(false);
                 }
 
                 // Registered only once HEADERS are on the wire, so the cancellation RST_STREAM can

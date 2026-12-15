@@ -430,7 +430,13 @@ namespace TurboHTTP.Tests.Transport.Http2
                 }
                 finally
                 {
-                    writeLock.Release();
+                    // The test stands in for a lock holder: holders release through
+                    // ReleaseWriteLockAsync, which writes the control frames queued meanwhile (#686).
+                    var release = typeof(Http2Connection).GetMethod(
+                        "ReleaseWriteLockAsync",
+                        BindingFlags.Instance | BindingFlags.NonPublic);
+                    Assert.IsNotNull(release);
+                    await (ValueTask)release.Invoke(conn, null);
                 }
 
                 var ack = await ackTask;

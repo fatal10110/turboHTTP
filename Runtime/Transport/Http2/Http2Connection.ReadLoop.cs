@@ -70,20 +70,20 @@ namespace TurboHTTP.Transport.Http2
 
                         switch (frame.Type)
                         {
-                            case Http2FrameType.Data: await HandleDataFrameAsync(frame, ct); break;
+                            case Http2FrameType.Data: HandleDataFrame(frame); break;
                             case Http2FrameType.Headers: HandleHeadersFrame(frame); break;
                             case Http2FrameType.Continuation: HandleContinuationFrame(frame); break;
-                            case Http2FrameType.Settings: await HandleSettingsFrameAsync(frame, ct); break;
-                            case Http2FrameType.Ping: await HandlePingFrameAsync(frame, ct); break;
+                            case Http2FrameType.Settings: HandleSettingsFrame(frame); break;
+                            case Http2FrameType.Ping: HandlePingFrame(frame); break;
                             case Http2FrameType.GoAway: HandleGoAwayFrame(frame); break;
-                            case Http2FrameType.WindowUpdate: await HandleWindowUpdateFrameAsync(frame); break;
+                            case Http2FrameType.WindowUpdate: HandleWindowUpdateFrame(frame); break;
                             case Http2FrameType.RstStream: HandleRstStreamFrame(frame); break;
-                            case Http2FrameType.PushPromise: await RejectPushPromiseAsync(frame); break;
+                            case Http2FrameType.PushPromise: RejectPushPromise(frame); break;
                             case Http2FrameType.Priority: HandlePriorityFrame(frame); break;
                         }
 
                         if (_pendingResetStreamId != 0)
-                            await FlushPendingStreamResetAsync().ConfigureAwait(false);
+                            FlushPendingStreamReset();
                     }
                 }
             }
@@ -174,7 +174,7 @@ namespace TurboHTTP.Transport.Http2
                 : streamId >= Volatile.Read(ref _nextStreamId);
         }
 
-        private async Task HandleDataFrameAsync(Http2Frame frame, CancellationToken ct)
+        private void HandleDataFrame(Http2Frame frame)
         {
             if (frame.StreamId == 0)
                 throw new Http2ProtocolException(Http2ErrorCode.ProtocolError,
@@ -210,10 +210,10 @@ namespace TurboHTTP.Transport.Http2
             {
                 // Post-reset DATA still counts against the connection window.
                 Interlocked.Add(ref _connectionRecvWindow, -flowControlledLength);
-                await MaybeSendConnectionWindowUpdateAsync(ct).ConfigureAwait(false);
+                QueueConnectionWindowUpdateIfNeeded();
 
                 if (!IsRecentlyResetStream(frame.StreamId))
-                    await SendRstStreamAsync(frame.StreamId, Http2ErrorCode.StreamClosed).ConfigureAwait(false);
+                    QueueRstStream(frame.StreamId, Http2ErrorCode.StreamClosed);
                 return;
             }
 
@@ -226,13 +226,13 @@ namespace TurboHTTP.Transport.Http2
                 if (stream.IsRemoteClosed)
                 {
                     Interlocked.Add(ref _connectionRecvWindow, -flowControlledLength);
-                    await MaybeSendConnectionWindowUpdateAsync(ct).ConfigureAwait(false);
+                    QueueConnectionWindowUpdateIfNeeded();
                     if (RemoveActiveStream(frame.StreamId, stream))
                     {
                         stream.Fail(new Http2ProtocolException(Http2ErrorCode.StreamClosed,
                             $"DATA received after END_STREAM on stream {frame.StreamId}"));
                         TrackRecentlyResetStream(frame.StreamId);
-                        await SendRstStreamAsync(frame.StreamId, Http2ErrorCode.StreamClosed).ConfigureAwait(false);
+                        QueueRstStream(frame.StreamId, Http2ErrorCode.StreamClosed);
                     }
                     return;
                 }
@@ -242,13 +242,13 @@ namespace TurboHTTP.Transport.Http2
                 if (!stream.HeadersReceived)
                 {
                     Interlocked.Add(ref _connectionRecvWindow, -flowControlledLength);
-                    await MaybeSendConnectionWindowUpdateAsync(ct).ConfigureAwait(false);
+                    QueueConnectionWindowUpdateIfNeeded();
                     if (RemoveActiveStream(frame.StreamId, stream))
                     {
                         stream.Fail(new Http2ProtocolException(Http2ErrorCode.ProtocolError,
                             $"DATA received before HEADERS on stream {frame.StreamId}"));
                         TrackRecentlyResetStream(frame.StreamId);
-                        await SendRstStreamAsync(frame.StreamId, Http2ErrorCode.ProtocolError).ConfigureAwait(false);
+                        QueueRstStream(frame.StreamId, Http2ErrorCode.ProtocolError);
                     }
                     return;
                 }
@@ -265,13 +265,13 @@ namespace TurboHTTP.Transport.Http2
                 {
                     Interlocked.Add(ref _connectionRecvWindow, -flowControlledLength);
                     stream.AdjustRecvWindowSize(-flowControlledLength);
-                    await MaybeSendConnectionWindowUpdateAsync(ct).ConfigureAwait(false);
+                    QueueConnectionWindowUpdateIfNeeded();
                     if (RemoveActiveStream(frame.StreamId, stream))
                     {
                         stream.FaultResponseBody(new UHttpException(new UHttpError(UHttpErrorType.NetworkError,
                             $"Response body exceeds maximum size limit ({maxBodySize} bytes)")));
                         TrackRecentlyResetStream(frame.StreamId);
-                        await SendRstStreamAsync(frame.StreamId, Http2ErrorCode.Cancel).ConfigureAwait(false);
+                        QueueRstStream(frame.StreamId, Http2ErrorCode.Cancel);
                     }
                     return;
                 }
@@ -282,9 +282,9 @@ namespace TurboHTTP.Transport.Http2
                 {
                     Interlocked.Add(ref _connectionRecvWindow, -flowControlledLength);
                     stream.AdjustRecvWindowSize(-flowControlledLength);
-                    await MaybeSendConnectionWindowUpdateAsync(ct).ConfigureAwait(false);
-                    await ResetMalformedResponseAsync(stream,
-                        $"DATA exceeds content-length {expectedBodyLength}").ConfigureAwait(false);
+                    QueueConnectionWindowUpdateIfNeeded();
+                    ResetMalformedResponse(stream,
+                        $"DATA exceeds content-length {expectedBodyLength}");
                     return;
                 }
 
@@ -304,13 +304,13 @@ namespace TurboHTTP.Transport.Http2
                 }
                 else if (flowControlledLength > 0 && !IsStreamClosedForReceive(frame.StreamId))
                 {
-                    // Credit the window before advertising it (RFC 9113 Section 6.9). A failed write fails
-                    // the connection, so the credit is never observed by a live stream.
+                    // Credit the window before advertising it (RFC 9113 Section 6.9). A queued frame is
+                    // dropped only when the connection fails, so the credit is never observed by a live stream.
                     stream.AdjustRecvWindowSize(flowControlledLength);
-                    await SendWindowUpdateAsync(frame.StreamId, flowControlledLength).ConfigureAwait(false);
+                    QueueWindowUpdate(frame.StreamId, flowControlledLength);
                 }
 
-                await MaybeSendConnectionWindowUpdateAsync(ct).ConfigureAwait(false);
+                QueueConnectionWindowUpdateIfNeeded();
 
                 if (enqueueResult == Http2ResponseBodyEnqueueResult.BufferFull)
                 {
@@ -320,7 +320,7 @@ namespace TurboHTTP.Transport.Http2
                             UHttpErrorType.NetworkError,
                             $"HTTP/2 response body exceeded the per-stream receive buffer ({PerStreamReceiveBufferBytes} bytes).")));
                         TrackRecentlyResetStream(frame.StreamId);
-                        await SendRstStreamAsync(frame.StreamId, Http2ErrorCode.Cancel).ConfigureAwait(false);
+                        QueueRstStream(frame.StreamId, Http2ErrorCode.Cancel);
                     }
                     return;
                 }
@@ -329,7 +329,8 @@ namespace TurboHTTP.Transport.Http2
                 {
                     // The consumer abandoned the body. Whoever removes the stream first resets it: here, or
                     // the body source's cleanup (AbortStreamFromBodySourceAsync).
-                    await ResetStreamIfActiveAsync(frame.StreamId, stream, Http2ErrorCode.Cancel).ConfigureAwait(false);
+                    if (TrackAndRemoveActiveStreamForReset(frame.StreamId, stream))
+                        QueueRstStream(frame.StreamId, Http2ErrorCode.Cancel);
                     return;
                 }
 
@@ -339,9 +340,8 @@ namespace TurboHTTP.Transport.Http2
                     // RFC 9113 Section 8.1.1: fewer DATA bytes than the content-length is malformed.
                     if (expectedBodyLength >= 0 && stream.ResponseBodyLength != expectedBodyLength)
                     {
-                        await ResetMalformedResponseAsync(stream,
-                            $"DATA total {stream.ResponseBodyLength} does not match content-length {expectedBodyLength}")
-                            .ConfigureAwait(false);
+                        ResetMalformedResponse(stream,
+                            $"DATA total {stream.ResponseBodyLength} does not match content-length {expectedBodyLength}");
                         return;
                     }
 
@@ -353,7 +353,7 @@ namespace TurboHTTP.Transport.Http2
                     if (removed && resetNoError)
                     {
                         TrackRecentlyResetStream(frame.StreamId);
-                        await SendRstStreamAsync(frame.StreamId, Http2ErrorCode.NoError).ConfigureAwait(false);
+                        QueueRstStream(frame.StreamId, Http2ErrorCode.NoError);
                     }
                 }
             }
@@ -380,7 +380,7 @@ namespace TurboHTTP.Transport.Http2
         /// RFC 9113 Section 8.1.1: a malformed response is a stream error of type PROTOCOL_ERROR. Fails
         /// the request or faults the response body, and resets the stream if it is still active.
         /// </summary>
-        private async Task ResetMalformedResponseAsync(Http2Stream stream, string reason)
+        private void ResetMalformedResponse(Http2Stream stream, string reason)
         {
             int streamId = stream.StreamId;
             if (!RemoveActiveStream(streamId, stream))
@@ -389,13 +389,13 @@ namespace TurboHTTP.Transport.Http2
             stream.Fail(new UHttpException(new UHttpError(UHttpErrorType.NetworkError,
                 "Malformed HTTP/2 response: " + reason)));
             TrackRecentlyResetStream(streamId);
-            await SendRstStreamAsync(streamId, Http2ErrorCode.ProtocolError).ConfigureAwait(false);
+            QueueRstStream(streamId, Http2ErrorCode.ProtocolError);
         }
 
         /// <summary>
-        /// Synchronous header-path counterpart of <see cref="ResetMalformedResponseAsync"/>: the stream is
+        /// Synchronous header-path counterpart of <see cref="ResetMalformedResponse"/>: the stream is
         /// failed now (which stops its upload before the reset is written) and the RST_STREAM is queued
-        /// for <see cref="FlushPendingStreamResetAsync"/>.
+        /// for <see cref="FlushPendingStreamReset"/>.
         /// </summary>
         private void RejectMalformedResponse(Http2Stream stream, string reason)
         {
@@ -414,11 +414,11 @@ namespace TurboHTTP.Transport.Http2
             _pendingResetCode = errorCode;
         }
 
-        private async Task FlushPendingStreamResetAsync()
+        private void FlushPendingStreamReset()
         {
             int streamId = _pendingResetStreamId;
             _pendingResetStreamId = 0;
-            await SendRstStreamAsync(streamId, _pendingResetCode).ConfigureAwait(false);
+            QueueRstStream(streamId, _pendingResetCode);
         }
 
         private void HandleHeadersFrame(Http2Frame frame)
@@ -867,7 +867,7 @@ namespace TurboHTTP.Transport.Http2
             return parsed;
         }
 
-        private async Task HandleSettingsFrameAsync(Http2Frame frame, CancellationToken ct)
+        private void HandleSettingsFrame(Http2Frame frame)
         {
             // Fix 7: Check stream ID BEFORE checking ACK flag.
             // Per RFC 7540 Section 6.5, SETTINGS MUST be on stream 0 regardless of ACK.
@@ -947,37 +947,11 @@ namespace TurboHTTP.Transport.Http2
             if (initialWindowDelta > 0)
                 WakeSendWindowWaiters();
 
-            // Send SETTINGS ACK
-            try
-            {
-                await _writeLock.WaitAsync(ct).ConfigureAwait(false);
-                try
-                {
-                    await _codec.WriteFrameAsync(new Http2Frame
-                    {
-                        Type = Http2FrameType.Settings,
-                        Flags = Http2FrameFlags.Ack,
-                        StreamId = 0,
-                        Payload = Array.Empty<byte>(),
-                        Length = 0
-                    }, ct).ConfigureAwait(false);
-                }
-                finally
-                {
-                    _writeLock.Release();
-                }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested || _cts.IsCancellationRequested)
-            {
-                // Connection is shutting down.
-            }
-            catch (ObjectDisposedException)
-            {
-                // Connection is shutting down.
-            }
+            // RFC 9113 Section 6.5.3: acknowledged once applied. Queued, never awaited (#686).
+            QueueControlFrame(new QueuedControlFrame(Http2FrameType.Settings, Http2FrameFlags.Ack, 0, 0, 0));
         }
 
-        private async Task HandlePingFrameAsync(Http2Frame frame, CancellationToken ct)
+        private void HandlePingFrame(Http2Frame frame)
         {
             if (frame.StreamId != 0)
                 throw new Http2ProtocolException(Http2ErrorCode.ProtocolError,
@@ -993,33 +967,14 @@ namespace TurboHTTP.Transport.Http2
                 return;
             }
 
-            try
-            {
-                await _writeLock.WaitAsync(ct).ConfigureAwait(false);
-                try
-                {
-                    await _codec.WriteFrameAsync(new Http2Frame
-                    {
-                        Type = Http2FrameType.Ping,
-                        Flags = Http2FrameFlags.Ack,
-                        StreamId = 0,
-                        Payload = frame.Payload,
-                        Length = 8
-                    }, ct).ConfigureAwait(false);
-                }
-                finally
-                {
-                    _writeLock.Release();
-                }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested || _cts.IsCancellationRequested)
-            {
-                // Connection is shutting down.
-            }
-            catch (ObjectDisposedException)
-            {
-                // Connection is shutting down.
-            }
+            // RFC 9113 Section 6.7: the ACK echoes the payload. The frame's buffer belongs to the read
+            // loop's lease, so the payload is copied into the queued frame. Queued, never awaited (#686).
+            var ping = frame.Payload;
+            long payload = 0;
+            for (int i = 0; i < 8; i++)
+                payload = (payload << 8) | ping[i];
+
+            QueueControlFrame(new QueuedControlFrame(Http2FrameType.Ping, Http2FrameFlags.Ack, 0, 8, payload));
         }
 
         private void HandleGoAwayFrame(Http2Frame frame)
@@ -1080,7 +1035,7 @@ namespace TurboHTTP.Transport.Http2
             }
         }
 
-        private async Task HandleWindowUpdateFrameAsync(Http2Frame frame)
+        private void HandleWindowUpdateFrame(Http2Frame frame)
         {
             if (frame.Length != 4)
                 throw new Http2ProtocolException(Http2ErrorCode.FrameSizeError,
@@ -1107,7 +1062,7 @@ namespace TurboHTTP.Transport.Http2
                 }
 
                 TrackRecentlyResetStream(frame.StreamId);
-                await SendRstStreamAsync(frame.StreamId, Http2ErrorCode.ProtocolError).ConfigureAwait(false);
+                QueueRstStream(frame.StreamId, Http2ErrorCode.ProtocolError);
                 return;
             }
 
@@ -1151,8 +1106,7 @@ namespace TurboHTTP.Transport.Http2
                     if (overflow)
                     {
                         TrackRecentlyResetStream(frame.StreamId);
-                        await SendRstStreamAsync(frame.StreamId, Http2ErrorCode.FlowControlError)
-                            .ConfigureAwait(false);
+                        QueueRstStream(frame.StreamId, Http2ErrorCode.FlowControlError);
                         return;
                     }
 
@@ -1209,7 +1163,7 @@ namespace TurboHTTP.Transport.Http2
             }
         }
 
-        private async Task RejectPushPromiseAsync(Http2Frame frame)
+        private void RejectPushPromise(Http2Frame frame)
         {
             // RFC 9113 Section 8.4:
             // A client that sent SETTINGS_ENABLE_PUSH = 0 MUST treat PUSH_PROMISE as
@@ -1254,7 +1208,7 @@ namespace TurboHTTP.Transport.Http2
             // CONTINUATION frames accepted) even though the push is refused, or the HPACK table desyncs.
             BeginHeaderBlock(frame, payloadStart + 4, payloadLength - 4, endStream: false, isPushPromise: true);
 
-            await SendRstStreamAsync(promisedStreamId, Http2ErrorCode.RefusedStream);
+            QueueRstStream(promisedStreamId, Http2ErrorCode.RefusedStream);
         }
     }
 }

@@ -107,6 +107,188 @@ namespace TurboHTTP.Transport.Http2
             }
         }
 
+        // --- Outbound control-frame queue (#686) ---
+
+        /// <summary>
+        /// A queued control frame. Its payload (at most 8 bytes) is stored big-endian in
+        /// <see cref="Payload"/>, so a queued frame owns no pooled buffer.
+        /// </summary>
+        private readonly struct QueuedControlFrame
+        {
+            public readonly Http2FrameType Type;
+            public readonly Http2FrameFlags Flags;
+            public readonly int StreamId;
+            public readonly int PayloadLength;
+            public readonly long Payload;
+
+            public QueuedControlFrame(
+                Http2FrameType type, Http2FrameFlags flags, int streamId, int payloadLength, long payload)
+            {
+                Type = type;
+                Flags = flags;
+                StreamId = streamId;
+                PayloadLength = payloadLength;
+                Payload = payload;
+            }
+        }
+
+        private void QueueRstStream(int streamId, Http2ErrorCode errorCode) =>
+            QueueControlFrame(new QueuedControlFrame(
+                Http2FrameType.RstStream, Http2FrameFlags.None, streamId, 4, (long)(uint)errorCode << 32));
+
+        private void QueueWindowUpdate(int streamId, int increment) =>
+            QueueControlFrame(CreateWindowUpdateFrame(streamId, increment));
+
+        private static QueuedControlFrame CreateWindowUpdateFrame(int streamId, int increment) =>
+            new QueuedControlFrame(
+                Http2FrameType.WindowUpdate, Http2FrameFlags.None, streamId, 4, (long)(increment & 0x7FFFFFFF) << 32);
+
+        /// <summary>
+        /// Queues <paramref name="frame"/> for the current or next <see cref="_writeLock"/> holder and
+        /// returns without waiting: the read loop never waits for the lock (#686), so a DATA write held
+        /// by TCP back-pressure does not stop inbound processing (the WINDOW_UPDATE that upload needs,
+        /// PING, response data). When the lock is free the frame is written now by a drain that owns
+        /// the lock. Throws <see cref="Http2ProtocolException"/> (ENHANCE_YOUR_CALM) when the queue is
+        /// full (RFC 9113 Section 10.5): the peer makes us produce control frames faster than we can
+        /// write them.
+        /// </summary>
+        private void QueueControlFrame(in QueuedControlFrame frame)
+        {
+            if (EnqueueControlFrame(frame))
+                TryStartControlFrameDrain();
+        }
+
+        /// <summary>
+        /// Adds <paramref name="frame"/> to the queue without starting a drain. Returns false (nothing
+        /// queued) once the connection is failing or disposed; throws ENHANCE_YOUR_CALM when full.
+        /// </summary>
+        private bool EnqueueControlFrame(in QueuedControlFrame frame)
+        {
+            if (_cts.IsCancellationRequested)
+                return false;
+
+            lock (_controlFrameQueue)
+            {
+                if (_controlFrameQueue.Count >= MaxQueuedControlFrames)
+                {
+                    throw new Http2ProtocolException(Http2ErrorCode.EnhanceYourCalm,
+                        "Too many HTTP/2 control frames are waiting to be written (limit " +
+                        MaxQueuedControlFrames.ToString(System.Globalization.CultureInfo.InvariantCulture) + ")");
+                }
+
+                _controlFrameQueue.Enqueue(frame);
+                Volatile.Write(ref _queuedControlFrameCount, _controlFrameQueue.Count);
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Writes the queued control frames now when <see cref="_writeLock"/> is free, without waiting
+        /// for it. When it is held, the holder writes them before it releases (<see cref="ReleaseWriteLockAsync"/>).
+        /// The drain owns the lock it took and never throws; it continues on its own when a write
+        /// does not complete synchronously, so the caller (the read loop) is not held by the socket.
+        /// </summary>
+        private void TryStartControlFrameDrain()
+        {
+            if (_writeLock.Wait(0))
+                _ = DrainControlFramesAndReleaseAsync();
+        }
+
+        /// <summary>
+        /// Releases <see cref="_writeLock"/>, first writing every queued control frame. Every async
+        /// holder releases through here, so a frame queued while the lock was held is written by that
+        /// holder. A frame queued between the holder's last check and its release is not lost: the
+        /// queuer's <c>Wait(0)</c> failed before that release, so the re-check after the release sees
+        /// the frame and drains it (or the next holder does). Never throws.
+        /// </summary>
+        private ValueTask ReleaseWriteLockAsync()
+        {
+            if (Volatile.Read(ref _queuedControlFrameCount) == 0)
+            {
+                _writeLock.Release();
+                if (Volatile.Read(ref _queuedControlFrameCount) == 0 || !_writeLock.Wait(0))
+                    return default;
+            }
+
+            return new ValueTask(DrainControlFramesAndReleaseAsync());
+        }
+
+        /// <summary>The caller holds <see cref="_writeLock"/>; this releases it. Never throws.</summary>
+        private async Task DrainControlFramesAndReleaseAsync()
+        {
+            do
+            {
+                try
+                {
+                    await WriteQueuedControlFramesLockedAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    _writeLock.Release();
+                }
+            }
+            while (Volatile.Read(ref _queuedControlFrameCount) != 0 && _writeLock.Wait(0));
+        }
+
+        /// <summary>
+        /// Writes the queued control frames in queue order while the caller holds
+        /// <see cref="_writeLock"/>, flushing after the last. A failed connection drops them: a write
+        /// failure has already failed it (<see cref="WriteFrameLockedAsync"/>). Never throws.
+        /// </summary>
+        private async Task WriteQueuedControlFramesLockedAsync()
+        {
+            while (true)
+            {
+                QueuedControlFrame frame;
+                bool last;
+                lock (_controlFrameQueue)
+                {
+                    if (_controlFrameQueue.Count == 0)
+                        return;
+
+                    frame = _controlFrameQueue.Dequeue();
+                    last = _controlFrameQueue.Count == 0;
+                    Volatile.Write(ref _queuedControlFrameCount, _controlFrameQueue.Count);
+                }
+
+                if (_cts.IsCancellationRequested)
+                {
+                    DropQueuedControlFrames();
+                    return;
+                }
+
+                var payload = _controlFramePayload;
+                for (int i = 0; i < frame.PayloadLength; i++)
+                    payload[i] = (byte)(frame.Payload >> (56 - (8 * i)));
+
+                try
+                {
+                    await WriteFrameLockedAsync(
+                            frame.Type,
+                            frame.Flags,
+                            frame.StreamId,
+                            new ReadOnlyMemory<byte>(payload, 0, frame.PayloadLength),
+                            flush: last)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    DropQueuedControlFrames();
+                    return;
+                }
+            }
+        }
+
+        private void DropQueuedControlFrames()
+        {
+            lock (_controlFrameQueue)
+            {
+                _controlFrameQueue.Clear();
+                Volatile.Write(ref _queuedControlFrameCount, 0);
+            }
+        }
+
         private async Task<long> SendDataAsync(
             int streamId,
             UHttpRequestBody content,
@@ -192,8 +374,9 @@ namespace TurboHTTP.Transport.Http2
                 int bytesSent = 0;
                 try
                 {
-                    // Re-checked under _writeLock: the read loop fails a stream before it writes that
-                    // stream's RST_STREAM (also under _writeLock), so no DATA follows our own reset.
+                    // Re-checked under _writeLock: the read loop fails a stream before it queues that
+                    // stream's RST_STREAM, which a _writeLock holder writes when it releases the lock,
+                    // so no DATA follows our own reset (#686).
                     if (stream.IsRequestBodyAborted)
                         break;
 
@@ -205,8 +388,8 @@ namespace TurboHTTP.Transport.Http2
 
                     if (actualAvailable <= 0)
                     {
-                        _writeLock.Release();
                         lockHeld = false;
+                        await ReleaseWriteLockAsync().ConfigureAwait(false);
                         await WaitForSendWindowAsync(stream, ct).ConfigureAwait(false);
                         continue;
                     }
@@ -239,7 +422,8 @@ namespace TurboHTTP.Transport.Http2
                 }
                 finally
                 {
-                    if (lockHeld) _writeLock.Release();
+                    if (lockHeld)
+                        await ReleaseWriteLockAsync().ConfigureAwait(false);
                 }
 
                 offset += bytesSent;
@@ -375,7 +559,7 @@ namespace TurboHTTP.Transport.Http2
             }
             finally
             {
-                _writeLock.Release();
+                await ReleaseWriteLockAsync().ConfigureAwait(false);
             }
         }
 
@@ -407,7 +591,7 @@ namespace TurboHTTP.Transport.Http2
             }
             finally
             {
-                _writeLock.Release();
+                await ReleaseWriteLockAsync().ConfigureAwait(false);
             }
         }
 
