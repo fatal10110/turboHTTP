@@ -20,7 +20,7 @@ PR reviews through `turbohttp-pr-review`.
 Before launching: `'./Tools~/ci/check.sh'` is green on a clean `origin/main` worktree (fetch the
 Unity DLLs once with `'./Tools~/ci/fetch-unity-dlls.sh'`), main's CI is green (`gh run list -R
 fatal10110/turboHTTP -b main -L 3`; the ruleset requires the `ci` check), and the project's
-settings allow `Bash(gh api -X PUT repos/fatal10110/turboHTTP/pulls/*/merge *)`.
+settings allow the merge call (committed in `.claude/settings.json`: `Bash(gh api -X PUT repos/fatal10110/turboHTTP/pulls/*/merge *)`).
 
 ## Planning rules
 
