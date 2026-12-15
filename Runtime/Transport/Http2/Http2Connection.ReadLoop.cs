@@ -783,7 +783,10 @@ namespace TurboHTTP.Transport.Http2
                     }
 
                     stream.SignalExpectContinueFinalResponse();
-                    stream.TryStartResponse(
+
+                    // False when a request cancellation or a stream failure already took the outcome
+                    // (#728): that path removed the stream and ends it on the wire, nothing is left here.
+                    _ = stream.TryStartResponse(
                         statusCode,
                         responseHeaders,
                         contentLength,

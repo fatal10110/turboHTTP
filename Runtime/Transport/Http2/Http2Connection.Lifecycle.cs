@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
@@ -154,7 +155,31 @@ namespace TurboHTTP.Transport.Http2
             }
 
             OnActiveStreamRemoved();
+            Volatile.Read(ref TestHookAfterActiveStreamRemoved)?.Invoke(streamId);
             return true;
+        }
+
+        /// <summary>
+        /// Test seam (#1308): runs on the removing thread right after <see cref="RemoveActiveStream"/>
+        /// removed a stream, so a test can hold that path while the read loop handles a racing frame.
+        /// Always null outside tests.
+        /// </summary>
+        internal Action<int> TestHookAfterActiveStreamRemoved;
+
+        /// <summary>
+        /// Takes a stream out of the active map for an off-loop reset (#1308). The stream is recorded as
+        /// recently reset BEFORE it leaves the map, so a DATA frame the read loop handles in between finds
+        /// it in one of the two and is ignored instead of answered with RST_STREAM(STREAM_CLOSED) (RFC 9113
+        /// Sections 5.1, 6.4): the peer gets only this path's RST_STREAM. Only a stream that is still the
+        /// active entry is tracked. Returns true for the one caller that removed it, which owns the reset.
+        /// </summary>
+        private bool TrackAndRemoveActiveStreamForReset(int streamId, Http2Stream stream)
+        {
+            if (!_activeStreams.TryGetValue(streamId, out var active) || !ReferenceEquals(active, stream))
+                return false;
+
+            TrackRecentlyResetStream(streamId);
+            return RemoveActiveStream(streamId, stream);
         }
 
         /// <summary>
@@ -186,10 +211,9 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         private async Task ResetStreamIfActiveAsync(int streamId, Http2Stream stream, Http2ErrorCode errorCode)
         {
-            if (!RemoveActiveStream(streamId, stream))
+            if (!TrackAndRemoveActiveStreamForReset(streamId, stream))
                 return;
 
-            TrackRecentlyResetStream(streamId);
             await SendRstStreamAsync(streamId, errorCode).ConfigureAwait(false);
         }
 
@@ -222,9 +246,7 @@ namespace TurboHTTP.Transport.Http2
             // Claim the stream before faulting it (#318). Faulting first resumed DispatchAsync on another
             // thread, and its cleanup could remove the still-open stream before this check, so neither
             // path sent RST_STREAM(CANCEL) and the peer kept the stream open (RFC 9113 Sections 5.1, 8.1).
-            bool claimed = RemoveActiveStream(streamId, stream);
-            if (claimed)
-                TrackRecentlyResetStream(streamId);
+            bool claimed = TrackAndRemoveActiveStreamForReset(streamId, stream);
 
             // Always fault the captured stream so DispatchAsync can finish even if
             // active-stream bookkeeping already raced with completion/cleanup.
@@ -337,10 +359,8 @@ namespace TurboHTTP.Transport.Http2
                 return;
 
             int streamId = stream.StreamId;
-            if (!RemoveActiveStream(streamId, stream))
+            if (!TrackAndRemoveActiveStreamForReset(streamId, stream))
                 return; // Another path already ended the stream (and sent its RST_STREAM).
-
-            TrackRecentlyResetStream(streamId);
 
             try
             {
@@ -465,9 +485,15 @@ namespace TurboHTTP.Transport.Http2
             }
         }
 
-        private void ScanForStalledStreams()
+        private void ScanForStalledStreams() => ScanForStalledStreams(Http2MonotonicClock.GetTimestamp());
+
+        /// <summary>
+        /// Aborts every streamed body whose reader has not consumed buffered data for the stall timeout
+        /// as of <paramref name="nowTick"/> (a <see cref="Http2MonotonicClock"/> timestamp; tests pass a
+        /// future one instead of waiting).
+        /// </summary>
+        internal void ScanForStalledStreams(long nowTick)
         {
-            long nowTick = Http2MonotonicClock.GetTimestamp();
             long stallTimeoutMs = Volatile.Read(ref _stallTimeoutMs);
             foreach (var kvp in _activeStreams)
             {
@@ -477,14 +503,30 @@ namespace TurboHTTP.Transport.Http2
 
                 try
                 {
-                    if (stream.IsStalled(nowTick, stallTimeoutMs))
-                        stream.ResponseBodySource?.Abort();
+                    var bodySource = stream.ResponseBodySource;
+                    if (bodySource != null && stream.IsStalled(nowTick, stallTimeoutMs))
+                    {
+                        // The reader gets a UHttpException naming the stall before the abort releases the
+                        // buffered chunks and sends RST_STREAM(CANCEL) (#691); ObjectDisposedException is
+                        // left for reads after the caller's own Dispose.
+                        bodySource.Fault(CreateStallTimeoutError(stallTimeoutMs));
+                        bodySource.Abort();
+                    }
                 }
                 finally
                 {
                     stream.ReleaseLease();
                 }
             }
+        }
+
+        internal static UHttpException CreateStallTimeoutError(long stallTimeoutMs)
+        {
+            string seconds = (stallTimeoutMs / 1000.0).ToString("0.###", CultureInfo.InvariantCulture);
+            return new UHttpException(new UHttpError(
+                UHttpErrorType.Timeout,
+                $"HTTP/2 response body stalled: no buffered data was read for {seconds}s " +
+                "(StreamingOptions.Http2StallTimeoutSeconds)"));
         }
 
         /// <summary>
