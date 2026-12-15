@@ -109,7 +109,9 @@ namespace TurboHTTP.Editor
         /// <summary>
         /// The JSON written by Export. Every string passes through <see cref="ResolveExportPolicy"/> of the
         /// capture policy (URL, error text, headers, timeline values); bodies are omitted unless
-        /// <paramref name="includeBodies"/> is set, because body content is not redacted (#1009).
+        /// <paramref name="includeBodies"/> is set (#1009). Included bodies have sensitive JSON and form
+        /// fields redacted whatever the capture policy was, and a JSON or form body that cannot be parsed is
+        /// written only as the placeholder (#1058); other text bodies are written as captured.
         /// </summary>
         internal static string BuildExportJson(HttpMonitorEvent evt, RedactionPolicy activePolicy, bool includeBodies)
         {
@@ -165,6 +167,7 @@ namespace TurboHTTP.Editor
                 responseHeaders = ToExportHeaders(evt.ResponseHeaders, policy),
                 requestBody = ToExportBody(
                     evt.RequestBody,
+                    evt.RequestHeaders,
                     evt.OriginalRequestBodySize,
                     evt.IsRequestBodyTruncated,
                     evt.IsRequestBodyBinary,
@@ -172,6 +175,7 @@ namespace TurboHTTP.Editor
                     includeBodies),
                 responseBody = ToExportBody(
                     evt.ResponseBody,
+                    evt.ResponseHeaders,
                     evt.OriginalResponseBodySize,
                     evt.IsResponseBodyTruncated,
                     evt.IsResponseBodyBinary,
@@ -208,12 +212,23 @@ namespace TurboHTTP.Editor
 
         private static ExportBodyModel ToExportBody(
             ReadOnlyMemory<byte> body,
+            IReadOnlyDictionary<string, string> headers,
             int originalSize,
             bool truncated,
             bool binary,
             string bodyText,
             bool includeBody)
         {
+            // Exports leave the machine (shared, attached to tickets, committed): sensitive body fields are
+            // redacted even when the capture policy kept them (#1058). Redaction is idempotent, so a body
+            // already redacted at capture is written unchanged.
+            if (includeBody && MonitorBodyRedaction.TryRedact(body, headers, truncated, int.MaxValue, out var redacted))
+            {
+                body = redacted;
+                binary = false;
+                bodyText = HttpMonitorEvent.GetBodyAsString(body, headers, isBinary: false, truncated, originalSize);
+            }
+
             return new ExportBodyModel
             {
                 capturedSizeBytes = body.Length,

@@ -66,7 +66,7 @@ namespace TurboHTTP.Editor
             }
         }
 
-        private static bool TryBuildReplayRequest(
+        internal static bool TryBuildReplayRequest(
             HttpMonitorEvent evt,
             out UHttpRequest request,
             out string warning,
@@ -134,26 +134,43 @@ namespace TurboHTTP.Editor
                 evt,
                 skippedTransportHeaders,
                 skippedRedactedHeaders,
-                body == null || body.Length == 0);
+                body == null || body.Length == 0,
+                IsRedactedBody(body, evt.IsRequestBodyBinary));
             return true;
+        }
+
+        // #1058: capture-time body redaction writes the placeholder into sensitive JSON/form fields (form
+        // values percent-encoded) or replaces the whole body with it when it fails closed.
+        private static readonly string EncodedRedactedValue = Uri.EscapeDataString(RedactionPolicy.RedactedValue);
+
+        private static bool IsRedactedBody(byte[] body, bool isBinary)
+        {
+            if (body == null || body.Length == 0 || isBinary)
+                return false;
+
+            var text = Encoding.UTF8.GetString(body);
+            return text.IndexOf(RedactionPolicy.RedactedValue, StringComparison.Ordinal) >= 0
+                || text.IndexOf(EncodedRedactedValue, StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         private static string BuildReplayWarning(
             HttpMonitorEvent evt,
             bool skippedTransportHeaders,
             bool skippedRedactedHeaders,
-            bool bodyIsEmpty)
+            bool bodyIsEmpty,
+            bool bodyIsRedacted)
         {
             var warning = new StringBuilder();
 
             if (skippedRedactedHeaders
+                || bodyIsRedacted
                 || (evt.Url != null && evt.Url.IndexOf(RedactionPolicy.RedactedValue, StringComparison.Ordinal) >= 0))
             {
                 AppendReplayWarning(
                     warning,
-                    "This request was captured with redaction: redacted header values are omitted and redacted " +
-                    "URL values are sent as the placeholder. Turn off \"Redact Captured Secrets\" in " +
-                    "Preferences > TurboHTTP to capture replayable requests.");
+                    "This request was captured with redaction: redacted header values are omitted, and redacted " +
+                    "URL values and request body fields are sent as the placeholder. Turn off \"Redact Captured " +
+                    "Secrets\" in Preferences > TurboHTTP to capture replayable requests.");
             }
 
             if (evt.Method == "POST" || evt.Method == "PATCH" || evt.Method == "DELETE")
