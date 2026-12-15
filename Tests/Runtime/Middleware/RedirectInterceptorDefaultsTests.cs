@@ -29,9 +29,10 @@ namespace TurboHTTP.Tests.Middleware
             {
                 return new MockTransport((req, ctx, ct) =>
                 {
-                    Interlocked.Increment(ref _hops);
+                    // A distinct target per hop, so the hop limit trips before redirect-loop detection.
+                    var hop = Interlocked.Increment(ref _hops);
                     var headers = new HttpHeaders();
-                    headers.Set("Location", "/loop");
+                    headers.Set("Location", "/hop/" + hop);
                     return Task.FromResult(new UHttpResponse(
                         HttpStatusCode.Found, headers, Array.Empty<byte>(), ctx.Elapsed, req));
                 });
