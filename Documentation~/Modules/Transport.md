@@ -62,11 +62,12 @@ HTTP/2 over TLS is selected only through ALPN (RFC 9113 section 3.2), and Unity'
 
 <!-- snippet: with UHttpClientOptions options = new UHttpClientOptions(); -->
 ```csharp
-options.Http2.MaxConcurrentStreams = 50;
+options.Http2.MaxFrameSize = 64 * 1024;   // advertised to the server; default 16384
 options.ConnectionPool.MaxConnectionsPerHost = 8;
 options.ConnectionPool.ConnectTimeout = TimeSpan.FromSeconds(10);
 ```
 
+*   **What the client advertises.** The initial SETTINGS frame carries `Http2.EnablePush`, `Http2.MaxConcurrentStreams`, `Http2.InitialWindowSize`, `Http2.MaxHeaderListSize`, and `Http2.MaxFrameSize` when it is not 16384 (RFC 9113 Section 6.5.2). A larger `MaxFrameSize` lets the server send bigger DATA frames; frames above 16384 bytes are accepted only after the server acknowledges the settings. `MaxConcurrentStreams` limits only streams the server opens (server push), not how many requests the client runs at once: that is the server's own limit times `Http2.MaxConnectionsPerOrigin`.
 *   **One connection per origin by default.** `Http2.MaxConnectionsPerOrigin` (default 1, as RFC 9113 Section 9.1 recommends) lets a server that advertises a low concurrent-stream limit get more connections: another opens only when every connection of the origin has reached that limit, and the count never exceeds the maximum. At the maximum, requests wait for a free stream.
 *   **Optional PING before reusing an idle connection.** With `Http2.ReuseProbeIdleThreshold` above zero (default off), a request about to use a connection that received nothing for that long first sends one PING and waits up to `Http2.PingTimeout`. A connection that does not answer is closed and the request goes out on a fresh one (a body that cannot be replayed fails instead). It is off by default because idle PINGs cost battery and peers may treat frequent PINGs as abuse.
 
