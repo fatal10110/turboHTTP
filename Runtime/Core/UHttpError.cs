@@ -26,7 +26,12 @@ namespace TurboHTTP.Core
         /// </summary>
         CertificateError,
 
-        /// <summary>Reserved: the client never raises this type. Cancelling through a <see cref="System.Threading.CancellationToken"/> throws <see cref="OperationCanceledException"/>.</summary>
+        /// <summary>
+        /// Not retryable. Raised only when background networking's expiry (not the caller's token)
+        /// ended a request that was not queued for replay; the <see cref="OperationCanceledException"/>
+        /// is the inner exception. Cancelling through your own
+        /// <see cref="System.Threading.CancellationToken"/> still throws <see cref="OperationCanceledException"/>.
+        /// </summary>
         Cancelled,
 
         /// <summary>Invalid request configuration</summary>

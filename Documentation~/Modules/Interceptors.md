@@ -97,10 +97,21 @@ list (adaptive, then background, then yours).
 
 ## Redirects
 
-`UHttpClientOptions.FollowRedirects` (default `true`) and `MaxRedirects` (default `10`) are applied by
-`RedirectInterceptor`. Without it in `Interceptors`, a 3xx response is returned to the caller, and the
-client writes a one-time warning through the diagnostic sink. Add the interceptor, or set
-`FollowRedirects = false`.
+Redirects are followed by `RedirectInterceptor`. Without it in `Interceptors`, a 3xx response is
+returned to the caller, and the client writes a one-time warning through the diagnostic sink. Add the
+interceptor, or set `FollowRedirects = false`.
+
+Whether a request follows redirects, and how many hops it follows, is resolved in this order, first
+match wins:
+
+1. The request's own metadata (`RequestMetadataKeys.FollowRedirects` / `MaxRedirects`).
+2. `UHttpClientOptions.FollowRedirects` / `MaxRedirects`, only when you assigned them.
+3. The `RedirectInterceptor` constructor arguments `defaultFollowRedirects` (default `true`) and
+   `defaultMaxRedirects` (default `10`).
+
+So with the options left unset, the snippet below limits every request of the client to 5 redirects;
+setting `options.MaxRedirects` as well would override it. When the limit is exceeded, the request
+fails with `UHttpException` (`UHttpErrorType.InvalidRequest`).
 
 `AuthInterceptor` does not attach its token to a redirect hop for another origin, neither does
 `DefaultHeadersInterceptor` attach its `Authorization`, `Proxy-Authorization` or `Cookie` defaults

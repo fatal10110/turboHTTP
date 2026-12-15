@@ -60,7 +60,7 @@ namespace TurboHTTP.Tests.Core
 
                 try
                 {
-                    await TestHelpers.AssertThrowsAsync<OperationCanceledException>(async () =>
+                    var failure = await TestHelpers.AssertThrowsAsync<UHttpException>(async () =>
                     {
                         await TransportDispatchHelper.CollectResponseAsync(
                             interceptor.Wrap((req, handler, ctx, ct) => throw new OperationCanceledException(ct)),
@@ -69,6 +69,9 @@ namespace TurboHTTP.Tests.Core
                             CancellationToken.None);
                     });
 
+                    // Expired and not queued: a fault with the cancellation as inner (#985).
+                    Assert.AreEqual(UHttpErrorType.Cancelled, failure.HttpError.Type);
+                    Assert.IsInstanceOf<OperationCanceledException>(failure.InnerException);
                     Assert.AreEqual(0, interceptor.Queued);
                     Assert.AreEqual(1, interceptor.Dropped);
                 }
