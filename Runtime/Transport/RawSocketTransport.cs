@@ -15,6 +15,7 @@ using TurboHTTP.Core.Internal;
 using TurboHTTP.Transport.Http1;
 using TurboHTTP.Transport.Http2;
 using TurboHTTP.Transport.Internal;
+using TurboHTTP.Transport.Proxy;
 using TurboHTTP.Transport.Tcp;
 using TurboHTTP.Transport.Tls;
 
@@ -35,11 +36,11 @@ namespace TurboHTTP.Transport
         // Asked by the pool once a request that waited for the per-host permit got it: true when an
         // HTTP/2 connection the request can use was published meanwhile, so it skips its dial (#736).
         private readonly Func<string, int, bool> _h2UsableAfterPermitWait;
-        private readonly TlsBackend _tlsBackend;
         private readonly StreamingOptions _streamingOptions;
-        // Fixed at construction from Http2Options.EnableHttp2ThroughConnectTunnels (#103); read-only
-        // afterwards, so connection threads read it without synchronization.
-        private readonly bool _http2ThroughConnectTunnels;
+        // The proxy hop: forward connection, CONNECT tunnel, Basic proxy auth, tunnel pool keys (#826).
+        private readonly ProxyConnector _proxyConnector;
+        // The one hand-off of a connection that negotiated h2, with its dial fallback (#826).
+        private readonly Http2HandOff _h2HandOff;
         private int _disposed; // 0 = not disposed, 1 = disposed (Interlocked for atomic CAS)
 
         // Linked into every dispatch's token and cancelled first by Dispose, so requests in flight fail
@@ -101,8 +102,12 @@ namespace TurboHTTP.Transport
             _streamingOptions = streamingOptions.Clone();
             _h2Manager = new Http2ConnectionManager(http2Options, _streamingOptions);
             _h2UsableAfterPermitWait = (h, p) => _h2Manager.GetIfExists(h, p) != null;
-            _tlsBackend = tlsBackend;
-            _http2ThroughConnectTunnels = http2Options.EnableHttp2ThroughConnectTunnels;
+            _h2HandOff = new Http2HandOff(_h2Manager);
+            // EnableHttp2ThroughConnectTunnels (#103) is fixed here; read-only afterwards.
+            _proxyConnector = new ProxyConnector(
+                _pool,
+                tlsBackend,
+                http2Options.EnableHttp2ThroughConnectTunnels);
         }
 
         /// <summary>
@@ -320,41 +325,6 @@ namespace TurboHTTP.Transport
                 _h2Manager.EvictIfUnusable(connection);
                 throw;
             }
-        }
-
-        /// <summary>
-        /// Shuts the socket down and disposes the connection when <paramref name="ct"/> fires. Mono and
-        /// IL2CPP <see cref="NetworkStream"/> ignore the token once a read is pending, so a peer that
-        /// accepts and never writes would otherwise hold the request, the lease and the per-host and
-        /// global permits past the request timeout (#162). The shutdown ends the pending read and
-        /// tells the peer at once; the socket handle itself belongs to the base stream, which releases
-        /// it only after that read ended (#384), so this never disposes the socket directly. The
-        /// caller disposes the registration before the connection is pooled or handed to a response
-        /// body source.
-        /// </summary>
-        private static CancellationTokenRegistration RegisterDisposeOnCancel(
-            PooledConnection connection,
-            CancellationToken ct)
-        {
-            if (!ct.CanBeCanceled)
-                return default;
-
-            return ct.Register(static state =>
-            {
-                var pooled = (PooledConnection)state;
-                try { pooled.Socket?.Shutdown(SocketShutdown.Both); } catch { /* not connected or already closed */ }
-                try { pooled.Dispose(); } catch { /* best effort */ }
-            }, connection);
-        }
-
-        /// <summary>
-        /// A read or write that fails after <see cref="RegisterDisposeOnCancel"/> tore the connection
-        /// down surfaces as ObjectDisposedException, IOException or a platform-specific error; it is
-        /// a cancellation, which the dispatch catch ladder maps to Timeout or OperationCanceled.
-        /// </summary>
-        private static bool IsFailureFromCancellation(Exception ex, CancellationToken ct)
-        {
-            return ct.IsCancellationRequested && !(ex is OperationCanceledException);
         }
 
         private UHttpRequest PrepareEffectiveRequest(UHttpRequest request, RequestContext context)
@@ -593,7 +563,7 @@ namespace TurboHTTP.Transport
                         }
                         catch
                         {
-                            dialFallback = FallBackAfterFailedDial(ref extraDial, ref coldDial, host, port, secure, context, ct);
+                            dialFallback = _h2HandOff.FallBackAfterFailedDial(ref extraDial, ref coldDial, host, port, secure, context, ct);
                             if (dialFallback == null)
                                 throw;
                         }
@@ -617,35 +587,23 @@ namespace TurboHTTP.Transport
                     // 4c. Protocol routing based on ALPN
                     if (lease.Connection.NegotiatedAlpnProtocol == "h2")
                     {
-                        context.RecordEvent("TransportH2Init");
                         // The permit stays held until the connection is published or its preface failed:
                         // a request woken by an earlier release would find no connection yet and dial a
-                        // redundant one (#736).
-                        lease.DetachConnection();
-                        Http2Connection h2Conn;
-                        try
-                        {
-                            try
-                            {
-                                h2Conn = await _h2Manager.GetOrCreateAsync(
-                                    host, port, lease.Connection.Stream, ct).ConfigureAwait(false);
-                            }
-                            finally
-                            {
-                                lease.Dispose();
-                            }
-                        }
-                        catch
-                        {
-                            h2Conn = FallBackAfterFailedDial(ref extraDial, ref coldDial, host, port, secure, context, ct);
-                            if (h2Conn == null)
-                                throw;
-                        }
-
-                        lease = null;
-                        _h2Manager.ReleaseExtraDial(ref extraDial);
-                        _h2Manager.CompleteColdDial(ref coldDial, Http2ConnectionManager.ColdDialOutcome.Http2);
-                        await DispatchOnH2ConnectionAsync(h2Conn, request, handler, context, ct, cancellationToken)
+                        // redundant one (#736). The hand-off owns the lease and both claims from here.
+                        await HandOffToHttp2Async(
+                                Take(ref lease),
+                                holdPermitUntilPublished: true,
+                                host,
+                                port,
+                                proxyHost: null,
+                                proxyPort: 0,
+                                Take(ref extraDial),
+                                Take(ref coldDial),
+                                request,
+                                handler,
+                                context,
+                                ct,
+                                cancellationToken)
                             .ConfigureAwait(false);
                         return;
                     }
@@ -671,7 +629,7 @@ namespace TurboHTTP.Transport
                 {
                     lease?.Dispose();
                     _h2Manager.ReleaseExtraDial(ref extraDial);
-                    _h2Manager.CompleteColdDial(ref coldDial, FailedColdDialOutcome(ct));
+                    _h2Manager.CompleteColdDial(ref coldDial, Http2HandOff.FailedColdDialOutcome(ct));
                 }
             }
             catch (Exception ex)
@@ -842,7 +800,7 @@ namespace TurboHTTP.Transport
                 var answerBasicChallenge = proxy.Credentials != null &&
                     proxy.AllowPlaintextProxyAuth &&
                     request.Content.Replayability != RequestBodyReplayability.NonReplayable;
-                var forwardedRequest = PrepareHttpProxyForwardRequest(request, proxy, includeCredentials: false);
+                var forwardedRequest = ProxyConnector.PrepareHttpProxyForwardRequest(request, proxy, includeCredentials: false);
                 var delivered = await DispatchProxyHttp11WithRetryAsync(
                         proxyHost,
                         proxyPort,
@@ -863,7 +821,7 @@ namespace TurboHTTP.Transport
                     return;
 
                 context.RecordEvent("TransportProxyAuthRetry");
-                var authenticatedRequest = PrepareHttpProxyForwardRequest(request, proxy, includeCredentials: true);
+                var authenticatedRequest = ProxyConnector.PrepareHttpProxyForwardRequest(request, proxy, includeCredentials: true);
                 await DispatchProxyHttp11WithRetryAsync(
                         proxyHost,
                         proxyPort,
@@ -882,7 +840,7 @@ namespace TurboHTTP.Transport
                 return;
             }
 
-            var tunnelPoolKey = BuildConnectTunnelPoolKey(proxyHost, proxyPort, host, port);
+            var tunnelPoolKey = ProxyConnector.BuildConnectTunnelPoolKey(proxyHost, proxyPort, host, port);
             // extraDial: this request opens the one extra tunnel of a saturated tunneled origin (#238).
             // coldDial: this request establishes the first tunnel of a cold tunnel key and the others
             // await it (#1180, as #736 on the direct path). Both are released as soon as the tunnel
@@ -902,7 +860,7 @@ namespace TurboHTTP.Transport
                         context.RecordEvent("TransportProxyH2Reuse");
                         await DispatchOnH2ConnectionAsync(
                                 existingH2,
-                                PrepareHttpsProxyTunnelRequest(request),
+                                ProxyConnector.PrepareHttpsProxyTunnelRequest(request),
                                 handler,
                                 context,
                                 ct,
@@ -914,7 +872,7 @@ namespace TurboHTTP.Transport
                     // Cold tunnel key: one CONNECT tunnel at a time (RFC 9113 Section 9.1). Only when the
                     // tunnel can negotiate h2 at all; HTTP/1.1 tunnels open in parallel. A request whose
                     // awaited tunnel did not yield HTTP/2 opens its own instead of awaiting again.
-                    if (!_http2ThroughConnectTunnels || extraDial != null || dialOwn)
+                    if (!_proxyConnector.Http2ThroughConnectTunnels || extraDial != null || dialOwn)
                         break;
 
                     var pendingDial = _h2Manager.ClaimOrJoinColdDial(host, port, proxyHost, proxyPort, out coldDial);
@@ -930,7 +888,7 @@ namespace TurboHTTP.Transport
                 Http2Connection dialFallback = null;
                 try
                 {
-                    lease = await AcquirePreparedProxyLeaseAsync(
+                    lease = await _proxyConnector.AcquirePreparedLeaseAsync(
                             proxyHost,
                             proxyPort,
                             tunnelPoolKey,
@@ -944,13 +902,13 @@ namespace TurboHTTP.Transport
                 }
                 catch
                 {
-                    dialFallback = FallBackAfterFailedDial(
+                    dialFallback = _h2HandOff.FallBackAfterFailedDial(
                         ref extraDial, ref coldDial, host, port, secure: true, context, ct, proxyHost, proxyPort);
                     if (dialFallback == null)
                         throw;
                 }
 
-                var tunneledRequest = PrepareHttpsProxyTunnelRequest(request);
+                var tunneledRequest = ProxyConnector.PrepareHttpsProxyTunnelRequest(request);
                 if (dialFallback != null)
                 {
                     await DispatchOnH2ConnectionAsync(dialFallback, tunneledRequest, handler, context, ct, callerToken)
@@ -958,34 +916,24 @@ namespace TurboHTTP.Transport
                     return;
                 }
 
-                if (IsHttp2Tunnel(lease))
+                if (_proxyConnector.IsHttp2Tunnel(lease))
                 {
-                    context.RecordEvent("TransportProxyH2Init");
-                    lease.TransferOwnership();
-                    Http2Connection h2Conn;
-                    try
-                    {
-                        h2Conn = await _h2Manager.GetOrCreateAsync(
-                                host,
-                                port,
-                                proxyHost,
-                                proxyPort,
-                                lease.Connection.Stream,
-                                ct)
-                            .ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        h2Conn = FallBackAfterFailedDial(
-                            ref extraDial, ref coldDial, host, port, secure: true, context, ct, proxyHost, proxyPort);
-                        if (h2Conn == null)
-                            throw;
-                    }
-
-                    lease = null;
-                    _h2Manager.ReleaseExtraDial(ref extraDial);
-                    _h2Manager.CompleteColdDial(ref coldDial, Http2ConnectionManager.ColdDialOutcome.Http2);
-                    await DispatchOnH2ConnectionAsync(h2Conn, tunneledRequest, handler, context, ct, callerToken)
+                    // The tunnel's permit is released at once; the hand-off owns the lease and both
+                    // claims from here.
+                    await HandOffToHttp2Async(
+                            Take(ref lease),
+                            holdPermitUntilPublished: false,
+                            host,
+                            port,
+                            proxyHost,
+                            proxyPort,
+                            Take(ref extraDial),
+                            Take(ref coldDial),
+                            tunneledRequest,
+                            handler,
+                            context,
+                            ct,
+                            callerToken)
                         .ConfigureAwait(false);
                     return;
                 }
@@ -1016,78 +964,53 @@ namespace TurboHTTP.Transport
             {
                 lease?.Dispose();
                 _h2Manager.ReleaseExtraDial(ref extraDial);
-                _h2Manager.CompleteColdDial(ref coldDial, FailedColdDialOutcome(ct));
+                _h2Manager.CompleteColdDial(ref coldDial, Http2HandOff.FailedColdDialOutcome(ct));
             }
         }
 
         /// <summary>
-        /// A direct dial, or with <paramref name="proxyHost"/> a CONNECT tunnel through that proxy
-        /// (#1180), or the HTTP/2 preface on it failed. Completes the cold-dial claim, so the requests
-        /// awaiting it dial themselves (or claim again after a cancellation), then, unless this request
-        /// was cancelled or timed out, falls back to an HTTP/2 connection for the same key (origin, or
-        /// origin through that proxy) another request published meanwhile (#736, #1180), or for an extra
-        /// dial to the connection it would have queued on (#238). The fallback is a connection the
-        /// platform already validated, never this failed one. Null when there is none: the caller
-        /// rethrows the dial failure.
+        /// Sends <paramref name="request"/> on the HTTP/2 connection made from <paramref name="lease"/>,
+        /// which negotiated h2: the one hand-off of a direct dial and a CONNECT tunnel, first attempt and
+        /// stale retry alike (<see cref="Http2HandOff.PublishAsync"/>, #826). Owns
+        /// <paramref name="lease"/> and both claims from the call on; the stale retry passes none.
         /// </summary>
-        private Http2Connection FallBackAfterFailedDial(
-            ref Http2ConnectionManager.ExtraDialClaim extraDial,
-            ref Http2ConnectionManager.ColdDialClaim coldDial,
+        private async Task HandOffToHttp2Async(
+            ConnectionLease lease,
+            bool holdPermitUntilPublished,
             string host,
             int port,
-            bool secure,
+            string proxyHost,
+            int proxyPort,
+            Http2ConnectionManager.ExtraDialClaim extraDial,
+            Http2ConnectionManager.ColdDialClaim coldDial,
+            UHttpRequest request,
+            IHttpHandler handler,
             RequestContext context,
             CancellationToken ct,
-            string proxyHost = null,
-            int proxyPort = 0)
+            CancellationToken callerToken)
         {
-            _h2Manager.CompleteColdDial(ref coldDial, FailedColdDialOutcome(ct));
-            if (extraDial != null)
-                return FallBackAfterFailedExtraDial(ref extraDial, context, ct);
-
-            if (!secure || ct.IsCancellationRequested)
-                return null;
-
-            var fallback = proxyHost == null
-                ? _h2Manager.GetAcceptingConnection(host, port)
-                : _h2Manager.GetAcceptingConnection(host, port, proxyHost, proxyPort);
-            if (fallback != null)
-                context.RecordEvent("TransportH2DialFallback");
-
-            return fallback;
+            var connection = await _h2HandOff.PublishAsync(
+                    lease,
+                    holdPermitUntilPublished,
+                    host,
+                    port,
+                    proxyHost,
+                    proxyPort,
+                    extraDial,
+                    coldDial,
+                    context,
+                    ct)
+                .ConfigureAwait(false);
+            await DispatchOnH2ConnectionAsync(connection, request, handler, context, ct, callerToken)
+                .ConfigureAwait(false);
         }
 
-        private static Http2ConnectionManager.ColdDialOutcome FailedColdDialOutcome(CancellationToken ct)
+        /// <summary>Moves an owned reference out of a local: the callee owns it from here.</summary>
+        private static T Take<T>(ref T owned) where T : class
         {
-            return ct.IsCancellationRequested
-                ? Http2ConnectionManager.ColdDialOutcome.Abandoned
-                : Http2ConnectionManager.ColdDialOutcome.Failed;
-        }
-
-        /// <summary>
-        /// The dial of the extra connection <paramref name="extraDial"/> claimed failed (#238): unless the
-        /// request was cancelled or timed out, it falls back to the connection it would have queued on
-        /// with one connection per origin (a refused extra connection, e.g. by a per-client connection
-        /// cap, must not fail a request the saturated connection can still serve). Releases the claim.
-        /// Null when there was no claim, on cancellation, or when no connection accepts streams any more:
-        /// the caller rethrows the dial failure.
-        /// </summary>
-        private Http2Connection FallBackAfterFailedExtraDial(
-            ref Http2ConnectionManager.ExtraDialClaim extraDial,
-            RequestContext context,
-            CancellationToken ct)
-        {
-            if (extraDial == null || ct.IsCancellationRequested)
-            {
-                _h2Manager.ReleaseExtraDial(ref extraDial);
-                return null;
-            }
-
-            var fallback = _h2Manager.ReleaseExtraDialAndFallBack(ref extraDial);
-            if (fallback != null)
-                context.RecordEvent("TransportH2ExtraDialFallback");
-
-            return fallback;
+            var value = owned;
+            owned = null;
+            return value;
         }
 
         /// <summary>
@@ -1123,8 +1046,8 @@ namespace TurboHTTP.Transport
                 targetHost,
                 targetPort,
                 proxy);
-            var lease = preparedLease ?? await AcquirePreparedProxyLeaseAsync(
-                    route,
+            var lease = preparedLease ?? await route.AcquirePreparedProxyLeaseAsync(
+                    _proxyConnector,
                     skipIdle: false,
                     context,
                     ct)
@@ -1141,72 +1064,6 @@ namespace TurboHTTP.Transport
                     callerToken,
                     interceptBasicProxyChallenge)
                 .ConfigureAwait(false);
-        }
-
-        /// <summary>
-        /// Where the one stale-connection retry of an HTTP/1.1 request gets its new connection (#830):
-        /// a newly connected socket to the origin, or a new proxy connection (with a new CONNECT tunnel
-        /// when <see cref="EstablishTunnel"/>), never the next idle one. A value, not a delegate, so the
-        /// request path allocates nothing for a retry it rarely takes.
-        /// </summary>
-        private readonly struct Http11RetryRoute
-        {
-            private Http11RetryRoute(
-                bool viaProxy,
-                string host,
-                int port,
-                bool secure,
-                string proxyHost,
-                int proxyPort,
-                string poolKeyOverride,
-                bool establishTunnel,
-                ProxySettings proxy)
-            {
-                ViaProxyConnection = viaProxy;
-                Host = host;
-                Port = port;
-                Secure = secure;
-                ProxyHost = proxyHost;
-                ProxyPort = proxyPort;
-                PoolKeyOverride = poolKeyOverride;
-                EstablishTunnel = establishTunnel;
-                Proxy = proxy;
-            }
-
-            /// <summary>True through a forward proxy or CONNECT tunnel; false for a direct connection.</summary>
-            public bool ViaProxyConnection { get; }
-
-            /// <summary>The origin (direct) or the tunnel target (null for a forward proxy).</summary>
-            public string Host { get; }
-            public int Port { get; }
-            public bool Secure { get; }
-            public string ProxyHost { get; }
-            public int ProxyPort { get; }
-            public string PoolKeyOverride { get; }
-            public bool EstablishTunnel { get; }
-            public ProxySettings Proxy { get; }
-
-            public static Http11RetryRoute Direct(string host, int port, bool secure) =>
-                new Http11RetryRoute(false, host, port, secure, null, 0, null, false, null);
-
-            public static Http11RetryRoute ViaProxy(
-                string proxyHost,
-                int proxyPort,
-                string poolKeyOverride,
-                bool establishTunnel,
-                string targetHost,
-                int targetPort,
-                ProxySettings proxy) =>
-                new Http11RetryRoute(
-                    true,
-                    targetHost,
-                    targetPort,
-                    secure: false,
-                    proxyHost,
-                    proxyPort,
-                    poolKeyOverride,
-                    establishTunnel,
-                    proxy);
         }
 
         /// <summary>
@@ -1232,267 +1089,96 @@ namespace TurboHTTP.Transport
             CancellationToken callerToken,
             bool interceptBasicProxyChallenge = false)
         {
+            var writeState = new Http11RequestWriteState();
+            var failure = Http11AttemptFailure.Rethrow;
             try
             {
-                var writeState = new Http11RequestWriteState();
-                try
-                {
-                    var result = await DispatchOnLeaseAsync(
-                            lease,
-                            dispatchRequest,
-                            handler,
-                            context,
-                            writeState,
-                            ct,
-                            interceptBasicProxyChallenge,
-                            _staleRetryPolicy.GetFirstByteTimeout(lease.Connection.IsReused, originalRequest))
-                        .ConfigureAwait(false);
-                    var completedLease = lease;
-                    lease = null;
-                    return CompleteLeaseDispatch(completedLease, result);
-                }
-                catch (Exception ex) when (
-                    lease != null &&
-                    _staleRetryPolicy.ShouldRetryOnNewConnection(
-                        ex,
-                        lease.Connection.IsReused,
-                        originalRequest,
-                        writeState))
-                {
-                    lease.Dispose();
-                    lease = null;
-
-                    context.RecordEvent("TransportRetryStale");
-                    context.RecordEvent(route.ViaProxyConnection ? "TransportProxyConnecting" : "TransportConnecting");
-
-                    ConnectionLease freshLease = null;
-                    try
-                    {
-                        // A newly connected socket, not the next idle one: a NAT drop kills every
-                        // idle connection to the host or proxy at once (#47, #831).
-                        freshLease = route.ViaProxyConnection
-                            ? await AcquirePreparedProxyLeaseAsync(route, skipIdle: true, context, ct)
-                                .ConfigureAwait(false)
-                            : await _pool.GetNewConnectionAsync(route.Host, route.Port, route.Secure, ct)
-                                .ConfigureAwait(false);
-
-                        if (!route.ViaProxyConnection && freshLease.Connection.NegotiatedAlpnProtocol == "h2")
-                        {
-                            context.RecordEvent("TransportH2Init");
-                            freshLease.DetachConnection(); // permit held until publish (#736)
-                            Http2Connection h2Conn;
-                            try
-                            {
-                                h2Conn = await _h2Manager.GetOrCreateAsync(
-                                    route.Host, route.Port, freshLease.Connection.Stream, ct).ConfigureAwait(false);
-                            }
-                            finally
-                            {
-                                freshLease.Dispose();
-                            }
-
-                            freshLease = null;
-                            await DispatchOnH2ConnectionAsync(h2Conn, dispatchRequest, handler, context, ct, callerToken)
-                                .ConfigureAwait(false);
-                            return true;
-                        }
-
-                        if (route.ViaProxyConnection && route.EstablishTunnel && IsHttp2Tunnel(freshLease))
-                        {
-                            context.RecordEvent("TransportProxyH2Init");
-                            freshLease.TransferOwnership();
-                            var h2Conn = await _h2Manager.GetOrCreateAsync(
-                                    route.Host,
-                                    route.Port,
-                                    route.ProxyHost,
-                                    route.ProxyPort,
-                                    freshLease.Connection.Stream,
-                                    ct)
-                                .ConfigureAwait(false);
-                            freshLease = null;
-
-                            await DispatchOnH2ConnectionAsync(h2Conn, dispatchRequest, handler, context, ct, callerToken)
-                                .ConfigureAwait(false);
-                            return true;
-                        }
-
-                        var retryWriteState = new Http11RequestWriteState();
-                        try
-                        {
-                            var retryResult = await DispatchOnLeaseAsync(
-                                    freshLease,
-                                    dispatchRequest,
-                                    handler,
-                                    context,
-                                    retryWriteState,
-                                    ct,
-                                    interceptBasicProxyChallenge)
-                                .ConfigureAwait(false);
-                            var completedLease = freshLease;
-                            freshLease = null;
-                            return CompleteLeaseDispatch(completedLease, retryResult);
-                        }
-                        catch (Exception retryEx) when (
-                            Http11StaleRetryPolicy.ShouldSurfaceCommittedNonReplayableBodyFailure(
-                                originalRequest,
-                                retryWriteState,
-                                ct,
-                                retryEx))
-                        {
-                            throw Http11StaleRetryPolicy.CreateCommittedNonReplayableBodyFailure(retryEx);
-                        }
-                    }
-                    finally
-                    {
-                        freshLease?.Dispose();
-                    }
-                }
-                catch (Exception ex) when (
-                    Http11StaleRetryPolicy.ShouldSurfaceCommittedNonReplayableBodyFailure(
-                        originalRequest,
+                var result = await DispatchOnLeaseAsync(
+                        lease,
+                        dispatchRequest,
+                        handler,
+                        context,
                         writeState,
                         ct,
-                        ex))
-                {
+                        interceptBasicProxyChallenge,
+                        _staleRetryPolicy.GetFirstByteTimeout(lease.Connection.IsReused, originalRequest))
+                    .ConfigureAwait(false);
+                var completedLease = lease;
+                lease = null;
+                return CompleteLeaseDispatch(completedLease, result);
+            }
+            // One filtered clause per try, not two: IL2CPP (Unity 2021.3) emits the clauses of a try that
+            // has an exception filter as nested C++ try blocks, so a later clause can catch what an
+            // earlier one threw (#320). The policy classifies the failure once, here, and the retry runs
+            // after the try statement, outside every clause.
+            catch (Exception ex) when (
+                (failure = _staleRetryPolicy.ClassifyAttemptFailure(
+                    ex,
+                    lease != null && lease.Connection.IsReused,
+                    originalRequest,
+                    writeState,
+                    ct)) != Http11AttemptFailure.Rethrow)
+            {
+                if (failure == Http11AttemptFailure.CommittedNonReplayableBody)
                     throw Http11StaleRetryPolicy.CreateCommittedNonReplayableBodyFailure(ex);
-                }
+
+                lease.Dispose();
+                lease = null;
             }
             finally
             {
                 lease?.Dispose();
             }
-        }
 
-        private Task<ConnectionLease> AcquirePreparedProxyLeaseAsync(
-            Http11RetryRoute route,
-            bool skipIdle,
-            RequestContext context,
-            CancellationToken ct)
-        {
-            return AcquirePreparedProxyLeaseAsync(
-                route.ProxyHost,
-                route.ProxyPort,
-                route.PoolKeyOverride,
-                route.EstablishTunnel,
-                route.Host,
-                route.Port,
-                route.Proxy,
-                context,
-                ct,
-                skipIdle);
-        }
+            context.RecordEvent("TransportRetryStale");
+            context.RecordEvent(route.ViaProxyConnection ? "TransportProxyConnecting" : "TransportConnecting");
 
-        /// <summary>
-        /// A proxy connection ready for an HTTP/1.1 request: the forward-proxy connection, or a
-        /// connection with an established CONNECT tunnel to the target. <paramref name="skipIdle"/>
-        /// (the stale retry, #831) opens new proxy connections only, for the first connection and for
-        /// the authenticated reconnect after a Basic 407 alike.
-        /// </summary>
-        private async Task<ConnectionLease> AcquirePreparedProxyLeaseAsync(
-            string proxyHost,
-            int proxyPort,
-            string poolKeyOverride,
-            bool establishTunnel,
-            string targetHost,
-            int targetPort,
-            ProxySettings proxy,
-            RequestContext context,
-            CancellationToken ct,
-            bool skipIdle = false)
-        {
-            ConnectionLease lease = null;
+            ConnectionLease freshLease = null;
             try
             {
-                // A CONNECT answered with a Basic 407 that cannot be reused (#229) is retried once,
-                // with credentials, on a fresh proxy connection.
-                var includeAuth = false;
-                while (true)
+                freshLease = await route.AcquireFreshLeaseAsync(_pool, _proxyConnector, context, ct)
+                    .ConfigureAwait(false);
+
+                if (route.NegotiatedHttp2(freshLease, _proxyConnector))
                 {
-                    lease = skipIdle
-                        ? await _pool.GetNewConnectionAsync(
-                                proxyHost,
-                                proxyPort,
-                                secure: false,
-                                poolKeyOverride,
-                                ct)
-                            .ConfigureAwait(false)
-                        : await _pool.GetConnectionAsync(
-                                proxyHost,
-                                proxyPort,
-                                secure: false,
-                                poolKeyOverride,
-                                ct)
-                            .ConfigureAwait(false);
-
-                    if (!establishTunnel)
-                        return lease;
-
-                    // Idle validation for TLS-wrapped tunnels is best-effort because the pool can
-                    // only observe the outer proxy TCP socket. The stale-retry path remains the
-                    // correctness backstop if the origin-side tunnel state has already gone bad.
-                    if (lease.Connection.IsSecure)
-                    {
-                        if (string.Equals(
-                                lease.Connection.PoolKey,
-                                poolKeyOverride,
-                                StringComparison.OrdinalIgnoreCase))
-                        {
-                            return lease;
-                        }
-
-                        throw new UHttpException(new UHttpError(
-                            UHttpErrorType.NetworkError,
-                            "Reused proxy tunnel connection was bound to an unexpected target."));
-                    }
-
-                    context.RecordEvent("TransportProxyConnect");
-                    TlsResult tlsResult;
-                    using (RegisterDisposeOnCancel(lease.Connection, ct))
-                    {
-                        try
-                        {
-                            tlsResult = await EstablishConnectTunnelAsync(
-                                    lease.Connection.Stream,
-                                    targetHost,
-                                    targetPort,
-                                    proxy,
-                                    includeAuth,
-                                    ct)
-                                .ConfigureAwait(false);
-                        }
-                        catch (Exception ex) when (IsFailureFromCancellation(ex, ct))
-                        {
-                            throw new OperationCanceledException("Proxy CONNECT tunnel setup was cancelled.", ex, ct);
-                        }
-                    }
-
-                    if (tlsResult == null)
-                    {
-                        // The proxy closes, or the 407 body cannot be delimited: drop this
-                        // connection (releasing its pool permit) and authenticate on a new one.
-                        lease.Dispose();
-                        lease = null;
-                        ct.ThrowIfCancellationRequested();
-                        includeAuth = true;
-                        context.RecordEvent("TransportProxyConnectAuthReconnect");
-                        continue;
-                    }
-
-                    context.RecordEvent("TransportProxyConnectTunnelEstablished");
-                    if (ct.IsCancellationRequested)
-                    {
-                        // The token fired after the handshake; the proxy socket may already be disposed.
-                        try { tlsResult.SecureStream?.Dispose(); } catch { /* best effort */ }
-                        ct.ThrowIfCancellationRequested();
-                    }
-                    RebindConnectTunnelLease(lease, targetHost, targetPort, poolKeyOverride, tlsResult);
-                    return lease;
+                    // The same hand-off as the first attempt; no claims, since this dial was never
+                    // claimed (the first attempt's were released when it went HTTP/1.1).
+                    await HandOffToHttp2Async(
+                            Take(ref freshLease),
+                            holdPermitUntilPublished: !route.ViaProxyConnection,
+                            route.Host,
+                            route.Port,
+                            route.ProxyHost,
+                            route.ProxyPort,
+                            extraDial: null,
+                            coldDial: null,
+                            dispatchRequest,
+                            handler,
+                            context,
+                            ct,
+                            callerToken)
+                        .ConfigureAwait(false);
+                    return true;
                 }
+
+                // Not armed (#821) and not retried again. The request is replayable (the filter above
+                // retries nothing else), so no committed non-replayable body can fail here.
+                var retryResult = await DispatchOnLeaseAsync(
+                        freshLease,
+                        dispatchRequest,
+                        handler,
+                        context,
+                        new Http11RequestWriteState(),
+                        ct,
+                        interceptBasicProxyChallenge)
+                    .ConfigureAwait(false);
+                var completedFreshLease = freshLease;
+                freshLease = null;
+                return CompleteLeaseDispatch(completedFreshLease, retryResult);
             }
-            catch
+            finally
             {
-                lease?.Dispose();
-                throw;
+                freshLease?.Dispose();
             }
         }
 
@@ -1508,261 +1194,35 @@ namespace TurboHTTP.Transport
             return CleartextTrafficPolicy.DefaultAllowCleartext;
         }
 
-        /// <summary>
-        /// Clones <paramref name="request"/> for absolute-form forwarding. A caller-supplied
-        /// Proxy-Authorization never goes out; with <paramref name="includeCredentials"/> the clone
-        /// carries Basic credentials from <paramref name="proxy"/> (the answer to a Basic 407, #236)
-        /// when they are configured and <see cref="ProxySettings.AllowPlaintextProxyAuth"/> is set.
-        /// The user's request is never modified.
-        /// </summary>
-        private static UHttpRequest PrepareHttpProxyForwardRequest(
-            UHttpRequest request,
-            ProxySettings proxy,
-            bool includeCredentials)
-        {
-            var metadata = CloneMetadataWith(request.Metadata, RequestMetadataKeys.ProxyAbsoluteForm, true);
-            var headers = request.Headers.Clone();
-            headers.Remove("Proxy-Authorization");
-            if (includeCredentials && proxy != null && proxy.AllowPlaintextProxyAuth)
-            {
-                var proxyAuthValue = BuildProxyAuthorizationHeaderValue(proxy);
-                if (!string.IsNullOrEmpty(proxyAuthValue))
-                    headers.Set("Proxy-Authorization", proxyAuthValue);
-            }
+        // Forwarders to ProxyConnector for the existing tests that reach these members by name or by
+        // reflection (#826 keeps those tests unchanged).
+        internal string[] ConnectTunnelAlpnProtocols => _proxyConnector.ConnectTunnelAlpnProtocols;
 
-            return request
-                .CopyWithSharedContent()
-                .WithHeaders(headers)
-                .WithMetadata(metadata);
-        }
+        internal static UHttpRequest PrepareHttpsProxyTunnelRequest(UHttpRequest request) =>
+            ProxyConnector.PrepareHttpsProxyTunnelRequest(request);
 
-        private static UHttpRequest PrepareHttpsProxyTunnelRequest(UHttpRequest request)
-        {
-            var metadata = CloneMetadataWith(request.Metadata, RequestMetadataKeys.ProxyAbsoluteForm, false);
-            var headers = request.Headers.Clone();
-            headers.Remove("Proxy-Authorization");
-
-            return request
-                .CopyWithSharedContent()
-                .WithHeaders(headers)
-                .WithMetadata(metadata);
-        }
-
-        private static string BuildConnectTunnelPoolKey(
-            string proxyHost,
-            int proxyPort,
-            string targetHost,
-            int targetPort)
-        {
-            return "tunnel|" +
-                TcpConnectionPool.BuildConnectionKey(proxyHost, proxyPort, false) +
-                "|" +
-                TcpConnectionPool.BuildConnectionKey(targetHost, targetPort, true);
-        }
-
-        private static void RebindConnectTunnelLease(
+        internal static void RebindConnectTunnelLease(
             ConnectionLease lease,
             string targetHost,
             int targetPort,
             string tunnelPoolKey,
-            TlsResult tlsResult)
-        {
-            if (lease == null)
-                throw new ArgumentNullException(nameof(lease));
-            if (string.IsNullOrEmpty(targetHost))
-                throw new ArgumentNullException(nameof(targetHost));
-            if (tlsResult == null)
-                throw new ArgumentNullException(nameof(tlsResult));
+            TlsResult tlsResult) =>
+            ProxyConnector.RebindConnectTunnelLease(lease, targetHost, targetPort, tunnelPoolKey, tlsResult);
 
-            // Preserve IsReused through the rebind. It tracks whether the underlying proxy TCP
-            // socket came from the pool, not whether the CONNECT tunnel/TLS session is fresh.
-            lease.Connection.UpdateTransportBinding(
-                tlsResult.SecureStream,
-                targetHost,
-                targetPort,
-                isSecure: true,
-                tunnelPoolKey,
-                tlsResult.TlsVersion,
-                tlsResult.ProviderName,
-                tlsResult.NegotiatedAlpn);
-        }
+        internal static void MarkSslStreamViableIfAuto(TlsBackend tlsBackend, ITlsProvider tlsProvider) =>
+            ProxyConnector.MarkSslStreamViableIfAuto(tlsBackend, tlsProvider);
 
-        /// <summary>
-        /// The ALPN list offered by the TLS handshake inside a CONNECT tunnel: one of the shared
-        /// <see cref="AlpnProtocols"/> arrays, never a per-handshake allocation (#175).
-        /// </summary>
-        internal string[] ConnectTunnelAlpnProtocols =>
-            _http2ThroughConnectTunnels ? AlpnProtocols.H2AndHttp11 : AlpnProtocols.Http11Only;
-
-        /// <summary>
-        /// True when a tunnel lease negotiated <c>h2</c> and HTTP/2 through tunnels is enabled. With
-        /// the option off, h2 is never offered, so a provider reporting it anyway is not trusted
-        /// with an HTTP/2 connection: the lease stays on HTTP/1.1 (#103).
-        /// </summary>
-        private bool IsHttp2Tunnel(ConnectionLease lease) =>
-            _http2ThroughConnectTunnels && lease.Connection.NegotiatedAlpnProtocol == "h2";
-
-        /// <summary>
-        /// Sends CONNECT on <paramref name="proxyStream"/> and wraps the tunnel in TLS. A Basic 407
-        /// is answered once with credentials on the same stream when the reply is safely framed
-        /// (<see cref="ConnectReply.CanRetryOnSameConnection"/>); otherwise the method returns
-        /// <c>null</c> and the caller retries with <paramref name="includeAuth"/> on a fresh
-        /// connection (#229).
-        /// </summary>
-        private async Task<TlsResult> EstablishConnectTunnelAsync(
+        internal Task<TlsResult> EstablishConnectTunnelAsync(
             Stream proxyStream,
             string targetHost,
             int targetPort,
             ProxySettings proxy,
             bool includeAuth,
-            CancellationToken ct)
-        {
-            var authority = BuildAuthority(targetHost, targetPort);
-            var attemptedAuth = includeAuth;
+            CancellationToken ct) =>
+            _proxyConnector.EstablishConnectTunnelAsync(proxyStream, targetHost, targetPort, proxy, includeAuth, ct);
 
-            while (true)
-            {
-                var connectRequest = BuildConnectRequest(authority, proxy, attemptedAuth);
-                var buffer = Encoding.ASCII.GetBytes(connectRequest);
-                await proxyStream.WriteAsync(buffer, 0, buffer.Length, ct).ConfigureAwait(false);
-                await proxyStream.FlushAsync(ct).ConfigureAwait(false);
-
-                // The reader stops at the end of the header block, so the tunnel's first bytes
-                // stay on the stream for the TLS handshake.
-                var response = await ConnectReplyReader.ReadAsync(proxyStream, ct).ConfigureAwait(false);
-
-                // RFC 9110 section 9.3.6: any 2xx switches to tunnel mode right after the header
-                // block; Content-Length / Transfer-Encoding in a 2xx reply are ignored (#44).
-                if (response.IsTunnelEstablished)
-                {
-                    var tlsProvider = TlsProviderSelector.ResolveProvider(_tlsBackend);
-                    // HTTP/2 is offered inside the tunnel only when enabled (#103); RFC 9113
-                    // section 3.2 selects h2 over TLS only through ALPN.
-                    var tlsResult = await tlsProvider.WrapAsync(
-                        proxyStream,
-                        targetHost,
-                        ConnectTunnelAlpnProtocols,
-                        ct).ConfigureAwait(false);
-
-                    MarkSslStreamViableIfAuto(_tlsBackend, tlsProvider);
-                    return tlsResult;
-                }
-
-                // RFC 9110 section 11.7.1 / RFC 7617: Basic credentials answer only a Basic
-                // challenge (#85). The proxy leg itself already passed the cleartext policy.
-                var offersBasic = response.StatusCode == 407 &&
-                    AuthChallengeParser.OffersScheme(response.Headers.GetValues("Proxy-Authenticate"), "Basic");
-
-                if (response.StatusCode == 407 &&
-                    !attemptedAuth &&
-                    offersBasic &&
-                    proxy?.Credentials != null &&
-                    proxy.AllowPlaintextProxyAuth)
-                {
-                    // RFC 9112 sections 6.3 and 9.6: a 407 that closes the connection, has no
-                    // framing, or carries both Transfer-Encoding and Content-Length cannot be
-                    // followed by another CONNECT on this connection.
-                    if (!response.CanRetryOnSameConnection)
-                        return null;
-
-                    // Consume the 407 body so the retried CONNECT reads its own reply.
-                    await ConnectReplyReader.DrainBodyAsync(proxyStream, response, ct).ConfigureAwait(false);
-                    attemptedAuth = true;
-                    continue;
-                }
-
-                if (response.StatusCode == 407)
-                {
-                    // Distinguish the two failure modes so operators can diagnose correctly:
-                    //   - Credentials supplied but AllowPlaintextProxyAuth is disabled → retry was
-                    //     never attempted; tell the caller how to enable it.
-                    //   - Credentials were submitted (attemptedAuth = true) but rejected by the proxy.
-                    //   - No credentials were configured at all.
-                    //   - The proxy does not offer the Basic scheme, so credentials were not sent.
-                    string reason;
-                    if (proxy?.Credentials != null && !attemptedAuth && !offersBasic)
-                        reason = "the proxy does not offer the Basic scheme, so credentials were not sent";
-                    else if (proxy?.Credentials != null && !proxy.AllowPlaintextProxyAuth)
-                        reason = "credentials were supplied but AllowPlaintextProxyAuth is disabled";
-                    else
-                        reason = "credentials were not provided or were rejected";
-
-                    throw new UHttpException(new UHttpError(
-                        UHttpErrorType.InvalidRequest,
-                        $"Proxy authentication required (407); {reason}."));
-                }
-
-                throw new UHttpException(new UHttpError(
-                    UHttpErrorType.NetworkError,
-                    $"CONNECT tunnel failed with status {response.StatusCode}."));
-            }
-        }
-
-        private static void MarkSslStreamViableIfAuto(TlsBackend tlsBackend, ITlsProvider tlsProvider)
-        {
-            // Identity by property, never by ProviderName (#933).
-            if (tlsBackend == TlsBackend.Auto && TlsProviderSelector.IsSslStreamProvider(tlsProvider))
-                TlsProviderSelector.MarkSslStreamViable();
-        }
-
-        private static string BuildConnectRequest(
-            string authority,
-            ProxySettings proxy,
-            bool includeAuth)
-        {
-            var sb = new StringBuilder(256);
-            sb.Append("CONNECT ");
-            sb.Append(authority);
-            sb.Append(" HTTP/1.1\r\n");
-            sb.Append("Host: ");
-            sb.Append(authority);
-            sb.Append("\r\n");
-            sb.Append("Connection: keep-alive\r\n");
-
-            if (includeAuth)
-            {
-                var auth = BuildProxyAuthorizationHeaderValue(proxy);
-                if (!string.IsNullOrEmpty(auth))
-                {
-                    sb.Append("Proxy-Authorization: ");
-                    sb.Append(auth);
-                    sb.Append("\r\n");
-                }
-            }
-
-            sb.Append("\r\n");
-            return sb.ToString();
-        }
-
-        // RFC 9110 Section 9.3.6 authority-form: the same ASCII host as Host / :authority (#46).
-        private static string BuildAuthority(string host, int port)
-        {
-            return HttpAuthority.FormatHost(host) + ":" + port.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        }
-
-        private static string BuildProxyAuthorizationHeaderValue(ProxySettings proxy)
-        {
-            if (proxy?.Credentials == null)
-                return null;
-
-            var user = proxy.Credentials.UserName ?? string.Empty;
-            var pass = proxy.Credentials.Password ?? string.Empty;
-            var token = Convert.ToBase64String(Encoding.UTF8.GetBytes(user + ":" + pass));
-            return "Basic " + token;
-        }
-
-        private static IReadOnlyDictionary<string, object> CloneMetadataWith(
-            IReadOnlyDictionary<string, object> source,
-            string key,
-            object value)
-        {
-            var clone = source != null
-                ? new Dictionary<string, object>(source)
-                : new Dictionary<string, object>();
-
-            clone[key] = value;
-            return clone;
-        }
+        internal static Task<bool> TryDrainProxyChallengeBodyAsync(ParsedResponseHead head, CancellationToken ct) =>
+            ProxyConnector.TryDrainProxyChallengeBodyAsync(head, ct);
 
         /// <summary>
         /// Execute a single send attempt on the given lease. Returns the parsed response.
@@ -1866,12 +1326,6 @@ namespace TurboHTTP.Transport
         }
 
         /// <summary>
-        /// Largest 407 body drained so the forward-proxy retry can reuse the connection (#236);
-        /// a larger, chunked or close-delimited body closes the connection instead.
-        /// </summary>
-        private const int MaxProxyChallengeDrainBytes = 64 * 1024;
-
-        /// <summary>
         /// Settles the lease after <see cref="DispatchOnLeaseAsync"/> returned. Returns <c>true</c>
         /// when the response was delivered (the body source owns the lease); otherwise pools or
         /// destroys the lease and returns <c>false</c>.
@@ -1891,63 +1345,6 @@ namespace TurboHTTP.Transport
             }
         }
 
-        private static bool IsBasicProxyChallenge(ParsedResponseHead head)
-        {
-            return (int)head.StatusCode == 407 &&
-                AuthChallengeParser.OffersScheme(head.Headers.GetValues("Proxy-Authenticate"), "Basic");
-        }
-
-        /// <summary>
-        /// Consumes a forward-proxy 407 body so the connection can carry the authenticated retry.
-        /// Returns <c>false</c> when the connection must be closed instead: not keep-alive, a body
-        /// that is chunked, runs to close or exceeds <see cref="MaxProxyChallengeDrainBytes"/>, or
-        /// a read failure (cancellation included; the caller checks the token), or bytes left in the
-        /// reader after the body (RFC 9112 Section 9.3, #643). A pending read
-        /// ends as soon as <paramref name="ct"/> fires even when the platform never ends it (#345):
-        /// the reader races it into reader-owned memory, so <c>buffer</c> is never a read target
-        /// that outlives this call.
-        /// </summary>
-        internal static async Task<bool> TryDrainProxyChallengeBodyAsync(ParsedResponseHead head, CancellationToken ct)
-        {
-            if (!head.KeepAlive)
-                return false;
-            if (head.BodyKind == Http11ResponseBodyKind.Empty)
-                return !head.Reader.HasBufferedData;
-            if (head.BodyKind != Http11ResponseBodyKind.ContentLength)
-                return false;
-
-            var remaining = head.ContentLength.GetValueOrDefault();
-            if (remaining == 0)
-                return !head.Reader.HasBufferedData;
-            if (remaining < 0 || remaining > MaxProxyChallengeDrainBytes)
-                return false;
-
-            var buffer = ByteArrayPool.Rent((int)Math.Min(remaining, 16 * 1024));
-            try
-            {
-                while (remaining > 0)
-                {
-                    var read = await head.Reader
-                        .ReadAsync(buffer.AsMemory(0, (int)Math.Min(remaining, buffer.Length)), ct)
-                        .ConfigureAwait(false);
-                    if (read <= 0)
-                        return false;
-                    remaining -= read;
-                }
-
-                // Bytes past the 407 body: the connection state is unknown, so it is not reused.
-                return !head.Reader.HasBufferedData;
-            }
-            catch (Exception)
-            {
-                return false;
-            }
-            finally
-            {
-                ByteArrayPool.Return(buffer);
-            }
-        }
-
         private async Task<LeaseDispatchResult> DispatchOnLeaseAsync(
             ConnectionLease lease,
             UHttpRequest request,
@@ -1959,14 +1356,14 @@ namespace TurboHTTP.Transport
             TimeSpan firstByteTimeout = default)
         {
             ParsedResponseHead parsedHead;
-            using (RegisterDisposeOnCancel(lease.Connection, ct))
+            using (ConnectionCancellation.RegisterDisposeOnCancel(lease.Connection, ct))
             {
                 try
                 {
                     parsedHead = await SendOnLeaseAsync(lease, request, context, requestWriteState, ct, firstByteTimeout)
                         .ConfigureAwait(false);
                 }
-                catch (Exception ex) when (IsFailureFromCancellation(ex, ct))
+                catch (Exception ex) when (ConnectionCancellation.IsFailureFromCancellation(ex, ct))
                 {
                     throw new OperationCanceledException("HTTP/1.1 response header read was cancelled.", ex, ct);
                 }
@@ -1997,14 +1394,14 @@ namespace TurboHTTP.Transport
                 throw new ExpectationFailedRetrySignal();
             }
 
-            if (interceptBasicProxyChallenge && IsBasicProxyChallenge(head))
+            if (interceptBasicProxyChallenge && ProxyConnector.IsBasicProxyChallenge(head))
             {
                 // The 407 never reaches the handler: the caller retries once with Basic (#236).
                 // The drain stays under dispose-on-cancel like the head read (#162).
                 bool drained;
-                using (RegisterDisposeOnCancel(lease.Connection, ct))
+                using (ConnectionCancellation.RegisterDisposeOnCancel(lease.Connection, ct))
                 {
-                    drained = await TryDrainProxyChallengeBodyAsync(head, ct).ConfigureAwait(false);
+                    drained = await ProxyConnector.TryDrainProxyChallengeBodyAsync(head, ct).ConfigureAwait(false);
                 }
 
                 ct.ThrowIfCancellationRequested();
@@ -2120,7 +1517,7 @@ namespace TurboHTTP.Transport
 
         /// <summary>
         /// Ends a read the exchange gave up on (the first-byte watchdog, a cancelled expect-continue
-        /// wait): shuts the socket down, as <see cref="RegisterDisposeOnCancel"/> does, because Mono and
+        /// wait): shuts the socket down, as <see cref="ConnectionCancellation.RegisterDisposeOnCancel"/> does, because Mono and
         /// IL2CPP ignore a read token once the read is pending, and disposes the lease, which closes the
         /// connection and gives the per-host permit back. Idempotent.
         /// </summary>
