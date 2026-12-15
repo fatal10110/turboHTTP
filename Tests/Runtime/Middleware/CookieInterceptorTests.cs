@@ -449,7 +449,7 @@ namespace TurboHTTP.Tests.Middleware
         }
 
         [Test]
-        public void CookieJar_UnquotesCookieValues()
+        public void CookieJar_PreservesSurroundingQuotesInCookieValues()
         {
             var jar = new CookieJar();
             var now = DateTime.UtcNow;
@@ -465,7 +465,7 @@ namespace TurboHTTP.Tests.Middleware
                 isCrossSiteRequest: false,
                 utcNowOverride: now.AddSeconds(1));
 
-            Assert.AreEqual("token=abc", header);
+            Assert.AreEqual("token=\"abc\"", header);
         }
 
         [Test]
