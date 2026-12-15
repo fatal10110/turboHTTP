@@ -255,31 +255,55 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await serverCodec.WriteFrameAsync(BuildResponseHeadersFrame(streamId, 200), cts.Token);
                 var response = await responseTask;
 
-                await serverCodec.WriteFrameAsync(BuildDataFrame(streamId, "stall", endStream: false), cts.Token);
-                await PoolLeakPingBarrierAsync(serverCodec, cts.Token); // the chunk is buffered, unread
-
-                long stallMs = conn.StallTimeoutMilliseconds;
-                conn.ScanForStalledStreams(Stopwatch.GetTimestamp() + Stopwatch.Frequency * (stallMs / 1000 + 60));
-
-                var rst = await ReadFrameMatchingAsync(
-                    serverCodec, f => f.Type == Http2FrameType.RstStream && f.StreamId == streamId, cts.Token);
-                Assert.AreEqual((uint)Http2ErrorCode.Cancel, ReadErrorCode(rst));
-
-                var buffer = new byte[16];
-                for (int i = 0; i < 2; i++)
+                try
                 {
-                    var error = AssertAsync.ThrowsAsync<UHttpException>(
+                    await serverCodec.WriteFrameAsync(BuildDataFrame(streamId, "stall", endStream: false), cts.Token);
+                    await PoolLeakPingBarrierAsync(serverCodec, cts.Token); // the chunk is buffered, unread
+
+                    // The transport body source itself, below the response stream's own disposed check.
+                    var bodySource = response.BodySourceForTesting;
+                    Assert.IsInstanceOf<Http2ResponseBodySource>(bodySource);
+
+                    long stallMs = conn.StallTimeoutMilliseconds;
+                    conn.ScanForStalledStreams(Stopwatch.GetTimestamp() + Stopwatch.Frequency * (stallMs / 1000 + 60));
+
+                    var rst = await ReadFrameMatchingAsync(
+                        serverCodec, f => f.Type == Http2FrameType.RstStream && f.StreamId == streamId, cts.Token);
+                    Assert.AreEqual((uint)Http2ErrorCode.Cancel, ReadErrorCode(rst));
+
+                    var buffer = new byte[16];
+                    for (int i = 0; i < 2; i++)
+                    {
+                        var error = AssertAsync.ThrowsAsync<UHttpException>(
+                            async () => await response.Body.ReadAsync(buffer, 0, buffer.Length, cts.Token));
+                        Assert.AreEqual(UHttpErrorType.Timeout, error.HttpError.Type);
+                        StringAssert.Contains("stalled", error.Message);
+                        StringAssert.Contains((stallMs / 1000).ToString() + "s", error.Message);
+
+                        var sourceError = AssertAsync.ThrowsAsync<UHttpException>(
+                            async () => await bodySource.ReadAsync(buffer.AsMemory(), cts.Token));
+                        Assert.AreEqual(UHttpErrorType.Timeout, sourceError.HttpError.Type,
+                            "the aborted source keeps reporting the stall fault until the caller disposes it");
+                    }
+
+                    // A body that ended in a transport fault has nothing to drain: no throw, no wait.
+                    await bodySource.DrainAsync(cts.Token);
+
+                    // The caller's own Dispose: only now does the source report ObjectDisposedException.
+                    await bodySource.DisposeAsync();
+                    AssertAsync.ThrowsAsync<ObjectDisposedException>(
+                        async () => await bodySource.ReadAsync(buffer.AsMemory(), cts.Token));
+
+                    await response.DisposeAsync();
+                    AssertAsync.ThrowsAsync<ObjectDisposedException>(
                         async () => await response.Body.ReadAsync(buffer, 0, buffer.Length, cts.Token));
-                    Assert.AreEqual(UHttpErrorType.Timeout, error.HttpError.Type);
-                    StringAssert.Contains("stalled", error.Message);
-                    StringAssert.Contains((stallMs / 1000).ToString() + "s", error.Message);
                 }
-
-                await response.DisposeAsync();
-                AssertAsync.ThrowsAsync<ObjectDisposedException>(
-                    async () => await response.Body.ReadAsync(buffer, 0, buffer.Length, cts.Token));
-
-                conn.Dispose();
+                finally
+                {
+                    // A failed assertion still disposes the response (testing.md) and the connection.
+                    await response.DisposeAsync();
+                    conn.Dispose();
+                }
             });
         }
 
