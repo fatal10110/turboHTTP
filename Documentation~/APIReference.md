@@ -193,7 +193,8 @@ using var response2 = await client.Post(url).WithJsonBody(data).SendBufferedAsyn
 Every JSON helper (`AsJson<T>`, `TryAsJson`, `WithJsonBody`, `GetJsonAsync`/`PostJsonAsync`/..., the mocks,
 `GetJsonCoroutine<T>`, `JsonWebSocketSerializer<T>`) goes through `JsonSerializer.Default`:
 
-- **At startup** (TurboHTTP.Complete's bootstrap, every platform except WebGL) the default is
+- **At startup** (TurboHTTP.Complete's bootstrap, every platform except WebGL, where builds need the
+  `TURBOHTTP_ALLOW_WEBGL_BUILD` opt-out and TurboHTTP.Complete is not compiled) the default is
   `JsonUtilitySerializer`, backed by Unity's `JsonUtility`. Custom types follow `JsonUtility` rules:
   `[Serializable]` classes or structs with public (or `[SerializeField]`) fields, nested `[Serializable]`
   types, arrays and `List<T>` fields. Properties, dictionary fields, polymorphic fields and anonymous
