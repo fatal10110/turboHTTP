@@ -345,7 +345,8 @@ namespace TurboHTTP.Unity
         /// Leaves the lifecycle after the dispatcher object was destroyed outside application quit and
         /// domain reload (#967): queued work fails with <see cref="OperationCanceledException"/>, the
         /// state returns to <see cref="MainThreadDispatcherLifecycleState.Uninitialized"/> and the work
-        /// queue keeps accepting work, so the next main-thread access creates a fresh instance.
+        /// queue rejects new work until the next main-thread access creates a fresh instance, which
+        /// re-opens the queue (<see cref="EnsureInstanceReady"/>).
         /// </summary>
         private static void ResetAfterUnexpectedDestroy(MainThreadDispatcher destroyed)
         {
@@ -748,6 +749,11 @@ namespace TurboHTTP.Unity
                         "from a worker thread. Access MainThreadDispatcher.Instance from the " +
                         "Unity main thread during startup before dispatching background work.");
                 }
+
+                // After an unexpected destroy (#967) the queue was closed by FailAll; re-open it for the
+                // new instance. Terminal states never get here (RejectIfUnavailable throws above).
+                if (State == MainThreadDispatcherLifecycleState.Uninitialized)
+                    WorkQueue.Reset();
 
                 Volatile.Write(ref _state, (int)MainThreadDispatcherLifecycleState.Initializing);
 

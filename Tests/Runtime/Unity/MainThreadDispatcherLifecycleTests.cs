@@ -21,6 +21,9 @@ namespace TurboHTTP.Tests.UnityModule
         private const string HookTypeName = "PlayerLoopDispatchMarker";
         private const int FrameBound = 10;
 
+        // MainThreadDispatcher.PlayerLoopCheckIntervalFrames (private).
+        private const int HookCheckIntervalFrames = 30;
+
         [UnityTest]
         public IEnumerator PlayerLoopReplaced_WorkerDispatchStillCompletes_AndHookIsReinstalled()
         {
@@ -51,6 +54,12 @@ namespace TurboHTTP.Tests.UnityModule
                 Assert.AreEqual(TaskStatus.RanToCompletion, work.Status,
                     "worker-dispatched work drains after the PlayerLoop was replaced");
                 Assert.AreEqual(1, Volatile.Read(ref ran));
+
+                // The reinstall check runs at most once per PlayerLoopCheckIntervalFrames, and an
+                // earlier test may have left the next check up to that many frames away.
+                for (var i = 0; i < HookCheckIntervalFrames + FrameBound &&
+                                !ContainsHook(PlayerLoop.GetCurrentPlayerLoop()); i++)
+                    yield return null;
                 Assert.IsTrue(ContainsHook(PlayerLoop.GetCurrentPlayerLoop()),
                     "the dispatcher reinstalls its hook into the replaced loop");
             }
