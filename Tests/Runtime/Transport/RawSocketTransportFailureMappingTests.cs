@@ -107,7 +107,10 @@ namespace TurboHTTP.Tests.Transport
         public void UncanceledFailures_KeepTheirMapping()
         {
             AssertError(Map(new IOException("reset"), false, false), UHttpErrorType.NetworkError);
-            AssertError(Map(new FormatException("bad chunk"), false, false), UHttpErrorType.NetworkError);
+            AssertError(Map(Http11ResponseException.Malformed("bad chunk"), false, false), UHttpErrorType.NetworkError);
+            // #669: a raw FormatException no longer means "malformed response" (the parser throws its own
+            // type); one from elsewhere, e.g. the caller's body stream, is not a network error.
+            AssertError(Map(new FormatException("not from the parser"), false, false), UHttpErrorType.Unknown);
             AssertError(Map(new HttpFieldValidationException("bad header"), false, false), UHttpErrorType.InvalidRequest);
             AssertError(Map(new InvalidOperationException("boom"), false, false), UHttpErrorType.Unknown);
 

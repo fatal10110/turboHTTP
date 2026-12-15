@@ -108,7 +108,9 @@ namespace TurboHTTP.Transport.Http1
 
             var statusLine = await reader.ReadLineAsync(ct).ConfigureAwait(false);
             if (statusLine == null)
-                throw Fail("Proxy closed the connection before sending a CONNECT response.");
+                throw Fail(
+                    Http11FailureKind.ClosedBeforeStatusLine,
+                    "Proxy closed the connection before sending a CONNECT response.");
 
             var statusCode = ParseStatusCode(statusLine);
             var isHttp10 = statusLine.StartsWith("HTTP/1.0 ", StringComparison.Ordinal);
@@ -168,6 +170,7 @@ namespace TurboHTTP.Transport.Http1
                 if (!EndsWithChunked(transferEncoding))
                 {
                     throw Fail(
+                        Http11FailureKind.UnsupportedFraming,
                         "Proxy CONNECT response used an unsupported Transfer-Encoding. " +
                         "The connection cannot be safely reused.");
                 }
@@ -205,12 +208,12 @@ namespace TurboHTTP.Transport.Http1
                 {
                     chunkSize = Http11ResponseParser.ParseChunkSizeLine(sizeLine);
                 }
-                catch (FormatException ex)
+                catch (Http11ResponseException ex)
                 {
-                    throw new UHttpException(new UHttpError(
-                        UHttpErrorType.NetworkError,
+                    throw Http11Failure.ResponseFailure(
+                        Http11FailureKind.MalformedResponse,
                         "Invalid chunked proxy CONNECT response body.",
-                        ex));
+                        ex);
                 }
 
                 if (chunkSize < 0 || chunkSize > MaxDrainBytes)
@@ -307,10 +310,13 @@ namespace TurboHTTP.Transport.Http1
             return false;
         }
 
-        private static UHttpException Fail(string message)
-        {
-            return new UHttpException(new UHttpError(UHttpErrorType.NetworkError, message));
-        }
+        // Every reply fault maps through the shared HTTP/1.1 mapping (#669): a NetworkError whose
+        // inner Http11ResponseException carries the kind.
+        private static UHttpException Fail(string message) =>
+            Fail(Http11FailureKind.MalformedResponse, message);
+
+        private static UHttpException Fail(Http11FailureKind kind, string message) =>
+            Http11Failure.ResponseFailure(kind, message);
 
         /// <summary>
         /// Byte-at-a-time line reader over one reply. Owns one pooled line buffer, returned on

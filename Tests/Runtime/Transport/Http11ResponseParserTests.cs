@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Transport.Http1;
+using TurboHTTP.Transport.Internal;
 
 namespace TurboHTTP.Tests.Transport
 {
@@ -231,7 +232,7 @@ namespace TurboHTTP.Tests.Transport
                            "0\r\n" +
                            "X-Allowed: ok\rinjected\r\n\r\n";
 
-            AssertAsync.ThrowsAsync<FormatException>(async () => await ParseAsync(response));
+            AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(response));
         }
 
         [Test]
@@ -243,7 +244,7 @@ namespace TurboHTTP.Tests.Transport
                            "0\r\n" +
                            "X-Allowed: " + overlongValue + "\r\n\r\n";
 
-            AssertAsync.ThrowsAsync<FormatException>(async () => await ParseAsync(response));
+            AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(response));
         }
 
         [Test]
@@ -259,7 +260,7 @@ namespace TurboHTTP.Tests.Transport
                            "X-Four: " + oversizedValue + "\r\n" +
                            "X-Five: " + oversizedValue + "\r\n\r\n";
 
-            AssertAsync.ThrowsAsync<FormatException>(async () => await ParseAsync(response));
+            AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(response));
         }
 
         [Test]
@@ -285,7 +286,7 @@ namespace TurboHTTP.Tests.Transport
             var response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" +
                            "ZZ\r\nX\r\n0\r\n\r\n";
 
-            AssertAsync.ThrowsAsync<FormatException>(async () => await ParseAsync(response));
+            AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(response));
         }
 
         [Test]
@@ -456,7 +457,7 @@ namespace TurboHTTP.Tests.Transport
             var bytes = Encoding.ASCII.GetBytes(line);
             using var ms = new MemoryStream(bytes);
             using var reader = new Http11ResponseParser.BufferedStreamReader(ms);
-            AssertAsync.ThrowsAsync<FormatException>(async () =>
+            AssertAsync.ThrowsAsync<Http11ResponseException>(async () =>
                 await reader.ReadLineAsync(CancellationToken.None, Http11ResponseParser.MaxHeaderLineLength));
         }
 
@@ -476,7 +477,7 @@ namespace TurboHTTP.Tests.Transport
             }
             sb.Append("\r\n");
 
-            AssertAsync.ThrowsAsync<FormatException>(async () => await ParseAsync(sb.ToString()));
+            AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(sb.ToString()));
         }
 
         [Test]
@@ -486,21 +487,21 @@ namespace TurboHTTP.Tests.Transport
             // bytes as the body would be silently wrong (#40).
             var response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n" +
                            "3\r\nabc\r\n0\r\n\r\n";
-            AssertAsync.ThrowsAsync<NotSupportedException>(async () => await ParseAsync(response));
+            AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(response));
         }
 
         [Test]
         public void Parse_TransferEncodingOnlyGzip_ThrowsNotSupportedException()
         {
             var response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n";
-            AssertAsync.ThrowsAsync<NotSupportedException>(async () => await ParseAsync(response));
+            AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(response));
         }
 
         [Test]
         public void Parse_TransferEncoding_NonTokenChunkedSuffix_ThrowsNotSupportedException()
         {
             var response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: notchunked\r\n\r\n";
-            AssertAsync.ThrowsAsync<NotSupportedException>(async () => await ParseAsync(response));
+            AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(response));
         }
 
         [Test]
@@ -510,7 +511,7 @@ namespace TurboHTTP.Tests.Transport
             {
                 var response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: notchunked\r\n\r\n";
                 using var ms = new MemoryStream(Encoding.ASCII.GetBytes(response));
-                AssertAsync.ThrowsAsync<NotSupportedException>(async () =>
+                AssertAsync.ThrowsAsync<Http11ResponseException>(async () =>
                     await Http11ResponseParser.ParseHeadAsync(ms, HttpMethod.GET, CancellationToken.None));
             }).GetAwaiter().GetResult();
         }
@@ -568,7 +569,7 @@ namespace TurboHTTP.Tests.Transport
         public void Parse_MultipleContentLength_Conflicting_ThrowsFormatException()
         {
             var response = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nHey";
-            AssertAsync.ThrowsAsync<FormatException>(async () => await ParseAsync(response));
+            AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(response));
         }
 
         [Test]
@@ -661,7 +662,7 @@ namespace TurboHTTP.Tests.Transport
                 sb.Append("HTTP/1.1 100 Continue\r\n\r\n");
             sb.Append("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
 
-            AssertAsync.ThrowsAsync<FormatException>(async () => await ParseAsync(sb.ToString()));
+            AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(sb.ToString()));
         }
 
         [Test]
@@ -748,14 +749,14 @@ namespace TurboHTTP.Tests.Transport
         public void Parse_ContentLength_Negative_ThrowsFormatException()
         {
             var response = "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n";
-            AssertAsync.ThrowsAsync<FormatException>(async () => await ParseAsync(response));
+            AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(response));
         }
 
         [Test]
         public void Parse_ContentLength_NonNumeric_ThrowsFormatException()
         {
             var response = "HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n";
-            AssertAsync.ThrowsAsync<FormatException>(async () => await ParseAsync(response));
+            AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(response));
         }
 
         [Test]

@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
+using TurboHTTP.Transport.Internal;
 using TurboHTTP.Transport.Tcp;
 using TurboHTTP.Core.Internal;
 
@@ -165,73 +166,14 @@ namespace TurboHTTP.Transport.Http1
                             throw new InvalidOperationException($"Unsupported HTTP/1.1 body kind: {_bodyKind}");
                     }
                 }
-                catch (OperationCanceledException ex)
+                catch (Exception ex)
                 {
-                    Exception terminalException = ex;
-                    if (_transportReadToken.CanBeCanceled &&
-                        _transportReadToken.IsCancellationRequested &&
-                        !ct.IsCancellationRequested)
-                    {
-                        terminalException = CreateTimeoutException(ex);
-                    }
-
-                    TrySetTrailersException(terminalException);
-                    CloseBody();
-                    throw terminalException;
-                }
-                catch (FormatException ex)
-                {
-                    var wrapped = new UHttpException(new UHttpError(
-                        UHttpErrorType.NetworkError,
-                        $"Malformed HTTP response: {ex.Message}",
-                        ex));
-                    TrySetTrailersException(wrapped);
-                    CloseBody();
-                    throw wrapped;
-                }
-                catch (NotSupportedException ex)
-                {
-                    var wrapped = new UHttpException(new UHttpError(
-                        UHttpErrorType.NetworkError,
-                        $"Unsupported HTTP response: {ex.Message}",
-                        ex));
-                    TrySetTrailersException(wrapped);
-                    CloseBody();
-                    throw wrapped;
-                }
-                catch (IOException ex)
-                {
-                    Exception terminalException;
-                    if (_transportReadToken.CanBeCanceled &&
-                        _transportReadToken.IsCancellationRequested &&
-                        !ct.IsCancellationRequested)
-                    {
-                        terminalException = CreateTimeoutException(ex);
-                    }
-                    else
-                    {
-                        terminalException = new UHttpException(
-                            new UHttpError(UHttpErrorType.NetworkError, ex.Message, ex));
-                    }
-
-                    TrySetTrailersException(terminalException);
-                    CloseBody();
-                    throw terminalException;
-                }
-                catch (SocketException ex)
-                {
-                    Exception terminalException;
-                    if (_transportReadToken.CanBeCanceled &&
-                        _transportReadToken.IsCancellationRequested &&
-                        !ct.IsCancellationRequested)
-                    {
-                        terminalException = CreateTimeoutException(ex);
-                    }
-                    else
-                    {
-                        terminalException = new UHttpException(
-                            new UHttpError(UHttpErrorType.NetworkError, ex.Message, ex));
-                    }
+                    // One clause (#320) and the shared HTTP/1.1 mapping (#669): the transport read
+                    // deadline makes an I/O fault or a cancellation the caller did not request a
+                    // timeout; an unmapped exception escapes unchanged.
+                    Exception terminalException = MapReadFailure(ex, ct);
+                    if (terminalException == null)
+                        throw;
 
                     TrySetTrailersException(terminalException);
                     CloseBody();
@@ -442,7 +384,7 @@ namespace TurboHTTP.Transport.Http1
 
                 totalTrailerBytes += line.Length;
                 if (totalTrailerBytes > Http11ResponseParser.MaxTotalTrailerBytes)
-                    throw new FormatException("Response trailers exceed maximum size");
+                    throw Http11ResponseException.Malformed("Response trailers exceed maximum size");
 
                 trailers ??= new HttpHeaders();
                 // Match the buffered parser path: invalid/prohibited trailers are ignored for
@@ -727,6 +669,23 @@ namespace TurboHTTP.Transport.Http1
             }
 
             toDispose?.Dispose();
+        }
+
+        /// <summary>
+        /// Maps a body-read failure: a cancellation or I/O fault while the transport read deadline (and
+        /// not <paramref name="ct"/>) is cancelled is a timeout, any other cancellation passes through, and
+        /// the rest goes through <see cref="Http11Failure.TryMap"/>. Null means "not ours, rethrow".
+        /// </summary>
+        private Exception MapReadFailure(Exception ex, CancellationToken ct)
+        {
+            bool deadline = _transportReadToken.CanBeCanceled &&
+                _transportReadToken.IsCancellationRequested &&
+                !ct.IsCancellationRequested;
+            if (ex is OperationCanceledException)
+                return deadline ? CreateTimeoutException(ex) : ex;
+            if (deadline && (ex is IOException || ex is SocketException))
+                return CreateTimeoutException(ex);
+            return Http11Failure.TryMap(ex);
         }
 
         private UHttpException CreateTimeoutException(Exception inner)
