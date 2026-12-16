@@ -10,8 +10,6 @@ namespace TurboHTTP.Observability
 {
     internal sealed class LoggingHandler : IHttpHandler
     {
-        private const int MaxPreviewBytes = LoggingInterceptor.MaxBodyPreviewBytes;
-
         private readonly IHttpHandler _inner;
         private readonly Action<string> _log;
         private readonly UHttpRequest _request;
@@ -29,7 +27,6 @@ namespace TurboHTTP.Observability
         private string _responseContentType;
         private long _bytesReceived;
         private int _statusCode;
-        private string _statusText;
         private int _completionLogged;
 
         internal LoggingHandler(
@@ -68,7 +65,6 @@ namespace TurboHTTP.Observability
             RequestContext context)
         {
             _statusCode = statusCode;
-            _statusText = statusCode.ToString();
 
             var builder = new StringBuilder();
             builder.Append("<- ")
@@ -77,9 +73,6 @@ namespace TurboHTTP.Observability
                 .Append(_displayUrl)
                 .Append(" -> ")
                 .Append(statusCode);
-
-            if (_logLevel >= LoggingInterceptor.LogLevel.Standard)
-                builder.Append(' ').Append(_statusText);
 
             if (_logLevel >= LoggingInterceptor.LogLevel.Detailed && _logHeaders)
             {
@@ -114,10 +107,6 @@ namespace TurboHTTP.Observability
             try
             {
                 await _inner.OnResponseStartAsync(statusCode, headers, bodyToForward, context).ConfigureAwait(false);
-            }
-            catch
-            {
-                throw;
             }
             finally
             {
@@ -180,9 +169,9 @@ namespace TurboHTTP.Observability
                 return;
 
             if (_bodyPreview == null)
-                _bodyPreview = ByteArrayPool.Rent(MaxPreviewBytes);
+                _bodyPreview = ByteArrayPool.Rent(LoggingInterceptor.MaxBodyPreviewBytes);
 
-            var remaining = MaxPreviewBytes - _bodyPreviewLength;
+            var remaining = LoggingInterceptor.MaxBodyPreviewBytes - _bodyPreviewLength;
             if (remaining > 0)
             {
                 var copyLength = Math.Min(remaining, chunk.Length);
@@ -205,7 +194,9 @@ namespace TurboHTTP.Observability
             {
                 if (error == null)
                 {
-                    LogCompletion(context);
+                    // The completion line carries the elapsed time: Standard and above (#1049).
+                    if (_logLevel >= LoggingInterceptor.LogLevel.Standard)
+                        LogCompletion(context);
                 }
                 else
                 {
@@ -220,18 +211,26 @@ namespace TurboHTTP.Observability
 
         private void LogError(Exception error, RequestContext context)
         {
-            var elapsed = context.Elapsed - _started;
-            if (elapsed < TimeSpan.Zero)
-                elapsed = TimeSpan.Zero;
-
             var builder = new StringBuilder();
             builder.Append("X ")
                 .Append(_request.Method)
                 .Append(' ')
                 .Append(_displayUrl)
-                .Append(" -> ERROR (")
-                .Append(elapsed.TotalMilliseconds.ToString("F0"))
-                .Append("ms)\n  ");
+                .Append(" -> ERROR");
+
+            // Minimal logs URL and status only; the elapsed time starts at Standard (#1049).
+            if (_logLevel >= LoggingInterceptor.LogLevel.Standard)
+            {
+                var elapsed = context.Elapsed - _started;
+                if (elapsed < TimeSpan.Zero)
+                    elapsed = TimeSpan.Zero;
+
+                builder.Append(" (")
+                    .Append(elapsed.TotalMilliseconds.ToString("F0"))
+                    .Append("ms)");
+            }
+
+            builder.Append("\n  ");
             LoggingInterceptor.AppendEscaped(
                 builder,
                 error != null
