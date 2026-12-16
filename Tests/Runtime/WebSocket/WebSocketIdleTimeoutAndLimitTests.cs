@@ -77,11 +77,10 @@ namespace TurboHTTP.Tests.WebSocket
                 var connection = new WebSocketConnection();
                 try
                 {
+                    // The peer stops reading once the client starts its Close frame: the idle Close
+                    // never reaches the wire. Armed from construction, so it does not race the timer.
                     await connection.ConnectAsync(TestUri, peer, options, CancellationToken.None)
                         .ConfigureAwait(false);
-
-                    // The peer stops reading: the idle Close frame never reaches the wire.
-                    stalling.Stall();
 
                     await WaitUntilAsync(
                         () => connection.State == WebSocketState.Closed,
@@ -243,7 +242,10 @@ namespace TurboHTTP.Tests.WebSocket
             }
         }
 
-        /// <summary>Once stalled, writes never complete and ignore their token until the stream is disposed.</summary>
+        /// <summary>
+        /// From the first write that starts a Close frame (opcode 0x8 in the first byte; the handshake
+        /// starts with 'G'), every write never completes and ignores its token until the stream is disposed.
+        /// </summary>
         private sealed class StallingWriteStream : Stream
         {
             private readonly Stream _inner;
@@ -259,7 +261,13 @@ namespace TurboHTTP.Tests.WebSocket
 
             public int StalledWrites => Volatile.Read(ref _stalledWrites);
 
-            public void Stall() => Interlocked.Exchange(ref _stalled, 1);
+            private bool ShouldStall(byte firstByte, int count)
+            {
+                if (count > 0 && (firstByte & 0x0F) == 0x8)
+                    Interlocked.Exchange(ref _stalled, 1);
+
+                return Volatile.Read(ref _stalled) != 0;
+            }
 
             public override bool CanRead => true;
             public override bool CanWrite => true;
@@ -281,7 +289,7 @@ namespace TurboHTTP.Tests.WebSocket
 
             public override void Write(byte[] buffer, int offset, int count)
             {
-                if (Volatile.Read(ref _stalled) != 0)
+                if (ShouldStall(count > 0 ? buffer[offset] : (byte)0, count))
                     throw new NotSupportedException("Synchronous writes are not expected.");
 
                 _inner.Write(buffer, offset, count);
@@ -289,7 +297,7 @@ namespace TurboHTTP.Tests.WebSocket
 
             public override async Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
             {
-                if (Volatile.Read(ref _stalled) != 0)
+                if (ShouldStall(count > 0 ? buffer[offset] : (byte)0, count))
                 {
                     await StallUntilDisposedAsync().ConfigureAwait(false);
                     return;
@@ -300,7 +308,7 @@ namespace TurboHTTP.Tests.WebSocket
 
             public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
             {
-                if (Volatile.Read(ref _stalled) != 0)
+                if (ShouldStall(buffer.Length > 0 ? buffer.Span[0] : (byte)0, buffer.Length))
                 {
                     await StallUntilDisposedAsync().ConfigureAwait(false);
                     return;
