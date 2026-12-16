@@ -94,6 +94,15 @@ namespace TurboHTTP.WebSocket
         public int? HandshakeStatusCode { get; }
 
         /// <summary>
+        /// Gets the <c>Location</c> header of the server's response when the opening handshake failed with a
+        /// response that carried one, typically a 3xx redirect (RFC 9110 section 10.2.2), or <c>null</c>.
+        /// The value is the server's URI reference as received: the client does not follow redirects during the
+        /// handshake (RFC 6455 section 4.1), so a caller that trusts the new location connects to it itself.
+        /// </summary>
+        public string HandshakeLocation =>
+            (InnerException as WebSocketHandshakeException)?.Result.ResponseHeaders.Get("Location");
+
+        /// <summary>
         /// Determines if the error represents a potentially transient state that can be retried, by the
         /// same rule as <see cref="UHttpError.IsRetryable"/>: dropped connections, network and proxy
         /// failures, DNS failures and timeouts are retryable; certificate failures, invalid requests and
@@ -147,9 +156,10 @@ namespace TurboHTTP.WebSocket
         /// <summary>
         /// True when a connect attempt that failed with this error fails the same way on every attempt,
         /// so the resilient client stops reconnecting: a certificate failure, an invalid request, a
-        /// cleartext policy refusal, a 407 from the proxy, a 4xx rejection of the opening handshake
-        /// other than 408 and 429 (RFC 9110 section 15.5.9, RFC 6585 section 4: the server may accept a
-        /// later attempt), and a TLS handshake that failed for a reason other than the certificate
+        /// cleartext policy refusal, a 407 from the proxy, a 3xx answer to the opening handshake (redirects
+        /// are not followed, RFC 6455 section 4.1, so the same URI gets the same answer, #1107), a 4xx
+        /// rejection other than 408 and 429 (RFC 9110 section 15.5.9, RFC 6585 section 4: the server may
+        /// accept a later attempt), and a TLS handshake that failed for a reason other than the certificate
         /// (<see cref="WebSocketError.HandshakeFailed"/> with no status, caused by an
         /// <see cref="AuthenticationException"/>: no shared protocol version or cipher suite, an
         /// unrecognized server name, no usable platform TLS; RFC 8446 section 6.2, #1349). Everything
@@ -173,6 +183,9 @@ namespace TurboHTTP.WebSocket
                         return InnerException is AuthenticationException;
 
                     int status = HandshakeStatusCode.Value;
+                    if (status >= 300 && status < 400)
+                        return true;
+
                     return status >= 400 && status < 500 && !IsTransientHandshakeStatus(status);
 
                 default:
