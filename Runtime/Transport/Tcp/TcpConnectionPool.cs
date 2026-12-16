@@ -741,10 +741,13 @@ namespace TurboHTTP.Transport.Tcp
         /// <summary>
         /// Enqueue a live connection for reuse. Called by ConnectionLease.ReturnToPool().
         /// Does NOT release the semaphore — that is handled by ConnectionLease.Dispose().
+        /// A connection whose TLS stream still holds peer bytes past the completed response is
+        /// closed instead (#1173, RFC 9112 Section 9.3): the next request would parse them.
         /// </summary>
         internal void EnqueueConnection(PooledConnection connection)
         {
-            if (Volatile.Read(ref _disposed) != 0 || connection == null || !connection.IsAlive)
+            if (Volatile.Read(ref _disposed) != 0 || connection == null || !connection.IsAlive
+                || HasBufferedTlsInput(connection))
             {
                 connection?.Dispose();
                 return;
@@ -971,11 +974,16 @@ namespace TurboHTTP.Transport.Tcp
         /// 1. The previous response was not fully consumed
         /// 2. The server sent unexpected data
         /// In either case, the connection is not safe to reuse — close it.
-        /// TLS caveat: Socket.Available only reports kernel-buffered bytes and cannot see
-        /// decrypted bytes buffered inside SslStream. This check is best-effort only.
+        /// TLS: Socket.Available only reports kernel-buffered (cipher)text. Input the TLS stream
+        /// already took off the socket is checked through <see cref="ITlsBufferedInput"/> (BouncyCastle,
+        /// #1173). SslStream exposes no such count, so for SslStream connections plaintext it
+        /// buffered internally stays invisible: that part of the check is best effort only.
         /// </summary>
         private static bool HasUnexpectedData(PooledConnection connection)
         {
+            if (HasBufferedTlsInput(connection))
+                return true;
+
             try
             {
                 if (connection.Socket == null || !connection.Socket.Connected)
@@ -984,6 +992,17 @@ namespace TurboHTTP.Transport.Tcp
             }
             catch (ObjectDisposedException) { return true; }
             catch (SocketException) { return true; }
+        }
+
+        /// <summary>
+        /// True when the connection's TLS stream holds peer input nobody read (#1173). Only
+        /// streams implementing <see cref="ITlsBufferedInput"/> (BouncyCastle) can answer;
+        /// SslStream and plain streams report false (best effort, see <see cref="HasUnexpectedData"/>).
+        /// Called only while no read owns the stream: a returned or idle connection.
+        /// </summary>
+        private static bool HasBufferedTlsInput(PooledConnection connection)
+        {
+            return connection.Stream is ITlsBufferedInput tls && tls.HasBufferedInput;
         }
 
         private void EvictSemaphoresIfNeeded(string currentKey)
