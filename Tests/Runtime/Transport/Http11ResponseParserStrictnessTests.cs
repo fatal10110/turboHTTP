@@ -69,7 +69,7 @@ namespace TurboHTTP.Tests.Transport
         {
             var ex = AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(string.Empty));
             Assert.AreEqual(Http11FailureKind.ClosedBeforeStatusLine, ex.Kind);
-            Assert.AreEqual("Empty HTTP status line", ex.Message);
+            Assert.AreEqual(Http11ResponseParser.ClosedBeforeStatusLineMessage, ex.Message);
         }
 
         [Test]
@@ -195,15 +195,16 @@ namespace TurboHTTP.Tests.Transport
         }
 
         [Test]
-        public void ParseHead_Http10WithTransferEncoding_ReadsToCloseAndIsNotReused()
+        public void ParseHead_Http10WithChunkedTransferEncoding_IsChunkedAndIsNotReused()
         {
             AssertAsync.Run(async () =>
             {
+                // RFC 9112 Section 6.1 (faulty framing: close after) and 6.3 item 4 (chunked frames the body), #649.
                 using var head = await ParseHeadAsync(
                     "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n" +
                     "1\r\na\r\n0\r\n\r\n");
 
-                Assert.AreEqual(Http11ResponseBodyKind.ReadToEnd, head.BodyKind);
+                Assert.AreEqual(Http11ResponseBodyKind.Chunked, head.BodyKind);
                 Assert.IsFalse(head.KeepAlive);
                 Assert.IsNull(head.ContentLength);
                 Assert.IsNull(head.Headers.Get("Content-Length"));
@@ -241,17 +242,30 @@ namespace TurboHTTP.Tests.Transport
         }
 
         [Test]
-        public void Parse_ObsFoldContinuationLine_ThrowsFormatException()
+        public void Parse_ObsFoldContinuationLine_IsUnfoldedIntoThePreviousField()
         {
-            AssertAsync.ThrowsAsync<Http11ResponseException>(
-                async () => await ParseAsync("HTTP/1.1 200 OK\r\nX-A: one\r\n two\r\nContent-Length: 0\r\n\r\n"));
+            AssertAsync.Run(async () =>
+            {
+                // RFC 9112 Section 5.2: a user agent replaces obs-fold with SP (#651).
+                var parsed = await ParseAsync("HTTP/1.1 200 OK\r\nX-A: one\r\n  two  \r\nContent-Length: 0\r\n\r\n");
+                Assert.AreEqual("one two", parsed.Headers.Get("X-A"));
+                Assert.AreEqual(1, parsed.Headers.GetValues("X-A").Count);
+                Assert.AreEqual("0", parsed.Headers.Get("Content-Length"));
+            });
         }
 
         [Test]
-        public void Parse_ObsFoldWithTab_ThrowsFormatException()
+        public void Parse_ObsFoldWithTab_IsUnfoldedAndNeverCreatesAField()
         {
-            AssertAsync.ThrowsAsync<Http11ResponseException>(
-                async () => await ParseAsync("HTTP/1.1 200 OK\r\nX-A: one\r\n\tContent-Length: 0\r\n\r\n"));
+            AssertAsync.Run(async () =>
+            {
+                // The folded text looks like a field line but stays part of X-A's value.
+                var parsed = await ParseAsync("HTTP/1.1 200 OK\r\nX-A: one\r\n\tContent-Length: 5\r\nContent-Length: 0\r\n\r\n");
+                Assert.AreEqual("one Content-Length: 5", parsed.Headers.Get("X-A"));
+                Assert.AreEqual(1, parsed.Headers.GetValues("Content-Length").Count);
+                Assert.AreEqual("0", parsed.Headers.Get("Content-Length"));
+                Assert.AreEqual(0, parsed.Body.Length);
+            });
         }
 
         [Test]

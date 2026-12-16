@@ -7,6 +7,7 @@ using System.IO;
 using System.Net;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Threading.Tasks.Sources;
@@ -175,6 +176,16 @@ namespace TurboHTTP.Transport.Http1
         private const string InvalidChunkSizeMessage = "Invalid chunk size";
         private const int MaxResponseBodySize = 100 * 1024 * 1024; // 100MB, buffered parse paths only
         internal const int Max1xxResponses = 10;
+
+        /// <summary>
+        /// Most empty lines skipped before a status line (RFC 9112 Section 2.2 asks a recipient to
+        /// ignore at least one, #646); one more fails the head as malformed, so a stream of CRLFs
+        /// cannot hold the read loop.
+        /// </summary>
+        internal const int MaxLeadingEmptyLines = 4;
+
+        /// <summary>Message of <see cref="Http11FailureKind.ClosedBeforeStatusLine"/>: the peer closed before any response.</summary>
+        internal const string ClosedBeforeStatusLineMessage = "Connection closed before the HTTP status line";
         private const string Http10Version = "HTTP/1.0";
         private const string Http11Version = "HTTP/1.1";
 
@@ -283,23 +294,46 @@ namespace TurboHTTP.Transport.Http1
             var scratch = HeaderParseScratchPool.Rent();
             try
             {
-                // null = the peer closed before sending any status-line byte. The kind, not the
-                // message, makes RawSocketTransport retry it as a stale reused connection (RFC 9112
-                // Section 9.3.1, #669).
-                var statusLine = await reader.ReadLineAsync(ct, MaxHeaderLineLength).ConfigureAwait(false);
-                if (string.IsNullOrEmpty(statusLine))
+                // RFC 9112 Section 2.2: empty lines before the start-line are ignored, at most
+                // MaxLeadingEmptyLines of them (#646). null = the peer closed before sending any byte
+                // other than those CRLFs: no response started, so the kind, not the message, makes
+                // RawSocketTransport retry it as a stale reused connection (RFC 9112 Section 9.3.1, #669).
+                int leadingEmptyLines = 0;
+                string statusLine;
+                while (true)
                 {
-                    throw new Http11ResponseException(
-                        Http11FailureKind.ClosedBeforeStatusLine,
-                        "Empty HTTP status line");
+                    statusLine = await reader.ReadLineAsync(ct, MaxHeaderLineLength).ConfigureAwait(false);
+                    if (statusLine == null)
+                    {
+                        throw new Http11ResponseException(
+                            Http11FailureKind.ClosedBeforeStatusLine,
+                            ClosedBeforeStatusLineMessage);
+                    }
+
+                    if (statusLine.Length != 0)
+                        break;
+
+                    if (++leadingEmptyLines > MaxLeadingEmptyLines)
+                        throw Http11ResponseException.Malformed("Too many empty lines before the HTTP status line");
                 }
 
                 ParseStatusLine(statusLine, out var httpVersion, out var statusCode);
 
                 scratch.RawHeaders.Clear();
                 // #647: the status line and every field line are charged their bytes plus CRLF, and
-                // a line past either cap fails before it is parsed or stored.
-                int totalHeaderBytes = statusLine.Length + 2;
+                // a line past either cap fails before it is parsed or stored. Skipped leading empty
+                // lines and obs-fold continuation lines are charged too.
+                int totalHeaderBytes = (leadingEmptyLines * 2) + statusLine.Length + 2;
+
+                // RFC 9112 Section 5.2: a user agent replaces each obs-fold with SP before
+                // interpreting the message (#651). The field being read stays pending until the next
+                // field line or the end of the head, so a continuation line joins its value before
+                // anything (framing included) reads it. A continuation never creates a field and is
+                // not counted against MaxHeaderFieldCount; its bytes are.
+                string pendingName = null;
+                string pendingValue = null;
+                StringBuilder foldedValue = null;
+                bool pendingFolded = false;
                 while (true)
                 {
                     var line = await reader.ReadLineAsync(ct, MaxHeaderLineLength).ConfigureAwait(false);
@@ -316,12 +350,42 @@ namespace TurboHTTP.Transport.Http1
                     if (totalHeaderBytes > MaxTotalHeaderBytes)
                         throw Http11ResponseException.Malformed("Response headers exceed maximum size");
 
+                    if (HttpFieldSyntax.IsOws(line[0]))
+                    {
+                        // RFC 9112 Section 2.2: whitespace between the start-line and the first
+                        // field line is invalid; it is not a fold of anything.
+                        if (pendingName == null)
+                        {
+                            throw Http11ResponseException.Malformed(
+                                "Whitespace-led line before the first response header field");
+                        }
+
+                        if (!pendingFolded)
+                        {
+                            foldedValue ??= new StringBuilder();
+                            foldedValue.Clear();
+                            foldedValue.Append(pendingValue);
+                            pendingFolded = true;
+                        }
+
+                        AppendObsFoldContinuation(foldedValue, line);
+                        continue;
+                    }
+
+                    if (pendingName != null)
+                    {
+                        AddResponseHeader(scratch.RawHeaders, pendingName, pendingValue, pendingFolded ? foldedValue : null);
+                        pendingFolded = false;
+                    }
+
                     if (scratch.RawHeaders.Count >= MaxHeaderFieldCount)
                         throw Http11ResponseException.Malformed("Response header field count exceeds maximum");
 
-                    ParseResponseHeaderLine(line, out var name, out var value);
-                    scratch.RawHeaders.Add((name, value));
+                    ParseResponseHeaderLine(line, out pendingName, out pendingValue);
                 }
+
+                if (pendingName != null)
+                    AddResponseHeader(scratch.RawHeaders, pendingName, pendingValue, pendingFolded ? foldedValue : null);
 
                 var headers = new HttpHeaders();
                 foreach (var (n, v) in scratch.RawHeaders)
@@ -509,16 +573,19 @@ namespace TurboHTTP.Transport.Http1
                 return Http11ResponseBodyKind.ReadToEnd;
             }
 
-            if (isHttp10)
+            var transferCoding = ClassifyTransferEncoding(transferEncodingValues);
+            if (isHttp10 && transferCoding == TransferCodingKind.IdentityOnly)
             {
                 // RFC 9112 Section 6.1: an HTTP/1.0 message with Transfer-Encoding has faulty
-                // framing "even if a Content-Length is present": delimit by connection close.
+                // framing "even if a Content-Length is present". With no coding to decode, the body
+                // is delimited by connection close. A chunked final coding still frames the body
+                // (Section 6.3 item 4, #649); faultyFraming closes the connection after either.
                 if (hasContentLength)
                     headers.Remove("Content-Length");
                 return Http11ResponseBodyKind.ReadToEnd;
             }
 
-            switch (ClassifyTransferEncoding(transferEncodingValues))
+            switch (transferCoding)
             {
                 case TransferCodingKind.IdentityOnly:
                     // "identity" (RFC 2616, no transformation) is treated as absent; the
@@ -693,6 +760,45 @@ namespace TurboHTTP.Transport.Http1
             {
                 throw Http11ResponseException.Malformed("Response header " + reason);
             }
+        }
+
+        /// <summary>
+        /// Appends one obs-fold continuation line to a field value: the fold becomes one SP and the
+        /// line's surrounding OWS is dropped (RFC 9112 Section 5.2). A whitespace-only line adds nothing.
+        /// </summary>
+        private static void AppendObsFoldContinuation(StringBuilder value, string line)
+        {
+            var continuation = HttpFieldSyntax.TrimOws(line.AsSpan());
+            if (continuation.Length == 0)
+                return;
+
+            if (value.Length != 0)
+                value.Append(' ');
+            value.Append(continuation);
+        }
+
+        /// <summary>
+        /// Adds one parsed header field. A field joined from obs-fold continuation lines
+        /// (<paramref name="foldedValue"/> non-null) is validated again as a whole, since its
+        /// continuation text was never checked (RFC 9112 Section 5.2, #651).
+        /// </summary>
+        private static void AddResponseHeader(
+            List<(string Name, string Value)> rawHeaders,
+            string name,
+            string value,
+            StringBuilder foldedValue)
+        {
+            if (foldedValue != null)
+            {
+                value = foldedValue.ToString();
+                if (ResponseFieldValidator.Validate(name, value, ResponseFieldProtocol.Http11,
+                        ResponseFieldSection.Header, out var reason) != ResponseFieldVerdict.Accept)
+                {
+                    throw Http11ResponseException.Malformed("Response header " + reason);
+                }
+            }
+
+            rawHeaders.Add((name, value));
         }
 
         /// <summary>
