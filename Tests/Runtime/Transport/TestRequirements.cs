@@ -36,13 +36,17 @@ namespace TurboHTTP.Tests.Transport
         /// <summary>Fails the test unless the BouncyCastle TLS provider is available.</summary>
         public static void RequireBouncyCastle()
         {
-            if (!TlsProviderSelector.IsBouncyCastleAvailable())
+            if (TlsProviderSelector.GetRegisteredProvider(TlsBackend.BouncyCastle) == null)
             {
                 throw BouncyCastleMissing(
-                    "TlsProviderSelector.IsBouncyCastleAvailable() is false; the " + BouncyCastleGlueAssembly +
+                    "no BouncyCastle TLS provider is registered; the " + BouncyCastleGlueAssembly +
                     " assembly ships with the package and must be part of the test build (define " +
                     "TURBOHTTP_BOUNCYCASTLE in the test project; Tools~/unity/run-tests.sh does).");
             }
+
+            // Registered but refused here: Linux has no certificate verifier (#248, #934).
+            if (!TlsProviderSelector.IsBouncyCastleAvailable())
+                IgnoreEnvironment("TlsBackend.BouncyCastle is unsupported on this platform (Linux has no certificate verifier, #934).");
         }
 
         /// <summary>Fails the test unless BouncyCastle is available; returns its provider.</summary>

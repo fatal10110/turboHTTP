@@ -70,18 +70,21 @@ namespace TurboHTTP.Tools.TlsInterop
             // No Unity bootstrap runs here (TurboHttpBootstrap / RuntimeInitializeOnLoadMethod).
             RawSocketTransport.EnsureRegistered();
             BouncyCastleModuleRegistration.EnsureRegistered();
+
+            // #248: production BouncyCastle has no platform verifier on Linux and would reject every chain, so
+            // selecting it there fails before connecting (#934; bouncycastle/linux-unsupported checks that).
+            // The other BouncyCastle rows trust the per-run root through the test-anchor hook the Unity
+            // loopback fixtures use: X509Chain on Linux, crypt32/SecTrust (anchors only) on Windows/macOS.
+            // SslStream and Auto ignore it. Registered before the precondition: with an anchor the Linux
+            // verifier no longer rejects every chain, so the provider is selectable.
+            using (var root = new X509Certificate2(expectedRoots))
+                ServerCertificateVerifier.AddTestTrustAnchor(root.RawData);
+
             if (!TlsProviderSelector.IsBouncyCastleAvailable())
             {
                 Console.Error.WriteLine("FAIL precondition: the BouncyCastle TLS provider is not available (#140)");
                 return 1;
             }
-
-            // #248: production BouncyCastle has no platform verifier on Linux and rejects every chain
-            // (bouncycastle/linux-unsupported checks that). The other BouncyCastle rows trust the per-run
-            // root through the test-anchor hook the Unity loopback fixtures use: X509Chain on Linux,
-            // crypt32/SecTrust (anchors only) on Windows/macOS. SslStream and Auto ignore it.
-            using (var root = new X509Certificate2(expectedRoots))
-                ServerCertificateVerifier.AddTestTrustAnchor(root.RawData);
 
             var rows = BuildRows();
             int failed = 0, ran = 0;
@@ -251,41 +254,51 @@ namespace TurboHTTP.Tools.TlsInterop
         }
 
         /// <summary>
-        /// #248: without test anchors (production), BouncyCastle on Linux rejects even a valid chain with the
-        /// Linux-unsupported detail, which the provider puts in the message of its
-        /// <see cref="TlsHandshakeException"/> (#906).
+        /// #248, #934: without test anchors (production), BouncyCastle on Linux would reject every chain, so
+        /// selecting it fails before any socket: the selector reports a Configuration failure with the
+        /// Linux-unsupported detail, and the transport a non-retryable InvalidRequest without connecting.
         /// </summary>
         private static async Task<string> LinuxUnsupportedAsync()
         {
             var anchors = ServerCertificateVerifier.SnapshotTestTrustAnchors();
             ServerCertificateVerifier.RestoreTestTrustAnchors(null);
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
             try
             {
-                var provider = TlsProviderSelector.GetProvider(TlsBackend.BouncyCastle);
-                using var server = OpenSslServer.Start(s_logDir, LogName("valid", new[] { "linux-unsupported" }), Identity("valid", new[] { "-www" }));
-                var stream = await ConnectAsync(server.Port).ConfigureAwait(false);
+                Check(!TlsProviderSelector.IsBouncyCastleAvailable(), "BouncyCastle reported available without a verifier");
                 try
                 {
-                    using var cts = new CancellationTokenSource(Timeout);
-                    var result = await provider.WrapAsync(stream, "localhost", new[] { "http/1.1" }, cts.Token).ConfigureAwait(false);
-                    result.SecureStream.Dispose();
-                    throw new InvalidOperationException("accepted a chain without a platform verifier");
+                    TlsProviderSelector.ResolveProvider(TlsBackend.BouncyCastle);
+                    throw new InvalidOperationException("resolved BouncyCastle without a platform verifier");
                 }
                 catch (TlsHandshakeException ex)
                 {
-                    Check(ex.Category == TlsFailureCategory.Certificate, "category " + ex.Category);
+                    Check(ex.Category == TlsFailureCategory.Configuration, "category " + ex.Category);
                     Check(ex.Message.Contains(ServerCertificateVerifier.LinuxUnsupportedDetail, StringComparison.Ordinal),
                         "no Linux-unsupported detail in the message: " + FirstLine(ex.ToString()));
-                    server.WaitForExit();
-                    return "AuthenticationException: Linux unsupported";
                 }
-                finally
+
+                int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                try
                 {
-                    stream.Dispose();
+                    int status = await SendAsync(TlsBackend.BouncyCastle, "localhost", port).ConfigureAwait(false);
+                    throw new InvalidOperationException("accepted: HTTP " + status);
                 }
+                catch (UHttpException ex)
+                {
+                    Check(ex.HttpError.Type == UHttpErrorType.InvalidRequest, "error " + ex.HttpError.Type + ": " + ex.Message);
+                    Check(!ex.HttpError.IsRetryable(), "retryable: " + ex.Message);
+                    Check(ex.Message.Contains(ServerCertificateVerifier.LinuxUnsupportedDetail, StringComparison.Ordinal),
+                        "no Linux-unsupported detail in the message: " + FirstLine(ex.Message));
+                }
+
+                Check(!listener.Pending(), "the transport connected before refusing the provider");
+                return "InvalidRequest before connecting: Linux unsupported";
             }
             finally
             {
+                listener.Stop();
                 ServerCertificateVerifier.RestoreTestTrustAnchors(anchors);
             }
         }

@@ -158,7 +158,8 @@ namespace TurboHTTP.Transport
         }
 
         // HTTP/2 needs ALPN: SslStream negotiates it on this runtime (never on Unity's runtimes), or
-        // the BouncyCastle provider is present. Read lazily (HttpTransportFactory.Capabilities), so registration at startup does
+        // the BouncyCastle provider is present and usable (never on Linux, which has no certificate
+        // verifier for it, #934). Read lazily (HttpTransportFactory.Capabilities), so registration at startup does
         // not initialize the TLS providers.
         private static TransportCapabilities ProbeCapabilities()
         {

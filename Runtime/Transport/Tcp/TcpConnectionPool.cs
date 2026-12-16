@@ -828,6 +828,10 @@ namespace TurboHTTP.Transport.Tcp
         private async Task<PooledConnection> CreateConnectionAsync(
             string host, int port, bool secure, CancellationToken ct)
         {
+            // The TLS provider first (#827, #934): a backend the build lacks or this platform cannot
+            // use fails as a TlsHandshakeException before any DNS lookup or socket.
+            var tlsProvider = secure ? ResolveTlsProvider() : null;
+
             // DNS resolution with timeout
             var addresses = await ResolveDnsAsync(host, ct).ConfigureAwait(false);
 
@@ -866,9 +870,6 @@ namespace TurboHTTP.Transport.Tcp
             {
                 try
                 {
-                    var tlsProvider = _tlsProviderResolver != null
-                        ? _tlsProviderResolver(_tlsBackend)
-                        : TlsProviderSelector.ResolveProvider(_tlsBackend);
                     var tlsResult = await tlsProvider.WrapAsync(
                         stream, host, AlpnProtocols.H2AndHttp11, ct).ConfigureAwait(false);
 
@@ -890,8 +891,8 @@ namespace TurboHTTP.Transport.Tcp
                         TlsProviderSelector.MarkSslStreamBroken(ex);
 
                     // ITlsProvider ownership rule (#933): the provider already disposed the stream on
-                    // failure; this covers a resolver failure (no provider got it) and a provider that
-                    // predates the rule. Idempotent. Cascades to NetworkStream -> Socket.
+                    // failure; this covers a provider that predates the rule. Idempotent. Cascades to
+                    // NetworkStream -> Socket.
                     stream.Dispose();
                     throw;
                 }
@@ -903,6 +904,27 @@ namespace TurboHTTP.Transport.Tcp
             connection.TlsProviderName = tlsProviderName;
 
             return connection;
+        }
+
+        /// <summary>
+        /// The TLS provider for this pool's backend, through the test seam when set. A failure is a
+        /// <see cref="TlsHandshakeException"/> (<see cref="TlsProviderSelector.ResolveProvider(TlsBackend)"/>); under
+        /// Auto a platform-level one is recorded for diagnostics, as a failed handshake is.
+        /// </summary>
+        private ITlsProvider ResolveTlsProvider()
+        {
+            try
+            {
+                return _tlsProviderResolver != null
+                    ? _tlsProviderResolver(_tlsBackend)
+                    : TlsProviderSelector.ResolveProvider(_tlsBackend);
+            }
+            catch (Exception ex)
+            {
+                if (_tlsBackend == TlsBackend.Auto && TlsProviderSelector.IsPlatformTlsException(ex))
+                    TlsProviderSelector.MarkSslStreamBroken(ex);
+                throw;
+            }
         }
 
         private async Task<IPAddress[]> ResolveDnsAsync(string host, CancellationToken ct)

@@ -320,6 +320,9 @@ namespace TurboHTTP.Transport.Tls
                 next[current.Length] = (byte[])der.Clone();
                 Volatile.Write(ref s_testTrustAnchors, next);
             }
+
+            // Anchors make BouncyCastle selectable on Linux (TlsProviderSelector.IsBouncyCastleUsable, #934).
+            TlsPlatformCapabilities.Invalidate();
         }
 
         /// <summary>Test fixtures only: the current anchors, for a later restore.</summary>
@@ -332,6 +335,8 @@ namespace TurboHTTP.Transport.Tls
             {
                 Volatile.Write(ref s_testTrustAnchors, snapshot ?? Array.Empty<byte[]>());
             }
+
+            TlsPlatformCapabilities.Invalidate();
         }
 
         /// <summary>

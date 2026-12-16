@@ -18,8 +18,9 @@ namespace TurboHTTP.Transport.BouncyCastle
     /// <summary>
     /// TLS provider using BouncyCastle pure C# implementation.
     /// Pure managed code, so it needs no platform TLS or ALPN support and compiles for IL2CPP/AOT.
-    /// Certificate validation uses the platform verifier: it rejects every certificate on Linux, and
-    /// the macOS, iOS and Android verifiers are not device-validated (iOS IL2CPP stalls: #447).
+    /// Certificate validation uses the platform verifier: Linux has none (every certificate would be
+    /// rejected, so <see cref="TlsProviderSelector"/> refuses this backend there, #934), and the macOS,
+    /// iOS and Android verifiers are not device-validated (iOS IL2CPP stalls: #447).
     /// </summary>
     [Preserve]  // Registered with TlsProviderSelector by BouncyCastleModuleRegistration at startup
     internal sealed class BouncyCastleTlsProvider : ITlsProvider, IBuiltInTlsProvider
