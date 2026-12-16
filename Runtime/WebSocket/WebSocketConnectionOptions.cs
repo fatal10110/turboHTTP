@@ -54,7 +54,15 @@ namespace TurboHTTP.WebSocket
         /// </summary>
         public int ReceiveQueueMaxBytes { get; set; } = WebSocketConstants.DefaultReceiveQueueMaxBytes;
 
-        /// <summary> Timeout for completing a close handshake. </summary>
+        /// <summary>
+        /// Bound on each wait of the closing handshake (RFC 6455 section 7.1.1), default 5 s: sending the Close
+        /// frame and receiving the peer's (a local close), sending the reply (a peer-initiated close), and then
+        /// waiting for the server to close the TCP connection. When a bound expires the client closes the
+        /// connection without waiting further. <see cref="TimeSpan.Zero"/> means no limit on every one
+        /// of these paths: only the caller's cancellation token, <c>Abort</c> or disposal ends them.
+        /// <c>DisposeAsync</c> bounds its whole close by this value, or by the 5 s default when it is zero, so
+        /// disposal never waits on a silent peer indefinitely.
+        /// </summary>
         public TimeSpan CloseHandshakeTimeout { get; set; } = WebSocketConstants.DefaultCloseHandshakeTimeout;
 
         /// <summary> Timeout for the initial HTTP upgrade handshake. </summary>

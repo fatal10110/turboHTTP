@@ -21,7 +21,7 @@ namespace TurboHTTP.Tests.Transport.Http1
     /// Proxy-Authorization preemptively (#236).
     /// </summary>
     [TestFixture]
-    public class RawSocketTransportProxy407Tests
+    public partial class RawSocketTransportProxy407Tests
     {
         private const string ExpectedBasic = "Basic dXNlcjpwYXNz"; // user:pass
         private const string BasicChallenge = "Proxy-Authenticate: Basic realm=\"proxy\"\r\n";

@@ -9,9 +9,24 @@ namespace TurboHTTP.WebSocket
     /// <summary>User name and password for proxy Basic authentication.</summary>
     public readonly struct ProxyCredentials
     {
-        /// <summary>Creates credentials; null values become empty strings.</summary>
+        /// <summary>
+        /// Creates credentials; null values become empty strings. Basic sends
+        /// <c>base64(user-id ":" password)</c>, so the values must be sendable as Basic (RFC 7617 section 2).
+        /// </summary>
+        /// <exception cref="ArgumentException"><paramref name="username"/> contains <c>':'</c>, or either value
+        /// contains a control character (U+0000-U+001F, U+007F). The message never contains the values.</exception>
         public ProxyCredentials(string username, string password)
         {
+            // #1089: a ':' in the user-id would make the proxy split the credentials at that colon and
+            // authenticate another user with another password.
+            if (!ProxyBasicCredentials.CanSend(username, password))
+            {
+                throw new ArgumentException(
+                    "Proxy credentials cannot be sent with Basic authentication (RFC 7617 section 2: " +
+                    "the user name must not contain ':' and neither part may contain control characters).",
+                    ProxyBasicCredentials.CanSend(username, null) ? nameof(password) : nameof(username));
+            }
+
             Username = username ?? string.Empty;
             Password = password ?? string.Empty;
         }

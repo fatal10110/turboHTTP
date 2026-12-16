@@ -14,8 +14,10 @@ namespace TurboHTTP.Tests.WebSocket
     /// <summary>
     /// #1153: the opening-handshake response head is read and parsed by the reader the HTTP/1.1
     /// transport shares (Core.Internal), so it rejects the heads Http11ResponseParser rejects (RFC 9112
-    /// Sections 2.3, 4, 5.1, 5.2; RFC 9110 Section 5), and its size cap is
-    /// <see cref="WebSocketConnectionOptions.MaxHandshakeHeaderBytes"/>.
+    /// Sections 2.3, 4, 5.1; RFC 9110 Section 5), and its size cap is
+    /// <see cref="WebSocketConnectionOptions.MaxHandshakeHeaderBytes"/>. One known divergence: obs-fold
+    /// (RFC 9112 Section 5.2) is unfolded by Http11ResponseParser (#651) but still rejected by the
+    /// handshake until #1430.
     /// </summary>
     [TestFixture]
     public sealed class WebSocketHandshakeHeadTests
@@ -27,8 +29,6 @@ namespace TurboHTTP.Tests.WebSocket
         private static readonly object[] MalformedHeads =
         {
             new object[] { "space before colon", "HTTP/1.1 101 Switching Protocols", "Sec-WebSocket-Accept : {accept}", null },
-            new object[] { "obs-fold", "HTTP/1.1 101 Switching Protocols", null, "X-Info: a\r\n folded: b" },
-            new object[] { "tab-led line", "HTTP/1.1 101 Switching Protocols", null, "X-Info: a\r\n\tfolded: b" },
             new object[] { "non-token name", "HTTP/1.1 101 Switching Protocols", null, "X Info: a" },
             new object[] { "control char in value", "HTTP/1.1 101 Switching Protocols", null, "X-Info: a\u0001b" },
             new object[] { "bare CR in value", "HTTP/1.1 101 Switching Protocols", null, "X-Info: a\rb" },
@@ -59,6 +59,28 @@ namespace TurboHTTP.Tests.WebSocket
 
                 Assert.IsTrue(await Http11ParserRejectsAsync(head).ConfigureAwait(false),
                     fault + ": the HTTP/1.1 parser accepted the head, so the rules diverge.");
+            });
+        }
+
+        // obs-fold continuation lines: the HTTP/1.1 parser replaces each fold with SP (RFC 9112 Section 5.2,
+        // #651); the handshake head stays strict until #1430.
+        [TestCase("obs-fold", "X-Info: a\r\n folded: b", "a folded: b")]
+        [TestCase("tab-led line", "X-Info: a\r\n\tfolded: b", "a folded: b")]
+        public void ValidateAsync_ObsFold_RejectedWhileHttp11ParserUnfolds(string fault, string extraLines, string unfolded)
+        {
+            AssertAsync.Run(async () =>
+            {
+                var request = WebSocketHandshake.BuildRequest(TestUri);
+                var head = BuildHead(request.ClientKey, "HTTP/1.1 101 Switching Protocols", null, extraLines);
+
+                var result = await ValidateAsync(request, head).ConfigureAwait(false);
+                Assert.IsFalse(result.Success, fault + ": the handshake accepted an obs-fold head.");
+                Assert.IsFalse(result.ErrorMessage.Contains("folded"), fault + ": the error echoed the header line.");
+
+                using var stream = new MemoryStream(Latin1(head));
+                using var parsed = await Http11ResponseParser.ParseHeadAsync(stream, HttpMethod.GET, CancellationToken.None)
+                    .ConfigureAwait(false);
+                Assert.AreEqual(unfolded, parsed.Headers.Get("X-Info"), fault + ": the HTTP/1.1 parser did not unfold.");
             });
         }
 

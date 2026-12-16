@@ -106,6 +106,10 @@ namespace TurboHTTP.WebSocket
                     "Close code is not valid for wire transmission.");
             }
 
+            // Before any state change (#1121): a reason the Close frame cannot encode would otherwise fail the
+            // write after Open -> Closing, leaving the connection half-closed with no Close frame sent.
+            ValidateCloseReason(reason);
+
             var state = State;
             if (state == WebSocketState.None || state == WebSocketState.Connecting)
             {
@@ -114,6 +118,26 @@ namespace TurboHTTP.WebSocket
             }
 
             await CloseCoreAsync(code, reason, ct).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// The reason check of the <see cref="WebSocketCloseStatus"/> constructor and the Close frame writer: the
+        /// reason must be UTF-8 encodable (no lone surrogate); a longer one is truncated at a code point boundary
+        /// to the 123 bytes a control frame leaves for it (RFC 6455 section 5.5.1).
+        /// </summary>
+        private static void ValidateCloseReason(string reason)
+        {
+            if (string.IsNullOrEmpty(reason))
+                return;
+
+            try
+            {
+                _ = WebSocketConstants.GetTruncatedCloseReasonByteCount(reason, out _);
+            }
+            catch (Exception ex)
+            {
+                throw new ArgumentException("Close reason is not valid UTF-8 encodable text.", nameof(reason), ex);
+            }
         }
 
         /// <summary>
@@ -133,8 +157,10 @@ namespace TurboHTTP.WebSocket
                 _ = TryTransitionState(WebSocketState.Open, WebSocketState.Closing);
             }
 
+            // Zero means no limit, as on the reply and protocol-error paths (#1122): only ct bounds the close.
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(_options.CloseHandshakeTimeout);
+            if (_options.CloseHandshakeTimeout > TimeSpan.Zero)
+                timeoutCts.CancelAfter(_options.CloseHandshakeTimeout);
             var closeToken = timeoutCts.Token;
 
             bool timedOut = false;
@@ -241,6 +267,7 @@ namespace TurboHTTP.WebSocket
             try
             {
                 bool closeFrameReceived = false;
+                bool eofWithoutCloseFrame = false;
                 while (!ct.IsCancellationRequested)
                 {
                     var stream = Volatile.Read(ref _stream);
@@ -255,7 +282,10 @@ namespace TurboHTTP.WebSocket
                     if (frameLease == null)
                     {
                         if (State == WebSocketState.Closing)
+                        {
+                            eofWithoutCloseFrame = true;
                             break;
+                        }
 
                         throw new IOException("Unexpected end of stream while reading WebSocket frame.");
                     }
@@ -355,6 +385,18 @@ namespace TurboHTTP.WebSocket
                     }
                 }
 
+                if (eofWithoutCloseFrame)
+                {
+                    // RFC 6455 section 7.1.5: the transport closed and no Close frame was received, so the
+                    // connection close code is 1006, not a clean 1000 (#1124).
+                    FinalizeClose(
+                        new WebSocketCloseStatus(WebSocketCloseCode.AbnormalClosure),
+                        new WebSocketException(
+                            WebSocketError.ConnectionClosed,
+                            "The server closed the connection without sending a Close frame."));
+                    return;
+                }
+
                 if (closeFrameReceived)
                     await AwaitServerTransportCloseAsync(ct).ConfigureAwait(false);
 
@@ -375,13 +417,14 @@ namespace TurboHTTP.WebSocket
                 ex.Error == WebSocketError.DecompressionFailed ||
                 ex.Error == WebSocketError.DecompressedMessageTooLarge)
             {
-                // RFC 6455 section 7.4.1: 1009 for a message too big to process, 1002 otherwise.
+                // RFC 6455 section 7.4.1: 1009 for a message too big to process; 1007 for a compressed payload
+                // that does not inflate, data not consistent with the message (RFC 7692 names no code) (#1125).
                 var protocolEx = new WebSocketProtocolException(
                     ex.Error,
                     ex.Message,
                     ex.Error == WebSocketError.DecompressedMessageTooLarge
                         ? WebSocketCloseCode.MessageTooBig
-                        : WebSocketCloseCode.ProtocolError,
+                        : WebSocketCloseCode.InvalidPayload,
                     ex);
 
                 await TryHandleProtocolErrorAsync(protocolEx, ct).ConfigureAwait(false);
@@ -608,19 +651,21 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <summary>
-        /// Waits, bounded by <c>CloseHandshakeTimeout</c>, for the server to close the TCP connection after
+        /// Waits, bounded by <c>CloseHandshakeTimeout</c> (zero: no limit), for the server to close the TCP connection after
         /// the Close exchange (RFC 6455 section 7.1.1: the server closes first; the client may close after a
         /// timeout). Anything the server still sends is discarded.
         /// </summary>
         private async Task AwaitServerTransportCloseAsync(CancellationToken ct)
         {
             var stream = Volatile.Read(ref _stream);
-            var timeout = _options.CloseHandshakeTimeout;
-            if (stream == null || timeout <= TimeSpan.Zero)
+            if (stream == null)
                 return;
 
+            // Zero means no limit, as in CloseCoreAsync (#1122): only ct (close or dispose) ends the wait.
+            var timeout = _options.CloseHandshakeTimeout;
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(timeout);
+            if (timeout > TimeSpan.Zero)
+                timeoutCts.CancelAfter(timeout);
 
             // Disposing the stream faults a read the platform does not cancel (#226), so the read below
             // always completes before its buffer is returned. The read is the receive loop's: it is

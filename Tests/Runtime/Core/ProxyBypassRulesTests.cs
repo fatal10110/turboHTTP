@@ -108,6 +108,75 @@ namespace TurboHTTP.Tests.Core
             }
         }
 
+        // ---- #549: NO_PROXY follows curl ----
+
+        [TestCase("*")]
+        [TestCase("localhost, *")]
+        public void NoProxyLoneStar_FromEnvironment_BypassesEveryHost(string noProxy)
+        {
+            var saved = Save();
+            try
+            {
+                Clear();
+                Environment.SetEnvironmentVariable("HTTP_PROXY", "http://proxy.example:8080");
+                Environment.SetEnvironmentVariable("HTTPS_PROXY", "socks5://proxy.example:1080");
+                Environment.SetEnvironmentVariable("NO_PROXY", noProxy);
+
+                Assert.IsNull(ProxyEnvironmentResolver.Resolve(new Uri("http://api.example.com/"), null));
+                Assert.IsNull(ProxyEnvironmentResolver.Resolve(new Uri("http://10.1.2.3:8080/"), null));
+                Assert.IsNull(ProxyEnvironmentResolver.Resolve(new Uri("http://[::1]/"), null));
+                // Bypassed before the scheme check, so the unsupported HTTPS_PROXY never fails it.
+                Assert.IsNull(ProxyEnvironmentResolver.Resolve(new Uri("https://api.example.com/"), null));
+            }
+            finally
+            {
+                Restore(saved);
+            }
+        }
+
+        [Test]
+        public void NoProxyBareDomain_FromEnvironment_MatchesDomainAndSubdomains()
+        {
+            var saved = Save();
+            try
+            {
+                Clear();
+                Environment.SetEnvironmentVariable("HTTP_PROXY", "http://proxy.example:8080");
+                Environment.SetEnvironmentVariable("no_proxy", "corp.test, svc.test:8443, 10.0.0.1, localhost");
+
+                Assert.IsNull(ProxyEnvironmentResolver.Resolve(new Uri("http://corp.test/"), null));
+                Assert.IsNull(ProxyEnvironmentResolver.Resolve(new Uri("http://api.corp.test/"), null));
+                Assert.IsNull(ProxyEnvironmentResolver.Resolve(new Uri("http://a.b.CORP.test/"), null));
+                Assert.IsNull(ProxyEnvironmentResolver.Resolve(new Uri("http://api.svc.test:8443/"), null));
+                Assert.IsNull(ProxyEnvironmentResolver.Resolve(new Uri("http://10.0.0.1/"), null));
+                Assert.IsNull(ProxyEnvironmentResolver.Resolve(new Uri("http://localhost:5000/"), null));
+
+                // Label boundary, port and IP literal rules still hold.
+                Assert.IsNotNull(ProxyEnvironmentResolver.Resolve(new Uri("http://badcorp.test/"), null));
+                Assert.IsNotNull(ProxyEnvironmentResolver.Resolve(new Uri("http://api.svc.test:9000/"), null));
+                Assert.IsNotNull(ProxyEnvironmentResolver.Resolve(new Uri("http://110.0.0.1/"), null));
+
+                var resolved = ProxyEnvironmentResolver.Resolve(new Uri("http://public.example/"), null);
+                Assert.IsNotNull(resolved);
+                CollectionAssert.AreEqual(
+                    new[] { ".corp.test", ".svc.test:8443", "10.0.0.1", ".localhost" },
+                    resolved.BypassList,
+                    "the resolved settings carry the rules in BypassList syntax");
+            }
+            finally
+            {
+                Restore(saved);
+            }
+        }
+
+        [Test]
+        public void BypassListBareDomain_StaysAnExactHost_AndStarMatchesNothing()
+        {
+            Assert.IsTrue(ProxyBypassMatcher.IsBypassed("corp.test", 80, new[] { "corp.test" }));
+            Assert.IsFalse(ProxyBypassMatcher.IsBypassed("api.corp.test", 80, new[] { "corp.test" }));
+            Assert.IsFalse(ProxyBypassMatcher.IsBypassed("api.corp.test", 80, new[] { "*" }));
+        }
+
         private static string[] Save()
         {
             var values = new string[EnvNames.Length];
