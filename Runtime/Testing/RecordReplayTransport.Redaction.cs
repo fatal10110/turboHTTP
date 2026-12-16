@@ -79,7 +79,8 @@ namespace TurboHTTP.Testing
         {
             None,
             Json,
-            FormUrlEncoded
+            FormUrlEncoded,
+            MultipartFormData
         }
 
         private byte[] RedactBodyIfNeeded(ReadOnlySequence<byte> body, HttpHeaders headers)
@@ -90,19 +91,22 @@ namespace TurboHTTP.Testing
             return RedactBodyIfNeeded(new ReadOnlyMemory<byte>(ToExactByteArray(body)), headers);
         }
 
-        // Fails closed: a JSON or form body that cannot be parsed, or whose redacted form cannot be
-        // serialized, is replaced by the placeholder instead of being stored raw (#93).
+        // Fails closed: a JSON, form or multipart body that cannot be parsed, or whose redacted form cannot
+        // be serialized, is replaced by the placeholder instead of being stored raw (#93, #1368).
         private byte[] RedactBodyIfNeeded(ReadOnlyMemory<byte> body, HttpHeaders headers)
         {
             if (body.IsEmpty)
                 return null;
 
-            switch (ClassifyBody(headers?.Get("Content-Type")))
+            var contentType = headers?.Get("Content-Type");
+            switch (ClassifyBody(contentType))
             {
                 case RedactableBodyKind.Json:
                     return RedactJsonBody(body);
                 case RedactableBodyKind.FormUrlEncoded:
                     return RedactFormBody(body);
+                case RedactableBodyKind.MultipartFormData:
+                    return RedactMultipartBody(body, contentType);
                 default:
                     return ToExactByteArray(body);
             }
@@ -161,6 +165,7 @@ namespace TurboHTTP.Testing
                 case RedactableBodyKind.Json:
                     return _redactionPolicy.JsonBodyFieldNames.Count > 0;
                 case RedactableBodyKind.FormUrlEncoded:
+                case RedactableBodyKind.MultipartFormData:
                     return _redactionPolicy.JsonBodyFieldNames.Count > 0 ||
                            _redactionPolicy.QueryParameterNames.Count > 0;
                 default:
@@ -269,6 +274,9 @@ namespace TurboHTTP.Testing
             if (mediaType.Equals("application/x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase))
                 return RedactableBodyKind.FormUrlEncoded;
 
+            if (MultipartFormRedaction.IsFormDataMediaType(mediaType))
+                return RedactableBodyKind.MultipartFormData;
+
             if (mediaType.Equals("application/json", StringComparison.OrdinalIgnoreCase) ||
                 mediaType.Equals("text/json", StringComparison.OrdinalIgnoreCase) ||
                 mediaType.EndsWith("+json", StringComparison.OrdinalIgnoreCase))
@@ -353,6 +361,30 @@ namespace TurboHTTP.Testing
             return changed
                 ? Utf8.GetBytes(string.Join("&", pairs))
                 : ToExactByteArray(body);
+        }
+
+        // multipart/form-data (RFC 7578): a part whose Content-Disposition name is a sensitive form field has
+        // its content replaced; every other byte is kept. A body the bounded parser rejects (no boundary,
+        // no close delimiter, a part without a name, too many parts) is kept only as the placeholder.
+        private byte[] RedactMultipartBody(ReadOnlyMemory<byte> body, string contentType)
+        {
+            if (_redactionPolicy.JsonBodyFieldNames.Count == 0 && _redactionPolicy.QueryParameterNames.Count == 0)
+                return ToExactByteArray(body);
+
+            switch (MultipartFormRedaction.Redact(
+                        body.Span,
+                        contentType,
+                        _redactionPolicy.ShouldRedactFormField,
+                        _redactionPolicy.RedactedValue,
+                        out var redacted))
+            {
+                case MultipartFormRedaction.Outcome.Redacted:
+                    return redacted;
+                case MultipartFormRedaction.Outcome.Unchanged:
+                    return ToExactByteArray(body);
+                default:
+                    return RedactUnparseableBody("multipart/form-data", "malformed, truncated or over the part limits");
+            }
         }
 
         private byte[] RedactUnparseableBody(string kind, string reason)
