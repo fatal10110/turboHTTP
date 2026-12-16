@@ -13,6 +13,9 @@ namespace TurboHTTP.Core
         /// proxy. The settings stay fixed across redirect hops; <see cref="ProxySettings.BypassList"/> is
         /// checked against the URI of every dispatch. A null value or a null
         /// <see cref="ProxySettings.Address"/> sends the request directly.
+        /// The copy is stored under <see cref="RequestMetadataKeys.ProxySettings"/> as an internal
+        /// read-only value, not as a <see cref="ProxySettings"/>, so interceptors can neither read its
+        /// <see cref="ProxySettings.Credentials"/> nor change it (#550).
         /// </summary>
         /// <exception cref="ArgumentException">The address is not <c>http://</c>, or credentials are set
         /// without an address (<see cref="ProxySettings.Validate"/>).</exception>
@@ -29,7 +32,7 @@ namespace TurboHTTP.Core
 
             return request.WithMetadata(
                 RequestMetadataKeys.ProxySettings,
-                proxySettings?.Clone());
+                proxySettings != null ? new RequestProxyOverride(proxySettings.Clone()) : null);
         }
 
         /// <summary>
