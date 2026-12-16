@@ -25,8 +25,16 @@ namespace TurboHTTP.WebSocket
             AbortCore(validateDisposed: false);
         }
 
-        /// <summary>How long <see cref="DisposeAsync"/> waits for the closing handshake before it aborts.</summary>
-        private static readonly TimeSpan DisposeCloseBudget = TimeSpan.FromSeconds(1);
+        /// <summary>
+        /// How long <see cref="DisposeAsync"/> waits for the closing handshake before it aborts: the configured
+        /// <see cref="WebSocketConnectionOptions.CloseHandshakeTimeout"/> (#1122). Zero means no limit for
+        /// <see cref="CloseAsync"/>, but disposal must not hang on a silent peer, so it falls back to the default.
+        /// </summary>
+        internal static TimeSpan GetDisposeCloseBudget(WebSocketConnectionOptions options)
+        {
+            var timeout = options?.CloseHandshakeTimeout ?? TimeSpan.Zero;
+            return timeout > TimeSpan.Zero ? timeout : WebSocketConstants.DefaultCloseHandshakeTimeout;
+        }
 
         public async ValueTask DisposeAsync()
         {
@@ -42,7 +50,7 @@ namespace TurboHTTP.WebSocket
                     // frame was never sent and the peer saw an abnormal closure (#301). The budget bounds the
                     // wait for the peer's Close and FIN; when it expires the canceled close aborts (#86), also
                     // under a Close write stalled on backpressure that ignores its token (#1374).
-                    using var cts = new CancellationTokenSource(DisposeCloseBudget);
+                    using var cts = new CancellationTokenSource(GetDisposeCloseBudget(_options));
                     await CloseCoreAsync(WebSocketCloseCode.NormalClosure, "Disposing connection.", cts.Token)
                         .ConfigureAwait(false);
                 }

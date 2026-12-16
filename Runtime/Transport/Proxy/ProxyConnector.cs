@@ -222,6 +222,10 @@ namespace TurboHTTP.Transport.Proxy
             CancellationToken ct,
             bool skipIdle = false)
         {
+            // The tunnel's TLS provider before any proxy connection (#827, #934): a backend the build
+            // lacks or this platform cannot use fails as a TlsHandshakeException with no socket opened.
+            var tunnelTlsProvider = establishTunnel ? TlsProviderSelector.ResolveProvider(_tlsBackend) : null;
+
             ConnectionLease lease = null;
             try
             {
@@ -279,7 +283,8 @@ namespace TurboHTTP.Transport.Proxy
                                     targetPort,
                                     proxy,
                                     includeAuth,
-                                    ct)
+                                    ct,
+                                    tunnelTlsProvider)
                                 .ConfigureAwait(false);
                         }
                         catch (Exception ex) when (ConnectionCancellation.IsFailureFromCancellation(ex, ct))
@@ -350,7 +355,8 @@ namespace TurboHTTP.Transport.Proxy
         /// is answered once with credentials on the same stream when the reply is safely framed
         /// (<see cref="ConnectReply.CanRetryOnSameConnection"/>); otherwise the method returns
         /// <c>null</c> and the caller retries with <paramref name="includeAuth"/> on a fresh
-        /// connection (#229).
+        /// connection (#229). <paramref name="tlsProvider"/> is the provider the caller resolved before
+        /// connecting (#827); null resolves it here.
         /// </summary>
         internal async Task<TlsResult> EstablishConnectTunnelAsync(
             Stream proxyStream,
@@ -358,7 +364,8 @@ namespace TurboHTTP.Transport.Proxy
             int targetPort,
             ProxySettings proxy,
             bool includeAuth,
-            CancellationToken ct)
+            CancellationToken ct,
+            ITlsProvider tlsProvider = null)
         {
             var authority = BuildAuthority(targetHost, targetPort);
             var attemptedAuth = includeAuth;
@@ -378,7 +385,7 @@ namespace TurboHTTP.Transport.Proxy
                 // block; Content-Length / Transfer-Encoding in a 2xx reply are ignored (#44).
                 if (response.IsTunnelEstablished)
                 {
-                    var tlsProvider = TlsProviderSelector.ResolveProvider(_tlsBackend);
+                    tlsProvider ??= TlsProviderSelector.ResolveProvider(_tlsBackend);
                     // HTTP/2 is offered inside the tunnel only when enabled (#103); RFC 9113
                     // section 3.2 selects h2 over TLS only through ALPN.
                     var tlsResult = await tlsProvider.WrapAsync(

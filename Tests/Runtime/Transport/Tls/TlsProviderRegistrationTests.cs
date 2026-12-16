@@ -39,7 +39,8 @@ namespace TurboHTTP.Tests.Transport.Tls
             var ex = Assert.Throws<InvalidOperationException>(
                 () => TlsProviderSelector.GetProvider(TlsBackend.BouncyCastle));
             StringAssert.Contains("TURBOHTTP_BOUNCYCASTLE", ex.Message);
-            StringAssert.Contains("BouncyCastleModuleRegistration.EnsureRegistered", ex.Message);
+            // #934: the define is the only remedy; without it the registration type does not exist.
+            Assert.That(ex.Message, Does.Not.Contain("EnsureRegistered"));
         }
 
         [Test]

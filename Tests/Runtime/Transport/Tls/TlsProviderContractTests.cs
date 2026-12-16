@@ -195,7 +195,7 @@ namespace TurboHTTP.Tests.Transport.Tls
         }
 
         [Test]
-        public void WebSocket_ProviderResolutionFailure_ClosesTheConnectedSocket()
+        public void WebSocket_ProviderResolutionFailure_FailsBeforeAnyConnection()
         {
             AssertAsync.Run(async () =>
             {
@@ -203,11 +203,11 @@ namespace TurboHTTP.Tests.Transport.Tls
                 listener.Start();
                 try
                 {
-                    var accept = listener.AcceptTcpClientAsync();
                     int port = ((IPEndPoint)listener.LocalEndpoint).Port;
                     using var transport = new RawSocketWebSocketTransport(TlsBackend.SslStream);
 
-                    // Not an ITlsProvider: the resolver throws after the TCP connect, before any TLS byte.
+                    // Not an ITlsProvider: the provider is resolved before DNS and the socket (#1349, #827),
+                    // so the failure leaves no connected socket to close.
                     var options = new WebSocketConnectionOptions { TlsProvider = new object() };
                     ArgumentException failure = null;
                     try
@@ -221,12 +221,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                     }
 
                     Assert.IsNotNull(failure, "A TlsProvider that is not an ITlsProvider must be rejected.");
-
-                    // The old code resolved the provider outside the try that disposes the stream: the
-                    // connected socket stayed open and this read never completed (the bound fails it).
-                    using var server = await accept.ConfigureAwait(false);
-                    int read = await server.GetStream().ReadAsync(new byte[1], 0, 1).ConfigureAwait(false);
-                    Assert.AreEqual(0, read, "The client socket was not closed after the resolver failure.");
+                    Assert.IsFalse(listener.Pending(), "The transport connected before resolving the TLS provider.");
                 }
                 finally
                 {
