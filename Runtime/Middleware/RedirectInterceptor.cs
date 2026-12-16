@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Net;
 using TurboHTTP.Core;
@@ -20,6 +21,7 @@ namespace TurboHTTP.Middleware
         private readonly int _defaultMaxRedirects;
         private readonly bool _defaultAllowHttpsToHttpDowngrade;
         private readonly bool _defaultEnforceRedirectTotalTimeout;
+        private readonly ReadOnlyCollection<string> _crossOriginStrippedHeaders;
 
         /// <summary>Creates the interceptor. The four arguments are defaults; a request overrides each through <see cref="RequestMetadataKeys"/> (<c>FollowRedirects</c>, <c>MaxRedirects</c>, <c>AllowHttpsToHttpDowngrade</c>, <c>EnforceRedirectTotalTimeout</c>), which <see cref="UHttpClient"/> fills only from the <see cref="UHttpClientOptions"/> values that were assigned explicitly (<see cref="UHttpClientOptions.FollowRedirects"/>, <see cref="UHttpClientOptions.MaxRedirects"/>), so for an option left unset these arguments apply.</summary>
         /// <param name="defaultFollowRedirects">Whether redirects are followed.</param>
@@ -40,6 +42,39 @@ namespace TurboHTTP.Middleware
             _defaultMaxRedirects = defaultMaxRedirects;
             _defaultAllowHttpsToHttpDowngrade = defaultAllowHttpsToHttpDowngrade;
             _defaultEnforceRedirectTotalTimeout = defaultEnforceRedirectTotalTimeout;
+        }
+
+        /// <summary>Creates the interceptor with extra origin-bound headers. On a hop to another origin it removes <paramref name="crossOriginStrippedHeaders"/> as well as <c>Authorization</c>, <c>Proxy-Authorization</c> and <c>Cookie</c>, and it lists them under <see cref="RequestMetadataKeys.CrossOriginStrippedHeaders"/> on every hop so a <see cref="DefaultHeadersInterceptor"/> inside this interceptor does not add them as defaults to such a hop. A request can name more through that metadata key. The other arguments are as in <see cref="RedirectInterceptor(bool, int, bool, bool)"/>.</summary>
+        /// <param name="crossOriginStrippedHeaders">Names of headers that carry credentials (for example <c>X-Api-Key</c>); matched case-insensitively. The sequence is copied.</param>
+        /// <param name="defaultFollowRedirects">Whether redirects are followed.</param>
+        /// <param name="defaultMaxRedirects">Most hops followed before the request fails; 0 follows none.</param>
+        /// <param name="defaultAllowHttpsToHttpDowngrade">Whether a redirect from <c>https://</c> to <c>http://</c> is followed; by default it is refused.</param>
+        /// <param name="defaultEnforceRedirectTotalTimeout">Whether the request timeout covers the whole chain instead of restarting per hop.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="crossOriginStrippedHeaders"/> is null.</exception>
+        /// <exception cref="ArgumentException"><paramref name="crossOriginStrippedHeaders"/> contains a null, empty or whitespace name.</exception>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="defaultMaxRedirects"/> is negative.</exception>
+        public RedirectInterceptor(
+            IEnumerable<string> crossOriginStrippedHeaders,
+            bool defaultFollowRedirects = true,
+            int defaultMaxRedirects = 10,
+            bool defaultAllowHttpsToHttpDowngrade = false,
+            bool defaultEnforceRedirectTotalTimeout = true)
+            : this(defaultFollowRedirects, defaultMaxRedirects, defaultAllowHttpsToHttpDowngrade, defaultEnforceRedirectTotalTimeout)
+        {
+            if (crossOriginStrippedHeaders == null)
+                throw new ArgumentNullException(nameof(crossOriginStrippedHeaders));
+
+            var names = new List<string>();
+            foreach (var name in crossOriginStrippedHeaders)
+            {
+                if (string.IsNullOrWhiteSpace(name))
+                    throw new ArgumentException("Header names must not be null, empty or whitespace.", nameof(crossOriginStrippedHeaders));
+
+                AddDistinct(names, name.Trim());
+            }
+
+            if (names.Count > 0)
+                _crossOriginStrippedHeaders = names.AsReadOnly();
         }
 
         /// <summary>Follows redirects for the wrapped pipeline. Thread-safe; each request keeps its own hop state.</summary>
@@ -92,7 +127,66 @@ namespace TurboHTTP.Middleware
             return new RedirectOptions(
                 ResolveMaxRedirects(metadata, _defaultMaxRedirects),
                 ResolveAllowHttpsToHttpDowngrade(metadata, _defaultAllowHttpsToHttpDowngrade),
-                ResolveEnforceRedirectTotalTimeout(metadata, _defaultEnforceRedirectTotalTimeout));
+                ResolveEnforceRedirectTotalTimeout(metadata, _defaultEnforceRedirectTotalTimeout),
+                ResolveCrossOriginStrippedHeaders(metadata, _crossOriginStrippedHeaders));
+        }
+
+        /// <summary>
+        /// The constructor's extra origin-bound header names plus the ones the request lists under
+        /// <see cref="RequestMetadataKeys.CrossOriginStrippedHeaders"/>; null when there are none.
+        /// </summary>
+        internal static ReadOnlyCollection<string> ResolveCrossOriginStrippedHeaders(
+            IReadOnlyDictionary<string, object> metadata,
+            ReadOnlyCollection<string> configured)
+        {
+            if (metadata == null ||
+                !metadata.TryGetValue(RequestMetadataKeys.CrossOriginStrippedHeaders, out var raw) ||
+                !(raw is IEnumerable<string> requested))
+            {
+                return configured;
+            }
+
+            var names = configured != null ? new List<string>(configured) : new List<string>();
+            foreach (var name in requested)
+            {
+                if (!string.IsNullOrWhiteSpace(name))
+                    AddDistinct(names, name.Trim());
+            }
+
+            return names.Count > 0 ? names.AsReadOnly() : null;
+        }
+
+        /// <summary>
+        /// Whether <paramref name="name"/> is listed (case-insensitively) under
+        /// <see cref="RequestMetadataKeys.CrossOriginStrippedHeaders"/> in <paramref name="metadata"/>.
+        /// </summary>
+        internal static bool IsListedCrossOriginStrippedHeader(IReadOnlyDictionary<string, object> metadata, string name)
+        {
+            if (metadata == null ||
+                !metadata.TryGetValue(RequestMetadataKeys.CrossOriginStrippedHeaders, out var raw) ||
+                !(raw is IEnumerable<string> listed))
+            {
+                return false;
+            }
+
+            foreach (var candidate in listed)
+            {
+                if (candidate != null && string.Equals(candidate.Trim(), name, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static void AddDistinct(List<string> names, string name)
+        {
+            for (int i = 0; i < names.Count; i++)
+            {
+                if (string.Equals(names[i], name, StringComparison.OrdinalIgnoreCase))
+                    return;
+            }
+
+            names.Add(name);
         }
 
         internal static UHttpException CreateRedirectError(UHttpErrorType type, string message, Exception inner = null)
@@ -135,7 +229,8 @@ namespace TurboHTTP.Middleware
             UHttpRequest source,
             Uri targetUri,
             HttpStatusCode statusCode,
-            bool crossOrigin)
+            bool crossOrigin,
+            IReadOnlyList<string> crossOriginStrippedHeaders = null)
         {
             var followUp = ResolveFollowUpBehavior(source.Method, statusCode);
             var headers = source.Headers.Clone();
@@ -150,10 +245,24 @@ namespace TurboHTTP.Middleware
                 headers.Remove("Authorization");
                 headers.Remove("Proxy-Authorization");
                 headers.Remove("Cookie");
+
+                if (crossOriginStrippedHeaders != null)
+                {
+                    for (int i = 0; i < crossOriginStrippedHeaders.Count; i++)
+                        headers.Remove(crossOriginStrippedHeaders[i]);
+                }
             }
 
             var metadata = CloneMetadata(source.Metadata);
-            metadata[RequestMetadataKeys.IsCrossSiteRequest] = crossOrigin;
+
+            // Sticky: once a hop of the chain (or the caller) made the request cross-site, every later
+            // hop stays cross-site, same-origin hops included (RFC 6265bis section 5.2, #802).
+            metadata[RequestMetadataKeys.IsCrossSiteRequest] = crossOrigin || IsCrossSite(source.Metadata);
+
+            // Inner interceptors (DefaultHeadersInterceptor) see every name this chain treats as
+            // origin-bound, including the ones configured on this interceptor (#1166).
+            if (crossOriginStrippedHeaders != null && crossOriginStrippedHeaders.Count > 0)
+                metadata[RequestMetadataKeys.CrossOriginStrippedHeaders] = crossOriginStrippedHeaders;
 
             var content = CreateRedirectContent(source.Content, source.Method, statusCode, followUp.DropsBody);
 
@@ -186,6 +295,14 @@ namespace TurboHTTP.Middleware
 
             request.SetTimeoutInternal(remaining);
             return request;
+        }
+
+        private static bool IsCrossSite(IReadOnlyDictionary<string, object> metadata)
+        {
+            return metadata != null &&
+                   metadata.TryGetValue(RequestMetadataKeys.IsCrossSiteRequest, out var raw) &&
+                   raw is bool crossSite &&
+                   crossSite;
         }
 
         internal static bool IsCrossOrigin(Uri from, Uri to)
@@ -348,16 +465,21 @@ namespace TurboHTTP.Middleware
             internal RedirectOptions(
                 int maxRedirects,
                 bool allowHttpsToHttpDowngrade,
-                bool enforceRedirectTotalTimeout)
+                bool enforceRedirectTotalTimeout,
+                ReadOnlyCollection<string> crossOriginStrippedHeaders = null)
             {
                 MaxRedirects = maxRedirects;
                 AllowHttpsToHttpDowngrade = allowHttpsToHttpDowngrade;
                 EnforceRedirectTotalTimeout = enforceRedirectTotalTimeout;
+                CrossOriginStrippedHeaders = crossOriginStrippedHeaders;
             }
 
             internal int MaxRedirects { get; }
             internal bool AllowHttpsToHttpDowngrade { get; }
             internal bool EnforceRedirectTotalTimeout { get; }
+
+            /// <summary>Extra origin-bound header names for this chain; null when there are none.</summary>
+            internal ReadOnlyCollection<string> CrossOriginStrippedHeaders { get; }
         }
 
         private readonly struct RedirectFollowUp
