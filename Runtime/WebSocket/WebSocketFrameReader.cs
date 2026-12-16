@@ -140,6 +140,15 @@ namespace TurboHTTP.WebSocket
 
                     payloadLength = BinaryPrimitives.ReadUInt16BigEndian(
                         new ReadOnlySpan<byte>(headerBuffer, 0, 2));
+
+                    // The minimal number of bytes must encode the length (RFC 6455 section 5.2, #1148).
+                    if (payloadLength < 126)
+                    {
+                        throw new WebSocketProtocolException(
+                            WebSocketError.InvalidFrame,
+                            "Non-minimal 16-bit payload length encoding.");
+                    }
+
                     headerByteCount += 2;
                 }
                 else if (payloadLength == 127)
@@ -155,6 +164,13 @@ namespace TurboHTTP.WebSocket
                         throw new WebSocketProtocolException(
                             WebSocketError.PayloadLengthOverflow,
                             "Invalid 64-bit payload length. Most significant bit must be zero.");
+                    }
+
+                    if (payloadLength <= 0xFFFF)
+                    {
+                        throw new WebSocketProtocolException(
+                            WebSocketError.InvalidFrame,
+                            "Non-minimal 64-bit payload length encoding.");
                     }
 
                     headerByteCount += 8;
