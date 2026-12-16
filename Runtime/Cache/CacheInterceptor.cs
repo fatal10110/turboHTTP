@@ -66,6 +66,28 @@ namespace TurboHTTP.Cache
         }
         /// <summary> Gets or sets the storage backend. Defaults to in-memory storage. </summary>
         public ICacheStorage Storage { get; set; } = new MemoryCacheStorage();
+        /// <summary>
+        /// Gets or sets a delegate that returns the cache partition of a request, for example the signed-in user's or
+        /// account's id. Default null: every request shares one partition.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// The partition is part of the cache key (RFC 9111 section 2): a response stored under one partition is never
+        /// returned for a request of another, so one interceptor can serve several identities without handing one
+        /// user's response to the next (for example after logout and login on one device). A null or empty result
+        /// selects the shared partition, the same one used when this property is null.
+        /// </para>
+        /// <para>
+        /// The partition id reaches storage keys and persisted records only as a truncated SHA-256 hash, and never
+        /// timeline events. The delegate runs once per cacheable or unsafe request on the calling thread, must be fast
+        /// and thread-safe, and its exceptions propagate to the caller.
+        /// </para>
+        /// <para>
+        /// An unsafe request (RFC 9111 section 4.4) invalidates the target in its own partition and in the shared one;
+        /// entries of other partitions stay until they expire, are replaced, or the storage is cleared.
+        /// </para>
+        /// </remarks>
+        public Func<UHttpRequest, string> PartitionKeyProvider { get; set; }
     }
 
     /// <summary>
@@ -79,10 +101,24 @@ namespace TurboHTTP.Cache
         private const string EmptyVaryKeyToken = "~";
         private const int MaxVaryHeaders = 32;
 
+        // Credential-bearing request fields (RedactionPolicy.DefaultSensitiveHeaderNames; Cache cannot reference
+        // Observability, so a test keeps the copies in step, #465). Every Vary value is stored only hashed; of these,
+        // Vary: Cookie and Vary: Authorization are also refused unless AllowVaryCookie / AllowVaryAuthorization.
         private static readonly string[] SensitiveVaryHeaders =
         {
             "authorization",
-            "cookie"
+            "proxy-authorization",
+            "www-authenticate",
+            "proxy-authenticate",
+            "cookie",
+            "set-cookie",
+            "x-api-key",
+            "api-key",
+            "x-auth-token",
+            "x-amz-security-token",
+            "x-goog-api-key",
+            "x-csrf-token",
+            "x-xsrf-token"
         };
 
         private static readonly string[] HopByHopHeaderNames =
@@ -354,7 +390,7 @@ namespace TurboHTTP.Cache
 
                 var requestCacheControl = ParseCacheControl(request.Headers.GetValues("Cache-Control"));
                 var forceRevalidation = requestCacheControl.NoCache || HasPragmaNoCache(request.Headers);
-                var baseKey = BuildBaseKey(request.Method, request.Uri);
+                var baseKey = BuildBaseKey(request.Method, request.Uri, ResolvePartitionToken(request));
                 var lookup = await TryLookupAsync(request, baseKey, cancellationToken).ConfigureAwait(false);
                 if (lookup.Entry != null)
                 {
@@ -445,7 +481,7 @@ namespace TurboHTTP.Cache
             // The response streams through untouched; invalidation runs when the status is known.
             return next(
                 request,
-                new UnsafeInvalidationHandler(this, handler, request.Uri, cancellationToken),
+                new UnsafeInvalidationHandler(this, handler, request.Uri, ResolvePartitionToken(request), cancellationToken),
                 context,
                 cancellationToken);
         }
@@ -591,10 +627,18 @@ namespace TurboHTTP.Cache
             }
         }
 
-        private async Task InvalidateUriAsync(Uri uri, CancellationToken cancellationToken)
+        // Invalidates the requester's partition and, when that is not the shared one, the shared partition too (#466).
+        private async Task InvalidateUriAsync(Uri uri, string partitionToken, CancellationToken cancellationToken)
         {
-            var getBase = BuildBaseKey(HttpMethod.GET, uri);
-            var headBase = BuildBaseKey(HttpMethod.HEAD, uri);
+            await InvalidateUriInPartitionAsync(uri, partitionToken, cancellationToken).ConfigureAwait(false);
+            if (partitionToken != null)
+                await InvalidateUriInPartitionAsync(uri, null, cancellationToken).ConfigureAwait(false);
+        }
+
+        private async Task InvalidateUriInPartitionAsync(Uri uri, string partitionToken, CancellationToken cancellationToken)
+        {
+            var getBase = BuildBaseKey(HttpMethod.GET, uri, partitionToken);
+            var headBase = BuildBaseKey(HttpMethod.HEAD, uri, partitionToken);
             await QueueMutationAndWaitAsync(
                 getBase,
                 static (owner, baseKey, token, state) => owner.InvalidateBaseKeyCoreAsync(baseKey, token),

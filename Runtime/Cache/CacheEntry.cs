@@ -30,7 +30,10 @@ namespace TurboHTTP.Cache
         public Uri ResponseUrl { get; }
         /// <summary> Gets the list of Vary headers used to discriminate this variant. </summary>
         public IReadOnlyList<string> VaryHeaders { get; }
-        /// <summary> Gets the normalized Vary key signature. </summary>
+        /// <summary>
+        /// Gets the Vary part of the cache key: each nominated header name with a truncated SHA-256 hash of the request's
+        /// values (<c>~</c> when absent), never the values themselves. Empty when the response has no Vary.
+        /// </summary>
         public string VaryKey { get; }
         /// <summary> Gets the duration this entry can be served stale while revalidating in the background. </summary>
         public TimeSpan? StaleWhileRevalidate { get; }
