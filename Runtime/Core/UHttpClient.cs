@@ -921,11 +921,12 @@ namespace TurboHTTP.Core
                 !metadata.ContainsKey(RequestMetadataKeys.ProxySettings))
             {
                 var resolvedProxy = ProxyEnvironmentResolver.Resolve(request.Uri, _options.Proxy);
-                if (resolvedProxy != null)
-                    request.WithMetadata(RequestMetadataKeys.ProxySettings, resolvedProxy);
 
-                // #832: the transport re-resolves this policy when it dispatches another URI (a
-                // redirect hop), so bypass and scheme rules apply to the URI actually sent.
+                // #550: the resolved proxy lives only in this internal policy, never under the public
+                // ProxySettings key, so interceptors can neither read its credentials nor mutate the
+                // client's settings for later requests. #832: the transport re-resolves this policy when
+                // it dispatches another URI (a redirect hop), so bypass and scheme rules apply to the
+                // URI actually sent.
                 request.WithMetadata(
                     RequestMetadataKeys.ClientProxyPolicy,
                     new ClientProxyPolicy(_options.Proxy, request.Uri, resolvedProxy));

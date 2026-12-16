@@ -11,13 +11,14 @@ namespace TurboHTTP.Cache
     {
         private async ValueTask InvalidateAfterUnsafeResponseAsync(
             Uri requestUri,
+            string partitionToken,
             HttpHeaders responseHeaders,
             RequestContext context,
             CancellationToken cancellationToken)
         {
             var invalidationTargets = CollectInvalidationTargets(requestUri, responseHeaders ?? HttpHeaders.Empty);
             for (int i = 0; i < invalidationTargets.Count; i++)
-                await InvalidateUriAsync(invalidationTargets[i], cancellationToken).ConfigureAwait(false);
+                await InvalidateUriAsync(invalidationTargets[i], partitionToken, cancellationToken).ConfigureAwait(false);
 
             context.RecordEvent("CacheInvalidated", new Dictionary<string, object>
             {
@@ -144,17 +145,20 @@ namespace TurboHTTP.Cache
             private readonly CacheInterceptor _owner;
             private readonly IHttpHandler _inner;
             private readonly Uri _requestUri;
+            private readonly string _partitionToken;
             private readonly CancellationToken _cancellationToken;
 
             internal UnsafeInvalidationHandler(
                 CacheInterceptor owner,
                 IHttpHandler inner,
                 Uri requestUri,
+                string partitionToken,
                 CancellationToken cancellationToken)
             {
                 _owner = owner ?? throw new ArgumentNullException(nameof(owner));
                 _inner = inner ?? throw new ArgumentNullException(nameof(inner));
                 _requestUri = requestUri ?? throw new ArgumentNullException(nameof(requestUri));
+                _partitionToken = partitionToken;
                 _cancellationToken = cancellationToken;
             }
 
@@ -173,7 +177,7 @@ namespace TurboHTTP.Cache
                 {
                     try
                     {
-                        await _owner.InvalidateAfterUnsafeResponseAsync(_requestUri, headers, context, _cancellationToken)
+                        await _owner.InvalidateAfterUnsafeResponseAsync(_requestUri, _partitionToken, headers, context, _cancellationToken)
                             .ConfigureAwait(false);
                     }
                     catch (Exception ex)

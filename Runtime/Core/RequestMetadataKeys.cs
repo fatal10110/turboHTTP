@@ -18,9 +18,13 @@ namespace TurboHTTP.Core
         /// <summary><see cref="bool"/>: set when the caller chose a timeout on the request, so adaptive mobile policies do not override it.</summary>
         public const string ExplicitTimeout = "turbohttp.explicit_timeout";
         /// <summary>
-        /// <see cref="TurboHTTP.Core.ProxySettings"/>: the proxy for this request (set by
-        /// <see cref="ProxyRequestBuilderExtensions.WithProxy"/> or resolved by the client). Absent means
-        /// a direct connection. Credentials in it go only to the proxy hop.
+        /// The request-level proxy override, which wins over the client's proxy and the environment.
+        /// <see cref="ProxyRequestBuilderExtensions.WithProxy"/> stores an internal read-only copy here
+        /// (not a <see cref="TurboHTTP.Core.ProxySettings"/>, so its credentials are not readable from
+        /// metadata); a <see cref="TurboHTTP.Core.ProxySettings"/> set directly is also honoured. A null
+        /// value means a direct connection. The client's own resolved proxy is not stored here (#550): it
+        /// is kept internally, so an absent key means the client proxy policy (or none) applies.
+        /// Credentials go only to the proxy hop.
         /// </summary>
         public const string ProxySettings = "turbohttp.proxy.settings";
         /// <summary><see cref="bool"/>: set by the transport when it sends the request line in absolute form (RFC 9112 section 3.2.2) to an <c>http://</c> proxy; <c>false</c> inside a CONNECT tunnel. Not meant to be set by callers.</summary>
@@ -29,9 +33,9 @@ namespace TurboHTTP.Core
         public const string ProxyDisabled = "turbohttp.proxy.disabled";
 
         /// <summary>
-        /// <see cref="ClientProxyPolicy"/>: the client proxy configuration behind a
-        /// <see cref="ProxySettings"/> value <see cref="UHttpClient"/> resolved itself, so a dispatch to
-        /// another URI (a redirect hop) re-resolves it for that URI (#832).
+        /// <see cref="ClientProxyPolicy"/>: the proxy <see cref="UHttpClient"/> resolved for the request and
+        /// the client configuration behind it (#550), so a dispatch to another URI (a redirect hop)
+        /// re-resolves it for that URI (#832). Ignored when <see cref="ProxySettings"/> is set.
         /// </summary>
         internal const string ClientProxyPolicy = "turbohttp.proxy.client_policy";
 

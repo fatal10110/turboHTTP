@@ -1,8 +1,10 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -96,12 +98,16 @@ namespace TurboHTTP.Cache
             return true;
         }
 
+        // Vary key: "name=<hash>;" per nominated header in signature order, "name=~;" when the request lacks it. Request
+        // header values (API keys, tokens, cookies) never reach ICacheStorage keys, CacheEntry.VaryKey or persisted
+        // variant records verbatim, only as a truncated SHA-256 of all the header's values (#465). The part always ends
+        // with ';', so it never equals the unvaried "~" or the variant record token (#470).
         private static string BuildVaryKey(HttpHeaders requestHeaders, IReadOnlyList<string> varyHeaders)
         {
             if (varyHeaders == null || varyHeaders.Count == 0)
                 return string.Empty;
 
-            var sb = new StringBuilder(varyHeaders.Count * 32);
+            var sb = new StringBuilder(varyHeaders.Count * (KeyHashBytes * 2 + 24));
             for (int i = 0; i < varyHeaders.Count; i++)
             {
                 var name = varyHeaders[i].ToLowerInvariant();
@@ -111,19 +117,9 @@ namespace TurboHTTP.Cache
                 sb.Append('=');
 
                 if (values.Count == 0)
-                {
                     sb.Append(EmptyVaryKeyToken);
-                }
                 else
-                {
-                    for (int j = 0; j < values.Count; j++)
-                    {
-                        if (j > 0)
-                            sb.Append(',');
-
-                        AppendVaryValueToken(sb, values[j]);
-                    }
-                }
+                    AppendVaryValuesHash(sb, values);
 
                 sb.Append(';');
             }
@@ -147,17 +143,45 @@ namespace TurboHTTP.Cache
             return signature.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
         }
 
-        private static string BuildBaseKey(HttpMethod method, Uri uri)
+        // Unpartitioned: "METHOD uri". Partitioned (#466): "p:<hash> METHOD uri", the partition id hashed like a Vary
+        // value so storage keys hold no user identity. A method token never starts with "p:" and a normalized URI has
+        // no space, so the partitions never share a key and the prefix is unambiguous.
+        private static string BuildBaseKey(HttpMethod method, Uri uri, string partitionToken = null)
         {
-            return method.ToUpperString() + " " + NormalizeUri(uri);
+            var target = method.ToUpperString() + " " + NormalizeUri(uri);
+            return partitionToken == null ? target : string.Concat(PartitionKeyPrefix, partitionToken, " ", target);
         }
 
-        // Timeline events carry the base key with query values redacted and never the storage key: its
-        // Vary part holds request header values (API keys, tokens). Storage keys stay raw (#478).
+        // Timeline events carry the base key with query values redacted and never the storage key, even though its
+        // Vary part holds only hashes (#465, #478), nor the partition token (#466).
         // BuildBaseKey has no user-info, so this only redacts query values (no allocation without a query).
         private static string BuildEventKey(string baseKey)
         {
+            if (baseKey.StartsWith(PartitionKeyPrefix, StringComparison.Ordinal))
+            {
+                var separator = baseKey.IndexOf(' ');
+                if (separator >= 0)
+                    baseKey = baseKey.Substring(separator + 1);
+            }
+
             return UrlRedaction.RedactUrl(baseKey);
+        }
+
+        // The request's cache partition (CachePolicy.PartitionKeyProvider, #466) as a hash token, or null for the shared
+        // partition (no provider, or it returned null or empty). Exceptions from the provider reach the caller.
+        private string ResolvePartitionToken(UHttpRequest request)
+        {
+            var provider = _policy.PartitionKeyProvider;
+            if (provider == null)
+                return null;
+
+            var partition = provider(request);
+            if (string.IsNullOrEmpty(partition))
+                return null;
+
+            var sb = new StringBuilder(KeyHashBytes * 2);
+            AppendStringHash(sb, partition);
+            return sb.ToString();
         }
 
         private static string BuildStorageKey(string baseKey, string varyKey)
@@ -779,7 +803,7 @@ namespace TurboHTTP.Cache
                 return bucket.StorageKeys.Keys.ToArray();
             }
         }
-        private static bool IsSensitiveVaryHeader(string headerName)
+        internal static bool IsSensitiveVaryHeader(string headerName)
         {
             for (int i = 0; i < SensitiveVaryHeaders.Length; i++)
             {
@@ -847,12 +871,79 @@ namespace TurboHTTP.Cache
             bucket.SignatureRefCounts[signature] = count - 1;
         }
 
-        private static void AppendVaryValueToken(StringBuilder sb, string rawValue)
+        // Truncated SHA-256 used for every request-derived key part (#465, #466). 128 bits keep accidental collisions
+        // negligible. Unsalted on purpose: keys must stay stable across restarts (persisted variant records, #470).
+        // The input is the UTF-16LE code units with a length prefix per value, so value lists never alias.
+        private const int KeyHashBytes = 16;
+        private const string PartitionKeyPrefix = "p:";
+        private const string KeyHashHexDigits = "0123456789abcdef";
+
+        // HashAlgorithm instances are not thread-safe; one per thread. SHA256Managed is constructed directly (no
+        // CryptoConfig lookup), so IL2CPP stripping keeps it without a link.xml entry.
+        [ThreadStatic]
+        private static SHA256 t_keyHash;
+
+        private static void AppendVaryValuesHash(StringBuilder sb, IReadOnlyList<string> values)
         {
-            var value = (rawValue ?? string.Empty).Trim();
-            sb.Append(value.Length.ToString(CultureInfo.InvariantCulture));
-            sb.Append(':');
-            sb.Append(value);
+            var byteCount = 0;
+            for (int j = 0; j < values.Count; j++)
+                byteCount += 4 + 2 * (values[j] ?? string.Empty).AsSpan().Trim().Length;
+
+            var buffer = ArrayPool<byte>.Shared.Rent(Math.Max(byteCount, 1));
+            try
+            {
+                var written = 0;
+                for (int j = 0; j < values.Count; j++)
+                    written = WriteHashInput(buffer, written, (values[j] ?? string.Empty).AsSpan().Trim());
+
+                AppendHashHex(sb, buffer, written);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
+
+        private static void AppendStringHash(StringBuilder sb, string value)
+        {
+            var buffer = ArrayPool<byte>.Shared.Rent(4 + 2 * value.Length);
+            try
+            {
+                var written = WriteHashInput(buffer, 0, value.AsSpan());
+                AppendHashHex(sb, buffer, written);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
+
+        private static int WriteHashInput(byte[] buffer, int offset, ReadOnlySpan<char> value)
+        {
+            var length = value.Length;
+            buffer[offset++] = (byte)length;
+            buffer[offset++] = (byte)(length >> 8);
+            buffer[offset++] = (byte)(length >> 16);
+            buffer[offset++] = (byte)(length >> 24);
+            for (int i = 0; i < value.Length; i++)
+            {
+                var c = value[i];
+                buffer[offset++] = (byte)c;
+                buffer[offset++] = (byte)(c >> 8);
+            }
+
+            return offset;
+        }
+
+        private static void AppendHashHex(StringBuilder sb, byte[] buffer, int count)
+        {
+            var hash = t_keyHash ??= new SHA256Managed();
+            var digest = hash.ComputeHash(buffer, 0, count);
+            for (int i = 0; i < KeyHashBytes; i++)
+            {
+                sb.Append(KeyHashHexDigits[digest[i] >> 4]);
+                sb.Append(KeyHashHexDigits[digest[i] & 0xF]);
+            }
         }
     }
 }
