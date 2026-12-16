@@ -24,7 +24,8 @@
 # Unity managed DLLs the shadow build uses (Tools~/ci/fetch-unity-dlls.sh, or UNITY_DLLS / UNITY_PATH). Output lands
 # in .build/h2-interop/run (interop.log, docker-<server>.log).
 # Exit 0 = every row passed (KNOWN-FAIL rows name a filed defect, N/A rows a server that cannot serve them);
-# 1 = a row or a precondition failed (never a skip); 2 = usage; 3 = tool missing.
+# 1 = a row or a precondition failed (never a skip); 2 = usage; 3 = tool missing; 4 = a container image could not
+# be pulled or built from its registry after retries (infrastructure, no interop row ran).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -97,14 +98,30 @@ fi
 if [ "$only" != adversarial ]; then
   dotnet "$dll" generate "$out"
   # Every server listens on 8443 inside its container with the per-run dir mounted read-only on /pki
-  # (leaf-valid.pem, leaf.key, www/). Images are pinned by digest, directly or through their Dockerfile's FROM.
+  # (leaf-valid.pem, leaf.key, www/). Images are pinned by digest, directly or through their Dockerfile's FROM,
+  # and pulled through mirror.gcr.io (Google's Docker Hub mirror, same digests), not anonymously from Docker Hub,
+  # whose pull rate limit failed CI runs (#1449).
   docker_dir="$PWD/Tools~/h2-interop/docker"
-  nginx_image=nginx:1.27.3-alpine@sha256:814a8e88df978ade80e584cc5b333144b9372a8e3c98872d07137dbf3b44d0e4
-  envoy_image=envoyproxy/envoy:v1.32.1@sha256:11c73026f1ba7f92e8a6a093e9902465ad10f6ae7d17dd63a5c075bc09f1c93d
-  docker pull -q "$nginx_image" >/dev/null
-  docker pull -q "$envoy_image" >/dev/null
+  nginx_image=mirror.gcr.io/library/nginx:1.27.3-alpine@sha256:814a8e88df978ade80e584cc5b333144b9372a8e3c98872d07137dbf3b44d0e4
+  envoy_image=mirror.gcr.io/envoyproxy/envoy:v1.32.1@sha256:11c73026f1ba7f92e8a6a093e9902465ad10f6ae7d17dd63a5c075bc09f1c93d
+  # A registry failure is infrastructure, not a test result: retry with backoff, then stop with exit 4 and a
+  # message that says so (rows report test failures with exit 1).
+  with_registry_retry() {
+    local what="$1" attempt
+    shift
+    for attempt in 1 2 3 4; do
+      "$@" >/dev/null && return 0
+      [ "$attempt" -lt 4 ] && sleep $((attempt * 15))
+    done
+    local msg="h2-interop infrastructure failure: $what failed 4 times (container registry); the interop rows did not run, this is not a test failure"
+    echo "run.sh: $msg" >&2
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::error title=h2-interop registry::$msg"; fi
+    exit 4
+  }
+  with_registry_retry "pull $nginx_image" docker pull -q "$nginx_image"
+  with_registry_retry "pull $envoy_image" docker pull -q "$envoy_image"
   for image in nghttpd nghttpx h2o go; do
-    docker build -q -t "turbohttp-h2-interop-$image" "$docker_dir/$image" >/dev/null
+    with_registry_retry "build of $image" docker build -q -t "turbohttp-h2-interop-$image" "$docker_dir/$image"
   done
   servers=()
   start() {
