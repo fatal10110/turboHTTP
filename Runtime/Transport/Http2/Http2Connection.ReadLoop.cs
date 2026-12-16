@@ -609,10 +609,7 @@ namespace TurboHTTP.Transport.Http2
                 ByteArrayPool.Return(buffer);
         }
 
-        /// <summary>
-        /// RFC 9113 Section 8.3.2 and RFC 9110 Section 15: <c>:status</c> is exactly three ASCII digits
-        /// (100-999), so a sign, whitespace, a leading zero padding ("0200") or more digits are malformed.
-        /// </summary>
+        /// <summary>Longest peer field-name prefix an error message echoes.</summary>
         private const int MaxEchoedFieldNameLength = 32;
 
         /// <summary>
@@ -637,6 +634,10 @@ namespace TurboHTTP.Transport.Http2
             return name.Length > MaxEchoedFieldNameLength ? shown + "..." : shown;
         }
 
+        /// <summary>
+        /// RFC 9113 Section 8.3.2 and RFC 9110 Section 15: <c>:status</c> is exactly three ASCII digits
+        /// (100-999), so a sign, whitespace, a leading zero padding ("0200") or more digits are malformed.
+        /// </summary>
         internal static bool TryParseStatusCode(string value, out int statusCode)
         {
             statusCode = 0;
