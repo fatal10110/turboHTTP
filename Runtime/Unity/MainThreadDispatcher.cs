@@ -512,6 +512,41 @@ namespace TurboHTTP.Unity
         }
 
         /// <summary>
+        /// Like <see cref="ExecuteAsync{T}(Func{T}, Action{T}, CancellationToken)"/>, but queued work goes
+        /// on the control lane, which is neither capacity-rejected nor shed on low memory. For asset
+        /// finalization whose in-flight count the caller already bounds (texture decode scheduler, audio
+        /// decode limiter), so a full user lane does not fail a download that already completed (#994).
+        /// Inline execution follows <see cref="MainThreadDispatcherSettings.AllowInlineExecutionOnMainThread"/>.
+        /// </summary>
+        internal static Task<T> ExecuteFinalizationAsync<T>(
+            Func<T> func,
+            Action<T> releaseAbandoned,
+            CancellationToken cancellationToken)
+        {
+            if (func == null) throw new ArgumentNullException(nameof(func));
+            if (cancellationToken.IsCancellationRequested)
+                return Task.FromCanceled<T>(cancellationToken);
+
+            EnsureInitializedIfMainThread();
+
+            var settings = GetSettings();
+            if (settings.AllowInlineExecutionOnMainThread && IsMainThread())
+            {
+                try
+                {
+                    return Task.FromResult(func());
+                }
+                catch (Exception ex)
+                {
+                    return Task.FromException<T>(ex);
+                }
+            }
+
+            RejectIfUnavailable();
+            return ExecuteQueuedAsync(func, releaseAbandoned, cancellationToken, MainThreadDispatcherWorkKind.Control);
+        }
+
+        /// <summary>
         /// Synchronously executes work on the main thread.
         /// </summary>
         /// <remarks>

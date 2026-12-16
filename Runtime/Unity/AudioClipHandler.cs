@@ -342,7 +342,9 @@ namespace TurboHTTP.Unity
                     .DecodeAsync(GetBodyMemory(response.Body), cancellationToken)
                     .ConfigureAwait(false);
 
-                return await MainThreadDispatcher.ExecuteAsync(
+                // Control lane: a full user lane must not fail a clip that is already decoded; the
+                // decode limiter bounds how many finalizations are in flight (#994).
+                return await MainThreadDispatcher.ExecuteFinalizationAsync(
                     () => CreateAudioClip(decoded, clipName),
                     UnityObjects.Destroy,
                     cancellationToken).ConfigureAwait(false);
