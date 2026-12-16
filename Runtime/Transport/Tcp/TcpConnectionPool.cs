@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -278,11 +279,77 @@ namespace TurboHTTP.Transport.Tcp
             }
             try
             {
-                _semaphore.Release();
+                if (_semaphore is HostPermitSemaphore permit)
+                    permit.ReleasePermit();
+                else
+                    _semaphore.Release();
             }
             catch (ObjectDisposedException)
             {
                 // The pool never disposes its semaphores (#858); kept for a caller-supplied semaphore.
+            }
+        }
+    }
+
+    /// <summary>
+    /// The per-host permit semaphore of <see cref="TcpConnectionPool"/>, with a count of the requests that
+    /// hold or wait for one of its permits (#856). A request takes a reference before it waits and gives it
+    /// back after the permit (or its failed wait); eviction retires only an entry with no reference, and a
+    /// retired entry never takes one again. So no permit of an evicted semaphore is ever held or handed out,
+    /// and a key never has more than the per-host limit of holders across an old and a new semaphore.
+    /// </summary>
+    internal sealed class HostPermitSemaphore : SemaphoreSlim
+    {
+        private const int Retired = -1;
+
+        // References (holders and waiters), or Retired. Interlocked only.
+        private int _references;
+
+        internal HostPermitSemaphore(int maxCount)
+            : base(maxCount, maxCount)
+        {
+        }
+
+        /// <summary>Requests holding or waiting for a permit; -1 once retired.</summary>
+        internal int References => Volatile.Read(ref _references);
+
+        /// <summary>Takes a reference unless the entry was retired by an eviction.</summary>
+        internal bool TryAddReference()
+        {
+            while (true)
+            {
+                int current = Volatile.Read(ref _references);
+                if (current == Retired)
+                    return false;
+                if (Interlocked.CompareExchange(ref _references, current + 1, current) == current)
+                    return true;
+            }
+        }
+
+        /// <summary>Gives back a reference taken by <see cref="TryAddReference"/> whose wait got no permit.</summary>
+        internal void RemoveReference()
+        {
+            Interlocked.Decrement(ref _references);
+        }
+
+        /// <summary>Marks an unreferenced entry retired; false while any request holds or waits for a permit.</summary>
+        internal bool TryRetire()
+        {
+            return Interlocked.CompareExchange(ref _references, Retired, 0) == 0;
+        }
+
+        /// <summary>
+        /// Returns a held permit, then its reference: the entry stays unevictable until the permit is back.
+        /// </summary>
+        internal void ReleasePermit()
+        {
+            try
+            {
+                Release();
+            }
+            finally
+            {
+                RemoveReference();
             }
         }
     }
@@ -293,7 +360,9 @@ namespace TurboHTTP.Transport.Tcp
     /// and DNS resolution with timeout.
     /// Uses Happy Eyeballs dual-stack connection racing (RFC 8305) with IPv6 preference
     /// and staggered fallback to IPv4 for broken dual-stack networks.
-    /// Per-host semaphore limits are advisory under rare eviction races during high churn.
+    /// The per-host limit holds under eviction: only a per-host semaphore no request holds or waits on is
+    /// evicted (<see cref="HostPermitSemaphore"/>, #856). The idle scavenger references the pool weakly and
+    /// runs only while idle connections exist, so an undisposed, unreferenced pool is collectable (#849).
     /// </summary>
     public sealed class TcpConnectionPool : IDisposable
     {
@@ -323,13 +392,46 @@ namespace TurboHTTP.Transport.Tcp
         private readonly HappyEyeballsOptions _happyEyeballsOptions;
         private readonly SocketIoMode _socketIoMode;
         private readonly TimeSpan _scavengeInterval;
-        private readonly CancellationTokenSource _scavengeCts;
-        private readonly Task _scavengeTask;
         private int _disposed;
 
-        // Cancelled first by Dispose: wakes the requests waiting for a per-host permit (#858). Never
-        // disposed itself, so an acquire racing Dispose can still link to its token.
+        // Cancelled first by Dispose: wakes the requests waiting for a per-host permit (#858) and stops the
+        // idle scavenger. Never disposed itself, so an acquire or a scavenger start racing Dispose can still
+        // read its token.
         private readonly CancellationTokenSource _lifetimeCts = new CancellationTokenSource();
+
+        // The idle scavenger holds only this weak reference, so an undisposed pool nobody references is
+        // collectable and its scavenger stops at its next tick (#849).
+        private readonly WeakReference<TcpConnectionPool> _weakSelf;
+
+        // 1 while a scavenger loop runs (Interlocked): set by the enqueue that finds it 0, cleared by the
+        // scavenger when a pass leaves no idle connection (#849).
+        private int _scavengerArmed;
+
+        // The running (or last) scavenger loop, for tests; written by the enqueue that armed it.
+        private Task _scavengeTask;
+
+        private static readonly Func<TimeSpan, CancellationToken, Task> DefaultScavengeDelay = Task.Delay;
+
+        /// <summary>
+        /// Test seam (#849): replaces the scavenger's <see cref="Task.Delay(TimeSpan, CancellationToken)"/>.
+        /// Set before the first connection is pooled; it must not capture the pool.
+        /// </summary>
+        internal Func<TimeSpan, CancellationToken, Task> ScavengeDelayHook { get; set; }
+
+        /// <summary>Test seam (#849): the running (or last) idle-scavenger loop; null until a connection is pooled.</summary>
+        internal Task ScavengerTask => Volatile.Read(ref _scavengeTask);
+
+        /// <summary>
+        /// Test seam (#856): runs on the acquire path after the request took its per-host permit reference
+        /// and before it tries the permit. Set before the first acquire.
+        /// </summary>
+        internal Action<string> PermitReferenceHook { get; set; }
+
+        /// <summary>
+        /// Test seam (#857): runs in the idle enqueue after the key's queue was looked up and before the
+        /// connection is enqueued. Set before the first connection is pooled.
+        /// </summary>
+        internal Action<string> IdleEnqueueHook { get; set; }
 
         // Leases handed out and not yet disposed, returned or transferred: Dispose closes their
         // connections (#858). Guarded by _leaseLock; Dispose snapshots it after setting _disposed.
@@ -339,8 +441,8 @@ namespace TurboHTTP.Transport.Tcp
         private readonly ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>> _idleConnections
             = new ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>(StringComparer.OrdinalIgnoreCase);
 
-        private readonly ConcurrentDictionary<string, SemaphoreSlim> _semaphores
-            = new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, HostPermitSemaphore> _semaphores
+            = new ConcurrentDictionary<string, HostPermitSemaphore>(StringComparer.OrdinalIgnoreCase);
 
         // Requests waiting for a per-host permit (Interlocked). Only the contended path touches it.
         private int _permitWaiterCount;
@@ -419,8 +521,8 @@ namespace TurboHTTP.Transport.Tcp
                 ? minInterval
                 : (halfIdle > maxInterval ? maxInterval : halfIdle);
 
-            _scavengeCts = new CancellationTokenSource();
-            _scavengeTask = Task.Run(() => RunIdleScavengerAsync(_scavengeCts.Token));
+            // No scavenger yet: the first pooled connection arms it (#849).
+            _weakSelf = new WeakReference<TcpConnectionPool>(this);
 
             SaeaPlatformDetection.LogSelectedMode(_socketIoMode);
         }
@@ -543,14 +645,18 @@ namespace TurboHTTP.Transport.Tcp
                 ? semaphoreKey
                 : poolKeyOverride;
 
-            var semaphore = _semaphores.GetOrAdd(
-                semaphoreKey,
-                _ => new SemaphoreSlim(_maxConnectionsPerHost, _maxConnectionsPerHost));
-
             EvictSemaphoresIfNeeded(semaphoreKey);
 
+            // From here this request references the entry until it gives the permit back (lease) or its
+            // wait fails: eviction cannot retire it meanwhile (#856).
+            var semaphore = AcquirePermitReference(semaphoreKey);
+            PermitReferenceHook?.Invoke(semaphoreKey);
+
             if (ct.IsCancellationRequested)
+            {
+                semaphore.RemoveReference();
                 return new ValueTask<ConnectionLease>(Task.FromCanceled<ConnectionLease>(ct));
+            }
 
             // A free permit is taken without blocking or allocating; ct was checked just above.
             if (semaphore.Wait(0, CancellationToken.None))
@@ -574,30 +680,39 @@ namespace TurboHTTP.Transport.Tcp
             string host,
             int port,
             bool secure,
-            SemaphoreSlim semaphore,
+            HostPermitSemaphore semaphore,
             bool skipIdle,
             Func<string, int, bool> skipAfterPermitWait,
             CancellationToken ct)
         {
             // The pool lifetime is linked in: Dispose completes this wait with ObjectDisposedException
             // instead of leaving it on a semaphore nobody releases again (#858).
-            using (var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetimeCts.Token))
+            try
             {
-                Interlocked.Increment(ref _permitWaiterCount);
-                try
+                using (var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetimeCts.Token))
                 {
-                    await semaphore.WaitAsync(waitCts.Token).ConfigureAwait(false);
+                    Interlocked.Increment(ref _permitWaiterCount);
+                    try
+                    {
+                        await semaphore.WaitAsync(waitCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        if (!ct.IsCancellationRequested && Volatile.Read(ref _disposed) != 0)
+                            throw new ObjectDisposedException(nameof(TcpConnectionPool));
+                        throw;
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref _permitWaiterCount);
+                    }
                 }
-                catch (OperationCanceledException)
-                {
-                    if (!ct.IsCancellationRequested && Volatile.Read(ref _disposed) != 0)
-                        throw new ObjectDisposedException(nameof(TcpConnectionPool));
-                    throw;
-                }
-                finally
-                {
-                    Interlocked.Decrement(ref _permitWaiterCount);
-                }
+            }
+            catch
+            {
+                // No permit was taken: only the reference goes back (#856).
+                semaphore.RemoveReference();
+                throw;
             }
 
             // The permit is owned from here: a skip returns it at once.
@@ -610,13 +725,13 @@ namespace TurboHTTP.Transport.Tcp
                 }
                 catch
                 {
-                    semaphore.Release();
+                    semaphore.ReleasePermit();
                     throw;
                 }
 
                 if (skip)
                 {
-                    semaphore.Release();
+                    semaphore.ReleasePermit();
                     return null;
                 }
             }
@@ -629,7 +744,7 @@ namespace TurboHTTP.Transport.Tcp
             string host,
             int port,
             bool secure,
-            SemaphoreSlim semaphore,
+            HostPermitSemaphore semaphore,
             bool skipIdle,
             CancellationToken ct)
         {
@@ -674,7 +789,7 @@ namespace TurboHTTP.Transport.Tcp
             }
             catch
             {
-                semaphore.Release();
+                semaphore.ReleasePermit();
                 throw;
             }
         }
@@ -684,7 +799,7 @@ namespace TurboHTTP.Transport.Tcp
             int port,
             bool secure,
             string poolKey,
-            SemaphoreSlim semaphore,
+            HostPermitSemaphore semaphore,
             CancellationToken ct)
         {
             try
@@ -707,7 +822,7 @@ namespace TurboHTTP.Transport.Tcp
             }
             catch
             {
-                semaphore.Release();
+                semaphore.ReleasePermit();
                 throw;
             }
         }
@@ -716,7 +831,7 @@ namespace TurboHTTP.Transport.Tcp
         /// Wraps <paramref name="connection"/> in a lease Dispose can find. After Dispose the connection is
         /// closed and <see cref="ObjectDisposedException"/> thrown; the caller still owns the permit.
         /// </summary>
-        private ConnectionLease TrackLease(SemaphoreSlim semaphore, PooledConnection connection)
+        private ConnectionLease TrackLease(HostPermitSemaphore semaphore, PooledConnection connection)
         {
             var lease = new ConnectionLease(this, semaphore, connection);
             lock (_leaseLock)
@@ -771,15 +886,71 @@ namespace TurboHTTP.Transport.Tcp
             var key = string.IsNullOrEmpty(connection.PoolKey)
                 ? BuildConnectionKey(connection.Host, connection.Port, connection.IsSecure)
                 : connection.PoolKey;
+            EnqueueIdle(key, connection);
+        }
+
+        /// <summary>
+        /// Puts an idle connection in the queue mapped to <paramref name="key"/> so that it is never orphaned
+        /// (#857): a queue is unmapped (scavenger, eviction, Dispose) only by a remover that drains it after
+        /// the removal, and an enqueue that finds its queue unmapped afterwards drains it too and re-homes
+        /// what it dequeues. Whichever side dequeues a connection owns it. Arms the scavenger (#849).
+        /// </summary>
+        private void EnqueueIdle(string key, PooledConnection connection)
+        {
             var queue = _idleConnections.GetOrAdd(key, _ => new ConcurrentQueue<PooledConnection>());
+            IdleEnqueueHook?.Invoke(key);
             queue.Enqueue(connection);
 
             // Raced with Dispose (#858): it set _disposed before draining, so either its drain saw this
             // connection or this read sees _disposed (the CAS is a full fence on both sides).
             if (Interlocked.CompareExchange(ref _disposed, 0, 0) != 0)
             {
-                while (queue.TryDequeue(out var raced))
-                    raced.Dispose();
+                DrainAndDispose(queue);
+                return;
+            }
+
+            // Raced with a remover that unmapped the queue after the lookup above: its drain may have run
+            // before the enqueue, so this side drains the orphaned queue and re-homes every connection.
+            if (!_idleConnections.TryGetValue(key, out var mapped) || !ReferenceEquals(mapped, queue))
+            {
+                while (queue.TryDequeue(out var orphan))
+                    EnqueueIdle(key, orphan);
+                return;
+            }
+
+            // Arm the scavenger on the first idle connection; the full fence orders this read after the
+            // enqueue, against the scavenger's disarm-then-recheck (#849).
+            if (Interlocked.CompareExchange(ref _scavengerArmed, 1, 0) == 0)
+                StartScavenger();
+        }
+
+        private static void DrainAndDispose(ConcurrentQueue<PooledConnection> queue)
+        {
+            while (queue.TryDequeue(out var connection))
+                connection.Dispose();
+        }
+
+        // Removes the entry only while it still maps key to value (ConcurrentDictionary's ICollection.Remove
+        // compares both); .NET Standard 2.1 has no TryRemove(KeyValuePair).
+        private static bool TryRemoveExact<TValue>(ConcurrentDictionary<string, TValue> map, string key, TValue value)
+            where TValue : class
+        {
+            return ((ICollection<KeyValuePair<string, TValue>>)map).Remove(new KeyValuePair<string, TValue>(key, value));
+        }
+
+        /// <summary>
+        /// Returns the key's permit semaphore with a reference taken on it (#856). An entry a racing eviction
+        /// retired but did not yet unmap is unmapped here and a fresh one added.
+        /// </summary>
+        private HostPermitSemaphore AcquirePermitReference(string key)
+        {
+            while (true)
+            {
+                var semaphore = _semaphores.GetOrAdd(key, (_, max) => new HostPermitSemaphore(max), _maxConnectionsPerHost);
+                if (semaphore.TryAddReference())
+                    return semaphore;
+
+                TryRemoveExact(_semaphores, key, semaphore);
             }
         }
 
@@ -1041,7 +1212,13 @@ namespace TurboHTTP.Transport.Tcp
             return connection.Stream is ITlsBufferedInput tls && tls.HasBufferedInput;
         }
 
-        private void EvictSemaphoresIfNeeded(string currentKey)
+        /// <summary>
+        /// Keeps the per-host semaphore map at <see cref="MaxSemaphoreEntries"/> by evicting entries other
+        /// than <paramref name="currentKey"/>, with their idle connections. Only an entry no request holds or
+        /// waits on is evicted, and it is retired first so that it never hands out a permit again (#856).
+        /// Internal for tests.
+        /// </summary>
+        internal void EvictSemaphoresIfNeeded(string currentKey)
         {
             if (_semaphores.Count <= MaxSemaphoreEntries)
                 return;
@@ -1051,42 +1228,48 @@ namespace TurboHTTP.Transport.Tcp
                 if (string.Equals(kvp.Key, currentKey, StringComparison.OrdinalIgnoreCase))
                     continue;
 
-                if (kvp.Value.CurrentCount == _maxConnectionsPerHost)
-                {
-                    // Remove idle connections first
-                    if (_idleConnections.TryRemove(kvp.Key, out var removedQueue))
-                    {
-                        while (removedQueue.TryDequeue(out var conn))
-                        {
-                            conn.Dispose();
-                        }
-                    }
+                // A held or awaited permit keeps a reference, so the retire fails while any exists. Once
+                // retired, a request that still finds the entry unmaps it and adds a fresh one; the retired
+                // semaphore has no holder, so the key never exceeds its limit across the two. It is never
+                // disposed (#858).
+                if (!kvp.Value.TryRetire())
+                    continue;
 
-                    // Remove semaphore from dictionary but do NOT dispose it — a racing thread
-                    // may still hold a reference from GetOrAdd. The orphaned semaphore is valid
-                    // and will be GC'd when that thread completes.
-                    //
-                    // KNOWN RACE: If another thread grabbed this semaphore reference just before
-                    // TryRemove, future calls for the same host will create a NEW semaphore via
-                    // GetOrAdd, temporarily allowing 2x the per-host limit until the old semaphore's
-                    // waiters drain. This is an accepted best-effort tradeoff — the cap is advisory,
-                    // not a hard guarantee. Proper LRU with quiescence checks deferred to Phase 10.
-                    _semaphores.TryRemove(kvp.Key, out _);
+                TryRemoveExact(_semaphores, kvp.Key, kvp.Value);
 
-                    if (_semaphores.Count <= MaxSemaphoreEntries)
-                        break;
-                }
+                // The idle connections go with it. A connection enqueued into this queue after the drain
+                // finds the queue unmapped and re-homes itself (EnqueueIdle, #857).
+                if (_idleConnections.TryRemove(kvp.Key, out var removedQueue))
+                    DrainAndDispose(removedQueue);
+
+                if (_semaphores.Count <= MaxSemaphoreEntries)
+                    break;
             }
         }
 
-        private async Task RunIdleScavengerAsync(CancellationToken ct)
+        private void StartScavenger()
+        {
+            // The loop gets the weak reference and plain values only: no closure over the pool (#849).
+            var weakPool = _weakSelf;
+            var interval = _scavengeInterval;
+            var delay = ScavengeDelayHook ?? DefaultScavengeDelay;
+            var ct = _lifetimeCts.Token;
+            Volatile.Write(ref _scavengeTask, Task.Run(() => RunIdleScavengerAsync(weakPool, interval, delay, ct)));
+        }
+
+        private static async Task RunIdleScavengerAsync(
+            WeakReference<TcpConnectionPool> weakPool,
+            TimeSpan interval,
+            Func<TimeSpan, CancellationToken, Task> delay,
+            CancellationToken ct)
         {
             try
             {
                 while (!ct.IsCancellationRequested)
                 {
-                    await Task.Delay(_scavengeInterval, ct).ConfigureAwait(false);
-                    ScavengeIdleConnections(DateTime.UtcNow);
+                    await delay(interval, ct).ConfigureAwait(false);
+                    if (!ScavengeTick(weakPool, DateTime.UtcNow))
+                        return;
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -1099,7 +1282,58 @@ namespace TurboHTTP.Transport.Tcp
             }
         }
 
-        private void ScavengeIdleConnections(DateTime nowUtc)
+        // The strong reference lives only in this frame, never in the loop's state machine (#849).
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool ScavengeTick(WeakReference<TcpConnectionPool> weakPool, DateTime nowUtc)
+        {
+            return weakPool.TryGetTarget(out var pool) && pool.ScavengeAndRearm(nowUtc);
+        }
+
+        /// <summary>
+        /// One scavenger pass. Returns false (the loop exits, disarmed) once no idle connection is left or
+        /// the pool is disposed; an enqueue after that arms a new loop (#849).
+        /// </summary>
+        private bool ScavengeAndRearm(DateTime nowUtc)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                return false;
+
+            try
+            {
+                ScavengeIdleConnections(nowUtc);
+            }
+            catch
+            {
+                // A failed pass keeps the loop armed; the next tick retries.
+                return true;
+            }
+
+            if (HasIdleConnections())
+                return true;
+
+            // Disarm, then look again: an enqueue whose arm attempt still saw 1 published its connection
+            // before this exchange (both sides are full fences), so the re-check sees it and this loop
+            // re-arms; a later enqueue sees 0 and starts a new loop instead.
+            Interlocked.Exchange(ref _scavengerArmed, 0);
+            return HasIdleConnections() && Interlocked.CompareExchange(ref _scavengerArmed, 1, 0) == 0;
+        }
+
+        private bool HasIdleConnections()
+        {
+            foreach (var kvp in _idleConnections)
+            {
+                if (!kvp.Value.IsEmpty)
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Closes the idle connections that expired, died or hold unexpected bytes and unmaps the queues it
+        /// emptied. Internal for tests (#857).
+        /// </summary>
+        internal void ScavengeIdleConnections(DateTime nowUtc)
         {
             foreach (var kvp in _idleConnections)
             {
@@ -1114,7 +1348,9 @@ namespace TurboHTTP.Transport.Tcp
 
                     if (IsConnectionReusable(connection, nowUtc))
                     {
-                        queue.Enqueue(connection);
+                        // Through EnqueueIdle: a Dispose that drained while this connection was out of the
+                        // queue, or a remover that unmapped the queue, cannot orphan it (#857).
+                        EnqueueIdle(key, connection);
                     }
                     else
                     {
@@ -1122,9 +1358,12 @@ namespace TurboHTTP.Transport.Tcp
                     }
                 }
 
-                if (queue.IsEmpty)
+                // Unmap only this queue, and only while it is still the mapped one; an enqueue that raced
+                // the removal is re-homed by the drain here or by the enqueuer's own re-check (#857).
+                if (queue.IsEmpty && TryRemoveExact(_idleConnections, key, queue))
                 {
-                    _idleConnections.TryRemove(key, out _);
+                    while (queue.TryDequeue(out var raced))
+                        EnqueueIdle(key, raced);
                 }
             }
         }
@@ -1154,28 +1393,16 @@ namespace TurboHTTP.Transport.Tcp
             if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0)
                 return;
 
-            // First: permit waiters complete instead of waiting on semaphores nobody releases (#858).
+            // First: permit waiters complete instead of waiting on semaphores nobody releases (#858), and
+            // the idle scavenger stops (its delay is on the same token, #849).
             try
             {
                 _lifetimeCts.Cancel();
             }
             catch { /* best effort: a linked callback threw */ }
 
-            try
-            {
-                _scavengeCts?.Cancel();
-            }
-            catch { /* best effort */ }
-
-            try
-            {
-                _scavengeTask?.Wait(TimeSpan.FromMilliseconds(250));
-            }
-            catch { /* best effort */ }
-            finally
-            {
-                _scavengeCts?.Dispose();
-            }
+            // No wait for the scavenger: a pass still running re-enqueues through EnqueueIdle, which sees
+            // _disposed after its enqueue and closes the connection, so the drain below orphans nothing (#857).
 
             // Drain all queues, dispose each connection
             foreach (var kvp in _idleConnections)

@@ -700,14 +700,15 @@ namespace TurboHTTP.Tests.Transport
                 var semField = typeof(TcpConnectionPool).GetField("_semaphores", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
                 var idleField = typeof(TcpConnectionPool).GetField("_idleConnections", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
 
-                var semaphores = (ConcurrentDictionary<string, SemaphoreSlim>)semField.GetValue(pool);
+                var semaphores = (ConcurrentDictionary<string, HostPermitSemaphore>)semField.GetValue(pool);
                 var idle = (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)idleField.GetValue(pool);
 
                 // Inflate semaphore count beyond cap with dummy entries that are not eligible for eviction
                 for (int i = 0; i < 1000; i++)
                 {
-                    var sem = new SemaphoreSlim(1, 1);
-                    sem.Wait(0); // currentCount = 0, not eligible for eviction
+                    var sem = new HostPermitSemaphore(1);
+                    sem.TryAddReference(); // a holder's reference: not eligible for eviction (#856)
+                    sem.Wait(0);
                     semaphores[$"dummy-{i}"] = sem;
                 }
 
@@ -731,11 +732,12 @@ namespace TurboHTTP.Tests.Transport
                 using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1);
 
                 var semField = typeof(TcpConnectionPool).GetField("_semaphores", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-                var semaphores = (ConcurrentDictionary<string, SemaphoreSlim>)semField.GetValue(pool);
+                var semaphores = (ConcurrentDictionary<string, HostPermitSemaphore>)semField.GetValue(pool);
 
                 for (int i = 0; i < 1000; i++)
                 {
-                    var sem = new SemaphoreSlim(1, 1);
+                    var sem = new HostPermitSemaphore(1);
+                    sem.TryAddReference();
                     sem.Wait(0);
                     semaphores[$"dummy-{i}"] = sem;
                 }
@@ -756,14 +758,15 @@ namespace TurboHTTP.Tests.Transport
                 using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1);
 
                 var semField = typeof(TcpConnectionPool).GetField("_semaphores", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-                var semaphores = (ConcurrentDictionary<string, SemaphoreSlim>)semField.GetValue(pool);
+                var semaphores = (ConcurrentDictionary<string, HostPermitSemaphore>)semField.GetValue(pool);
 
-                var tracked = new SemaphoreSlim(1, 1);
-                semaphores["tracked"] = tracked; // eligible for eviction
+                var tracked = new HostPermitSemaphore(1);
+                semaphores["tracked"] = tracked; // no reference: eligible for eviction
 
                 for (int i = 0; i < 1000; i++)
                 {
-                    var sem = new SemaphoreSlim(1, 1);
+                    var sem = new HostPermitSemaphore(1);
+                    sem.TryAddReference();
                     sem.Wait(0);
                     semaphores[$"dummy-{i}"] = sem;
                 }
