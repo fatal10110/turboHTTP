@@ -339,7 +339,12 @@ namespace TurboHTTP.Middleware
                    && string.Equals(to.Scheme, "http", StringComparison.OrdinalIgnoreCase);
         }
 
-        internal static string BuildLoopKey(Uri targetUri)
+        /// <summary>
+        /// Key of one followed hop for loop detection: the follow-up method plus the target URI
+        /// (scheme, host, non-default port, path and query). A target revisited with another method
+        /// (e.g. POST 307 then 303 to GET on the same URI) is a new request, not a loop (#803).
+        /// </summary>
+        internal static string BuildLoopKey(HttpMethod followUpMethod, Uri targetUri)
         {
             var scheme = targetUri.Scheme.ToLowerInvariant();
             var host = targetUri.Host.ToLowerInvariant();
@@ -350,14 +355,39 @@ namespace TurboHTTP.Middleware
             if (string.IsNullOrEmpty(pathAndQuery))
                 pathAndQuery = "/";
 
-            return scheme + "://" + host + port + pathAndQuery;
+            return followUpMethod.ToUpperString() + " " + scheme + "://" + host + port + pathAndQuery;
         }
+
+        /// <summary>The method the hop after a <paramref name="statusCode"/> redirect uses.</summary>
+        internal static HttpMethod ResolveFollowUpMethod(HttpMethod sourceMethod, HttpStatusCode statusCode)
+        {
+            return ResolveFollowUpBehavior(sourceMethod, statusCode).Method;
+        }
+
+        // Fields that describe the dropped content (RFC 9110 15.4 step 5, "including but not
+        // limited to"; Content-Digest/Repr-Digest are RFC 9530's successors of Digest), plus
+        // Expect: a client must not send 100-continue without content (RFC 9110 10.1.1) (#804).
+        private static readonly string[] BodyHeaderNames =
+        {
+            "Content-Length",
+            "Content-Type",
+            "Transfer-Encoding",
+            "Content-Encoding",
+            "Content-Language",
+            "Content-Location",
+            "Content-Range",
+            "Content-MD5",
+            "Content-Digest",
+            "Repr-Digest",
+            "Digest",
+            "Last-Modified",
+            "Expect",
+        };
 
         private static void RemoveBodyHeaders(HttpHeaders headers)
         {
-            headers.Remove("Content-Length");
-            headers.Remove("Content-Type");
-            headers.Remove("Transfer-Encoding");
+            for (int i = 0; i < BodyHeaderNames.Length; i++)
+                headers.Remove(BodyHeaderNames[i]);
         }
 
         private static Dictionary<string, object> CloneMetadata(IReadOnlyDictionary<string, object> metadata)
