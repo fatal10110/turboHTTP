@@ -305,14 +305,29 @@ namespace TurboHTTP.Cache
         // Returns the storage key of a Vary variant evicted to keep the per-base-key bound, or null.
         // The caller is the running mutation of baseKey and removes it from storage itself, so the
         // removal is serialized with later mutations of the same key.
-        private string RegisterStoredVariant(string baseKey, string signature, string storageKey)
+        // recreated is true when no bucket exists: the record read failed (recordSynced false), or a concurrent
+        // mutation of another base key evicted the bucket after EnsureVariantRecordLoadedAsync (#1387). That eviction
+        // queued the storage removal of every Vary variant the old bucket listed behind this mutation, and the
+        // removal keeps the record while a bucket exists, so once it runs storage holds what the new bucket lists.
+        // With recordSynced the new bucket mirrors the record and the caller rewrites it; left unsynced, the record
+        // would never list the variant just stored, hiding it after a restart (#470).
+        private string RegisterStoredVariant(
+            string baseKey,
+            string signature,
+            string storageKey,
+            bool recordSynced,
+            out bool recreated)
         {
             string evictedBaseKey = null;
             string[] evictedStorageKeys = null;
             string evictedVariant = null;
             lock (_indexLock)
             {
+                recreated = !_variantIndex.ContainsKey(baseKey);
                 var bucket = GetOrAddVariantBucketUnsafe(baseKey);
+                if (recreated)
+                    bucket.RecordSynced = recordSynced;
+
                 SetStorageKeySignatureUnsafe(bucket, storageKey, signature ?? string.Empty);
 
                 // Each register adds at most one variant, so one eviction keeps the per-key bound. The
