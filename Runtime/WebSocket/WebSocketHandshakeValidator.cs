@@ -120,6 +120,9 @@ namespace TurboHTTP.WebSocket
         /// <summary>Largest accepted handshake response head cap.</summary>
         internal const int MaxResponseHeaderBytesLimit = 1024 * 1024;
 
+        /// <summary>Most interim 1xx responses skipped before the handshake response (#1152).</summary>
+        internal const int MaxInterimResponses = 8;
+
         private const int DefaultMaxErrorBodyBytes = 4 * 1024;
         private const string RequiredUpgradeToken = "websocket";
         private const string RequiredConnectionToken = "Upgrade";
@@ -142,47 +145,94 @@ namespace TurboHTTP.WebSocket
 
             // The head is read and parsed by the reader the HTTP/1.1 transport shares (#1153); this
             // class keeps only the RFC 6455 Section 4.2.2 checks and the bounded error body.
+            // Interim 1xx responses other than 101 are skipped before the final one (RFC 9110 Section 15.2,
+            // #1152); every head read shares the one maxResponseHeaderBytes budget, and at most
+            // MaxInterimResponses of them are skipped. 101 is the final response of an upgrade.
             HttpResponseHeadBytes raw;
-            try
+            int statusCode;
+            string reasonPhrase;
+            HttpHeaders headers;
+            byte[] carried = Array.Empty<byte>();
+            int headBudget = maxResponseHeaderBytes;
+            int interimResponses = 0;
+            while (true)
             {
-                raw = await HttpResponseHeadReader.ReadAsync(stream, maxResponseHeaderBytes, ct).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (!(ex is OperationCanceledException))
-            {
-                // One clause: under IL2CPP an exception thrown by an earlier clause of a filtered try is
-                // caught by a later one (#320).
-                if (ct.IsCancellationRequested)
+                // Bytes read past an interim head belong to the next head: serve them before the stream.
+                var prefixed = carried.Length > 0 ? new PrefixedReadStream(stream, carried) : null;
+                try
                 {
-                    // #226: the caller disposed the stream to abort a read the platform does not cancel;
-                    // that is cancellation, not a malformed or missing handshake response.
-                    throw new OperationCanceledException("WebSocket handshake response read was canceled.", ex, ct);
+                    raw = await HttpResponseHeadReader.ReadAsync(prefixed ?? stream, headBudget, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!(ex is OperationCanceledException))
+                {
+                    // One clause: under IL2CPP an exception thrown by an earlier clause of a filtered try is
+                    // caught by a later one (#320).
+                    if (ct.IsCancellationRequested)
+                    {
+                        // #226: the caller disposed the stream to abort a read the platform does not cancel;
+                        // that is cancellation, not a malformed or missing handshake response.
+                        throw new OperationCanceledException("WebSocket handshake response read was canceled.", ex, ct);
+                    }
+
+                    return new WebSocketHandshakeResult(
+                        success: false,
+                        statusCode: 0,
+                        reasonPhrase: string.Empty,
+                        responseHeaders: new HttpHeaders(),
+                        negotiatedSubProtocol: null,
+                        negotiatedExtensions: Array.Empty<string>(),
+                        errorBody: Array.Empty<byte>(),
+                        errorMessage: ex.Message,
+                        prefetchedBytes: Array.Empty<byte>());
                 }
 
-                return new WebSocketHandshakeResult(
-                    success: false,
-                    statusCode: 0,
-                    reasonPhrase: string.Empty,
-                    responseHeaders: new HttpHeaders(),
-                    negotiatedSubProtocol: null,
-                    negotiatedExtensions: Array.Empty<string>(),
-                    errorBody: Array.Empty<byte>(),
-                    errorMessage: ex.Message,
-                    prefetchedBytes: Array.Empty<byte>());
-            }
+                if (prefixed != null)
+                    raw = new HttpResponseHeadBytes(raw.Head, prefixed.AppendUnreadPrefix(raw.Trailing));
 
-            if (!HttpResponseHeadReader.TryParse(raw.Head, out var statusCode, out var reasonPhrase, out var headers, out var parseError))
-            {
-                return new WebSocketHandshakeResult(
-                    success: false,
-                    statusCode: statusCode,
-                    reasonPhrase: reasonPhrase,
-                    responseHeaders: headers,
-                    negotiatedSubProtocol: null,
-                    negotiatedExtensions: Array.Empty<string>(),
-                    // The head is malformed, so its framing cannot be trusted: keep only what was read.
-                    errorBody: CopyPrefetchedBody(raw.Trailing, maxErrorBodyBytes),
-                    errorMessage: parseError,
-                    prefetchedBytes: raw.Trailing);
+                if (!HttpResponseHeadReader.TryParse(raw.Head, out statusCode, out reasonPhrase, out headers, out var parseError))
+                {
+                    return new WebSocketHandshakeResult(
+                        success: false,
+                        statusCode: statusCode,
+                        reasonPhrase: reasonPhrase,
+                        responseHeaders: headers,
+                        negotiatedSubProtocol: null,
+                        negotiatedExtensions: Array.Empty<string>(),
+                        // The head is malformed, so its framing cannot be trusted: keep only what was read.
+                        errorBody: CopyPrefetchedBody(raw.Trailing, maxErrorBodyBytes),
+                        errorMessage: parseError,
+                        prefetchedBytes: raw.Trailing);
+                }
+
+                if (statusCode < 100 || statusCode > 199 || statusCode == 101)
+                    break;
+
+                // An interim response has no body (RFC 9112 Section 6.3): the next head starts right after it.
+                interimResponses++;
+                headBudget -= raw.Head.Length;
+                if (interimResponses > MaxInterimResponses)
+                {
+                    return Fail(
+                        statusCode,
+                        reasonPhrase,
+                        headers,
+                        "More than " + MaxInterimResponses.ToString(CultureInfo.InvariantCulture) +
+                            " interim 1xx responses before the handshake response.",
+                        raw.Trailing);
+                }
+
+                if (headBudget <= 0)
+                {
+                    return Fail(
+                        statusCode,
+                        reasonPhrase,
+                        headers,
+                        "Response header sections exceeded " +
+                            maxResponseHeaderBytes.ToString(CultureInfo.InvariantCulture) + " bytes.",
+                        raw.Trailing);
+                }
+
+                carried = raw.Trailing;
             }
 
             if (statusCode != 101)
@@ -731,6 +781,104 @@ namespace TurboHTTP.WebSocket
             }
         }
 
+
+        /// <summary>
+        /// Serves the bytes read past an interim response head, then the stream (#1152). The validator never
+        /// disposes it: the connection owns the inner stream. Only <c>AbandonOnCancel</c> disposes it, after a
+        /// canceled read the platform did not end, and that passes on to the inner stream as it would without
+        /// this wrapper.
+        /// </summary>
+        private sealed class PrefixedReadStream : Stream
+        {
+            private readonly Stream _inner;
+            private readonly byte[] _prefix;
+            private int _offset;
+
+            public PrefixedReadStream(Stream inner, byte[] prefix)
+            {
+                _inner = inner;
+                _prefix = prefix;
+            }
+
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => throw new NotSupportedException();
+
+            public override long Position
+            {
+                get => throw new NotSupportedException();
+                set => throw new NotSupportedException();
+            }
+
+            /// <summary>
+            /// Returns <paramref name="trailing"/> followed by the prefix bytes not served yet. The inner stream
+            /// is read only once the prefix is exhausted, so this keeps the bytes in wire order.
+            /// </summary>
+            public byte[] AppendUnreadPrefix(byte[] trailing)
+            {
+                int unread = _prefix.Length - _offset;
+                if (unread == 0)
+                    return trailing;
+
+                var combined = new byte[trailing.Length + unread];
+                Buffer.BlockCopy(trailing, 0, combined, 0, trailing.Length);
+                Buffer.BlockCopy(_prefix, _offset, combined, trailing.Length, unread);
+                _offset = _prefix.Length;
+                return combined;
+            }
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                int served = ServePrefix(new Span<byte>(buffer, offset, count));
+                return served > 0 ? served : _inner.Read(buffer, offset, count);
+            }
+
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            {
+                int served = ServePrefix(new Span<byte>(buffer, offset, count));
+                return served > 0
+                    ? Task.FromResult(served)
+                    : _inner.ReadAsync(buffer, offset, count, cancellationToken);
+            }
+
+            public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            {
+                int served = ServePrefix(buffer.Span);
+                return served > 0
+                    ? new ValueTask<int>(served)
+                    : _inner.ReadAsync(buffer, cancellationToken);
+            }
+
+            public override void Flush()
+            {
+            }
+
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+            public override void SetLength(long value) => throw new NotSupportedException();
+
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                    _inner.Dispose();
+
+                base.Dispose(disposing);
+            }
+
+            private int ServePrefix(Span<byte> destination)
+            {
+                int count = Math.Min(destination.Length, _prefix.Length - _offset);
+                if (count <= 0)
+                    return 0;
+
+                new ReadOnlySpan<byte>(_prefix, _offset, count).CopyTo(destination);
+                _offset += count;
+                return count;
+            }
+        }
 
         private static WebSocketHandshakeResult Fail(
             int statusCode,
