@@ -8,6 +8,7 @@ namespace TurboHTTP.WebSocket
     /// <summary>
     /// Message-level extension transform contract for the WebSocket pipeline.
     /// </summary>
+    /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
     public interface IWebSocketExtension : IDisposable
     {
         /// <summary>Extension name, matching the token it negotiates (for example <c>permessage-deflate</c>).</summary>
@@ -35,6 +36,7 @@ namespace TurboHTTP.WebSocket
     /// <summary>
     /// Structured extension offer used to build Sec-WebSocket-Extensions header values.
     /// </summary>
+    /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
     public readonly struct WebSocketExtensionOffer
     {
         private readonly IReadOnlyDictionary<string, string> _parameters;
@@ -176,6 +178,7 @@ namespace TurboHTTP.WebSocket
     /// <summary>
     /// Parsed extension entry from Sec-WebSocket-Extensions negotiation.
     /// </summary>
+    /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
     public sealed class WebSocketExtensionParameters
     {
         private readonly IReadOnlyDictionary<string, string> _parameters;

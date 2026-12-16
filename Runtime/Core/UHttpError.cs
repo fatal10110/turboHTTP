@@ -196,10 +196,16 @@ namespace TurboHTTP.Core
             HttpError = error;
         }
 
-        /// <inheritdoc/>
+        /// <summary>
+        /// Returns the structured error line (<c>UHttpException: [Type] (HTTP n) Message</c>) followed
+        /// by <see cref="Exception.ToString"/>: the exception type and message, the inner exception
+        /// chain and the stack trace. The text holds the same <see cref="Exception.Message"/> as
+        /// before; inner exceptions are the ones exposed by <see cref="Exception.InnerException"/>
+        /// (callers pass already-redacted messages, see <see cref="UHttpError"/>).
+        /// </summary>
         public override string ToString()
         {
-            return $"UHttpException: {HttpError}";
+            return "UHttpException: " + HttpError + Environment.NewLine + base.ToString();
         }
     }
 }

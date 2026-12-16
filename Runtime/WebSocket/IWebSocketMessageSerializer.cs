@@ -4,6 +4,7 @@ using System;
 namespace TurboHTTP.WebSocket
 {
     /// <summary>Converts typed messages to and from WebSocket payloads for the typed helpers in <see cref="WebSocketClientExtensions"/>.</summary>
+    /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
     public interface IWebSocketMessageSerializer<T>
     {
         /// <summary>Message type the serializer produces and expects: <see cref="WebSocketOpcode.Text"/> or <see cref="WebSocketOpcode.Binary"/>.</summary>
@@ -17,6 +18,7 @@ namespace TurboHTTP.WebSocket
     }
 
     /// <summary>Pass-through serializer for UTF-8 text messages.</summary>
+    /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
     public sealed class RawStringSerializer : IWebSocketMessageSerializer<string>
     {
         /// <summary>Shared instance.</summary>

@@ -37,7 +37,25 @@ namespace TurboHTTP.Observability
         }
 
         /// <summary>
-        /// Request count per host (e.g., "api.example.com" -> 42).
+        /// Maximum number of distinct hosts <see cref="RequestsByHost"/> tracks by name (100). Requests to
+        /// further hosts are counted under <see cref="OtherHostsKey"/>, so the dictionary holds at most
+        /// <c>MaxTrackedHosts + 1</c> entries however many hosts are requested (redirect hops included).
+        /// </summary>
+        public const int MaxTrackedHosts = 100;
+
+        /// <summary>
+        /// Key of <see cref="RequestsByHost"/> that counts the requests to hosts beyond the first
+        /// <see cref="MaxTrackedHosts"/> distinct hosts. It is not a valid host name, so it never
+        /// collides with a tracked host.
+        /// </summary>
+        public const string OtherHostsKey = "(other)";
+
+        /// <summary>
+        /// Request count per host (e.g., "api.example.com" -> 42). The first <see cref="MaxTrackedHosts"/>
+        /// distinct hosts are tracked by name; requests to any other host are counted under
+        /// <see cref="OtherHostsKey"/>. <see cref="MetricsInterceptor.Reset"/> clears every entry,
+        /// including <see cref="OtherHostsKey"/>, and starts the host count again. Entries added or
+        /// removed by the caller are outside this bound.
         /// </summary>
         public ConcurrentDictionary<string, long> RequestsByHost { get; } =
             new ConcurrentDictionary<string, long>();
