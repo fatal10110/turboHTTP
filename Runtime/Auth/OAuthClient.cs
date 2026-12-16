@@ -126,7 +126,7 @@ namespace TurboHTTP.Auth
                 !string.Equals(config.Issuer, metadata.IssuerIdentifier, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException(
-                    $"OIDC discovery issuer does not match the configured issuer '{config.Issuer}'.");
+                    "OIDC discovery issuer does not match the configured issuer.");
             }
 
             var resolved = CloneConfig(config);
@@ -255,7 +255,7 @@ namespace TurboHTTP.Auth
         }
 
         /// <summary>Fetches the provider metadata document (OpenID Connect Discovery; RFC 8414) from <paramref name="discoveryEndpoint"/>, which must be <c>https://</c> or a localhost URI and a well-known URL: <c>{issuer}/.well-known/openid-configuration</c> (OpenID Connect Discovery 1.0 section 4.1) or <c>https://host/.well-known/{suffix}{issuer path}</c> (RFC 8414 section 3.1); a query is allowed and ignored for the issuer. The request carries no authorization and does not follow redirects. The document's <c>issuer</c> must be present, absolute, <c>https</c> (loopback <c>http</c> only for a loopback endpoint) and identical, as a string, to the issuer the URL was built from (that issuer with or without its terminating <c>/</c>, which the URL construction removes) (OpenID Connect Discovery 1.0 section 4.3, RFC 8414 section 3.3). Missing endpoint fields are <c>null</c>. Thread-safe.</summary>
-        /// <exception cref="ArgumentException">The endpoint is not https and not localhost, or is not a well-known discovery URL.</exception>
+        /// <exception cref="ArgumentException">The endpoint is not https and not localhost, contains user information, or is not a well-known discovery URL.</exception>
         /// <exception cref="UHttpException">The request failed, or the server answered with a non-2xx status, a redirect included.</exception>
         /// <exception cref="InvalidOperationException">The document's <c>issuer</c> is missing, is not an absolute https URL, or is not identical to the expected issuer.</exception>
         /// <exception cref="ObjectDisposedException">The client is disposed.</exception>
@@ -267,6 +267,13 @@ namespace TurboHTTP.Auth
                 !OAuthConfig.IsLocalhostUri(discoveryEndpoint))
             {
                 throw new ArgumentException("OIDC discovery endpoint must use HTTPS.", nameof(discoveryEndpoint));
+            }
+
+            // An issuer carries no credentials, and the URL would otherwise reach exception text.
+            if (!string.IsNullOrEmpty(discoveryEndpoint.UserInfo))
+            {
+                throw new ArgumentException(
+                    "OIDC discovery endpoint must not contain user information.", nameof(discoveryEndpoint));
             }
 
             var expectedIssuer = BuildExpectedIssuer(discoveryEndpoint);
@@ -835,7 +842,7 @@ namespace TurboHTTP.Auth
                 !string.Equals(issuer, expectedIssuer + "/", StringComparison.Ordinal))
             {
                 throw new InvalidOperationException(
-                    $"OIDC discovery issuer mismatch: the document's issuer is not identical to '{expectedIssuer}'.");
+                    "OIDC discovery issuer mismatch: the document's issuer is not identical to the issuer of the discovery URL.");
             }
 
             return issuerUri;
@@ -855,7 +862,7 @@ namespace TurboHTTP.Auth
                 throw new InvalidOperationException("id_token has no iss claim.");
             var expectedIssuer = request.Config.Issuer;
             if (!string.IsNullOrEmpty(expectedIssuer) && !string.Equals(iss, expectedIssuer, StringComparison.Ordinal))
-                throw new InvalidOperationException($"id_token iss does not match the issuer '{expectedIssuer}'.");
+                throw new InvalidOperationException("id_token iss does not match the configured issuer.");
 
             if (!AudienceContains(claims, clientId))
                 throw new InvalidOperationException("id_token aud does not contain the client_id.");

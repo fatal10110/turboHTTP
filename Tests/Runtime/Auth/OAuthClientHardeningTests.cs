@@ -270,6 +270,57 @@ namespace TurboHTTP.Tests.Auth
         }
 
         [Test]
+        public void Discovery_UserInfoInUrl_IsRejectedBeforeAnyRequestWithoutEchoingIt()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var requests = 0;
+                var transport = new MockTransport((req, ctx, ct) =>
+                {
+                    requests++;
+                    return Ok(req, ctx, "{\"issuer\":\"https://user:secret@id.example.com\"}");
+                });
+                using var oauth = new OAuthClient(new UHttpClient(new UHttpClientOptions
+                {
+                    Transport = transport,
+                    DisposeTransport = true
+                }));
+
+                var ex = await TestHelpers.AssertThrowsAsync<ArgumentException>(() => oauth.DiscoverAsync(
+                    new Uri("https://user:secret@id.example.com/.well-known/openid-configuration"),
+                    CancellationToken.None));
+                Assert.AreEqual(0, requests);
+                StringAssert.DoesNotContain("secret", ex.Message);
+            });
+        }
+
+        [Test]
+        public void IssuerMismatch_Messages_DoNotEchoIssuers()
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var discoveryOauth = CreateDocumentClient("{\"issuer\":\"https://secret-tenant.example.com\"}");
+                var discoveryEx = await TestHelpers.AssertThrowsAsync<InvalidOperationException>(() =>
+                    discoveryOauth.DiscoverAsync(new Uri(Discovery), CancellationToken.None));
+                StringAssert.DoesNotContain("id.example.com", discoveryEx.Message);
+                StringAssert.DoesNotContain("secret-tenant", discoveryEx.Message);
+
+                using var resolveOauth = CreateDocumentClient("{\"issuer\":\"https://id.example.com\"}");
+                var config = CreateConfig("openid");
+                config.UseOidcDiscovery = true;
+                config.Issuer = "https://user:secret@id.example.com";
+                var resolveEx = await TestHelpers.AssertThrowsAsync<InvalidOperationException>(() =>
+                    resolveOauth.ResolveEndpointsAsync(config, new Uri(Discovery), CancellationToken.None));
+                StringAssert.DoesNotContain("secret", resolveEx.Message);
+
+                var payload = "{\"iss\":\"https://id.example.com\",\"aud\":\"client-1\",\"exp\":" + (NowSeconds + 300) + "}";
+                var idTokenEx = await TestHelpers.AssertThrowsAsync<InvalidOperationException>(
+                    () => ExchangeAsync(Jwt(payload), nonce: null, issuer: "https://user:secret@id.example.com"));
+                StringAssert.DoesNotContain("secret", idTokenEx.Message);
+            });
+        }
+
+        [Test]
         public void ResolveEndpoints_ConfiguredIssuerDiffers_IsRejected()
         {
             AssertAsync.Run(async () =>
