@@ -113,10 +113,10 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await PoolLeakPingBarrierAsync(serverCodec, cts.Token);
                 Assert.AreEqual(3, ReadConnectionBufferedBytes(conn), "the DATA payload is buffered");
 
-                // The request body source fails after the response started.
+                // The request body source fails after the response started: the caller's fault (#1345).
                 requestBody.Fail();
                 var dispatchFailure = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await WithWatchdog(dispatch, cts.Token));
-                Assert.AreEqual(UHttpErrorType.NetworkError, dispatchFailure.HttpError.Type);
+                Assert.AreEqual(UHttpErrorType.InvalidRequest, dispatchFailure.HttpError.Type);
                 Http2FailureAssert.IsNotMarkedUnprocessed(dispatchFailure);
                 await AssertResetAsync(serverCodec, headers.StreamId, Http2ErrorCode.Cancel, cts.Token);
                 Assert.AreEqual(0, GetActiveStreams(conn).Count, "the reset removed the stream");
@@ -124,7 +124,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 // The reader gets the failure instead of waiting for DATA that never comes.
                 var readFailure = await TestHelpers.AssertThrowsAsync<UHttpException>(
                     async () => await WithWatchdog(ReadBodyToEndAsync(body, cts.Token), cts.Token));
-                Assert.AreEqual(UHttpErrorType.NetworkError, readFailure.HttpError.Type);
+                Assert.AreEqual(UHttpErrorType.InvalidRequest, readFailure.HttpError.Type);
 
                 await body.DisposeAsync();
                 Assert.AreEqual(0, ReadConnectionBufferedBytes(conn), "the faulted body released its buffered bytes");

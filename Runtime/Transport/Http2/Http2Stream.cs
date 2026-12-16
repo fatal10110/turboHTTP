@@ -81,6 +81,7 @@ namespace TurboHTTP.Transport.Http2
         private Http2ResponseBodySource _responseBodySource;
         private CancellationToken _requestCancellationToken;
         private CancellationToken _callerCancellationToken;
+        private CancellationToken _lifetimeCancellationToken;
         private TaskCompletionSource<bool> _expectContinueSource;
         private ManualResetValueTaskSourceCore<VoidResult> _completionSource;
 
@@ -212,6 +213,7 @@ namespace TurboHTTP.Transport.Http2
             State = Http2StreamState.Idle;
             _requestCancellationToken = default;
             _callerCancellationToken = default;
+            _lifetimeCancellationToken = default;
             _sendWindowSize = initialSendWindowSize;
             _recvWindowSize = initialRecvWindowSize;
             _expectContinueSource = null;
@@ -257,6 +259,7 @@ namespace TurboHTTP.Transport.Http2
             State = Http2StreamState.Idle;
             _requestCancellationToken = default;
             _callerCancellationToken = default;
+            _lifetimeCancellationToken = default;
             _sendWindowSize = 0;
             _recvWindowSize = 0;
             TryCancelExpectContinueWait();
@@ -500,13 +503,18 @@ namespace TurboHTTP.Transport.Http2
 
         /// <summary>
         /// Stores the request token (<paramref name="cancellationToken"/>, which may also carry the request
-        /// deadline) and the caller's own token, so a cancellation after the response started can tell the
-        /// caller's cancellation from the deadline. Written before the token registration publishes them.
+        /// deadline and the transport lifetime), the caller's own token and the transport lifetime token, so a
+        /// cancellation after the response started can tell the caller's cancellation and a transport dispose
+        /// from the deadline. Written before the token registration publishes them.
         /// </summary>
-        internal void SetRequestCancellationToken(CancellationToken cancellationToken, CancellationToken callerToken)
+        internal void SetRequestCancellationToken(
+            CancellationToken cancellationToken,
+            CancellationToken callerToken,
+            CancellationToken lifetimeToken = default)
         {
             _requestCancellationToken = cancellationToken;
             _callerCancellationToken = callerToken;
+            _lifetimeCancellationToken = lifetimeToken;
         }
 
         internal void HandleRequestCancellation()
@@ -586,14 +594,24 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// The request token fired while the caller's did not: only the request deadline cancels it then.
-        /// A dispatch whose caller token is the request token itself always reports a cancellation.
+        /// The request token fired while the caller's did not: a cancelled transport lifetime token means the
+        /// transport was disposed (a <see cref="UHttpErrorType.NetworkError"/>, as on HTTP/1.1, #1338), else
+        /// only the request deadline cancels it. A dispatch whose caller token is the request token itself
+        /// always reports a cancellation.
         /// </summary>
         private Exception CreateResponseBodyCancellation(CancellationToken cancellationToken)
         {
             var callerToken = _callerCancellationToken;
             if (callerToken.IsCancellationRequested)
                 return new OperationCanceledException(callerToken);
+
+            if (_lifetimeCancellationToken.IsCancellationRequested)
+            {
+                return new UHttpException(new UHttpError(
+                    UHttpErrorType.NetworkError,
+                    RawSocketTransport.TransportDisposedMessage,
+                    new OperationCanceledException(cancellationToken)));
+            }
 
             var request = _request;
             if (cancellationToken.IsCancellationRequested && request != null)

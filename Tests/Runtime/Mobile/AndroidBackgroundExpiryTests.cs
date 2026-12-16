@@ -59,7 +59,7 @@ namespace TurboHTTP.Tests.Mobile
 
                 Assert.AreEqual(1, interceptor.Queued);
                 Assert.AreEqual(1, interceptor.Expired);
-                CollectionAssert.Contains(plugin.Calls, "enqueue:GET:https://example.test/expire");
+                CollectionAssert.Contains(plugin.Calls, "enqueue:" + BackgroundNetworkingInterceptor.ComputeDefaultReplayDedupeKey(HttpMethod.GET, new Uri("https://example.test/expire")));
                 CollectionAssert.Contains(plugin.Calls, "end");
             }).GetAwaiter().GetResult();
         }

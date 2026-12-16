@@ -309,17 +309,20 @@ namespace TurboHTTP.Transport.Http2
             DispatchAsync(request, handler, context, ct, ct);
 
         /// <summary>
-        /// As above; <paramref name="ct"/> may also carry the request deadline, and
-        /// <paramref name="callerToken"/> is the caller's own token (linked into <paramref name="ct"/>). A
-        /// cancellation of <paramref name="ct"/> alone, after the response started, fails the body with
-        /// <see cref="UHttpErrorType.Timeout"/> instead of an <see cref="OperationCanceledException"/>.
+        /// As above; <paramref name="ct"/> may also carry the request deadline and the transport lifetime,
+        /// <paramref name="callerToken"/> is the caller's own token and <paramref name="lifetimeToken"/> the
+        /// transport's lifetime token (both linked into <paramref name="ct"/>). A cancellation of
+        /// <paramref name="ct"/> after the response started fails the body with
+        /// <see cref="UHttpErrorType.NetworkError"/> when the lifetime token fired (the transport was
+        /// disposed, #1338), else with <see cref="UHttpErrorType.Timeout"/>, unless the caller cancelled.
         /// </summary>
         public async Task DispatchAsync(
             UHttpRequest request,
             IHttpHandler handler,
             RequestContext context,
             CancellationToken ct,
-            CancellationToken callerToken)
+            CancellationToken callerToken,
+            CancellationToken lifetimeToken = default)
         {
             context.SetState(TransportBehaviorFlags.SelfDrainsResponseBody, true);
 
@@ -462,7 +465,7 @@ namespace TurboHTTP.Transport.Http2
                 // Registered only once HEADERS are on the wire, so the cancellation RST_STREAM can
                 // never precede them (an RST_STREAM on an idle stream is a connection error,
                 // RFC 9113 Section 6.4). An already-cancelled token runs the callback here.
-                stream.SetRequestCancellationToken(ct, callerToken);
+                stream.SetRequestCancellationToken(ct, callerToken, lifetimeToken);
                 stream.SetCancellationRegistration(ct.Register(
                     s_requestCancellationCallback,
                     stream,
@@ -587,8 +590,14 @@ namespace TurboHTTP.Transport.Http2
                 _settingsAckSource.SetException(error);
         }
 
+        /// <summary>
+        /// A request body source fault (<see cref="Http11RequestException"/>, shared with HTTP/1.1) is the
+        /// caller's non-retryable <see cref="UHttpErrorType.InvalidRequest"/> (#1345); any other failure not
+        /// already mapped is a <see cref="UHttpErrorType.NetworkError"/>.
+        /// </summary>
         private static UHttpException MapException(Exception ex) =>
             ex as UHttpException ??
+            (ex is Http11RequestException ? Http11Failure.TryMap(ex) : null) ??
             new UHttpException(new UHttpError(UHttpErrorType.NetworkError, ex.Message, ex));
 
         /// <summary>
@@ -610,7 +619,9 @@ namespace TurboHTTP.Transport.Http2
                 return responseStarted ? new UHttpException(retryable.HttpError) : retryable;
 
             var mapped = MapException(ex);
-            if (!responseStarted && connectionClosed)
+            // A request body source fault is the caller's, whatever the connection did meanwhile: replaying
+            // it would open the body source a second time (#1345, RFC 9113 Section 8.7).
+            if (!responseStarted && connectionClosed && !(ex is Http11RequestException))
             {
                 // The connection failed or was closed (read-loop error, PING timeout, dispose).
                 return new Http2RetryableRequestException(mapped.HttpError, requestNotProcessed: false);

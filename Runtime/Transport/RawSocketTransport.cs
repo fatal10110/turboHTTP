@@ -319,7 +319,10 @@ namespace TurboHTTP.Transport
         {
             try
             {
-                await connection.DispatchAsync(request, handler, context, ct, callerToken).ConfigureAwait(false);
+                // The lifetime token lets a body cancelled by Dispose after the response started report a
+                // network error, not the deadline (#1338).
+                await connection.DispatchAsync(request, handler, context, ct, callerToken, _lifetimeCts.Token)
+                    .ConfigureAwait(false);
             }
             catch (Exception) when (!connection.AcceptsNewStreams)
             {
@@ -653,6 +656,12 @@ namespace TurboHTTP.Transport
         }
 
         /// <summary>
+        /// The <see cref="UHttpErrorType.NetworkError"/> message of a request the transport's Dispose ended
+        /// (#858), shared with the HTTP/2 body that Dispose ends after the response started (#1338).
+        /// </summary>
+        internal const string TransportDisposedMessage = "The transport was disposed while the request was in flight.";
+
+        /// <summary>
         /// Maps a failure of one dispatch attempt to the error model: the caller's cancellation is an
         /// <see cref="OperationCanceledException"/>, the request deadline (<paramref name="timeoutCts"/>
         /// without the caller's token) a <see cref="UHttpErrorType.Timeout"/>, anything else a
@@ -681,7 +690,7 @@ namespace TurboHTTP.Transport
             {
                 return new UHttpException(new UHttpError(
                     UHttpErrorType.NetworkError,
-                    "The transport was disposed while the request was in flight.",
+                    TransportDisposedMessage,
                     ex));
             }
 
