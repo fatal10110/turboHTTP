@@ -56,6 +56,16 @@ namespace TurboHTTP.Core
         public HttpStatusCode? StatusCode { get; }
 
         /// <summary>
+        /// Header fields of the peer reply that caused this error, or null when the error carries
+        /// none. Set for a failed proxy CONNECT (the proxy's final non-2xx reply, RFC 9110 section
+        /// 9.3.6), for example <c>Proxy-Authenticate</c> or <c>Retry-After</c>. The collection is a
+        /// copy owned by this error; the values of credential-bearing fields (the default sensitive
+        /// header names, including <c>Proxy-Authenticate</c> and <c>Set-Cookie</c>) are replaced by
+        /// <c>[REDACTED]</c>.
+        /// </summary>
+        public HttpHeaders ResponseHeaders { get; }
+
+        /// <summary>
         /// Initializes a new instance of the <see cref="UHttpError"/> class.
         /// </summary>
         public UHttpError(
@@ -68,6 +78,22 @@ namespace TurboHTTP.Core
             Message = message ?? "Unknown error";
             InnerException = innerException;
             StatusCode = statusCode;
+        }
+
+        /// <summary>
+        /// Initializes a new instance of the <see cref="UHttpError"/> class carrying the header
+        /// fields of the peer reply that caused it (<see cref="ResponseHeaders"/>). The caller passes
+        /// a copy it no longer uses, with credential-bearing values already redacted.
+        /// </summary>
+        public UHttpError(
+            UHttpErrorType type,
+            string message,
+            Exception innerException,
+            HttpStatusCode? statusCode,
+            HttpHeaders responseHeaders)
+            : this(type, message, innerException, statusCode)
+        {
+            ResponseHeaders = responseHeaders;
         }
 
         /// <summary>

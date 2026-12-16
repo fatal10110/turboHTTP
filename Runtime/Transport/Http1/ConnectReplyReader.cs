@@ -1,6 +1,6 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
@@ -34,31 +34,51 @@ namespace TurboHTTP.Transport.Http1
         /// </summary>
         public bool IsTunnelEstablished => StatusCode >= 200 && StatusCode <= 299;
 
+        /// <summary>
+        /// Every Transfer-Encoding field line joined into one list (RFC 9110 section 5.3), or null
+        /// when the field is absent or blank.
+        /// </summary>
+        internal string TransferEncoding => ConnectReplyReader.JoinValues(Headers.GetValues("Transfer-Encoding"));
+
         /// <summary>True when the final transfer coding of a non-2xx reply is <c>chunked</c>.</summary>
-        public bool IsChunked => ConnectReplyReader.EndsWithChunked(Headers.Get("Transfer-Encoding"));
+        public bool IsChunked => ConnectReplyReader.EndsWithChunked(TransferEncoding);
 
         /// <summary>True when the reply carries a Content-Length field.</summary>
-        public bool HasContentLength => Headers.Get("Content-Length") != null;
+        public bool HasContentLength => Headers.Contains("Content-Length");
 
-        /// <summary>True when the reply carries the <c>close</c> connection option.</summary>
-        public bool HasConnectionClose => ConnectReplyReader.ContainsToken(Headers.Get("Connection"), "close");
+        /// <summary>
+        /// True when any Connection field line carries the <c>close</c> option (RFC 9112 section 9.6):
+        /// every value is evaluated, not only the first (#624).
+        /// </summary>
+        public bool HasConnectionClose => ConnectReplyReader.ContainsToken(Headers.GetValues("Connection"), "close");
 
         /// <summary>True when the status line names HTTP/1.0.</summary>
         public bool IsHttp10 { get; }
 
         /// <summary>
+        /// Reads the body length from every Content-Length value (RFC 9110 section 8.6, RFC 9112
+        /// section 6.3 rule 5): false when the field is absent, a value is not a decimal length, or
+        /// the values disagree (#624). Repeated identical values, on one line or several, are one length.
+        /// </summary>
+        internal bool TryGetContentLength(out long length)
+        {
+            return ConnectReplyReader.TryParseContentLength(Headers.GetValues("Content-Length"), out length);
+        }
+
+        /// <summary>
         /// The one reuse rule for a 407 (or any non-2xx) CONNECT reply, shared by the HTTP transport
         /// and the WebSocket proxy tunnel (#229): another CONNECT may follow on the same connection
         /// only when the body has a known length and the proxy keeps the connection open, that is
-        /// Content-Length without Transfer-Encoding (RFC 9112 section 6.3 rules 3 and 8: TE with CL
-        /// is an error, no framing runs to close), no <c>close</c> option (RFC 9112 section 9.6),
-        /// and for HTTP/1.0 an explicit <c>keep-alive</c> (RFC 9112 section 9.3).
+        /// one valid Content-Length (conflicting values fail, #624) without Transfer-Encoding (RFC 9112
+        /// section 6.3 rules 3 and 8: TE with CL is an error, no framing runs to close), no
+        /// <c>close</c> option in any Connection value (RFC 9112 section 9.6), and for HTTP/1.0 an
+        /// explicit <c>keep-alive</c> (RFC 9112 section 9.3).
         /// </summary>
         public bool CanRetryOnSameConnection =>
             !HasConnectionClose &&
-            Headers.Get("Transfer-Encoding") == null &&
-            HasContentLength &&
-            (!IsHttp10 || ConnectReplyReader.ContainsToken(Headers.Get("Connection"), "keep-alive"));
+            !Headers.Contains("Transfer-Encoding") &&
+            TryGetContentLength(out _) &&
+            (!IsHttp10 || ConnectReplyReader.ContainsToken(Headers.GetValues("Connection"), "keep-alive"));
     }
 
     /// <summary>
@@ -79,12 +99,15 @@ namespace TurboHTTP.Transport.Http1
         internal const int MaxDrainBytes = 1024 * 1024;
 
         /// <summary>
-        /// Reads the status line and header block of a CONNECT reply and leaves the stream positioned
-        /// right after the blank line that ends the header block.
+        /// Reads the status line and header block of the final CONNECT reply, skipping interim 1xx
+        /// heads other than 101 (RFC 9110 section 15.2), and leaves the stream positioned right after
+        /// the blank line that ends the final header block.
         /// </summary>
         /// <exception cref="UHttpException">
         /// <see cref="UHttpErrorType.NetworkError"/> on EOF before the header block ends, a malformed
-        /// status line, or input beyond <see cref="MaxLineBytes"/> / <see cref="MaxHeaderBytes"/>.
+        /// status line or field line (RFC 9112 sections 4 and 5), more than
+        /// <see cref="Http11ResponseParser.Max1xxResponses"/> interim heads, or input beyond
+        /// <see cref="MaxLineBytes"/> / <see cref="MaxHeaderBytes"/> (per head).
         /// </exception>
         /// <remarks>
         /// Cancellation ends the call at once even when the platform read ignores the token and the
@@ -101,21 +124,59 @@ namespace TurboHTTP.Transport.Http1
 
         private static async Task<ConnectReply> ReadCoreAsync(Stream stream, CancellationToken ct)
         {
-            using var reader = new LineReader(
-                stream,
-                MaxHeaderBytes,
-                "Proxy CONNECT response header block exceeded " + MaxHeaderBytes + " bytes.");
+            // One reader (one pair of pooled buffers, one Dispose) for every head of the reply.
+            using var reader = new LineReader(stream, MaxHeaderBytes, HeaderBudgetMessage);
 
+            // RFC 9110 section 15.2: any number of interim 1xx heads may precede the final reply; they
+            // are skipped like the main parser does, bounded by its Max1xxResponses, and each head gets
+            // the same fresh MaxHeaderBytes budget (#623, #836). A 101 is final: a CONNECT cannot
+            // switch protocols, so it is a non-2xx failure, not an interim head.
+            var interimCount = 0;
+            while (true)
+            {
+                var reply = await ReadHeadAsync(reader, interimCount == 0, ct).ConfigureAwait(false);
+                var statusCode = reply.StatusCode;
+                if (statusCode == 101 || statusCode >= 200)
+                    return reply;
+
+                interimCount++;
+                if (interimCount > Http11ResponseParser.Max1xxResponses)
+                {
+                    throw Fail(
+                        "Proxy sent more than " + Http11ResponseParser.Max1xxResponses +
+                        " interim 1xx responses before the final CONNECT response.");
+                }
+
+                reader.ResetBudget(MaxHeaderBytes);
+            }
+        }
+
+        private static async Task<ConnectReply> ReadHeadAsync(LineReader reader, bool firstHead, CancellationToken ct)
+        {
             var statusLine = await reader.ReadLineAsync(ct).ConfigureAwait(false);
             if (statusLine == null)
-                throw Fail(
-                    Http11FailureKind.ClosedBeforeStatusLine,
-                    "Proxy closed the connection before sending a CONNECT response.");
+            {
+                // After an interim head the reply has started: not the idle-close race.
+                throw firstHead
+                    ? Fail(
+                        Http11FailureKind.ClosedBeforeStatusLine,
+                        "Proxy closed the connection before sending a CONNECT response.")
+                    : Fail("Proxy closed the connection before the final CONNECT response.");
+            }
 
-            var statusCode = ParseStatusCode(statusLine);
-            var isHttp10 = statusLine.StartsWith("HTTP/1.0 ", StringComparison.Ordinal);
+            // RFC 9112 section 4, the main parser's verdict (#624): HTTP/1.0 or HTTP/1.1-1.9 and a
+            // three-digit status code. The error text is fixed and never echoes peer bytes.
+            if (!HttpResponseHeadReader.TryParseStatusLine(
+                    statusLine.AsSpan(),
+                    out var isHttp10,
+                    out var statusCode,
+                    out _,
+                    out var statusError))
+            {
+                throw Fail("Invalid proxy CONNECT status line: " + statusError + ".");
+            }
+
             var headers = new HttpHeaders();
-
             while (true)
             {
                 var line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
@@ -125,11 +186,22 @@ namespace TurboHTTP.Transport.Http1
                 if (line.Length == 0)
                     break;
 
-                var colon = line.IndexOf(':');
-                if (colon <= 0)
-                    continue;
+                // RFC 9112 sections 5.1 and 5.2, RFC 9110 sections 5.1 and 5.5 (#624): no line is
+                // skipped; whitespace before the colon, obs-fold, a non-token name, a missing colon and
+                // NUL/C0/DEL in a value fail the reply, with the main parser's fixed error text.
+                if (!HttpResponseHeadReader.TryParseHeaderField(line.AsSpan(), out var name, out var value, out var fieldError))
+                    throw Fail("Invalid proxy CONNECT response header: " + fieldError + ".");
 
-                headers.Add(line.Substring(0, colon).Trim(), line.Substring(colon + 1).Trim());
+                try
+                {
+                    headers.Add(name, value);
+                }
+                catch (ArgumentException)
+                {
+                    // Never a raw ArgumentException (UHttpErrorType.Unknown) for a peer fault; the
+                    // inner exception is dropped so no peer text reaches the error.
+                    throw Fail("Invalid proxy CONNECT response header.");
+                }
             }
 
             return new ConnectReply(statusCode, headers, isHttp10);
@@ -162,8 +234,8 @@ namespace TurboHTTP.Transport.Http1
         {
 
             const string drainLimitMessage = "Proxy CONNECT response body is too large to drain.";
-            var transferEncoding = reply.Headers.Get("Transfer-Encoding");
-            if (!string.IsNullOrWhiteSpace(transferEncoding))
+            var transferEncoding = reply.TransferEncoding;
+            if (transferEncoding != null)
             {
                 // RFC 9112 section 6.3: Transfer-Encoding overrides Content-Length; a final coding
                 // other than chunked means the body runs to connection close.
@@ -180,11 +252,11 @@ namespace TurboHTTP.Transport.Http1
                 return;
             }
 
-            var contentLength = reply.Headers.Get("Content-Length");
-            if (contentLength == null)
+            if (!reply.HasContentLength)
                 return;
 
-            if (!TryParseContentLength(contentLength, out var length))
+            // Every value counts: a non-decimal or conflicting Content-Length fails (#624).
+            if (!reply.TryGetContentLength(out var length))
                 throw Fail("Proxy CONNECT response has an invalid Content-Length.");
             if (length > MaxDrainBytes)
                 throw Fail(drainLimitMessage);
@@ -241,37 +313,31 @@ namespace TurboHTTP.Transport.Http1
             }
         }
 
-        private static int ParseStatusCode(string statusLine)
+        internal static bool TryParseContentLength(IReadOnlyList<string> values, out long length)
         {
-            // RFC 9112 section 4: status-line = HTTP-version SP status-code SP [ reason-phrase ]
-            if (!statusLine.StartsWith("HTTP/", StringComparison.Ordinal))
-                throw Fail("Invalid proxy CONNECT status line.");
+            length = -1;
+            if (values == null || values.Count == 0)
+                return false;
 
-            var firstSpace = statusLine.IndexOf(' ');
-            if (firstSpace < 0 || statusLine.Length < firstSpace + 4)
-                throw Fail("Invalid proxy CONNECT status line.");
-
-            var code = 0;
-            for (var i = firstSpace + 1; i < firstSpace + 4; i++)
+            for (var i = 0; i < values.Count; i++)
             {
-                var c = statusLine[i];
-                if (c < '0' || c > '9')
-                    throw Fail("Invalid proxy CONNECT status code.");
-                code = (code * 10) + (c - '0');
+                var parts = values[i].Split(',');
+                for (var j = 0; j < parts.Length; j++)
+                {
+                    if (!TryParseDecimalLength(HttpFieldSyntax.TrimOws(parts[j].AsSpan()), out var parsed))
+                        return false;
+                    if (length >= 0 && parsed != length)
+                        return false;
+                    length = parsed;
+                }
             }
 
-            if (statusLine.Length > firstSpace + 4 && statusLine[firstSpace + 4] != ' ')
-                throw Fail("Invalid proxy CONNECT status code.");
-            if (code < 100)
-                throw Fail("Invalid proxy CONNECT status code.");
-
-            return code;
+            return length >= 0;
         }
 
-        private static bool TryParseContentLength(string value, out long length)
+        private static bool TryParseDecimalLength(ReadOnlySpan<char> value, out long length)
         {
             length = 0;
-            value = value.Trim();
             if (value.Length == 0 || value.Length > 18)
                 return false;
 
@@ -286,6 +352,15 @@ namespace TurboHTTP.Transport.Http1
             return true;
         }
 
+        internal static string JoinValues(IReadOnlyList<string> values)
+        {
+            if (values == null || values.Count == 0)
+                return null;
+
+            var joined = values.Count == 1 ? values[0] : string.Join(", ", values);
+            return string.IsNullOrWhiteSpace(joined) ? null : joined;
+        }
+
         internal static bool EndsWithChunked(string transferEncoding)
         {
             if (string.IsNullOrWhiteSpace(transferEncoding))
@@ -296,6 +371,17 @@ namespace TurboHTTP.Transport.Http1
             return string.Equals(last.Trim(), "chunked", StringComparison.OrdinalIgnoreCase);
         }
 
+        internal static bool ContainsToken(IReadOnlyList<string> values, string token)
+        {
+            for (var i = 0; i < values.Count; i++)
+            {
+                if (ContainsToken(values[i], token))
+                    return true;
+            }
+
+            return false;
+        }
+
         internal static bool ContainsToken(string value, string token)
         {
             if (string.IsNullOrWhiteSpace(value))
@@ -304,7 +390,7 @@ namespace TurboHTTP.Transport.Http1
             var parts = value.Split(',');
             for (var i = 0; i < parts.Length; i++)
             {
-                if (string.Equals(parts[i].Trim(), token, StringComparison.OrdinalIgnoreCase))
+                if (HttpFieldSyntax.TrimOws(parts[i].AsSpan()).Equals(token.AsSpan(), StringComparison.OrdinalIgnoreCase))
                     return true;
             }
 
@@ -314,6 +400,9 @@ namespace TurboHTTP.Transport.Http1
         // Every reply fault maps through the shared HTTP/1.1 mapping (#669): a NetworkError whose
         // inner Http11ResponseException carries the kind.
         private const string ChunkedFramingMessage = "Invalid chunked proxy CONNECT response body framing.";
+
+        private static readonly string HeaderBudgetMessage =
+            "Proxy CONNECT response header block exceeded " + MaxHeaderBytes + " bytes.";
 
         private static UHttpException Fail(string message) =>
             Fail(Http11FailureKind.MalformedResponse, message);
@@ -369,7 +458,7 @@ namespace TurboHTTP.Transport.Http1
                         throw Fail(ChunkedFramingMessage);
 
                     if (b == (byte)'\n')
-                        return count == 0 ? string.Empty : Encoding.ASCII.GetString(_line, 0, count);
+                        return count == 0 ? string.Empty : EncodingHelper.Latin1.GetString(_line, 0, count);
 
                     if (pendingCr)
                     {
@@ -402,6 +491,9 @@ namespace TurboHTTP.Transport.Http1
                     remaining -= read;
                 }
             }
+
+            /// <summary>Gives the next head of the same reply a fresh byte budget.</summary>
+            public void ResetBudget(int budget) => _budget = budget;
 
             public void Dispose()
             {
