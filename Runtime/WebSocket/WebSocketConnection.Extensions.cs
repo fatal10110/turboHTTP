@@ -188,7 +188,7 @@ namespace TurboHTTP.WebSocket
             }
         }
 
-        private static List<IWebSocketExtension> CreateConnectionExtensions(WebSocketConnectionOptions options)
+        internal static List<IWebSocketExtension> CreateConnectionExtensions(WebSocketConnectionOptions options)
         {
             var result = new List<IWebSocketExtension>();
             if (options?.ExtensionFactories == null)
@@ -206,6 +206,11 @@ namespace TurboHTTP.WebSocket
                     throw new InvalidOperationException(
                         "Extension factory at index " + i + " returned null.");
                 }
+
+                // WithCompression's extension takes the connection's limit now, not the one current when
+                // WithCompression was called (#1141).
+                if (extension is PerMessageDeflateExtension deflate)
+                    deflate.ApplyConnectionMaxMessageSize(options.MaxMessageSize);
 
                 result.Add(extension);
             }

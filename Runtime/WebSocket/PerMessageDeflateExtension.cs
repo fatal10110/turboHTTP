@@ -24,7 +24,12 @@ namespace TurboHTTP.WebSocket
         private static int s_flushIsNotSyncFlush;
 
         private readonly PerMessageDeflateOptions _options;
-        private readonly int _maxMessageSize;
+        // Written only before the connection publishes the extension to its receive loop (ApplyConnectionMaxMessageSize).
+        private int _maxMessageSize;
+
+        // True for instances created by WebSocketConnectionOptions.WithCompression: the connection sets the
+        // decompression limit to its own MaxMessageSize when it creates the extension (#1141).
+        private bool _usesConnectionMaxMessageSize;
 
         private bool _disposed;
         private bool _isNegotiated;
@@ -51,6 +56,30 @@ namespace TurboHTTP.WebSocket
 
             _options = options ?? PerMessageDeflateOptions.Default;
             _maxMessageSize = maxMessageSize;
+        }
+
+        /// <summary>The limit on each decompressed inbound message.</summary>
+        internal int MaxMessageSize => _maxMessageSize;
+
+        /// <summary>
+        /// The extension <see cref="WebSocketConnectionOptions.WithCompression(PerMessageDeflateOptions)"/> offers: its
+        /// limit is the connecting connection's MaxMessageSize, applied by <see cref="ApplyConnectionMaxMessageSize"/>
+        /// (the default limit until then).
+        /// </summary>
+        internal static PerMessageDeflateExtension CreateWithConnectionLimit(PerMessageDeflateOptions options)
+        {
+            return new PerMessageDeflateExtension(options) { _usesConnectionMaxMessageSize = true };
+        }
+
+        /// <summary>
+        /// Sets the decompression limit to the connection's effective <paramref name="maxMessageSize"/> for an
+        /// instance from <see cref="CreateWithConnectionLimit"/>; an explicitly constructed limit is kept. Called
+        /// while the connection is connecting, before the receive loop can use the extension.
+        /// </summary>
+        internal void ApplyConnectionMaxMessageSize(int maxMessageSize)
+        {
+            if (_usesConnectionMaxMessageSize && maxMessageSize > 0)
+                _maxMessageSize = maxMessageSize;
         }
 
         /// <inheritdoc />
