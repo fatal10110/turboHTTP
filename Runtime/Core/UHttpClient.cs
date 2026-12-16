@@ -31,6 +31,11 @@ namespace TurboHTTP.Core
         private readonly bool _ownsInterceptors;
         private readonly IReadOnlyList<IHttpInterceptor> _baseInterceptors;
 
+        // HTTP_PROXY/HTTPS_PROXY/NO_PROXY, read once, by the first request that needs it (#551). Published
+        // once with Interlocked.CompareExchange (a racing loser's copy is dropped); read with Volatile.Read.
+        // Immutable once published.
+        private ProxyEnvironmentSnapshot _proxyEnvironment;
+
         // Written only under _pluginLock; read lock-free (volatile) by the send paths.
         private volatile DispatchFunc _pipeline;
 
@@ -1020,7 +1025,12 @@ namespace TurboHTTP.Core
             if (!metadata.ContainsKey(RequestMetadataKeys.ProxyDisabled) &&
                 !metadata.ContainsKey(RequestMetadataKeys.ProxySettings))
             {
-                var resolvedProxy = ProxyEnvironmentResolver.Resolve(request.Uri, _options.Proxy);
+                // #551: the environment is read once per client, and an unusable environment proxy is
+                // stored in the policy and reported by the send (RequestProxyResolver.ResolveForDispatch),
+                // so the request builder (Get, CreateRequest) never throws for it.
+                var proxyEnvironment = GetProxyEnvironment();
+                var resolvedProxy = ProxyEnvironmentResolver.ResolveCore(
+                    request.Uri, _options.Proxy, proxyEnvironment, out var proxyError);
 
                 // #550: the resolved proxy lives only in this internal policy, never under the public
                 // ProxySettings key, so interceptors can neither read its credentials nor mutate the
@@ -1029,8 +1039,24 @@ namespace TurboHTTP.Core
                 // URI actually sent.
                 request.WithMetadata(
                     RequestMetadataKeys.ClientProxyPolicy,
-                    new ClientProxyPolicy(_options.Proxy, request.Uri, resolvedProxy));
+                    new ClientProxyPolicy(_options.Proxy, proxyEnvironment, request.Uri, resolvedProxy, proxyError));
             }
+        }
+
+        // Null when the client never consults the environment (an explicit Address, or
+        // UseEnvironmentVariables = false), so such a client never reads it.
+        private ProxyEnvironmentSnapshot GetProxyEnvironment()
+        {
+            var configured = _options.Proxy;
+            if (configured != null && (configured.Address != null || !configured.UseEnvironmentVariables))
+                return null;
+
+            var environment = Volatile.Read(ref _proxyEnvironment);
+            if (environment != null)
+                return environment;
+
+            Interlocked.CompareExchange(ref _proxyEnvironment, ProxyEnvironmentSnapshot.Capture(), null);
+            return Volatile.Read(ref _proxyEnvironment);
         }
 
         private void DisposeConfiguredInterceptors()
