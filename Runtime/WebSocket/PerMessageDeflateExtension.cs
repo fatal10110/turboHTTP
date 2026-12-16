@@ -15,6 +15,7 @@ namespace TurboHTTP.WebSocket
     /// (the offer always asks for <c>server_no_context_takeover</c>); outbound messages end at a sync flush,
     /// so a server may keep its inflater across messages unless <c>client_no_context_takeover</c> is agreed.
     /// </summary>
+    /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
     public sealed class PerMessageDeflateExtension : IWebSocketExtension
     {
         private static readonly byte[] DeflateTail = new byte[] { 0x00, 0x00, 0xFF, 0xFF };

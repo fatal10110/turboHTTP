@@ -5,6 +5,7 @@ namespace TurboHTTP.WebSocket
     /// <summary>
     /// Snapshot of observable WebSocket connection counters.
     /// </summary>
+    /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
     public readonly struct WebSocketMetrics
     {
         /// <summary>Creates a metrics snapshot.</summary>

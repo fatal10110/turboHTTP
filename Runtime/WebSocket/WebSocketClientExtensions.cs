@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 namespace TurboHTTP.WebSocket
 {
     /// <summary>Typed send and receive helpers for <see cref="IWebSocketClient"/> built on an <see cref="IWebSocketMessageSerializer{T}"/>.</summary>
+    /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
     public static class WebSocketClientExtensions
     {
         /// <summary>Serializes <paramref name="message"/> and sends it as a text or binary message per the serializer's <see cref="IWebSocketMessageSerializer{T}.MessageType"/>. A text serializer that produces invalid UTF-8 fails with <see cref="WebSocketError.SerializationFailed"/>.</summary>

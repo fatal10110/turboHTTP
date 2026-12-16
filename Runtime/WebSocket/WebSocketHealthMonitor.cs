@@ -3,6 +3,7 @@ using System;
 namespace TurboHTTP.WebSocket
 {
     /// <summary>Connection quality derived from keep-alive round-trip time measurements.</summary>
+    /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
     public enum ConnectionQuality
     {
         /// <summary>Not enough measurements yet.</summary>
@@ -20,6 +21,7 @@ namespace TurboHTTP.WebSocket
     }
 
     /// <summary>Point-in-time connection health: round-trip times, throughput and the derived quality.</summary>
+    /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
     public readonly struct WebSocketHealthSnapshot
     {
         /// <summary>Snapshot with no measurements.</summary>
