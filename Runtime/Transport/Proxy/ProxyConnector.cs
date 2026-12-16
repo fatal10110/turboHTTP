@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -358,6 +359,17 @@ namespace TurboHTTP.Transport.Proxy
         /// connection (#229). <paramref name="tlsProvider"/> is the provider the caller resolved before
         /// connecting (#827); null resolves it here.
         /// </summary>
+        /// <remarks>
+        /// A final non-2xx CONNECT reply is an error, never a response (RFC 9110 section 9.3.6: only a
+        /// 2xx opens the tunnel, and the origin request was never sent). The thrown
+        /// <see cref="UHttpException"/> carries the proxy's status in <see cref="UHttpError.StatusCode"/>
+        /// and a redacted copy of its header fields in <see cref="UHttpError.ResponseHeaders"/> (#670):
+        /// a 407 the client cannot answer is a non-retryable <see cref="UHttpErrorType.InvalidRequest"/>
+        /// (the proxy credentials or their policy must change); every other status is
+        /// <see cref="UHttpErrorType.HttpError"/>, so <see cref="UHttpError.IsRetryable"/> is false for
+        /// 4xx and true for 5xx. Interim 1xx heads are skipped by <see cref="ConnectReplyReader"/>; a
+        /// malformed reply is a <see cref="UHttpErrorType.NetworkError"/>.
+        /// </remarks>
         internal async Task<TlsResult> EstablishConnectTunnelAsync(
             Stream proxyStream,
             string targetHost,
@@ -439,13 +451,56 @@ namespace TurboHTTP.Transport.Proxy
 
                     throw new UHttpException(new UHttpError(
                         UHttpErrorType.InvalidRequest,
-                        $"Proxy authentication required (407); {reason}."));
+                        $"Proxy authentication required (407); {reason}.",
+                        null,
+                        (HttpStatusCode)407,
+                        RedactConnectReplyHeaders(response.Headers)));
                 }
 
+                // RFC 9110 section 15: a 4xx is the client's to fix (not retryable), a 5xx may pass
+                // (retryable); see the remarks (#670).
                 throw new UHttpException(new UHttpError(
-                    UHttpErrorType.NetworkError,
-                    $"CONNECT tunnel failed with status {response.StatusCode}."));
+                    UHttpErrorType.HttpError,
+                    $"CONNECT tunnel failed with status {response.StatusCode}.",
+                    null,
+                    (HttpStatusCode)response.StatusCode,
+                    RedactConnectReplyHeaders(response.Headers)));
             }
+        }
+
+        internal const string RedactedHeaderValue = "[REDACTED]";
+
+        /// <summary>
+        /// Copies a failed CONNECT reply's header fields for the exception (#670): every field is kept
+        /// so the caller sees what the proxy sent (Retry-After, which challenges were offered), but the
+        /// value of each credential-bearing field (the shared default list and name pattern of
+        /// <see cref="SensitiveHeaders"/>, the same redaction logs and recordings apply) is replaced by
+        /// <see cref="RedactedHeaderValue"/>.
+        /// </summary>
+        internal static HttpHeaders RedactConnectReplyHeaders(HttpHeaders headers)
+        {
+            var copy = new HttpHeaders();
+            if (headers == null)
+                return copy;
+
+            foreach (var field in headers)
+            {
+                copy.Add(field.Key, IsSensitiveHeader(field.Key) ? RedactedHeaderValue : field.Value);
+            }
+
+            return copy;
+        }
+
+        private static bool IsSensitiveHeader(string name)
+        {
+            var names = SensitiveHeaders.DefaultNames;
+            for (var i = 0; i < names.Length; i++)
+            {
+                if (string.Equals(names[i], name, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            return SensitiveHeaders.MatchesPattern(name);
         }
 
         internal static void MarkSslStreamViableIfAuto(TlsBackend tlsBackend, ITlsProvider tlsProvider)
