@@ -62,7 +62,11 @@ namespace TurboHTTP.WebSocket
             "Sec-WebSocket-Key",
             "Sec-WebSocket-Version",
             "Sec-WebSocket-Protocol",
-            "Sec-WebSocket-Extensions"
+            "Sec-WebSocket-Extensions",
+            // The opening handshake is a GET without a body (RFC 6455 Section 4.1); a caller-supplied
+            // framing header would desynchronize the upgrade (RFC 9112 Section 6).
+            "Content-Length",
+            "Transfer-Encoding"
         };
 
         /// <summary>
@@ -77,7 +81,12 @@ namespace TurboHTTP.WebSocket
         /// <exception cref="ArgumentException">
         /// The URI is not an absolute ws/wss URI, or its host has no valid RFC 3986 wire form (empty,
         /// no A-label form, or not an IP literal or DNS labels of 1-63 letters, digits, '-' or '_'
-        /// with at most 253 characters). The message does not contain the host.
+        /// with at most 253 characters). The message does not contain the host. Also thrown, before
+        /// any byte is produced, for a custom header whose name is not an RFC 9110 token, whose
+        /// value holds a control character, DEL, a non-ASCII character or leading/trailing
+        /// whitespace, or whose name (case-insensitively) is one the handshake owns: Host,
+        /// Connection, Upgrade, Sec-WebSocket-Key/-Version/-Protocol/-Extensions, Content-Length,
+        /// Transfer-Encoding. The message never contains the header value.
         /// </exception>
         public static WebSocketHandshakeRequest BuildRequest(
             Uri uri,
@@ -273,34 +282,19 @@ namespace TurboHTTP.WebSocket
 
         private static void ValidateCustomHeader(string name, string value)
         {
-            if (string.IsNullOrWhiteSpace(name))
-                throw new ArgumentException("Header name cannot be null or empty.", nameof(name));
+            // The Core request-field rule (#573): the name is an RFC 9110 Section 5.1 token (so
+            // "Host ", "X Y", "Foo:" and ":path" fail), the value is an RFC 9110 Section 5.5 field
+            // value (no NUL, CR, LF, other C0 control or DEL; HTAB allowed) without leading or
+            // trailing SP/HTAB. Runs before the reserved-name check, so a padded reserved name
+            // cannot slip past the exact-match set. Messages never echo the value.
+            HttpFieldSyntax.ValidateRequestField(name, value);
 
-            if (name.AsSpan().IndexOfAny('\r', '\n', ':') >= 0)
-            {
-                throw new ArgumentException(
-                    "Header name contains invalid characters: " + name,
-                    nameof(name));
-            }
-
-            if (value != null && value.AsSpan().IndexOfAny('\r', '\n') >= 0)
-            {
-                throw new ArgumentException(
-                    "Header value contains CR/LF characters: " + name,
-                    nameof(value));
-            }
-
-            if (!IsAscii(name))
-            {
-                throw new ArgumentException(
-                    "Header name must contain ASCII characters only: " + name,
-                    nameof(name));
-            }
-
+            // The Core rule admits obs-text (U+0080-U+00FF), but the handshake is serialized with
+            // Encoding.ASCII, which would silently turn those characters into '?'. Reject them.
             if (value != null && !IsAscii(value))
             {
                 throw new ArgumentException(
-                    "Header value must contain ASCII characters only: " + name,
+                    "Header value for '" + name + "' must contain ASCII characters only.",
                     nameof(value));
             }
         }
