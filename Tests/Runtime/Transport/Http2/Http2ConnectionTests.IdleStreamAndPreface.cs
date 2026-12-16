@@ -37,7 +37,10 @@ namespace TurboHTTP.Tests.Transport.Http2
             AssertAsync.Run(async () =>
             {
                 using var cts = new CancellationTokenSource(10000);
-                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token);
+                // Push is off by default (#520): the PUSH_PROMISE case opts in so the idle-stream check is
+                // what rejects it, not ENABLE_PUSH = 0.
+                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token,
+                    kind == IdleFrameKind.PushPromise ? new Http2Options { EnablePush = true } : null);
                 var serverCodec = new Http2FrameCodec(serverStream);
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/"));
@@ -131,7 +134,8 @@ namespace TurboHTTP.Tests.Transport.Http2
             AssertAsync.Run(async () =>
             {
                 using var cts = new CancellationTokenSource(10000);
-                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token);
+                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(
+                    cts.Token, new Http2Options { EnablePush = true }); // push is opt-in (#520)
                 var serverCodec = new Http2FrameCodec(serverStream);
                 var serverEncoder = new HpackEncoder();
 
@@ -169,7 +173,8 @@ namespace TurboHTTP.Tests.Transport.Http2
             AssertAsync.Run(async () =>
             {
                 using var cts = new CancellationTokenSource(10000);
-                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token);
+                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(
+                    cts.Token, new Http2Options { EnablePush = true }); // push is opt-in (#520)
                 var serverCodec = new Http2FrameCodec(serverStream);
                 var serverEncoder = new HpackEncoder();
 
