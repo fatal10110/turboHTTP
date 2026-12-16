@@ -451,16 +451,30 @@ namespace TurboHTTP.WebSocket
             return true;
         }
 
+        /// <summary>
+        /// Parses a window-bits value: a decimal integer from 8 to 15 written as plain ASCII digits with
+        /// no sign, whitespace or leading zero (RFC 7692 section 7.1.2.1, #1098). Anything else is invalid,
+        /// whatever the current culture accepts.
+        /// </summary>
         private static bool TryParseWindowBits(string value, out int bits)
         {
             bits = 0;
-            if (string.IsNullOrWhiteSpace(value))
+            if (value == null)
                 return false;
 
-            if (!int.TryParse(value, out bits))
-                return false;
+            if (value.Length == 1 && value[0] >= '8' && value[0] <= '9')
+            {
+                bits = value[0] - '0';
+                return true;
+            }
 
-            return bits >= 8 && bits <= 15;
+            if (value.Length == 2 && value[0] == '1' && value[1] >= '0' && value[1] <= '5')
+            {
+                bits = 10 + (value[1] - '0');
+                return true;
+            }
+
+            return false;
         }
 
         private static CompressionLevel MapCompressionLevel(int level)

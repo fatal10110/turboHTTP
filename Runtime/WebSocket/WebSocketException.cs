@@ -1,5 +1,6 @@
 using System;
 using System.Net;
+using System.Security.Authentication;
 using TurboHTTP.Core;
 
 namespace TurboHTTP.WebSocket
@@ -156,9 +157,13 @@ namespace TurboHTTP.WebSocket
         /// True when a connect attempt that failed with this error fails the same way on every attempt,
         /// so the resilient client stops reconnecting: a certificate failure, an invalid request, a
         /// cleartext policy refusal, a 407 from the proxy, a 3xx answer to the opening handshake (redirects
-        /// are not followed, RFC 6455 section 4.1, so the same URI gets the same answer, #1107), and a 4xx
+        /// are not followed, RFC 6455 section 4.1, so the same URI gets the same answer, #1107), a 4xx
         /// rejection other than 408 and 429 (RFC 9110 section 15.5.9, RFC 6585 section 4: the server may
-        /// accept a later attempt). Everything <see cref="IsRetryable"/> calls transient is not permanent.
+        /// accept a later attempt), and a TLS handshake that failed for a reason other than the certificate
+        /// (<see cref="WebSocketError.HandshakeFailed"/> with no status, caused by an
+        /// <see cref="AuthenticationException"/>: no shared protocol version or cipher suite, an
+        /// unrecognized server name, no usable platform TLS; RFC 8446 section 6.2, #1349). Everything
+        /// <see cref="IsRetryable"/> calls transient is not permanent.
         /// </summary>
         internal bool IsPermanentConnectFailure()
         {
@@ -171,8 +176,11 @@ namespace TurboHTTP.WebSocket
                     return true;
 
                 case WebSocketError.HandshakeFailed:
+                    // No status: the opening handshake got no response, or TLS failed to negotiate
+                    // (the transport reports that with the provider's AuthenticationException as the
+                    // cause; the same handshake gets the same answer, #1349).
                     if (!HandshakeStatusCode.HasValue)
-                        return false;
+                        return InnerException is AuthenticationException;
 
                     int status = HandshakeStatusCode.Value;
                     if (status >= 300 && status < 400)

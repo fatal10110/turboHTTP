@@ -30,12 +30,15 @@ namespace TurboHTTP.Tests.Transport.Tls
         }
 
         [Test]
-        public void BuildAlpnOptions_SkipsUnknownProtocols_FreshListPerCall()
+        public void BuildAlpnOptions_PassesUnknownProtocolsInOfferOrder_FreshListPerCall()
         {
+            // #927: every offered name reaches the ClientHello, as with the BouncyCastle provider.
             var first = SslStreamTlsProvider.BuildAlpnOptions("example.com", new[] { "spdy/3", "http/1.1" });
             var second = SslStreamTlsProvider.BuildAlpnOptions("example.com", new[] { "http/1.1" });
 
-            CollectionAssert.AreEqual(new[] { SslApplicationProtocol.Http11 }, first.ApplicationProtocols);
+            CollectionAssert.AreEqual(
+                new[] { new SslApplicationProtocol("spdy/3"), SslApplicationProtocol.Http11 },
+                first.ApplicationProtocols);
             Assert.AreNotSame(first.ApplicationProtocols, second.ApplicationProtocols);
         }
 

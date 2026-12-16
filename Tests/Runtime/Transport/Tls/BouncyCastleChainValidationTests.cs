@@ -146,6 +146,15 @@ namespace TurboHTTP.Tests.Transport.Tls
                 using var response = await pipeline.ExecuteAsync(request, new RequestContext(request));
             });
 
+            if (ServerCertificateVerifier.CurrentPlatform == VerifierPlatform.Linux)
+            {
+                // No verifier on Linux: without anchors (production) the backend is refused before
+                // connecting (#934), a non-retryable InvalidRequest instead of a handshake that rejects.
+                Assert.AreEqual(UHttpErrorType.InvalidRequest, ex.HttpError.Type, ex.Message);
+                StringAssert.Contains(ServerCertificateVerifier.LinuxUnsupportedDetail, ex.Message);
+                return;
+            }
+
             Assert.AreEqual(UHttpErrorType.CertificateError, ex.HttpError.Type, ex.Message);
         }
 

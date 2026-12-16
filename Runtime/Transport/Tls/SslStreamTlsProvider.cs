@@ -47,6 +47,9 @@ namespace TurboHTTP.Transport.Tls
         // Test seam: a provider that behaves as if the runtime had no ALPN APIs.
         private readonly bool _alpnDisabled;
 
+        // Bound of the whole handshake (#925), the same default as the BouncyCastle provider.
+        private readonly int _handshakeTimeoutMillis = TlsHandshakeTimeout.DefaultMillis;
+
         private SslStreamTlsProvider() { }
 
         /// <summary>
@@ -58,6 +61,18 @@ namespace TurboHTTP.Transport.Tls
             _alpnDisabled = simulateNoAlpn;
         }
 
+        /// <summary>
+        /// Test-only constructor: a provider whose handshake bound is
+        /// <paramref name="handshakeTimeoutMillis"/> instead of
+        /// <see cref="TlsHandshakeTimeout.DefaultMillis"/> (#925).
+        /// </summary>
+        internal SslStreamTlsProvider(int handshakeTimeoutMillis)
+        {
+            if (handshakeTimeoutMillis <= 0)
+                throw new ArgumentOutOfRangeException(nameof(handshakeTimeoutMillis));
+            _handshakeTimeoutMillis = handshakeTimeoutMillis;
+        }
+
         // Test seam (#171, #172): replaces the authentication call (ALPN or plain) so a test can
         // drive a handshake that throws or never completes. Non-null also counts as ALPN support.
         private readonly Func<SslStream, CancellationToken, Task> _handshakeOverride;
@@ -65,9 +80,14 @@ namespace TurboHTTP.Transport.Tls
         /// <summary>
         /// Test-only constructor. <paramref name="handshakeOverride"/> runs instead of the single
         /// <c>AuthenticateAsClientAsync</c> call: on the ALPN path unless
-        /// <paramref name="simulateNoAlpn"/> selects the plain path.
+        /// <paramref name="simulateNoAlpn"/> selects the plain path. <paramref name="handshakeTimeoutMillis"/>
+        /// is the handshake bound (#925).
         /// </summary>
-        internal SslStreamTlsProvider(bool simulateNoAlpn, Func<SslStream, CancellationToken, Task> handshakeOverride)
+        internal SslStreamTlsProvider(
+            bool simulateNoAlpn,
+            Func<SslStream, CancellationToken, Task> handshakeOverride,
+            int handshakeTimeoutMillis = TlsHandshakeTimeout.DefaultMillis)
+            : this(handshakeTimeoutMillis)
         {
             _alpnDisabled = simulateNoAlpn;
             _handshakeOverride = handshakeOverride ?? throw new ArgumentNullException(nameof(handshakeOverride));
@@ -166,6 +186,13 @@ namespace TurboHTTP.Transport.Tls
         /// <see cref="SslStream"/> exists. Failures are classified (#906): a handshake that cannot
         /// succeed when repeated throws <see cref="TlsHandshakeException"/>, transport failures stay
         /// <see cref="IOException"/>, cancellation stays <see cref="OperationCanceledException"/>.
+        /// The whole handshake is bounded by <see cref="TlsHandshakeTimeout.DefaultMillis"/> (#925),
+        /// the BouncyCastle provider's bound, whatever the inner stream is (a socket or a CONNECT
+        /// tunnel): at the deadline the handshake is abandoned, the SslStream and
+        /// <paramref name="innerStream"/> are disposed, and the failure is a retryable
+        /// <see cref="IOException"/> whose inner exception is a <see cref="TimeoutException"/>.
+        /// A selected protocol the caller did not offer fails the handshake (RFC 7301 section 3.2,
+        /// <see cref="EnsureOfferedProtocol"/>).
         /// </summary>
         public async Task<TlsResult> WrapAsync(
             Stream innerStream,
@@ -231,6 +258,10 @@ namespace TurboHTTP.Transport.Tls
                 useAlpn = alpnOptions != null;
             }
 
+            using var deadline = new CancellationTokenSource();
+            // Fires on either; the catch below tells them apart (caller cancel first).
+            using var abandon = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
+
             var sslStream = new SslStream(
                 innerStream,
                 leaveInnerStreamOpen: false,
@@ -244,10 +275,25 @@ namespace TurboHTTP.Transport.Tls
                 // second ClientHello on a used stream is not a TLS retry (RFC 8446, RFC 5246).
                 //
                 // The plain overload takes no CancellationToken, and a runtime may ignore the token
-                // of the ALPN overload. AbandonableTask returns as soon as ct fires and observes the
-                // abandoned handshake, which ends when the catch below disposes the stream (#172).
-                Task authTask = StartAuthentication(sslStream, host, useAlpn, alpnOptions, ct);
-                await AbandonableTask.WaitAsync(authTask, ct).ConfigureAwait(false);
+                // of the ALPN overload. AbandonableTask returns as soon as ct or the handshake
+                // deadline fires and observes the abandoned handshake, which ends when the catch
+                // below disposes the stream (#172). The deadline (#925) is the BouncyCastle
+                // provider's bound: a peer that accepts TCP and never answers cannot hold the
+                // connection for the whole request timeout.
+                deadline.CancelAfter(_handshakeTimeoutMillis);
+                Task authTask = StartAuthentication(sslStream, host, useAlpn, alpnOptions, abandon.Token);
+                try
+                {
+                    await AbandonableTask.WaitAsync(authTask, abandon.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ct.IsCancellationRequested || deadline.IsCancellationRequested)
+                {
+                    // One clause (IL2CPP, #320). The caller's cancel wins over the deadline.
+                    if (ct.IsCancellationRequested)
+                        throw new OperationCanceledException("TLS handshake was canceled.", ex, ct);
+
+                    throw TlsHandshakeTimeout.Create(_handshakeTimeoutMillis, ex);
+                }
 
                 // TLS 1.2 floor: the handshake let the OS choose the version, so verify it here.
                 // Throws inside the try so the catch below disposes the SslStream.
@@ -263,6 +309,7 @@ namespace TurboHTTP.Transport.Tls
                 if (useAlpn)
                 {
                     negotiatedAlpn = ExtractAlpnResult(sslStream);
+                    EnsureOfferedProtocol(negotiatedAlpn, alpnProtocols);
                 }
 
                 return new TlsResult(
@@ -372,10 +419,13 @@ namespace TurboHTTP.Transport.Tls
         /// <summary>
         /// Client options for an ALPN handshake: <paramref name="host"/> as target host, the
         /// OS-negotiated <see cref="HandshakeProtocols"/>, and one
-        /// <see cref="SslApplicationProtocol"/> per known offered protocol ("h2", "http/1.1") in
-        /// offer order (RFC 7301 section 3.1: the client lists, the server picks). Unknown
-        /// protocol strings are skipped. A fresh list per call: the options are per connection
-        /// and nothing mutable is shared between concurrent connects.
+        /// <see cref="SslApplicationProtocol"/> per offered protocol in offer order (RFC 7301
+        /// section 3.1: the client lists, the server picks). Names other than "h2" and "http/1.1"
+        /// are offered as their UTF-8 bytes (#927), as the BouncyCastle provider does; a name the
+        /// runtime cannot encode (empty or longer than 255 bytes, RFC 7301 section 3.1) throws
+        /// <see cref="ArgumentException"/> before any byte reaches the wire. A fresh list per
+        /// call: the options are per connection and nothing mutable is shared between concurrent
+        /// connects.
         /// </summary>
         [MethodImpl(MethodImplOptions.NoInlining)]
         internal static SslClientAuthenticationOptions BuildAlpnOptions(string host, string[] alpnProtocols)
@@ -392,6 +442,8 @@ namespace TurboHTTP.Transport.Tls
                     protocols.Add(SslApplicationProtocol.Http2);
                 else if (string.Equals(protocol, Http11Protocol, StringComparison.Ordinal))
                     protocols.Add(SslApplicationProtocol.Http11);
+                else
+                    protocols.Add(new SslApplicationProtocol(protocol));
             }
 
             // Certificate validation stays with the SslStream constructor callback
@@ -402,6 +454,24 @@ namespace TurboHTTP.Transport.Tls
                 EnabledSslProtocols = HandshakeProtocols,
                 ApplicationProtocols = protocols
             };
+        }
+
+        /// <summary>
+        /// RFC 7301 section 3.2 (#917): the server selects one of the protocols the client offered,
+        /// or none. A runtime that reports any other protocol fails the handshake with a
+        /// non-retryable <see cref="TlsHandshakeException"/>
+        /// (<see cref="TlsFailureCategory.Negotiation"/>) instead of routing the connection by a
+        /// protocol the caller never asked for. Null (no selection) passes.
+        /// </summary>
+        internal static void EnsureOfferedProtocol(string negotiatedAlpn, string[] alpnProtocols)
+        {
+            if (negotiatedAlpn == null || OffersProtocol(alpnProtocols, negotiatedAlpn))
+                return;
+
+            throw new TlsHandshakeException(
+                TlsFailureCategory.Negotiation,
+                "TLS handshake failed: the server selected application protocol '" + negotiatedAlpn +
+                "', which the client did not offer (RFC 7301 section 3.2).");
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
