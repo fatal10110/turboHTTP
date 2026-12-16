@@ -422,10 +422,28 @@ namespace TurboHTTP.Tests.Transport.Http2
                     }, cts.Token);
 
                     ackTask = serverCodec.ReadFrameAsync(16384, cts.Token);
-                    var completed = await Task.WhenAny(ackTask, Task.Delay(200, cts.Token));
-                    Assert.AreNotSame(
-                        ackTask,
-                        completed,
+
+                    // The read loop queues the PING ACK for the lock holder instead of writing it (#686); once it
+                    // is queued, only ReleaseWriteLockAsync below can write it (#1333: no fixed window).
+                    var queuedCountField = typeof(Http2Connection).GetField(
+                        "_queuedControlFrameCount",
+                        BindingFlags.Instance | BindingFlags.NonPublic);
+                    Assert.IsNotNull(queuedCountField);
+                    var deadline = System.Diagnostics.Stopwatch.StartNew();
+                    while ((int)queuedCountField.GetValue(conn) == 0)
+                    {
+                        Assert.IsFalse(
+                            ackTask.IsCompleted,
+                            "Control-frame write should wait until the write lock is released.");
+                        if (deadline.Elapsed > TimeSpan.FromSeconds(5))
+                            Assert.Fail("The PING ACK was not queued for the write-lock holder.");
+
+                        // Polling a state predicate under a deadline, not a sleep used as synchronization.
+                        await Task.Delay(5, cts.Token);
+                    }
+
+                    Assert.IsFalse(
+                        ackTask.IsCompleted,
                         "Control-frame write should wait until the write lock is released.");
                 }
                 finally
