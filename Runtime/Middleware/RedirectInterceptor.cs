@@ -140,13 +140,28 @@ namespace TurboHTTP.Middleware
             ReadOnlyCollection<string> configured)
         {
             if (metadata == null ||
-                !metadata.TryGetValue(RequestMetadataKeys.CrossOriginStrippedHeaders, out var raw) ||
-                !(raw is IEnumerable<string> requested))
+                !metadata.TryGetValue(RequestMetadataKeys.CrossOriginStrippedHeaders, out var raw))
             {
                 return configured;
             }
 
-            var names = configured != null ? new List<string>(configured) : new List<string>();
+            List<string> names;
+            if (raw is string single)
+            {
+                // A single name. Checked before IEnumerable<string>: string is IEnumerable<char>, and
+                // ignoring it would silently send the credential header to the other origin.
+                if (string.IsNullOrWhiteSpace(single))
+                    return configured;
+
+                names = configured != null ? new List<string>(configured) : new List<string>();
+                AddDistinct(names, single.Trim());
+                return names.AsReadOnly();
+            }
+
+            if (!(raw is IEnumerable<string> requested))
+                return configured;
+
+            names = configured != null ? new List<string>(configured) : new List<string>();
             foreach (var name in requested)
             {
                 if (!string.IsNullOrWhiteSpace(name))
@@ -163,11 +178,17 @@ namespace TurboHTTP.Middleware
         internal static bool IsListedCrossOriginStrippedHeader(IReadOnlyDictionary<string, object> metadata, string name)
         {
             if (metadata == null ||
-                !metadata.TryGetValue(RequestMetadataKeys.CrossOriginStrippedHeaders, out var raw) ||
-                !(raw is IEnumerable<string> listed))
+                !metadata.TryGetValue(RequestMetadataKeys.CrossOriginStrippedHeaders, out var raw))
             {
                 return false;
             }
+
+            if (raw is string single)
+                return !string.IsNullOrWhiteSpace(single) &&
+                    string.Equals(single.Trim(), name, StringComparison.OrdinalIgnoreCase);
+
+            if (!(raw is IEnumerable<string> listed))
+                return false;
 
             foreach (var candidate in listed)
             {

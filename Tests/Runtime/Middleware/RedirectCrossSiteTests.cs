@@ -141,6 +141,44 @@ namespace TurboHTTP.Tests.Middleware
 
         [TestCase(DefaultsOrder.RedirectOuterDefaultsInner)]
         [TestCase(DefaultsOrder.DefaultsOuterRedirectInner)]
+        public void MetadataSingleString_CrossOriginHops_NeverCarryNamedHeader(DefaultsOrder order)
+        {
+            AssertAsync.Run(async () =>
+            {
+                var request = new UHttpRequest(HttpMethod.GET, new Uri("https://origin.test/start"));
+                request.WithHeader("X-Auth-Token", "token-1");
+                // One name as a plain string (string is IEnumerable<char>, not IEnumerable<string>).
+                request.WithMetadata(RequestMetadataKeys.CrossOriginStrippedHeaders, " x-api-key ");
+
+                var hops = await RunHeaderChainAsync(order, new RedirectInterceptor(), CrossOriginChain(), request);
+
+                Assert.AreEqual(3, hops.Count);
+                Assert.AreEqual("key-1", hops[0].ApiKey);
+                for (int i = 1; i < hops.Count; i++)
+                {
+                    Assert.IsNull(hops[i].ApiKey, "X-Api-Key leaked to another origin on hop " + i);
+                    Assert.IsNull(hops[i].Authorization, "hop " + i);
+                    Assert.AreEqual("token-1", hops[i].AuthToken, "unlisted custom header still follows on hop " + i);
+                    Assert.AreEqual("application/json", hops[i].Accept, "non-credential default on hop " + i);
+                }
+            });
+        }
+
+        [Test]
+        public void MetadataSingleString_IsReadAsOneName()
+        {
+            var single = new Dictionary<string, object> { [RequestMetadataKeys.CrossOriginStrippedHeaders] = " X-Api-Key " };
+            var blank = new Dictionary<string, object> { [RequestMetadataKeys.CrossOriginStrippedHeaders] = "  " };
+
+            CollectionAssert.AreEqual(new[] { "X-Api-Key" }, RedirectInterceptor.ResolveCrossOriginStrippedHeaders(single, null));
+            Assert.IsNull(RedirectInterceptor.ResolveCrossOriginStrippedHeaders(blank, null));
+            Assert.IsTrue(RedirectInterceptor.IsListedCrossOriginStrippedHeader(single, "x-api-key"));
+            Assert.IsFalse(RedirectInterceptor.IsListedCrossOriginStrippedHeader(single, "X-Api"));
+            Assert.IsFalse(RedirectInterceptor.IsListedCrossOriginStrippedHeader(blank, ""));
+        }
+
+        [TestCase(DefaultsOrder.RedirectOuterDefaultsInner)]
+        [TestCase(DefaultsOrder.DefaultsOuterRedirectInner)]
         public void SameOriginRedirect_KeepsNamedHeaders(DefaultsOrder order)
         {
             AssertAsync.Run(async () =>
