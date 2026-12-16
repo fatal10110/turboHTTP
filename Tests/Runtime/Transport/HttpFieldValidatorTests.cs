@@ -115,9 +115,9 @@ namespace TurboHTTP.Tests.Transport
         {
             AssertAsync.Run(async () =>
             {
-                var headers = new HttpHeaders();
-                headers.Set("X-Test", value);
-                var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"), headers);
+                var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
+                // Bypasses the request-side check (#573) to reach the transport's last-line check.
+                request.Headers.AddUnvalidatedForTesting("X-Test", value);
 
                 using var ms = new MemoryStream();
                 AssertAsync.ThrowsAsync<ArgumentException>(
@@ -131,9 +131,9 @@ namespace TurboHTTP.Tests.Transport
         {
             AssertAsync.Run(async () =>
             {
-                var headers = new HttpHeaders();
-                headers.Set(":authority", "evil.example.com");
-                var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"), headers);
+                var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
+                // Bypasses the request-side check (#573) to reach the transport's last-line check.
+                request.Headers.AddUnvalidatedForTesting(":authority", "evil.example.com");
 
                 using var ms = new MemoryStream();
                 AssertAsync.ThrowsAsync<ArgumentException>(
@@ -146,9 +146,9 @@ namespace TurboHTTP.Tests.Transport
         {
             AssertAsync.Run(async () =>
             {
-                var headers = new HttpHeaders();
-                headers.Set("X-Test", "a\tb café");
-                var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"), headers);
+                var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
+                // Bypasses the request-side check (#573) to reach the transport's last-line check.
+                request.Headers.AddUnvalidatedForTesting("X-Test", "a\tb café");
 
                 using var ms = new MemoryStream();
                 await Http11RequestSerializer.SerializeAsync(request, ms, CancellationToken.None);
