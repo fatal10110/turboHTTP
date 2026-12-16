@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.SecureProtocol.Org.BouncyCastle.Tls;
 using TurboHTTP.Transport.Internal;
+using TurboHTTP.Transport.Tls;
 
 namespace TurboHTTP.Transport.BouncyCastle
 {
@@ -39,7 +40,7 @@ namespace TurboHTTP.Transport.BouncyCastle
     /// </list>
     /// </para>
     /// </remarks>
-    internal sealed class BouncyCastleTlsStream : Stream
+    internal sealed class BouncyCastleTlsStream : Stream, ITlsBufferedInput
     {
         // One TLS record of plaintext (RFC 8446 section 5.1: 2^14 bytes).
         private const int PlaintextChunkSize = 16 * 1024;
@@ -61,7 +62,7 @@ namespace TurboHTTP.Transport.BouncyCastle
         internal static readonly TimeSpan CloseNotifyDrainTimeout = TimeSpan.FromSeconds(2);
 
         private readonly Stream _inner;
-        private readonly TlsClientProtocol _protocol;
+        private readonly InputTrackingClientProtocol _protocol;
         private readonly object _protocolLock = new object();
         private readonly SemaphoreSlim _writeGate = new SemaphoreSlim(1, 1);
 
@@ -97,7 +98,7 @@ namespace TurboHTTP.Transport.BouncyCastle
         internal BouncyCastleTlsStream(Stream inner)
         {
             _inner = inner ?? throw new ArgumentNullException(nameof(inner));
-            _protocol = new TlsClientProtocol();
+            _protocol = new InputTrackingClientProtocol();
         }
 
         public override bool CanRead => Volatile.Read(ref _disposed) == 0;
@@ -573,6 +574,37 @@ namespace TurboHTTP.Transport.BouncyCastle
             {
                 return _protocol.GetAvailableInputBytes() > 0 || (_protocol.IsClosed && !_protocol.IsFailed);
             }
+        }
+
+        /// <summary>
+        /// Peer input the engine holds that no read has returned yet (#1173): decrypted application
+        /// data, or the ciphertext of a record not complete yet (non-blocking mode processes every
+        /// complete record on OfferInput, so whatever stays queued is a partial one). The pool checks
+        /// it before reusing an HTTP/1.1 connection: bytes past a complete response would be parsed
+        /// as the next response. A disposed stream reports false (it is never pooled).
+        /// </summary>
+        bool ITlsBufferedInput.HasBufferedInput
+        {
+            get
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                    return false;
+
+                lock (_protocolLock)
+                {
+                    return _protocol.GetAvailableInputBytes() > 0 || _protocol.QueuedRecordBytes > 0;
+                }
+            }
+        }
+
+        /// <summary>
+        /// The non-blocking client engine, exposing the size of its ciphertext input queue
+        /// (<c>m_inputBuffers</c>, protected in the vendored engine, which is never edited).
+        /// Called only under <c>_protocolLock</c>.
+        /// </summary>
+        private sealed class InputTrackingClientProtocol : TlsClientProtocol
+        {
+            internal int QueuedRecordBytes => m_inputBuffers.Available;
         }
 
         private bool HasPendingOutput()
