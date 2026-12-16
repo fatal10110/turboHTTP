@@ -288,8 +288,9 @@ namespace TurboHTTP.Tests.Transport
                     BuildTunnelPoolKey(server, "second.test", 443),
                     CancellationToken.None).AsTask();
 
-                // delay-ok: must-not-happen window, the lease stays pending; no pool waiter hook yet (#1333)
-                await Task.Delay(100);
+                // The second pool key maps to the same physical endpoint, so it queues on that endpoint's
+                // permit; the waiter is counted before GetConnectionAsync returns (#1333).
+                Assert.AreEqual(1, pool.PermitWaiterCount, "The second lease did not wait for the endpoint's permit.");
                 Assert.IsFalse(pendingLeaseTask.IsCompleted);
 
                 lease1.Dispose();
@@ -396,8 +397,8 @@ namespace TurboHTTP.Tests.Transport
                 using var lease1 = await pool.GetConnectionAsync("127.0.0.1", server.Port, false, CancellationToken.None);
                 var task = pool.GetConnectionAsync("127.0.0.1", server.Port, false, CancellationToken.None);
 
-                // delay-ok: must-not-happen window, the lease stays pending; no pool waiter hook yet (#1333)
-                await Task.Delay(100);
+                // At the limit the request queues on the host's permit before GetConnectionAsync returns (#1333).
+                Assert.AreEqual(1, pool.PermitWaiterCount, "The lease over the limit did not wait for a permit.");
                 Assert.IsFalse(task.IsCompleted);
 
                 lease1.Dispose();
@@ -418,8 +419,8 @@ namespace TurboHTTP.Tests.Transport
                 using var lease2 = await pool.GetConnectionAsync("127.0.0.1", server.Port, false, CancellationToken.None);
 
                 var task = pool.GetConnectionAsync("127.0.0.1", server.Port, false, CancellationToken.None);
-                // delay-ok: must-not-happen window, the lease stays pending; no pool waiter hook yet (#1333)
-                await Task.Delay(100);
+                // At the limit the request queues on the host's permit before GetConnectionAsync returns (#1333).
+                Assert.AreEqual(1, pool.PermitWaiterCount, "The lease over the limit did not wait for a permit.");
                 Assert.IsFalse(task.IsCompleted);
 
                 lease1.Dispose();

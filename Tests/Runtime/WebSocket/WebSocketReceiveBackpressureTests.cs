@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -93,7 +94,57 @@ namespace TurboHTTP.Tests.WebSocket
                     .ConfigureAwait(false);
 
                 Assert.AreEqual(WebSocketCloseCode.NormalClosure, closed.Task.Result);
+                // #1336: OnClosed follows the OnMessage of every data frame ahead of the Close frame.
                 Assert.AreEqual(50, counter.Count);
+            });
+        }
+
+        [Test]
+        public void WebSocketClient_EventOnly_RaisesOnClosedAfterMessagesAheadOfClose()
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var peer = new InMemoryWebSocketPeer();
+                await using var client = new WebSocketClient(peer);
+                using var connectionClosed = new ManualResetEventSlim(false);
+                var events = new ConcurrentQueue<string>();
+                var closed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                client.OnMessage += message =>
+                {
+                    using (message)
+                    {
+                        // The first handler holds the listener until the connection has raised its Closed
+                        // transition, where OnClosed used to be raised: m1 is still in the connection's hand-off.
+                        if (message.Text == "m0" && !connectionClosed.Wait(TimeSpan.FromSeconds(5)))
+                            events.Enqueue("no-closed-transition");
+
+                        events.Enqueue(message.Text);
+                    }
+                };
+                client.OnClosed += (_, __) =>
+                {
+                    events.Enqueue("closed");
+                    closed.TrySetResult(true);
+                };
+
+                await client.ConnectAsync(TestUri, CreateOptions(capacity: 2), CancellationToken.None)
+                    .ConfigureAwait(false);
+
+                // Subscribed after the client's own handler, so it runs after the client has seen the transition.
+                client.Connection.StateChanged += (_, state) =>
+                {
+                    if (state == WebSocketState.Closed)
+                        connectionClosed.Set();
+                };
+
+                await peer.SendManyTextAsync(2).ConfigureAwait(false);
+                await peer.SendFrameAsync(WebSocketOpcode.Close, new byte[] { 0x03, 0xE8 }, fin: true)
+                    .ConfigureAwait(false);
+
+                await WaitWithTimeout(closed.Task, TimeSpan.FromSeconds(10), "OnClosed was not raised.")
+                    .ConfigureAwait(false);
+
+                CollectionAssert.AreEqual(new[] { "m0", "m1", "closed" }, events.ToArray());
             });
         }
 

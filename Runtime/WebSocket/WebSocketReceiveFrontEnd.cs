@@ -103,6 +103,9 @@ namespace TurboHTTP.WebSocket
             queue.Drain(DisposeDroppedMessage);
         }
 
+        /// <summary>True while at least one <c>OnMessage</c> handler is subscribed (the pump is in event mode).</summary>
+        public bool HasMessageHandlers => Volatile.Read(ref _onMessage) != null;
+
         public void AddHandler(Action<WebSocketMessage> handler)
         {
             var current = Volatile.Read(ref _onMessage);

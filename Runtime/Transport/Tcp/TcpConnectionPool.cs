@@ -342,6 +342,15 @@ namespace TurboHTTP.Transport.Tcp
         private readonly ConcurrentDictionary<string, SemaphoreSlim> _semaphores
             = new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.OrdinalIgnoreCase);
 
+        // Requests waiting for a per-host permit (Interlocked). Only the contended path touches it.
+        private int _permitWaiterCount;
+
+        /// <summary>
+        /// Requests currently waiting for a per-host permit. Test seam (#1333): a request that found no free
+        /// permit is counted before its acquire call returns, so a test asserts the wait without a sleep.
+        /// </summary>
+        internal int PermitWaiterCount => Volatile.Read(ref _permitWaiterCount);
+
         /// <param name="maxConnectionsPerHost">Maximum concurrent connections per host (default 6, matches browser convention).</param>
         /// <param name="connectionIdleTimeout">How long idle connections remain pooled (default 45 s on iOS/Android players, 2 minutes elsewhere).</param>
         /// <param name="tlsBackend">TLS backend selection strategy (default Auto).</param>
@@ -574,6 +583,7 @@ namespace TurboHTTP.Transport.Tcp
             // instead of leaving it on a semaphore nobody releases again (#858).
             using (var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetimeCts.Token))
             {
+                Interlocked.Increment(ref _permitWaiterCount);
                 try
                 {
                     await semaphore.WaitAsync(waitCts.Token).ConfigureAwait(false);
@@ -583,6 +593,10 @@ namespace TurboHTTP.Transport.Tcp
                     if (!ct.IsCancellationRequested && Volatile.Read(ref _disposed) != 0)
                         throw new ObjectDisposedException(nameof(TcpConnectionPool));
                     throw;
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _permitWaiterCount);
                 }
             }
 
