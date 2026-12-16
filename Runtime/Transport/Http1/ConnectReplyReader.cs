@@ -433,9 +433,10 @@ namespace TurboHTTP.Transport.Http1
 
             /// <summary>
             /// Reads one line without its terminator. Returns null on EOF before the first byte of
-            /// the line; EOF inside a line is an error. A bare CR is replaced by SP (RFC 9112 section 2.2).
-            /// With <paramref name="requireCrlf"/> (chunk-size and chunk-data delimiter lines, RFC 9112
-            /// section 7.1, where the section 2.2 tolerance does not apply) a bare CR or bare LF fails.
+            /// the line; EOF inside a line is an error. A bare CR (a CR not followed by LF) fails as
+            /// MalformedResponse, the same verdict as the main HTTP/1.1 parser (RFC 9112 section 2.2
+            /// allows rejecting it; #624). With <paramref name="requireCrlf"/> (chunk-size and
+            /// chunk-data delimiter lines, RFC 9112 section 7.1) a bare LF fails as well.
             /// </summary>
             public async Task<string> ReadLineAsync(CancellationToken ct, bool requireCrlf = false)
             {
@@ -461,10 +462,7 @@ namespace TurboHTTP.Transport.Http1
                         return count == 0 ? string.Empty : EncodingHelper.Latin1.GetString(_line, 0, count);
 
                     if (pendingCr)
-                    {
-                        Append(ref count, (byte)' ');
-                        pendingCr = false;
-                    }
+                        throw Fail("Proxy CONNECT response line contains a bare CR.");
 
                     if (b == (byte)'\r')
                     {

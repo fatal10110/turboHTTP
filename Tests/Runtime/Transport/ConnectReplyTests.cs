@@ -165,6 +165,19 @@ namespace TurboHTTP.Tests.Transport
             StringAssert.DoesNotContain("secret", ex.ToString());
         }
 
+        [TestCase("HTTP/1.1 200 OK\r\nX-A: a\rb\r\n\r\n")]
+        [TestCase("HTTP/1.1 200 O\rK\r\n\r\n")]
+        [TestCase("HTTP/1.1 100 Continue\r\nX-A: a\rb\r\n\r\nHTTP/1.1 200 OK\r\n\r\n")]
+        public void BareCrInStatusOrFieldLine_FailsWithNetworkError(string reply)
+        {
+            using var stream = Stream(reply);
+
+            var ex = ReadFails(stream);
+
+            Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+            StringAssert.Contains("bare CR", ex.HttpError.Message);
+        }
+
         [TestCase("HTTP/2 200 OK")]
         [TestCase("HTTP/2.0 200 OK")]
         [TestCase("HTTP/1.10 200 OK")]
