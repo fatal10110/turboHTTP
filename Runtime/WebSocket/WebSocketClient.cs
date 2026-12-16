@@ -15,6 +15,9 @@ namespace TurboHTTP.WebSocket
         private readonly object _sync = new object();
         private readonly IWebSocketTransport _providedTransport;
 
+        // Bound by Create (cloned and validated there); ConnectAsync(uri) connects with them (#1109).
+        private readonly WebSocketConnectionOptions _boundOptions;
+
         private IWebSocketTransport _transport;
         private bool _ownsTransport;
         private WebSocketConnection _connection;
@@ -52,7 +55,25 @@ namespace TurboHTTP.WebSocket
             _providedTransport = transport ?? throw new ArgumentNullException(nameof(transport));
         }
 
-        /// <summary>Validates <paramref name="options"/> and returns a <see cref="ResilientWebSocketClient"/> when its <see cref="WebSocketConnectionOptions.ReconnectPolicy"/> is enabled, else a <see cref="WebSocketClient"/>. The options only choose the client type: pass them to <see cref="IWebSocketClient.ConnectAsync(Uri, WebSocketConnectionOptions, CancellationToken)"/> as well.</summary>
+        // Used by Create: options already cloned and validated; a null transport means the registered default
+        // factory (#1110).
+        private WebSocketClient(IWebSocketTransport transport, WebSocketConnectionOptions options)
+        {
+            _providedTransport = transport;
+            _boundOptions = options;
+        }
+
+        /// <summary>
+        /// Validates and clones <paramref name="options"/> and returns a client bound to them: a
+        /// <see cref="ResilientWebSocketClient"/> when <see cref="WebSocketConnectionOptions.ReconnectPolicy"/> is
+        /// enabled, else a <see cref="WebSocketClient"/>. <see cref="IWebSocketClient.ConnectAsync(Uri, CancellationToken)"/>
+        /// connects with the bound options (compression, reconnect policy, headers, limits); options passed to
+        /// <see cref="IWebSocketClient.ConnectAsync(Uri, WebSocketConnectionOptions, CancellationToken)"/> replace
+        /// them for that connect. Later changes to <paramref name="options"/> do not affect the client.
+        /// </summary>
+        /// <param name="options">The connection options to bind; null means default options.</param>
+        /// <param name="transport">The transport to connect over (the caller keeps ownership); null means the transport registered with <see cref="WebSocketTransportFactory"/>.</param>
+        /// <exception cref="ArgumentException">The options are invalid.</exception>
         public static IWebSocketClient Create(
             WebSocketConnectionOptions options = null,
             IWebSocketTransport transport = null)
@@ -60,15 +81,12 @@ namespace TurboHTTP.WebSocket
             var effective = options?.Clone() ?? new WebSocketConnectionOptions();
             effective.Validate();
 
+            // #1109: the options are bound to the client, not only used to choose its type.
             if (effective.ReconnectPolicy != null && effective.ReconnectPolicy.Enabled)
-                return transport != null
-                    ? new ResilientWebSocketClient(transport)
-                    : new ResilientWebSocketClient();
+                return new ResilientWebSocketClient(transport, effective);
 
             // #1110: no transport means the registered default factory, as for the resilient client.
-            return transport != null
-                ? new WebSocketClient(transport)
-                : new WebSocketClient();
+            return new WebSocketClient(transport, effective);
         }
 
         /// <inheritdoc />
@@ -111,10 +129,13 @@ namespace TurboHTTP.WebSocket
             }
         }
 
-        /// <inheritdoc />
+        /// <summary>
+        /// Connects with the options bound by <see cref="Create"/>, or with default options when the client was
+        /// constructed directly.
+        /// </summary>
         public Task ConnectAsync(Uri uri, CancellationToken ct = default)
         {
-            return ConnectAsync(uri, new WebSocketConnectionOptions(), ct);
+            return ConnectAsync(uri, _boundOptions, ct);
         }
 
         /// <inheritdoc />
@@ -234,17 +255,15 @@ namespace TurboHTTP.WebSocket
             if (message == null)
                 throw new ArgumentNullException(nameof(message));
 
-            EnsureOpenState();
-            await RequireConnection().SendTextAsync(message, ct).ConfigureAwait(false);
+            await RequireSendableConnection().SendTextAsync(message, ct).ConfigureAwait(false);
         }
 
         /// <inheritdoc />
         public async Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct = default)
         {
             ThrowIfDisposed();
-            EnsureOpenState();
 
-            await RequireConnection().SendBinaryAsync(data, ct).ConfigureAwait(false);
+            await RequireSendableConnection().SendBinaryAsync(data, ct).ConfigureAwait(false);
         }
 
         /// <inheritdoc />
@@ -594,21 +613,33 @@ namespace TurboHTTP.WebSocket
                 "[TurboHTTP] A WebSocket OnClosed handler threw.");
         }
 
-        private WebSocketConnection RequireConnection()
+        /// <summary>
+        /// The connection to send on. Sending before a connect completed (None, Connecting) is a usage error; a
+        /// connection that is closing or closed fails with <see cref="WebSocketError.ConnectionClosed"/> and its
+        /// close status, as the connection itself does when the close lands after this check (#1113, #84).
+        /// </summary>
+        private WebSocketConnection RequireSendableConnection()
         {
-            // A concurrent close or dispose detaches the connection after the state check (#84).
-            return Volatile.Read(ref _connection) ??
-                throw new WebSocketException(WebSocketError.ConnectionClosed, "WebSocket connection is closed.");
-        }
-
-        private void EnsureOpenState()
-        {
-            var state = State;
-            if (state != WebSocketState.Open)
+            var connection = Volatile.Read(ref _connection);
+            var state = connection?.State ?? WebSocketState.None;
+            if (state == WebSocketState.None || state == WebSocketState.Connecting)
             {
                 throw new InvalidOperationException(
                     "SendAsync requires Open state. Current state: " + state + ".");
             }
+
+            if (state != WebSocketState.Open)
+            {
+                var status = connection.CloseStatus;
+                throw new WebSocketException(
+                    WebSocketError.ConnectionClosed,
+                    "WebSocket connection is closed.",
+                    null,
+                    status?.Code,
+                    status?.Reason);
+            }
+
+            return connection;
         }
 
         private void EnsureNotConnected()

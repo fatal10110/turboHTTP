@@ -287,7 +287,10 @@ namespace TurboHTTP.Tests.WebSocket
             Assert.AreNotEqual(WebSocketState.Open, state, "No live connection may remain after the close.");
             Assert.AreNotEqual(WebSocketState.Connecting, state, "The client must not stay in its reconnecting state.");
             var send = client.SendAsync("after-close");
-            Assert.IsTrue(send.IsFaulted && send.Exception?.InnerException is InvalidOperationException,
+            // #1113: a send after the close of a session that was open fails with ConnectionClosed.
+            Assert.IsTrue(
+                send.IsFaulted &&
+                send.Exception?.InnerException is WebSocketException { Error: WebSocketError.ConnectionClosed },
                 "SendAsync must not reach a connection after the close.");
         }
 

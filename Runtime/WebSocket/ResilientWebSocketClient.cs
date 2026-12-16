@@ -13,6 +13,9 @@ namespace TurboHTTP.WebSocket
         private readonly object _sync = new object();
         private readonly IWebSocketTransport _providedTransport;
 
+        // Bound by WebSocketClient.Create (cloned and validated there); ConnectAsync(uri) connects with them (#1109).
+        private readonly WebSocketConnectionOptions _boundOptions;
+
         private Uri _uri;
         private WebSocketConnectionOptions _options;
         private IWebSocketClient _client;
@@ -27,6 +30,21 @@ namespace TurboHTTP.WebSocket
         private int _reconnectLoopActive;
         private int _closedEventRaised;
         private int _nextReconnectAttempt = 1;
+
+        // 1 while a ConnectAsync owns the session reset and initial connect, guarded by _sync (#1100).
+        private int _connectInProgress;
+
+        // 1 once the current ConnectAsync connected: a later send on a dropped, replaced or closed connection
+        // is a ConnectionClosed outcome, not a usage error (#1113). Reset by ConnectAsync.
+        private int _sessionOpened;
+
+        // The last disconnect or close of the current session; its close code and reason go to a send that
+        // finds no open connection (#1113). Volatile.
+        private WebSocketException _lastDisconnect;
+
+        // Guarded by _sync: completes once the reconnect loop that owns it has exited and raised OnClosed, so
+        // ConnectAsync starts a new session only after the old loop can no longer touch it (#1100).
+        private TaskCompletionSource<bool> _reconnectLoopDone;
 
         // Owned by the running reconnect loop (created, published and disposed by it); CloseAsync and Abort
         // only cancel it, so a caller's close stops the backoff delay and the replacement connect (#1105).
@@ -64,6 +82,17 @@ namespace TurboHTTP.WebSocket
         public ResilientWebSocketClient(IWebSocketTransport transport)
         {
             _providedTransport = transport ?? throw new ArgumentNullException(nameof(transport));
+        }
+
+        /// <summary>
+        /// Used by <see cref="WebSocketClient.Create"/>: binds <paramref name="options"/> (already cloned and
+        /// validated) for <see cref="ConnectAsync(Uri, CancellationToken)"/>; a null transport means the
+        /// registered default factory (#1109).
+        /// </summary>
+        internal ResilientWebSocketClient(IWebSocketTransport transport, WebSocketConnectionOptions options)
+        {
+            _providedTransport = transport;
+            _boundOptions = options;
         }
 
         /// <inheritdoc />
@@ -105,10 +134,13 @@ namespace TurboHTTP.WebSocket
             }
         }
 
-        /// <inheritdoc />
+        /// <summary>
+        /// Connects with the options bound by <see cref="WebSocketClient.Create"/>, or with default options
+        /// when the client was constructed directly.
+        /// </summary>
         public Task ConnectAsync(Uri uri, CancellationToken ct = default)
         {
-            return ConnectAsync(uri, new WebSocketConnectionOptions(), ct);
+            return ConnectAsync(uri, _boundOptions, ct);
         }
 
         /// <inheritdoc />
@@ -122,33 +154,85 @@ namespace TurboHTTP.WebSocket
             options = options?.Clone() ?? new WebSocketConnectionOptions();
             options.Validate();
 
-            BoundedAsyncQueue<WebSocketMessage> previousQueue;
+            CancellationTokenSource previousLifecycle;
+            Task previousPump;
+            Task previousLoop;
             lock (_sync)
             {
-                if (_client != null && (_client.State == WebSocketState.Open || _client.State == WebSocketState.Connecting))
-                {
-                    throw new InvalidOperationException(
-                        "Client is already connected or connecting. Current state: " + _client.State + ".");
-                }
-
-                _uri = uri;
-                _options = options;
-                previousQueue = _incomingQueue;
-                _incomingQueue = WebSocketMessageQueue.Create(options);
-                _lifecycleCts?.Dispose();
-                _lifecycleCts = new CancellationTokenSource();
-                _closedEventRaised = 0;
-                _manualClose = 0;
-                _nextReconnectAttempt = 1;
-                _latestMetrics = default;
-                _latestHealth = WebSocketHealthSnapshot.Unknown;
+                ThrowIfCannotConnectLocked();
+                previousLifecycle = _lifecycleCts;
+                previousPump = _receivePumpTask;
+                previousLoop = _reconnectLoopDone?.Task;
+                _connectInProgress = 1;
             }
 
-            // A connection that ended on its own leaves its unread messages readable (#1106); they belong to
-            // the previous connection, so a new ConnectAsync releases them.
-            CompleteAndDrainQueue(previousQueue, null);
+            try
+            {
+                // #1100: the previous session's pump and reconnect loop end before its flags and queue are reset;
+                // a late disconnect of the old connection would otherwise read the new session's state, tear the
+                // new connection down or complete its queue. The canceled token stops both promptly.
+                CancelQuietly(previousLifecycle);
+                await ObserveQuietlyAsync(previousPump).ConfigureAwait(false);
+                await ObserveQuietlyAsync(previousLoop).ConfigureAwait(false);
 
-            await ConnectReplacementClientAsync(initialConnect: true, ct).ConfigureAwait(false);
+                BoundedAsyncQueue<WebSocketMessage> previousQueue;
+                lock (_sync)
+                {
+                    ThrowIfDisposed();
+                    if (Volatile.Read(ref _reconnectLoopActive) != 0)
+                        throw new InvalidOperationException("ConnectAsync cannot run while a reconnect is in progress.");
+
+                    _uri = uri;
+                    _options = options;
+                    previousQueue = _incomingQueue;
+                    _incomingQueue = WebSocketMessageQueue.Create(options);
+                    if (ReferenceEquals(_receivePumpTask, previousPump))
+                        _receivePumpTask = null;
+                    _lifecycleCts?.Dispose();
+                    _lifecycleCts = new CancellationTokenSource();
+                    _closedEventRaised = 0;
+                    _manualClose = 0;
+                    _nextReconnectAttempt = 1;
+                    Volatile.Write(ref _sessionOpened, 0);
+                    Volatile.Write(ref _lastDisconnect, null);
+                    _latestMetrics = default;
+                    _latestHealth = WebSocketHealthSnapshot.Unknown;
+                }
+
+                // A connection that ended on its own leaves its unread messages readable (#1106); they belong to
+                // the previous connection, so a new ConnectAsync releases them.
+                CompleteAndDrainQueue(previousQueue, null);
+
+                await ConnectReplacementClientAsync(initialConnect: true, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                lock (_sync)
+                    _connectInProgress = 0;
+            }
+        }
+
+        /// <summary>
+        /// A usage error while the client is open, connecting, or reconnecting on its own. A loop the caller
+        /// already stopped (CloseAsync, Abort) is not refused: ConnectAsync waits for it to exit (#1100).
+        /// </summary>
+        private void ThrowIfCannotConnectLocked()
+        {
+            if (_connectInProgress != 0)
+                throw new InvalidOperationException("ConnectAsync is already in progress.");
+
+            if (Volatile.Read(ref _reconnectLoopActive) != 0 && !IsClosedByCaller())
+            {
+                throw new InvalidOperationException(
+                    "ConnectAsync cannot run while a reconnect is in progress. Call CloseAsync or Abort first.");
+            }
+
+            var client = _client;
+            if (client != null && (client.State == WebSocketState.Open || client.State == WebSocketState.Connecting))
+            {
+                throw new InvalidOperationException(
+                    "Client is already connected or connecting. Current state: " + client.State + ".");
+            }
         }
 
         /// <inheritdoc />
@@ -422,6 +506,8 @@ namespace TurboHTTP.WebSocket
 
             _latestMetrics = nextClient.Metrics;
             _latestHealth = nextClient.Health;
+            if (initialConnect)
+                Volatile.Write(ref _sessionOpened, 1);
 
             _receivePumpTask = RunReceivePumpAsync(nextClient, lifecycle.Token);
 
@@ -520,56 +606,97 @@ namespace TurboHTTP.WebSocket
             WebSocketException terminalError,
             CancellationToken ct)
         {
-            if (!TryEnterReconnectLoop(disconnectedClient, terminalError, ct))
+            var loopDone = TryEnterReconnectLoop(disconnectedClient, terminalError, ct);
+            if (loopDone == null)
                 return;
 
-            while (true)
+            WebSocketException closedBy = null;
+            try
             {
-                PendingDisconnect next;
-                bool loopCompleted = false;
-                try
+                while (true)
                 {
-                    await RunReconnectLoopAsync(terminalError, ct).ConfigureAwait(false);
-                    loopCompleted = true;
-                }
-                finally
-                {
-                    // No release of disconnectedClient here: whoever takes a child out of _client owns and
-                    // disposes it (this loop before it connects a replacement, CloseAsync, Abort, Dispose).
-                    // Releasing it here raced a CloseAsync that had just taken it and was still closing it.
-                    next = ExitReconnectLoop(handOff: loopCompleted);
+                    PendingDisconnect next;
+                    bool loopCompleted = false;
+                    try
+                    {
+                        closedBy = await RunReconnectLoopAsync(terminalError, ct).ConfigureAwait(false);
+                        loopCompleted = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        // #1104: a loop that ends by an unexpected fault ends the session like exhausted retries,
+                        // so ReceiveAsync completes and OnClosed is raised instead of the client hanging.
+                        closedBy = new WebSocketException(
+                            WebSocketError.ConnectionClosed,
+                            "The WebSocket reconnect loop failed.",
+                            ex,
+                            terminalError.CloseCode,
+                            terminalError.CloseReason);
+                        _incomingQueue?.Complete(closedBy);
+                    }
+                    finally
+                    {
+                        // No release of disconnectedClient here: whoever takes a child out of _client owns and
+                        // disposes it (this loop before it connects a replacement, CloseAsync, Abort, Dispose).
+                        // Releasing it here raced a CloseAsync that had just taken it and was still closing it.
+                        next = ExitReconnectLoop(handOff: loopCompleted);
+                    }
+
+                    if (next == null)
+                        break;
+
+                    // The replacement this loop connected dropped before the loop finished; its own pump could
+                    // not take the loop, so it is handled here, counting as the next attempt.
+                    closedBy = null;
+                    disconnectedClient = next.Client;
+                    terminalError = next.Error;
+                    ct = next.Token;
                 }
 
-                if (next == null)
-                    return;
-
-                // The replacement this loop connected dropped before the loop finished; its own pump could
-                // not take the loop, so it is handled here, counting as the next attempt.
-                disconnectedClient = next.Client;
-                terminalError = next.Error;
-                ct = next.Token;
+                // Raised once the loop is released, so an OnClosed handler may call ConnectAsync (#1100).
+                if (closedBy != null)
+                {
+                    RaiseClosed(
+                        closedBy.CloseCode ?? WebSocketCloseCode.AbnormalClosure,
+                        closedBy.CloseReason ?? string.Empty);
+                }
+            }
+            finally
+            {
+                loopDone.TrySetResult(true);
             }
         }
 
         /// <summary>
-        /// Takes ownership of the reconnect loop. When another disconnect already owns it, a disconnect of the
-        /// current connection is recorded for that owner instead of being dropped; a disconnect of a connection
-        /// the loop already replaced is stale and ignored.
+        /// Takes ownership of the reconnect loop and returns the task source that completes when it exits.
+        /// When another disconnect already owns it, a disconnect of the current connection is recorded for that
+        /// owner instead of being dropped; a disconnect of a connection the loop already replaced is stale and
+        /// ignored. With no loop running, a disconnect of an ended session (canceled token) or of a child that
+        /// is no longer the current connection is stale too: it never tears down the current one (#1100).
         /// </summary>
-        private bool TryEnterReconnectLoop(IWebSocketClient client, WebSocketException error, CancellationToken ct)
+        private TaskCompletionSource<bool> TryEnterReconnectLoop(
+            IWebSocketClient client,
+            WebSocketException error,
+            CancellationToken ct)
         {
             lock (_sync)
             {
+                var current = Volatile.Read(ref _client);
                 if (_reconnectLoopActive == 0)
                 {
+                    if (ct.IsCancellationRequested || (current != null && !ReferenceEquals(client, current)))
+                        return null;
+
                     Volatile.Write(ref _reconnectLoopActive, 1);
-                    return true;
+                    var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _reconnectLoopDone = done;
+                    return done;
                 }
 
-                if (ReferenceEquals(client, Volatile.Read(ref _client)))
+                if (ReferenceEquals(client, current))
                     _pendingDisconnect = new PendingDisconnect(client, error, ct);
 
-                return false;
+                return null;
             }
         }
 
@@ -598,17 +725,19 @@ namespace TurboHTTP.WebSocket
             }
         }
 
-        private async Task RunReconnectLoopAsync(WebSocketException terminalError, CancellationToken ct)
+        /// <summary>
+        /// Runs one reconnect loop. Returns the error that ended the session (queue completed; the caller raises
+        /// OnClosed after releasing the loop), or null when a replacement connected or a caller's close took over.
+        /// </summary>
+        private async Task<WebSocketException> RunReconnectLoopAsync(WebSocketException terminalError, CancellationToken ct)
         {
             if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _manualClose) != 0)
             {
                 CompleteAndDrainQueue(terminalError);
-                RaiseClosed(
-                    terminalError.CloseCode ?? WebSocketCloseCode.AbnormalClosure,
-                    terminalError.CloseReason ?? string.Empty);
-                return;
+                return terminalError;
             }
 
+            Volatile.Write(ref _lastDisconnect, terminalError);
             RaiseError(terminalError);
 
             WebSocketReconnectPolicy policy = _options?.ReconnectPolicy ?? WebSocketReconnectPolicy.None;
@@ -627,7 +756,7 @@ namespace TurboHTTP.WebSocket
                     while (!token.IsCancellationRequested && policy.ShouldReconnect(attempt, terminalError.CloseCode))
                     {
                         if (IsClosedByCaller())
-                            return;
+                            return null;
 
                         TimeSpan delay = policy.ComputeDelay(attempt);
                         // #1116: a throwing handler must not end the loop (queue open, no OnClosed).
@@ -644,11 +773,11 @@ namespace TurboHTTP.WebSocket
                         catch (OperationCanceledException) when (token.IsCancellationRequested)
                         {
                             // CloseAsync, Abort or Dispose: the closer completes the queue and raises OnClosed.
-                            return;
+                            return null;
                         }
 
                         if (IsClosedByCaller())
-                            return;
+                            return null;
 
                         var current = Interlocked.Exchange(ref _client, null);
                         if (current != null)
@@ -666,16 +795,17 @@ namespace TurboHTTP.WebSocket
                                 stopPreviousReceivePump: false).ConfigureAwait(false);
                             if (!IsClosedByCaller())
                                 Interlocked.Exchange(ref _nextReconnectAttempt, attempt + 1);
-                            return;
+                            return null;
                         }
                         catch (OperationCanceledException) when (token.IsCancellationRequested)
                         {
-                            return;
+                            return null;
                         }
                         catch (Exception ex)
                         {
                             terminalError = ex as WebSocketException ??
                                 new WebSocketException(WebSocketError.ConnectionClosed, ex.Message, ex);
+                            Volatile.Write(ref _lastDisconnect, terminalError);
                             RaiseError(terminalError);
                             attempt++;
                             Interlocked.Exchange(ref _nextReconnectAttempt, attempt);
@@ -686,7 +816,7 @@ namespace TurboHTTP.WebSocket
                     }
 
                     if (token.IsCancellationRequested || IsClosedByCaller())
-                        return;
+                        return null;
                 }
                 finally
                 {
@@ -698,9 +828,7 @@ namespace TurboHTTP.WebSocket
             // ConnectionClosed error (#1106, as WebSocketClient does since #217). Explicit CloseAsync, Abort
             // and Dispose drain whatever is left.
             _incomingQueue?.Complete(terminalError);
-            RaiseClosed(
-                terminalError.CloseCode ?? WebSocketCloseCode.AbnormalClosure,
-                terminalError.CloseReason ?? string.Empty);
+            return terminalError;
         }
 
         private async Task ReleaseChildAsync(IWebSocketClient child)
@@ -739,16 +867,67 @@ namespace TurboHTTP.WebSocket
                 ex);
         }
 
+        /// <summary>
+        /// The child to send on. A child that is closing or closed is returned too: its own SendAsync throws
+        /// <see cref="WebSocketError.ConnectionClosed"/> with its close status. With no child, a session that
+        /// was open (dropped, reconnecting or closed since) fails with ConnectionClosed and the last close
+        /// status; only a client that never connected in this session is a usage error (#1113).
+        /// </summary>
         private IWebSocketClient RequireOpenClient()
         {
             var client = Volatile.Read(ref _client);
-            if (client == null || client.State != WebSocketState.Open)
+            if (client != null)
             {
-                throw new InvalidOperationException(
-                    "Client must be in Open state to send. Current state: " + State + ".");
+                var state = client.State;
+                if (state == WebSocketState.Open || state == WebSocketState.Closing || state == WebSocketState.Closed)
+                    return client;
             }
 
-            return client;
+            if (Volatile.Read(ref _reconnectLoopActive) != 0 || Volatile.Read(ref _sessionOpened) != 0)
+            {
+                var last = Volatile.Read(ref _lastDisconnect);
+                throw new WebSocketException(
+                    WebSocketError.ConnectionClosed,
+                    Volatile.Read(ref _reconnectLoopActive) != 0
+                        ? "WebSocket connection is closed; a reconnect is in progress."
+                        : "WebSocket connection is closed.",
+                    null,
+                    last?.CloseCode,
+                    last?.CloseReason);
+            }
+
+            throw new InvalidOperationException(
+                "Client must be in Open state to send. Current state: " + State + ".");
+        }
+
+        private static void CancelQuietly(CancellationTokenSource cts)
+        {
+            if (cts == null)
+                return;
+
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already disposed by Dispose: its pump was canceled then.
+            }
+        }
+
+        private static async Task ObserveQuietlyAsync(Task task)
+        {
+            if (task == null)
+                return;
+
+            try
+            {
+                await task.ConfigureAwait(false);
+            }
+            catch
+            {
+                // Pump and loop faults are surfaced through OnError/OnClosed.
+            }
         }
 
         private async Task StopReceivePumpAsync()
@@ -836,6 +1015,9 @@ namespace TurboHTTP.WebSocket
             if (Interlocked.CompareExchange(ref _closedEventRaised, 1, 0) != 0)
                 return;
 
+            Volatile.Write(
+                ref _lastDisconnect,
+                new WebSocketException(WebSocketError.ConnectionClosed, "WebSocket connection is closed.", null, code, reason));
             WebSocketCallbacks.Invoke(OnClosed, code, reason ?? string.Empty, "[TurboHTTP] A WebSocket OnClosed handler threw.");
         }
 

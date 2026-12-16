@@ -59,19 +59,28 @@ namespace TurboHTTP.WebSocket
         /// <summary> Gets a snapshot of the current connection health. </summary>
         WebSocketHealthSnapshot Health { get; }
 
-        /// <summary> Connects to the specified URI with default options. </summary>
+        /// <summary>
+        /// Connects to the specified URI with the options bound by <see cref="WebSocketClient.Create"/>, or with
+        /// default options for a client constructed directly.
+        /// </summary>
         Task ConnectAsync(Uri uri, CancellationToken ct = default);
 
         /// <summary> Connects to the specified URI with custom options. </summary>
         Task ConnectAsync(Uri uri, WebSocketConnectionOptions options, CancellationToken ct = default);
 
         /// <summary> Sends a text message. </summary>
+        /// <exception cref="System.InvalidOperationException">The client has not connected yet (state None, or Connecting before the first connect completed).</exception>
+        /// <exception cref="WebSocketException">With <see cref="WebSocketError.ConnectionClosed"/> and the close status when the connection is closing, closed, or being replaced by a reconnect.</exception>
         Task SendAsync(string message, CancellationToken ct = default);
 
         /// <summary> Sends a binary message. </summary>
+        /// <exception cref="System.InvalidOperationException">The client has not connected yet (state None, or Connecting before the first connect completed).</exception>
+        /// <exception cref="WebSocketException">With <see cref="WebSocketError.ConnectionClosed"/> and the close status when the connection is closing, closed, or being replaced by a reconnect.</exception>
         Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct = default);
 
         /// <summary> Sends a binary message. </summary>
+        /// <exception cref="System.InvalidOperationException">The client has not connected yet (state None, or Connecting before the first connect completed).</exception>
+        /// <exception cref="WebSocketException">With <see cref="WebSocketError.ConnectionClosed"/> and the close status when the connection is closing, closed, or being replaced by a reconnect.</exception>
         Task SendAsync(byte[] data, CancellationToken ct = default);
 
         /// <summary> Receives the next message asynchronously. Throws if the connection closes. </summary>
