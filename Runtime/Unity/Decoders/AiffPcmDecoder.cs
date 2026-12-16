@@ -7,7 +7,9 @@ using System.Threading.Tasks;
 namespace TurboHTTP.Unity.Decoders
 {
     /// <summary>
-    /// Managed AIFF PCM decoder.
+    /// Managed AIFF PCM decoder. Plain AIFF and AIFF-C with compression type <c>NONE</c>
+    /// (big-endian PCM) or <c>sowt</c> (little-endian PCM) are decoded; every other AIFF-C
+    /// compression type is rejected so the caller falls back to Unity's decoder.
     /// </summary>
     public sealed class AiffPcmDecoder : IAudioDecoder
     {
@@ -55,13 +57,12 @@ namespace TurboHTTP.Unity.Decoders
             if (!MatchAscii(aiff, 0, "FORM"))
                 throw new InvalidOperationException("AIFF header is invalid (FORM missing).");
 
-            var formType = ReadAscii(aiff, 8, 4);
-            if (!string.Equals(formType, "AIFF", StringComparison.Ordinal) &&
-                !string.Equals(formType, "AIFC", StringComparison.Ordinal))
-            {
+            var isAifc = MatchAscii(aiff, 8, "AIFC");
+            if (!isAifc && !MatchAscii(aiff, 8, "AIFF"))
                 throw new InvalidOperationException("AIFF FORM type is unsupported.");
-            }
 
+            // Plain AIFF and AIFF-C 'NONE' are big-endian; AIFF-C 'sowt' is little-endian.
+            bool littleEndian = false;
             int channels = 0;
             int sampleRate = 0;
             int sampleSize = 0;
@@ -81,22 +82,41 @@ namespace TurboHTTP.Unity.Decoders
                     throw new InvalidOperationException("AIFF chunk size is invalid.");
 
                 var chunkDataOffset = offset + 8;
-                if (chunkDataOffset + chunkSize > aiff.Length)
+                // long: a chunk size near int.MaxValue must not wrap past the bound.
+                if ((long)chunkDataOffset + chunkSize > aiff.Length)
                     throw new InvalidOperationException("AIFF chunk extends beyond payload length.");
 
                 if (chunkId == "COMM")
                 {
-                    if (chunkSize < 18)
+                    // AIFF-C extends COMM with compressionType (OSType) at offset 18.
+                    if (chunkSize < (isAifc ? 22 : 18))
                         throw new InvalidOperationException("AIFF COMM chunk is too small.");
 
                     channels = ReadInt16BigEndian(aiff, chunkDataOffset + 0);
                     sampleFrames = ReadInt32BigEndian(aiff, chunkDataOffset + 2);
                     sampleSize = ReadInt16BigEndian(aiff, chunkDataOffset + 6);
-                    sampleRate = (int)Math.Round(ReadExtended80(aiff.Slice(chunkDataOffset + 8, 10)));
+                    sampleRate = ToSampleRate(ReadExtended80(aiff.Slice(chunkDataOffset + 8, 10)));
 
                     if (channels <= 0 || sampleFrames < 0 || sampleSize <= 0 || sampleRate <= 0)
                     {
                         throw new InvalidOperationException("AIFF COMM values are invalid.");
+                    }
+
+                    if (isAifc)
+                    {
+                        if (MatchAscii(aiff, chunkDataOffset + 18, "NONE"))
+                        {
+                            littleEndian = false;
+                        }
+                        else if (MatchAscii(aiff, chunkDataOffset + 18, "sowt"))
+                        {
+                            littleEndian = true;
+                        }
+                        else
+                        {
+                            throw new InvalidOperationException(
+                                "AIFF-C compression type is unsupported (only 'NONE' and 'sowt' are decoded).");
+                        }
                     }
                 }
                 else if (chunkId == "SSND")
@@ -109,14 +129,13 @@ namespace TurboHTTP.Unity.Decoders
                     if (dataOffset < 0 || blockSize < 0)
                         throw new InvalidOperationException("AIFF SSND offset/block size is invalid.");
 
-                    soundDataOffset = chunkDataOffset + 8 + dataOffset;
-                    soundDataLength = chunkSize - 8 - dataOffset;
-
-                    if (soundDataOffset < 0 || soundDataOffset > aiff.Length || soundDataLength < 0)
+                    // The sound data starts dataOffset bytes into the chunk's sample area and must stay
+                    // inside the chunk, which the check above already bounded by the payload length.
+                    if (dataOffset > chunkSize - 8)
                         throw new InvalidOperationException("AIFF SSND payload is invalid.");
 
-                    if (soundDataOffset + soundDataLength > aiff.Length)
-                        throw new InvalidOperationException("AIFF SSND data extends beyond payload length.");
+                    soundDataOffset = chunkDataOffset + 8 + dataOffset;
+                    soundDataLength = chunkSize - 8 - dataOffset;
                 }
 
                 offset = chunkDataOffset + chunkSize;
@@ -149,14 +168,14 @@ namespace TurboHTTP.Unity.Decoders
                 if ((i & 0x1FFF) == 0)
                     cancellationToken.ThrowIfCancellationRequested();
 
-                samples[i] = ReadPcmSampleBigEndian(aiff, sampleOffset, sampleSize);
+                samples[i] = ReadPcmSample(aiff, sampleOffset, sampleSize, littleEndian);
                 sampleOffset += bytesPerSample;
             }
 
             return new DecodedAudio(channels, sampleRate, samples);
         }
 
-        private static float ReadPcmSampleBigEndian(ReadOnlySpan<byte> bytes, int offset, int bits)
+        private static float ReadPcmSample(ReadOnlySpan<byte> bytes, int offset, int bits, bool littleEndian)
         {
             switch (bits)
             {
@@ -164,13 +183,15 @@ namespace TurboHTTP.Unity.Decoders
                     return sbyteToFloat(unchecked((sbyte)bytes[offset]));
 
                 case 16:
-                    return ReadInt16BigEndian(bytes, offset) / 32768f;
+                    return (littleEndian
+                        ? (short)(bytes[offset] | (bytes[offset + 1] << 8))
+                        : ReadInt16BigEndian(bytes, offset)) / 32768f;
 
                 case 24:
                     {
-                        var value = (bytes[offset] << 16)
-                              | (bytes[offset + 1] << 8)
-                              | bytes[offset + 2];
+                        var value = littleEndian
+                            ? bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16)
+                            : (bytes[offset] << 16) | (bytes[offset + 1] << 8) | bytes[offset + 2];
 
                         if ((value & 0x800000) != 0)
                             value |= unchecked((int)0xFF000000);
@@ -179,11 +200,24 @@ namespace TurboHTTP.Unity.Decoders
                     }
 
                 case 32:
-                    return ReadInt32BigEndian(bytes, offset) / 2147483648f;
+                    return (littleEndian
+                        ? bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16) | (bytes[offset + 3] << 24)
+                        : ReadInt32BigEndian(bytes, offset)) / 2147483648f;
 
                 default:
                     throw new InvalidOperationException("Unsupported AIFF sample size.");
             }
+        }
+
+        private static int ToSampleRate(double rate)
+        {
+            // The 80-bit extended value is peer-controlled: reject NaN, infinity and anything an int
+            // cannot hold before the cast, whose result is otherwise unspecified.
+            var rounded = Math.Round(rate);
+            if (double.IsNaN(rounded) || rounded < 1d || rounded > int.MaxValue)
+                throw new InvalidOperationException("AIFF COMM sample rate is invalid.");
+
+            return (int)rounded;
         }
 
         private static float sbyteToFloat(sbyte value)

@@ -71,7 +71,8 @@ namespace TurboHTTP.Unity.Decoders
                     throw new InvalidOperationException("WAV chunk size is invalid.");
 
                 var chunkDataOffset = offset + 8;
-                if (chunkDataOffset + chunkSize > wav.Length)
+                // long: a chunk size near int.MaxValue must not wrap past the bound.
+                if ((long)chunkDataOffset + chunkSize > wav.Length)
                     throw new InvalidOperationException("WAV chunk extends beyond payload length.");
 
                 if (chunkId == "fmt ")
@@ -109,6 +110,8 @@ namespace TurboHTTP.Unity.Decoders
                 throw new InvalidOperationException("WAV bitsPerSample is unsupported.");
             if (audioFormat != 1 && audioFormat != 3)
                 throw new InvalidOperationException("WAV audio format is unsupported (only PCM/IEEE float). ");
+            if (audioFormat == 3 && bitsPerSample != 32)
+                throw new InvalidOperationException("IEEE float WAV currently supports only 32-bit samples.");
 
             var bytesPerSample = bitsPerSample / 8;
             if (bytesPerSample <= 0)
