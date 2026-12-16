@@ -183,8 +183,9 @@ namespace TurboHTTP.Transport.Connection
         /// <summary>
         /// Connects to <paramref name="resolved"/>. When <paramref name="host"/> is an IPv4 literal and
         /// that connect fails because the host has no IPv4 route, discovers the NAT64 prefixes and
-        /// connects to the synthesized IPv6 addresses instead (all prefixes, in discovery order).
-        /// Without a prefix the original failure is rethrown unchanged.
+        /// connects to the synthesized IPv6 addresses instead (every prefix that may carry the literal,
+        /// in discovery order; see <see cref="IsSynthesisAllowed(Nat64Prefix, IPAddress)"/>). Without such a prefix the
+        /// original failure is rethrown unchanged.
         /// </summary>
         internal static async Task<Socket> ConnectWithLiteralFallbackAsync(
             string host,
@@ -204,16 +205,82 @@ namespace TurboHTTP.Transport.Connection
             }
             catch (SocketException ex) when (IsNoIpv4RouteError(ex.SocketErrorCode) && !ct.IsCancellationRequested)
             {
-                var prefixes = await DiscoverPrefixesAsync(resolve, ct).ConfigureAwait(false);
-                if (prefixes.Count == 0)
+                // Link-local, multicast and broadcast literals are never synthesized under any prefix,
+                // so the ipv4only.arpa query is skipped for them.
+                var literalBytes = literal.GetAddressBytes();
+                if (IsNeverSynthesized(literalBytes))
                     throw;
 
-                var synthesized = new IPAddress[prefixes.Count];
+                var prefixes = await DiscoverPrefixesAsync(resolve, ct).ConfigureAwait(false);
+                var synthesized = new List<IPAddress>(prefixes.Count);
                 for (int i = 0; i < prefixes.Count; i++)
-                    synthesized[i] = Synthesize(prefixes[i], literal);
+                {
+                    if (IsSynthesisAllowedCore(prefixes[i], literalBytes))
+                        synthesized.Add(Synthesize(prefixes[i], literal));
+                }
 
-                return await connect(synthesized).ConfigureAwait(false);
+                if (synthesized.Count == 0)
+                    throw;
+
+                return await connect(synthesized.ToArray()).ConfigureAwait(false);
             }
+        }
+
+        /// <summary>
+        /// True when <paramref name="ipv4"/> may be represented under <paramref name="prefix"/>.
+        /// Link-local (169.254/16), multicast (224/4) and the limited broadcast address never are:
+        /// they are scoped to the local IPv4 link, which a translator cannot reach. Under the
+        /// Well-Known Prefix 64:ff9b::/96 every non-global address is also refused (RFC 6052
+        /// section 3.1: translators MUST drop such packets): 0/8, 10/8, 100.64/10, 127/8, 172.16/12
+        /// and 192.168/16. A Network-Specific Prefix may carry those private ranges.
+        /// </summary>
+        internal static bool IsSynthesisAllowed(Nat64Prefix prefix, IPAddress ipv4)
+        {
+            if (ipv4 == null) throw new ArgumentNullException(nameof(ipv4));
+            if (ipv4.AddressFamily != AddressFamily.InterNetwork)
+                throw new ArgumentException("An IPv4 address is required.", nameof(ipv4));
+            return IsSynthesisAllowedCore(prefix, ipv4.GetAddressBytes());
+        }
+
+        private static bool IsSynthesisAllowedCore(Nat64Prefix prefix, byte[] v4)
+        {
+            if (IsNeverSynthesized(v4))
+                return false;
+            return !IsWellKnownPrefix(prefix) || !IsNonGlobal(v4);
+        }
+
+        // 169.254.0.0/16 link-local (RFC 3927), 224.0.0.0/4 multicast (RFC 5771),
+        // 255.255.255.255 limited broadcast (RFC 919).
+        private static bool IsNeverSynthesized(byte[] v4) =>
+            (v4[0] == 169 && v4[1] == 254)
+            || (v4[0] & 0xF0) == 224
+            || (v4[0] == 255 && v4[1] == 255 && v4[2] == 255 && v4[3] == 255);
+
+        // Non-global ranges the Well-Known Prefix must not carry (RFC 6052 section 3.1, RFC 6890).
+        private static bool IsNonGlobal(byte[] v4) =>
+            v4[0] == 0                                   // 0.0.0.0/8 "this network"
+            || v4[0] == 10                               // 10.0.0.0/8 (RFC 1918)
+            || (v4[0] == 100 && (v4[1] & 0xC0) == 64)    // 100.64.0.0/10 shared address space (RFC 6598)
+            || v4[0] == 127                              // 127.0.0.0/8 loopback
+            || (v4[0] == 172 && (v4[1] & 0xF0) == 16)    // 172.16.0.0/12 (RFC 1918)
+            || (v4[0] == 192 && v4[1] == 168)            // 192.168.0.0/16 (RFC 1918)
+            || IsNeverSynthesized(v4);
+
+        // 64:ff9b::/96 (RFC 6052 section 2.1). 64:ff9b:1::/48 (RFC 8215) is a Network-Specific Prefix.
+        private static bool IsWellKnownPrefix(Nat64Prefix prefix)
+        {
+            var bytes = prefix.PrefixBytes;
+            if (prefix.Length != 96 || bytes == null || bytes.Length != 16)
+                return false;
+            if (bytes[0] != 0x00 || bytes[1] != 0x64 || bytes[2] != 0xFF || bytes[3] != 0x9B)
+                return false;
+            for (int i = 4; i < 12; i++)
+            {
+                if (bytes[i] != 0)
+                    return false;
+            }
+
+            return true;
         }
 
         /// <summary>True when <paramref name="host"/> is an IPv4 address literal.</summary>
