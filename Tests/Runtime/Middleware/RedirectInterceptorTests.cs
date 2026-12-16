@@ -813,8 +813,13 @@ namespace TurboHTTP.Tests.Middleware
                 var ex = AssertAsync.ThrowsAsync<UHttpException>(async () =>
                     await pipeline.ExecuteAsync(request, new RequestContext(request)));
 
+                // The second hop runs with the remaining budget as its request timeout, so the transport's
+                // deadline ends it, as the real transport's would (MockTransport enforces request.Timeout,
+                // #1074); the interceptor's own budget check reports it when a hop overruns undetected.
                 Assert.AreEqual(UHttpErrorType.Timeout, ex.HttpError.Type);
-                StringAssert.Contains("Redirect chain exceeded total timeout budget", ex.Message);
+                Assert.That(
+                    ex.HttpError.Message,
+                    Does.Contain("Request timed out").Or.Contain("Redirect chain exceeded total timeout budget"));
                 Assert.AreEqual(2, transport.RequestCount);
             });
         }
