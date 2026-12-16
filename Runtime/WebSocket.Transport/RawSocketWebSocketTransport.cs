@@ -93,7 +93,8 @@ namespace TurboHTTP.WebSocket.Transport
                 : uri.Port;
 
             var proxySettings = options.ProxySettings ?? WebSocketProxySettings.None;
-            bool useProxy = proxySettings.IsConfigured && !proxySettings.ShouldBypass(lookupHost);
+            // #1157: the bypass rules are Core's (ProxyBypassMatcher), matched with the target port.
+            bool useProxy = proxySettings.IsConfigured && !proxySettings.ShouldBypass(lookupHost, port);
 
             string connectHost = useProxy ? GetProxyLookupHost(proxySettings.ProxyUri) : lookupHost;
             int connectPort = useProxy
