@@ -29,7 +29,7 @@ namespace TurboHTTP.Tests.Pipeline
         }
 
         [Test]
-        public void SendBufferedAsync_BodyAboveConfiguredCap_FailsWithNetworkError()
+        public void SendBufferedAsync_BodyAboveConfiguredCap_FailsWithLimitExceeded()
         {
             AssertAsync.Run(async () =>
             {
@@ -46,7 +46,7 @@ namespace TurboHTTP.Tests.Pipeline
                 {
                     using var response = await client.Get("https://example.test/large").SendBufferedAsync();
                 });
-                Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+                Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type);
                 StringAssert.Contains("exceeds maximum size", ex.HttpError.Message);
             });
         }

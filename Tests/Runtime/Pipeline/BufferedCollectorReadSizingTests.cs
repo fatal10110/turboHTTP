@@ -143,12 +143,12 @@ namespace TurboHTTP.Tests.Pipeline
             });
         }
 
-        // Over the cap: the same NetworkError as before, a declared length above the cap sizes nothing, and
+        // Over the cap: the non-retryable LimitExceeded error (#540), a declared length above the cap sizes nothing, and
         // an under-declared body is still stopped by the byte count.
         [TestCase(ThirtyTwoKiB, ThirtyTwoKiB, 20000)]
         [TestCase(1000, 40000, 20000)]
         [TestCase(ThirtyTwoKiB, ThirtyTwoKiB, ThirtyTwoKiB - 1)]
-        public void AboveCap_FailsWithNetworkError(int declared, int actual, long cap)
+        public void AboveCap_FailsWithLimitExceeded(int declared, int actual, long cap)
         {
             AssertAsync.Run(async () =>
             {
@@ -160,7 +160,7 @@ namespace TurboHTTP.Tests.Pipeline
                     using var response = await StartCollect(source, cap);
                 });
 
-                Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+                Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type);
                 StringAssert.Contains("exceeds maximum size", ex.HttpError.Message);
                 Assert.LessOrEqual(source.Reads[0], SegmentedBuffer.DefaultSegmentSize, "no pre-sizing past the cap: " + Describe(source));
                 Assert.IsTrue(source.Disposed);

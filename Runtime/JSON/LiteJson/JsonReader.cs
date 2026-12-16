@@ -15,12 +15,25 @@ namespace TurboHTTP.JSON.Lite
     /// in each part (section 6); string contents below U+0020 must be escaped and <c>\uXXXX</c>
     /// takes exactly four hex digits (section 7). One leading byte-order mark (U+FEFF) is ignored
     /// (section 8.1). Integers are returned as <see cref="long"/>, or <see cref="ulong"/> above
-    /// <see cref="long.MaxValue"/>, so 64-bit values are exact; fractions and exponents become
-    /// <see cref="double"/>.
+    /// <see cref="long.MaxValue"/>, so 64-bit values are exact; integers outside the 64-bit range,
+    /// fractions and exponents become <see cref="double"/> (section 6 lets implementations limit
+    /// range and precision; IEEE 754 binary64 is the interoperable choice, so integers above
+    /// 2^53 lose precision exactly as they would in other JSON implementations).
+    /// <para>A number whose magnitude exceeds <see cref="double.MaxValue"/> (for example <c>1e400</c>
+    /// or an integer of more than 309 digits) is rejected with a <see cref="JsonParseException"/>
+    /// that names its position, its length and at most a 32-character prefix: JSON cannot represent
+    /// infinity, so the value could neither round-trip nor be told apart from a real number, and the
+    /// outcome is the same on every runtime (Mono's <c>double.TryParse</c> fails on overflow where
+    /// .NET Core returns infinity). Values below the smallest subnormal round to zero.</para>
+    /// <para>Number error messages never embed more than 32 characters of the token, so a hostile
+    /// document cannot inflate exception messages or logs.</para>
     /// </remarks>
     public sealed class JsonReader
     {
         private const int MaxDepth = 64;
+
+        // Upper bound on the characters of a number token quoted in an error message (#1041).
+        private const int MaxQuotedNumberChars = 32;
 
         private readonly string _json;
         private readonly StringBuilder _stringBuffer;
@@ -367,13 +380,26 @@ namespace TurboHTTP.JSON.Lite
                     ulong.TryParse(numStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong ul))
                     return ul;
 
-                throw new JsonParseException($"Integer out of range '{numStr}'");
+                // Outside the 64-bit range: fall through to double like other JSON implementations (#1040).
             }
 
-            if (double.TryParse(numStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double result))
+            // The grammar above already validated the token, so a failed parse (Mono, IL2CPP) or an
+            // infinite result (.NET Core 3.0+) both mean the magnitude exceeds double.MaxValue.
+            if (double.TryParse(numStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double result) &&
+                !double.IsInfinity(result))
                 return result;
 
-            throw new JsonParseException($"Invalid number '{numStr}'");
+            throw NumberOutOfRange(start, numStr.Length);
+        }
+
+        private JsonParseException NumberOutOfRange(int start, int length)
+        {
+            // Bounded quote (#1041): position, length and at most MaxQuotedNumberChars of the token.
+            string quoted = length <= MaxQuotedNumberChars
+                ? _json.Substring(start, length)
+                : _json.Substring(start, MaxQuotedNumberChars) + "...";
+            return new JsonParseException(
+                $"Number out of double range at position {start} (length {length}): '{quoted}'");
         }
 
         private bool ReadBoolean()
