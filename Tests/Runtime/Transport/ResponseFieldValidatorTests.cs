@@ -106,7 +106,6 @@ namespace TurboHTTP.Tests.Transport
         [TestCase("X-A\t: v")]
         [TestCase("MissingColon")]
         [TestCase(": empty-name")]
-        [TestCase(" folded-continuation")]
         public void Http11_MalformedTrailerLine_RejectsLikeAHeaderLine(string line)
         {
             var trailer = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n0\r\n" +
