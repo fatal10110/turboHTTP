@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -61,18 +62,84 @@ namespace TurboHTTP.Transport.Proxy
 
         /// <summary>
         /// The pool key of a CONNECT tunnel: the proxy connection and the tunneled origin, so a tunnel
-        /// is reused only for the target it was established to.
+        /// is reused only for the target it was established to. <paramref name="proxyKeyHost"/> is
+        /// <see cref="BuildTunnelProxyKeyHost"/>, so a tunnel is reused only with the proxy credentials
+        /// it was authenticated with (#835): <c>tunnel|[cred@]proxyHost:proxyPort:|targetHost:targetPort:s</c>.
         /// </summary>
         internal static string BuildConnectTunnelPoolKey(
-            string proxyHost,
+            string proxyKeyHost,
             int proxyPort,
             string targetHost,
             int targetPort)
         {
             return "tunnel|" +
-                TcpConnectionPool.BuildConnectionKey(proxyHost, proxyPort, false) +
+                TcpConnectionPool.BuildConnectionKey(proxyKeyHost, proxyPort, false) +
                 "|" +
                 TcpConnectionPool.BuildConnectionKey(targetHost, targetPort, true);
+        }
+
+        /// <summary>
+        /// The proxy host of both CONNECT tunnel keys, the tunnel pool key
+        /// (<see cref="BuildConnectTunnelPoolKey"/>) and the tunneled HTTP/2 key of
+        /// <see cref="TurboHTTP.Transport.Http2.Http2ConnectionManager"/> (#835): <paramref name="proxyHost"/> without
+        /// <see cref="ProxySettings.Credentials"/>, else <c>c&lt;32 hex&gt;@proxyHost</c>, where the hex is a
+        /// truncated HMAC-SHA256 of the user name, password and domain under a per-process random key.
+        /// Equal credentials (also a <see cref="ProxySettings.Clone"/>) give the same key; different or no
+        /// credentials never share a tunnel. Never contains the user name or the password.
+        /// </summary>
+        internal static string BuildTunnelProxyKeyHost(string proxyHost, ProxySettings proxy)
+        {
+            var credentials = proxy?.Credentials;
+            if (credentials == null)
+                return proxyHost;
+
+            return BuildCredentialDiscriminator(
+                    credentials.UserName ?? string.Empty,
+                    credentials.Password ?? string.Empty,
+                    credentials.Domain ?? string.Empty) +
+                "@" +
+                proxyHost;
+        }
+
+        private static string BuildCredentialDiscriminator(string userName, string password, string domain)
+        {
+            // Length-prefixed fields: no two credential triples encode to the same input.
+            var input = userName.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + ":" + userName +
+                password.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + ":" + password +
+                domain.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + ":" + domain;
+            byte[] mac;
+            using (var hmac = new HMACSHA256(CredentialKeySecret.Value))
+                mac = hmac.ComputeHash(Encoding.UTF8.GetBytes(input));
+
+            const string hex = "0123456789abcdef";
+            var chars = new char[33];
+            chars[0] = 'c';
+            for (int i = 0; i < 16; i++)
+            {
+                chars[1 + i * 2] = hex[mac[i] >> 4];
+                chars[2 + i * 2] = hex[mac[i] & 0xF];
+            }
+
+            return new string(chars);
+        }
+
+        /// <summary>
+        /// The per-process HMAC key of the credential discriminator: stable for the process, so equal
+        /// credentials share a tunnel, and secret, so a key that reached diagnostics cannot be
+        /// brute-forced back to a password. A holder type, so it is created on the first credentialed
+        /// tunnel only (never for a proxy without credentials) and never read before it is complete.
+        /// </summary>
+        private static class CredentialKeySecret
+        {
+            internal static readonly byte[] Value = Create();
+
+            private static byte[] Create()
+            {
+                var secret = new byte[32];
+                using (var rng = RandomNumberGenerator.Create())
+                    rng.GetBytes(secret);
+                return secret;
+            }
         }
 
         /// <summary>
@@ -101,6 +168,24 @@ namespace TurboHTTP.Transport.Proxy
                 .CopyWithSharedContent()
                 .WithHeaders(headers)
                 .WithMetadata(metadata);
+        }
+
+        /// <summary>
+        /// <paramref name="request"/> for a direct connection (no proxy, bypass list or NO_PROXY): a
+        /// caller-supplied <c>Proxy-Authorization</c> is for the next-hop proxy only (RFC 9110 section
+        /// 11.7.2) and there is none, so the copy goes without it (#833). The request itself when it has
+        /// none (no allocation on the common path); the user's request is never modified.
+        /// </summary>
+        internal static UHttpRequest PrepareDirectRequest(UHttpRequest request)
+        {
+            if (!request.Headers.Contains("Proxy-Authorization"))
+                return request;
+
+            var headers = request.Headers.Clone();
+            headers.Remove("Proxy-Authorization");
+            return request
+                .CopyWithSharedContent()
+                .WithHeaders(headers);
         }
 
         /// <summary>

@@ -703,6 +703,12 @@ namespace TurboHTTP.Transport.Http2
             _nonHttp2Origins.Clear();
         }
 
+        /// <summary>
+        /// The key of a tunneled HTTP/2 connection: <c>originHost:originPort|via|[cred@]proxyHost:proxyPort</c>.
+        /// The transport passes the proxy host of every tunnel overload as
+        /// <see cref="TurboHTTP.Transport.Proxy.ProxyConnector.BuildTunnelProxyKeyHost"/>, so the key carries the proxy
+        /// credential discriminator and a tunnel is never shared across proxy credentials (#835).
+        /// </summary>
         private static string BuildTunnelKey(
             string originHost,
             int originPort,

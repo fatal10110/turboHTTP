@@ -516,6 +516,10 @@ namespace TurboHTTP.Transport
                     return;
                 }
 
+                // Direct: no proxy hop, so a caller Proxy-Authorization never goes out, over HTTP/1.1
+                // and HTTP/2 alike (RFC 9110 section 11.7.2, #833).
+                request = ProxyConnector.PrepareDirectRequest(request);
+
                 // extraDial: this request dials the one extra connection of a saturated origin
                 // (MaxConnectionsPerOrigin > 1, #238). coldDial: this request dials the first connection of
                 // a cold origin and the others await it (#736). Both are released as soon as the dial
@@ -599,7 +603,7 @@ namespace TurboHTTP.Transport
                                 holdPermitUntilPublished: true,
                                 host,
                                 port,
-                                proxyHost: null,
+                                proxyKeyHost: null,
                                 proxyPort: 0,
                                 Take(ref extraDial),
                                 Take(ref coldDial),
@@ -850,7 +854,11 @@ namespace TurboHTTP.Transport
                 return;
             }
 
-            var tunnelPoolKey = ProxyConnector.BuildConnectTunnelPoolKey(proxyHost, proxyPort, host, port);
+            // Both tunnel keys (pool and HTTP/2) carry the credential discriminator, so a tunnel is
+            // reused only with the proxy credentials it was authenticated with (#835). proxyHost stays
+            // the dial target; tunnelKeyHost is only ever a key.
+            var tunnelKeyHost = ProxyConnector.BuildTunnelProxyKeyHost(proxyHost, proxy);
+            var tunnelPoolKey = ProxyConnector.BuildConnectTunnelPoolKey(tunnelKeyHost, proxyPort, host, port);
             // extraDial: this request opens the one extra tunnel of a saturated tunneled origin (#238).
             // coldDial: this request establishes the first tunnel of a cold tunnel key and the others
             // await it (#1180, as #736 on the direct path). Both are released as soon as the tunnel
@@ -864,7 +872,7 @@ namespace TurboHTTP.Transport
                 while (true)
                 {
                     // HTTP/2 fast path, checked again after awaiting another request's tunnel.
-                    var existingH2 = _h2Manager.GetIfExists(host, port, proxyHost, proxyPort, out extraDial);
+                    var existingH2 = _h2Manager.GetIfExists(host, port, tunnelKeyHost, proxyPort, out extraDial);
                     if (existingH2 != null)
                     {
                         context.RecordEvent("TransportProxyH2Reuse");
@@ -885,7 +893,7 @@ namespace TurboHTTP.Transport
                     if (!_proxyConnector.Http2ThroughConnectTunnels || extraDial != null || dialOwn)
                         break;
 
-                    var pendingDial = _h2Manager.ClaimOrJoinColdDial(host, port, proxyHost, proxyPort, out coldDial);
+                    var pendingDial = _h2Manager.ClaimOrJoinColdDial(host, port, tunnelKeyHost, proxyPort, out coldDial);
                     if (pendingDial == null)
                         break;
 
@@ -913,7 +921,7 @@ namespace TurboHTTP.Transport
                 catch
                 {
                     dialFallback = _h2HandOff.FallBackAfterFailedDial(
-                        ref extraDial, ref coldDial, host, port, secure: true, context, ct, proxyHost, proxyPort);
+                        ref extraDial, ref coldDial, host, port, secure: true, context, ct, tunnelKeyHost, proxyPort);
                     if (dialFallback == null)
                         throw;
                 }
@@ -935,7 +943,7 @@ namespace TurboHTTP.Transport
                             holdPermitUntilPublished: false,
                             host,
                             port,
-                            proxyHost,
+                            tunnelKeyHost,
                             proxyPort,
                             Take(ref extraDial),
                             Take(ref coldDial),
@@ -983,13 +991,15 @@ namespace TurboHTTP.Transport
         /// which negotiated h2: the one hand-off of a direct dial and a CONNECT tunnel, first attempt and
         /// stale retry alike (<see cref="Http2HandOff.PublishAsync"/>, #826). Owns
         /// <paramref name="lease"/> and both claims from the call on; the stale retry passes none.
+        /// <paramref name="proxyKeyHost"/> is null for a direct dial, else
+        /// <see cref="ProxyConnector.BuildTunnelProxyKeyHost"/> (a key only, never dialed, #835).
         /// </summary>
         private async Task HandOffToHttp2Async(
             ConnectionLease lease,
             bool holdPermitUntilPublished,
             string host,
             int port,
-            string proxyHost,
+            string proxyKeyHost,
             int proxyPort,
             Http2ConnectionManager.ExtraDialClaim extraDial,
             Http2ConnectionManager.ColdDialClaim coldDial,
@@ -1004,7 +1014,7 @@ namespace TurboHTTP.Transport
                     holdPermitUntilPublished,
                     host,
                     port,
-                    proxyHost,
+                    proxyKeyHost,
                     proxyPort,
                     extraDial,
                     coldDial,
@@ -1158,7 +1168,7 @@ namespace TurboHTTP.Transport
                             holdPermitUntilPublished: !route.ViaProxyConnection,
                             route.Host,
                             route.Port,
-                            route.ProxyHost,
+                            ProxyConnector.BuildTunnelProxyKeyHost(route.ProxyHost, route.Proxy),
                             route.ProxyPort,
                             extraDial: null,
                             coldDial: null,
