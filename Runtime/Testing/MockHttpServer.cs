@@ -320,17 +320,29 @@ namespace TurboHTTP.Testing
             RequestContext context,
             CancellationToken cancellationToken)
         {
+            var maxBytes = MaxRequestBodyBytes;
             var shared = context.GetState<MockCapturedBody>(MockRequestBodyReader.ContextStateKey);
             if (shared != null &&
                 ReferenceEquals(shared.Request, request) &&
-                shared.State == MockBodyCapture.Complete)
+                shared.Bytes != null)
             {
-                return shared;
+                // The transport's capture has its own cap: reuse it within this server's cap, cut it to a
+                // prefix when it is longer, and read again only when it stopped short of this cap.
+                if (shared.Bytes.Length > maxBytes ||
+                    (shared.Bytes.Length == maxBytes && shared.State == MockBodyCapture.Truncated))
+                {
+                    var prefix = new byte[maxBytes];
+                    Buffer.BlockCopy(shared.Bytes, 0, prefix, 0, maxBytes);
+                    return new MockCapturedBody(request, prefix, MockBodyCapture.Truncated);
+                }
+
+                if (shared.State == MockBodyCapture.Complete)
+                    return shared;
             }
 
             return await MockRequestBodyReader.ReadAsync(
                 request,
-                MaxRequestBodyBytes,
+                maxBytes,
                 readOneShot: true,
                 cancellationToken).ConfigureAwait(false);
         }

@@ -338,6 +338,52 @@ namespace TurboHTTP.Tests.Testing
             }, Bound);
         }
 
+        [Test]
+        public void Server_ThroughTransport_BodyOverLimit_AppliesServerCap()
+        {
+            AssertAsync.Run(async () =>
+            {
+                // MockTransport captures up to its own (larger) cap and shares that capture with the server;
+                // the server must still apply MaxRequestBodyBytes to predicates, handlers and history.
+                var server = new MockHttpServer { MaxRequestBodyBytes = 3 };
+                var predicateSeen = new List<string>();
+                var handlerSeen = new List<string>();
+                var truncatedSeen = new List<bool>();
+                server.When(HttpMethod.POST, "/big")
+                    .WithBody(bytes =>
+                    {
+                        predicateSeen.Add(Encoding.UTF8.GetString(bytes));
+                        return true;
+                    })
+                    .Respond(ctx =>
+                    {
+                        handlerSeen.Add(Encoding.UTF8.GetString(ctx.Body.Span));
+                        truncatedSeen.Add(ctx.IsBodyTruncated);
+                        return new ValueTask<MockResponse>(new MockResponse());
+                    });
+                var transport = server.CreateTransport();
+                var uri = new Uri("https://example.test/big");
+
+                using var seekable = new MemoryStream(Encoding.UTF8.GetBytes("abcdef"));
+                using var streamRequest = new UHttpRequest(HttpMethod.POST, uri)
+                    .WithStreamBody(seekable, seekable.Length, leaveOpen: true);
+                using var factoryRequest = new UHttpRequest(HttpMethod.POST, uri)
+                    .WithBodyFactory(_ => new ValueTask<Stream>(
+                        new MemoryStream(Encoding.UTF8.GetBytes("abcdef"), writable: false)));
+
+                await DispatchAsync(transport, streamRequest);
+                await DispatchAsync(transport, factoryRequest);
+
+                CollectionAssert.AreEqual(new[] { "abc", "abc" }, predicateSeen);
+                CollectionAssert.AreEqual(new[] { "abc", "abc" }, handlerSeen);
+                CollectionAssert.AreEqual(new[] { true, true }, truncatedSeen);
+                var history = server.GetHistory();
+                Assert.AreEqual(2, history.Count);
+                Assert.AreEqual("abc", Encoding.UTF8.GetString(history[0].RequestBody));
+                Assert.AreEqual("abc", Encoding.UTF8.GetString(history[1].RequestBody));
+            }, Bound);
+        }
+
         // ---- #1070: route publication ----
 
         [Test]
