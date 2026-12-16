@@ -13,7 +13,10 @@ namespace TurboHTTP.Transport.Http2
     {
         Accepted,
         BufferFull,
-        Aborted
+        Aborted,
+        // More than Http2ResponseBodySource.MaxUnconsumedTinyDataFrames tiny DATA frames arrived since
+        // the reader last took a chunk: the stream is reset with ENHANCE_YOUR_CALM (RFC 9113 Section 10.5).
+        TooManySmallFrames
     }
 
     internal struct Http2ResponseBodyChunk
@@ -31,6 +34,24 @@ namespace TurboHTTP.Transport.Http2
         private const int TerminalStateAborted = 3;
         private const int TerminalStateDetached = 4;
 
+        // Small-frame bounds (RFC 9113 Section 10.5, #723). The flow-control window and _bufferCapacity count
+        // payload bytes, not objects: without coalescing, a peer sending 1-byte DATA frames to a slow reader
+        // pins one pooled array and one queue slot per byte. A DATA payload shorter than
+        // SmallDataFrameBytes that arrives while the reader still has an earlier chunk queued is copied
+        // into a staged CoalescedChunkBytes buffer instead (later payloads that fit are appended), which
+        // joins the queue when a payload no longer fits or when the stream ends. Every queued chunk is then
+        // a payload of at least SmallDataFrameBytes, a staged chunk holding more than
+        // CoalescedChunkBytes - SmallDataFrameBytes bytes or followed by such a payload, or one of at most
+        // two small chunks published while the queue was empty: at most 2 pooled arrays and queue slots
+        // per SmallDataFrameBytes of buffered payload, plus 3.
+        internal const int SmallDataFrameBytes = 1024;
+        internal const int CoalescedChunkBytes = 4096;
+        // A DATA payload shorter than this (the smallest ArrayPool bucket) is a tiny frame. More than
+        // MaxUnconsumedTinyDataFrames of them since the reader last took a chunk resets the stream with
+        // ENHANCE_YOUR_CALM: a reader that keeps consuming never reaches it.
+        internal const int TinyDataFrameBytes = 16;
+        internal const int MaxUnconsumedTinyDataFrames = 1024;
+
         private readonly Http2Connection _connection;
         private readonly Http2Stream _stream;
         private readonly SingleReaderChannel<Http2ResponseBodyChunk> _queue;
@@ -43,6 +64,18 @@ namespace TurboHTTP.Transport.Http2
 
         private Http2ResponseBodyChunk _currentChunk;
         private int _currentChunkOffset;
+        // Coalescing (#723). _stagedChunk is the open small-payload chunk not yet in _queue; it is newer
+        // than every queued chunk. Guarded by _stagedChunkGate, which also orders the producer's
+        // stage-or-publish decision against the reader's "queue empty, take the staged chunk" check.
+        private readonly object _stagedChunkGate = new object();
+        private Http2ResponseBodyChunk _stagedChunk;
+        // Chunks written to _queue and not yet taken by the reader. Incremented by the producer under
+        // _stagedChunkGate before TryWrite, decremented (Interlocked) by whoever takes the chunk. A stale
+        // high value only makes the producer stage, and the reader always checks the staged chunk under
+        // the gate before it waits, so data is never stranded.
+        private int _queuedChunkCount;
+        // Tiny DATA frames since the reader last took a chunk (Interlocked).
+        private int _unconsumedTinyFrames;
         // `_bufferedBytes` tracks payload bytes currently held in pooled chunk buffers.
         // Connection-level accounting separately tracks flow-controlled bytes, including padding.
         private int _bufferedBytes;
@@ -83,6 +116,9 @@ namespace TurboHTTP.Transport.Http2
         public long? Length => _length;
 
         internal int BufferCapacity => _bufferCapacity;
+
+        // Payload bytes held in pooled chunks (queued, staged or being read); tests check the accounting.
+        internal int BufferedBytes => Volatile.Read(ref _bufferedBytes);
 
         internal long LastConsumptionTick => Interlocked.Read(ref _lastConsumptionTick);
 
@@ -145,7 +181,7 @@ namespace TurboHTTP.Transport.Http2
                         ref releasedFlowControlledBytes);
                 }
 
-                while (_queue.TryRead(out var chunk))
+                while (TryTakeNextChunk(out var chunk))
                 {
                     AppendDetachedChunk(
                         chunk,
@@ -225,8 +261,13 @@ namespace TurboHTTP.Transport.Http2
                 Http2ResponseBodyChunk nextChunk;
                 try
                 {
-                    if (!_queue.TryRead(out nextChunk))
+                    // The staged chunk is checked under _stagedChunkGate before waiting: once this finds
+                    // nothing, the producer publishes the next payload instead of staging it.
+                    if (!TryTakeNextChunk(out nextChunk))
+                    {
                         nextChunk = await _queue.ReadAsync(ct).ConfigureAwait(false);
+                        OnQueuedChunkTaken();
+                    }
                 }
                 catch (InvalidOperationException) when (Volatile.Read(ref _terminalState) == TerminalStateCompleted)
                 {
@@ -309,34 +350,66 @@ namespace TurboHTTP.Transport.Http2
             if (Volatile.Read(ref _terminalState) == TerminalStateAborted)
                 return Http2ResponseBodyEnqueueResult.Aborted;
 
+            // RFC 9113 Section 10.5: a stream of tiny DATA frames that the reader is not consuming costs
+            // per-frame work for almost no payload; past the bound the stream is reset (ENHANCE_YOUR_CALM).
+            if (length < TinyDataFrameBytes &&
+                Interlocked.Increment(ref _unconsumedTinyFrames) > MaxUnconsumedTinyDataFrames)
+            {
+                return Http2ResponseBodyEnqueueResult.TooManySmallFrames;
+            }
+
             if (!TryReserveBufferedBytes(length))
                 return Http2ResponseBodyEnqueueResult.BufferFull;
 
-            var buffer = ByteArrayPool.Rent(length);
+            byte[] buffer = null;
+            var accepted = false;
             try
             {
-                Buffer.BlockCopy(source, offset, buffer, 0, length);
-                var chunk = new Http2ResponseBodyChunk
+                lock (_stagedChunkGate)
                 {
-                    Buffer = buffer,
-                    Length = length,
-                    FlowControlledLength = flowControlledLength
-                };
+                    var staged = _stagedChunk;
+                    if (staged.Buffer != null && staged.Buffer.Length - staged.Length >= length)
+                    {
+                        Buffer.BlockCopy(source, offset, staged.Buffer, staged.Length, length);
+                        _stagedChunk.Length = staged.Length + length;
+                        _stagedChunk.FlowControlledLength = staged.FlowControlledLength + flowControlledLength;
+                        accepted = true;
+                    }
+                    else if (staged.Buffer == null || TryPublishStagedChunk_NoLock())
+                    {
+                        // Stage only behind a chunk the reader has not taken yet: a reader that waits on
+                        // an empty queue gets the payload published at once.
+                        var stage = length < SmallDataFrameBytes &&
+                                    Volatile.Read(ref _queuedChunkCount) > 0 &&
+                                    Volatile.Read(ref _terminalState) == TerminalStateActive;
 
-                var written = false;
-                try
-                {
-                    written = _queue.TryWrite(chunk);
-                }
-                catch (InvalidOperationException)
-                {
-                    written = false;
+                        buffer = ByteArrayPool.Rent(stage ? CoalescedChunkBytes : length);
+                        Buffer.BlockCopy(source, offset, buffer, 0, length);
+                        var chunk = new Http2ResponseBodyChunk
+                        {
+                            Buffer = buffer,
+                            Length = length,
+                            FlowControlledLength = flowControlledLength
+                        };
+
+                        if (stage)
+                        {
+                            _stagedChunk = chunk;
+                            accepted = true;
+                        }
+                        else
+                        {
+                            accepted = TryPublish_NoLock(chunk);
+                        }
+
+                        if (accepted)
+                            buffer = null;
+                    }
                 }
 
-                if (written)
+                if (accepted)
                 {
                     _connection.OnResponseBytesBuffered(flowControlledLength);
-                    buffer = null;
                     return Http2ResponseBodyEnqueueResult.Accepted;
                 }
             }
@@ -354,6 +427,14 @@ namespace TurboHTTP.Transport.Http2
 
         internal void Complete()
         {
+            // The staged chunk is the newest data: it joins the queue before the queue completes. If the
+            // body is already aborted or faulted the write fails and cleanup releases it.
+            lock (_stagedChunkGate)
+            {
+                if (_stagedChunk.Buffer != null)
+                    TryPublishStagedChunk_NoLock();
+            }
+
             if (Interlocked.CompareExchange(
                     ref _terminalState,
                     TerminalStateCompleted,
@@ -508,7 +589,7 @@ namespace TurboHTTP.Transport.Http2
                 ByteArrayPool.Return(currentChunk.Buffer);
             }
 
-            while (_queue.TryRead(out var chunk))
+            while (TryTakeNextChunk(out var chunk))
             {
                 if (chunk.Buffer == null)
                     continue;
@@ -522,6 +603,63 @@ namespace TurboHTTP.Transport.Http2
                 Interlocked.Add(ref _bufferedBytes, -released.DataBytes);
 
             return released;
+        }
+
+        // Writes a chunk to the queue in order with the staged chunk (both under _stagedChunkGate).
+        private bool TryPublish_NoLock(Http2ResponseBodyChunk chunk)
+        {
+            Interlocked.Increment(ref _queuedChunkCount);
+            try
+            {
+                if (_queue.TryWrite(chunk))
+                    return true;
+            }
+            catch (InvalidOperationException)
+            {
+                // Completed or faulted: the body is no longer read.
+            }
+
+            Interlocked.Decrement(ref _queuedChunkCount);
+            return false;
+        }
+
+        // On failure the staged chunk stays staged; the cleanup that completed the queue releases it.
+        private bool TryPublishStagedChunk_NoLock()
+        {
+            if (!TryPublish_NoLock(_stagedChunk))
+                return false;
+
+            _stagedChunk = default;
+            return true;
+        }
+
+        // Takes the oldest unread chunk: the queue first, then the staged chunk, which is newer than
+        // everything queued. The check runs under _stagedChunkGate so the producer, which stages only
+        // while a queued chunk is untaken, never stages behind a reader that already found nothing.
+        private bool TryTakeNextChunk(out Http2ResponseBodyChunk chunk)
+        {
+            lock (_stagedChunkGate)
+            {
+                if (_queue.TryRead(out chunk))
+                {
+                    OnQueuedChunkTaken();
+                    return true;
+                }
+
+                if (_stagedChunk.Buffer == null)
+                    return false;
+
+                chunk = _stagedChunk;
+                _stagedChunk = default;
+                Interlocked.Exchange(ref _unconsumedTinyFrames, 0);
+                return true;
+            }
+        }
+
+        private void OnQueuedChunkTaken()
+        {
+            Interlocked.Decrement(ref _queuedChunkCount);
+            Interlocked.Exchange(ref _unconsumedTinyFrames, 0);
         }
 
         private bool TryReserveBufferedBytes(int length)

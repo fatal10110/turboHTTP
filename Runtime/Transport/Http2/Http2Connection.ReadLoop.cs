@@ -327,6 +327,21 @@ namespace TurboHTTP.Transport.Http2
                     return;
                 }
 
+                if (enqueueResult == Http2ResponseBodyEnqueueResult.TooManySmallFrames)
+                {
+                    // RFC 9113 Section 10.5: a flood of tiny DATA frames the reader is not consuming is
+                    // abusive; only this stream is reset, with ENHANCE_YOUR_CALM (#723).
+                    if (RemoveActiveStream(frame.StreamId, stream))
+                    {
+                        stream.FaultResponseBody(new UHttpException(new UHttpError(
+                            UHttpErrorType.NetworkError,
+                            $"HTTP/2 peer sent more than {Http2ResponseBodySource.MaxUnconsumedTinyDataFrames} tiny DATA frames that were not yet read; the stream was reset (ENHANCE_YOUR_CALM).")));
+                        TrackRecentlyResetStream(frame.StreamId);
+                        QueueRstStream(frame.StreamId, Http2ErrorCode.EnhanceYourCalm);
+                    }
+                    return;
+                }
+
                 if (enqueueResult == Http2ResponseBodyEnqueueResult.Aborted)
                 {
                     // The consumer abandoned the body. Whoever removes the stream first resets it: here, or
