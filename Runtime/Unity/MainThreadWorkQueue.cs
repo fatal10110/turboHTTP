@@ -222,8 +222,11 @@ namespace TurboHTTP.Unity
         private readonly object _gate = new object();
         private readonly Queue<QueueEntry> _controlQueue = new Queue<QueueEntry>();
         private readonly Queue<QueueEntry> _userQueue = new Queue<QueueEntry>();
-        private readonly Queue<TaskCompletionSource<bool>> _spaceWaiters =
-            new Queue<TaskCompletionSource<bool>>();
+        // Callers waiting for user-queue space under the Wait policy, oldest first. Owned by _gate. A
+        // waiter that times out or is canceled removes its own node (#973), so Count is the number of
+        // live waiters that MaxPendingWaiters bounds.
+        private readonly LinkedList<TaskCompletionSource<bool>> _spaceWaiters =
+            new LinkedList<TaskCompletionSource<bool>>();
 
         private int _userQueueCapacity;
         private MainThreadBackpressurePolicy _backpressurePolicy;
@@ -330,7 +333,8 @@ namespace TurboHTTP.Unity
 
             while (true)
             {
-                TaskCompletionSource<bool> waiter = null;
+                LinkedListNode<TaskCompletionSource<bool>> waiter = null;
+                var waitTimeout = TimeSpan.Zero;
                 IMainThreadDispatchWorkItem droppedWorkItem = null;
 
                 lock (_gate)
@@ -376,9 +380,9 @@ namespace TurboHTTP.Unity
                             }
 
                             _waitedItems++;
-                            waiter = new TaskCompletionSource<bool>(
-                                TaskCreationOptions.RunContinuationsAsynchronously);
-                            _spaceWaiters.Enqueue(waiter);
+                            waiter = _spaceWaiters.AddLast(new TaskCompletionSource<bool>(
+                                TaskCreationOptions.RunContinuationsAsynchronously));
+                            waitTimeout = _waitTimeout;
                             break;
                     }
                 }
@@ -396,7 +400,7 @@ namespace TurboHTTP.Unity
                 if (waiter == null)
                     return;
 
-                await WaitForQueueSpaceAsync(waiter, cancellationToken).ConfigureAwait(false);
+                await WaitForQueueSpaceAsync(waiter, waitTimeout, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -570,10 +574,12 @@ namespace TurboHTTP.Unity
                 }
 
                 waiters = new List<TaskCompletionSource<bool>>(_spaceWaiters.Count);
-                while (_spaceWaiters.Count > 0)
+                foreach (var spaceWaiter in _spaceWaiters)
                 {
-                    waiters.Add(_spaceWaiters.Dequeue());
+                    waiters.Add(spaceWaiter);
                 }
+
+                _spaceWaiters.Clear();
             }
 
             for (var i = 0; i < pendingWork.Count; i++)
@@ -605,10 +611,13 @@ namespace TurboHTTP.Unity
         }
 
         private async Task WaitForQueueSpaceAsync(
-            TaskCompletionSource<bool> waiter,
+            LinkedListNode<TaskCompletionSource<bool>> node,
+            TimeSpan waitTimeout,
             CancellationToken cancellationToken)
         {
+            var waiter = node.Value;
             CancellationTokenRegistration cancellationRegistration = default;
+            CancellationTokenSource timeoutCts = null;
 
             if (cancellationToken.CanBeCanceled)
             {
@@ -620,18 +629,19 @@ namespace TurboHTTP.Unity
 
             try
             {
-                if (_waitTimeout <= TimeSpan.Zero)
+                if (waitTimeout <= TimeSpan.Zero)
                 {
                     await waiter.Task.ConfigureAwait(false);
                     return;
                 }
 
-                var timeoutTask = Task.Delay(_waitTimeout, CancellationToken.None);
+                timeoutCts = new CancellationTokenSource();
+                var timeoutTask = Task.Delay(waitTimeout, timeoutCts.Token);
                 var completed = await Task.WhenAny(waiter.Task, timeoutTask).ConfigureAwait(false);
                 if (!ReferenceEquals(completed, waiter.Task))
                 {
                     var timeout = new TimeoutException(
-                        $"Timed out waiting {_waitTimeout.TotalMilliseconds:F0}ms for MainThreadDispatcher queue space.");
+                        $"Timed out waiting {waitTimeout.TotalMilliseconds:F0}ms for MainThreadDispatcher queue space.");
                     waiter.TrySetException(new MainThreadDispatchRejectedException(
                         MainThreadDispatchRejectionReason.WaitTimedOut,
                         timeout.Message,
@@ -643,6 +653,28 @@ namespace TurboHTTP.Unity
             finally
             {
                 cancellationRegistration.Dispose();
+
+                // A signalled or canceled waiter stops its timeout timer instead of leaving it
+                // pending for the rest of WaitTimeout (#973).
+                if (timeoutCts != null)
+                {
+                    timeoutCts.Cancel();
+                    timeoutCts.Dispose();
+                }
+
+                // A waiter that timed out, was canceled or failed leaves the waiter list, so it no
+                // longer counts against MaxPendingWaiters (#973). A signalled waiter was already
+                // removed by SignalSpaceWaiter_NoLock, and FailAll clears the list.
+                RemoveSpaceWaiter(node);
+            }
+        }
+
+        private void RemoveSpaceWaiter(LinkedListNode<TaskCompletionSource<bool>> node)
+        {
+            lock (_gate)
+            {
+                if (ReferenceEquals(node.List, _spaceWaiters))
+                    _spaceWaiters.Remove(node);
             }
         }
 
@@ -674,9 +706,12 @@ namespace TurboHTTP.Unity
 
         private void SignalSpaceWaiter_NoLock()
         {
-            while (_spaceWaiters.Count > 0)
+            // Skips a waiter that already completed (timed out or canceled) but has not yet removed
+            // its own node.
+            while (_spaceWaiters.First != null)
             {
-                var waiter = _spaceWaiters.Dequeue();
+                var waiter = _spaceWaiters.First.Value;
+                _spaceWaiters.RemoveFirst();
                 if (waiter.TrySetResult(true))
                     return;
             }

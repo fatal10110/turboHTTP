@@ -135,7 +135,9 @@ namespace TurboHTTP.Tests.Transport.Http2
             AssertAsync.Run(async () =>
             {
                 using var cts = new CancellationTokenSource(15000);
-                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token);
+                // Push is off by default (#520); opting in reaches the refusal path.
+                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(
+                    cts.Token, new Http2Options { EnablePush = true });
                 var serverCodec = new Http2FrameCodec(serverStream);
                 var serverEncoder = new HpackEncoder();
 
@@ -182,8 +184,8 @@ namespace TurboHTTP.Tests.Transport.Http2
             AssertAsync.Run(async () =>
             {
                 using var cts = new CancellationTokenSource(15000);
-                // Byte limit = max(MAX_FRAME_SIZE 16384, min(MaxHeaderListSize, 256 KB)) = 16384.
-                var options = new Http2Options { MaxHeaderListSize = 1024 };
+                // Byte limit = max(MAX_FRAME_SIZE 16384, max(MaxDecodedHeaderBytes, MaxHeaderListSize)) = 16384.
+                var options = new Http2Options { MaxHeaderListSize = 1024, MaxDecodedHeaderBytes = 1024 };
                 var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token, options);
                 var serverCodec = new Http2FrameCodec(serverStream);
 
