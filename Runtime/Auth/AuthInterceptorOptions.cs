@@ -5,7 +5,8 @@ namespace TurboHTTP.Auth
 {
     /// <summary>
     /// Settings for <see cref="AuthInterceptor"/>: the authorization scheme, the origins the token
-    /// may be sent to, and whether an <c>Authorization</c> header already on the request is replaced.
+    /// may be sent to, whether an <c>Authorization</c> header already on the request is replaced, and
+    /// whether the token may be sent over cleartext <c>http</c>.
     /// </summary>
     /// <remarks>
     /// <see cref="AuthInterceptor"/> copies these values when it is constructed; changing the options
@@ -58,5 +59,22 @@ namespace TurboHTTP.Auth
         /// token) is thrown to the caller.
         /// </remarks>
         public bool RetryOnUnauthorized { get; set; }
+
+        /// <summary>
+        /// When <c>false</c> (the default), the token is attached only to <c>https</c> requests and to
+        /// loopback hosts (<c>localhost</c>, <c>127.0.0.0/8</c>, <c>::1</c>); a request to any other
+        /// <c>http</c> URL passes through without an <c>Authorization</c> header from the
+        /// interceptor, and the token provider is not asked for a token (RFC 6750 section 5.3,
+        /// RFC 7617 section 4). When <c>true</c>, the token is also sent over cleartext connections.
+        /// </summary>
+        /// <remarks>
+        /// The check applies to every hop, so an <c>https</c> request redirected to an <c>http</c> URL
+        /// does not carry the token on that hop. An <c>http</c> entry in <see cref="AllowedOrigins"/>
+        /// still receives no token unless it is a loopback host or this option is <c>true</c>.
+        /// This setting is independent of the platform cleartext policy, which decides only whether
+        /// an <c>http</c> request may be sent at all. Enable it only for trusted networks, for example
+        /// a development server on a LAN.
+        /// </remarks>
+        public bool AllowCleartext { get; set; }
     }
 }
