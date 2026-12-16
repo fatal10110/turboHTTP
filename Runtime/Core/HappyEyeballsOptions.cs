@@ -17,7 +17,22 @@ namespace TurboHTTP.Transport.Connection
         // configured option is never treated as "untouched".
         private bool _explicitlySet;
 
-        /// <summary>Delay before the first attempt of the second address family. Default 250 ms.</summary>
+        /// <summary>
+        /// RFC 8305 section 5: "a subsequent connection MUST NOT be started within 10 milliseconds of
+        /// the previous attempt". Delays below it are raised to it when the race is scheduled.
+        /// </summary>
+        internal static readonly TimeSpan MinConnectionAttemptDelay = TimeSpan.FromMilliseconds(10);
+
+        /// <summary>
+        /// Delay before the first attempt of the second address family. Default 250 ms (the RFC 8305
+        /// default Connection Attempt Delay).
+        /// </summary>
+        /// <remarks>
+        /// RFC 8305 section 5: a connection attempt never starts within 10 ms of the previous one, so a
+        /// value below 10 ms (including zero) is applied as 10 ms; negative values fail
+        /// <see cref="Validate"/>. The RFC recommends at least 100 ms (Minimum Connection Attempt
+        /// Delay) and at most 2 s (Maximum Connection Attempt Delay).
+        /// </remarks>
         public TimeSpan FamilyStaggerDelay
         {
             get => _familyStaggerDelay;
@@ -25,11 +40,26 @@ namespace TurboHTTP.Transport.Connection
         }
 
         /// <summary>Delay between further connection attempts. Default 125 ms.</summary>
+        /// <remarks>
+        /// RFC 8305 section 5: a connection attempt never starts within 10 ms of the previous one, so a
+        /// value below 10 ms (including zero) is applied as 10 ms; negative values fail
+        /// <see cref="Validate"/>. The RFC recommends at least 100 ms (Minimum Connection Attempt
+        /// Delay) and at most 2 s (Maximum Connection Attempt Delay).
+        /// </remarks>
         public TimeSpan AttemptSpacingDelay
         {
             get => _attemptSpacingDelay;
             set { _attemptSpacingDelay = value; _explicitlySet = true; }
         }
+
+        /// <summary><see cref="FamilyStaggerDelay"/> raised to the RFC 8305 10 ms floor.</summary>
+        internal TimeSpan EffectiveFamilyStaggerDelay => AtLeastMinDelay(_familyStaggerDelay);
+
+        /// <summary><see cref="AttemptSpacingDelay"/> raised to the RFC 8305 10 ms floor.</summary>
+        internal TimeSpan EffectiveAttemptSpacingDelay => AtLeastMinDelay(_attemptSpacingDelay);
+
+        private static TimeSpan AtLeastMinDelay(TimeSpan delay) =>
+            delay < MinConnectionAttemptDelay ? MinConnectionAttemptDelay : delay;
 
         /// <summary>
         /// Maximum connection attempts in flight at once. Default 2. At the cap, a due address
