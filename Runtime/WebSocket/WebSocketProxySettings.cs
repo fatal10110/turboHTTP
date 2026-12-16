@@ -7,6 +7,7 @@ using TurboHTTP.Core;
 namespace TurboHTTP.WebSocket
 {
     /// <summary>User name and password for proxy Basic authentication.</summary>
+    /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
     public readonly struct ProxyCredentials
     {
         /// <summary>
@@ -43,6 +44,7 @@ namespace TurboHTTP.WebSocket
     /// follow Core's <see cref="ProxySettings"/>; <see cref="FromProxySettings"/> builds these settings from
     /// the same <see cref="ProxySettings"/> an HTTP client uses (#1157).
     /// </summary>
+    /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
     public sealed class WebSocketProxySettings
     {
         private static readonly IReadOnlyList<string> EmptyBypassList = Array.Empty<string>();

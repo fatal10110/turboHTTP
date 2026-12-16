@@ -94,16 +94,19 @@ namespace TurboHTTP.WebSocket
         /// <summary>
         /// Fire metrics update events every N message send/receive operations (0 = disable message-based trigger).
         /// </summary>
+        /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
         public int MetricsUpdateMessageInterval { get; set; } = 100;
 
         /// <summary>
         /// Fire metrics update events at least this often (TimeSpan.Zero = disable time-based trigger).
         /// </summary>
+        /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
         public TimeSpan MetricsUpdateInterval { get; set; } = TimeSpan.FromSeconds(5);
 
         /// <summary>
         /// Enables connection health diagnostics (RTT windowing, throughput estimate, quality bands).
         /// </summary>
+        /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
         public bool EnableHealthMonitoring { get; set; }
 
         /// <summary>
@@ -137,6 +140,7 @@ namespace TurboHTTP.WebSocket
         public IReadOnlyList<string> Extensions { get; set; } = Array.Empty<string>();
 
         /// <summary>Factories for the structured extensions to offer; each connection creates fresh instances. Prefer <see cref="WithExtension"/> and <see cref="WithCompression()"/>.</summary>
+        /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
         public IReadOnlyList<Func<IWebSocketExtension>> ExtensionFactories { get; set; } =
             Array.Empty<Func<IWebSocketExtension>>();
 
@@ -144,6 +148,7 @@ namespace TurboHTTP.WebSocket
         /// When true, at least one configured structured extension must be successfully negotiated.
         /// If negotiation fails or none are negotiated, the client fails with close code 1010.
         /// </summary>
+        /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
         public bool RequireNegotiatedExtensions { get; set; }
 
         /// <summary>Extra headers sent with the upgrade request.</summary>
@@ -182,6 +187,7 @@ namespace TurboHTTP.WebSocket
         /// the <see cref="TurboHTTP.Core.ProxySettings"/> of an HTTP client, assign
         /// <see cref="WebSocketProxySettings.FromProxySettings"/>.
         /// </summary>
+        /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
         public WebSocketProxySettings ProxySettings { get; set; } = WebSocketProxySettings.None;
 
         /// <summary>
@@ -207,6 +213,7 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <summary>Appends <paramref name="factory"/> to <see cref="ExtensionFactories"/> and returns this instance.</summary>
+        /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
         public WebSocketConnectionOptions WithExtension(Func<IWebSocketExtension> factory)
         {
             if (factory == null)
@@ -227,6 +234,7 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <summary>Like <see cref="WithCompression()"/>, and sets <see cref="RequireNegotiatedExtensions"/> so the connection fails with close code 1010 if the server declines compression.</summary>
+        /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
         public WebSocketConnectionOptions WithRequiredCompression()
         {
             RequireNegotiatedExtensions = true;

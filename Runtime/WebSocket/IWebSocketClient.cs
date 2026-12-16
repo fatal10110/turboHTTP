@@ -44,9 +44,11 @@ namespace TurboHTTP.WebSocket
         event Action<WebSocketCloseCode, string> OnClosed;
 
         /// <summary> Event raised when connection metrics change. </summary>
+        /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
         event Action<WebSocketMetrics> OnMetricsUpdated;
 
         /// <summary> Event raised when the physical connection quality changes (e.g. Good to Poor). </summary>
+        /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
         event Action<ConnectionQuality> OnConnectionQualityChanged;
 
         /// <summary> Gets the current state of the WebSocket connection. </summary>
@@ -56,9 +58,11 @@ namespace TurboHTTP.WebSocket
         string SubProtocol { get; }
 
         /// <summary> Gets the current connection metrics. </summary>
+        /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
         WebSocketMetrics Metrics { get; }
 
         /// <summary> Gets a snapshot of the current connection health. </summary>
+        /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
         WebSocketHealthSnapshot Health { get; }
 
         /// <summary>
@@ -89,6 +93,7 @@ namespace TurboHTTP.WebSocket
         ValueTask<WebSocketMessage> ReceiveAsync(CancellationToken ct = default);
 
         /// <summary> Returns an asynchronous enumerable that yields messages as they arrive. </summary>
+        /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
         IAsyncEnumerable<WebSocketMessage> ReceiveAllAsync(CancellationToken ct = default);
 
         /// <summary> Initiates a clean closure handshake with the server. </summary>
