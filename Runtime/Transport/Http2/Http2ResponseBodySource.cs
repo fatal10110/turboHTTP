@@ -62,6 +62,14 @@ namespace TurboHTTP.Transport.Http2
             new TaskCompletionSource<HttpHeaders>(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly long? _length;
         private readonly int _bufferCapacity;
+        // StreamingOptions.StreamingResponseIdleTimeoutMs for a streamed response (0: off, #1227). A read
+        // that waits for the next chunk arms _idleReadTokenSource (linked to the reader's token) for this
+        // long; when it fires first, the body faults with a Timeout and the stream is reset (CANCEL).
+        private readonly int _idleReadTimeoutMs;
+        // Guarded by _idleReadGate; disposed only under it, by the arm (replacing it) or by cleanup.
+        private readonly object _idleReadGate = new object();
+        private CancellationTokenSource _idleReadTokenSource;
+        private CancellationToken _idleReadParentToken;
 
         private Http2ResponseBodyChunk _currentChunk;
         private int _currentChunkOffset;
@@ -103,6 +111,7 @@ namespace TurboHTTP.Transport.Http2
             _stream = stream ?? throw new ArgumentNullException(nameof(stream));
             _length = length;
             _bufferCapacity = connection.PerStreamReceiveBufferBytes;
+            _idleReadTimeoutMs = stream.IsStreamingResponseRequested ? connection.StreamingResponseIdleTimeoutMs : 0;
             _queue = new SingleReaderChannel<Http2ResponseBodyChunk>(int.MaxValue);
             Interlocked.Exchange(ref _lastConsumptionTick, Http2MonotonicClock.GetTimestamp());
 
@@ -266,7 +275,9 @@ namespace TurboHTTP.Transport.Http2
                     // nothing, the producer publishes the next payload instead of staging it.
                     if (!TryTakeNextChunk(out nextChunk))
                     {
-                        nextChunk = await _queue.ReadAsync(ct).ConfigureAwait(false);
+                        nextChunk = _idleReadTimeoutMs > 0
+                            ? await ReadNextChunkWithIdleTimeoutAsync(ct).ConfigureAwait(false)
+                            : await _queue.ReadAsync(ct).ConfigureAwait(false);
                         OnQueuedChunkTaken();
                     }
                 }
@@ -281,6 +292,90 @@ namespace TurboHTTP.Transport.Http2
                 ReleaseDetachedChunk(nextChunk);
                 ThrowIfDisposed();
             }
+        }
+
+        /// <summary>
+        /// Waits for the next queued chunk for at most the idle-read timeout (#1227). The timer runs only
+        /// while this read waits. When it fires first (and not the reader's token), the body is faulted
+        /// with a <see cref="UHttpErrorType.Timeout"/> and aborted, which resets the stream with CANCEL
+        /// and releases its buffers, and the reader gets that fault.
+        /// </summary>
+        private async ValueTask<Http2ResponseBodyChunk> ReadNextChunkWithIdleTimeoutAsync(CancellationToken ct)
+        {
+            var idleSource = ArmIdleReadTimer(ct);
+            if (idleSource == null)
+                return await _queue.ReadAsync(ct).ConfigureAwait(false);
+
+            Http2ResponseBodyChunk chunk;
+            try
+            {
+                chunk = await _queue.ReadAsync(idleSource.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested && idleSource.IsCancellationRequested)
+            {
+                var error = CreateIdleReadTimeoutError(_idleReadTimeoutMs);
+                Fault(error);
+                Abort();
+                // A fault that lost to a concurrent terminal transition still reports the timeout here.
+                throw Volatile.Read(ref _faultError) ?? error;
+            }
+
+            DisarmIdleReadTimer(idleSource);
+            return chunk;
+        }
+
+        internal static UHttpException CreateIdleReadTimeoutError(int idleReadTimeoutMs)
+        {
+            return new UHttpException(new UHttpError(
+                UHttpErrorType.Timeout,
+                $"Streamed response body read timed out: no data arrived for {idleReadTimeoutMs} ms " +
+                "(StreamingOptions.StreamingResponseIdleTimeoutMs)"));
+        }
+
+        private CancellationTokenSource ArmIdleReadTimer(CancellationToken ct)
+        {
+            lock (_idleReadGate)
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                    return null;
+
+                var source = _idleReadTokenSource;
+                if (source == null || source.IsCancellationRequested || _idleReadParentToken != ct)
+                {
+                    source?.Dispose();
+                    source = ct.CanBeCanceled
+                        ? CancellationTokenSource.CreateLinkedTokenSource(ct)
+                        : new CancellationTokenSource();
+                    _idleReadTokenSource = source;
+                    _idleReadParentToken = ct;
+                }
+
+                source.CancelAfter(_idleReadTimeoutMs);
+                return source;
+            }
+        }
+
+        // A timer that fired after the chunk arrived leaves the source cancelled; the next read replaces it.
+        private void DisarmIdleReadTimer(CancellationTokenSource source)
+        {
+            lock (_idleReadGate)
+            {
+                if (ReferenceEquals(_idleReadTokenSource, source) && !source.IsCancellationRequested)
+                    source.CancelAfter(Timeout.Infinite);
+            }
+        }
+
+        private void DisposeIdleReadTimer()
+        {
+            CancellationTokenSource toDispose;
+            lock (_idleReadGate)
+            {
+                toDispose = _idleReadTokenSource;
+                _idleReadTokenSource = null;
+                _idleReadParentToken = default;
+            }
+
+            toDispose?.Dispose();
         }
 
         public async ValueTask DrainAsync(CancellationToken ct)
@@ -569,6 +664,8 @@ namespace TurboHTTP.Transport.Http2
         {
             try
             {
+                DisposeIdleReadTimer();
+
                 ObjectDisposedException disposedError = null;
                 if (terminalState != TerminalStateCompleted)
                 {

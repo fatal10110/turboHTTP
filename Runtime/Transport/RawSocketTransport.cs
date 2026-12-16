@@ -1469,11 +1469,12 @@ namespace TurboHTTP.Transport
                     : LeaseDispatchResult.ProxyChallengeConnectionUnusable;
             }
 
-            var transportBodyReadToken = context.GetState(
+            // A streamed body outlives the request timeout; its reads are bounded only by the consumer's
+            // token and, when set, the idle-read timeout (#1227).
+            bool streamingResponse = context.GetState(
                 TransportBehaviorFlags.StreamingResponseRequested,
-                false)
-                ? CancellationToken.None
-                : ct;
+                false);
+            var transportBodyReadToken = streamingResponse ? CancellationToken.None : ct;
 
             await EmitParsedResponseHeadAsync(
                     head,
@@ -1483,7 +1484,8 @@ namespace TurboHTTP.Transport
                     transportBodyReadToken,
                     request.Timeout,
                     _streamingOptions,
-                    _lifetimeCts.Token)
+                    _lifetimeCts.Token,
+                    streamingResponse ? _streamingOptions.StreamingResponseIdleTimeoutMs : 0)
                 .ConfigureAwait(false);
 
             context.RecordEvent("TransportComplete");
@@ -1512,7 +1514,8 @@ namespace TurboHTTP.Transport
             CancellationToken transportBodyReadToken,
             TimeSpan requestTimeout,
             StreamingOptions streamingOptions,
-            CancellationToken transportLifetimeToken)
+            CancellationToken transportLifetimeToken,
+            int idleReadTimeoutMs)
         {
             if (head == null)
                 throw new ArgumentNullException(nameof(head));
@@ -1533,7 +1536,8 @@ namespace TurboHTTP.Transport
                     transportBodyReadToken,
                     requestTimeout,
                     streamingOptions,
-                    transportLifetimeToken);
+                    transportLifetimeToken,
+                    idleReadTimeoutMs);
 
                 await safeHandler.OnResponseStartAsync(
                         (int)head.StatusCode,
