@@ -19,7 +19,11 @@ namespace TurboHTTP.Middleware
     /// <see cref="RedirectInterceptor"/> and a redirect hop targets a different origin, those
     /// defaults are not applied to the hop (RFC 9110 section 15.4), so the interceptor order does
     /// not decide whether a credential leaks. Redirects back to the original origin carry them
-    /// again. Other default headers are applied to every hop.
+    /// again. Other default headers are applied to every hop, except the extra origin-bound names the
+    /// request lists under <see cref="RequestMetadataKeys.CrossOriginStrippedHeaders"/>, which are
+    /// treated like the built-in three. A <see cref="RedirectInterceptor"/> created with extra
+    /// origin-bound headers lists them on every hop it builds, so naming them there is enough in
+    /// either interceptor order.
     /// </remarks>
     public sealed class DefaultHeadersInterceptor : IHttpInterceptor
     {
@@ -40,7 +44,7 @@ namespace TurboHTTP.Middleware
                               Interlocked.Increment(ref s_nextInstanceId).ToString(CultureInfo.InvariantCulture);
         }
 
-        /// <summary>Adds the default headers to each request (on a copy; the caller's request is not changed). Credential headers apply only to the origin of the first request seen for the context. Thread-safe.</summary>
+        /// <summary>Adds the default headers to each request (on a copy; the caller's request is not changed). Credential headers (the built-in three and the names listed under <see cref="RequestMetadataKeys.CrossOriginStrippedHeaders"/>) apply only to the origin of the first request seen for the context. Thread-safe.</summary>
         /// <exception cref="ArgumentNullException"><paramref name="next"/> is null.</exception>
         public DispatchFunc Wrap(DispatchFunc next)
         {
@@ -56,7 +60,9 @@ namespace TurboHTTP.Middleware
                     var boundOrigin = IsBoundOrigin(request, context);
                     foreach (var name in _defaultHeaders.Names)
                     {
-                        if (!boundOrigin && IsCredentialHeader(name))
+                        if (!boundOrigin &&
+                            (IsCredentialHeader(name) ||
+                             RedirectInterceptor.IsListedCrossOriginStrippedHeader(request.Metadata, name)))
                             continue;
 
                         if (!_overrideExisting && request.Headers.Contains(name))
