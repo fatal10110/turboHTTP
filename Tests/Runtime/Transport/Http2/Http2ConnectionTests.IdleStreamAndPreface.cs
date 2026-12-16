@@ -109,9 +109,10 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await firstTask;
 
                 // The stream was opened and completed: it is closed, not idle (RFC 9113 Section 5.1).
+                // WINDOW_UPDATE and RST_STREAM may still arrive; DATA or HEADERS after the peer's
+                // END_STREAM is a connection error (#696, Http2StreamStateTests.cs).
                 await serverCodec.WriteFrameAsync(BuildFrameOnStream(IdleFrameKind.WindowUpdate, firstHeaders.StreamId), cts.Token);
                 await serverCodec.WriteFrameAsync(BuildFrameOnStream(IdleFrameKind.RstStream, firstHeaders.StreamId), cts.Token);
-                await serverCodec.WriteFrameAsync(BuildFrameOnStream(IdleFrameKind.Data, firstHeaders.StreamId), cts.Token);
 
                 var second = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/b"));
                 var secondTask = conn.SendRequestAsync(second, new RequestContext(second), cts.Token).AsTask();

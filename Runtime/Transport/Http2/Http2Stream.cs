@@ -155,8 +155,8 @@ namespace TurboHTTP.Transport.Http2
         public bool IsRemoteClosed => (Volatile.Read(ref _closeFlags) & RemoteClosedFlag) != 0;
 
         /// <summary>
-        /// The response content-length that the DATA payload must match (RFC 9113 Section 8.1.1), or -1
-        /// when there is none or the response has no content by definition (HEAD, 204, 304).
+        /// The response content-length that the DATA payload must match (RFC 9113 Section 8.1.1): 0 when
+        /// the response has no content by definition (HEAD, 204, 304), -1 when there is no content-length.
         /// </summary>
         public long ExpectedResponseBodyLength => Interlocked.Read(ref _expectedResponseBodyLength);
 
@@ -300,9 +300,11 @@ namespace TurboHTTP.Transport.Http2
             _statusCode = statusCode;
             _headers = headers ?? new HttpHeaders();
             _responseContentLength = contentLength;
+            // RFC 9110 Section 6.4.1, RFC 9113 Section 8.1.1 (#729): a HEAD, 204 or 304 response has no
+            // content whatever its content-length says, so any DATA byte makes it malformed.
             Interlocked.Exchange(
                 ref _expectedResponseBodyLength,
-                contentLength.HasValue && !IsNoContentResponse(_request.Method, statusCode) ? contentLength.Value : -1);
+                IsNoContentResponse(_request.Method, statusCode) ? 0 : contentLength ?? -1);
             var bodySource = new Http2ResponseBodySource(_connection, this, contentLength, endStream);
 
             // Published before the outcome is claimed (#728): a Fail or Cancel that loses the claim
@@ -338,7 +340,8 @@ namespace TurboHTTP.Transport.Http2
 
         /// <summary>
         /// RFC 9110 Section 6.4.1: responses to HEAD and 204/304 responses have no content, so their
-        /// content-length is not compared with the DATA payload (RFC 9113 Section 8.1.1).
+        /// content-length is not compared with the DATA payload; any DATA byte is malformed instead
+        /// (RFC 9113 Section 8.1.1).
         /// </summary>
         internal static bool IsNoContentResponse(HttpMethod method, int statusCode)
         {
