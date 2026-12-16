@@ -304,12 +304,25 @@ namespace TurboHTTP.Transport.Http2
                         dataLength,
                         flowControlledLength);
                 }
-                else if (flowControlledLength > 0 && !IsStreamClosedForReceive(frame.StreamId))
+                else
                 {
-                    // Credit the window before advertising it (RFC 9113 Section 6.9). A queued frame is
-                    // dropped only when the connection fails, so the credit is never observed by a live stream.
-                    stream.AdjustRecvWindowSize(flowControlledLength);
-                    QueueWindowUpdate(frame.StreamId, flowControlledLength);
+                    // RFC 9113 Section 10.5: empty DATA frames without END_STREAM count toward the same
+                    // tiny-frame bound as 1-byte payloads, so an empty-frame flood is reset too (#723).
+                    if (!frame.HasFlag(Http2FrameFlags.EndStream))
+                    {
+                        enqueueResult = stream.ResponseBodySource?.OnEmptyDataFrame()
+                                        ?? Http2ResponseBodyEnqueueResult.Accepted;
+                    }
+
+                    if (enqueueResult == Http2ResponseBodyEnqueueResult.Accepted &&
+                        flowControlledLength > 0 && !IsStreamClosedForReceive(frame.StreamId))
+                    {
+                        // Credit the window before advertising it (RFC 9113 Section 6.9). A queued frame is
+                        // dropped only when the connection fails, so the credit is never observed by a live
+                        // stream.
+                        stream.AdjustRecvWindowSize(flowControlledLength);
+                        QueueWindowUpdate(frame.StreamId, flowControlledLength);
+                    }
                 }
 
                 QueueConnectionWindowUpdateIfNeeded();

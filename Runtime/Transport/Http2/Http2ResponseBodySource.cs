@@ -14,8 +14,8 @@ namespace TurboHTTP.Transport.Http2
         Accepted,
         BufferFull,
         Aborted,
-        // More than Http2ResponseBodySource.MaxUnconsumedTinyDataFrames tiny DATA frames arrived since
-        // the reader last took a chunk: the stream is reset with ENHANCE_YOUR_CALM (RFC 9113 Section 10.5).
+        // More than Http2ResponseBodySource.MaxUnconsumedTinyDataFrames tiny or empty DATA frames arrived
+        // since the reader last took a chunk: the stream is reset with ENHANCE_YOUR_CALM (RFC 9113 Section 10.5).
         TooManySmallFrames
     }
 
@@ -46,7 +46,8 @@ namespace TurboHTTP.Transport.Http2
         // per SmallDataFrameBytes of buffered payload, plus 3.
         internal const int SmallDataFrameBytes = 1024;
         internal const int CoalescedChunkBytes = 4096;
-        // A DATA payload shorter than this (the smallest ArrayPool bucket) is a tiny frame. More than
+        // A DATA payload shorter than this (the smallest ArrayPool bucket) is a tiny frame; an empty DATA
+        // frame without END_STREAM counts as one too (the CVE-2019-9518 empty-frame flood). More than
         // MaxUnconsumedTinyDataFrames of them since the reader last took a chunk resets the stream with
         // ENHANCE_YOUR_CALM: a reader that keeps consuming never reaches it.
         internal const int TinyDataFrameBytes = 16;
@@ -336,6 +337,16 @@ namespace TurboHTTP.Transport.Http2
         {
             Volatile.Write(ref _callerDisposed, 1);
             return new ValueTask(BeginCleanup(sendRst: !_connection.IsStreamClosedForReceive(_stream.StreamId)));
+        }
+
+        // Counts an empty DATA frame without END_STREAM (padded or not) as a tiny frame: it carries no
+        // payload but costs per-frame work, so a flood of them reaches the same ENHANCE_YOUR_CALM bound
+        // (RFC 9113 Section 10.5). Read loop only.
+        internal Http2ResponseBodyEnqueueResult OnEmptyDataFrame()
+        {
+            return Interlocked.Increment(ref _unconsumedTinyFrames) > MaxUnconsumedTinyDataFrames
+                ? Http2ResponseBodyEnqueueResult.TooManySmallFrames
+                : Http2ResponseBodyEnqueueResult.Accepted;
         }
 
         internal Http2ResponseBodyEnqueueResult TryEnqueueData(

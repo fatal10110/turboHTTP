@@ -311,6 +311,156 @@ namespace TurboHTTP.Tests.Transport.Http2
             });
         }
 
+        [Test]
+        public void StagedChunk_OpenStream_ReaderTakesItWithoutComplete()
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var cts = new CancellationTokenSource(10000);
+                var (request, connection, source) = CreateFloodSource(2);
+                try
+                {
+                    var before = ByteArrayPool.GetDiagnostics();
+                    // A is published to the empty queue; B arrives while A is still queued and is staged.
+                    Assert.AreEqual(Http2ResponseBodyEnqueueResult.Accepted,
+                        source.TryEnqueueData(new byte[] { (byte)'A' }, 0, 1, flowControlledLength: 1));
+                    Assert.AreEqual(Http2ResponseBodyEnqueueResult.Accepted,
+                        source.TryEnqueueData(new byte[] { (byte)'B' }, 0, 1, flowControlledLength: 1));
+                    Assert.AreEqual(2, ByteArrayPool.GetDiagnostics().RentCount - before.RentCount,
+                        "A published, B staged in its own coalescing buffer");
+
+                    // No Complete(): the staged chunk must still reach the reader while the stream is open.
+                    var buffer = new byte[8];
+                    Assert.AreEqual(1, await source.ReadAsync(buffer.AsMemory(0, 1), cts.Token));
+                    Assert.AreEqual((byte)'A', buffer[0]);
+                    Assert.AreEqual(1, await source.ReadAsync(buffer.AsMemory(1, 1), cts.Token));
+                    Assert.AreEqual((byte)'B', buffer[1]);
+                    Assert.AreEqual(0, source.BufferedBytes);
+                }
+                finally
+                {
+                    await source.DisposeAsync();
+                    request.Dispose();
+                    connection.Dispose();
+                }
+            });
+        }
+
+        [Test]
+        public void StagedChunk_ReaderWaitingOnEmptyQueue_SecondReadReturnsStagedPayload()
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var cts = new CancellationTokenSource(10000);
+                var (request, connection, source) = CreateFloodSource(2);
+                try
+                {
+                    var buffer = new byte[8];
+                    // The reader waits first; A is handed to it while A may still count as queued, so B
+                    // can be staged. Either way the second read must return B without Complete().
+                    var first = source.ReadAsync(buffer.AsMemory(0, 1), cts.Token).AsTask();
+                    Assert.IsFalse(first.IsCompleted, "the reader waits on an empty queue");
+
+                    Assert.AreEqual(Http2ResponseBodyEnqueueResult.Accepted,
+                        source.TryEnqueueData(new byte[] { (byte)'A' }, 0, 1, flowControlledLength: 1));
+                    Assert.AreEqual(Http2ResponseBodyEnqueueResult.Accepted,
+                        source.TryEnqueueData(new byte[] { (byte)'B' }, 0, 1, flowControlledLength: 1));
+
+                    Assert.AreEqual(1, await first);
+                    Assert.AreEqual((byte)'A', buffer[0]);
+                    Assert.AreEqual(1, await source.ReadAsync(buffer.AsMemory(1, 1), cts.Token));
+                    Assert.AreEqual((byte)'B', buffer[1]);
+                    Assert.AreEqual(0, source.BufferedBytes);
+                }
+                finally
+                {
+                    await source.DisposeAsync();
+                    request.Dispose();
+                    connection.Dispose();
+                }
+            });
+        }
+
+        [Test]
+        public void EmptyDataFrames_PastTheLimit_ReturnTooManySmallFrames()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var (request, connection, source) = CreateFloodSource(1);
+                try
+                {
+                    for (var i = 0; i < Http2ResponseBodySource.MaxUnconsumedTinyDataFrames; i++)
+                        Assert.AreEqual(Http2ResponseBodyEnqueueResult.Accepted, source.OnEmptyDataFrame(), "frame " + i);
+
+                    Assert.AreEqual(Http2ResponseBodyEnqueueResult.TooManySmallFrames, source.OnEmptyDataFrame());
+                }
+                finally
+                {
+                    await source.DisposeAsync();
+                    request.Dispose();
+                    connection.Dispose();
+                }
+            });
+        }
+
+        [Test]
+        public void EmptyDataFlood_UnreadStream_IsResetWithEnhanceYourCalm()
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var cts = new CancellationTokenSource(20000);
+                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token);
+                var serverCodec = new Http2FrameCodec(serverStream);
+
+                var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/empty-flood"));
+                var context = new RequestContext(request);
+                var responseTask = conn.SendStreamingRequestAsync(request, context, cts.Token).AsTask();
+
+                var requestHeaders = await serverCodec.ReadFrameAsync(16384, cts.Token);
+                int streamId = requestHeaders.StreamId;
+                await serverCodec.WriteFrameAsync(BuildResponseHeadersFrame(streamId, 200), cts.Token);
+                await using var response = await responseTask;
+
+                // CVE-2019-9518: empty DATA frames without END_STREAM, alternating unpadded and padded
+                // (Pad Length 0, so one flow-controlled byte and no payload). One past the bound resets.
+                var empty = Array.Empty<byte>();
+                var padOnly = new byte[] { 0 };
+                for (var i = 0; i <= Http2ResponseBodySource.MaxUnconsumedTinyDataFrames; i++)
+                {
+                    var padded = (i & 1) == 1;
+                    await serverCodec.WriteFrameAsync(new Http2Frame
+                    {
+                        Type = Http2FrameType.Data,
+                        Flags = padded ? Http2FrameFlags.Padded : Http2FrameFlags.None,
+                        StreamId = streamId,
+                        Payload = padded ? padOnly : empty,
+                        Length = padded ? 1 : 0
+                    }, cts.Token);
+                }
+
+                var reset = await ReadMatchingFrameAsync(
+                    serverCodec,
+                    f => f.Type == Http2FrameType.RstStream || f.Type == Http2FrameType.GoAway,
+                    10000);
+                Assert.AreEqual(Http2FrameType.RstStream, reset.Type);
+                Assert.AreEqual(streamId, reset.StreamId);
+                Assert.AreEqual((uint)Http2ErrorCode.EnhanceYourCalm, ReadErrorCode(reset));
+
+                var error = await TestHelpers.AssertThrowsAsync<UHttpException>(async () =>
+                {
+                    var buffer = new byte[64];
+                    while (await response.Body.ReadAsync(buffer, 0, buffer.Length, cts.Token) > 0)
+                    {
+                        // Drain until the reset surfaces.
+                    }
+                });
+                Assert.AreEqual(UHttpErrorType.NetworkError, error.HttpError.Type);
+                StringAssert.Contains("ENHANCE_YOUR_CALM", error.HttpError.Message);
+
+                conn.Dispose();
+            });
+        }
+
         private static (UHttpRequest request, Http2Connection connection, Http2ResponseBodySource source)
             CreateFloodSource(long length)
         {
