@@ -1351,6 +1351,8 @@ namespace TurboHTTP.Transport
         /// final response; after a 100 or the wait timeout the body went out and the 417 is the
         /// server's answer to the whole request), 100-continue was the only expectation, and the
         /// body can be sent again. The repeat carries no <c>Expect</c>, so a second 417 is returned.
+        /// An empty chunked body commits no body byte but its terminator was sent: the message is
+        /// complete and the 417 answers it, so it is not repeated either (#665).
         /// </summary>
         internal static bool ShouldRetryWithoutExpectation(
             ParsedResponseHead head,
@@ -1361,6 +1363,7 @@ namespace TurboHTTP.Transport
                 (int)head.StatusCode == 417 &&
                 requestWriteState != null &&
                 !requestWriteState.HasCommittedBodyBytes &&
+                !requestWriteState.HasWrittenCompleteMessage &&
                 ExpectContinueHelper.ShouldAwaitExpectContinue(request) &&
                 ExpectContinueHelper.HasOnlyExpectContinueExpectation(request.Headers) &&
                 request.Content.Replayability != RequestBodyReplayability.NonReplayable;
