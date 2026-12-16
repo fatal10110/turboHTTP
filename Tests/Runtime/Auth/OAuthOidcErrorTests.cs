@@ -378,6 +378,43 @@ namespace TurboHTTP.Tests.Auth
             });
         }
 
+        [Test]
+        public void Refresh_WithoutIdToken_KeepsStoredIdTokenForTheNextComparison()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var original = OriginalIdToken();
+                var store = await StoreWithExpiredToken(original);
+                var bodies = new Queue<string>(new[]
+                {
+                    "{\"access_token\":\"fresh\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"refresh_token\":\"refresh-2\"}",
+                    RefreshResponse(IdToken(Expand(
+                        "\"iss\":\"https://id.example.com\",\"sub\":\"user-2\",\"aud\":\"client-1\",\"exp\":FUTURE")))
+                });
+                var transport = new MockTransport((req, ctx, ct) =>
+                    Task.FromResult(Response(req, ctx, HttpStatusCode.OK, bodies.Dequeue())));
+                using var oauth = new OAuthClient(
+                    new UHttpClient(new UHttpClientOptions { Transport = transport, DisposeTransport = true }),
+                    store,
+                    () => Now);
+
+                // OpenID Connect Core 1.0 section 12.2: this response carries no id_token.
+                var first = await oauth.ForceRefreshTokenAsync(Key, RefreshRequest(), null, CancellationToken.None);
+                Assert.AreEqual(original, first.IdToken);
+                Assert.AreEqual("refresh-2", first.RefreshToken);
+                var afterFirst = await store.GetAsync(Key, CancellationToken.None);
+                Assert.AreEqual(original, afterFirst.IdToken);
+
+                // The next ID token names another subject: still compared with the original one.
+                var ex = await TestHelpers.AssertThrowsAsync<OAuthException>(
+                    () => oauth.ForceRefreshTokenAsync(Key, RefreshRequest(), null, CancellationToken.None));
+
+                StringAssert.Contains("sub", ex.Message);
+                Assert.AreSame(afterFirst, await store.GetAsync(Key, CancellationToken.None), "the stored token is unchanged");
+                Assert.AreEqual(0, bodies.Count);
+            });
+        }
+
         // --- helpers ---
 
         private static string OriginalIdToken()

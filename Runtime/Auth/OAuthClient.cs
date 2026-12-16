@@ -86,6 +86,7 @@ namespace TurboHTTP.Auth
         /// <summary>Creates an authorization request. A <see cref="OAuthConfig.UseOidcDiscovery"/> config without an <see cref="OAuthConfig.AuthorizationEndpoint"/> gets it from the issuer's discovery document first.</summary>
         /// <exception cref="ArgumentException">The config is invalid (see <see cref="OAuthConfig.Validate"/>).</exception>
         /// <exception cref="InvalidOperationException">Discovery was needed and the document failed validation (see <see cref="DiscoverAsync"/>) or names another issuer.</exception>
+        /// <exception cref="UHttpException">Discovery was needed and the discovery request failed.</exception>
         public Task<OAuthAuthorizationRequest> CreateAuthorizationRequestAsync(
             OAuthConfig config,
             CancellationToken ct)
@@ -234,12 +235,15 @@ namespace TurboHTTP.Auth
         /// is used only while the store is empty (#746). Cancelling <paramref name="ct"/> stops this
         /// caller's wait; the shared refresh continues for the other callers. A refreshed ID token is
         /// validated like the first one and must keep its <c>iss</c>, <c>sub</c> and <c>aud</c>
-        /// (OpenID Connect Core 1.0 section 12.2); a rejected one leaves the stored token unchanged.
+        /// (OpenID Connect Core 1.0 section 12.2); a rejected one leaves the stored token unchanged. A refresh
+        /// response without an ID token keeps the stored one.
         /// </remarks>
         /// <exception cref="OAuthException">No refresh token is available, the token endpoint answered
         /// with an error (only <c>invalid_grant</c> removes the stored token and sets
         /// <see cref="OAuthException.ReauthorizationRequired"/>), or the token response or its ID token
         /// failed validation.</exception>
+        /// <exception cref="UHttpException">The token request or, when discovery was needed, the discovery request failed.</exception>
+        /// <exception cref="InvalidOperationException">Discovery was needed and the document failed validation (see <see cref="DiscoverAsync"/>) or names another issuer.</exception>
         public async Task<OAuthToken> RefreshTokenAsync(
             OAuthRefreshRequest request,
             CancellationToken ct)
@@ -285,6 +289,8 @@ namespace TurboHTTP.Auth
         /// rejected the refresh (<see cref="OAuthException.Error"/>; for <c>invalid_grant</c> the stored
         /// token is removed and <see cref="OAuthException.ReauthorizationRequired"/> is set), or the
         /// token response or its ID token failed validation.</exception>
+        /// <exception cref="UHttpException">The token request or, when discovery was needed, the discovery request failed.</exception>
+        /// <exception cref="InvalidOperationException">Discovery was needed and the document failed validation (see <see cref="DiscoverAsync"/>) or names another issuer.</exception>
         public async Task<OAuthToken> ForceRefreshTokenAsync(
             string key,
             OAuthRefreshRequest refreshRequest,
@@ -371,6 +377,8 @@ namespace TurboHTTP.Auth
         /// <exception cref="ArgumentException"><paramref name="key"/> is blank, or <paramref name="refreshRequest"/> has no config.</exception>
         /// <exception cref="OAuthException">The refresh failed: see <see cref="RefreshTokenAsync"/>.</exception>
         /// <exception cref="ObjectDisposedException">The client is disposed.</exception>
+        /// <exception cref="UHttpException">The token request or, when discovery was needed, the discovery request failed.</exception>
+        /// <exception cref="InvalidOperationException">Discovery was needed and the document failed validation (see <see cref="DiscoverAsync"/>) or names another issuer.</exception>
         public async Task<OAuthToken> GetValidTokenAsync(
             string key,
             OAuthRefreshRequest refreshRequest,
@@ -617,15 +625,19 @@ namespace TurboHTTP.Auth
                 ValidateRefreshedIdToken(config, existing, token.IdToken);
 
             // RFC 6749 section 6: the server MAY issue a new refresh token; when it does not,
-            // the client keeps using the one it just presented.
-            if (string.IsNullOrEmpty(token.RefreshToken))
+            // the client keeps using the one it just presented. OpenID Connect Core 1.0 section 12.2:
+            // the response might not contain an id_token; the stored one is kept so a later refreshed
+            // ID token is still compared with the one from the original authentication.
+            var keepRefreshToken = string.IsNullOrEmpty(token.RefreshToken);
+            var keepIdToken = string.IsNullOrEmpty(token.IdToken) && !string.IsNullOrEmpty(existing?.IdToken);
+            if (keepRefreshToken || keepIdToken)
             {
                 token = new OAuthToken(
                     token.AccessToken,
                     token.ExpiresAtUtc,
-                    refreshToken,
+                    keepRefreshToken ? refreshToken : token.RefreshToken,
                     token.TokenType,
-                    token.IdToken,
+                    keepIdToken ? existing.IdToken : token.IdToken,
                     token.Scope);
             }
 
