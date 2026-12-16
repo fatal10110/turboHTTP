@@ -180,5 +180,77 @@ namespace TurboHTTP.Core.Internal
 
             return null;
         }
+
+        /// <summary>
+        /// Throws <see cref="ArgumentException"/> when <paramref name="name"/> and
+        /// <paramref name="value"/> may not be sent as a request header field (#573). The name must
+        /// be an RFC 9110 Section 5.1 token, so names such as "X Y", "Foo:" and the pseudo-header
+        /// form ":path" are rejected. The value must be an RFC 9110 Section 5.5 field value: no NUL,
+        /// CR, LF, other C0 control or DEL (HTAB is allowed), nothing above U+00FF (field octets are
+        /// Latin-1 on both wires) and no leading or trailing SP/HTAB. A null value counts as empty.
+        /// These are the rules the transport's last-line check applies before any byte is written,
+        /// so a field accepted here is not rejected there. Messages never echo the value, and
+        /// name the field only once it is a valid token. Allocation-free unless it throws.
+        /// Shared by the request header API and the WebSocket opening handshake (#1151).
+        /// </summary>
+        internal static void ValidateRequestField(string name, string value)
+        {
+            ValidateRequestFieldName(name);
+            ValidateRequestFieldValue(name, value);
+        }
+
+        /// <summary>
+        /// The name half of <see cref="ValidateRequestField"/>: throws
+        /// <see cref="ArgumentException"/> unless <paramref name="name"/> is a non-empty RFC 9110
+        /// token. The message gives the offending character code and index, never the name.
+        /// </summary>
+        internal static void ValidateRequestFieldName(string name)
+        {
+            if (string.IsNullOrEmpty(name))
+                throw new ArgumentException("Header name cannot be null or empty.", nameof(name));
+
+            for (int i = 0; i < name.Length; i++)
+            {
+                char c = name[i];
+                if (!IsTokenChar(c))
+                {
+                    throw new ArgumentException(
+                        $"Header name contains an invalid character (U+{(int)c:X4} at index {i}); " +
+                        "field names must be RFC 9110 tokens.",
+                        nameof(name));
+                }
+            }
+        }
+
+        /// <summary>
+        /// The value half of <see cref="ValidateRequestField"/>: throws
+        /// <see cref="ArgumentException"/> when <paramref name="value"/> is not a valid field value.
+        /// <paramref name="name"/> must already be a validated token; the message names it and the
+        /// offending character code, never the value.
+        /// </summary>
+        internal static void ValidateRequestFieldValue(string name, string value)
+        {
+            if (string.IsNullOrEmpty(value))
+                return;
+
+            var span = value.AsSpan();
+            int invalid = IndexOfInvalidFieldValueChar(span);
+            if (invalid >= 0)
+            {
+                throw new ArgumentException(
+                    $"Header value for '{name}' contains an invalid character (U+{(int)span[invalid]:X4} " +
+                    $"at index {invalid}); control characters other than HTAB, DEL and characters above " +
+                    "U+00FF are not allowed (RFC 9110 Section 5.5).",
+                    nameof(value));
+            }
+
+            if (IsOws(span[0]) || IsOws(span[span.Length - 1]))
+            {
+                throw new ArgumentException(
+                    $"Header value for '{name}' has leading or trailing whitespace, " +
+                    "which is not part of a field value (RFC 9110 Section 5.5).",
+                    nameof(value));
+            }
+        }
     }
 }
