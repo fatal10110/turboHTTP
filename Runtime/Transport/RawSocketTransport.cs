@@ -363,18 +363,52 @@ namespace TurboHTTP.Transport
                    length > 0;
         }
 
+        /// <summary>
+        /// Whether <paramref name="timeout"/> arms the request timer (#824). The public entry points
+        /// accept only positive values up to <see cref="int.MaxValue"/> milliseconds or
+        /// <see cref="System.Threading.Timeout.InfiniteTimeSpan"/> (#570); a request that bypassed them
+        /// (an interceptor or a caller setting it internally) is handled here: infinite and values above
+        /// the timer range mean no timeout, a negative value fails as
+        /// <see cref="UHttpErrorType.InvalidRequest"/> instead of an exception from CancelAfter.
+        /// </summary>
+        private static bool IsTimerTimeout(TimeSpan timeout)
+        {
+            if (timeout == System.Threading.Timeout.InfiniteTimeSpan || timeout.TotalMilliseconds > int.MaxValue)
+                return false;
+
+            if (timeout < TimeSpan.Zero)
+            {
+                throw new UHttpException(new UHttpError(
+                    UHttpErrorType.InvalidRequest,
+                    "The request timeout must be positive or Timeout.InfiniteTimeSpan."));
+            }
+
+            return true;
+        }
+
         private async Task DispatchCoreAsync(
             UHttpRequest request,
             IHttpHandler handler,
             RequestContext context,
             CancellationToken cancellationToken = default)
         {
+            // #824: a disposed transport and an unusable timeout fail through handler.OnResponseError as
+            // UHttpException(InvalidRequest), never as a raw exception out of DispatchAsync.
             if (Volatile.Read(ref _disposed) != 0)
-                throw new ObjectDisposedException(nameof(RawSocketTransport));
+            {
+                throw new UHttpException(new UHttpError(
+                    UHttpErrorType.InvalidRequest,
+                    "The transport has been disposed.",
+                    new ObjectDisposedException(nameof(RawSocketTransport))));
+            }
+
+            var timeout = request.Timeout;
+            bool enforceTimeout = IsTimerTimeout(timeout);
 
             // 1. Create timeout enforcement (the transport lifetime is linked in: Dispose cancels it, #858)
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetimeCts.Token);
-            timeoutCts.CancelAfter(request.Timeout);
+            if (enforceTimeout)
+                timeoutCts.CancelAfter(timeout);
             var ct = timeoutCts.Token;
 
             // 2. Validate URI and extract connection params

@@ -103,13 +103,12 @@ namespace TurboHTTP.Tests.Core
         }
 
         [Test]
-        public void UHttpRequest_WithTimeout_AcceptsBoundaryValues()
+        public void UHttpRequest_WithTimeout_BoundaryValues()
         {
             var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test"));
 
-            var zeroTimeout = request.WithTimeout(TimeSpan.Zero);
-            Assert.AreSame(request, zeroTimeout);
-            Assert.AreEqual(TimeSpan.Zero, zeroTimeout.Timeout);
+            // #570: zero is not a usable timeout; Timeout.InfiniteTimeSpan (-1 ms) is.
+            Assert.Throws<ArgumentOutOfRangeException>(() => request.WithTimeout(TimeSpan.Zero));
 
             var negativeOne = request.WithTimeout(TimeSpan.FromMilliseconds(-1));
             Assert.AreSame(request, negativeOne);

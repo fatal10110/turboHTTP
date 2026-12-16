@@ -82,25 +82,17 @@ namespace TurboHTTP.Tests.Core
             Assert.AreEqual(UHttpErrorType.InvalidRequest, ex.HttpError.Type);
         }
 
-        [Test]
-        public void CreateRequest_NonHttpBaseUrl_ThrowsInvalidRequest()
-        {
-            using var client = new UHttpClient(new UHttpClientOptions { BaseUrl = "ftp://example.com/" });
-
-            var ex = Assert.Throws<UHttpException>(() => client.Get("/data"));
-            Assert.AreEqual(UHttpErrorType.InvalidRequest, ex.HttpError.Type);
-        }
-
+        // #557: an invalid BaseUrl now fails at construction (OptionsValidationTests); the value is
+        // still never echoed.
+        [TestCase("ftp://example.com/")]
         [TestCase("api.example.com")]
         [TestCase("/api")]
         [TestCase("https://")]
-        public void CreateRequest_InvalidBaseUrl_ThrowsInvalidRequest(string baseUrl)
+        public void Constructor_InvalidBaseUrl_ThrowsArgumentException(string baseUrl)
         {
-            using var client = new UHttpClient(new UHttpClientOptions { BaseUrl = baseUrl });
-
-            var ex = Assert.Throws<UHttpException>(() => client.Get("/data"));
-            Assert.AreEqual(UHttpErrorType.InvalidRequest, ex.HttpError.Type);
-            StringAssert.DoesNotContain(baseUrl, ex.HttpError.Message);
+            var ex = Assert.Throws<ArgumentException>(() =>
+                new UHttpClient(new UHttpClientOptions { BaseUrl = baseUrl }));
+            StringAssert.DoesNotContain(baseUrl, ex.Message);
         }
 
         // ---- #564 ----

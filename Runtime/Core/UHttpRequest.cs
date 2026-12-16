@@ -125,8 +125,12 @@ namespace TurboHTTP.Core
         /// <param name="uri">The target URI.</param>
         /// <param name="headers">Optional headers.</param>
         /// <param name="body">Optional body as a byte array.</param>
-        /// <param name="timeout">Optional timeout duration.</param>
+        /// <param name="timeout">Optional timeout duration: positive and at most <see cref="int.MaxValue"/>
+        /// milliseconds, or <see cref="System.Threading.Timeout.InfiniteTimeSpan"/>. Default 30 seconds.</param>
         /// <param name="metadata">Optional metadata dictionary.</param>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="timeout"/> is zero, negative (other
+        /// than <see cref="System.Threading.Timeout.InfiniteTimeSpan"/>) or above <see cref="int.MaxValue"/>
+        /// milliseconds.</exception>
         public UHttpRequest(
             HttpMethod method,
             Uri uri,
@@ -140,7 +144,7 @@ namespace TurboHTTP.Core
                 headers,
                 body != null ? (UHttpRequestBody)new BufferedRequestBody(body) : new EmptyRequestBody(),
                 ownsContent: true,
-                timeout,
+                timeout.HasValue ? ValidateTimeout(timeout.Value, nameof(timeout)) : (TimeSpan?)null,
                 metadata)
         {
             _timeoutExplicit = timeout.HasValue;
@@ -346,10 +350,15 @@ namespace TurboHTTP.Core
         /// <summary>
         /// Sets the timeout for this request. Note: Mutates the request in-place.
         /// </summary>
+        /// <param name="timeout">Positive and at most <see cref="int.MaxValue"/> milliseconds, or
+        /// <see cref="System.Threading.Timeout.InfiniteTimeSpan"/> for no timeout.</param>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="timeout"/> is zero, negative (other
+        /// than <see cref="System.Threading.Timeout.InfiniteTimeSpan"/>) or above <see cref="int.MaxValue"/>
+        /// milliseconds (for example <see cref="TimeSpan.MaxValue"/>).</exception>
         public UHttpRequest WithTimeout(TimeSpan timeout)
         {
             ThrowIfDisposed();
-            Timeout = timeout;
+            Timeout = ValidateTimeout(timeout, nameof(timeout));
             _timeoutExplicit = true;
             _metadata[RequestMetadataKeys.ExplicitTimeout] = true;
             return this;
@@ -615,6 +624,28 @@ namespace TurboHTTP.Core
             while (Interlocked.CompareExchange(ref _responseHoldCount, current - 1, current) != current);
 
             TryCompleteLease();
+        }
+
+        /// <summary>
+        /// The request timeout rule of the public entry points (#570): positive and at most
+        /// <see cref="int.MaxValue"/> milliseconds (the timer range of CancelAfter), or
+        /// <see cref="System.Threading.Timeout.InfiniteTimeSpan"/>. Anything else throws
+        /// <see cref="ArgumentOutOfRangeException"/> naming <paramref name="paramName"/>, so a bad value
+        /// fails where it is set instead of failing every send.
+        /// </summary>
+        internal static TimeSpan ValidateTimeout(TimeSpan timeout, string paramName)
+        {
+            if (timeout == System.Threading.Timeout.InfiniteTimeSpan)
+                return timeout;
+            if (timeout <= TimeSpan.Zero)
+                throw new ArgumentOutOfRangeException(paramName, "Must be positive or Timeout.InfiniteTimeSpan.");
+            if (timeout.TotalMilliseconds > int.MaxValue)
+            {
+                throw new ArgumentOutOfRangeException(paramName,
+                    "Must be less than or equal to Int32.MaxValue milliseconds, or Timeout.InfiniteTimeSpan.");
+            }
+
+            return timeout;
         }
 
         internal void SetTimeoutInternal(TimeSpan timeout)

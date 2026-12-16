@@ -19,9 +19,8 @@ namespace TurboHTTP.Core
     {
         private readonly UHttpClientOptions _options;
 
-        // BaseUrl parsed once, on the first relative URL (#563). _options is an immutable snapshot, so racing
-        // first calls parse the same value; the reference is published through Volatile (ARM64).
-        private Uri _baseUri;
+        // BaseUrl, parsed and validated once by the constructor (#557, #563); null without a BaseUrl.
+        private readonly Uri _baseUri;
         // The pipeline terminal. For a client on the shared default it is a SharedDefaultTransport that
         // resolves HttpTransportFactory.Default on every dispatch (#1328); otherwise the client's own transport.
         private readonly IHttpTransport _transport;
@@ -138,12 +137,23 @@ namespace TurboHTTP.Core
             if (_options.Streaming == null)
                 _options.Streaming = new StreamingOptions();
 
-            if (_options.Http2.MaxDecodedHeaderBytes <= 0)
+            // #557: the whole snapshot is validated once, before any transport is created. Values the
+            // setters already guard (DefaultTimeout, Http2, ConnectionPool, Streaming) are not re-checked.
+            if (!TryParseBaseUrl(_options.BaseUrl, out _baseUri))
+            {
+                // The value is not echoed: a BaseUrl may carry user info or tokens.
+                throw new ArgumentException(
+                    "UHttpClientOptions.BaseUrl must be an absolute URI with an http or https scheme and a host.",
+                    nameof(options));
+            }
+
+            _options.Proxy?.Validate();
+            if (!IsValidPluginShutdownTimeout(_options.PluginShutdownTimeout))
             {
                 throw new ArgumentOutOfRangeException(
-                    nameof(_options.Http2.MaxDecodedHeaderBytes),
-                    _options.Http2.MaxDecodedHeaderBytes,
-                    "Must be greater than 0.");
+                    nameof(options),
+                    "UHttpClientOptions.PluginShutdownTimeout must be positive and at most Int32.MaxValue " +
+                    "milliseconds, or Timeout.InfiniteTimeSpan.");
             }
 
             // Validated before any transport is created, so a rejected configuration leaks nothing (#55).
@@ -890,36 +900,52 @@ namespace TurboHTTP.Core
                 return RequireHttpScheme(absoluteUri);
             }
 
-            var baseUrl = _options.BaseUrl;
-            if (string.IsNullOrEmpty(baseUrl))
+            if (_baseUri == null)
             {
                 // The URL is not echoed: it can carry credentials or query secrets (#571).
                 throw new InvalidOperationException(
                     "Cannot resolve a relative URL without a BaseUrl configured in UHttpClientOptions.");
             }
 
-            var baseUri = Volatile.Read(ref _baseUri);
-            if (baseUri == null)
-            {
-                if (!Uri.TryCreate(
-                        baseUrl.EndsWith("/", StringComparison.Ordinal) ? baseUrl : baseUrl + "/",
-                        UriKind.Absolute,
-                        out baseUri)
-                    || !HasUriScheme(baseUrl)
-                    || baseUri.Host.Length == 0)
-                {
-                    // The value is not echoed: a BaseUrl may carry user info or tokens.
-                    throw new UHttpException(new UHttpError(
-                        UHttpErrorType.InvalidRequest,
-                        "The configured BaseUrl is not a valid absolute URI."));
-                }
+            // Validated and parsed by the constructor (#557).
+            var relative = new Uri(url.TrimStart('/'), UriKind.Relative);
+            return RequireHttpScheme(new Uri(_baseUri, relative));
+        }
 
-                Volatile.Write(ref _baseUri, baseUri);
+        /// <summary>
+        /// Parses <see cref="UHttpClientOptions.BaseUrl"/> once at construction (#557): null or empty means
+        /// none (<paramref name="baseUri"/> null); otherwise it must be an absolute http or https URI
+        /// with a host.
+        /// </summary>
+        private static bool TryParseBaseUrl(string baseUrl, out Uri baseUri)
+        {
+            baseUri = null;
+            if (string.IsNullOrEmpty(baseUrl))
+                return true;
+
+            if (!Uri.TryCreate(
+                    baseUrl.EndsWith("/", StringComparison.Ordinal) ? baseUrl : baseUrl + "/",
+                    UriKind.Absolute,
+                    out var parsed)
+                || !HasUriScheme(baseUrl)
+                || parsed.Host.Length == 0
+                || !(string.Equals(parsed.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(parsed.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
             }
 
-            var relative = new Uri(url.TrimStart('/'), UriKind.Relative);
-            return RequireHttpScheme(new Uri(baseUri, relative));
+            baseUri = parsed;
+            return true;
         }
+
+        /// <summary>
+        /// #557: the request timeout range (positive up to <see cref="int.MaxValue"/> ms, or infinite), so
+        /// the shutdown timers of unregister and dispose cannot throw later.
+        /// </summary>
+        private static bool IsValidPluginShutdownTimeout(TimeSpan timeout) =>
+            timeout == Timeout.InfiniteTimeSpan ||
+            (timeout > TimeSpan.Zero && timeout.TotalMilliseconds <= int.MaxValue);
 
         /// <summary>RFC 3986 section 3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":".</summary>
         private static bool HasUriScheme(string url)
