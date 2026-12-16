@@ -231,8 +231,11 @@ namespace TurboHTTP.Transport.Connection
         /// Link-local (169.254/16), multicast (224/4) and the limited broadcast address never are:
         /// they are scoped to the local IPv4 link, which a translator cannot reach. Under the
         /// Well-Known Prefix 64:ff9b::/96 every non-global address is also refused (RFC 6052
-        /// section 3.1: translators MUST drop such packets): 0/8, 10/8, 100.64/10, 127/8, 172.16/12
-        /// and 192.168/16. A Network-Specific Prefix may carry those private ranges.
+        /// section 3.1: the WKP MUST NOT represent non-global IPv4 addresses): the blocks the IANA
+        /// IPv4 special-purpose registry (RFC 6890) marks "Globally Reachable = False", namely 0/8,
+        /// 10/8, 100.64/10, 127/8, 172.16/12, 192.0.0/24 (except the global 192.0.0.9 and
+        /// 192.0.0.10), 192.0.2/24, 192.168/16, 198.18/15, 198.51.100/24, 203.0.113/24 and 240/4.
+        /// A Network-Specific Prefix may carry those ranges.
         /// </summary>
         internal static bool IsSynthesisAllowed(Nat64Prefix prefix, IPAddress ipv4)
         {
@@ -256,15 +259,56 @@ namespace TurboHTTP.Transport.Connection
             || (v4[0] & 0xF0) == 224
             || (v4[0] == 255 && v4[1] == 255 && v4[2] == 255 && v4[3] == 255);
 
-        // Non-global ranges the Well-Known Prefix must not carry (RFC 6052 section 3.1, RFC 6890).
-        private static bool IsNonGlobal(byte[] v4) =>
-            v4[0] == 0                                   // 0.0.0.0/8 "this network"
-            || v4[0] == 10                               // 10.0.0.0/8 (RFC 1918)
-            || (v4[0] == 100 && (v4[1] & 0xC0) == 64)    // 100.64.0.0/10 shared address space (RFC 6598)
-            || v4[0] == 127                              // 127.0.0.0/8 loopback
-            || (v4[0] == 172 && (v4[1] & 0xF0) == 16)    // 172.16.0.0/12 (RFC 1918)
-            || (v4[0] == 192 && v4[1] == 168)            // 192.168.0.0/16 (RFC 1918)
-            || IsNeverSynthesized(v4);
+        // Non-global ranges the Well-Known Prefix must not carry (RFC 6052 section 3.1): the IANA
+        // IPv4 special-purpose registry (RFC 6890) entries with "Globally Reachable = False".
+        // The link-scoped blocks of IsNeverSynthesized are checked before this table.
+        private static readonly Ipv4Block[] s_nonGlobalBlocks =
+        {
+            new Ipv4Block(0x00000000u, 8),  // 0.0.0.0/8 "this network" (RFC 791)
+            new Ipv4Block(0x0A000000u, 8),  // 10.0.0.0/8 private (RFC 1918)
+            new Ipv4Block(0x64400000u, 10), // 100.64.0.0/10 shared address space (RFC 6598)
+            new Ipv4Block(0x7F000000u, 8),  // 127.0.0.0/8 loopback (RFC 1122)
+            new Ipv4Block(0xAC100000u, 12), // 172.16.0.0/12 private (RFC 1918)
+            new Ipv4Block(0xC0000000u, 24), // 192.0.0.0/24 IETF protocol assignments (RFC 6890)
+            new Ipv4Block(0xC0000200u, 24), // 192.0.2.0/24 TEST-NET-1 (RFC 5737)
+            new Ipv4Block(0xC0A80000u, 16), // 192.168.0.0/16 private (RFC 1918)
+            new Ipv4Block(0xC6120000u, 15), // 198.18.0.0/15 benchmarking (RFC 2544)
+            new Ipv4Block(0xC6336400u, 24), // 198.51.100.0/24 TEST-NET-2 (RFC 5737)
+            new Ipv4Block(0xCB007100u, 24), // 203.0.113.0/24 TEST-NET-3 (RFC 5737)
+            new Ipv4Block(0xF0000000u, 4),  // 240.0.0.0/4 reserved (RFC 1112)
+        };
+
+        private static bool IsNonGlobal(byte[] v4)
+        {
+            uint address = ((uint)v4[0] << 24) | ((uint)v4[1] << 16) | ((uint)v4[2] << 8) | v4[3];
+
+            // 192.0.0.9/32 (PCP anycast, RFC 7723) and 192.0.0.10/32 (TURN anycast, RFC 8155) are
+            // globally reachable inside 192.0.0.0/24.
+            if (address == 0xC0000009u || address == 0xC000000Au)
+                return false;
+
+            for (int i = 0; i < s_nonGlobalBlocks.Length; i++)
+            {
+                if (s_nonGlobalBlocks[i].Contains(address))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private readonly struct Ipv4Block
+        {
+            private readonly uint _network;
+            private readonly uint _mask;
+
+            public Ipv4Block(uint network, int prefixLength)
+            {
+                _mask = prefixLength == 0 ? 0u : uint.MaxValue << (32 - prefixLength);
+                _network = network & _mask;
+            }
+
+            public bool Contains(uint address) => (address & _mask) == _network;
+        }
 
         // 64:ff9b::/96 (RFC 6052 section 2.1). 64:ff9b:1::/48 (RFC 8215) is a Network-Specific Prefix.
         private static bool IsWellKnownPrefix(Nat64Prefix prefix)

@@ -28,6 +28,16 @@ namespace TurboHTTP.Tests.Transport
         [TestCase("172.16.0.1")]
         [TestCase("172.31.255.254")]
         [TestCase("192.168.1.20")]
+        [TestCase("192.0.0.1")]
+        [TestCase("192.0.0.170")]
+        [TestCase("192.0.0.255")]
+        [TestCase("192.0.2.33")]
+        [TestCase("198.18.0.1")]
+        [TestCase("198.19.255.254")]
+        [TestCase("198.51.100.7")]
+        [TestCase("203.0.113.9")]
+        [TestCase("240.0.0.1")]
+        [TestCase("254.255.255.254")]
         [TestCase("169.254.1.1")]
         [TestCase("224.0.0.1")]
         [TestCase("239.255.255.250")]
@@ -48,7 +58,14 @@ namespace TurboHTTP.Tests.Transport
         }
 
         // Range edges just outside the refused blocks still synthesize under the Well-Known Prefix.
-        [TestCase("192.0.2.33")]
+        [TestCase("192.0.0.9")]
+        [TestCase("192.0.0.10")]
+        [TestCase("192.0.1.1")]
+        [TestCase("192.0.3.0")]
+        [TestCase("198.17.255.255")]
+        [TestCase("198.20.0.0")]
+        [TestCase("198.51.99.255")]
+        [TestCase("203.0.114.0")]
         [TestCase("100.63.255.255")]
         [TestCase("100.128.0.1")]
         [TestCase("172.15.255.255")]
@@ -64,8 +81,11 @@ namespace TurboHTTP.Tests.Transport
         }
 
         // RFC 6052 section 3.1 restricts only the Well-Known Prefix: a Network-Specific Prefix may
-        // carry private and shared IPv4 space.
+        // carry private, shared, documentation, benchmarking and reserved IPv4 space.
         [TestCase("10.0.0.1", "2001:db8:a00:1::")]
+        [TestCase("192.0.2.33", "2001:db8:c000:221::")]
+        [TestCase("198.18.0.1", "2001:db8:c612:1::")]
+        [TestCase("240.0.0.1", "2001:db8:f000:1::")]
         [TestCase("192.168.1.20", "2001:db8:c0a8:114::")]
         [TestCase("100.64.0.1", "2001:db8:6440:1::")]
         public void NetworkSpecificPrefix_PrivateLiteral_ConnectsThroughSynthesizedAddress(string literal, string expected)
@@ -95,6 +115,10 @@ namespace TurboHTTP.Tests.Transport
 
         [TestCase("64:ff9b::", 96, "10.0.0.1", false)]
         [TestCase("64:ff9b::", 96, "8.8.8.8", true)]
+        [TestCase("64:ff9b::", 96, "192.0.2.33", false)]
+        [TestCase("64:ff9b::", 96, "192.0.0.9", true)]
+        [TestCase("64:ff9b::", 96, "203.0.113.1", false)]
+        [TestCase("64:ff9b:1::", 48, "240.0.0.1", true)]
         [TestCase("64:ff9b:1::", 48, "10.0.0.1", true)]   // RFC 8215 local-use prefix is network-specific
         [TestCase("64:ff9b:1::", 48, "169.254.0.1", false)]
         [TestCase("2001:db8:122:344::", 96, "127.0.0.1", true)]
