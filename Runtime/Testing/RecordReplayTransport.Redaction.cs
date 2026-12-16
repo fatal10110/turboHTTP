@@ -404,6 +404,11 @@ namespace TurboHTTP.Testing
         // value of a sensitive field is replaced and every other byte is kept as recorded.
         private byte[] RedactFormBody(ReadOnlyMemory<byte> body)
         {
+            // Nothing to redact: keep the body as is, as BodyNeedsRedaction (and so the replay key) assumes. Even a
+            // body that is not UTF-8 is not replaced by the placeholder then.
+            if (_redactionPolicy.JsonBodyFieldNameCount == 0 && _redactionPolicy.QueryParameterNameCount == 0)
+                return ToExactByteArray(body);
+
             string text;
             try
             {

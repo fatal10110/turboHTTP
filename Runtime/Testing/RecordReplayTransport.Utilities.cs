@@ -131,8 +131,9 @@ namespace TurboHTTP.Testing
             }
             catch (Exception ex)
             {
-                // One clause (#320). A body that cannot be read is a request failure (error model: UHttpException).
-                if (ex is OperationCanceledException)
+                // One clause (#320). A body that cannot be read is a request failure (error model: UHttpException);
+                // cancellation and an error that already has a type pass through unchanged.
+                if (ex is OperationCanceledException || ex is UHttpException)
                     throw;
 
                 throw new UHttpException(new UHttpError(

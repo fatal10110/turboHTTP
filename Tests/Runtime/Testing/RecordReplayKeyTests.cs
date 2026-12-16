@@ -287,6 +287,59 @@ namespace TurboHTTP.Tests.Testing
             Assert.That(decoded, Does.Contain("password=" + Uri.EscapeDataString(RecordReplayRedactionPolicy.DefaultRedactedValue)));
         }
 
+        // Review of #1447: with no field names to redact, a form body that is not UTF-8 is hashed as is when it
+        // is recorded, as the replay key (which skips redaction then) expects, so the request still replays.
+        [Test]
+        public void NonUtf8FormBody_WithNoFieldNamesToRedact_StillReplays()
+        {
+            var policy = new RecordReplayRedactionPolicy();
+            policy.QueryParameterNames.Clear();
+            policy.JsonBodyFieldNames.Clear();
+            var latin1Form = new byte[] { 0x6E, 0x61, 0x6D, 0x65, 0x3D, 0x63, 0x61, 0x66, 0xE9 }; // "name=caf\xE9"
+
+            var inner = new MockTransport();
+            inner.EnqueueResponse(HttpStatusCode.OK, body: Encoding.UTF8.GetBytes("form"));
+            using (var transport = RecordTransport(inner, policy))
+            {
+                Assert.IsNull(Dispatch(transport, FormPost(latin1Form)).Error);
+                transport.SaveRecordings();
+            }
+
+            using var replay = ReplayTransport(policy);
+            var replayed = Dispatch(replay, FormPost(latin1Form));
+            Assert.IsNull(replayed.Error, replayed.Error?.Message);
+            Assert.AreEqual("form", replayed.Body);
+        }
+
+        // #1086: an error typed Cancelled that the inner transport reports after the caller cancelled is not
+        // recorded either, even when it carries no OperationCanceledException.
+        [Test]
+        public void CancelledErrorAfterCallerCancel_RecordsNoInteraction()
+        {
+            using var cts = new CancellationTokenSource();
+            var handler = new Collector();
+
+            using (var transport = RecordTransport(new CancelledErrorTransport(cts)))
+            {
+                var request = new UHttpRequest(HttpMethod.GET, new Uri("https://stream.example.test/cancel"));
+                Task.Run(async () =>
+                        await transport.DispatchAsync(request, handler, new RequestContext(request), cts.Token))
+                    .GetAwaiter().GetResult();
+                transport.SaveRecordings();
+            }
+
+            Assert.IsNotNull(handler.Error, "the caller still sees the failure");
+            Assert.AreEqual(UHttpErrorType.Cancelled, handler.Error.HttpError.Type);
+            Assert.That(File.ReadAllText(_path), Does.Not.Contain("\"RequestKey\""), "no entry is recorded");
+        }
+
+        private static UHttpRequest FormPost(byte[] body)
+        {
+            var headers = new HttpHeaders();
+            headers.Set("Content-Type", "application/x-www-form-urlencoded");
+            return new UHttpRequest(HttpMethod.POST, new Uri("https://api.example.test/form"), headers, body);
+        }
+
         private void Record(UHttpRequest request)
         {
             Record(null, request);
@@ -317,11 +370,12 @@ namespace TurboHTTP.Tests.Testing
             return new RecordReplayTransport(inner, options);
         }
 
-        private RecordReplayTransport ReplayTransport()
+        private RecordReplayTransport ReplayTransport(RecordReplayRedactionPolicy policy = null)
         {
-            return new RecordReplayTransport(
-                innerTransport: null,
-                new RecordReplayTransportOptions { Mode = RecordReplayMode.Replay, RecordingPath = _path });
+            var options = new RecordReplayTransportOptions { Mode = RecordReplayMode.Replay, RecordingPath = _path };
+            if (policy != null)
+                options.RedactionPolicy = policy;
+            return new RecordReplayTransport(innerTransport: null, options);
         }
 
         private static UHttpRequest Upload(byte[] body)
@@ -438,6 +492,43 @@ namespace TurboHTTP.Tests.Testing
                 var headers = new HttpHeaders();
                 headers.Set("Content-Type", "application/octet-stream");
                 await safeHandler.OnResponseStartAsync(200, headers, _source, context);
+            }
+
+            public ValueTask<UHttpResponse> SendAsync(
+                UHttpRequest request,
+                RequestContext context,
+                CancellationToken cancellationToken = default)
+            {
+                throw new NotSupportedException();
+            }
+
+            public void Dispose()
+            {
+            }
+        }
+
+        // Cancels the caller's token, then reports a Cancelled error with no inner exception.
+        private sealed class CancelledErrorTransport : IHttpTransport
+        {
+            private readonly CancellationTokenSource _caller;
+
+            internal CancelledErrorTransport(CancellationTokenSource caller)
+            {
+                _caller = caller;
+            }
+
+            public Task DispatchAsync(
+                UHttpRequest request,
+                IHttpHandler handler,
+                RequestContext context,
+                CancellationToken cancellationToken = default)
+            {
+                handler.OnRequestStart(request, context);
+                _caller.Cancel();
+                handler.OnResponseError(
+                    new UHttpException(new UHttpError(UHttpErrorType.Cancelled, "cancelled by the caller")),
+                    context);
+                return Task.CompletedTask;
             }
 
             public ValueTask<UHttpResponse> SendAsync(
