@@ -128,12 +128,8 @@ namespace TurboHTTP.JSON
             if (body.Length > MaxRedactedInputBytes)
                 return Placeholder;
 
-            var contentEncoding = headers?.Get("Content-Encoding");
-            if (!string.IsNullOrWhiteSpace(contentEncoding) &&
-                !string.Equals(contentEncoding.Trim(), "identity", StringComparison.OrdinalIgnoreCase))
-            {
+            if (HasContentCoding(headers))
                 return Placeholder;
-            }
 
             string text;
             try
@@ -146,28 +142,84 @@ namespace TurboHTTP.JSON
                 return Placeholder;
             }
 
-            switch (Classify(headers?.Get("Content-Type"), text))
+            switch (Classify(headers, text))
             {
                 case BodyKind.Json:
                     return RedactJson(text);
                 case BodyKind.Form:
                     return RedactForm(text);
                 case BodyKind.Text:
-                    return UrlRedaction.RedactUrlsInText(text, Placeholder);
+                    // A text or XML label on a JSON-shaped body: sniff toward redaction.
+                    return LooksLikeJson(text)
+                        ? RedactJson(text)
+                        : UrlRedaction.RedactUrlsInText(text, Placeholder);
                 default:
                     return Placeholder;
             }
         }
 
-        private static BodyKind Classify(string contentType, string text)
+        // Every Content-Encoding value counts (several header lines or a comma list); anything but
+        // identity means the bytes are still coded and cannot be redacted.
+        private static bool HasContentCoding(HttpHeaders headers)
         {
-            if (string.IsNullOrWhiteSpace(contentType))
+            var values = headers?.GetValues("Content-Encoding");
+            if (values == null)
+                return false;
+
+            for (int i = 0; i < values.Count; i++)
+            {
+                var codings = values[i]?.Split(',');
+                if (codings == null)
+                    continue;
+
+                for (int j = 0; j < codings.Length; j++)
+                {
+                    var coding = codings[j].Trim();
+                    if (coding.Length != 0 && !string.Equals(coding, "identity", StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
+        // Mirrors MonitorBodyRedaction.Classify: every Content-Type value is read (several header lines
+        // or a comma list); more than one media type is ambiguous and fails closed.
+        private static BodyKind Classify(HttpHeaders headers, string text)
+        {
+            var values = headers?.GetValues("Content-Type");
+            string mediaType = null;
+            var mediaTypes = 0;
+            if (values != null)
+            {
+                for (int i = 0; i < values.Count; i++)
+                {
+                    var parts = values[i]?.Split(',');
+                    if (parts == null)
+                        continue;
+
+                    for (int j = 0; j < parts.Length; j++)
+                    {
+                        var part = parts[j];
+                        var semicolon = part.IndexOf(';');
+                        var candidate = (semicolon >= 0 ? part.Substring(0, semicolon) : part).Trim();
+                        if (candidate.Length == 0 || candidate.IndexOf('/') < 0)
+                            continue; // empty, or a parameter value that contained a comma
+
+                        mediaTypes++;
+                        mediaType = candidate;
+                    }
+                }
+            }
+
+            if (mediaTypes == 0)
                 return LooksLikeJson(text) ? BodyKind.Json : BodyKind.Text;
 
-            var semicolon = contentType.IndexOf(';');
-            var mediaType = (semicolon >= 0 ? contentType.Substring(0, semicolon) : contentType).Trim();
+            if (mediaTypes > 1)
+                return BodyKind.Other;
 
             if (string.Equals(mediaType, ContentTypes.Json, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(mediaType, "text/json", StringComparison.OrdinalIgnoreCase) ||
                 mediaType.EndsWith("+json", StringComparison.OrdinalIgnoreCase))
             {
                 return BodyKind.Json;

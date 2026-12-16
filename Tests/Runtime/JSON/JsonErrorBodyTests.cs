@@ -149,6 +149,75 @@ namespace TurboHTTP.Tests.JSON
         }
 
         [Test]
+        public void GetJsonAsync_TextJsonContentType_IsRedactedAsJson()
+        {
+            var ex = SendGet(HttpStatusCode.BadRequest, ContentType("text/json; charset=utf-8"),
+                "{\"access_token\":\"abc\",\"reason\":\"bad\"}");
+
+            Assert.AreEqual("{\"access_token\":\"[REDACTED]\",\"reason\":\"bad\"}", ex.HttpError.ResponseBody);
+        }
+
+        [Test]
+        public void GetJsonAsync_SeveralMediaTypesInOneValue_FailsClosed()
+        {
+            var ex = SendGet(HttpStatusCode.BadRequest, ContentType("text/plain, application/json"),
+                "{\"access_token\":\"abc\"}");
+
+            Assert.AreEqual("[REDACTED]", ex.HttpError.ResponseBody);
+        }
+
+        [Test]
+        public void GetJsonAsync_SeveralContentTypeLines_FailsClosed()
+        {
+            var headers = new HttpHeaders();
+            headers.Add("Content-Type", "text/plain");
+            headers.Add("Content-Type", "application/json");
+
+            var ex = SendGet(HttpStatusCode.BadRequest, headers, "{\"access_token\":\"abc\"}");
+
+            Assert.AreEqual("[REDACTED]", ex.HttpError.ResponseBody);
+        }
+
+        [Test]
+        public void GetJsonAsync_ContentTypeParameterWithComma_IsStillOneMediaType()
+        {
+            var ex = SendGet(HttpStatusCode.BadRequest, ContentType("application/json; profile=\"a,b\""),
+                "{\"password\":\"p\",\"reason\":\"bad\"}");
+
+            Assert.AreEqual("{\"password\":\"[REDACTED]\",\"reason\":\"bad\"}", ex.HttpError.ResponseBody);
+        }
+
+        [Test]
+        public void GetJsonAsync_TextPlainJsonLookingBody_IsRedactedAsJson()
+        {
+            var ex = SendGet(HttpStatusCode.Unauthorized, ContentType("text/plain"),
+                "{\"access_token\":\"abc\",\"reason\":\"expired\"}");
+
+            Assert.AreEqual("{\"access_token\":\"[REDACTED]\",\"reason\":\"expired\"}", ex.HttpError.ResponseBody);
+        }
+
+        [Test]
+        public void GetJsonAsync_XmlLabelledJsonLookingBodyThatDoesNotParse_FailsClosed()
+        {
+            var ex = SendGet(HttpStatusCode.BadRequest, ContentType("application/xml"),
+                "{\"access_token\":\"abc\"");
+
+            Assert.AreEqual("[REDACTED]", ex.HttpError.ResponseBody);
+        }
+
+        [Test]
+        public void GetJsonAsync_SecondContentEncodingLine_FailsClosed()
+        {
+            var headers = ContentType("text/plain");
+            headers.Add("Content-Encoding", "identity");
+            headers.Add("Content-Encoding", "gzip");
+
+            var ex = SendGet(HttpStatusCode.BadRequest, headers, "plain words");
+
+            Assert.AreEqual("[REDACTED]", ex.HttpError.ResponseBody);
+        }
+
+        [Test]
         public void GetJsonAsync_NonSuccessWithEmptyBody_ResponseBodyIsNull()
         {
             var ex = SendGet(HttpStatusCode.NotFound, null, null);
