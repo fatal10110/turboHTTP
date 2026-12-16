@@ -3,6 +3,7 @@ using System.Collections;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
+using TurboHTTP.Tests.Transport;
 using TurboHTTP.Unity;
 using TurboHTTP.Unity.WebSocket;
 using TurboHTTP.WebSocket;
@@ -203,7 +204,7 @@ namespace TurboHTTP.Tests.UnityModule
         public IEnumerator DestroyedDispatcher_WorkerDispatchRecoversWithoutMainThreadAccess()
         {
             if (!Application.isPlaying)
-                Assert.Ignore("The PlayerLoop recovery runs only in Play Mode.");
+                TestRequirements.IgnoreEnvironment("The PlayerLoop recovery runs only in Play Mode.");
 
             var old = MainThreadDispatcher.Instance;
             Assert.IsNotNull(old);
