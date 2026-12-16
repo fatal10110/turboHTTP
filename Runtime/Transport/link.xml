@@ -69,4 +69,16 @@
     <type fullname="TurboHTTP.Transport.TransportModuleInitializer" preserve="all"/>
     <type fullname="TurboHTTP.Transport.RawSocketTransport" preserve="all"/>
   </assembly>
+
+  <!--
+    #835: ProxyConnector.BuildTunnelProxyKeyHost keys CONNECT tunnels by an HMAC-SHA256 of the proxy
+    credentials under a per-process random key. HMACSHA256 is constructed directly (the linker keeps
+    what it calls); its SHA-256 implementation and the provider RandomNumberGenerator.Create() resolves
+    by name are preserved as defense in depth, as for RecordReplayTransport (Runtime/Testing/link.xml).
+  -->
+  <assembly fullname="mscorlib">
+    <type fullname="System.Security.Cryptography.HMACSHA256" preserve="all" />
+    <type fullname="System.Security.Cryptography.SHA256Managed" preserve="all" />
+    <type fullname="System.Security.Cryptography.RNGCryptoServiceProvider" preserve="all" />
+  </assembly>
 </linker>
