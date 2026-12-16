@@ -14,21 +14,38 @@ namespace TurboHTTP.Files
     /// <c>filename="..."</c> parameter (backslash and double quote escaped), as RFC 7578
     /// sections 4.2 and 5.1.1 and browsers do. No <c>filename*</c> parameter is sent: RFC 7578
     /// section 4.2 says the RFC 5987/8187 encoding MUST NOT be used in multipart/form-data.
-    /// CR and LF are rejected in every name.</para>
+    /// CR and LF are rejected in every name, and a part content type must be an RFC 9110
+    /// media-type with no control characters.</para>
     /// </summary>
     public class MultipartFormDataBuilder
     {
         private readonly List<IPart> _parts = new List<IPart>();
         private readonly string _boundary;
 
+        // True when the caller chose the boundary. A random 128-bit GUID boundary cannot be
+        // predicted by whoever supplies part payloads, so only a caller-supplied boundary is
+        // checked against the payloads (RFC 2046 section 5.1.1) before the body is written.
+        private readonly bool _boundaryIsCallerSupplied;
+
+        /// <summary>
+        /// Create a builder with a random boundary (<c>----TurboHTTP</c> followed by a new GUID).
+        /// This is the constructor production code should use.
+        /// </summary>
         public MultipartFormDataBuilder()
         {
             _boundary = "----TurboHTTP" + Guid.NewGuid().ToString("N");
         }
 
         /// <summary>
-        /// Create a builder with a specific boundary (useful for testing and reproducibility).
+        /// Create a builder with a specific boundary. Intended for tests and reproducible output;
+        /// production code should use the parameterless constructor, whose random boundary cannot
+        /// be predicted by whoever supplies the part contents.
         /// Boundary must be 1-70 characters and contain only RFC 2046 bchars.
+        /// <para>Because a fixed boundary can be known in advance, <see cref="Build"/>,
+        /// <see cref="WriteTo"/>, <see cref="BuildAsOwner"/> and <see cref="ApplyTo"/> throw
+        /// <see cref="InvalidOperationException"/> when <c>--</c> followed by this boundary
+        /// appears in a field value or file content at its start or right after a line feed,
+        /// where a parser would read it as a delimiter line (RFC 2046 section 5.1.1).</para>
         /// </summary>
         /// <exception cref="ArgumentNullException">Boundary is null.</exception>
         /// <exception cref="ArgumentException">Boundary is empty, too long, or contains invalid characters.</exception>
@@ -45,6 +62,7 @@ namespace TurboHTTP.Files
                         nameof(boundary));
             }
             _boundary = boundary;
+            _boundaryIsCallerSupplied = true;
         }
 
         /// <summary>
@@ -67,7 +85,14 @@ namespace TurboHTTP.Files
         /// <summary>
         /// Add a file from a byte array.
         /// </summary>
-        /// <exception cref="ArgumentException">Name or filename contains CR or LF characters.</exception>
+        /// <param name="name">Form field name.</param>
+        /// <param name="filename">File name sent in the <c>filename</c> parameter.</param>
+        /// <param name="data">File content.</param>
+        /// <param name="contentType">Part media type, for example <c>image/png</c> or
+        /// <c>text/plain; charset=utf-8</c>. <c>null</c> means <c>application/octet-stream</c>.</param>
+        /// <exception cref="ArgumentException">Name or filename contains CR or LF characters, or
+        /// <paramref name="contentType"/> is not an RFC 9110 media-type (for example it contains CR,
+        /// LF or another control character).</exception>
         public MultipartFormDataBuilder AddFile(
             string name, string filename, byte[] data,
             string contentType = ContentTypes.OctetStream)
@@ -77,7 +102,9 @@ namespace TurboHTTP.Files
             if (data == null) throw new ArgumentNullException(nameof(data));
             ValidateNoCrLf(name, nameof(name));
             ValidateNoCrLf(filename, nameof(filename));
-            _parts.Add(new FilePart(name, filename, data, contentType ?? ContentTypes.OctetStream));
+            contentType ??= ContentTypes.OctetStream;
+            ValidateMediaType(contentType, nameof(contentType));
+            _parts.Add(new FilePart(name, filename, data, contentType));
             return this;
         }
 
@@ -87,12 +114,21 @@ namespace TurboHTTP.Files
         /// For very large files on mobile, consider using AddFile() with a pre-loaded byte array
         /// and monitoring available memory.</para>
         /// </summary>
+        /// <param name="name">Form field name.</param>
+        /// <param name="filePath">Path of the file to read; its file name is sent as <c>filename</c>.</param>
+        /// <param name="contentType">Part media type, for example <c>image/png</c>.
+        /// <c>null</c> means <c>application/octet-stream</c>.</param>
+        /// <exception cref="ArgumentException">Name or file name contains CR or LF characters, or
+        /// <paramref name="contentType"/> is not an RFC 9110 media-type (for example it contains CR,
+        /// LF or another control character).</exception>
         public MultipartFormDataBuilder AddFileFromDisk(
             string name, string filePath,
             string contentType = ContentTypes.OctetStream)
         {
             if (name == null) throw new ArgumentNullException(nameof(name));
             if (filePath == null) throw new ArgumentNullException(nameof(filePath));
+            // Validate before reading the file so a bad content type costs no I/O.
+            if (contentType != null) ValidateMediaType(contentType, nameof(contentType));
             var data = File.ReadAllBytes(filePath);
             var filename = Path.GetFileName(filePath);
             return AddFile(name, filename, data, contentType);
@@ -101,8 +137,11 @@ namespace TurboHTTP.Files
         /// <summary>
         /// Build the multipart/form-data body as a byte array.
         /// </summary>
+        /// <exception cref="InvalidOperationException">The boundary was supplied by the caller and
+        /// occurs as a delimiter in a part's content.</exception>
         public byte[] Build()
         {
+            EnsureBoundaryNotInPayloads();
             using (var stream = new MemoryStream())
             {
                 foreach (var part in _parts)
@@ -120,9 +159,13 @@ namespace TurboHTTP.Files
         /// Write the multipart/form-data body directly into <paramref name="output"/>
         /// without allocating an intermediate byte array.
         /// </summary>
+        /// <exception cref="InvalidOperationException">The boundary was supplied by the caller and
+        /// occurs as a delimiter in a part's content. Nothing is written to
+        /// <paramref name="output"/> in that case.</exception>
         public void WriteTo(IBufferWriter<byte> output)
         {
             if (output == null) throw new ArgumentNullException(nameof(output));
+            EnsureBoundaryNotInPayloads();
 
             // Wrap the IBufferWriter<byte> in a thin stream adapter so IPart.WriteTo(Stream)
             // can write to it without changes to the IPart interface.
@@ -139,6 +182,8 @@ namespace TurboHTTP.Files
         /// Build the multipart/form-data body as a pool-owned buffer.
         /// The caller is responsible for disposing the returned owner.
         /// </summary>
+        /// <exception cref="InvalidOperationException">The boundary was supplied by the caller and
+        /// occurs as a delimiter in a part's content.</exception>
         public IMemoryOwner<byte> BuildAsOwner()
         {
             var writer = new PooledArrayBufferWriter();
@@ -168,6 +213,8 @@ namespace TurboHTTP.Files
         /// Apply this multipart data to a request (sets body + Content-Type).
         /// Uses a pooled buffer to avoid intermediate byte[] allocations.
         /// </summary>
+        /// <exception cref="InvalidOperationException">The boundary was supplied by the caller and
+        /// occurs as a delimiter in a part's content; the request is left unchanged.</exception>
         public void ApplyTo(UHttpRequest request)
         {
             if (request == null) throw new ArgumentNullException(nameof(request));
@@ -192,6 +239,197 @@ namespace TurboHTTP.Files
             if (value.IndexOf('\r') >= 0 || value.IndexOf('\n') >= 0)
                 throw new ArgumentException(
                     "Value must not contain CR or LF characters.", paramName);
+        }
+
+        /// <summary>
+        /// Validate <paramref name="value"/> as an RFC 9110 section 8.3.1 media-type:
+        /// <c>type "/" subtype *( OWS ";" OWS [ token "=" ( token / quoted-string ) ] )</c>.
+        /// Stricter than the grammar for a sender: OWS is spaces only, and every control character
+        /// (HTAB included), DEL and non-ASCII character is rejected, so the value cannot end the
+        /// part's <c>Content-Type</c> header line or inject another header or part.
+        /// </summary>
+        private static void ValidateMediaType(string value, string paramName)
+        {
+            if (!IsValidMediaType(value))
+                throw new ArgumentException(
+                    "Content type must be an RFC 9110 media-type (type/subtype with optional parameters) " +
+                    "without control or non-ASCII characters.", paramName);
+        }
+
+        private static bool IsValidMediaType(string s)
+        {
+            var i = 0;
+            if (!SkipToken(s, ref i)) return false;
+            if (i >= s.Length || s[i] != '/') return false;
+            i++;
+            if (!SkipToken(s, ref i)) return false;
+
+            while (i < s.Length)
+            {
+                SkipSpaces(s, ref i);
+                if (i >= s.Length || s[i] != ';') return false;
+                i++;
+                SkipSpaces(s, ref i);
+                // Empty parameters (";;" or a trailing ";") are allowed by the grammar.
+                if (i >= s.Length || s[i] == ';') continue;
+
+                if (!SkipToken(s, ref i)) return false;
+                if (i >= s.Length || s[i] != '=') return false;
+                i++;
+                if (i < s.Length && s[i] == '"')
+                {
+                    if (!SkipQuotedString(s, ref i)) return false;
+                }
+                else if (!SkipToken(s, ref i))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static void SkipSpaces(string s, ref int i)
+        {
+            while (i < s.Length && s[i] == ' ') i++;
+        }
+
+        // token = 1*tchar
+        private static bool SkipToken(string s, ref int i)
+        {
+            var start = i;
+            while (i < s.Length && IsTChar(s[i])) i++;
+            return i > start;
+        }
+
+        // quoted-string = DQUOTE *( qdtext / quoted-pair ) DQUOTE, restricted to printable ASCII
+        // plus SP (no HTAB, no obs-text).
+        private static bool SkipQuotedString(string s, ref int i)
+        {
+            i++; // opening DQUOTE
+            while (i < s.Length)
+            {
+                var c = s[i];
+                if (c == '"')
+                {
+                    i++;
+                    return true;
+                }
+
+                if (c == '\\')
+                {
+                    i++;
+                    if (i >= s.Length || s[i] < 0x20 || s[i] > 0x7E) return false;
+                }
+                else if (c < 0x20 || c > 0x7E)
+                {
+                    return false;
+                }
+
+                i++;
+            }
+
+            return false; // unterminated
+        }
+
+        // RFC 9110 section 5.6.2 tchar.
+        private static bool IsTChar(char c)
+        {
+            if (c >= 'A' && c <= 'Z') return true;
+            if (c >= 'a' && c <= 'z') return true;
+            if (c >= '0' && c <= '9') return true;
+            switch (c)
+            {
+                case '!':
+                case '#':
+                case '$':
+                case '%':
+                case '&':
+                case '\'':
+                case '*':
+                case '+':
+                case '-':
+                case '.':
+                case '^':
+                case '_':
+                case '`':
+                case '|':
+                case '~':
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        /// <summary>
+        /// RFC 2046 section 5.1.1: the delimiter line (CRLF "--" boundary) must not occur inside an
+        /// encapsulated part. With a caller-supplied boundary, throw before anything is written
+        /// when a payload holds "--" + boundary at its start (it follows the part's blank header
+        /// line, so it is CRLF "--" boundary on the wire) or right after a LF (CRLF, and the bare
+        /// LF some lenient parsers also accept as a line break).
+        /// </summary>
+        private void EnsureBoundaryNotInPayloads()
+        {
+            if (!_boundaryIsCallerSupplied) return;
+
+            var dashBoundary = "--" + _boundary;
+            byte[] dashBoundaryBytes = null;
+            for (var p = 0; p < _parts.Count; p++)
+            {
+                bool found;
+                switch (_parts[p])
+                {
+                    case TextPart text:
+                        // The boundary is ASCII and UTF-8 maps ASCII one to one (every byte of a
+                        // non-ASCII character is >= 0x80), so a char search equals a byte search.
+                        found = ContainsDelimiter(text.Value, dashBoundary);
+                        break;
+                    case FilePart file:
+                        dashBoundaryBytes ??= Encoding.ASCII.GetBytes(dashBoundary);
+                        found = ContainsDelimiter(file.Data, dashBoundaryBytes);
+                        break;
+                    default:
+                        found = false;
+                        break;
+                }
+
+                if (found)
+                    throw new InvalidOperationException(
+                        "The multipart boundary occurs as a delimiter in the content of part " + p +
+                        " (RFC 2046 section 5.1.1). Use the parameterless constructor for a random boundary, " +
+                        "or choose a boundary that does not occur in the content.");
+            }
+        }
+
+        private static bool ContainsDelimiter(string payload, string dashBoundary)
+        {
+            var from = 0;
+            while (from < payload.Length)
+            {
+                var idx = payload.IndexOf(dashBoundary, from, StringComparison.Ordinal);
+                if (idx < 0) return false;
+                if (idx == 0 || payload[idx - 1] == '\n') return true;
+                from = idx + 1;
+            }
+
+            return false;
+        }
+
+        private static bool ContainsDelimiter(byte[] payload, byte[] dashBoundary)
+        {
+            var span = new ReadOnlySpan<byte>(payload);
+            var needle = new ReadOnlySpan<byte>(dashBoundary);
+            var offset = 0;
+            while (offset < span.Length)
+            {
+                var idx = span.Slice(offset).IndexOf(needle);
+                if (idx < 0) return false;
+                var abs = offset + idx;
+                if (abs == 0 || span[abs - 1] == (byte)'\n') return true;
+                offset = abs + 1;
+            }
+
+            return false;
         }
 
         /// <summary>
@@ -233,6 +471,8 @@ namespace TurboHTTP.Files
                 _value = value;
             }
 
+            public string Value => _value;
+
             public void WriteTo(Stream stream)
             {
                 var header = Encoding.UTF8.GetBytes(
@@ -258,6 +498,8 @@ namespace TurboHTTP.Files
                 _data = data;
                 _contentType = contentType;
             }
+
+            public byte[] Data => _data;
 
             public void WriteTo(Stream stream)
             {
