@@ -199,7 +199,8 @@ namespace TurboHTTP.Transport.Http1
         {
             while (true)
             {
-                var sizeLine = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+                // RFC 9112 section 7.1: chunk-size and delimiter lines end in CRLF (#661).
+                var sizeLine = await reader.ReadLineAsync(ct, requireCrlf: true).ConfigureAwait(false);
                 if (sizeLine == null)
                     throw Fail("Unexpected EOF while draining proxy CONNECT response body.");
 
@@ -234,9 +235,9 @@ namespace TurboHTTP.Transport.Http1
 
                 await reader.SkipAsync((int)chunkSize, ct).ConfigureAwait(false);
 
-                var delimiter = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+                var delimiter = await reader.ReadLineAsync(ct, requireCrlf: true).ConfigureAwait(false);
                 if (delimiter == null || delimiter.Length != 0)
-                    throw Fail("Invalid chunked proxy CONNECT response body framing.");
+                    throw Fail(ChunkedFramingMessage);
             }
         }
 
@@ -312,6 +313,8 @@ namespace TurboHTTP.Transport.Http1
 
         // Every reply fault maps through the shared HTTP/1.1 mapping (#669): a NetworkError whose
         // inner Http11ResponseException carries the kind.
+        private const string ChunkedFramingMessage = "Invalid chunked proxy CONNECT response body framing.";
+
         private static UHttpException Fail(string message) =>
             Fail(Http11FailureKind.MalformedResponse, message);
 
@@ -342,8 +345,10 @@ namespace TurboHTTP.Transport.Http1
             /// <summary>
             /// Reads one line without its terminator. Returns null on EOF before the first byte of
             /// the line; EOF inside a line is an error. A bare CR is replaced by SP (RFC 9112 section 2.2).
+            /// With <paramref name="requireCrlf"/> (chunk-size and chunk-data delimiter lines, RFC 9112
+            /// section 7.1, where the section 2.2 tolerance does not apply) a bare CR or bare LF fails.
             /// </summary>
-            public async Task<string> ReadLineAsync(CancellationToken ct)
+            public async Task<string> ReadLineAsync(CancellationToken ct, bool requireCrlf = false)
             {
                 var count = 0;
                 var pendingCr = false;
@@ -360,6 +365,9 @@ namespace TurboHTTP.Transport.Http1
 
                     Charge(1);
                     var b = _single[0];
+                    if (requireCrlf && (b == (byte)'\n') != pendingCr)
+                        throw Fail(ChunkedFramingMessage);
+
                     if (b == (byte)'\n')
                         return count == 0 ? string.Empty : Encoding.ASCII.GetString(_line, 0, count);
 
