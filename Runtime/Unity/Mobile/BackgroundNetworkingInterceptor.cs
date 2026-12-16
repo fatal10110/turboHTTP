@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
@@ -27,6 +29,8 @@ namespace TurboHTTP.Unity.Mobile
     /// </remarks>
     public sealed class BackgroundNetworkingInterceptor : IHttpInterceptor, IDisposable
     {
+        private const string DefaultReplayKeyPrefix = "sha256:";
+
         private readonly BackgroundNetworkingPolicy _policy;
         private readonly IBackgroundExecutionBridge _bridge;
         private readonly BoundedRequestQueue _queue;
@@ -378,8 +382,44 @@ namespace TurboHTTP.Unity.Mobile
                 return configured;
             }
 
-            var uri = request.Uri?.ToString() ?? string.Empty;
-            return request.Method.ToUpperString() + ":" + uri;
+            return ComputeDefaultReplayDedupeKey(request.Method, request.Uri);
+        }
+
+        /// <summary>
+        /// The default replay dedupe key: <c>"sha256:"</c> followed by the lowercase hex SHA-256 of
+        /// the UTF-8 bytes of the upper-case method, a line feed and the absolute URI. The key is
+        /// handed to deferred background work (WorkManager input data and unique work name on
+        /// Android) and exposed on <see cref="BackgroundRequestQueuedException"/> and
+        /// <see cref="BackgroundRequestQueuedEventArgs"/>, so it must not carry the URL itself
+        /// (query values and userinfo can be secrets). Identical method and URL give the same key,
+        /// which keeps deduplication of deferred work.
+        /// </summary>
+        internal static string ComputeDefaultReplayDedupeKey(HttpMethod method, Uri uri)
+        {
+            string target;
+            if (uri == null)
+                target = string.Empty;
+            else if (uri.IsAbsoluteUri)
+                target = uri.AbsoluteUri;
+            else
+                target = uri.OriginalString;
+
+            var input = Encoding.UTF8.GetBytes(method.ToUpperString() + "\n" + target);
+            byte[] hash;
+            using (var sha256 = SHA256.Create())
+                hash = sha256.ComputeHash(input);
+
+            const string Alphabet = "0123456789abcdef";
+            var chars = new char[DefaultReplayKeyPrefix.Length + (hash.Length * 2)];
+            DefaultReplayKeyPrefix.CopyTo(0, chars, 0, DefaultReplayKeyPrefix.Length);
+            var offset = DefaultReplayKeyPrefix.Length;
+            for (var i = 0; i < hash.Length; i++)
+            {
+                chars[offset + (i * 2)] = Alphabet[hash[i] >> 4];
+                chars[offset + (i * 2) + 1] = Alphabet[hash[i] & 0xF];
+            }
+
+            return new string(chars);
         }
 
         private sealed class BoundedRequestQueue

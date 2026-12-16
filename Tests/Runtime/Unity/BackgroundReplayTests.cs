@@ -55,7 +55,7 @@ namespace TurboHTTP.Tests.UnityModule
 
                 Assert.AreEqual(1, raised.Count);
                 Assert.AreSame(interceptor, sender);
-                Assert.AreEqual("GET:https://example.test/event", raised[0].ReplayDedupeKey);
+                Assert.AreEqual(BackgroundNetworkingInterceptor.ComputeDefaultReplayDedupeKey(HttpMethod.GET, new Uri("https://example.test/event")), raised[0].ReplayDedupeKey);
                 Assert.AreEqual(queued.ReplayDedupeKey, raised[0].ReplayDedupeKey);
                 Assert.IsNotNull(raised[0].ScopeId);
                 Assert.AreEqual(queued.ScopeId, raised[0].ScopeId);
@@ -106,7 +106,7 @@ namespace TurboHTTP.Tests.UnityModule
 
                 using var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/complete"));
                 await ExpireAsync<BackgroundRequestQueuedException>(interceptor, request);
-                CollectionAssert.AreEqual(new[] { "GET:https://example.test/complete" }, bridge.Enqueued);
+                CollectionAssert.AreEqual(new[] { BackgroundNetworkingInterceptor.ComputeDefaultReplayDedupeKey(HttpMethod.GET, new Uri("https://example.test/complete")) }, bridge.Enqueued);
 
                 Assert.IsTrue(interceptor.TryDequeueReplayable(out var replay));
                 using (replay)
@@ -118,7 +118,7 @@ namespace TurboHTTP.Tests.UnityModule
                     interceptor.CompleteReplay(replay);
                 }
 
-                CollectionAssert.AreEqual(new[] { "GET:https://example.test/complete" }, bridge.Completed);
+                CollectionAssert.AreEqual(new[] { BackgroundNetworkingInterceptor.ComputeDefaultReplayDedupeKey(HttpMethod.GET, new Uri("https://example.test/complete")) }, bridge.Completed);
                 Assert.AreEqual(1, interceptor.Replayed);
                 Assert.Throws<ArgumentNullException>(() => interceptor.CompleteReplay(null));
             }).GetAwaiter().GetResult();
@@ -150,7 +150,7 @@ namespace TurboHTTP.Tests.UnityModule
                 Assert.IsFalse(interceptor.TryDequeueReplayable(out var none));
                 Assert.IsNull(none);
                 CollectionAssert.AreEquivalent(
-                    new[] { "POST:https://example.test/a", "POST:https://example.test/b" },
+                    new[] { BackgroundNetworkingInterceptor.ComputeDefaultReplayDedupeKey(HttpMethod.POST, new Uri("https://example.test/a")), BackgroundNetworkingInterceptor.ComputeDefaultReplayDedupeKey(HttpMethod.POST, new Uri("https://example.test/b")) },
                     bridge.Completed);
             }).GetAwaiter().GetResult();
         }

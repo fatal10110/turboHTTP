@@ -214,7 +214,8 @@ namespace TurboHTTP.Middleware
                         _currentRequest,
                         targetUri,
                         (HttpStatusCode)statusCode,
-                        crossOrigin);
+                        crossOrigin,
+                        _options.CrossOriginStrippedHeaders);
 
                     if (_options.EnforceRedirectTotalTimeout)
                         newRequest = RedirectInterceptor.ApplyTotalRedirectTimeoutBudget(newRequest, context, _totalTimeoutBudget);

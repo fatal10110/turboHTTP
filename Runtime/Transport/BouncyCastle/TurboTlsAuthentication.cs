@@ -141,11 +141,14 @@ namespace TurboHTTP.Transport.BouncyCastle
             // RFC 9525 section 6: subjectAltName only. The subject CN is never read (#929).
             if (!TlsCertificateNameMatcher.Matches(targetHost, dnsNames, ipAddresses))
             {
-                // Names only, no other certificate content; host names are not credentials.
+                // Counts only (#916): the dNSName values are server-controlled IA5String text (control
+                // characters such as CR/LF, any length) and this message reaches exceptions, logs and
+                // monitors, so no certificate text is copied into it (the cap on server text is zero).
+                // targetHost is the caller's own host, not server input.
                 throw new TlsFatalAlert(AlertDescription.bad_certificate,
                     hasSan
                         ? $"Server certificate does not match host '{targetHost}' " +
-                          $"(subjectAltName dNSName: {string.Join(", ", dnsNames)}; iPAddress entries: {ipAddresses.Count})"
+                          $"(subjectAltName dNSName entries: {dnsNames.Count}; iPAddress entries: {ipAddresses.Count})"
                         : $"Server certificate for host '{targetHost}' has no subjectAltName extension; " +
                           "the subject CN does not identify a server (RFC 9525 section 6)");
             }

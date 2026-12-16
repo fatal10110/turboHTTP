@@ -12,6 +12,29 @@ namespace TurboHTTP.Transport.Tls
     /// <remarks>
     /// <para>The HTTP transport resolves its provider from <see cref="TlsProviderSelector"/>; a custom
     /// implementation is accepted only by <c>WebSocketConnectionOptions.TlsProvider</c>.</para>
+    /// <para><b>Validation duty of a custom provider (#919).</b> A custom implementation replaces
+    /// the built-in providers for its connections, and with them every server check TurboHTTP
+    /// would otherwise make; nothing in the WebSocket or transport layers re-checks the stream it
+    /// returns. The provider alone is responsible for:</para>
+    /// <list type="bullet">
+    /// <item>Certificate path validation: the server's chain must build to a trust anchor the
+    /// platform (or the application's own trust policy) accepts, with validity periods checked
+    /// (RFC 5280). A provider must never accept a certificate the platform would reject.</item>
+    /// <item>Host-name validation of the leaf against <c>host</c> from its subjectAltName dNSName
+    /// and iPAddress entries, never the subject CN (RFC 9525 section 6, RFC 6125).</item>
+    /// <item>A protocol floor of TLS 1.2: a handshake that negotiates an older version fails
+    /// (RFC 8996).</item>
+    /// <item>A bounded handshake: it honors the <c>ct</c> passed to <see cref="WrapAsync"/> (the
+    /// WebSocket client cancels it when <c>WebSocketConnectionOptions.HandshakeTimeout</c>
+    /// expires), returning or failing as soon as it fires even when the peer stalls and a pending
+    /// read ignores the token, as the built-in providers do (the BouncyCastle provider also caps the
+    /// whole handshake at 30 s on its own).</item>
+    /// </list>
+    /// <para>A provider that skips any of these (for example an accept-all test provider) leaves
+    /// its connections unauthenticated. The built-in providers can only be selected
+    /// (<c>TlsBackend</c>), never relaxed: there is no option that disables or loosens their
+    /// certificate, host-name or version checks, and a custom provider is not a supported way to
+    /// add trust exceptions or pinning (#117).</para>
     /// <para><b>Ownership of the inner stream (#933).</b> <see cref="WrapAsync"/> takes ownership of
     /// <c>innerStream</c> when it is called. On success the returned <see cref="TlsResult.SecureStream"/>
     /// owns it: disposing the secure stream disposes the inner stream. On any failure (argument
