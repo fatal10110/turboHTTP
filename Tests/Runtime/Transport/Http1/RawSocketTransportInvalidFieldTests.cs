@@ -36,7 +36,8 @@ namespace TurboHTTP.Tests.Transport.Http1
                 using var client = CreateClient();
 
                 var request = client.Get("http://127.0.0.1:" + server.Port + "/x");
-                request.Headers.Set(name, value);
+                // Bypasses the request-side check (#573) to reach the transport's last-line check.
+                request.Headers.AddUnvalidatedForTesting(name, value);
 
                 var ex = AssertAsync.ThrowsAsync<UHttpException>(async () => await request.SendBufferedAsync());
 
