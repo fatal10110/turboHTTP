@@ -527,9 +527,9 @@ namespace TurboHTTP.Transport.Http2
 
             // RFC 9113 Section 10.5.1: bound the frame count (zero-length frames included) and the
             // accumulated bytes before buffering anything.
-            if (++_headerBlockContinuationCount > MaxContinuationFramesPerHeaderBlock)
+            if (++_headerBlockContinuationCount > ContinuationFrameLimit)
                 throw new Http2ProtocolException(Http2ErrorCode.EnhanceYourCalm,
-                    $"Header block exceeds {MaxContinuationFramesPerHeaderBlock} CONTINUATION frames");
+                    $"Header block exceeds {ContinuationFrameLimit} CONTINUATION frames");
 
             int newLength = _headerBlockLength + frame.Length;
             if (newLength > HeaderBlockByteLimit)
@@ -597,10 +597,14 @@ namespace TurboHTTP.Transport.Http2
             }
         }
 
-        // Encoded block cap: the advertised header list size (bounded by 256 KB), never below one
-        // full frame so a single-frame block that is accepted is also accepted when split.
-        private int HeaderBlockByteLimit =>
-            Math.Max(_inboundMaxFrameSize, Math.Min(_localSettings.MaxHeaderListSize, MaxHeaderBlockBytesCeiling));
+        // Encoded block cap: the hard header block limit (at least the advertised header list size, whose
+        // per-field 32-byte overhead covers the encoding overhead), never below one full frame so a
+        // single-frame block that is accepted is also accepted when split.
+        private int HeaderBlockByteLimit => Math.Max(_inboundMaxFrameSize, _maxHeaderBlockBytes);
+
+        // CONTINUATION count cap: 128, or more when the byte limit needs more full-size frames.
+        private int ContinuationFrameLimit =>
+            Math.Max(MaxContinuationFramesPerHeaderBlock, HeaderBlockByteLimit / _inboundMaxFrameSize + 1);
 
         private Http2ProtocolException HeaderBlockTooLarge(int length)
         {
@@ -921,6 +925,16 @@ namespace TurboHTTP.Transport.Http2
             var settings = Http2Settings.ParsePayload(frame.Payload, frame.Length);
             int initialWindowDelta = 0;
 
+            // RFC 9113 Section 6.5.2: a server MUST NOT send ENABLE_PUSH = 1, and a client MUST treat it as
+            // a connection error of type PROTOCOL_ERROR. Checked before anything is applied (#726); the
+            // local settings object keeps accepting 0 and 1 (Http2Settings.Apply).
+            foreach (var (id, value) in settings)
+            {
+                if (id == Http2SettingId.EnablePush && value == 1)
+                    throw new Http2ProtocolException(Http2ErrorCode.ProtocolError,
+                        "Server SETTINGS carries ENABLE_PUSH=1");
+            }
+
             // RFC 9113 Section 6.9.2: applying INITIAL_WINDOW_SIZE and adjusting every open stream by the
             // delta is one step with respect to stream creation. DispatchAsync snapshots the initial
             // window and registers the stream under this same monitor, so a new stream gets either the
@@ -1237,6 +1251,10 @@ namespace TurboHTTP.Transport.Http2
             // CONTINUATION frames accepted) even though the push is refused, or the HPACK table desyncs.
             BeginHeaderBlock(frame, payloadStart + 4, payloadLength - 4, endStream: false, isPushPromise: true);
 
+            // RFC 9113 Sections 5.1 and 8.4: the refused stream is closed. Tracking it as reset makes late
+            // DATA on it a silent discard (its connection credit is still returned) instead of one more
+            // RST_STREAM per frame (#678).
+            TrackRecentlyResetStream(promisedStreamId);
             QueueRstStream(promisedStreamId, Http2ErrorCode.RefusedStream);
         }
     }

@@ -7,7 +7,7 @@ namespace TurboHTTP.Core
     /// </summary>
     public sealed class Http2Options
     {
-        private bool _enablePush = true;
+        private bool _enablePush; // RFC 9113 Section 8.4: push is refused, so it is not advertised (#520)
         private int _maxConcurrentStreams = 100;
         private long _maxResponseBodySize = DefaultMaxResponseBodySize;
         private int _initialWindowSize = 65535; // Http2Constants.DefaultInitialWindowSize
@@ -21,6 +21,8 @@ namespace TurboHTTP.Core
         private TimeSpan _reuseProbeIdleThreshold = TimeSpan.Zero;
         // 0 = no transport cap (#147). IsDefault compares against the same constant (#275).
         internal const long DefaultMaxResponseBodySize = 0;
+        // Smallest accepted InitialWindowSize: a zero receive window never opens (#680).
+        internal const int MinInitialWindowSize = 1;
         internal static readonly TimeSpan DefaultPingInterval = TimeSpan.FromSeconds(30);
         internal static readonly TimeSpan DefaultPingTimeout = TimeSpan.FromSeconds(10);
         internal int TestPerStreamReceiveBufferBytesOverride { get; set; }
@@ -29,8 +31,11 @@ namespace TurboHTTP.Core
         internal int TestMaintenanceIntervalMillisecondsOverride { get; set; }
 
         /// <summary>
-        /// Advertised ENABLE_PUSH setting in the initial SETTINGS frame.
-        /// RFC 7540 Section 6.5.2. Defaults to true.
+        /// Advertised as SETTINGS_ENABLE_PUSH in the initial SETTINGS frame (RFC 9113 Section 6.5.2).
+        /// Defaults to false: the client sends ENABLE_PUSH = 0, and a PUSH_PROMISE received anyway is a
+        /// connection error of type PROTOCOL_ERROR (RFC 9113 Section 8.4). Server push is not
+        /// implemented, so setting it to true only lets the server send PUSH_PROMISE frames that the
+        /// client then refuses one by one with RST_STREAM(REFUSED_STREAM).
         /// </summary>
         public bool EnablePush
         {
@@ -71,16 +76,19 @@ namespace TurboHTTP.Core
         }
 
         /// <summary>
-        /// Advertised INITIAL_WINDOW_SIZE in the initial SETTINGS frame.
-        /// RFC 7540 Section 6.5.2. Defaults to 65535 (64 KB - 1).
+        /// Advertised as SETTINGS_INITIAL_WINDOW_SIZE in the initial SETTINGS frame (RFC 9113
+        /// Section 6.5.2): the receive window each response stream starts with. Must be at least 1: the
+        /// client only sends a stream WINDOW_UPDATE for body bytes it has consumed (RFC 9113 Section
+        /// 6.9.1), so a zero window would stall every response body. Defaults to 65535 (64 KB - 1).
         /// </summary>
         public int InitialWindowSize
         {
             get => _initialWindowSize;
             set
             {
-                if (value < 0 || value > int.MaxValue)
-                    throw new ArgumentOutOfRangeException(nameof(value), "Must be between 0 and 2147483647.");
+                if (value < MinInitialWindowSize)
+                    throw new ArgumentOutOfRangeException(nameof(value),
+                        "Must be between 1 and 2147483647: a zero receive window never opens, so every response body would stall.");
                 _initialWindowSize = value;
             }
         }
@@ -103,9 +111,11 @@ namespace TurboHTTP.Core
         }
 
         /// <summary>
-        /// Advertised MAX_HEADER_LIST_SIZE in the initial SETTINGS frame.
-        /// Defines the maximum uncompressed header size the client is willing to accept.
-        /// Defaults to 65536 (64 KB).
+        /// Advertised as SETTINGS_MAX_HEADER_LIST_SIZE in the initial SETTINGS frame (RFC 9113
+        /// Section 6.5.2): the largest response field section, counted as name + value + 32 bytes per
+        /// field, the client accepts. A larger list that still fits the hard limit
+        /// (<see cref="MaxDecodedHeaderBytes"/>, raised to this value when lower) fails only its own
+        /// request (stream error); the connection stays usable. Defaults to 65536 (64 KB).
         /// </summary>
         public int MaxHeaderListSize
         {
@@ -118,8 +128,11 @@ namespace TurboHTTP.Core
         }
 
         /// <summary>
-        /// Maximum total decoded HTTP/2 header bytes (name + value) allowed per
-        /// header block. Used as decompression-bomb protection for HPACK decoding.
+        /// Hard limit, in bytes, on one HTTP/2 header block: the decoded field bytes (name + value) and
+        /// the buffered encoded block. Used as decompression-bomb protection for HPACK decoding; a block
+        /// above it is a connection error, because the HPACK state cannot be kept in sync without
+        /// decoding the block (RFC 9113 Section 4.3). The connection uses the larger of this value and
+        /// <see cref="MaxHeaderListSize"/>, so every list within the advertised size is accepted.
         /// Default is 256KB.
         /// </summary>
         public int MaxDecodedHeaderBytes
@@ -248,7 +261,7 @@ namespace TurboHTTP.Core
 
         internal bool IsDefault()
         {
-            return _enablePush == true &&
+            return !_enablePush &&
                    _maxConcurrentStreams == 100 &&
                    _maxResponseBodySize == DefaultMaxResponseBodySize &&
                    _initialWindowSize == 65535 &&

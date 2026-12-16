@@ -129,8 +129,13 @@ namespace TurboHTTP.Transport.Http2
         private bool _headerBlockIsPushPromise;
 
         // CONTINUATION flood bounds (RFC 9113 Section 10.5.1). Exceeding either is ENHANCE_YOUR_CALM.
-        internal const int MaxHeaderBlockBytesCeiling = 256 * 1024;
+        // The frame-count floor is raised when the byte limit needs more full-size frames (#681).
         internal const int MaxContinuationFramesPerHeaderBlock = 128;
+
+        // Hard limit on one header block, encoded (buffered) and decoded: the larger of
+        // MaxDecodedHeaderBytes and the advertised MaxHeaderListSize, so every list within the advertised
+        // size is accepted and a larger one that fits is only a stream error (#681).
+        private readonly int _maxHeaderBlockBytes;
 
         // Initialization handshake
         private readonly ResettableValueTaskSource<bool> _settingsAckSource;
@@ -196,7 +201,8 @@ namespace TurboHTTP.Transport.Http2
             Port = port;
             _codec = new Http2FrameCodec(stream);
             _hpackEncoder = new HpackEncoder();
-            _hpackDecoder = new HpackDecoder(maxDecodedHeaderBytes: options.MaxDecodedHeaderBytes);
+            _maxHeaderBlockBytes = Math.Max(options.MaxDecodedHeaderBytes, options.MaxHeaderListSize);
+            _hpackDecoder = new HpackDecoder(maxDecodedHeaderBytes: _maxHeaderBlockBytes);
             _schemeHeader = "https";
             _localSettings = new Http2Settings(options);
             _localSettings.Apply(Http2SettingId.EnablePush, options.EnablePush ? 1u : 0u);
