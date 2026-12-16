@@ -237,8 +237,22 @@ namespace TurboHTTP.Observability
             IReadOnlyDictionary<string, string> headers)
         {
             if (headers == null
-                || !headers.TryGetValue("Content-Type", out var contentType)
-                || string.IsNullOrEmpty(contentType))
+                || !headers.TryGetValue("Content-Type", out var contentType))
+            {
+                return false;
+            }
+
+            return IsLikelyBinaryContentType(contentType);
+        }
+
+        /// <summary>
+        /// Content-type half of <see cref="IsLikelyBinaryPayload"/>: <c>true</c> for media types whose
+        /// bodies are not text (images, audio, archives, octet streams, ...). <c>null</c> or empty is
+        /// not binary.
+        /// </summary>
+        internal static bool IsLikelyBinaryContentType(string contentType)
+        {
+            if (string.IsNullOrEmpty(contentType))
             {
                 return false;
             }
