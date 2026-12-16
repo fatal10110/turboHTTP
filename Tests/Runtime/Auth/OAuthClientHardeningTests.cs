@@ -126,7 +126,7 @@ namespace TurboHTTP.Tests.Auth
                     .Replace("EXPIRED", (NowSeconds - 3600).ToString(System.Globalization.CultureInfo.InvariantCulture))
                     .Replace("EXP", (NowSeconds + 300).ToString(System.Globalization.CultureInfo.InvariantCulture));
 
-                var ex = await TestHelpers.AssertThrowsAsync<InvalidOperationException>(
+                var ex = await TestHelpers.AssertThrowsAsync<OAuthException>(
                     () => ExchangeAsync(Jwt(payload), nonce: "n-1", issuer: "https://id.example.com"));
 
                 StringAssert.StartsWith("id_token", ex.Message);
@@ -141,7 +141,7 @@ namespace TurboHTTP.Tests.Auth
         {
             AssertAsync.Run(async () =>
             {
-                var ex = await TestHelpers.AssertThrowsAsync<InvalidOperationException>(
+                var ex = await TestHelpers.AssertThrowsAsync<OAuthException>(
                     () => ExchangeAsync(idToken, nonce: null, issuer: null));
 
                 StringAssert.DoesNotContain(idToken, ex.Message);
@@ -185,7 +185,7 @@ namespace TurboHTTP.Tests.Auth
                 Assert.AreEqual("https://id.example.com", resolved.Issuer);
                 Assert.IsNull(config.Issuer, "the input config is not changed");
 
-                await TestHelpers.AssertThrowsAsync<InvalidOperationException>(() => oauth.ExchangeCodeAsync(
+                await TestHelpers.AssertThrowsAsync<OAuthException>(() => oauth.ExchangeCodeAsync(
                     new OAuthCodeExchangeRequest { Config = resolved, AuthorizationCode = "code", CodeVerifier = "v" },
                     CancellationToken.None));
             });
@@ -314,7 +314,7 @@ namespace TurboHTTP.Tests.Auth
                 StringAssert.DoesNotContain("secret", resolveEx.Message);
 
                 var payload = "{\"iss\":\"https://id.example.com\",\"aud\":\"client-1\",\"exp\":" + (NowSeconds + 300) + "}";
-                var idTokenEx = await TestHelpers.AssertThrowsAsync<InvalidOperationException>(
+                var idTokenEx = await TestHelpers.AssertThrowsAsync<OAuthException>(
                     () => ExchangeAsync(Jwt(payload), nonce: null, issuer: "https://user:secret@id.example.com"));
                 StringAssert.DoesNotContain("secret", idTokenEx.Message);
             });
