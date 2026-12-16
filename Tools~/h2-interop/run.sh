@@ -4,6 +4,10 @@
 #   Tools~/h2-interop/run.sh                        full job: shadow build, harness build, every row
 #   Tools~/h2-interop/run.sh --only adversarial     only the scripted adversarial-server scenarios (no docker, no TLS)
 #   Tools~/h2-interop/run.sh --only interop         only the interop rows (kestrel, nghttpd, nginx, h2o, go, envoy, nghttpx)
+#   Tools~/h2-interop/run.sh --only soak [-- <soak options>]
+#                                                   only the bidirectional soak (#1343): in-process Kestrel, small socket
+#                                                   buffers, 5 minutes by default; no docker. Never part of the default
+#                                                   job (CI runs run.sh without --only). Options: README, "Bidirectional soak"
 #   Tools~/h2-interop/run.sh --row <filter>         only rows whose name contains <filter>
 #   Tools~/h2-interop/run.sh --no-shadow-build      reuse the existing .build/shadow DLLs
 #   Tools~/h2-interop/run.sh --serve <port>         no rows: Kestrel on 127.0.0.1:<port> (0 = ephemeral), h2 and HTTP/1.1
@@ -28,16 +32,19 @@ row=()
 only=all
 shadow=1
 serve=""
+soak_args=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --row) row=(--row "$2"); shift 2 ;;
     --only) only="$2"; shift 2 ;;
     --no-shadow-build) shadow=0; shift ;;
     --serve) serve="${2:-}"; shift 2 || { echo "run.sh: --serve takes a port" >&2; exit 2; } ;;
-    *) echo "usage: $0 [--only adversarial|interop] [--row <filter>] [--no-shadow-build] | --serve <port>" >&2; exit 2 ;;
+    --) shift; soak_args=("$@"); break ;;
+    *) echo "usage: $0 [--only adversarial|interop|soak] [--row <filter>] [--no-shadow-build] [-- <soak options>] | --serve <port>" >&2; exit 2 ;;
   esac
 done
-case "$only" in all|adversarial|interop) ;; *) echo "run.sh: --only takes adversarial or interop" >&2; exit 2 ;; esac
+case "$only" in all|adversarial|interop|soak) ;; *) echo "run.sh: --only takes adversarial, interop or soak" >&2; exit 2 ;; esac
+if [ ${#soak_args[@]} -gt 0 ] && [ "$only" != soak ]; then echo "run.sh: options after -- are for --only soak" >&2; exit 2; fi
 if [ -n "$serve" ]; then
   case "$serve" in *[!0-9]*) echo "run.sh: --serve takes a port" >&2; exit 2 ;; esac
   only=serve
@@ -69,6 +76,12 @@ fi
 out="$PWD/.build/h2-interop/run"
 rm -rf "$out"
 mkdir -p "$out/empty-cert-dir"
+if [ "$only" = soak ]; then
+  dotnet "$dll" generate "$out"
+  SSL_CERT_FILE="$out/root.pem" SSL_CERT_DIR="$out/empty-cert-dir" \
+    dotnet "$dll" soak "$out" "${soak_args[@]}" | tee "$out/soak.log"
+  exit "${PIPESTATUS[0]}"
+fi
 status=0
 containers=()
 # shellcheck disable=SC2317,SC2329  # invoked by the EXIT trap

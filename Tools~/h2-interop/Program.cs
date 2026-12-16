@@ -9,6 +9,10 @@
 //                                                      until SIGINT/SIGTERM, for the Unity HTTP/2-over-TLS rows (#885,
 //                                                      Tests/Runtime/Integration/Http2TlsBackendRowTests.cs); prints
 //                                                      TURBOHTTP_H2_ROWS_URL and TURBOHTTP_H2_ROWS_ROOT
+//   soak <dir> [--duration <s>] [--connections <n>] [--streams <n>] [--body-bytes <n>] [--socket-buffer <bytes>]
+//                                                      the bidirectional soak against in-process Kestrel with small
+//                                                      socket buffers (#1343, BidirectionalSoak.cs); minutes long,
+//                                                      never part of the default job
 //
 // Interop needs SSL_CERT_FILE=<dir>/root.pem (run.sh sets it) so the platform verifier trusts the per-run root.
 // Exit 0 when every row passes, 1 when a row or a precondition fails, 2 on usage errors. Nothing skips: a row a server
@@ -47,6 +51,9 @@ namespace TurboHTTP.Tools.H2Interop
                     return await ServeAsync(Path.GetFullPath(args[1]), port).ConfigureAwait(false);
                 }
 
+                if (args.Length >= 2 && args[0] == "soak")
+                    return await BidirectionalSoak.RunAsync(Path.GetFullPath(args[1]), args[2..]).ConfigureAwait(false);
+
                 if (args.Length >= 4 && args[0] == "interop" && (args.Length == 4 || (args.Length == 6 && args[4] == "--row")))
                 {
                     int port = int.Parse(args[3], CultureInfo.InvariantCulture);
@@ -60,7 +67,7 @@ namespace TurboHTTP.Tools.H2Interop
 
             Console.Error.WriteLine(
                 "usage: TurboHTTP.H2Interop adversarial [--row <filter>] | generate <dir> | interop <dir> <server> <port> [--row <filter>]" +
-                " | serve <dir> [port]");
+                " | serve <dir> [port] | soak <dir> [options]");
             return 2;
         }
 
