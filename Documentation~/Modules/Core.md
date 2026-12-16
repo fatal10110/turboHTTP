@@ -63,6 +63,22 @@ using var response = await client.Post("/users")
 
 A request is single-use: sending it (or calling `Dispose()`) ends its lease, and any further use throws `ObjectDisposedException`. A relative URL is appended to `UHttpClientOptions.BaseUrl` as a prefix, not resolved as an RFC 3986 reference: leading slashes are stripped, so with `BaseUrl = "https://host/api/v1"` both `/users` and `users` give `https://host/api/v1/users`, and `//other/x` stays on `host`. Put the version segment in `BaseUrl`.
 
+### Request headers
+
+Header fields are validated when you set them, against RFC 9110 sections 5.1 and 5.5. `WithHeader`, `WithHeaders`, the `UHttpRequest` constructor, `request.Headers.Set`/`Add`/the indexer and `UHttpClientOptions.DefaultHeaders` throw `ArgumentException` for:
+
+- a name that is not an RFC 9110 token (spaces, `:`, a leading `:` as in `:path`, ...);
+- a value with a control character other than HTAB (NUL, CR, LF, ...), DEL, or a character above U+00FF;
+- a value with leading or trailing whitespace.
+
+So a value taken from user input or a server cannot add a second header or request line. The exception message gives the character code and position, never the value. A value that is rejected is never sent; the transport checks the fields once more before writing them.
+
+`UHttpRequest.ToString()` prints `METHOD scheme://host[:port]/path` only: the user information, query and fragment are left out, so a request is safe to log. A relative URL without a `BaseUrl` fails with an `InvalidOperationException` that does not echo the URL.
+
+### Request-level proxy
+
+`UHttpClientOptions.Proxy` and the environment variables choose the proxy for the client ([Transport](Transport.md#proxies)). `request.WithProxy(...)` overrides it for one request. `RequestMetadataKeys.ProxySettings` in the request metadata is only that request-level override: it holds an opaque, read-only value, and the client's own resolved proxy is not stored there, so an interceptor cannot read proxy credentials from metadata and a missing key means the client's proxy policy applies.
+
 ### Request bodies
 
 `WithBody` takes `byte[]`, `ReadOnlyMemory<byte>` or `string` (UTF-8). `WithJsonBody` (JSON module) and `WithFileBody` (Files module) are extension methods. For large uploads, `WithStreamBody` streams from a `Stream`, and `WithLeasedBody` / `WithBodyFactory` hand the request pooled or re-creatable bodies; a body that can be re-created lets retries and redirects replay it.

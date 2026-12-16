@@ -25,6 +25,30 @@ Common issues and solutions for TurboHTTP.
 4.  **Intermediates:** Ensure the server sends the full certificate chain.
 5.  **iOS/Android:** Check if the OS trusts the specific CA signing the cert.
 
+### ArgumentException when setting a request header
+
+**Symptom:** `WithHeader`, `WithHeaders`, `request.Headers.Set`/`Add` or building a request with `UHttpClientOptions.DefaultHeaders` throws `ArgumentException`.
+
+**Cause:** the name is not an RFC 9110 token (it has a space, `:`, or is a pseudo-header such as `:path`), or the value has a control character other than HTAB (NUL, CR, LF), DEL, a character above U+00FF, or leading or trailing whitespace. The message gives the character code and position, not the value.
+
+**Solutions:** trim the value, and remove line breaks from values that come from user input or a server. Encode other text (for example with percent-encoding or Base64) before putting it in a header.
+
+### Response body fails with a NetworkError over HTTP/2
+
+**Symptom:** reading a body (buffered or streaming) throws `UHttpException` with `UHttpErrorType.NetworkError` and a message that names `ENHANCE_YOUR_CALM`.
+
+**Cause:** the server sent more than 1024 tiny DATA frames (under 16 bytes each), or empty DATA frames, while the application had not read them, so the client reset that stream (RFC 9113 section 10.5). Other streams of the connection are not affected.
+
+**Solutions:** read the body as it arrives (`SendStreamingAsync` with `ReadAsync`) instead of holding the response unread, and check the server or proxy for a flush-per-byte behavior. Retrying the request is safe only if it is idempotent.
+
+### Response head or chunked body rejected over HTTP/1.1
+
+**Symptom:** a `UHttpException` for a malformed response from a server that other clients accept.
+
+**Cause:** the client enforces the limits in [Transport](Modules/Transport.md#http11-response-limits): a response head over 100 KB or 512 field lines (each `1xx` interim response has its own budget), trailers over 32 KB or 512 lines, and chunk-size lines that do not follow RFC 9112 section 7.1 (whitespace before the size, bare LF, trailing garbage).
+
+**Solutions:** fix the server or proxy, or reduce the size and number of its headers (for example oversized cookies).
+
 ### JSON Deserialization Errors
 
 **Symptom:** Exception when calling `.AsJson<T>()`.
@@ -100,7 +124,7 @@ using TurboHTTP.Observability;
 options.Interceptors.Insert(0, new LoggingInterceptor(Debug.Log, LoggingInterceptor.LogLevel.Detailed, logHeaders: true));
 ```
 
-Sensitive header values are redacted by default, but logged bodies (`logBody: true`) are not redacted. See [Modules and manual registration](Modules/ModulesAndRegistration.md#http-monitor) for the HTTP Monitor settings.
+Sensitive header values are redacted by default (the default list plus every header whose name contains `auth`, `token`, `secret`, `session`, `signature` or `password`, or ends in `-key`), but logged bodies (`logBody: true`) are not redacted. A body preview is the first 500 bytes; control characters in previews, error text and header values are escaped (`\r`, `\n`, `\x1b`), and a binary body (a binary content type or a NUL byte) is shown as `<binary N bytes>`. See [Modules and manual registration](Modules/ModulesAndRegistration.md#http-monitor) for the HTTP Monitor settings.
 
 ### Library warnings on devices
 Failures TurboHTTP swallows on purpose (background cache stores, dispose-time errors) appear as

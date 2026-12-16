@@ -55,7 +55,7 @@ string path = await client.DownloadToPersistentDataAsync("https://example.com/pa
 string cached = await client.DownloadToTempCacheAsync("https://example.com/pack.zip", "pack.zip");
 ```
 
-The relative path is validated: it cannot leave `Application.persistentDataPath` or the temp cache.
+The relative path is validated: it cannot leave `Application.persistentDataPath` or the temp cache. It must name a file inside that folder: `ArgumentException` is thrown when the path is the folder itself (`"."`) or ends in a directory separator, as well as for an absolute path or a `..` segment.
 
 How the file is written:
 

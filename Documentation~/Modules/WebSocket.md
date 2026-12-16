@@ -43,7 +43,10 @@ What the connection inherits from `UHttpClientOptions`, and nothing else:
   (`wss` as `https`), so `BypassList` (all its rule forms) and, unless
   `UseEnvironmentVariables = false`, `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` apply. The proxy
   credentials are sent only when `AllowPlaintextProxyAuth` is `true` (the leg to an `http://` proxy
-  is cleartext). A proxy variable that names a non-`http://` proxy fails with `UHttpException`.
+  is cleartext). A proxy variable that names a non-`http://` proxy fails with `UHttpException`. A
+  `user:password@` part in `HTTP_PROXY`/`HTTPS_PROXY` becomes the proxy credentials only when
+  `AllowPlaintextProxyAuth` is `true`; otherwise `client.WebSocket()` fails with `UHttpException`
+  (`InvalidRequest`), and the userinfo is never kept in the proxy address (see [Transport](Transport.md#proxies)).
 
 Every other option keeps its `WebSocketConnectionOptions` default (`UHttpClientOptions` has no
 DNS, connect or handshake timeout). To change one (timeouts, subprotocols, a header such as a token
@@ -184,6 +187,10 @@ for that long, whatever `PingInterval` is; pings and pongs do not count as activ
 Close frame with 1001 (Going Away) and the connection ends with `WebSocketError.ConnectionClosed`; if the
 Close cannot be written within `CloseHandshakeTimeout`, the connection is aborted.
 
+### Closing and disposing
+
+`CloseAsync` sends a Close frame and waits for the peer's Close for at most `CloseHandshakeTimeout`. The time bound also holds when the peer stops reading: if the Close frame cannot be written because the TCP send window is full, the client closes the TCP connection when the budget ends (RFC 6455 section 7.1.1), and the connection ends `Closed` with `WebSocketCloseCode.AbnormalClosure` instead of hanging. A `CloseAsync` ended by your own cancellation token aborts the connection the same way and throws `OperationCanceledException`. `DisposeAsync` first tries a graceful close, but gives it a 1 second budget; it never throws and returns within about that budget even when the peer has stopped reading. The same budget applies to the Close frame the client sends in reply when the peer closes first.
+
 ### Message size limits
 
 `MaxMessageSize` (default 4 MB) bounds every received message: single-frame, reassembled from
@@ -251,6 +258,21 @@ and 429. Protocol violations from the server keep their specific error (`Invalid
 ## Proxies, TLS and limits
 
 `WebSocketConnectionOptions.ProxySettings` (a `WebSocketProxySettings`) routes the connection through an HTTP CONNECT proxy. `WebSocketProxySettings.FromProxySettings(settings)` builds it from the `ProxySettings` an HTTP client uses (address, credentials, `BypassList`, `AllowPlaintextProxyAuth`); it does not read `HTTP_PROXY`/`NO_PROXY`, so pass `ProxyEnvironmentResolver.Resolve(target, settings)` to apply them. Its `BypassList` follows the HTTP rules (`ProxyBypassMatcher`): exact names, `.domain`, `*.domain`, CIDR, IPv6 with or without brackets, and an optional `:port`. `TlsBackend` selects the TLS provider with the same rules as HTTP (see [Transport](Transport.md)); left at `Auto`, the backend passed to the `RawSocketWebSocketTransport` constructor applies; `MaxMessageSize`, `MaxFrameSize` and the receive-queue bounds cap what a peer can make the client buffer.
+
+### Custom TLS provider
+
+`WebSocketConnectionOptions.TlsProvider` (typed `object`; the expected type is `TurboHTTP.Transport.Tls.ITlsProvider`) replaces the built-in TLS providers for `wss://` connections made with those options. The connection trusts whatever stream the provider returns: no other layer checks the server again. The provider alone must therefore:
+
+*   validate the certificate chain up to a trusted anchor;
+*   validate the host name against the leaf certificate, using `subjectAltName` only (RFC 9525 section 6);
+*   enforce TLS 1.2 or newer;
+*   keep the handshake bounded and honor the cancellation token passed to it (`HandshakeTimeout`) even when the peer stalls.
+
+A provider that accepts every certificate, for example one written for local testing, leaves the connection unauthenticated. Leave `TlsProvider` as `null` and choose a built-in provider with `TlsBackend` unless you need a TLS implementation of your own: the built-in providers can only be selected, not relaxed, and this option is not a way to add trust exceptions or certificate pinning (#117). The HTTP client (`UHttpClientOptions`) has no custom TLS provider option.
+
+### Custom upgrade-request headers
+
+`WebSocketConnectionOptions.CustomHeaders` (and the headers set through the Unity WebSocket options) are added to the upgrade request after validation. These names are reserved, compared case-insensitively, because the client writes them itself: `Host`, `Connection`, `Upgrade`, `Sec-WebSocket-Key`, `Sec-WebSocket-Version`, `Sec-WebSocket-Protocol` (set subprotocols through `SubProtocols`), `Sec-WebSocket-Extensions`, `Content-Length` and `Transfer-Encoding`. A name must be an RFC 9110 token. A value must be ASCII without control characters (HTAB is allowed inside) and without leading or trailing whitespace. A violation makes `ConnectAsync` fail with `WebSocketException` (`WebSocketError.InvalidRequest`) whose `InnerException` is the `ArgumentException`. The check runs after the TCP, TLS and proxy CONNECT setup and before any byte of the upgrade request is written, so nothing a caller can inject reaches the server.
 
 ### Handshake response limits
 

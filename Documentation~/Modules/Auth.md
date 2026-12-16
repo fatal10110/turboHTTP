@@ -17,6 +17,17 @@ var client = new UHttpClient(options);
 
 > **Warning:** without an allow-list, the interceptor attaches the token to every origin the client is used for. A `client.Get("https://cdn.example.net/...")` through the same client sends your API token to the CDN. Use a dedicated client per authenticated origin, or restrict the interceptor with `AllowedOrigins`.
 
+By default the interceptor attaches the token only to `https` requests and to loopback hosts (`localhost`, `127.0.0.0/8`, `::1`). A request to any other `http` URL passes through without an `Authorization` header from the interceptor, and the token provider is not asked (RFC 6750 section 5.3, RFC 7617 section 4). The check applies to every hop, so an `https` request redirected to an `http` URL does not carry the token on that hop. This is independent of `UHttpClientOptions.AllowCleartext`, which decides only whether an `http` request may be sent at all. To send the token over cleartext to a non-loopback host, for example a development server on a trusted LAN, set `AuthInterceptorOptions.AllowCleartext = true`:
+
+<!-- snippet: with IAuthTokenProvider myTokenProvider = null; UHttpClientOptions options = new UHttpClientOptions(); -->
+```csharp
+using TurboHTTP.Auth;
+
+// Trusted networks only: the token travels unencrypted.
+var lanOptions = new AuthInterceptorOptions { AllowCleartext = true };
+options.Interceptors.Add(new AuthInterceptor(myTokenProvider, lanOptions));
+```
+
 Restrict the token to the origins (scheme, host and port) that should receive it with `AuthInterceptorOptions.AllowedOrigins`. A request to any other origin passes through without an `Authorization` header from the interceptor, and the token provider is not asked:
 
 <!-- snippet: with IAuthTokenProvider myTokenProvider = null; UHttpClientOptions options = new UHttpClientOptions(); -->
@@ -29,7 +40,7 @@ authOptions.AllowedOrigins.Add(new Uri("https://api.example.com"));
 options.Interceptors.Add(new AuthInterceptor(myTokenProvider, authOptions));
 ```
 
-Entries are origins only: an absolute `http` or `https` URI without a path, query or fragment. The port is compared too, so `https://api.example.com` does not match `http://api.example.com` or `https://api.example.com:8443`. `AuthInterceptorOptions` also carries `Scheme` and `OverrideExistingAuthorization`; the interceptor copies the options when it is constructed.
+Entries are origins only: an absolute `http` or `https` URI without a path, query or fragment. The port is compared too, so `https://api.example.com` does not match `http://api.example.com` or `https://api.example.com:8443`. An `http` entry still receives no token unless it is a loopback host or `AllowCleartext` is `true`. `AuthInterceptorOptions` also carries `Scheme` and `OverrideExistingAuthorization`; the interceptor copies the options when it is constructed.
 
 Within one call the credential also stays with the original request's origin: the interceptor binds to the scheme, host and port of the first request it sees for that call and never attaches the token to a hop for another origin, such as a cross-origin redirect target, even when that origin is in `AllowedOrigins`, as browsers do. Place it below `CookieInterceptor` and above `CacheInterceptor`; see [Interceptors](Interceptors.md) for the order. The token never appears in logs or exceptions.
 
@@ -120,7 +131,8 @@ public static class OAuthSetup
         {
             Config = Config,
             AuthorizationCode = returnedCode,
-            CodeVerifier = pending.CodeVerifier // proves this client started the flow (RFC 7636)
+            CodeVerifier = pending.CodeVerifier, // proves this client started the flow (RFC 7636)
+            Nonce = pending.Nonce                // null unless the scopes contain "openid"; see below
         }, ct);
         string key = OAuthClient.BuildTokenStoreKey(Config, "api");
         await Store.SetAsync(key, token, ct);
@@ -133,6 +145,24 @@ public static class OAuthSetup
 ```
 
 Set `OAuthConfig.UseOidcDiscovery` to resolve the endpoints from the issuer's discovery document. Endpoints must use HTTPS; `AllowInsecureEndpointsForDevelopment` relaxes that for local test servers only.
+
+<!-- snippet: with OAuthClient oauth = null; OAuthConfig config = new OAuthConfig(); CancellationToken ct = default; -->
+```csharp
+using System;
+using TurboHTTP.Auth;
+
+// The URL must be a well-known discovery URL; the config is not changed, a resolved copy is returned.
+OAuthConfig resolved = await oauth.ResolveEndpointsAsync(
+    config, new Uri("https://auth.example.com/.well-known/openid-configuration"), ct);
+```
+
+Discovery and ID token checks:
+
+*   The discovery URL must be a well-known URL: `{issuer}/.well-known/openid-configuration` (OpenID Connect Discovery 1.0 section 4.1) or the RFC 8414 form `https://host/.well-known/{suffix}{issuer path}`. Any other URL is rejected with `ArgumentException`, because the issuer could not be validated.
+*   The `issuer` in the discovery document must be an absolute `https` URL identical to the issuer the discovery URL implies (RFC 8414 section 3.3), otherwise `ResolveEndpointsAsync` throws `InvalidOperationException`. If you set `OAuthConfig.Issuer` yourself, the discovered issuer must equal it.
+*   `ResolveEndpointsAsync` returns a copy of the config whose `OAuthConfig.Issuer` is the discovered issuer. Use that copy for `CreateAuthorizationRequestAsync` and `ExchangeCodeAsync`.
+*   When the token response carries an ID token, `ExchangeCodeAsync` checks its `iss` (against `OAuthConfig.Issuer`), `aud`/`azp` (your `ClientId`), `exp` and, when you pass `OAuthCodeExchangeRequest.Nonce`, `nonce` claims (OpenID Connect Core 1.0 section 3.1.3.7). **The signature is not verified**: TurboHTTP does not fetch the provider's keys, so do not treat the ID token as proof of identity without verifying it yourself. A nonce is generated only when the scopes contain `openid`; pass `pending.Nonce` as shown above, or the nonce check is skipped.
+*   The discovery request and the token endpoint requests never follow redirects; a redirect answer fails the call.
 
 ### Rejected tokens and refresh
 

@@ -66,6 +66,8 @@ Recorded against www.google.com on Unity 2021.3.45f2:
 | `SslStream` | TLS 1.2 (recorded) | TLS 1.2 (recorded) | TLS 1.2 (recorded) | not recorded |
 | BouncyCastle | TLS 1.3 (recorded) | TLS 1.3 (recorded) | TLS 1.3 (recorded) | not recorded |
 
+A custom `ITlsProvider` is accepted only for WebSocket (`WebSocketConnectionOptions.TlsProvider`, `wss://`). It replaces the built-in providers, so it alone must validate the chain, the host name (subjectAltName only) and the TLS 1.2 minimum; see [WebSocket](Modules/WebSocket.md#custom-tls-provider). `UHttpClientOptions` has no such option.
+
 ## HTTP/2 needs the BouncyCastle backend
 
 HTTP/2 over TLS is selected only through ALPN (RFC 9113 section 3.2). Unity's `SslStream` (Mono with
@@ -164,7 +166,7 @@ ATS does not apply to raw sockets, so `Info.plist` ATS keys do not affect TurboH
 `AllowCleartext = true` to opt in (see [Cleartext traffic](#cleartext-traffic)).
 
 #### IPv6 and NAT64
-App Store submission requires IPv6 support. TurboHTTP uses standard C# sockets with IPv6 and resolves names with Happy Eyeballs (RFC 8305), so on a DNS64/NAT64 network a hostname resolves to the synthesized IPv6 addresses. On a NAT64/DNS64 network connect to hostnames, not IPv4 literals: DNS64 synthesizes nothing for `http://203.0.113.5/`. The transport has an RFC 7050 fallback for literals (it discovers the NAT64 prefix through `ipv4only.arpa` and retries on the synthesized address), but on iOS and macOS IL2CPP players it does not trigger: there the connect error arrives as a raw errno value that the fallback does not recognize (#1287, v1.1).
+App Store submission requires IPv6 support. TurboHTTP uses standard C# sockets with IPv6 and resolves names with Happy Eyeballs (RFC 8305), so on a DNS64/NAT64 network a hostname resolves to the synthesized IPv6 addresses. On a NAT64/DNS64 network connect to hostnames, not IPv4 literals: DNS64 synthesizes nothing for `http://203.0.113.5/`. The transport has an RFC 7050 fallback for literals (it discovers the NAT64 prefix through `ipv4only.arpa` and retries on the synthesized address), but on iOS and macOS IL2CPP players it does not trigger: there the connect error arrives as a raw errno value that the fallback does not recognize (#1287, v1.1). The fallback never synthesizes an address for a link-local (169.254.0.0/16), multicast or broadcast literal. Under the well-known prefix 64:ff9b::/96 it also skips private and other non-global literals (RFC 6052 section 3.1). When the fallback skips a literal, the original connect error is reported.
 
 **Not verified in v1.0:** none of this has run on a real IPv6-only (DNS64/NAT64) network. The v1.0 device runs covered Wi-Fi, cellular, Airplane Mode and the switches between them, but not NAT64. The device row is #1283 (v1.1). Before an App Store submission, test your app on Apple's recommended IPv6-only network (macOS Internet Sharing, "Create NAT64 Network").
 
@@ -221,8 +223,14 @@ foreground:
   disposes it only with `UHttpClientOptions.DisposeInterceptors = true`; otherwise the code that called
   `UseBackgroundNetworking()` disposes it after the last client that uses it.
 
-The replay dedupe key in `RequestQueued` and in the exception is `METHOD:uri` unless the request sets
-`RequestMetadataKeys.BackgroundReplayDedupeKey`; it can carry query parameters, so do not log it.
+The replay dedupe key in `RequestQueued` and in the exception (`ReplayDedupeKey`) is `sha256:` followed by
+the hex SHA-256 of the method and the URL unless the request sets one with `WithBackgroundReplayKey`
+(`RequestMetadataKeys.BackgroundReplayDedupeKey`). The default never contains the URL, so query tokens,
+user information and the host do not reach WorkManager or your logs, and two requests with the same method
+and URL still get the same key. A key you set yourself is used as given: it is persisted by deferred
+background work (on Android as WorkManager input data and as the unique work name) and exposed on
+`BackgroundRequestQueuedException.ReplayDedupeKey` and `BackgroundRequestQueuedEventArgs.ReplayDedupeKey`,
+so it must not contain secrets, tokens, user data or URLs.
 
 ```csharp
 using TurboHTTP.Unity.Mobile;

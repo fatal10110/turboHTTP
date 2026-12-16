@@ -90,10 +90,12 @@ Settings live under **Edit > Preferences > TurboHTTP**:
 | Max Capture Size (MB) | Per-body capture cap. |
 | Binary Preview (KB) | Size of the preview shown for binary bodies. |
 | Total Capture Budget (MB) | Memory budget across all captured bodies. |
-| Redact Captured Secrets | Masks sensitive headers and query values in what the monitor stores. |
+| Redact Captured Secrets | Masks sensitive headers, query values and sensitive `multipart/form-data` fields in what the monitor stores. |
 | Capture While Monitor Closed | Keeps recording when the window is closed. |
 | Mask Confidential Headers (Default) | Masks header values in the window even when redaction is off; exports are always masked. |
-| Include Bodies In Export | Writes bodies into JSON exports. Bodies are not redacted, so this is off by default. |
+| Include Bodies In Export | Writes bodies into JSON exports. Bodies are not redacted except for the multipart form fields described below, so this is off by default. |
+
+**What is redacted.** A header is sensitive when its name is on `RedactionPolicy.DefaultSensitiveHeaderNames` or contains `auth`, `token`, `secret`, `session`, `signature` or `password`, or ends in `-key` (case-insensitive); `WithoutSensitiveHeaders` opts a name out (see [Interceptors](Interceptors.md#auth-logging-and-metrics)). Exports always apply the default names and the pattern, even when the active policy drops them. Redacted URLs drop the fragment, and a query component without a key is shown as `[REDACTED]`. In a captured or exported `multipart/form-data` body, the parts whose form-field name is sensitive are redacted; a multipart body that is malformed or truncated (so its parts cannot be told apart) is shown as `[REDACTED]` as a whole. Other bodies (JSON, text, other multipart types) are stored as received.
 
 ## Request timelines
 
