@@ -24,8 +24,10 @@ namespace TurboHTTP.WebSocket
         /// every message is raised through this event, and the pull queue keeps only the most recent
         /// <see cref="WebSocketConnectionOptions.ReceiveQueueCapacity"/> messages for an optional
         /// <see cref="ReceiveAsync"/>/<see cref="ReceiveAllAsync"/> caller (older unread messages are
-        /// discarded). Event-only consumers therefore never stall, and ping/pong/close frames keep being
-        /// processed. A smaller capacity reduces the memory these retained messages hold.
+        /// discarded). Event-only consumers therefore never wait for <see cref="ReceiveAsync"/>. While a
+        /// handler is still running, the next message waits in hand-off and reading from the socket
+        /// (including ping/pong/close processing) pauses, so keep handlers short or post the work elsewhere.
+        /// A smaller capacity reduces the memory these retained messages hold.
         /// </para>
         /// <para>
         /// With no handler subscribed, messages are queued losslessly and the puller drives backpressure:

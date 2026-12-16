@@ -133,14 +133,19 @@ pull API (`ReceiveAsync` / `ReceiveAllAsync`), or both:
 
 - **Event-only** (handlers on `OnMessage`, no pulling): every message is raised through the event and
   receiving never waits on the pull queue, so the client keeps reading the socket and answering
-  ping/pong/close frames no matter how many messages arrive. `UnityWebSocketClient` and
-  `UnityWebSocketBridge` work this way.
+  ping/pong/close frames no matter how many messages arrive. Handlers run one message at a time; while a
+  handler is still running, the next message waits in hand-off and reading from the socket pauses, so keep
+  handlers short (or post the work elsewhere). `UnityWebSocketClient` and `UnityWebSocketBridge` work this way.
 - **Pull-only** (no `OnMessage` handler): messages are queued losslessly, up to
   `WebSocketConnectionOptions.ReceiveQueueCapacity` messages (default 100) and
   `ReceiveQueueMaxBytes` payload bytes (default 8 MB). When either budget is reached, reading
   from the socket pauses until you call `ReceiveAsync` again (TCP backpressure). The keep-alive pong
   timeout is not charged while reading is paused. An empty queue always accepts one message, so a
   message up to `MaxMessageSize` is delivered even when it is larger than `ReceiveQueueMaxBytes`.
+  Both clients hold a single delivery queue (the resilient client keeps it across reconnects); the
+  connection hands messages to it through a one-message slot. A stalled consumer therefore holds one
+  budget plus at most three messages in hand-off: the one being delivered to the queue, the one in the
+  connection's slot and the one the paused socket reader has just assembled.
 - **Mixed** (handlers subscribed and `ReceiveAsync` used): every message is raised through the event,
   and the pull queue keeps only the most recent messages that fit `ReceiveQueueCapacity` and
   `ReceiveQueueMaxBytes`; older unread messages are discarded. Each handler gets its own copy of the
