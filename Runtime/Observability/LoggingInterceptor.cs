@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Text;
 using TurboHTTP.Core;
 
@@ -12,6 +13,11 @@ namespace TurboHTTP.Observability
     /// </summary>
     public sealed class LoggingInterceptor : IHttpInterceptor
     {
+        /// <summary>Maximum number of body bytes decoded into a log preview.</summary>
+        internal const int MaxBodyPreviewBytes = 500;
+
+        private const string HexDigits = "0123456789abcdef";
+
         private readonly Action<string> _log;
         private readonly LogLevel _logLevel;
         private readonly bool _logHeaders;
@@ -34,7 +40,12 @@ namespace TurboHTTP.Observability
         /// <param name="log">Log sink; <c>null</c> discards messages.</param>
         /// <param name="logLevel">Verbosity.</param>
         /// <param name="logHeaders">Log headers at <see cref="LogLevel.Detailed"/>.</param>
-        /// <param name="logBody">Log a body preview at <see cref="LogLevel.Detailed"/> (bodies are not redacted).</param>
+        /// <param name="logBody">
+        /// Log a body preview at <see cref="LogLevel.Detailed"/> (bodies are not redacted). The preview
+        /// is the first 500 bytes decoded as UTF-8 with control characters escaped (<c>\n</c>,
+        /// <c>\r</c>, <c>\x1b</c>, ...); a body with a binary content type or a NUL byte is logged
+        /// as <c>&lt;binary N bytes&gt;</c>.
+        /// </param>
         /// <param name="redactSensitiveHeaders">
         /// Redact the values of the policy's sensitive headers (default <c>true</c>). URL redaction is
         /// controlled by <see cref="RedactionPolicy.RedactQueryValues"/>.
@@ -71,7 +82,7 @@ namespace TurboHTTP.Observability
                 if (_logLevel == LogLevel.None)
                     return next(request, handler, context, cancellationToken);
 
-                var displayUrl = _redactionPolicy.RedactUrl(request.Uri);
+                var displayUrl = EscapeForLog(_redactionPolicy.RedactUrl(request.Uri));
                 LogRequest(request, displayUrl);
 
                 return next(
@@ -105,7 +116,10 @@ namespace TurboHTTP.Observability
                     var value = ShouldRedact(header.Key)
                         ? RedactionPolicy.RedactedValue
                         : _redactionPolicy.RedactUrlValuedHeader(header.Key, header.Value);
-                    messageBuilder.Append("\n    ").Append(header.Key).Append(": ").Append(value);
+                    messageBuilder.Append("\n    ");
+                    AppendEscaped(messageBuilder, header.Key);
+                    messageBuilder.Append(": ");
+                    AppendEscaped(messageBuilder, value);
                 }
             }
 
@@ -114,11 +128,14 @@ namespace TurboHTTP.Observability
             {
                 if (request.TryGetBufferedContent(out var body) && !body.IsEmpty)
                 {
-                    int previewBytes = Math.Min(body.Length, 500);
-                    var bodyPreview = System.Text.Encoding.UTF8.GetString(body.Span.Slice(0, previewBytes));
-                    if (body.Length > 500)
-                        bodyPreview += "...";
-                    messageBuilder.Append("\n  Body: ").Append(bodyPreview);
+                    int previewBytes = Math.Min(body.Length, MaxBodyPreviewBytes);
+                    messageBuilder.Append("\n  Body: ");
+                    AppendBodyPreview(
+                        messageBuilder,
+                        body.Span.Slice(0, previewBytes),
+                        body.Length,
+                        body.Length > previewBytes,
+                        request.Headers.Get("Content-Type"));
                 }
                 else if (request.Content != null && !request.Content.IsEmpty)
                 {
@@ -152,19 +169,151 @@ namespace TurboHTTP.Observability
                 var value = redactSensitiveHeaders && redactionPolicy.IsSensitiveHeader(header.Key)
                     ? RedactionPolicy.RedactedValue
                     : redactionPolicy.RedactUrlValuedHeader(header.Key, header.Value);
-                builder.Append("\n    ").Append(header.Key).Append(": ").Append(value);
+                builder.Append("\n    ");
+                AppendEscaped(builder, header.Key);
+                builder.Append(": ");
+                AppendEscaped(builder, value);
             }
 
             return builder.ToString();
         }
 
-        internal static string FormatResponseBodyPreview(byte[] buffer, int length, bool truncated)
+        /// <summary>
+        /// Appends a log-safe preview of a peer-controlled body: <c>&lt;binary N bytes&gt;</c> when the
+        /// content type is binary or the preview holds a NUL byte (the
+        /// <see cref="HttpMonitorEvent.IsLikelyBinaryPayload"/> heuristic), else the preview decoded as
+        /// UTF-8 with control characters escaped and <c>...</c> when truncated.
+        /// </summary>
+        /// <param name="builder">Destination.</param>
+        /// <param name="preview">The first bytes of the body (at most <see cref="MaxBodyPreviewBytes"/>).</param>
+        /// <param name="totalLength">Body length reported in the binary marker.</param>
+        /// <param name="truncated">The body is longer than <paramref name="preview"/>.</param>
+        /// <param name="contentType">The body's Content-Type, or <c>null</c>.</param>
+        internal static void AppendBodyPreview(
+            StringBuilder builder,
+            ReadOnlySpan<byte> preview,
+            long totalLength,
+            bool truncated,
+            string contentType)
         {
-            if (buffer == null || length <= 0)
-                return string.Empty;
+            if (preview.IsEmpty)
+                return;
 
-            var bodyPreview = Encoding.UTF8.GetString(buffer, 0, length);
-            return truncated ? bodyPreview + "..." : bodyPreview;
+            if (HttpMonitorEvent.IsLikelyBinaryContentType(contentType) || preview.IndexOf((byte)0) >= 0)
+            {
+                builder.Append("<binary ")
+                    .Append(totalLength.ToString(CultureInfo.InvariantCulture))
+                    .Append(" bytes>");
+                return;
+            }
+
+            // Encoding.UTF8 replaces invalid sequences (including a sequence cut by the preview
+            // limit) with U+FFFD instead of throwing.
+            AppendEscaped(builder, Encoding.UTF8.GetString(preview));
+            if (truncated)
+                builder.Append("...");
+        }
+
+        /// <summary>
+        /// Escapes characters that could forge log lines or drive a terminal: C0 controls
+        /// (<c>\r</c>, <c>\n</c>, <c>\t</c>, <c>\0</c>, else <c>\xHH</c> such as <c>\x1b</c>), DEL
+        /// (<c>\x7f</c>), C1 controls and the Unicode line/paragraph separators (<c>\uHHHH</c>).
+        /// Returns <paramref name="value"/> itself when nothing needs escaping.
+        /// </summary>
+        internal static string EscapeForLog(string value)
+        {
+            if (value == null)
+                return null;
+
+            var firstUnsafe = IndexOfUnsafe(value);
+            if (firstUnsafe < 0)
+                return value;
+
+            var builder = new StringBuilder(value.Length + 16);
+            builder.Append(value, 0, firstUnsafe);
+            AppendEscapedFrom(builder, value, firstUnsafe);
+            return builder.ToString();
+        }
+
+        internal static void AppendEscaped(StringBuilder builder, string value)
+        {
+            if (string.IsNullOrEmpty(value))
+                return;
+
+            var firstUnsafe = IndexOfUnsafe(value);
+            if (firstUnsafe < 0)
+            {
+                builder.Append(value);
+                return;
+            }
+
+            builder.Append(value, 0, firstUnsafe);
+            AppendEscapedFrom(builder, value, firstUnsafe);
+        }
+
+        private static int IndexOfUnsafe(string value)
+        {
+            for (int i = 0; i < value.Length; i++)
+            {
+                if (IsUnsafeForLog(value[i]))
+                    return i;
+            }
+
+            return -1;
+        }
+
+        private static bool IsUnsafeForLog(char c)
+        {
+            return c < 0x20
+                || (c >= 0x7F && c <= 0x9F)
+                || c == '\u2028'
+                || c == '\u2029';
+        }
+
+        private static void AppendEscapedFrom(StringBuilder builder, string value, int start)
+        {
+            for (int i = start; i < value.Length; i++)
+            {
+                var c = value[i];
+                if (!IsUnsafeForLog(c))
+                {
+                    builder.Append(c);
+                    continue;
+                }
+
+                switch (c)
+                {
+                    case '\r':
+                        builder.Append("\\r");
+                        break;
+                    case '\n':
+                        builder.Append("\\n");
+                        break;
+                    case '\t':
+                        builder.Append("\\t");
+                        break;
+                    case '\0':
+                        builder.Append("\\0");
+                        break;
+                    default:
+                        if (c <= 0x7F)
+                        {
+                            builder.Append("\\x")
+                                .Append(HexDigits[c >> 4])
+                                .Append(HexDigits[c & 0xF]);
+                        }
+                        else
+                        {
+                            builder.Append("\\u")
+                                .Append(HexDigits[(c >> 12) & 0xF])
+                                .Append(HexDigits[(c >> 8) & 0xF])
+                                .Append(HexDigits[(c >> 4) & 0xF])
+                                .Append(HexDigits[c & 0xF]);
+                        }
+
+                        break;
+                }
+            }
         }
 
         private bool ShouldRedact(string headerName)
