@@ -5,6 +5,7 @@ using System.IO;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Core
 {
@@ -101,7 +102,7 @@ namespace TurboHTTP.Core
             Uri = uri ?? throw new ArgumentNullException(nameof(uri));
             Method = method;
             Timeout = timeout;
-            _headers = new HttpHeaders();
+            _headers = HttpHeaders.CreateRequestFields();
             _metadata = new Dictionary<string, object>();
             _content = new EmptyRequestBody();
             _ownsContent = true;
@@ -147,7 +148,8 @@ namespace TurboHTTP.Core
         {
             Method = method;
             Uri = uri ?? throw new ArgumentNullException(nameof(uri));
-            _headers = headers?.Clone() ?? new HttpHeaders();
+            // Copies the fields, validating them unless they come from another request (#573).
+            _headers = HttpHeaders.CreateRequestFields(headers);
             _content = content ?? new EmptyRequestBody();
             _ownsContent = ownsContent;
             Timeout = timeout ?? TimeSpan.FromSeconds(30);
@@ -168,7 +170,7 @@ namespace TurboHTTP.Core
             return new UHttpRequest(
                 Method,
                 Uri,
-                _headers.Clone(),
+                _headers,
                 Content.CloneDetached(),
                 ownsContent: true,
                 Timeout,
@@ -184,8 +186,7 @@ namespace TurboHTTP.Core
         public UHttpRequest WithHeader(string name, string value)
         {
             ThrowIfDisposed();
-            ValidateHeaderInput(name, nameof(name));
-            ValidateHeaderInput(value, nameof(value));
+            // Request headers validate name and value (RFC 9110 Sections 5.1 and 5.5, #573).
             _headers.Set(name, value);
             if (Volatile.Read(ref _hasManagedTrailerHeader) != 0 &&
                 string.Equals(name, "Trailer", StringComparison.OrdinalIgnoreCase))
@@ -204,8 +205,8 @@ namespace TurboHTTP.Core
             if (ReferenceEquals(newHeaders, _headers))
                 return this;
 
-            _headers.Clear();
-            CopyHeaders(newHeaders, _headers);
+            // Validates every field before clearing, so an invalid set leaves the headers unchanged.
+            _headers.ReplaceWithRequestFields(newHeaders);
             SyncManagedTrailerHeader();
             return this;
         }
@@ -426,10 +427,46 @@ namespace TurboHTTP.Core
         }
 
         /// <inheritdoc/>
+        /// <remarks>
+        /// Prints the method, scheme, host, port and path only: userinfo, the query and the fragment
+        /// are left out because they can carry credentials and API keys, and request text ends up in
+        /// logs and crash reports (RFC 9110 Section 4.2.4, #571).
+        /// </remarks>
         public override string ToString()
         {
-            return $"{Method} {Uri}";
+            return $"{Method} {FormatUriForDisplay(Uri)}";
         }
+
+        private static string FormatUriForDisplay(Uri uri)
+        {
+            if (uri == null)
+                return string.Empty;
+
+            if (uri.IsAbsoluteUri)
+                return uri.Scheme + "://" + uri.Authority + uri.AbsolutePath;
+
+            // A relative reference: drop the query and fragment, and the userinfo of a
+            // network-path reference ("//user:pass@host/path").
+            var text = uri.OriginalString;
+            int end = text.IndexOfAny(QueryOrFragmentStart);
+            if (end >= 0)
+                text = text.Substring(0, end);
+
+            if (text.StartsWith("//", StringComparison.Ordinal))
+            {
+                int authorityEnd = text.IndexOf('/', 2);
+                if (authorityEnd < 0)
+                    authorityEnd = text.Length;
+
+                int at = text.LastIndexOf('@', authorityEnd - 1, authorityEnd - 2);
+                if (at >= 0)
+                    text = "//" + text.Substring(at + 1);
+            }
+
+            return text;
+        }
+
+        private static readonly char[] QueryOrFragmentStart = { '?', '#' };
 
         /// <summary>
         /// Releases the request. For a client-created request this ends the lease: owned body content is
@@ -584,7 +621,7 @@ namespace TurboHTTP.Core
             return new UHttpRequest(
                 Method,
                 Uri,
-                _headers.Clone(),
+                _headers,
                 Content,
                 ownsContent: false,
                 Timeout,
@@ -755,42 +792,10 @@ namespace TurboHTTP.Core
             var span = name.AsSpan();
             for (int i = 0; i < span.Length; i++)
             {
-                if (!IsRfc9110TChar(span[i]))
+                if (!HttpFieldSyntax.IsTokenChar(span[i]))
                     throw new ArgumentException(
                         $"Trailer field name contains invalid characters: {name}",
                         nameof(name));
-            }
-        }
-
-        private static bool IsRfc9110TChar(char c)
-        {
-            if ((c >= '0' && c <= '9') ||
-                (c >= 'A' && c <= 'Z') ||
-                (c >= 'a' && c <= 'z'))
-            {
-                return true;
-            }
-
-            switch (c)
-            {
-                case '!':
-                case '#':
-                case '$':
-                case '%':
-                case '&':
-                case '\'':
-                case '*':
-                case '+':
-                case '-':
-                case '.':
-                case '^':
-                case '_':
-                case '`':
-                case '|':
-                case '~':
-                    return true;
-                default:
-                    return false;
             }
         }
 

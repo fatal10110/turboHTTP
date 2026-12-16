@@ -181,7 +181,7 @@ namespace TurboHTTP.Tests.Core
                 Assert.AreEqual(true, sent.Metadata[RequestMetadataKeys.AllowCleartext]);
                 Assert.AreEqual(true, sent.Metadata[RequestMetadataKeys.FollowRedirects]);
                 Assert.AreEqual(3, sent.Metadata[RequestMetadataKeys.MaxRedirects], "keys the request does not set still come from the client");
-                Assert.IsFalse(sent.Metadata.ContainsKey(RequestMetadataKeys.ProxySettings), "ProxyDisabled suppresses the client proxy");
+                Assert.IsFalse(sent.Metadata.ContainsKey(RequestMetadataKeys.ClientProxyPolicy), "ProxyDisabled suppresses the client proxy");
                 Assert.AreEqual(TimeSpan.FromSeconds(3), sent.Timeout);
                 Assert.AreEqual("mine", sent.Headers.Get("X-Api-Key"));
             }).GetAwaiter().GetResult();
@@ -271,7 +271,7 @@ namespace TurboHTTP.Tests.Core
                 });
 
             Assert.AreEqual(true, request.Metadata[RequestMetadataKeys.AllowCleartext]);
-            Assert.IsFalse(request.Metadata.ContainsKey(RequestMetadataKeys.ProxySettings));
+            Assert.IsFalse(request.Metadata.ContainsKey(RequestMetadataKeys.ClientProxyPolicy));
             Assert.AreEqual(false, request.Metadata[RequestMetadataKeys.FollowRedirects]);
         }
 
@@ -340,10 +340,11 @@ namespace TurboHTTP.Tests.Core
             Assert.AreEqual(false, request.Metadata[RequestMetadataKeys.AllowCleartext], "client AllowCleartext");
             Assert.AreEqual(false, request.Metadata[RequestMetadataKeys.FollowRedirects], "client FollowRedirects");
             Assert.AreEqual(3, request.Metadata[RequestMetadataKeys.MaxRedirects], "client MaxRedirects");
-            Assert.IsTrue(
-                request.Metadata.TryGetValue(RequestMetadataKeys.ProxySettings, out var proxy) && proxy is ProxySettings,
-                "client proxy");
-            Assert.AreEqual(ProxyAddress, ((ProxySettings)proxy).Address);
+            // #550: the client proxy lives in the internal policy, not under the public ProxySettings key.
+            Assert.IsTrue(request.Metadata.ContainsKey(RequestMetadataKeys.ClientProxyPolicy), "client proxy policy");
+            var proxy = RequestProxyResolver.ResolveForDispatch(request);
+            Assert.IsNotNull(proxy, "client proxy");
+            Assert.AreEqual(ProxyAddress, proxy.Address);
         }
     }
 }

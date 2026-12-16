@@ -432,54 +432,54 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void Serialize_HostHeaderWithCRLF_ThrowsArgumentException()
         {
-            var headers = new HttpHeaders();
-            headers.Set("Host", "bad\r\nvalue");
-            var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"), headers);
+            var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
+            // Bypasses the request-side check (#573) to reach the transport's last-line check.
+            request.Headers.AddUnvalidatedForTesting("Host", "bad\r\nvalue");
             AssertAsync.ThrowsAsync<ArgumentException>(async () => await SerializeAsync(request));
         }
 
         [Test]
         public void Serialize_AnyHeaderValueWithCRLF_ThrowsArgumentException()
         {
-            var headers = new HttpHeaders();
-            headers.Set("X-Test", "bad\r\nvalue");
-            var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"), headers);
+            var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
+            // Bypasses the request-side check (#573) to reach the transport's last-line check.
+            request.Headers.AddUnvalidatedForTesting("X-Test", "bad\r\nvalue");
             AssertAsync.ThrowsAsync<ArgumentException>(async () => await SerializeAsync(request));
         }
 
         [Test]
         public void Serialize_HeaderNameWithColon_ThrowsArgumentException()
         {
-            var headers = new HttpHeaders();
-            headers.Set("Bad:Name", "value");
-            var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"), headers);
+            var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
+            // Bypasses the request-side check (#573) to reach the transport's last-line check.
+            request.Headers.AddUnvalidatedForTesting("Bad:Name", "value");
             AssertAsync.ThrowsAsync<ArgumentException>(async () => await SerializeAsync(request));
         }
 
         [Test]
         public void Serialize_HeaderNameWithCRLF_ThrowsArgumentException()
         {
-            var headers = new HttpHeaders();
-            headers.Set("Bad\r\nName", "value");
-            var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"), headers);
+            var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
+            // Bypasses the request-side check (#573) to reach the transport's last-line check.
+            request.Headers.AddUnvalidatedForTesting("Bad\r\nName", "value");
             AssertAsync.ThrowsAsync<ArgumentException>(async () => await SerializeAsync(request));
         }
 
         [Test]
         public void Serialize_HeaderNameWithSpace_ThrowsArgumentException()
         {
-            var headers = new HttpHeaders();
-            headers.Set("Bad Name", "value");
-            var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"), headers);
+            var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
+            // Bypasses the request-side check (#573) to reach the transport's last-line check.
+            request.Headers.AddUnvalidatedForTesting("Bad Name", "value");
             AssertAsync.ThrowsAsync<ArgumentException>(async () => await SerializeAsync(request));
         }
 
         [Test]
         public void Serialize_HeaderNameWithAtSymbol_ThrowsArgumentException()
         {
-            var headers = new HttpHeaders();
-            headers.Set("Bad@Name", "value");
-            var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"), headers);
+            var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
+            // Bypasses the request-side check (#573) to reach the transport's last-line check.
+            request.Headers.AddUnvalidatedForTesting("Bad@Name", "value");
             AssertAsync.ThrowsAsync<ArgumentException>(async () => await SerializeAsync(request));
         }
 
@@ -716,12 +716,9 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void Serialize_EmptyHeaderName_ThrowsArgumentException()
         {
-            var headers = new HttpHeaders();
-            var field = typeof(HttpHeaders).GetField("_headers", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-            var dict = (System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<string>>)field.GetValue(headers);
-            dict[""] = new System.Collections.Generic.List<string> { "value" };
-
-            var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"), headers);
+            var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
+            // Bypasses the request-side check (#573) to reach the transport's last-line check.
+            request.Headers.AddUnvalidatedForTesting("", "value");
             AssertAsync.ThrowsAsync<ArgumentException>(async () => await SerializeAsync(request));
         }
 

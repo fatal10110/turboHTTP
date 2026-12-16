@@ -2,6 +2,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Core
 {
@@ -19,6 +20,7 @@ namespace TurboHTTP.Core
 
         private readonly Dictionary<string, List<string>> _headers;
         private readonly bool _frozen;
+        private readonly bool _requestFields;
 
         /// <summary>Creates empty headers with case-insensitive names.</summary>
         public HttpHeaders() : this(false)
@@ -26,20 +28,116 @@ namespace TurboHTTP.Core
         }
 
         internal HttpHeaders(bool frozen)
+            : this(frozen, requestFields: false)
+        {
+        }
+
+        private HttpHeaders(bool frozen, bool requestFields)
         {
             _headers = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             _frozen = frozen;
+            _requestFields = requestFields;
+        }
+
+        /// <summary>
+        /// True for the collection a <see cref="UHttpRequest"/> owns (#573): <see cref="Set"/>,
+        /// <see cref="Add"/> and the indexer throw <see cref="ArgumentException"/> at the call site
+        /// for a field that may not be sent (<see cref="HttpFieldSyntax.ValidateRequestField"/>).
+        /// Other collections (response headers, trailers, caller-built sets) keep the lenient
+        /// blank-name check; what they hold is validated when it is copied into a request.
+        /// </summary>
+        internal bool ValidatesRequestFields => _requestFields;
+
+        /// <summary>Creates an empty collection that validates every field it is given as a request field.</summary>
+        internal static HttpHeaders CreateRequestFields()
+        {
+            return new HttpHeaders(frozen: false, requestFields: true);
+        }
+
+        /// <summary>
+        /// Creates a request-field collection holding a copy of <paramref name="source"/> (null:
+        /// empty). Throws <see cref="ArgumentException"/> for the first invalid field.
+        /// </summary>
+        internal static HttpHeaders CreateRequestFields(HttpHeaders source)
+        {
+            var headers = CreateRequestFields();
+            headers.ReplaceWithRequestFields(source);
+            return headers;
+        }
+
+        /// <summary>
+        /// Replaces every field of this collection with a copy of <paramref name="source"/> (null:
+        /// clears it). Every field of <paramref name="source"/> is validated first (skipped when it
+        /// is itself a request-field collection), so an invalid field throws
+        /// <see cref="ArgumentException"/> and leaves this collection unchanged.
+        /// </summary>
+        internal void ReplaceWithRequestFields(HttpHeaders source)
+        {
+            ThrowIfFrozen();
+            if (ReferenceEquals(source, this))
+                return;
+
+            if (source != null && !source._requestFields)
+                ValidateRequestFields(source);
+
+            _headers.Clear();
+            if (source == null)
+                return;
+
+            foreach (var kvp in source._headers)
+            {
+                if (kvp.Value.Count > 0)
+                    _headers[kvp.Key] = new List<string>(kvp.Value);
+            }
+        }
+
+        /// <summary>
+        /// Test seam: adds a field with no validation at all, so transport tests can prove the
+        /// transport's last-line check still rejects a field that reached it. No production caller.
+        /// </summary>
+        internal void AddUnvalidatedForTesting(string name, string value)
+        {
+            ThrowIfFrozen();
+            if (_headers.TryGetValue(name, out var values))
+                values.Add(value ?? string.Empty);
+            else
+                _headers[name] = new List<string> { value ?? string.Empty };
+        }
+
+        private static void ValidateRequestFields(HttpHeaders source)
+        {
+            foreach (var kvp in source._headers)
+            {
+                HttpFieldSyntax.ValidateRequestFieldName(kvp.Key);
+                var values = kvp.Value;
+                for (int i = 0; i < values.Count; i++)
+                    HttpFieldSyntax.ValidateRequestFieldValue(kvp.Key, values[i]);
+            }
+        }
+
+        private void ValidateField(string name, string value)
+        {
+            if (_requestFields)
+            {
+                HttpFieldSyntax.ValidateRequestField(name, value);
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(name))
+                throw new ArgumentException("Header name cannot be null or empty", nameof(name));
         }
 
         /// <summary>
         /// Set a header, replacing all existing values for that name.
         /// </summary>
+        /// <exception cref="ArgumentException">The name is null or blank; for the headers of a
+        /// <see cref="UHttpRequest"/>, also a name that is not an RFC 9110 token or a value that is not a
+        /// valid field value (control characters other than HTAB, DEL, characters above U+00FF, or
+        /// leading/trailing whitespace).</exception>
         public void Set(string name, string value)
         {
             ThrowIfFrozen();
-
-            if (string.IsNullOrWhiteSpace(name))
-                throw new ArgumentException("Header name cannot be null or empty", nameof(name));
+            ValidateField(name, value);
 
             _headers[name] = new List<string> { value ?? string.Empty };
         }
@@ -48,12 +146,11 @@ namespace TurboHTTP.Core
         /// Add a value to a header. If the header already exists, the value is appended.
         /// Use this for headers that support multiple values (e.g., Set-Cookie, Via).
         /// </summary>
+        /// <exception cref="ArgumentException">As for <see cref="Set"/>.</exception>
         public void Add(string name, string value)
         {
             ThrowIfFrozen();
-
-            if (string.IsNullOrWhiteSpace(name))
-                throw new ArgumentException("Header name cannot be null or empty", nameof(name));
+            ValidateField(name, value);
 
             if (_headers.TryGetValue(name, out var values))
             {

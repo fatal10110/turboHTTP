@@ -99,11 +99,11 @@ namespace TurboHTTP.Tests.Auth
             AssertAsync.Run(async () =>
             {
                 var hops = new List<Hop>();
-                var auth = CreateScoped(new CountingTokenProvider(), false, "https://a.test/", "http://b.test:8080");
+                var auth = CreateScoped(new CountingTokenProvider(), false, "https://a.test/", "http://localhost:8080");
                 var pipeline = new TestInterceptorPipeline(new IHttpInterceptor[] { auth }, CreateTransport(hops));
 
                 await SendAsync(pipeline, new UHttpRequest(HttpMethod.GET, new Uri("https://a.test/x")));
-                await SendAsync(pipeline, new UHttpRequest(HttpMethod.GET, new Uri("http://b.test:8080/y")));
+                await SendAsync(pipeline, new UHttpRequest(HttpMethod.GET, new Uri("http://localhost:8080/y")));
 
                 Assert.AreEqual("Bearer secret-token", hops[0].Authorization);
                 Assert.AreEqual("Bearer secret-token", hops[1].Authorization);

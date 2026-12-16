@@ -219,6 +219,10 @@ namespace TurboHTTP.Core
         /// scheme other than <c>http</c>/<c>https</c>, or is not a valid absolute URI.
         /// </exception>
         /// <exception cref="InvalidOperationException">A relative URL with no BaseUrl configured.</exception>
+        /// <exception cref="ArgumentException">
+        /// <see cref="UHttpClientOptions.DefaultHeaders"/> holds a field that may not be sent as a request
+        /// header (a name that is not an RFC 9110 token, or an invalid field value).
+        /// </exception>
         public UHttpRequest CreateRequest(HttpMethod method, string url)
         {
             if (url == null)
@@ -815,8 +819,9 @@ namespace TurboHTTP.Core
             var baseUrl = _options.BaseUrl;
             if (string.IsNullOrEmpty(baseUrl))
             {
+                // The URL is not echoed: it can carry credentials or query secrets (#571).
                 throw new InvalidOperationException(
-                    $"Cannot resolve relative URL '{url}' without a BaseUrl configured in UHttpClientOptions.");
+                    "Cannot resolve a relative URL without a BaseUrl configured in UHttpClientOptions.");
             }
 
             var baseUri = Volatile.Read(ref _baseUri);
@@ -916,11 +921,12 @@ namespace TurboHTTP.Core
                 !metadata.ContainsKey(RequestMetadataKeys.ProxySettings))
             {
                 var resolvedProxy = ProxyEnvironmentResolver.Resolve(request.Uri, _options.Proxy);
-                if (resolvedProxy != null)
-                    request.WithMetadata(RequestMetadataKeys.ProxySettings, resolvedProxy);
 
-                // #832: the transport re-resolves this policy when it dispatches another URI (a
-                // redirect hop), so bypass and scheme rules apply to the URI actually sent.
+                // #550: the resolved proxy lives only in this internal policy, never under the public
+                // ProxySettings key, so interceptors can neither read its credentials nor mutate the
+                // client's settings for later requests. #832: the transport re-resolves this policy when
+                // it dispatches another URI (a redirect hop), so bypass and scheme rules apply to the
+                // URI actually sent.
                 request.WithMetadata(
                     RequestMetadataKeys.ClientProxyPolicy,
                     new ClientProxyPolicy(_options.Proxy, request.Uri, resolvedProxy));
