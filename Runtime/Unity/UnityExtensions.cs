@@ -166,6 +166,7 @@ namespace TurboHTTP.Unity
             cancellationToken.ThrowIfCancellationRequested();
 
             await PathSafety.WriteAtomicFromStreamAsync(
+                    rootPath,
                     resolvedPath,
                     response.Body,
                     writeOptions,
