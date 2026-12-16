@@ -1,7 +1,6 @@
 #pragma warning disable UAL0010, UAL0013 // Unity 6.7 domain-reload analyzer (#1327)
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Text;
 using System.Threading;
 using TurboHTTP.Core;
@@ -127,7 +126,9 @@ namespace TurboHTTP.Middleware
 
         private static readonly Comparison<KeyValuePair<string, CookieRecord>> LeastRecentlyUsedFirst = CompareLeastRecentlyUsedFirst;
 
-        private readonly ReaderWriterLockSlim _lock = new ReaderWriterLockSlim(LockRecursionPolicy.NoRecursion);
+        // Guards _cookies and every CookieRecord.LastAccessedTicks. A plain monitor, never disposed,
+        // so Dispose cannot race a thread inside or waiting for the lock (#757).
+        private readonly object _lock = new object();
         private readonly Dictionary<string, CookieRecord> _cookies = new Dictionary<string, CookieRecord>(StringComparer.Ordinal);
         private readonly int _maxCookiesPerDomain;
         private readonly int _maxTotalCookies;
@@ -151,8 +152,7 @@ namespace TurboHTTP.Middleware
             // the record is stored.
             public string LimitGroup;
 
-            // Written by concurrent readers of GetCookieHeader under the read lock: ticks updated
-            // with Interlocked so 32-bit IL2CPP never tears the 64-bit value.
+            // Read and written only under the jar's lock (no torn 64-bit access on 32-bit IL2CPP).
             public long LastAccessedTicks;
         }
 
@@ -174,7 +174,7 @@ namespace TurboHTTP.Middleware
         /// step 5). It also drives the per-domain limit grouping (see
         /// <paramref name="maxCookiesPerDomain"/>): it is called for each tail of every stored cookie
         /// domain, host-only cookies included, once per distinct domain per response. Called under
-        /// the jar's write lock; it must be fast, thread-safe and must not call back into the jar.
+        /// the jar's lock; it must be fast, thread-safe and must not call back into the jar.
         /// </param>
         public CookieJar(int maxCookiesPerDomain = 50, int maxTotalCookies = 3000, Func<string, bool> isPublicSuffix = null)
         {
@@ -195,14 +195,9 @@ namespace TurboHTTP.Middleware
             get
             {
                 ThrowIfDisposed();
-                _lock.EnterReadLock();
-                try
+                lock (_lock)
                 {
                     return _cookies.Count;
-                }
-                finally
-                {
-                    _lock.ExitReadLock();
                 }
             }
         }
@@ -215,8 +210,7 @@ namespace TurboHTTP.Middleware
                 return 0;
 
             var normalizedDomain = NormalizeDomain(domain);
-            _lock.EnterReadLock();
-            try
+            lock (_lock)
             {
                 int count = 0;
                 foreach (var cookie in _cookies.Values)
@@ -226,10 +220,6 @@ namespace TurboHTTP.Middleware
                 }
 
                 return count;
-            }
-            finally
-            {
-                _lock.ExitReadLock();
             }
         }
 
@@ -256,14 +246,9 @@ namespace TurboHTTP.Middleware
                 throw new ArgumentNullException(nameof(domain));
 
             var key = BuildCookieKey(name, NormalizeDomain(domain), NormalizePath(path));
-            _lock.EnterWriteLock();
-            try
+            lock (_lock)
             {
                 return _cookies.Remove(key);
-            }
-            finally
-            {
-                _lock.ExitWriteLock();
             }
         }
 
@@ -272,14 +257,9 @@ namespace TurboHTTP.Middleware
         public void Clear()
         {
             ThrowIfDisposed();
-            _lock.EnterWriteLock();
-            try
+            lock (_lock)
             {
                 _cookies.Clear();
-            }
-            finally
-            {
-                _lock.ExitWriteLock();
             }
         }
 
@@ -310,8 +290,7 @@ namespace TurboHTTP.Middleware
             // one domain per label of the host: resolve each limit group once per response.
             Dictionary<string, string> limitGroups = null;
 
-            _lock.EnterWriteLock();
-            try
+            lock (_lock)
             {
                 RemoveExpiredUnsafe(nowUtc);
 
@@ -345,14 +324,16 @@ namespace TurboHTTP.Middleware
 
                     cookie.LimitGroup = limitGroup;
 
+                    // RFC 6265 section 5.3 step 11.3: a replacement keeps the creation-time of the
+                    // cookie it replaces, so the 5.4 header order does not change on refresh.
+                    // Expired cookies were swept above, so only a live cookie passes its time on.
+                    if (_cookies.TryGetValue(key, out var replaced))
+                        cookie.CreatedAtUtc = replaced.CreatedAtUtc;
+
                     _cookies[key] = cookie;
                 }
 
                 EnforceLimitsUnsafe(nowUtc);
-            }
-            finally
-            {
-                _lock.ExitWriteLock();
             }
         }
 
@@ -377,20 +358,17 @@ namespace TurboHTTP.Middleware
 
             var nowUtc = EnsureUtcNow(utcNowOverride);
             var nowTicks = nowUtc.Ticks;
+            var host = NormalizeDomain(requestUri.Host);
+            var path = string.IsNullOrEmpty(requestUri.AbsolutePath) ? "/" : requestUri.AbsolutePath;
+            bool isHttps = string.Equals(requestUri.Scheme, "https", StringComparison.OrdinalIgnoreCase);
             bool sawExpired = false;
-            string header = null;
+            var matches = new List<CookieRecord>();
 
-            // Readers share the lock; the only writes are the per-cookie last-access stamp
-            // (Interlocked) and the expired-cookie sweep, which runs after the read section under
-            // the write lock.
-            _lock.EnterReadLock();
-            try
+            // The lock covers the scan, the last-access stamps and the expired-cookie sweep. A stored
+            // record is never mutated apart from LastAccessedTicks (a replacement is a new record),
+            // so the matches are sorted and serialized outside the lock.
+            lock (_lock)
             {
-                var host = NormalizeDomain(requestUri.Host);
-                var path = string.IsNullOrEmpty(requestUri.AbsolutePath) ? "/" : requestUri.AbsolutePath;
-                bool isHttps = string.Equals(requestUri.Scheme, "https", StringComparison.OrdinalIgnoreCase);
-
-                var matches = new List<CookieRecord>();
                 foreach (var cookie in _cookies.Values)
                 {
                     if (cookie.ExpiresAtUtc.HasValue && cookie.ExpiresAtUtc.Value <= nowUtc)
@@ -411,56 +389,44 @@ namespace TurboHTTP.Middleware
                     if (!SameSiteAllows(cookie.SameSite, method, isCrossSiteRequest))
                         continue;
 
-                    Interlocked.Exchange(ref cookie.LastAccessedTicks, nowTicks);
+                    cookie.LastAccessedTicks = nowTicks;
                     matches.Add(cookie);
                 }
 
-                if (matches.Count > 0)
-                {
-                    matches.Sort((a, b) =>
-                    {
-                        int byPath = b.Path.Length.CompareTo(a.Path.Length);
-                        if (byPath != 0)
-                            return byPath;
-
-                        int byCreated = a.CreatedAtUtc.CompareTo(b.CreatedAtUtc);
-                        if (byCreated != 0)
-                            return byCreated;
-
-                        return string.CompareOrdinal(a.Name, b.Name);
-                    });
-
-                    header = BuildCookieHeader(matches);
-                }
-            }
-            finally
-            {
-                _lock.ExitReadLock();
-            }
-
-            if (sawExpired)
-            {
-                _lock.EnterWriteLock();
-                try
-                {
+                if (sawExpired)
                     RemoveExpiredUnsafe(nowUtc);
-                }
-                finally
-                {
-                    _lock.ExitWriteLock();
-                }
             }
 
-            return header;
+            if (matches.Count == 0)
+                return null;
+
+            // RFC 6265 section 5.4 step 2: longer paths first, then earlier creation-time first.
+            matches.Sort((a, b) =>
+            {
+                int byPath = b.Path.Length.CompareTo(a.Path.Length);
+                if (byPath != 0)
+                    return byPath;
+
+                int byCreated = a.CreatedAtUtc.CompareTo(b.CreatedAtUtc);
+                if (byCreated != 0)
+                    return byCreated;
+
+                return string.CompareOrdinal(a.Name, b.Name);
+            });
+
+            return BuildCookieHeader(matches);
         }
 
-        /// <summary>Disposes the jar's lock. Idempotent; the jar must not be used afterwards, and calls racing with disposal may throw <see cref="ObjectDisposedException"/>.</summary>
+        /// <summary>
+        /// Marks the jar disposed. Idempotent and safe to call while other threads use the jar: it
+        /// takes no lock and never throws. Calls that start afterwards throw
+        /// <see cref="ObjectDisposedException"/>; a call already past that check completes normally.
+        /// The cookie middleware drops the <c>Set-Cookie</c> of a response that arrives after disposal
+        /// instead of failing the response.
+        /// </summary>
         public void Dispose()
         {
-            if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0)
-                return;
-
-            _lock.Dispose();
+            Interlocked.Exchange(ref _disposed, 1);
         }
 
         private static bool TryParseSetCookie(
@@ -512,8 +478,8 @@ namespace TurboHTTP.Middleware
             bool hasPathAttribute = false;
             string path = DefaultPath(requestUri.AbsolutePath);
             DateTime? expiresUtc = null;
-            DateTime? maxAgeExpiresUtc = null;
-            bool hasMaxAge = false;
+            long? maxAgeSeconds = null;
+            string domainAttributeValue = null;
             bool secure = false;
             bool httpOnly = false;
             CookieSameSite sameSite = CookieSameSite.Unspecified;
@@ -538,50 +504,11 @@ namespace TurboHTTP.Middleware
 
                 if (string.Equals(attrName, "Domain", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (string.IsNullOrWhiteSpace(attrValue))
-                        return false;
+                    // RFC 6265 5.2.3: an empty value is ignored (not the cookie); the last
+                    // non-empty Domain is evaluated after the loop (5.3 step 4).
+                    if (attrValue.Length != 0)
+                        domainAttributeValue = attrValue;
 
-                    // RFC 6265 5.2.3: drop a single leading dot, then lower-case.
-                    var normalizedDomain = (attrValue[0] == '.' ? attrValue.Substring(1) : attrValue)
-                        .ToLowerInvariant();
-
-                    // A trailing dot or an empty label ("com.", "a..com") would slip past the
-                    // public-suffix and single-label checks below; ignore the cookie.
-                    if (HasEmptyLabel(normalizedDomain))
-                        return false;
-
-                    if (isIpHost)
-                    {
-                        // RFC 6265 5.1.3: an IP address only domain-matches the identical string,
-                        // so the cookie stays bound to exactly this host.
-                        if (!string.Equals(normalizedDomain.Trim('[', ']'), host.Trim('[', ']'), StringComparison.Ordinal))
-                            return false;
-
-                        domain = host;
-                        hostOnly = true;
-                        hasDomainAttribute = true;
-                        continue;
-                    }
-
-                    if (IsPublicSuffix(normalizedDomain, isPublicSuffix))
-                    {
-                        // RFC 6265 5.3 step 5: a public-suffix Domain equal to the request host
-                        // degrades to a host-only cookie; any other public suffix is rejected.
-                        if (!string.Equals(normalizedDomain, host, StringComparison.Ordinal))
-                            return false;
-
-                        domain = host;
-                        hostOnly = true;
-                        hasDomainAttribute = false;
-                        continue;
-                    }
-
-                    if (!DomainMatches(host, normalizedDomain, hostOnly: false))
-                        return false;
-
-                    domain = normalizedDomain;
-                    hostOnly = false;
-                    hasDomainAttribute = true;
                     continue;
                 }
 
@@ -605,19 +532,10 @@ namespace TurboHTTP.Middleware
 
                 if (string.Equals(attrName, "Max-Age", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (long.TryParse(attrValue, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var seconds))
-                    {
-                        hasMaxAge = true;
-                        if (seconds <= 0)
-                        {
-                            maxAgeExpiresUtc = nowUtc;
-                            shouldDelete = true;
-                        }
-                        else
-                        {
-                            maxAgeExpiresUtc = AddSecondsClamped(nowUtc, seconds);
-                        }
-                    }
+                    // RFC 6265 5.2.2: a value that is not -?DIGIT+ leaves the attribute ignored, so
+                    // an earlier valid Max-Age stays in force.
+                    if (TryParseMaxAge(attrValue, out var seconds))
+                        maxAgeSeconds = seconds;
 
                     continue;
                 }
@@ -640,8 +558,51 @@ namespace TurboHTTP.Middleware
                 }
             }
 
-            if (hasMaxAge)
-                expiresUtc = maxAgeExpiresUtc;
+            // RFC 6265 section 5.3 step 4: only the last (non-empty) Domain attribute is evaluated.
+            if (domainAttributeValue != null)
+            {
+                // RFC 6265 5.2.3: drop a single leading dot, then lower-case.
+                var normalizedDomain = (domainAttributeValue[0] == '.' ? domainAttributeValue.Substring(1) : domainAttributeValue)
+                    .ToLowerInvariant();
+
+                // A trailing dot or an empty label ("com.", "a..com", ".") would slip past the
+                // public-suffix and single-label checks below; ignore the cookie (#771).
+                if (HasEmptyLabel(normalizedDomain))
+                    return false;
+
+                if (isIpHost)
+                {
+                    // RFC 6265 5.1.3: an IP address only domain-matches the identical string,
+                    // so the cookie stays bound to exactly this host.
+                    if (!string.Equals(normalizedDomain.Trim('[', ']'), host.Trim('[', ']'), StringComparison.Ordinal))
+                        return false;
+
+                    hasDomainAttribute = true;
+                }
+                else if (IsPublicSuffix(normalizedDomain, isPublicSuffix))
+                {
+                    // RFC 6265 5.3 step 5: a public-suffix Domain equal to the request host
+                    // degrades to a host-only cookie; any other public suffix is rejected.
+                    if (!string.Equals(normalizedDomain, host, StringComparison.Ordinal))
+                        return false;
+                }
+                else
+                {
+                    if (!DomainMatches(host, normalizedDomain, hostOnly: false))
+                        return false;
+
+                    domain = normalizedDomain;
+                    hostOnly = false;
+                    hasDomainAttribute = true;
+                }
+            }
+
+            // RFC 6265 section 5.3 step 3: the last valid Max-Age wins over every Expires.
+            if (maxAgeSeconds.HasValue)
+            {
+                // 5.2.2: delta-seconds <= 0 means the earliest representable time, i.e. expired.
+                expiresUtc = maxAgeSeconds.Value <= 0 ? nowUtc : AddSecondsClamped(nowUtc, maxAgeSeconds.Value);
+            }
 
             if (expiresUtc.HasValue && expiresUtc.Value <= nowUtc)
                 shouldDelete = true;
@@ -1166,6 +1127,47 @@ namespace TurboHTTP.Middleware
         private static char ToAsciiLower(char c)
         {
             return c >= 'A' && c <= 'Z' ? (char)(c + 32) : c;
+        }
+
+        /// <summary>
+        /// RFC 6265 section 5.2.2: parses a Max-Age value of the form <c>-?DIGIT+</c> (no "+", no
+        /// whitespace, at least one digit). A value too large for a long saturates: positive to
+        /// <see cref="long.MaxValue"/> (the far future), negative to <see cref="long.MinValue"/> (expired).
+        /// </summary>
+        internal static bool TryParseMaxAge(string value, out long seconds)
+        {
+            seconds = 0;
+            if (string.IsNullOrEmpty(value))
+                return false;
+
+            bool negative = value[0] == '-';
+            int start = negative ? 1 : 0;
+            if (start == value.Length)
+                return false;
+
+            long magnitude = 0;
+            bool saturated = false;
+            for (int i = start; i < value.Length; i++)
+            {
+                int digit = value[i] - '0';
+                if (digit < 0 || digit > 9)
+                    return false;
+
+                if (!saturated)
+                {
+                    if (magnitude > (long.MaxValue - digit) / 10)
+                        saturated = true;
+                    else
+                        magnitude = (magnitude * 10) + digit;
+                }
+            }
+
+            if (saturated)
+                seconds = negative ? long.MinValue : long.MaxValue;
+            else
+                seconds = negative ? -magnitude : magnitude;
+
+            return true;
         }
 
         private static DateTime AddSecondsClamped(DateTime utcNow, long seconds)
