@@ -435,7 +435,9 @@ namespace TurboHTTP.Transport.Http1
             // RFC 9112 Section 9.3: bytes past a self-delimited message leave the connection state
             // unknown (a desync or a smuggled response), so it is closed, not reused (#643). Read
             // before Dispose, which leaves _start/_end as they are. Bytes still in the kernel or in
-            // TLS are not visible here; TcpConnectionPool.HasUnexpectedData stays best effort.
+            // the TLS stream are not visible here: the pool checks them when the lease returns
+            // (TcpConnectionPool.EnqueueConnection: BouncyCastle's input queues, #1173; SslStream's
+            // internal plaintext buffer stays best effort, see TcpConnectionPool.HasUnexpectedData).
             bool unreadBytes = _decoder.HasUnreadBufferedBytes;
             _decoder.Dispose();
             _settleConnection?.Invoke(_settleState, _keepAlive && !unreadBytes);

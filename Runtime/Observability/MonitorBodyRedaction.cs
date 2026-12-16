@@ -1,21 +1,24 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Observability
 {
     /// <summary>
-    /// Redacts sensitive fields of JSON and <c>application/x-www-form-urlencoded</c> bodies captured by the
-    /// HTTP Monitor and written to its exports (#1058). Field names, matching and the placeholder follow
+    /// Redacts sensitive fields of JSON, <c>application/x-www-form-urlencoded</c> and <c>multipart/form-data</c>
+    /// bodies captured by the HTTP Monitor and written to its exports (#1058, #1368). Field names, matching and the placeholder follow
     /// the RecordReplay body redaction (<c>RecordReplayRedactionPolicy</c> defaults in TurboHTTP.Testing,
     /// which Observability may not reference): JSON fields match the default JSON field names, form fields
     /// match those or the default query-parameter names, ignoring case and the separators <c>_</c>,
     /// <c>-</c>, <c>.</c> and spaces; a matching field's whole value becomes
-    /// <see cref="RedactionPolicy.RedactedValue"/>.
+    /// <see cref="RedactionPolicy.RedactedValue"/>. A multipart part is a form field named by its
+    /// Content-Disposition <c>name</c> (RFC 7578 section 4.2); see <see cref="MultipartFormRedaction"/>.
     /// </summary>
     /// <remarks>
-    /// Fails closed: a JSON or form body that cannot be parsed (invalid UTF-8, malformed or truncated
-    /// JSON, nesting deeper than <see cref="MaxJsonDepth"/>), that still carries a content coding, whose
+    /// Fails closed: a JSON, form or multipart body that cannot be parsed (invalid UTF-8, malformed or
+    /// truncated JSON or multipart, nesting deeper than <see cref="MaxJsonDepth"/>, multipart over the
+    /// <see cref="MultipartFormRedaction"/> bounds), that still carries a content coding, whose
     /// media type is ambiguous, or whose redacted form would exceed the caller's byte bound is replaced by
     /// the placeholder. Other media types are returned unchanged. Pure functions, safe on any thread.
     /// </remarks>
@@ -72,6 +75,8 @@ namespace TurboHTTP.Observability
 
         private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
 
+        private static readonly Func<string, bool> IsSensitiveFormFieldPredicate = IsSensitiveFormField;
+
         private const string RedactedJsonValue = "\"" + RedactionPolicy.RedactedValue + "\"";
 
         private enum BodyKind
@@ -79,6 +84,7 @@ namespace TurboHTTP.Observability
             None,
             Json,
             FormUrlEncoded,
+            MultipartFormData,
             Unredactable
         }
 
@@ -116,6 +122,20 @@ namespace TurboHTTP.Observability
                     case BodyKind.FormUrlEncoded:
                         if (!TryRedactForm(body.Span, out redacted))
                             redacted = Placeholder();
+                        break;
+                    case BodyKind.MultipartFormData:
+                        // A multipart prefix has no close delimiter, so the parts after the cut are unknown.
+                        if (isTruncated ||
+                            MultipartFormRedaction.Redact(
+                                body.Span,
+                                GetHeader(headers, "Content-Type"),
+                                IsSensitiveFormFieldPredicate,
+                                RedactionPolicy.RedactedValue,
+                                out redacted) == MultipartFormRedaction.Outcome.Unparseable)
+                        {
+                            redacted = Placeholder();
+                        }
+
                         break;
                     case BodyKind.Unredactable:
                         redacted = Placeholder();
@@ -208,6 +228,9 @@ namespace TurboHTTP.Observability
         {
             if (mediaType.Equals("application/x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase))
                 return BodyKind.FormUrlEncoded;
+
+            if (MultipartFormRedaction.IsFormDataMediaType(mediaType))
+                return BodyKind.MultipartFormData;
 
             if (mediaType.Equals("application/json", StringComparison.OrdinalIgnoreCase) ||
                 mediaType.Equals("text/json", StringComparison.OrdinalIgnoreCase) ||

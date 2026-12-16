@@ -83,9 +83,15 @@ namespace TurboHTTP.Testing
                    || (MatchSensitiveHeaderPatterns && SensitiveHeaders.MatchesPattern(headerName.Trim()));
         }
 
+        /// <summary>
+        /// Whether the value of a URL query parameter is redacted (in the stored URL, the match key and URL-bearing
+        /// headers). Matching ignores case and the separators <c>_</c>, <c>-</c>, <c>.</c> and spaces, as in
+        /// <see cref="ShouldRedactJsonField"/>, so <c>access_token</c> also covers <c>access-token</c> and
+        /// <c>accessToken</c>, and <c>client_secret</c> covers <c>clientSecret</c>.
+        /// </summary>
         public bool ShouldRedactQueryParameter(string queryKey)
         {
-            return !string.IsNullOrWhiteSpace(queryKey) && QueryParameterNames.Contains(queryKey);
+            return MatchesNormalized(QueryParameterNames, queryKey);
         }
 
         /// <summary>
@@ -577,7 +583,7 @@ namespace TurboHTTP.Testing
                 var relaxedKey = BuildRelaxedKey(request.Method.ToUpperString(), NormalizeUriForKey(request.Uri));
                 if (TryDequeue(_replayByRelaxedKey, relaxedKey, out entry))
                 {
-                    Log($"RecordReplay mismatch relaxed: using relaxed key match for '{request.Method} {request.Uri}'.");
+                    Log($"RecordReplay mismatch relaxed: using relaxed key match for '{request.Method} {NormalizeUriForStorage(request.Uri)}'.");
                     return true;
                 }
             }
