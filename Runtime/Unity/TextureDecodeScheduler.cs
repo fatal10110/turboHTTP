@@ -267,7 +267,13 @@ namespace TurboHTTP.Unity
             }
         }
 
-        private void OnLowMemory()
+        /// <summary>
+        /// The <c>Application.lowMemory</c> handler: sheds half of the queued (not yet started) decodes.
+        /// They fault with <see cref="MainThreadDispatchRejectedException"/>
+        /// (<see cref="MainThreadDispatchRejectionReason.LowMemory"/>), not a cancellation, so a shed is
+        /// distinguishable from the caller's own cancellation (#972). Internal for tests.
+        /// </summary>
+        internal void OnLowMemory()
         {
             List<PendingDecode> dropped = null;
 
@@ -285,11 +291,13 @@ namespace TurboHTTP.Unity
                 }
             }
 
+            var shed = new MainThreadDispatchRejectedException(
+                MainThreadDispatchRejectionReason.LowMemory,
+                "Texture decode queue item dropped due to low-memory pressure.");
             for (var i = 0; i < dropped.Count; i++)
             {
                 dropped[i].Registration.Dispose();
-                dropped[i].Task.TrySetException(new OperationCanceledException(
-                    "Texture decode queue item dropped due to low-memory pressure."));
+                dropped[i].Task.TrySetException(shed);
             }
 
             Debug.LogWarning(
