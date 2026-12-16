@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
 using TurboHTTP.Core.Internal;
+using TurboHTTP.Transport.Http1;
 using TurboHTTP.Transport.Internal;
 
 namespace TurboHTTP.Transport.Http2
@@ -612,6 +613,30 @@ namespace TurboHTTP.Transport.Http2
         /// RFC 9113 Section 8.3.2 and RFC 9110 Section 15: <c>:status</c> is exactly three ASCII digits
         /// (100-999), so a sign, whitespace, a leading zero padding ("0200") or more digits are malformed.
         /// </summary>
+        private const int MaxEchoedFieldNameLength = 32;
+
+        /// <summary>
+        /// Renders a peer-controlled field name for an error message: at most
+        /// <see cref="MaxEchoedFieldNameLength"/> characters, each outside visible ASCII replaced by '?',
+        /// so the message carries no CR, LF or other control characters and stays bounded.
+        /// </summary>
+        internal static string DescribePeerFieldName(string name)
+        {
+            if (string.IsNullOrEmpty(name))
+                return string.Empty;
+
+            int length = Math.Min(name.Length, MaxEchoedFieldNameLength);
+            var chars = new char[length];
+            for (int i = 0; i < length; i++)
+            {
+                char c = name[i];
+                chars[i] = c > ' ' && c <= '~' ? c : '?';
+            }
+
+            var shown = new string(chars);
+            return name.Length > MaxEchoedFieldNameLength ? shown + "..." : shown;
+        }
+
         internal static bool TryParseStatusCode(string value, out int statusCode)
         {
             statusCode = 0;
@@ -684,7 +709,8 @@ namespace TurboHTTP.Transport.Http2
 
                         if (!TryParseStatusCode(value, out statusCode))
                         {
-                            RejectMalformedResponse(stream, $"Invalid :status value: {value}");
+                            // The value is peer-controlled (any octets HPACK carried): never echo it.
+                            RejectMalformedResponse(stream, "Invalid :status value");
                             return;
                         }
 
@@ -709,12 +735,12 @@ namespace TurboHTTP.Transport.Http2
                     }
                     else if (isTrailingHeaders)
                     {
-                        RejectMalformedResponse(stream, $"Unexpected pseudo-header in trailing headers: {name}");
+                        RejectMalformedResponse(stream, "Unexpected pseudo-header in trailing headers: " + DescribePeerFieldName(name));
                         return;
                     }
                     else
                     {
-                        RejectMalformedResponse(stream, $"Unexpected pseudo-header in response headers: {name}");
+                        RejectMalformedResponse(stream, "Unexpected pseudo-header in response headers: " + DescribePeerFieldName(name));
                         return;
                     }
                 }
@@ -758,6 +784,16 @@ namespace TurboHTTP.Transport.Http2
                         {
                             RejectMalformedResponse(stream,
                                 $"interim {statusCode} response carries END_STREAM");
+                            return;
+                        }
+
+                        // RFC 9113 Section 8.1 sets no limit on interim responses; bound them per
+                        // stream with the HTTP/1.1 limit so a peer cannot hold the stream open forever.
+                        int interimCount = stream.InterimResponseCount + 1;
+                        stream.InterimResponseCount = interimCount;
+                        if (interimCount > Http11ResponseParser.Max1xxResponses)
+                        {
+                            RejectMalformedResponse(stream, "Too many 1xx interim responses");
                             return;
                         }
 

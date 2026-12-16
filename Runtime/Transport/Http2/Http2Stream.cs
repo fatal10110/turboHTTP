@@ -122,6 +122,12 @@ namespace TurboHTTP.Transport.Http2
         public int ResponseBodyCapacity => ResponseBodySource?.BufferCapacity ?? 0;
 
         public bool HeadersReceived { get; set; }
+
+        /// <summary>
+        /// Interim (1xx) responses received on this stream; written only by the connection read loop
+        /// and bounded by <c>Http11ResponseParser.Max1xxResponses</c>.
+        /// </summary>
+        public int InterimResponseCount { get; set; }
         public bool ResponseStarted => Volatile.Read(ref _outcome) == OutcomeResponseStarted;
         public bool HasHandlerFault => Volatile.Read(ref _handlerFaulted) != 0;
         /// <summary>
@@ -202,6 +208,7 @@ namespace TurboHTTP.Transport.Http2
             Interlocked.Exchange(ref _requestBodyAborted, 0);
             ResponseBodySource = null;
             HeadersReceived = false;
+            InterimResponseCount = 0;
             State = Http2StreamState.Idle;
             _requestCancellationToken = default;
             _callerCancellationToken = default;
@@ -246,6 +253,7 @@ namespace TurboHTTP.Transport.Http2
             Interlocked.Exchange(ref _requestBodyAborted, 0);
             ResponseBodySource = null;
             HeadersReceived = false;
+            InterimResponseCount = 0;
             State = Http2StreamState.Idle;
             _requestCancellationToken = default;
             _callerCancellationToken = default;
