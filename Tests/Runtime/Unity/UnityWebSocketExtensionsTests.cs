@@ -304,6 +304,109 @@ namespace TurboHTTP.Tests.UnityModule
             });
         }
 
+        [Test]
+        public void WebSocket_InvalidArguments_ThrowSynchronously()
+        {
+            // #949: the overloads are not async, so a bad argument throws at the call instead of faulting the task.
+            using var client = CreateClient();
+            var uri = new Uri("ws://127.0.0.1:1/never");
+
+            Assert.Throws<ArgumentNullException>(() => UnityWebSocketExtensions.WebSocket(null, uri));
+            Assert.Throws<ArgumentNullException>(() => UnityWebSocketExtensions.WebSocket(null, "ws://127.0.0.1:1/never"));
+            Assert.Throws<ArgumentNullException>(() => client.WebSocket((Uri)null));
+            Assert.Throws<ArgumentException>(() => client.WebSocket(new Uri("/relative", UriKind.Relative)));
+            Assert.Throws<ArgumentNullException>(() => client.WebSocket(uri, (Action<WebSocketConnectionOptions>)null));
+            Assert.Throws<ArgumentNullException>(() =>
+                client.WebSocket("ws://127.0.0.1:1/never", (Action<WebSocketConnectionOptions>)null));
+        }
+
+        [Test]
+        public void WebSocket_ConnectFailure_DisposesBridgeAndClient()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var scripted = new ScriptedWebSocketClient();
+                var bridge = new UnityWebSocketBridge(scripted, bufferMessagesUntilSubscribed: true);
+                using var cts = new CancellationTokenSource();
+                cts.Cancel();
+
+                Exception failure = null;
+                try
+                {
+                    await UnityWebSocketExtensions.ConnectOrDisposeAsync(
+                        bridge,
+                        new Uri("ws://127.0.0.1:1/never"),
+                        new WebSocketConnectionOptions(),
+                        cts.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
+
+                Assert.IsInstanceOf<OperationCanceledException>(failure, "the connect failure must reach the caller");
+                Assert.AreEqual(1, scripted.DisposeCalls, "the client behind the bridge was not disposed");
+            });
+        }
+
+        [Test]
+        public void WebSocket_Configure_SeesInheritedOptionsAndItsChangesReachTheHandshake()
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var server = new HandshakeCaptureServer(greeting: null);
+                var options = CreateOptions();
+                options.DefaultHeaders.Set("User-Agent", "TurboTest/1.0");
+                using var client = new UHttpClient(options);
+
+                WebSocketConnectionOptions seen = null;
+                var ws = await client.WebSocket(server.Uri, o =>
+                {
+                    seen = o;
+                    o.HandshakeTimeout = TimeSpan.FromSeconds(3);
+                    o.CustomHeaders.Set("X-Configured", "1");
+                }).ConfigureAwait(false);
+                try
+                {
+                    var headers = await server.RequestHeaders.ConfigureAwait(false);
+
+                    Assert.IsNotNull(seen, "configure was not called");
+                    Assert.IsTrue(seen.AllowCleartext, "configure must see the inherited AllowCleartext");
+                    Assert.AreEqual(TimeSpan.FromSeconds(3), seen.HandshakeTimeout);
+                    Assert.AreEqual("TurboTest/1.0", headers["User-Agent"]);
+                    Assert.AreEqual("1", headers["X-Configured"]);
+                }
+                finally
+                {
+                    await ws.DisposeAsync().ConfigureAwait(false);
+                }
+            });
+        }
+
+        [Test]
+        public void BuildWebSocketOptions_ClientProxy_CarriesBypassAndConsent()
+        {
+            // #1157: the HTTP client's ProxySettings reach the WebSocket through the shared adapter.
+            var options = CreateOptions();
+            options.Proxy = new ProxySettings
+            {
+                Address = new Uri("http://proxy.example:3128"),
+                Credentials = new NetworkCredential("user", "pass"),
+                BypassList = new[] { ".corp.example" },
+                AllowPlaintextProxyAuth = true,
+                UseEnvironmentVariables = false
+            };
+            using var client = new UHttpClient(options);
+
+            var proxied = UnityWebSocketExtensions.BuildWebSocketOptions(client, new Uri("wss://ws.example/")).ProxySettings;
+            var bypassed = UnityWebSocketExtensions.BuildWebSocketOptions(client, new Uri("ws://api.corp.example/")).ProxySettings;
+
+            Assert.AreEqual(new Uri("http://proxy.example:3128"), proxied.ProxyUri);
+            Assert.IsTrue(proxied.AllowPlaintextProxyAuth);
+            Assert.AreEqual("user", proxied.Credentials?.Username);
+            Assert.IsFalse(bypassed.IsConfigured, "a .corp.example rule must bypass api.corp.example");
+        }
+
         private static async Task<WebSocketException> AssertWebSocketConnectFails(UHttpClient client, Uri uri)
         {
             try

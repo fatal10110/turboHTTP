@@ -155,7 +155,11 @@ namespace TurboHTTP.WebSocket
         /// </summary>
         public TlsBackend TlsBackend { get; set; } = TlsBackend.Auto;
 
-        /// <summary>HTTP CONNECT proxy for the connection; <see cref="WebSocketProxySettings.None"/> connects directly.</summary>
+        /// <summary>
+        /// HTTP CONNECT proxy for the connection; <see cref="WebSocketProxySettings.None"/> connects directly. To use
+        /// the <see cref="TurboHTTP.Core.ProxySettings"/> of an HTTP client, assign
+        /// <see cref="WebSocketProxySettings.FromProxySettings"/>.
+        /// </summary>
         public WebSocketProxySettings ProxySettings { get; set; } = WebSocketProxySettings.None;
 
         /// <summary>

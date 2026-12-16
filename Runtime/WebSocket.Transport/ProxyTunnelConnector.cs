@@ -17,8 +17,9 @@ namespace TurboHTTP.WebSocket.Transport
         /// Sends CONNECT over <paramref name="stream"/> (the cleartext leg to an http:// proxy) and
         /// returns the stream once the proxy reports a 2xx. On a 407 the request is retried once
         /// with Basic credentials, and only when the proxy offers the Basic scheme
-        /// (RFC 9110 section 11.7.1) and <paramref name="allowCleartextCredentials"/> permits
-        /// sending them unencrypted (RFC 7617 section 4).
+        /// (RFC 9110 section 11.7.1) and both <paramref name="allowCleartextCredentials"/> and
+        /// <see cref="WebSocketProxySettings.AllowPlaintextProxyAuth"/> permit sending them unencrypted
+        /// (RFC 7617 section 4).
         /// </summary>
         public static async Task<Stream> EstablishAsync(
             Stream stream,
@@ -113,6 +114,15 @@ namespace TurboHTTP.WebSocket.Transport
                             WebSocketError.CleartextNotPermitted,
                             "Proxy requires Basic authentication, which would send the credentials over a cleartext " +
                             "proxy connection; credentials were not sent. Set WebSocketConnectionOptions.AllowCleartext = true to allow it.");
+                    }
+
+                    // #1157: the same consent flag as the HTTP client (ProxySettings.AllowPlaintextProxyAuth).
+                    if (!proxySettings.AllowPlaintextProxyAuth)
+                    {
+                        throw new WebSocketException(
+                            WebSocketError.CleartextNotPermitted,
+                            "Proxy requires Basic authentication, which would send the credentials over a cleartext " +
+                            "proxy connection; credentials were not sent. Set ProxySettings.AllowPlaintextProxyAuth = true to allow it.");
                     }
 
                     // One reuse rule with the HTTP transport (#229). This stack works on a single

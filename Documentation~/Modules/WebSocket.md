@@ -45,9 +45,25 @@ What the connection inherits from `UHttpClientOptions`, and nothing else:
   credentials are sent only when `AllowPlaintextProxyAuth` is `true` (the leg to an `http://` proxy
   is cleartext). A proxy variable that names a non-`http://` proxy fails with `UHttpException`.
 
-To send other headers (for example a token), create the client with
-`WebSocketClient.Create(options)`, set `WebSocketConnectionOptions.CustomHeaders`, and wrap it in
-`new UnityWebSocketBridge(client)` for main-thread events.
+Every other option keeps its `WebSocketConnectionOptions` default (`UHttpClientOptions` has no
+DNS, connect or handshake timeout). To change one (timeouts, subprotocols, a header such as a token
+for the WebSocket host), pass a callback; it runs with the inherited values already set:
+
+<!-- snippet: with UHttpClient httpClient = null; -->
+```csharp
+using TurboHTTP.Unity.WebSocket;
+using TurboHTTP.WebSocket;
+
+IWebSocketClient ws = await httpClient.WebSocket("wss://echo.websocket.events", options =>
+{
+    options.HandshakeTimeout = TimeSpan.FromSeconds(5);
+    options.SubProtocols = new[] { "chat" };
+});
+```
+
+A null client, URL or callback, or a relative URI, throws at the call (`ArgumentException`), not
+through the returned task. You can also create the client with `WebSocketClient.Create(options)`
+and wrap it in `new UnityWebSocketBridge(client)` for main-thread events.
 
 **Subscription order.** The task completes once the handshake has, so `OnConnected` has already
 been raised and a handler you attach afterwards does not see it: the returned client is open. Messages
@@ -86,7 +102,10 @@ or canceling the token ends it without that call.
 (`WebSocketError.CleartextNotPermitted`) unless `WebSocketConnectionOptions.AllowCleartext` is
 `true` and the platform policy permits the host. The option defaults to `false` on iOS and Android
 players and `true` in the Editor and on desktop. Proxy Basic credentials are sent only when the
-proxy's 407 offers `Basic`, and only when cleartext is allowed. See PlatformNotes, "Cleartext traffic".
+proxy's 407 offers `Basic`, and only when cleartext is allowed and
+`WebSocketProxySettings.AllowPlaintextProxyAuth` is `true` (copied from
+`ProxySettings.AllowPlaintextProxyAuth` by `WebSocketProxySettings.FromProxySettings`; `true` for
+settings made with the `WebSocketProxySettings` constructor). See PlatformNotes, "Cleartext traffic".
 
 ## Sending and Receiving
 
@@ -231,7 +250,7 @@ and 429. Protocol violations from the server keep their specific error (`Invalid
 
 ## Proxies, TLS and limits
 
-`WebSocketConnectionOptions.ProxySettings` (a `WebSocketProxySettings`) routes the connection through an HTTP CONNECT proxy; `TlsBackend` selects the TLS provider with the same rules as HTTP (see [Transport](Transport.md)); left at `Auto`, the backend passed to the `RawSocketWebSocketTransport` constructor applies; `MaxMessageSize`, `MaxFrameSize` and the receive-queue bounds cap what a peer can make the client buffer.
+`WebSocketConnectionOptions.ProxySettings` (a `WebSocketProxySettings`) routes the connection through an HTTP CONNECT proxy. `WebSocketProxySettings.FromProxySettings(settings)` builds it from the `ProxySettings` an HTTP client uses (address, credentials, `BypassList`, `AllowPlaintextProxyAuth`); it does not read `HTTP_PROXY`/`NO_PROXY`, so pass `ProxyEnvironmentResolver.Resolve(target, settings)` to apply them. Its `BypassList` follows the HTTP rules (`ProxyBypassMatcher`): exact names, `.domain`, `*.domain`, CIDR, IPv6 with or without brackets, and an optional `:port`. `TlsBackend` selects the TLS provider with the same rules as HTTP (see [Transport](Transport.md)); left at `Auto`, the backend passed to the `RawSocketWebSocketTransport` constructor applies; `MaxMessageSize`, `MaxFrameSize` and the receive-queue bounds cap what a peer can make the client buffer.
 
 ### Handshake response limits
 
