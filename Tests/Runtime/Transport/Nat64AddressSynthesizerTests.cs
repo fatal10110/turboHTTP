@@ -134,8 +134,8 @@ namespace TurboHTTP.Tests.Transport
             {
                 var attempts = new List<IPAddress[]>();
                 using var socket = await Nat64AddressSynthesizer.ConnectWithLiteralFallbackAsync(
-                    "192.0.2.33",
-                    new[] { IPAddress.Parse("192.0.2.33") },
+                    "8.8.8.8",
+                    new[] { IPAddress.Parse("8.8.8.8") },
                     candidates =>
                     {
                         attempts.Add(candidates);
@@ -148,7 +148,7 @@ namespace TurboHTTP.Tests.Transport
 
                 Assert.AreEqual(2, attempts.Count);
                 Assert.AreEqual(1, attempts[1].Length);
-                Assert.AreEqual(IPAddress.Parse("64:ff9b::192.0.2.33"), attempts[1][0]);
+                Assert.AreEqual(IPAddress.Parse("64:ff9b::808:808"), attempts[1][0]);
             });
         }
 
