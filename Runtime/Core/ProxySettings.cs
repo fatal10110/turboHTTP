@@ -28,7 +28,10 @@ namespace TurboHTTP.Core
         /// Credentials sent to the proxy as <c>Proxy-Authorization</c> (RFC 9110 section 11.7), never
         /// to the origin. They are only sent when <see cref="AllowPlaintextProxyAuth"/> is
         /// <c>true</c>, because the proxy leg is cleartext. Settings built from <c>HTTP_PROXY</c>/
-        /// <c>HTTPS_PROXY</c> carry no credentials. Setting credentials without an
+        /// <c>HTTPS_PROXY</c> take them from the variable's <c>user:password@</c> part, and only when
+        /// <see cref="AllowPlaintextProxyAuth"/> is set on the client settings (see
+        /// <see cref="ProxyEnvironmentResolver.Resolve"/>). The client keeps them out of
+        /// <see cref="UHttpRequest.Metadata"/>. Setting credentials without an
         /// <see cref="Address"/> fails <see cref="Validate"/>.
         /// </summary>
         public NetworkCredential Credentials { get; set; }
@@ -280,9 +283,12 @@ namespace TurboHTTP.Core
     }
 
     /// <summary>
-    /// The client proxy configuration behind a <see cref="RequestMetadataKeys.ProxySettings"/> value
-    /// <see cref="UHttpClient"/> resolved for <see cref="ResolvedFor"/> (#832). Immutable: redirect
-    /// follow-ups share it through cloned metadata.
+    /// The client's proxy decision for <see cref="ResolvedFor"/> and the configuration behind it (#832),
+    /// stored under the internal <see cref="RequestMetadataKeys.ClientProxyPolicy"/> key. It is the only
+    /// carrier of the client's proxy: <see cref="UHttpClient"/> no longer writes the resolved
+    /// <see cref="ProxySettings"/> under the public <see cref="RequestMetadataKeys.ProxySettings"/> key, so
+    /// interceptors can neither read its credentials nor change the instance later requests use (#550).
+    /// Its members are internal and never change, so redirect follow-ups share it through cloned metadata.
     /// </summary>
     internal sealed class ClientProxyPolicy
     {
@@ -303,6 +309,23 @@ namespace TurboHTTP.Core
     }
 
     /// <summary>
+    /// The value <see cref="ProxyRequestBuilderExtensions.WithProxy"/> stores under
+    /// <see cref="RequestMetadataKeys.ProxySettings"/>: a private copy of the caller's settings behind
+    /// internal members, so interceptors cannot read its credentials or change it through
+    /// <see cref="UHttpRequest.Metadata"/> (#550). Redirect follow-ups share it through cloned metadata.
+    /// </summary>
+    internal sealed class RequestProxyOverride
+    {
+        internal RequestProxyOverride(ProxySettings settings)
+        {
+            Settings = settings;
+        }
+
+        /// <summary>The request's proxy (a copy nothing else references), or null for a direct connection.</summary>
+        internal ProxySettings Settings { get; }
+    }
+
+    /// <summary>
     /// The proxy decision for one dispatch, made against the URI actually sent (#828, #832).
     /// </summary>
     internal static class RequestProxyResolver
@@ -311,19 +334,21 @@ namespace TurboHTTP.Core
         /// The proxy for this dispatch of <paramref name="request"/>, or null for a direct connection:
         /// <list type="bullet">
         /// <item><see cref="RequestMetadataKeys.ProxyDisabled"/> wins.</item>
-        /// <item>A value <see cref="UHttpClient"/> resolved itself is re-resolved from the client
-        /// configuration when the request now targets another scheme, host or port (a redirect hop),
-        /// so <c>NO_PROXY</c>/<see cref="ProxySettings.BypassList"/> and the
-        /// <c>HTTPS_PROXY</c>/<see cref="ProxySettings.AllowHttpProxyFallbackForHttps"/> rule apply to
-        /// that URI.</item>
-        /// <item>Any other value is request-level: a null <see cref="ProxySettings.Address"/> means no
-        /// proxy, a non-<c>http://</c> address is rejected, and the
-        /// <see cref="ProxySettings.BypassList"/> is checked against the request URI.</item>
+        /// <item>A <see cref="RequestMetadataKeys.ProxySettings"/> value is request-level
+        /// (<see cref="ProxyRequestBuilderExtensions.WithProxy"/>, or a <see cref="ProxySettings"/> set
+        /// directly): a null value or <see cref="ProxySettings.Address"/> means no proxy, a
+        /// non-<c>http://</c> address is rejected, and the <see cref="ProxySettings.BypassList"/> is
+        /// checked against the request URI.</item>
+        /// <item>Otherwise the <see cref="ClientProxyPolicy"/> <see cref="UHttpClient"/> stored applies;
+        /// it is re-resolved from the client configuration when the request now targets another scheme,
+        /// host or port (a redirect hop), so <c>NO_PROXY</c>/<see cref="ProxySettings.BypassList"/> and
+        /// the <c>HTTPS_PROXY</c>/<see cref="ProxySettings.AllowHttpProxyFallbackForHttps"/> rule apply
+        /// to that URI.</item>
         /// </list>
         /// </summary>
         /// <exception cref="UHttpException"><see cref="UHttpErrorType.InvalidRequest"/>: the proxy
-        /// address is not <c>http://</c>. The message never contains the address (it can carry
-        /// user:password).</exception>
+        /// address is not <c>http://</c>, or a re-resolved environment proxy is invalid. The message
+        /// never contains the address (it can carry user:password).</exception>
         internal static ProxySettings ResolveForDispatch(UHttpRequest request)
         {
             var metadata = request?.Metadata;
@@ -337,20 +362,28 @@ namespace TurboHTTP.Core
                 return null;
             }
 
-            var hasSettings = metadata.TryGetValue(RequestMetadataKeys.ProxySettings, out var settingsObj);
-            var settings = settingsObj as ProxySettings;
+            // #550: the client never writes this key, so any value in it is a request-level override.
+            if (metadata.TryGetValue(RequestMetadataKeys.ProxySettings, out var settingsObj))
+            {
+                var settings = settingsObj is RequestProxyOverride requestOverride
+                    ? requestOverride.Settings
+                    : settingsObj as ProxySettings;
+                return ResolveRequestLevel(request.Uri, settings);
+            }
 
-            // The client's own resolution, unless something replaced the value since (WithProxy, an
-            // interceptor): then it is a request-level override.
             if (metadata.TryGetValue(RequestMetadataKeys.ClientProxyPolicy, out var policyObj) &&
-                policyObj is ClientProxyPolicy policy &&
-                (hasSettings ? settings != null && ReferenceEquals(settings, policy.Resolved) : policy.Resolved == null))
+                policyObj is ClientProxyPolicy policy)
             {
                 return SameProxyTarget(policy.ResolvedFor, request.Uri)
                     ? policy.Resolved
                     : ProxyEnvironmentResolver.Resolve(request.Uri, policy.Configured);
             }
 
+            return null;
+        }
+
+        private static ProxySettings ResolveRequestLevel(Uri target, ProxySettings settings)
+        {
             if (settings?.Address == null)
                 return null;
 
@@ -361,7 +394,7 @@ namespace TurboHTTP.Core
                     "The request's proxy address is not http://; only http:// proxies are supported."));
             }
 
-            if (ProxyBypassMatcher.IsBypassed(WireHost.LookupHost(request.Uri), request.Uri.Port, settings.BypassList))
+            if (ProxyBypassMatcher.IsBypassed(WireHost.LookupHost(target), target.Port, settings.BypassList))
                 return null;
 
             return settings;
@@ -396,7 +429,11 @@ namespace TurboHTTP.Core
         /// when <paramref name="configured"/> is <c>null</c>), <c>HTTPS_PROXY</c> (https targets) or
         /// <c>HTTP_PROXY</c> (http targets; https targets only with
         /// <see cref="ProxySettings.AllowHttpProxyFallbackForHttps"/>) is read, and <c>NO_PROXY</c>
-        /// applies. The returned settings carry no credentials.</item>
+        /// applies. User information in the variable (<c>http://user:password@host:port</c>) becomes the
+        /// returned <see cref="ProxySettings.Credentials"/> only when
+        /// <paramref name="configured"/> sets <see cref="ProxySettings.AllowPlaintextProxyAuth"/>
+        /// (the proxy leg is cleartext); it is removed from the returned
+        /// <see cref="ProxySettings.Address"/> either way (#552).</item>
         /// </list>
         /// </summary>
         /// <param name="targetUri">The request URI.</param>
@@ -406,9 +443,10 @@ namespace TurboHTTP.Core
         /// <exception cref="ArgumentNullException"><paramref name="targetUri"/> is <c>null</c>.</exception>
         /// <exception cref="ArgumentException"><paramref name="configured"/> fails
         /// <see cref="ProxySettings.Validate"/>.</exception>
-        /// <exception cref="UHttpException">The environment names a proxy that is not <c>http://</c>
-        /// (<see cref="UHttpErrorType.InvalidRequest"/>); the value is not echoed because it can carry
-        /// credentials.</exception>
+        /// <exception cref="UHttpException"><see cref="UHttpErrorType.InvalidRequest"/>: the environment
+        /// names a proxy that is not <c>http://</c>, or one with user information while
+        /// <see cref="ProxySettings.AllowPlaintextProxyAuth"/> is off. The value is never echoed because it
+        /// can carry credentials.</exception>
         public static ProxySettings Resolve(Uri targetUri, ProxySettings configured)
         {
             if (targetUri == null)
@@ -452,15 +490,47 @@ namespace TurboHTTP.Core
                     "Configure UHttpClientOptions.Proxy, or set ProxySettings.UseEnvironmentVariables = false to ignore the environment."));
             }
 
+            // #552: user:password@ in the variable is the proxy's Basic credentials (RFC 7617 section 4),
+            // sent in cleartext on the proxy leg. Use them only with the same consent as configured
+            // credentials, otherwise fail with a typed error instead of a later unanswered 407; never
+            // keep them in the address.
+            var allowPlaintextProxyAuth = configured?.AllowPlaintextProxyAuth ?? false;
+            NetworkCredential credentials = null;
+            if (!string.IsNullOrEmpty(proxyUri.UserInfo))
+            {
+                if (!allowPlaintextProxyAuth)
+                {
+                    throw new UHttpException(new UHttpError(
+                        UHttpErrorType.InvalidRequest,
+                        "The " + envName + " environment variable carries proxy credentials (user:password@), which are sent to the proxy in cleartext. " +
+                        "Set ProxySettings.AllowPlaintextProxyAuth = true in UHttpClientOptions.Proxy to use them, or remove them from the variable."));
+                }
+
+                credentials = ParseUserInfo(proxyUri.UserInfo);
+                proxyUri = new UriBuilder(proxyUri) { UserName = string.Empty, Password = string.Empty }.Uri;
+            }
+
             var resolved = new ProxySettings
             {
                 Address = proxyUri,
+                Credentials = credentials,
                 BypassList = bypassRules,
                 UseEnvironmentVariables = true,
-                AllowHttpProxyFallbackForHttps = configured?.AllowHttpProxyFallbackForHttps ?? false
+                AllowHttpProxyFallbackForHttps = configured?.AllowHttpProxyFallbackForHttps ?? false,
+                AllowPlaintextProxyAuth = allowPlaintextProxyAuth
             };
 
             return resolved;
+        }
+
+        // Uri.UserInfo is percent-encoded (RFC 3986 section 3.2.1): split at the first ':' before
+        // decoding, so an encoded ':' (%3A) stays inside the user name or password.
+        private static NetworkCredential ParseUserInfo(string userInfo)
+        {
+            var separator = userInfo.IndexOf(':');
+            var userName = separator < 0 ? userInfo : userInfo.Substring(0, separator);
+            var password = separator < 0 ? string.Empty : userInfo.Substring(separator + 1);
+            return new NetworkCredential(Uri.UnescapeDataString(userName), Uri.UnescapeDataString(password));
         }
 
         private static string ResolveEnvironmentProxy(string scheme, bool allowHttpFallbackForHttps, out string envName)
