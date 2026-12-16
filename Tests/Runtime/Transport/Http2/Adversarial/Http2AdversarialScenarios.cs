@@ -100,15 +100,18 @@ namespace TurboHTTP.Tests.Transport.Http2.Adversarial
             await ScenarioAssert.ThrowsAsync<UHttpException>(request, "request on the flooded connection");
         }
 
-        // b. A header block larger than the buffered-block limit (default options: 64 KB) ends the connection.
+        // b. A header block larger than the buffered-block limit (default options: the larger of
+        // MaxDecodedHeaderBytes and MaxHeaderListSize, 256 KB; #681) ends the connection.
         private static async Task HugeHeaderBlockAsync(CancellationToken ct)
         {
             using var s = await ScriptedHttp2Server.StartAsync(ct);
             var request = s.GetAsync("/huge", ct);
             int id = await s.NextRequestAsync(ct);
             await s.WriteFrameAsync(Http2FrameType.Headers, Http2FrameFlags.None, id, new HpackBlock().Status(200).ToArray(), ct);
+            var defaults = new Http2Options();
+            int limit = Math.Max(defaults.MaxDecodedHeaderBytes, defaults.MaxHeaderListSize);
             var chunk = new byte[4096];
-            for (int sent = 0; sent <= 64 * 1024; sent += chunk.Length)
+            for (int sent = 0; sent <= limit; sent += chunk.Length)
                 await s.WriteFrameAsync(Http2FrameType.Continuation, Http2FrameFlags.None, id, chunk, ct);
 
             var goaway = await s.ExpectGoAwayAsync(ct);

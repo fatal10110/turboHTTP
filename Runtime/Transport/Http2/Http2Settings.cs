@@ -33,7 +33,8 @@ namespace TurboHTTP.Transport.Http2
                 MaxConcurrentStreams = options.MaxConcurrentStreams;
                 InitialWindowSize = options.InitialWindowSize;
                 MaxFrameSize = options.MaxFrameSize;
-                MaxHeaderListSize = options.MaxHeaderListSize;
+                // Advertised = enforced: clamped to the connection's hard header block ceiling (#681).
+                MaxHeaderListSize = Math.Min(options.MaxHeaderListSize, Http2Connection.MaxHeaderBlockBytesCeiling);
                 MaxResponseBodySize = options.MaxResponseBodySize;
             }
         }
