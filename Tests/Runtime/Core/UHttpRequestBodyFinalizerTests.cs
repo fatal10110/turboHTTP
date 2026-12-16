@@ -112,6 +112,9 @@ namespace TurboHTTP.Tests.Core
             GC.Collect();
             GC.WaitForPendingFinalizers();
             GC.Collect();
+            // A body freed only by the second collect has a cleared weak reference but a queued
+            // finalizer; wait for it so every collected body has reported before the asserts.
+            GC.WaitForPendingFinalizers();
         }
 
         private static int CountCollected(WeakReference[] references)
