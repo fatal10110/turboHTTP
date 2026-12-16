@@ -10,7 +10,7 @@ namespace TurboHTTP.Observability
 {
     internal sealed class LoggingHandler : IHttpHandler
     {
-        private const int MaxPreviewBytes = 500;
+        private const int MaxPreviewBytes = LoggingInterceptor.MaxBodyPreviewBytes;
 
         private readonly IHttpHandler _inner;
         private readonly Action<string> _log;
@@ -26,6 +26,7 @@ namespace TurboHTTP.Observability
         private byte[] _bodyPreview;
         private int _bodyPreviewLength;
         private bool _bodyPreviewTruncated;
+        private string _responseContentType;
         private long _bytesReceived;
         private int _statusCode;
         private string _statusText;
@@ -89,6 +90,9 @@ namespace TurboHTTP.Observability
             }
 
             _log(GetLogPrefix() + builder);
+            if (_logLevel >= LoggingInterceptor.LogLevel.Detailed && _logBody)
+                _responseContentType = headers?.Get("Content-Type");
+
             var finalizeOnReturn = true;
             var bodyToForward = body;
             if (body != null)
@@ -155,11 +159,13 @@ namespace TurboHTTP.Observability
 
             if (_logLevel >= LoggingInterceptor.LogLevel.Detailed && _logBody && _bodyPreviewLength > 0)
             {
-                builder.Append("\n  Body: ")
-                    .Append(LoggingInterceptor.FormatResponseBodyPreview(
-                        _bodyPreview ?? Array.Empty<byte>(),
-                        _bodyPreviewLength,
-                        _bodyPreviewTruncated));
+                builder.Append("\n  Body: ");
+                LoggingInterceptor.AppendBodyPreview(
+                    builder,
+                    new ReadOnlySpan<byte>(_bodyPreview, 0, _bodyPreviewLength),
+                    _bytesReceived,
+                    _bodyPreviewTruncated,
+                    _responseContentType);
             }
 
             _log(GetLogPrefix() + builder);
@@ -225,8 +231,10 @@ namespace TurboHTTP.Observability
                 .Append(_displayUrl)
                 .Append(" -> ERROR (")
                 .Append(elapsed.TotalMilliseconds.ToString("F0"))
-                .Append("ms)\n  ")
-                .Append(error != null
+                .Append("ms)\n  ");
+            LoggingInterceptor.AppendEscaped(
+                builder,
+                error != null
                     ? _redactionPolicy.RedactText(error.Message) ?? "Unknown error"
                     : "Unknown error");
 
