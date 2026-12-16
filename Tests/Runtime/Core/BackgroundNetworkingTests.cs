@@ -137,7 +137,7 @@ namespace TurboHTTP.Tests.Core
                         CancellationToken.None);
                 });
 
-                Assert.AreEqual("GET:https://example.test/get", queued.ReplayDedupeKey);
+                Assert.AreEqual(BackgroundNetworkingInterceptor.ComputeDefaultReplayDedupeKey(HttpMethod.GET, new Uri("https://example.test/get")), queued.ReplayDedupeKey);
                 Assert.AreEqual(1, interceptor.Queued);
                 Assert.AreEqual(1, interceptor.Expired);
                 Assert.IsTrue(interceptor.TryDequeueReplayable(out var replay));
@@ -227,7 +227,7 @@ namespace TurboHTTP.Tests.Core
                     await client.Get("https://example.test/client-queue").SendBufferedAsync();
                 });
 
-                Assert.AreEqual("GET:https://example.test/client-queue", ex.ReplayDedupeKey);
+                Assert.AreEqual(BackgroundNetworkingInterceptor.ComputeDefaultReplayDedupeKey(HttpMethod.GET, new Uri("https://example.test/client-queue")), ex.ReplayDedupeKey);
                 Assert.IsTrue(interceptor.TryDequeueReplayable(out var replay));
                 Assert.AreEqual(HttpMethod.GET, replay.Method);
             }).GetAwaiter().GetResult();

@@ -17,6 +17,12 @@ namespace TurboHTTP.Unity.Mobile
             ScopeId = scopeId;
         }
 
+        /// <summary>
+        /// Replay dedupe key of the queued request: the value set with
+        /// <see cref="BackgroundRequestBuilderExtensions.WithBackgroundReplayKey"/> when the request
+        /// has one, otherwise <c>"sha256:"</c> and the hex SHA-256 of the method and URL. The default
+        /// never contains the URL, its query or its userinfo.
+        /// </summary>
         public string ReplayDedupeKey { get; }
         public string ScopeId { get; }
     }
@@ -26,8 +32,9 @@ namespace TurboHTTP.Unity.Mobile
     /// copied into the replay queue.
     /// </summary>
     /// <remarks>
-    /// <see cref="ReplayDedupeKey"/> defaults to <c>"METHOD:uri"</c>, so it can carry query
-    /// parameters; do not log it unredacted.
+    /// <see cref="ReplayDedupeKey"/> defaults to <c>"sha256:"</c> and the hex SHA-256 of the method
+    /// and URL, so it never carries the URL, its query or its userinfo. A key set with
+    /// <see cref="BackgroundRequestBuilderExtensions.WithBackgroundReplayKey"/> is used as given.
     /// </remarks>
     public sealed class BackgroundRequestQueuedEventArgs : EventArgs
     {
@@ -42,7 +49,8 @@ namespace TurboHTTP.Unity.Mobile
 
         /// <summary>
         /// Replay dedupe key: <see cref="TurboHTTP.Core.RequestMetadataKeys.BackgroundReplayDedupeKey"/> when the
-        /// request set it, otherwise <c>"METHOD:uri"</c>. Deferred background work is keyed by it.
+        /// request set it, otherwise <c>"sha256:"</c> and the hex SHA-256 of the method and URL.
+        /// Deferred background work is keyed by it.
         /// </summary>
         public string ReplayDedupeKey { get; }
 
