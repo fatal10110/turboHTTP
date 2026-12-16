@@ -22,16 +22,21 @@ namespace TurboHTTP.Tests.Transport.Tls
     public sealed class TlsErrorMappingTests
     {
         private ITlsProvider _registeredBouncyCastle;
+        private byte[][] _savedAnchors;
 
         [SetUp]
         public void SetUp()
         {
             _registeredBouncyCastle = TlsProviderSelector.ExchangeBouncyCastleProviderForTesting(null);
+            // Production state: no test trust anchors (they make BouncyCastle usable on Linux).
+            _savedAnchors = ServerCertificateVerifier.SnapshotTestTrustAnchors();
+            ServerCertificateVerifier.RestoreTestTrustAnchors(null);
         }
 
         [TearDown]
         public void TearDown()
         {
+            ServerCertificateVerifier.RestoreTestTrustAnchors(_savedAnchors);
             TlsProviderSelector.ExchangeBouncyCastleProviderForTesting(_registeredBouncyCastle);
         }
 
@@ -58,6 +63,33 @@ namespace TurboHTTP.Tests.Transport.Tls
             Assert.AreEqual(
                 ServerCertificateVerifier.CurrentPlatform != VerifierPlatform.Linux,
                 TlsProviderSelector.IsBouncyCastleAvailable());
+        }
+
+        [Test]
+        public void BuiltInBouncyCastle_OnLinux_IsUsableOnlyWithTestTrustAnchors()
+        {
+            // With test anchors (loopback fixtures, the interop harnesses) the Linux verifier accepts the
+            // chains to those anchors, so it does not reject every chain and the provider is not refused.
+            var builtIn = new BuiltInBouncyCastleStub();
+            Assert.IsTrue(TlsProviderSelector.IsBouncyCastleUsable(builtIn, VerifierPlatform.Linux, testTrustAnchors: true));
+            Assert.IsFalse(TlsProviderSelector.IsBouncyCastleUsable(null, VerifierPlatform.Linux, testTrustAnchors: true));
+
+            TlsProviderSelector.ExchangeBouncyCastleProviderForTesting(builtIn);
+            Assert.Throws<TlsHandshakeException>(
+                () => TlsProviderSelector.ResolveProvider(TlsBackend.BouncyCastle, VerifierPlatform.Linux));
+            TlsPlatformCapabilities.GetSummary();
+
+            ServerCertificateVerifier.AddTestTrustAnchor(new byte[] { 0x30, 0x00 });
+            Assert.AreSame(builtIn, TlsProviderSelector.ResolveProvider(TlsBackend.BouncyCastle, VerifierPlatform.Linux));
+            Assert.IsTrue(TlsProviderSelector.IsBouncyCastleAvailable());
+            // The cached capability summary follows the anchors (it would be stale on Linux otherwise).
+            Assert.AreEqual(TlsProviderSelector.IsBouncyCastleAvailable(), TlsPlatformCapabilities.GetSummary().IsBouncyCastleAvailable);
+
+            // Cleared again (production): refused before connecting.
+            ServerCertificateVerifier.RestoreTestTrustAnchors(null);
+            Assert.Throws<TlsHandshakeException>(
+                () => TlsProviderSelector.ResolveProvider(TlsBackend.BouncyCastle, VerifierPlatform.Linux));
+            Assert.AreEqual(TlsProviderSelector.IsBouncyCastleAvailable(), TlsPlatformCapabilities.GetSummary().IsBouncyCastleAvailable);
         }
 
         [Test]

@@ -70,6 +70,14 @@ namespace TurboHTTP.Tools.H2Interop
             // No Unity bootstrap runs here (TurboHttpBootstrap / RuntimeInitializeOnLoadMethod).
             RawSocketTransport.EnsureRegistered();
             BouncyCastleModuleRegistration.EnsureRegistered();
+
+            // BouncyCastle has no platform verifier on Linux (#248) and would reject every chain, so it is not
+            // selectable there (#934) until a test anchor exists; trust the per-run root through the
+            // test-anchor hook (as Tools~/tls-interop does). SslStream ignores it and keeps trusting the root
+            // through SSL_CERT_FILE.
+            using (var root = new X509Certificate2(expectedRoots))
+                ServerCertificateVerifier.AddTestTrustAnchor(root.RawData);
+
             if (!TlsProviderSelector.IsBouncyCastleAvailable())
             {
                 Console.WriteLine("FAIL precondition: the BouncyCastle TLS provider is not available (#140)");
@@ -83,12 +91,6 @@ namespace TurboHTTP.Tools.H2Interop
                 Console.WriteLine("FAIL precondition: SslStreamTlsProvider reports no ALPN on this runtime (#418)");
                 return 1;
             }
-
-            // BouncyCastle has no platform verifier on Linux (#248) and would reject every chain; trust the
-            // per-run root through the test-anchor hook (as Tools~/tls-interop does). SslStream ignores it and
-            // keeps trusting the root through SSL_CERT_FILE.
-            using (var root = new X509Certificate2(expectedRoots))
-                ServerCertificateVerifier.AddTestTrustAnchor(root.RawData);
 
             if (!Servers.TryGetValue(server, out var capabilities))
             {

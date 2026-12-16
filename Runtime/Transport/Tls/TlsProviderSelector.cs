@@ -93,7 +93,8 @@ namespace TurboHTTP.Transport.Tls
         {
             return IsBouncyCastleUsable(
                 Volatile.Read(ref s_registered[(int)TlsBackend.BouncyCastle]),
-                ServerCertificateVerifier.CurrentPlatform);
+                ServerCertificateVerifier.CurrentPlatform,
+                HasTestTrustAnchors());
         }
 
         /// <summary>
@@ -110,16 +111,24 @@ namespace TurboHTTP.Transport.Tls
         /// True when <paramref name="registered"/> can serve <see cref="TlsBackend.BouncyCastle"/> on
         /// <paramref name="platform"/> (#934): the built-in BouncyCastle provider verifies chains through
         /// <see cref="ServerCertificateVerifier"/>, which has no verifier on Linux
-        /// (<see cref="ServerCertificateVerifier.LinuxUnsupportedDetail"/>), so it is refused there. Selection
-        /// only: certificate verification itself is unchanged.
+        /// (<see cref="ServerCertificateVerifier.LinuxUnsupportedDetail"/>), so it is refused there: the
+        /// verifier rejects every chain. The exception is <paramref name="testTrustAnchors"/>: loopback
+        /// fixtures and the interop harnesses register test anchors
+        /// (<see cref="ServerCertificateVerifier.AddTestTrustAnchor"/>, internal), and the verifier then
+        /// accepts only chains to those anchors, so it no longer rejects every chain. Production registers
+        /// none. Selection only: certificate verification itself is unchanged.
         /// </summary>
-        internal static bool IsBouncyCastleUsable(ITlsProvider registered, VerifierPlatform platform)
+        internal static bool IsBouncyCastleUsable(
+            ITlsProvider registered, VerifierPlatform platform, bool testTrustAnchors = false)
         {
             if (registered == null)
                 return false;
-            return platform != VerifierPlatform.Linux ||
+            return platform != VerifierPlatform.Linux || testTrustAnchors ||
                 !(registered is IBuiltInTlsProvider builtIn && builtIn.Backend == TlsBackend.BouncyCastle);
         }
+
+        private static bool HasTestTrustAnchors() =>
+            ServerCertificateVerifier.SnapshotTestTrustAnchors().Length > 0;
 
         private static ITlsProvider GetBouncyCastleProvider(VerifierPlatform platform)
         {
@@ -129,7 +138,7 @@ namespace TurboHTTP.Transport.Tls
 
             // Fail before any socket instead of after a full connect and most of a handshake (#934):
             // the verifier would reject every chain here.
-            if (!IsBouncyCastleUsable(provider, platform))
+            if (!IsBouncyCastleUsable(provider, platform, HasTestTrustAnchors()))
                 throw new InvalidOperationException(ServerCertificateVerifier.LinuxUnsupportedDetail + ".");
 
             return provider;
