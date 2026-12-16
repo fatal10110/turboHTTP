@@ -29,7 +29,9 @@ namespace TurboHTTP.Core
         public StreamingOptions Streaming { get; set; } = new StreamingOptions();
 
         /// <summary>
-        /// Base URL for resolving relative request URLs.
+        /// Base URL for resolving relative request URLs. When set, it must be an absolute
+        /// <c>http://</c> or <c>https://</c> URI with a host; the <see cref="UHttpClient"/> constructor
+        /// throws <see cref="ArgumentException"/> otherwise.
         /// </summary>
         public string BaseUrl { get; set; }
 
@@ -39,7 +41,16 @@ namespace TurboHTTP.Core
         /// For streaming responses the timeout ends when the response headers arrive; body reads are
         /// not bounded, so pass a <see cref="System.Threading.CancellationToken"/> to bound them.
         /// </summary>
-        public TimeSpan DefaultTimeout { get; set; } = PlatformConfig.RecommendedTimeout;
+        /// <exception cref="ArgumentOutOfRangeException">The value is zero, negative (other than
+        /// <see cref="System.Threading.Timeout.InfiniteTimeSpan"/>) or above <see cref="int.MaxValue"/>
+        /// milliseconds.</exception>
+        public TimeSpan DefaultTimeout
+        {
+            get => _defaultTimeout;
+            set => _defaultTimeout = UHttpRequest.ValidateTimeout(value, nameof(value));
+        }
+
+        private TimeSpan _defaultTimeout = PlatformConfig.RecommendedTimeout;
 
         /// <summary>
         /// Default headers applied to every request.
@@ -76,6 +87,9 @@ namespace TurboHTTP.Core
         /// and both dispose paths: <see cref="UHttpClient.DisposeAsync"/> waits at most this long per
         /// plugin before disposing interceptors and the transport, while the non-blocking
         /// <see cref="UHttpClient.Dispose()"/> starts the shutdowns with this timeout without waiting.
+        /// Must be positive and at most <see cref="int.MaxValue"/> milliseconds, or
+        /// <see cref="System.Threading.Timeout.InfiniteTimeSpan"/>; the <see cref="UHttpClient"/>
+        /// constructor throws <see cref="ArgumentOutOfRangeException"/> otherwise.
         /// </summary>
         public TimeSpan PluginShutdownTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
