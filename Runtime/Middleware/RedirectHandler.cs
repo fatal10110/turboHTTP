@@ -194,7 +194,9 @@ namespace TurboHTTP.Middleware
                     return;
                 }
 
-                var loopKey = RedirectInterceptor.BuildLoopKey(targetUri);
+                var loopKey = RedirectInterceptor.BuildLoopKey(
+                    RedirectInterceptor.ResolveFollowUpMethod(_currentRequest.Method, (HttpStatusCode)statusCode),
+                    targetUri);
                 if (!_visitedTargets.Add(loopKey))
                 {
                     await DiscardBodyAsync(body).ConfigureAwait(false);
@@ -270,24 +272,28 @@ namespace TurboHTTP.Middleware
         /// after the previous hop's dispatch has returned, so every hop releases what the
         /// interceptors inside the redirect interceptor hold before the next hop starts. Called by
         /// <see cref="RedirectInterceptor"/> once its first <c>next</c> call has returned.
+        /// A dispatch (the first one included) that returns with neither a terminal callback nor a
+        /// recorded hop fails <see cref="Completion"/> instead of leaving it pending (#799).
         /// </summary>
         internal async Task RunPendingHopsAsync()
         {
             while (true)
             {
-                var hop = _pendingHop;
-                if (hop == null || _completion.Task.IsCompleted)
+                if (_completion.Task.IsCompleted)
                     return;
+
+                var hop = _pendingHop;
+                if (hop == null)
+                {
+                    _completion.TrySetException(new InvalidOperationException(
+                        "Redirect pipeline completed without delivering a terminal callback."));
+                    return;
+                }
 
                 _pendingHop = null;
                 try
                 {
                     await _dispatch(hop, this, _context, _cancellationToken).ConfigureAwait(false);
-                    if (_pendingHop == null && !_completion.Task.IsCompleted)
-                    {
-                        _completion.TrySetException(new InvalidOperationException(
-                            "Redirect pipeline completed without delivering a terminal callback."));
-                    }
                 }
                 catch (OperationCanceledException)
                 {

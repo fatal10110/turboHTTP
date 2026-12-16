@@ -38,7 +38,16 @@ namespace TurboHTTP.Middleware
             IResponseBodySource body,
             RequestContext context)
         {
-            StoreSetCookies(_jar, _uri, headers, context);
+            try
+            {
+                StoreSetCookies(_jar, _uri, headers, context);
+            }
+            catch (ObjectDisposedException)
+            {
+                // Jar disposed while the request was in flight (#757): drop the cookies rather than
+                // failing a response that arrived intact, as the redirect observers do.
+            }
+
             return _inner.OnResponseStartAsync(statusCode, headers, body, context);
         }
 
