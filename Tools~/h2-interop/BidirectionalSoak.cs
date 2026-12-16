@@ -97,6 +97,12 @@ namespace TurboHTTP.Tools.H2Interop
                     clock.Elapsed.TotalSeconds, completed, completed - lastCompleted, tally.Failures,
                     completed == lastCompleted ? "  NO PROGRESS in the last interval" : ""));
                 lastCompleted = completed;
+                if (clock.Elapsed > deadline + drain + ProgressInterval + ProgressInterval)
+                {
+                    // The hard stop cancelled every request a minute ago; a request still running ignored it.
+                    Console.WriteLine("FAIL " + RowName + ": requests still running after the hard stop (they ignored cancellation)");
+                    return 1;
+                }
             }
 
             await all.ConfigureAwait(false);
