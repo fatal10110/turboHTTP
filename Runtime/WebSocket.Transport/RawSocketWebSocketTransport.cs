@@ -122,6 +122,22 @@ namespace TurboHTTP.WebSocket.Transport
                     "WebSocketConnectionOptions.AllowCleartext = true (the platform cleartext policy must also permit the host).");
             }
 
+            // The TLS provider before any DNS lookup or socket (#827, #934, #1349): a backend the build
+            // lacks or this platform cannot use, or an options.TlsProvider that is not an ITlsProvider,
+            // fails with nothing to close.
+            ITlsProvider tlsProvider = null;
+            if (secure)
+            {
+                try
+                {
+                    tlsProvider = ResolveTlsProvider(options);
+                }
+                catch (TlsHandshakeException tls)
+                {
+                    throw MapTlsFailure(tls);
+                }
+            }
+
             var addresses = await ResolveDnsAsync(connectHost, options.DnsTimeoutMs, _dnsResolver, ct).ConfigureAwait(false);
 
             Socket socket;
@@ -163,7 +179,7 @@ namespace TurboHTTP.WebSocket.Transport
             try
             {
                 connected = await EstablishStreamAsync(
-                    stream, uri, host, secure, useProxy, proxySettings, options, ct).ConfigureAwait(false);
+                    stream, uri, host, tlsProvider, useProxy, proxySettings, options, ct).ConfigureAwait(false);
             }
             catch (Exception ex) when (IsFailureFromCancellation(ex, ct))
             {
@@ -191,7 +207,7 @@ namespace TurboHTTP.WebSocket.Transport
             Stream stream,
             Uri uri,
             string host,
-            bool secure,
+            ITlsProvider tlsProvider,
             bool useProxy,
             WebSocketProxySettings proxySettings,
             WebSocketConnectionOptions options,
@@ -231,15 +247,12 @@ namespace TurboHTTP.WebSocket.Transport
                 }
             }
 
-            if (!secure)
+            // ws:// has no provider (resolved by the caller for wss://, before connecting).
+            if (tlsProvider == null)
                 return stream;
 
             try
             {
-                // Inside the try: a resolver failure (backend missing from the build, no platform TLS,
-                // an options.TlsProvider that is not an ITlsProvider) still closes the connected socket (#933).
-                ITlsProvider tlsProvider = ResolveTlsProvider(options);
-
                 // IMPORTANT: WebSocket uses HTTP/1.1 Upgrade; ALPN must remain empty.
                 var tlsResult = await tlsProvider.WrapAsync(
                     stream,
@@ -256,10 +269,34 @@ namespace TurboHTTP.WebSocket.Transport
 
                 return secureStream;
             }
-            catch
+            catch (Exception ex)
             {
                 stream.Dispose();
+                if (ex is TlsHandshakeException tls)
+                    throw MapTlsFailure(tls);
                 throw;
+            }
+        }
+
+        /// <summary>
+        /// The connect error of a classified TLS failure (#1349), as the HTTP transport classifies it
+        /// (RFC 8446 section 6.2: negotiation alerts are not certificate alerts): only a certificate
+        /// verdict is <see cref="WebSocketError.CertificateError"/>; a backend the build lacks or this
+        /// platform cannot use is <see cref="WebSocketError.InvalidRequest"/>; a negotiation or platform
+        /// failure is <see cref="WebSocketError.HandshakeFailed"/> with no status, caused by the provider's
+        /// exception (permanent for the resilient client). None is retryable; the message is the
+        /// provider's.
+        /// </summary>
+        internal static WebSocketException MapTlsFailure(TlsHandshakeException tls)
+        {
+            switch (tls.Category)
+            {
+                case TlsFailureCategory.Certificate:
+                    return new WebSocketException(WebSocketError.CertificateError, tls.Message, tls);
+                case TlsFailureCategory.Configuration:
+                    return new WebSocketException(WebSocketError.InvalidRequest, tls.Message, tls);
+                default:
+                    return new WebSocketException(WebSocketError.HandshakeFailed, tls.Message, tls);
             }
         }
 
@@ -300,8 +337,9 @@ namespace TurboHTTP.WebSocket.Transport
 
         private ITlsProvider ResolveTlsProvider(WebSocketConnectionOptions options)
         {
+            // ResolveProvider: a backend that cannot be resolved is a classified TlsHandshakeException.
             if (options?.TlsProvider == null)
-                return TlsProviderSelector.GetProvider(ResolveTlsBackend(options, _tlsBackend));
+                return TlsProviderSelector.ResolveProvider(ResolveTlsBackend(options, _tlsBackend));
 
             if (options.TlsProvider is ITlsProvider provider)
                 return provider;

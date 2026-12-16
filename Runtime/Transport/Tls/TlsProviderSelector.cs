@@ -54,6 +54,13 @@ namespace TurboHTTP.Transport.Tls
         /// <summary>
         /// Get the TLS provider for the specified backend strategy.
         /// </summary>
+        /// <exception cref="InvalidOperationException">
+        /// <see cref="TlsBackend.BouncyCastle"/> is selected but its provider is not in the build, or this
+        /// platform cannot verify its server certificates (Linux; see <see cref="IsBouncyCastleAvailable"/>).
+        /// </exception>
+        /// <exception cref="PlatformNotSupportedException">
+        /// <see cref="TlsBackend.Auto"/> is selected and SslStream is unavailable on this runtime.
+        /// </exception>
         public static ITlsProvider GetProvider(TlsBackend backend = TlsBackend.Auto)
         {
             switch (backend)
@@ -62,7 +69,7 @@ namespace TurboHTTP.Transport.Tls
                     return GetSslStreamProvider();
 
                 case TlsBackend.BouncyCastle:
-                    return GetBouncyCastleProvider();
+                    return GetBouncyCastleProvider(ServerCertificateVerifier.CurrentPlatform);
 
                 case TlsBackend.Auto:
                 default:
@@ -78,27 +85,62 @@ namespace TurboHTTP.Transport.Tls
         /// <summary>
         /// Check if BouncyCastle TLS provider is available without throwing: true once the
         /// TurboHTTP.Transport.BouncyCastle assembly (compiled only when the project defines
-        /// <c>TURBOHTTP_BOUNCYCASTLE</c>) has registered its provider.
+        /// <c>TURBOHTTP_BOUNCYCASTLE</c>) has registered its provider, except on Linux (Editor and
+        /// standalone player): there is no platform certificate verifier there, so BouncyCastle would
+        /// reject every server certificate, and selecting it fails before connecting (#934).
         /// </summary>
         public static bool IsBouncyCastleAvailable()
         {
-            return Volatile.Read(ref s_registered[(int)TlsBackend.BouncyCastle]) != null;
+            return IsBouncyCastleUsable(
+                Volatile.Read(ref s_registered[(int)TlsBackend.BouncyCastle]),
+                ServerCertificateVerifier.CurrentPlatform);
         }
 
-        private static ITlsProvider GetBouncyCastleProvider()
+        /// <summary>
+        /// Message of the <see cref="InvalidOperationException"/> for a BouncyCastle selection the build
+        /// lacks (#934): the define is the only remedy, since without it the module's types do not exist.
+        /// </summary>
+        internal const string BouncyCastleMissingMessage =
+            "TlsBackend.BouncyCastle is selected but the BouncyCastle TLS provider is not in this build. It is " +
+            "opt-in: add " + BouncyCastleDefine + " to Player Settings > Scripting Define Symbols for this " +
+            "build target, so the TurboHTTP.Transport.BouncyCastle assembly compiles and registers its " +
+            "provider at startup; or use TlsBackend.Auto or TlsBackend.SslStream.";
+
+        /// <summary>
+        /// True when <paramref name="registered"/> can serve <see cref="TlsBackend.BouncyCastle"/> on
+        /// <paramref name="platform"/> (#934): the built-in BouncyCastle provider verifies chains through
+        /// <see cref="ServerCertificateVerifier"/>, which has no verifier on Linux
+        /// (<see cref="ServerCertificateVerifier.LinuxUnsupportedDetail"/>), so it is refused there. Selection
+        /// only: certificate verification itself is unchanged.
+        /// </summary>
+        internal static bool IsBouncyCastleUsable(ITlsProvider registered, VerifierPlatform platform)
+        {
+            if (registered == null)
+                return false;
+            return platform != VerifierPlatform.Linux ||
+                !(registered is IBuiltInTlsProvider builtIn && builtIn.Backend == TlsBackend.BouncyCastle);
+        }
+
+        private static ITlsProvider GetBouncyCastleProvider(VerifierPlatform platform)
         {
             var provider = Volatile.Read(ref s_registered[(int)TlsBackend.BouncyCastle]);
             if (provider == null)
-            {
-                throw new InvalidOperationException(
-                    "BouncyCastle TLS provider is not available. It is opt-in: add " + BouncyCastleDefine +
-                    " to Player Settings > Scripting Define Symbols so the TurboHTTP.Transport.BouncyCastle " +
-                    "assembly compiles; it registers its provider at startup (or call " +
-                    "BouncyCastleModuleRegistration.EnsureRegistered()).");
-            }
+                throw new InvalidOperationException(BouncyCastleMissingMessage);
+
+            // Fail before any socket instead of after a full connect and most of a handshake (#934):
+            // the verifier would reject every chain here.
+            if (!IsBouncyCastleUsable(provider, platform))
+                throw new InvalidOperationException(ServerCertificateVerifier.LinuxUnsupportedDetail + ".");
 
             return provider;
         }
+
+        /// <summary>
+        /// The provider registered for <paramref name="backend"/> (null when none), whether or not this
+        /// platform can use it. Internal, for test fixtures that check the module is in the build.
+        /// </summary>
+        internal static ITlsProvider GetRegisteredProvider(TlsBackend backend) =>
+            Volatile.Read(ref s_registered[SlotOf(backend)]);
 
         /// <summary>
         /// Registers the provider for <paramref name="backend"/> (#933); idempotent. The
@@ -153,15 +195,24 @@ namespace TurboHTTP.Transport.Tls
         /// <summary>
         /// <see cref="GetProvider"/> for a connection (#906): a backend that cannot be resolved
         /// fails as a <see cref="TlsHandshakeException"/>, so the transport reports it without
-        /// switching on BCL types. A BouncyCastle selection without the module is
-        /// <see cref="TlsFailureCategory.Configuration"/>; Auto without a usable SslStream is
+        /// switching on BCL types. A BouncyCastle selection without the module, or on a platform that
+        /// cannot verify its certificates (Linux, #934), is <see cref="TlsFailureCategory.Configuration"/>; Auto without a usable SslStream is
         /// <see cref="TlsFailureCategory.PlatformCapability"/>. Auto never falls back to another provider.
         /// </summary>
-        internal static ITlsProvider ResolveProvider(TlsBackend backend)
+        internal static ITlsProvider ResolveProvider(TlsBackend backend) =>
+            ResolveProvider(backend, ServerCertificateVerifier.CurrentPlatform);
+
+        /// <summary>
+        /// <see cref="ResolveProvider(TlsBackend)"/> as on <paramref name="platform"/> (#934). Internal,
+        /// so tests can resolve as on Linux from any host.
+        /// </summary>
+        internal static ITlsProvider ResolveProvider(TlsBackend backend, VerifierPlatform platform)
         {
             try
             {
-                return GetProvider(backend);
+                return backend == TlsBackend.BouncyCastle
+                    ? GetBouncyCastleProvider(platform)
+                    : GetProvider(backend);
             }
             catch (InvalidOperationException ex)
             {
