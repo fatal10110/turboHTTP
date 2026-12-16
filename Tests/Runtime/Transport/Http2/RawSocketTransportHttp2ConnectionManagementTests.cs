@@ -219,15 +219,11 @@ namespace TurboHTTP.Tests.Transport.Http2
                     async () => await body.ReadAsync(new byte[16], cts.Token));
                 Assert.AreEqual(UHttpErrorType.NetworkError, bodyError.HttpError.Type, bodyError.ToString());
                 if (refusedStream)
-                {
-                    // The body fault still carries the REFUSED_STREAM replay marker (#1216); the replay
-                    // decision itself is asserted above (spareUsed, ResponseStartCount).
                     StringAssert.Contains("RST_STREAM: RefusedStream", bodyError.HttpError.Message);
-                }
-                else
-                {
-                    Http2FailureAssert.IsNotMarkedUnprocessed(bodyError);
-                }
+
+                // After response start the body fault never carries the not-processed replay marker (#1216,
+                // RFC 9113 Section 8.7), whatever ended the stream.
+                Http2FailureAssert.IsNotMarkedUnprocessed(bodyError);
                 await body.DisposeAsync();
             });
         }

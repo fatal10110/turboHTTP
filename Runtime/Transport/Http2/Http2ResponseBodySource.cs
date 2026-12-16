@@ -472,10 +472,19 @@ namespace TurboHTTP.Transport.Http2
             _trailersSource.TrySetResult(trailers ?? HttpHeaders.Empty);
         }
 
+        /// <summary>
+        /// Ends the body with a transport failure. A body exists only after the response started, so the
+        /// request may have been processed: a REFUSED_STREAM or GOAWAY replay marker
+        /// (<see cref="Http2RetryableRequestException"/>) is dropped and the reader sees a plain
+        /// <see cref="UHttpException"/> with the same error (RFC 9113 Section 8.7, #1216), as the dispatch
+        /// does in <see cref="Http2Connection.ClassifyDispatchFailure(Exception, bool, bool)"/>.
+        /// </summary>
         internal void Fault(Exception error)
         {
             if (error == null)
                 error = new InvalidOperationException("HTTP/2 response body faulted.");
+            else if (error is Http2RetryableRequestException retryable)
+                error = new UHttpException(retryable.HttpError);
 
             if (Interlocked.CompareExchange(
                     ref _terminalState,

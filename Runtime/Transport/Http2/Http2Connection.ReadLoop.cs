@@ -428,8 +428,7 @@ namespace TurboHTTP.Transport.Http2
             if (!RemoveActiveStream(streamId, stream))
                 return;
 
-            stream.Fail(new UHttpException(new UHttpError(UHttpErrorType.NetworkError,
-                "Malformed HTTP/2 response: " + reason)));
+            stream.Fail(MalformedResponseError(reason));
             TrackRecentlyResetStream(streamId);
             QueueRstStream(streamId, Http2ErrorCode.ProtocolError);
         }
@@ -443,11 +442,19 @@ namespace TurboHTTP.Transport.Http2
         {
             int streamId = stream.StreamId;
             bool removed = RemoveActiveStream(streamId, stream);
-            stream.Fail(new UHttpException(new UHttpError(UHttpErrorType.NetworkError,
-                "Malformed HTTP/2 response: " + reason)));
+            stream.Fail(MalformedResponseError(reason));
             if (removed)
                 QueueStreamReset(streamId, Http2ErrorCode.ProtocolError);
         }
+
+        /// <summary>
+        /// The cause of a malformed-response failure: the stream error of type PROTOCOL_ERROR the client
+        /// resets the stream with (RFC 9113 Section 8.1.1). <see cref="Http2Stream.Fail"/> surfaces it as a
+        /// <see cref="UHttpErrorType.NetworkError"/> with the same message and this exception as its cause,
+        /// on the request and on a started response body alike (#1247).
+        /// </summary>
+        private static Http2ProtocolException MalformedResponseError(string reason) =>
+            new Http2ProtocolException(Http2ErrorCode.ProtocolError, "Malformed HTTP/2 response: " + reason);
 
         private void QueueStreamReset(int streamId, Http2ErrorCode errorCode)
         {
