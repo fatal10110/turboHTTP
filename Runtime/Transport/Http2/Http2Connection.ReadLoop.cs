@@ -27,6 +27,11 @@ namespace TurboHTTP.Transport.Http2
         // above it were never opened or reserved, so they are idle (RFC 9113 Section 5.1.1).
         private int _highestPromisedStreamId;
 
+        // Read-loop owned: the client stream ids the peer closed with END_STREAM (RFC 9113 Section 5.1,
+        // #696). A DATA or HEADERS frame on such an id after it left the active map is a connection
+        // error STREAM_CLOSED; ids that fell out of the bounded window keep the tolerated reset.
+        private readonly RemoteEndedStreamWindow _remoteEndedStreams = new RemoteEndedStreamWindow();
+
         // --- Read Loop ---
 
         private async Task ReadLoopAsync(CancellationToken ct)
@@ -210,6 +215,12 @@ namespace TurboHTTP.Transport.Http2
 
             if (!TryAcquireActiveStream(frame.StreamId, out var stream))
             {
+                // RFC 9113 Section 5.1: the peer closed this stream with END_STREAM, so it cannot have
+                // DATA in flight on it (our own reset does not excuse that).
+                if (_remoteEndedStreams.Contains(frame.StreamId))
+                    throw new Http2ProtocolException(Http2ErrorCode.StreamClosed,
+                        $"DATA received on stream {frame.StreamId} after END_STREAM");
+
                 // Post-reset DATA still counts against the connection window.
                 Interlocked.Add(ref _connectionRecvWindow, -flowControlledLength);
                 QueueConnectionWindowUpdateIfNeeded();
@@ -377,6 +388,7 @@ namespace TurboHTTP.Transport.Http2
 
                     // Leave the active map before the body completes: a reader that saw the end then never
                     // finds the stream still registered.
+                    _remoteEndedStreams.Record(frame.StreamId);
                     bool closedBoth = stream.MarkRemoteClosed(out bool resetNoError);
                     bool removed = closedBoth && RemoveActiveStream(frame.StreamId, stream);
                     stream.CompleteResponseBody();
@@ -416,8 +428,7 @@ namespace TurboHTTP.Transport.Http2
             if (!RemoveActiveStream(streamId, stream))
                 return;
 
-            stream.Fail(new UHttpException(new UHttpError(UHttpErrorType.NetworkError,
-                "Malformed HTTP/2 response: " + reason)));
+            stream.Fail(MalformedResponseError(reason));
             TrackRecentlyResetStream(streamId);
             QueueRstStream(streamId, Http2ErrorCode.ProtocolError);
         }
@@ -431,11 +442,19 @@ namespace TurboHTTP.Transport.Http2
         {
             int streamId = stream.StreamId;
             bool removed = RemoveActiveStream(streamId, stream);
-            stream.Fail(new UHttpException(new UHttpError(UHttpErrorType.NetworkError,
-                "Malformed HTTP/2 response: " + reason)));
+            stream.Fail(MalformedResponseError(reason));
             if (removed)
                 QueueStreamReset(streamId, Http2ErrorCode.ProtocolError);
         }
+
+        /// <summary>
+        /// The cause of a malformed-response failure: the stream error of type PROTOCOL_ERROR the client
+        /// resets the stream with (RFC 9113 Section 8.1.1). <see cref="Http2Stream.Fail"/> surfaces it as a
+        /// <see cref="UHttpErrorType.NetworkError"/> with the same message and this exception as its cause,
+        /// on the request and on a started response body alike (#1247).
+        /// </summary>
+        private static Http2ProtocolException MalformedResponseError(string reason) =>
+            new Http2ProtocolException(Http2ErrorCode.ProtocolError, "Malformed HTTP/2 response: " + reason);
 
         private void QueueStreamReset(int streamId, Http2ErrorCode errorCode)
         {
@@ -568,6 +587,13 @@ namespace TurboHTTP.Transport.Http2
             if (isPushPromise || !TryAcquireActiveStream(streamId, out var stream))
             {
                 _decodedHeaderScratch.Clear();
+
+                // RFC 9113 Section 5.1: a field block on a stream the peer closed with END_STREAM is a
+                // connection error STREAM_CLOSED (decoded first, as above).
+                if (!isPushPromise && _remoteEndedStreams.Contains(streamId))
+                    throw new Http2ProtocolException(Http2ErrorCode.StreamClosed,
+                        $"HEADERS received on stream {streamId} after END_STREAM");
+
                 return;
             }
 
@@ -803,6 +829,7 @@ namespace TurboHTTP.Transport.Http2
                     }
 
                     stream.AppendTrailers(responseHeaders);
+                    _remoteEndedStreams.Record(stream.StreamId);
                     bool closedBoth = stream.MarkRemoteClosed(out bool resetNoError);
                     bool removed = closedBoth && RemoveActiveStream(stream.StreamId, stream);
                     stream.CompleteResponseBody();
@@ -837,7 +864,13 @@ namespace TurboHTTP.Transport.Http2
                         return;
                     }
 
-                    var contentLength = GetContentLength(responseHeaders);
+                    // RFC 9110 Section 8.6, RFC 9113 Section 8.1.1 (#703): an unparsable, overflowing or
+                    // conflicting content-length makes the response malformed.
+                    if (!TryGetContentLength(responseHeaders, out long? contentLength))
+                    {
+                        RejectMalformedResponse(stream, "invalid or conflicting content-length");
+                        return;
+                    }
 
                     // RFC 9113 Section 8.1.1: a non-zero content-length with no DATA is malformed, unless
                     // the response has no content by definition (RFC 9110 Section 6.4.1).
@@ -852,6 +885,7 @@ namespace TurboHTTP.Transport.Http2
                     // A response that ends here closes the remote side before the handler sees it.
                     if (endStream)
                     {
+                        _remoteEndedStreams.Record(stream.StreamId);
                         bool closedBoth = stream.MarkRemoteClosed(out bool resetNoError);
                         if (closedBoth && RemoveActiveStream(stream.StreamId, stream) && resetNoError)
                             QueueStreamReset(stream.StreamId, Http2ErrorCode.NoError);
@@ -887,18 +921,119 @@ namespace TurboHTTP.Transport.Http2
                 : null;
         }
 
-        private static long? GetContentLength(HttpHeaders headers)
+        /// <summary>
+        /// Reads the response content-length (RFC 9110 Section 8.6). Every field line and every
+        /// comma-separated element must be 1*DIGIT (optional whitespace around commas) within the
+        /// range of <see cref="long"/>, and all of them equal; otherwise returns false (malformed,
+        /// RFC 9113 Section 8.1.1). A valid repeated value is collapsed to one field line.
+        /// <paramref name="contentLength"/> is null when the field is absent.
+        /// </summary>
+        internal static bool TryGetContentLength(HttpHeaders headers, out long? contentLength)
         {
-            var value = headers.Get("content-length");
-            if (string.IsNullOrEmpty(value))
-                return null;
+            contentLength = null;
+            var values = headers.GetValues("content-length");
+            if (values.Count == 0)
+                return true;
 
-            if (!long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out long parsed))
-                return null;
-            if (parsed < 0)
-                return null;
+            long length = -1;
+            bool repeated = values.Count > 1;
+            for (int v = 0; v < values.Count; v++)
+            {
+                string value = values[v] ?? string.Empty;
+                int i = 0;
+                while (true)
+                {
+                    while (i < value.Length && (value[i] == ' ' || value[i] == '\t'))
+                        i++;
 
-            return parsed;
+                    int start = i;
+                    long element = 0;
+                    while (i < value.Length && value[i] >= '0' && value[i] <= '9')
+                    {
+                        int digit = value[i] - '0';
+                        if (element > (long.MaxValue - digit) / 10)
+                            return false;
+                        element = element * 10 + digit;
+                        i++;
+                    }
+
+                    if (i == start || (length >= 0 && element != length))
+                        return false;
+                    length = element;
+
+                    while (i < value.Length && (value[i] == ' ' || value[i] == '\t'))
+                        i++;
+                    if (i == value.Length)
+                        break;
+                    if (value[i] != ',')
+                        return false;
+                    repeated = true;
+                    i++;
+                }
+            }
+
+            if (repeated)
+                headers.Set("content-length", length.ToString(CultureInfo.InvariantCulture));
+            contentLength = length;
+            return true;
+        }
+
+        /// <summary>
+        /// Bounded record of the client stream ids the peer closed with END_STREAM (RFC 9113 Section
+        /// 5.1, #696): one bit for each of the latest <see cref="Capacity"/> odd ids at or below the
+        /// highest recorded one. Older ids drop out and read as unknown. Owned by the read loop.
+        /// </summary>
+        internal sealed class RemoteEndedStreamWindow
+        {
+            internal const int Capacity = 1024;
+            private const int SlotMask = Capacity - 1;
+
+            private readonly ulong[] _bits = new ulong[Capacity / 64];
+
+            // Slot of an odd id is id >> 1; -1 = nothing recorded yet.
+            private int _highestSlot = -1;
+
+            public void Record(int streamId)
+            {
+                if (streamId <= 0 || (streamId & 1) == 0)
+                    return;
+
+                int slot = streamId >> 1;
+                if (slot > _highestSlot)
+                {
+                    // The window moves up: slots reused by the newly covered ids forget the ids that
+                    // dropped out.
+                    if (slot - _highestSlot >= Capacity)
+                    {
+                        Array.Clear(_bits, 0, _bits.Length);
+                    }
+                    else
+                    {
+                        for (int s = _highestSlot + 1; s < slot; s++)
+                            _bits[(s & SlotMask) >> 6] &= ~(1UL << (s & 63));
+                    }
+
+                    _highestSlot = slot;
+                }
+                else if (_highestSlot - slot >= Capacity)
+                {
+                    return;
+                }
+
+                _bits[(slot & SlotMask) >> 6] |= 1UL << (slot & 63);
+            }
+
+            public bool Contains(int streamId)
+            {
+                if (streamId <= 0 || (streamId & 1) == 0)
+                    return false;
+
+                int slot = streamId >> 1;
+                if (slot > _highestSlot || _highestSlot - slot >= Capacity)
+                    return false;
+
+                return (_bits[(slot & SlotMask) >> 6] & (1UL << (slot & 63))) != 0;
+            }
         }
 
         private void HandleSettingsFrame(Http2Frame frame)

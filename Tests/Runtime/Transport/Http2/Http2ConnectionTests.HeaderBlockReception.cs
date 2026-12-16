@@ -283,6 +283,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await task);
                 StringAssert.Contains("Malformed HTTP/2 response", ex.HttpError.Message);
                 Assert.IsFalse(ex.HttpError.Message.Contains(value), "the field value is never echoed");
+                Http2FailureAssert.IsProtocolError(ex, Http2ErrorCode.ProtocolError);
 
                 // #28: a malformed response is a stream error of type PROTOCOL_ERROR (RFC 9113 Section 8.1.1).
                 var reset = await serverCodec.ReadFrameAsync(16384, cts.Token);
