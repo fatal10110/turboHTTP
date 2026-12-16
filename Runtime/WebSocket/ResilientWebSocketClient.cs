@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -323,22 +324,50 @@ namespace TurboHTTP.WebSocket
         {
             ThrowIfDisposed();
 
+            // #1102: a code the Close frame cannot carry (1005, 1006, 1015, ...) fails before anything changes,
+            // so the connection stays attached and open.
+            if (!WebSocketConstants.ValidateCloseCode((int)code, allowReservedLocal: false))
+            {
+                throw new WebSocketException(
+                    WebSocketError.InvalidCloseCode,
+                    "Close code is not valid for wire transmission.");
+            }
+
             Interlocked.Exchange(ref _manualClose, 1);
             Interlocked.Exchange(ref _nextReconnectAttempt, 1);
             CancelReconnectLoop();
 
-            var client = Interlocked.Exchange(ref _client, null);
+            ExceptionDispatchInfo closeFailure = null;
+            var client = TakeClient();
             if (client != null)
             {
                 client.OnMetricsUpdated -= HandleChildMetricsUpdated;
                 client.OnConnectionQualityChanged -= HandleChildConnectionQualityChanged;
-                await client.CloseAsync(code, reason, ct).ConfigureAwait(false);
-                await client.DisposeAsync().ConfigureAwait(false);
+                try
+                {
+                    await client.CloseAsync(code, reason, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    // #1102: the child taken from _client is owned here. A close that failed (canceled, a reason
+                    // the frame cannot carry) aborts it, so no live connection, pump or keep-alive loop is left
+                    // without an owner and the pump below ends instead of blocking this or a later close.
+                    closeFailure = ExceptionDispatchInfo.Capture(ex);
+                    client.Abort();
+                }
+
+                await ReleaseChildAsync(client).ConfigureAwait(false);
             }
 
             await StopReceivePumpAsync().ConfigureAwait(false);
 
             CompleteAndDrainQueue(null);
+            if (closeFailure != null)
+            {
+                RaiseClosed(WebSocketCloseCode.AbnormalClosure, string.Empty);
+                closeFailure.Throw();
+            }
+
             RaiseClosed(code, reason ?? string.Empty);
         }
 
@@ -349,7 +378,7 @@ namespace TurboHTTP.WebSocket
             Interlocked.Exchange(ref _nextReconnectAttempt, 1);
             CancelReconnectLoop();
 
-            var client = Interlocked.Exchange(ref _client, null);
+            var client = TakeClient();
             if (client != null)
             {
                 client.OnMetricsUpdated -= HandleChildMetricsUpdated;
@@ -370,9 +399,9 @@ namespace TurboHTTP.WebSocket
 
             Interlocked.Exchange(ref _manualClose, 1);
             Interlocked.Exchange(ref _nextReconnectAttempt, 1);
-            _lifecycleCts?.Cancel();
+            CancelQuietly(ReadLifecycle());
 
-            var client = Interlocked.Exchange(ref _client, null);
+            var client = TakeClient();
             if (client != null)
             {
                 client.OnMetricsUpdated -= HandleChildMetricsUpdated;
@@ -383,9 +412,7 @@ namespace TurboHTTP.WebSocket
 
             CompleteAndDrainQueue(new ObjectDisposedException(nameof(ResilientWebSocketClient)));
             RaiseClosed(WebSocketCloseCode.AbnormalClosure, string.Empty);
-
-            _lifecycleCts?.Dispose();
-            _lifecycleCts = null;
+            DisposeLifecycle();
         }
 
         /// <inheritdoc />
@@ -396,9 +423,9 @@ namespace TurboHTTP.WebSocket
 
             Interlocked.Exchange(ref _manualClose, 1);
             Interlocked.Exchange(ref _nextReconnectAttempt, 1);
-            _lifecycleCts?.Cancel();
+            CancelQuietly(ReadLifecycle());
 
-            var client = Interlocked.Exchange(ref _client, null);
+            var client = TakeClient();
             if (client != null)
             {
                 client.OnMetricsUpdated -= HandleChildMetricsUpdated;
@@ -418,9 +445,7 @@ namespace TurboHTTP.WebSocket
 
             CompleteAndDrainQueue(new ObjectDisposedException(nameof(ResilientWebSocketClient)));
             RaiseClosed(WebSocketCloseCode.AbnormalClosure, string.Empty);
-
-            _lifecycleCts?.Dispose();
-            _lifecycleCts = null;
+            DisposeLifecycle();
         }
 
         private async Task ConnectReplacementClientAsync(
@@ -428,8 +453,24 @@ namespace TurboHTTP.WebSocket
             CancellationToken externalCt,
             bool stopPreviousReceivePump = true)
         {
-            var lifecycle = _lifecycleCts;
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(externalCt, lifecycle.Token);
+            // #1103: captured under the lock Dispose clears it under, so a dispose never leaves this method
+            // reading a null or disposed source. A session the caller already ended connects nothing.
+            CancellationToken lifecycleToken;
+            lock (_sync)
+            {
+                var lifecycle = _lifecycleCts;
+                if (lifecycle == null || IsClosedByCaller())
+                {
+                    if (initialConnect)
+                        throw CreateConnectEndedByCallerException();
+
+                    return;
+                }
+
+                lifecycleToken = lifecycle.Token;
+            }
+
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(externalCt, lifecycleToken);
 
             if (stopPreviousReceivePump)
                 await StopReceivePumpAsync().ConfigureAwait(false);
@@ -454,15 +495,30 @@ namespace TurboHTTP.WebSocket
                 throw;
             }
 
-            // A caller's close or dispose that landed while the replacement was connecting wins: the
-            // replacement is released instead of published (#1105).
-            if (!initialConnect && IsClosedByCaller())
+            // A caller's close or dispose that landed while the child was connecting wins, on the initial
+            // connect as on a reconnect: the child is released instead of published (#1103, #1105). CloseAsync,
+            // Abort and Dispose set their flag before TakeClient takes this lock, so either the flag is seen
+            // here or the closer takes the published child from _client itself.
+            IWebSocketClient previous = null;
+            bool published = false;
+            lock (_sync)
+            {
+                if (!IsClosedByCaller() && !lifecycleToken.IsCancellationRequested)
+                {
+                    previous = Interlocked.Exchange(ref _client, nextClient);
+                    published = true;
+                }
+            }
+
+            if (!published)
             {
                 await ReleaseChildAsync(nextClient).ConfigureAwait(false);
+                if (initialConnect)
+                    throw CreateConnectEndedByCallerException();
+
                 return;
             }
 
-            var previous = Interlocked.Exchange(ref _client, nextClient);
             if (previous != null)
             {
                 previous.OnMetricsUpdated -= HandleChildMetricsUpdated;
@@ -470,21 +526,22 @@ namespace TurboHTTP.WebSocket
                 await previous.DisposeAsync().ConfigureAwait(false);
             }
 
-            // CloseAsync, Abort and Dispose set their flag before they take _client, so a close that missed
-            // the check above either took the replacement from _client itself or is seen here.
-            if (!initialConnect && IsClosedByCaller())
-            {
-                if (ReferenceEquals(Interlocked.CompareExchange(ref _client, null, nextClient), nextClient))
-                    await ReleaseChildAsync(nextClient).ConfigureAwait(false);
-                return;
-            }
-
             _latestMetrics = nextClient.Metrics;
             _latestHealth = nextClient.Health;
             if (initialConnect)
                 Volatile.Write(ref _sessionOpened, 1);
 
-            _receivePumpTask = RunReceivePumpAsync(nextClient, lifecycle.Token);
+            _receivePumpTask = RunReceivePumpAsync(nextClient, lifecycleToken);
+
+            // A close that took the published child since raises OnClosed itself; OnConnected and OnReconnected
+            // are not raised after it (#1103).
+            if (IsClosedByCaller())
+            {
+                if (initialConnect)
+                    throw CreateConnectEndedByCallerException();
+
+                return;
+            }
 
             // #1116: a throwing handler does not turn the completed (re)connect into a failure.
             if (initialConnect)
@@ -756,10 +813,11 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <summary>
-        /// A 4xx rejection of the opening handshake, other than 408 Request Timeout and 429 Too Many
-        /// Requests, a 407 from the proxy (RFC 9110 section 15.5, #83), a rejected server certificate, an
-        /// invalid request and a cleartext policy refusal (#1139) repeat on every attempt: reconnecting
-        /// would only replay the failure. The rule lives beside <see cref="WebSocketException.IsRetryable"/>.
+        /// A 3xx answer to the opening handshake (redirects are not followed, RFC 6455 section 4.1, #1107), a
+        /// 4xx rejection other than 408 Request Timeout and 429 Too Many Requests, a 407 from the proxy
+        /// (RFC 9110 section 15.5, #83), a rejected server certificate, an invalid request and a cleartext
+        /// policy refusal (#1139) repeat on every attempt: reconnecting would only replay the failure. The
+        /// rule lives beside <see cref="WebSocketException.IsRetryable"/>.
         /// </summary>
         internal static bool IsPermanentConnectFailure(WebSocketException error)
         {
@@ -807,6 +865,45 @@ namespace TurboHTTP.WebSocket
 
             throw new InvalidOperationException(
                 "Client must be in Open state to send. Current state: " + State + ".");
+        }
+
+        /// <summary>
+        /// Takes the current child out of <c>_client</c>; the caller owns it. Under <c>_sync</c>, after the
+        /// caller set its close or dispose flag, so a connect publishing a child under the same lock either
+        /// sees the flag or hands the child to this caller (#1103).
+        /// </summary>
+        private IWebSocketClient TakeClient()
+        {
+            lock (_sync)
+                return Interlocked.Exchange(ref _client, null);
+        }
+
+        private CancellationTokenSource ReadLifecycle()
+        {
+            lock (_sync)
+                return _lifecycleCts;
+        }
+
+        /// <summary>Disposes and clears the lifecycle source under the lock the connect path captures it under (#1103).</summary>
+        private void DisposeLifecycle()
+        {
+            CancellationTokenSource lifecycle;
+            lock (_sync)
+            {
+                lifecycle = _lifecycleCts;
+                _lifecycleCts = null;
+            }
+
+            lifecycle?.Dispose();
+        }
+
+        /// <summary>
+        /// A connect that CloseAsync, Abort or Dispose ended: the same outcome as a dispose that cancels the
+        /// connect earlier through the lifecycle token (#1103).
+        /// </summary>
+        private static OperationCanceledException CreateConnectEndedByCallerException()
+        {
+            return new OperationCanceledException("The WebSocket connect was ended by CloseAsync, Abort or Dispose.");
         }
 
         private static void CancelQuietly(CancellationTokenSource cts)

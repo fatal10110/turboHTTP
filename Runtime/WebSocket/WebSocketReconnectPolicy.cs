@@ -20,7 +20,7 @@ namespace TurboHTTP.WebSocket
         /// <summary>Unlimited retries with the default backoff.</summary>
         public static readonly WebSocketReconnectPolicy Infinite = new WebSocketReconnectPolicy(maxRetries: -1);
 
-        /// <summary>Creates a policy. <paramref name="maxRetries"/> -1 retries forever and 0 disables reconnection; the delays default to 1 s and 30 s; <paramref name="reconnectOnCloseCode"/> decides which close codes reconnect (default: 1001, 1006 and 1011).</summary>
+        /// <summary>Creates a policy. <paramref name="maxRetries"/> -1 retries forever and 0 disables reconnection; the delays default to 1 s and 30 s; <paramref name="reconnectOnCloseCode"/> decides which close codes reconnect (default: 1001, 1006, 1011, 1012 and 1013).</summary>
         public WebSocketReconnectPolicy(
             int maxRetries = 5,
             TimeSpan? initialDelay = null,
@@ -133,11 +133,21 @@ namespace TurboHTTP.WebSocket
             return true;
         }
 
+        // RFC 6455 section 11.7 (IANA registry): 1012 Service Restart and 1013 Try Again Later. The enum names
+        // no member for them; a peer may send both (WebSocketConstants.ValidateCloseCode accepts 1012-1014).
+        private const WebSocketCloseCode ServiceRestart = (WebSocketCloseCode)1012;
+        private const WebSocketCloseCode TryAgainLater = (WebSocketCloseCode)1013;
+
+        // Conditions a later attempt can succeed after (#1158): the endpoint is going away or restarting, asks the
+        // client to try again later, failed internally, or the connection dropped. 1000, 1002, 1003 and 1007-1010
+        // repeat on every attempt and stay terminal.
         private static bool DefaultReconnectOnCloseCode(WebSocketCloseCode closeCode)
         {
             return closeCode == WebSocketCloseCode.GoingAway ||
                    closeCode == WebSocketCloseCode.AbnormalClosure ||
-                   closeCode == WebSocketCloseCode.InternalServerError;
+                   closeCode == WebSocketCloseCode.InternalServerError ||
+                   closeCode == ServiceRestart ||
+                   closeCode == TryAgainLater;
         }
     }
 }
