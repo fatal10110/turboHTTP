@@ -25,10 +25,10 @@ namespace TurboHTTP.Transport.Http1
         /// <summary>
         /// True once the last byte of the request message (the head for a bodiless request,
         /// otherwise the body) was handed to the stream without a write failure. From then on
-        /// the server may have received and processed the complete request. Only the one-shot
-        /// <c>SerializeAsync</c> path sets it; the Expect: 100-continue split path
-        /// (<c>SerializeHeadersAsync</c>/<c>SerializeBodyAsync</c>) does not, and relies on
-        /// <see cref="HasCommittedBodyBytes"/> to block a replay instead.
+        /// the server may have received and processed the complete request. The one-shot
+        /// <c>SerializeAsync</c> path sets it after its last write; the Expect: 100-continue split
+        /// path sets it once <c>SerializeBodyAsync</c> returned, so an empty chunked body (only
+        /// the terminator, no <see cref="HasCommittedBodyBytes"/>) also counts as sent (#665).
         /// </summary>
         internal bool HasWrittenCompleteMessage => Volatile.Read(ref _messageWritten) != 0;
 
@@ -320,29 +320,39 @@ namespace TurboHTTP.Transport.Http1
             headerWriter.Append(GetRequestTarget(request));
             headerWriter.Append(" HTTP/1.1\r\n");
 
-            // 2. Host header (required by HTTP/1.1; RFC 9112 Section 3.2): the A-label form of
-            // an IDN host and a single-bracketed IPv6 literal (#46).
-            if (!request.Headers.Contains("Host"))
-            {
-                var hostValue = HttpAuthority.FromUri(request.Uri);
-                ValidateHeader("Host", hostValue);
-                headerWriter.Append("Host: ");
-                headerWriter.Append(hostValue);
-                headerWriter.Append("\r\n");
-            }
+            // 2. Host header, exactly one and first (RFC 9112 Section 3.2; #628).
+            var hostValue = ResolveHostValue(request);
+            ValidateHeader("Host", hostValue);
+            headerWriter.Append("Host: ");
+            headerWriter.Append(hostValue);
+            headerWriter.Append("\r\n");
 
-            // 3. User headers — framing headers are transport-owned in 22a.
+            // 3. User headers — framing headers are transport-owned in 22a; Host was written above.
             foreach (var name in request.Headers.Names)
             {
                 if (IsFramingHeader(name) ||
+                    string.Equals(name, "Host", StringComparison.OrdinalIgnoreCase) ||
                     (hasRequestTrailers && string.Equals(name, "Trailer", StringComparison.OrdinalIgnoreCase)))
                 {
                     continue;
                 }
 
                 var values = request.Headers.GetValues(name);
-                foreach (var value in values)
+                foreach (var header in values)
                 {
+                    var value = header;
+
+                    // RFC 9110 Section 10.1.1: no 100-continue expectation on a request without
+                    // content (#629). Other expectations stay; a field line left empty is dropped.
+                    if (bodyWriteMode.Kind == RequestBodyWriteKind.None &&
+                        string.Equals(name, "Expect", StringComparison.OrdinalIgnoreCase) &&
+                        ExpectContinueHelper.HeaderValueContainsToken(value, "100-continue"))
+                    {
+                        value = RemoveExpectContinueMember(value);
+                        if (value.Length == 0)
+                            continue;
+                    }
+
                     ValidateHeader(name, value);
                     headerWriter.Append(name);
                     headerWriter.Append(": ");
@@ -576,12 +586,69 @@ namespace TurboHTTP.Transport.Http1
         private static void ValidateHeader(string name, string value) =>
             HttpFieldValidator.ValidateField(name, value);
 
-        private static string GetRequestTarget(UHttpRequest request)
+        /// <summary>
+        /// The one Host value of the request (RFC 9112 Section 3.2, #628). An absolute-form request
+        /// (forward proxy) carries the target URI's authority whatever the caller set, because the
+        /// two must agree (RFC 9112 Section 3.2.2). Otherwise a single caller value overrides the
+        /// URI authority (A-label IDN host, single-bracketed IPv6 literal, #46); more than one caller
+        /// value is a request HTTP/1.1 cannot send.
+        /// </summary>
+        private static string ResolveHostValue(UHttpRequest request)
         {
-            if (request.Metadata != null &&
+            if (request.Headers.Contains("Host") && !IsProxyAbsoluteForm(request))
+            {
+                var values = request.Headers.GetValues("Host");
+                if (values.Count > 1)
+                {
+                    // The caller's fault, InvalidRequest (#669): RFC 9112 Section 3.2 allows one Host.
+                    throw new Http11RequestException(
+                        "The request carries " + values.Count.ToString(CultureInfo.InvariantCulture) +
+                        " Host header values; HTTP/1.1 allows exactly one.");
+                }
+
+                if (values.Count == 1)
+                    return values[0];
+            }
+
+            return HttpAuthority.FromUri(request.Uri);
+        }
+
+        /// <summary>
+        /// The Expect field value without its 100-continue members (RFC 9110 Section 10.1.1, #629);
+        /// empty when no other expectation remains.
+        /// </summary>
+        private static string RemoveExpectContinueMember(string value)
+        {
+            var span = value.AsSpan();
+            string result = string.Empty;
+            while (true)
+            {
+                int comma = span.IndexOf(',');
+                var member = HttpFieldSyntax.TrimOws(comma >= 0 ? span.Slice(0, comma) : span);
+                if (member.Length > 0 &&
+                    !member.Equals("100-continue".AsSpan(), StringComparison.OrdinalIgnoreCase))
+                {
+                    result = result.Length == 0 ? member.ToString() : result + ", " + member.ToString();
+                }
+
+                if (comma < 0)
+                    return result;
+
+                span = span.Slice(comma + 1);
+            }
+        }
+
+        private static bool IsProxyAbsoluteForm(UHttpRequest request)
+        {
+            return request.Metadata != null &&
                 request.Metadata.TryGetValue(RequestMetadataKeys.ProxyAbsoluteForm, out var absoluteFormObj) &&
                 absoluteFormObj is bool useAbsoluteForm &&
-                useAbsoluteForm)
+                useAbsoluteForm;
+        }
+
+        private static string GetRequestTarget(UHttpRequest request)
+        {
+            if (IsProxyAbsoluteForm(request))
             {
                 // RFC 9112 Section 3.2.2: the absolute URI, with the same ASCII authority as Host.
                 var pathAndQuery = request.Uri.PathAndQuery;
