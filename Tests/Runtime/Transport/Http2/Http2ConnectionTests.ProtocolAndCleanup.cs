@@ -442,7 +442,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                 // RFC 9113 Section 8.1.1: a malformed response is a stream error of type PROTOCOL_ERROR.
                 var ex = AssertAsync.ThrowsAsync<UHttpException>(async () => await responseTask);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type, ex.ToString());
-                StringAssert.Contains("Invalid :status value: abc", ex.HttpError.Message);
+                StringAssert.Contains("Invalid :status value", ex.HttpError.Message);
+                StringAssert.DoesNotContain("abc", ex.HttpError.Message);
                 Http2FailureAssert.IsNotMarkedUnprocessed(ex);
                 var rst = await ReadMatchingFrameAsync(
                     serverCodec,
