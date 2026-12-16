@@ -60,9 +60,9 @@ namespace TurboHTTP.Tests.WebSocket
             {
                 using var peer = new InMemoryWebSocketPeer { ReplyToClose = false };
 
-                // Without the dispose budget the close would wait for this timeout, far past the guard.
+                // DisposeAsync's budget is CloseHandshakeTimeout (#1122); the silent peer never answers.
                 var options = WebSocketCloseSemanticsTests.CreateOptions();
-                options.CloseHandshakeTimeout = TimeSpan.FromSeconds(60);
+                options.CloseHandshakeTimeout = TimeSpan.FromSeconds(1);
 
                 var connection = new WebSocketConnection();
                 try
@@ -95,7 +95,7 @@ namespace TurboHTTP.Tests.WebSocket
             {
                 using var peer = new InMemoryWebSocketPeer { ReplyToClose = false };
                 var options = WebSocketCloseSemanticsTests.CreateOptions();
-                options.CloseHandshakeTimeout = TimeSpan.FromSeconds(60);
+                options.CloseHandshakeTimeout = TimeSpan.FromSeconds(1);
 
                 var connection = new WebSocketConnection();
                 try
