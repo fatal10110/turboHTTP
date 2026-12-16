@@ -42,14 +42,25 @@ namespace TurboHTTP.Testing
         public HashSet<string> JsonBodyFieldNames { get; }
         public string RedactedValue { get; set; } = DefaultRedactedValue;
 
+        /// <summary>
+        /// Whether a header whose name contains <c>auth</c>, <c>token</c>, <c>secret</c>, <c>session</c>,
+        /// <c>signature</c> or <c>password</c>, or ends in <c>-key</c> (case-insensitive), is redacted in addition to
+        /// <see cref="HeaderNames"/> (for example <c>X-Authorization</c>, <c>X-Access-Token</c>,
+        /// <c>PRIVATE-TOKEN</c>, <c>Ocp-Apim-Subscription-Key</c>). <c>true</c> when the constructor received no
+        /// header list (the defaults, shared with the Observability redaction policy); <c>false</c> for an
+        /// explicit list. Set it to <c>false</c> to record such headers unless they are in <see cref="HeaderNames"/>.
+        /// </summary>
+        public bool MatchSensitiveHeaderPatterns { get; set; }
+
         public RecordReplayRedactionPolicy(
             IEnumerable<string> headerNames = null,
             IEnumerable<string> queryParameterNames = null,
             IEnumerable<string> jsonBodyFieldNames = null)
         {
             HeaderNames = new HashSet<string>(
-                headerNames ?? DefaultSensitiveHeaders,
+                headerNames ?? SensitiveHeaders.DefaultNames,
                 StringComparer.OrdinalIgnoreCase);
+            MatchSensitiveHeaderPatterns = headerNames == null;
             QueryParameterNames = new HashSet<string>(
                 queryParameterNames ?? DefaultSensitiveQueryParameters,
                 StringComparer.OrdinalIgnoreCase);
@@ -65,7 +76,11 @@ namespace TurboHTTP.Testing
 
         public bool ShouldRedactHeader(string headerName)
         {
-            return !string.IsNullOrWhiteSpace(headerName) && HeaderNames.Contains(headerName);
+            if (string.IsNullOrWhiteSpace(headerName))
+                return false;
+
+            return HeaderNames.Contains(headerName)
+                   || (MatchSensitiveHeaderPatterns && SensitiveHeaders.MatchesPattern(headerName.Trim()));
         }
 
         public bool ShouldRedactQueryParameter(string queryKey)
@@ -127,23 +142,6 @@ namespace TurboHTTP.Testing
 
             return builder.ToString();
         }
-
-        private static readonly string[] DefaultSensitiveHeaders =
-        {
-            "Authorization",
-            "Proxy-Authorization",
-            "Cookie",
-            "Set-Cookie",
-            "WWW-Authenticate",
-            "X-Api-Key",
-            "Api-Key",
-            "X-Auth-Token",
-            "X-Amz-Security-Token",
-            "X-Goog-Api-Key",
-            "X-CSRF-Token",
-            "X-XSRF-Token",
-            "Proxy-Authenticate"
-        };
 
         private static readonly string[] DefaultSensitiveQueryParameters =
         {
