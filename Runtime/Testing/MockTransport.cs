@@ -149,7 +149,11 @@ namespace TurboHTTP.Testing
         /// <exception cref="ArgumentOutOfRangeException">The value is not positive.</exception>
         public int CaptureCapacity
         {
-            get => Volatile.Read(ref _captureCapacity);
+            get
+            {
+                lock (_captureLock)
+                    return _captureCapacity;
+            }
             set
             {
                 if (value <= 0)
@@ -157,7 +161,7 @@ namespace TurboHTTP.Testing
 
                 lock (_captureLock)
                 {
-                    Volatile.Write(ref _captureCapacity, value);
+                    _captureCapacity = value;
                     TrimCapturedRequests(value);
                 }
             }
@@ -472,7 +476,7 @@ namespace TurboHTTP.Testing
             lock (_captureLock)
             {
                 _capturedRequests.Enqueue(snapshot);
-                TrimCapturedRequests(Volatile.Read(ref _captureCapacity));
+                TrimCapturedRequests(_captureCapacity);
             }
         }
 
