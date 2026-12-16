@@ -179,7 +179,17 @@ namespace TurboHTTP.Tests.Core
                     {
                         client = await _listener.AcceptTcpClientAsync();
                     }
-                    catch (Exception)
+                    catch (ObjectDisposedException)
+                    {
+                        // The listener stopped (Dispose).
+                        return;
+                    }
+                    catch (SocketException)
+                    {
+                        // The listener stopped (Dispose).
+                        return;
+                    }
+                    catch (InvalidOperationException)
                     {
                         // The listener stopped (Dispose).
                         return;
@@ -211,7 +221,10 @@ namespace TurboHTTP.Tests.Core
                     await stream.WriteAsync(bytes, 0, bytes.Length, _cts.Token);
                     await stream.FlushAsync(_cts.Token);
                 }
-                catch (Exception)
+                catch (Exception ex) when (ex is System.IO.IOException ||
+                                           ex is ObjectDisposedException ||
+                                           ex is OperationCanceledException ||
+                                           ex is SocketException)
                 {
                     // The client closed the connection or the server is shutting down.
                 }
@@ -220,13 +233,11 @@ namespace TurboHTTP.Tests.Core
             public void Dispose()
             {
                 _cts.Cancel();
-                try { _listener.Stop(); } catch { /* already stopped */ }
+                _listener.Stop();
                 lock (_lock)
                 {
                     foreach (var client in _clients)
-                    {
-                        try { client.Dispose(); } catch { /* best effort */ }
-                    }
+                        client.Dispose();
 
                     _clients.Clear();
                 }

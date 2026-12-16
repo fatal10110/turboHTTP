@@ -61,15 +61,8 @@ namespace TurboHTTP.Tests.Transport.Http2
         [Test]
         public void StreamingIdleTimeout_DefaultOff_ConnectionReportsZero()
         {
-            var conn = new Http2Connection(System.IO.Stream.Null, "idle.local", 443, new Http2Options(), new StreamingOptions());
-            try
-            {
-                Assert.AreEqual(0, conn.StreamingResponseIdleTimeoutMs);
-            }
-            finally
-            {
-                conn.Dispose();
-            }
+            using var conn = new Http2Connection(System.IO.Stream.Null, "idle.local", 443, new Http2Options(), new StreamingOptions());
+            Assert.AreEqual(0, conn.StreamingResponseIdleTimeoutMs);
         }
 
         [Test]
