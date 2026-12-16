@@ -32,6 +32,13 @@ namespace TurboHTTP.WebSocket
         private int _manualClose;
         private int _reconnectLoopActive;
         private int _closedEventRaised;
+
+        // Guarded by _sync: 1 while an OnConnected/OnReconnected handler runs; a RaiseClosed in that window stores
+        // its close here and the connect path raises OnClosed after the handler returned (#1103).
+        private int _connectEventInFlight;
+        private bool _hasDeferredClose;
+        private WebSocketCloseCode _deferredCloseCode;
+        private string _deferredCloseReason;
         private int _nextReconnectAttempt = 1;
 
         // 1 while a ConnectAsync owns the session reset and initial connect, guarded by _sync (#1100).
@@ -534,20 +541,59 @@ namespace TurboHTTP.WebSocket
             _receivePumpTask = RunReceivePumpAsync(nextClient, lifecycleToken);
 
             // A close that took the published child since raises OnClosed itself; OnConnected and OnReconnected
-            // are not raised after it (#1103).
-            if (IsClosedByCaller())
+            // are not raised after OnClosed (#1103). The check and the in-flight mark are one step under _sync, and
+            // a RaiseClosed that runs while the handler does defers OnClosed until the handler returned, so a close
+            // on another thread can never put OnClosed before a connect event that is still to come.
+            bool closedByCaller;
+            bool raiseConnectEvent;
+            lock (_sync)
             {
-                if (initialConnect)
+                closedByCaller = IsClosedByCaller();
+                raiseConnectEvent = !closedByCaller && Volatile.Read(ref _closedEventRaised) == 0;
+                if (raiseConnectEvent)
+                    _connectEventInFlight = 1;
+            }
+
+            if (!raiseConnectEvent)
+            {
+                if (closedByCaller && initialConnect)
                     throw CreateConnectEndedByCallerException();
 
                 return;
             }
 
-            // #1116: a throwing handler does not turn the completed (re)connect into a failure.
-            if (initialConnect)
-                WebSocketCallbacks.Invoke(OnConnected, "[TurboHTTP] A WebSocket OnConnected handler threw.");
-            else
-                WebSocketCallbacks.Invoke(OnReconnected, "[TurboHTTP] A WebSocket OnReconnected handler threw.");
+            try
+            {
+                // #1116: a throwing handler does not turn the completed (re)connect into a failure.
+                if (initialConnect)
+                    WebSocketCallbacks.Invoke(OnConnected, "[TurboHTTP] A WebSocket OnConnected handler threw.");
+                else
+                    WebSocketCallbacks.Invoke(OnReconnected, "[TurboHTTP] A WebSocket OnReconnected handler threw.");
+            }
+            finally
+            {
+                EndConnectEvent();
+            }
+        }
+
+        // Clears the in-flight connect event and raises the OnClosed a close deferred while it ran (#1103).
+        private void EndConnectEvent()
+        {
+            bool raiseDeferred;
+            WebSocketCloseCode code;
+            string reason;
+            lock (_sync)
+            {
+                _connectEventInFlight = 0;
+                raiseDeferred = _hasDeferredClose;
+                code = _deferredCloseCode;
+                reason = _deferredCloseReason;
+                _hasDeferredClose = false;
+                _deferredCloseReason = null;
+            }
+
+            if (raiseDeferred)
+                InvokeClosed(code, reason);
         }
 
         private async Task RunReceivePumpAsync(IWebSocketClient client, CancellationToken ct)
@@ -1020,6 +1066,24 @@ namespace TurboHTTP.WebSocket
             Volatile.Write(
                 ref _lastDisconnect,
                 new WebSocketException(WebSocketError.ConnectionClosed, "WebSocket connection is closed.", null, code, reason));
+
+            // An OnConnected/OnReconnected handler is running: its connect path raises OnClosed when it returns (#1103).
+            lock (_sync)
+            {
+                if (_connectEventInFlight != 0)
+                {
+                    _hasDeferredClose = true;
+                    _deferredCloseCode = code;
+                    _deferredCloseReason = reason;
+                    return;
+                }
+            }
+
+            InvokeClosed(code, reason);
+        }
+
+        private void InvokeClosed(WebSocketCloseCode code, string reason)
+        {
             WebSocketCallbacks.Invoke(OnClosed, code, reason ?? string.Empty, "[TurboHTTP] A WebSocket OnClosed handler threw.");
         }
 

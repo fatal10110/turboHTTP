@@ -136,6 +136,73 @@ namespace TurboHTTP.Tests.WebSocket
             });
         }
 
+        [TestCase(false)]
+        [TestCase(true)]
+        public void AbortWhileConnectHandlerRuns_OnClosedFollowsTheHandler(bool reconnect)
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var transport = new RaceTransport();
+                await using var client = new ResilientWebSocketClient(transport);
+                using var release = new ManualResetEventSlim(false);
+                var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var closed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var events = new ConcurrentQueue<string>();
+                client.OnClosed += (_, __) =>
+                {
+                    events.Enqueue("closed");
+                    closed.TrySetResult(true);
+                };
+
+                // The handler blocks its connect path until the test releases it: Abort runs entirely while it does.
+                void BlockingHandler(string name)
+                {
+                    events.Enqueue(name);
+                    entered.TrySetResult(true);
+                    release.Wait(Guard);
+                }
+
+                try
+                {
+                    Task connected;
+                    if (reconnect)
+                    {
+                        client.OnReconnected += () => BlockingHandler("reconnected");
+                        await client.ConnectAsync(TestUri, CreateOptions(maxRetries: 3), CancellationToken.None)
+                            .ConfigureAwait(false);
+                        await transport.Peer(0).SendFrameAsync(WebSocketOpcode.Close, GoingAwayPayload, fin: true)
+                            .ConfigureAwait(false);
+                        connected = Task.CompletedTask;
+                    }
+                    else
+                    {
+                        client.OnConnected += () => BlockingHandler("connected");
+                        connected = Task.Run(() =>
+                            client.ConnectAsync(TestUri, CreateOptions(maxRetries: 3), CancellationToken.None));
+                    }
+
+                    await WebSocketReceiveBackpressureTests.WaitWithTimeout(entered.Task, Guard,
+                        "The connect event handler never ran.").ConfigureAwait(false);
+                    client.Abort();
+
+                    var name = reconnect ? "reconnected" : "connected";
+                    CollectionAssert.AreEqual(new[] { name }, events.ToArray(),
+                        "OnClosed ran while the connect event handler was still running.");
+
+                    release.Set();
+                    await WebSocketReceiveBackpressureTests.WaitWithTimeout(connected, Guard,
+                        "ConnectAsync did not complete after the handler returned.").ConfigureAwait(false);
+                    await WebSocketReceiveBackpressureTests.WaitWithTimeout(closed.Task, Guard,
+                        "OnClosed was not raised after the handler returned.").ConfigureAwait(false);
+                    CollectionAssert.AreEqual(new[] { name, "closed" }, events.ToArray());
+                }
+                finally
+                {
+                    release.Set();
+                }
+            });
+        }
+
         [Test]
         public void DisposeAfterChildsFinalCancellationCheck_ChildIsReleased_AndNotPublished()
         {
