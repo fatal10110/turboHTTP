@@ -32,7 +32,7 @@ namespace TurboHTTP.Auth
             _refreshTemplate = refreshTemplate;
         }
 
-        /// <summary>Returns the access token, refreshing it first when it is expired and a refresh template is set. Returns <c>null</c> when no token is stored, or when the stored token has expired and cannot be refreshed, so an expired access token is never sent (see <see cref="OAuthClient.GetValidTokenAsync"/>). Thread-safe.</summary>
+        /// <summary>Returns the access token, refreshing it first when it is expired and a refresh template is set. Returns <c>null</c> when no token is stored, or when the stored token has expired and cannot be refreshed, so a stored expired access token is never sent (see <see cref="OAuthClient.GetValidTokenAsync"/>). Thread-safe.</summary>
         public async Task<string> GetTokenAsync(CancellationToken cancellationToken = default)
         {
             var token = await _oauthClient.GetValidTokenAsync(_tokenStoreKey, CopyTemplate(), cancellationToken)

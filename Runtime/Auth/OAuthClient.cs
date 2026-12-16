@@ -327,7 +327,7 @@ namespace TurboHTTP.Auth
         }
 
         /// <summary>Returns the stored token for <paramref name="key"/>, refreshing it first when it is expired (or within the refresh skew of expiring) and a refresh token and <paramref name="refreshRequest"/> are available. Concurrent callers for one key share a single refresh. Thread-safe.</summary>
-        /// <returns>The token, or <c>null</c> when nothing is stored under the key, or when the stored token has expired and cannot be refreshed (<paramref name="refreshRequest"/> is <c>null</c> or the token has no refresh token). Without a refresh, a token within the refresh skew of expiring but not yet expired is returned as stored. An expired token is never returned. The <paramref name="refreshRequest"/> object is not modified.</returns>
+        /// <returns>The token, or <c>null</c> when nothing is stored under the key, or when the stored token has expired and cannot be refreshed (<paramref name="refreshRequest"/> is <c>null</c> or the token has no refresh token). Without a refresh, a token within the refresh skew of expiring but not yet expired is returned as stored. A stored token that has expired is never returned without a refresh. The <paramref name="refreshRequest"/> object is not modified.</returns>
         /// <exception cref="ArgumentException"><paramref name="key"/> is blank, or <paramref name="refreshRequest"/> has no config.</exception>
         /// <exception cref="InvalidOperationException">The refresh was rejected; reauthorization is required.</exception>
         /// <exception cref="ObjectDisposedException">The client is disposed.</exception>
