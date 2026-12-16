@@ -171,8 +171,10 @@ namespace TurboHTTP.Middleware
         /// suffix, for example backed by the full Public Suffix List. It is consulted in addition to
         /// the built-in list: a <c>Domain</c> attribute naming a public suffix is rejected unless it
         /// equals the request host, in which case the cookie becomes host-only (RFC 6265 section 5.3
-        /// step 5). Called under the jar's write lock; it must be fast, thread-safe and must not call
-        /// back into the jar.
+        /// step 5). It also drives the per-domain limit grouping (see
+        /// <paramref name="maxCookiesPerDomain"/>): it is called for each tail of every stored cookie
+        /// domain, host-only cookies included, once per distinct domain per response. Called under
+        /// the jar's write lock; it must be fast, thread-safe and must not call back into the jar.
         /// </param>
         public CookieJar(int maxCookiesPerDomain = 50, int maxTotalCookies = 3000, Func<string, bool> isPublicSuffix = null)
         {
