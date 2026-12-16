@@ -61,7 +61,9 @@ namespace TurboHTTP.Tests.WebSocket
         {
             var ex = Assert.Throws<ArgumentException>(() => Build("X-Custom", value));
             Assert.That(ex.ParamName, Is.EqualTo("value"));
-            Assert.That(ex.Message, Does.Not.Contain(value));
+            // Ordinal: a culture-sensitive Contains ignores control characters under ICU, so
+            // "a\u0001b" would match the "ab" in "above" in the message.
+            Assert.That(ex.Message.IndexOf(value, StringComparison.Ordinal), Is.EqualTo(-1));
         }
 
         [TestCase("Content-Length")]
@@ -95,10 +97,10 @@ namespace TurboHTTP.Tests.WebSocket
                 });
 
             string text = Encoding.ASCII.GetString(request.RequestBytes);
-            StringAssert.Contains("\r\nX-Trace!#$%&'*+-.^_`|~1: a\tb c\r\n", text);
-            StringAssert.Contains("\r\nX-Empty: \r\n", text);
-            StringAssert.Contains("\r\nX-Blank: \r\n", text);
-            StringAssert.EndsWith("\r\n\r\n", text);
+            Assert.That(text.IndexOf("\r\nX-Trace!#$%&'*+-.^_`|~1: a\tb c\r\n", StringComparison.Ordinal), Is.GreaterThanOrEqualTo(0));
+            Assert.That(text.IndexOf("\r\nX-Empty: \r\n", StringComparison.Ordinal), Is.GreaterThanOrEqualTo(0));
+            Assert.That(text.IndexOf("\r\nX-Blank: \r\n", StringComparison.Ordinal), Is.GreaterThanOrEqualTo(0));
+            Assert.That(text.EndsWith("\r\n\r\n", StringComparison.Ordinal), Is.True);
         }
     }
 }
