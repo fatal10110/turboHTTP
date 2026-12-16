@@ -278,7 +278,8 @@ namespace TurboHTTP.Core.Internal
             statusCodeSpan = HttpFieldSyntax.TrimOws(statusCodeSpan);
             if (!TryParseStatusCode(statusCodeSpan, out statusCode))
             {
-                error = $"Invalid HTTP status code: {statusCodeSpan.ToString()}";
+                // Fixed text: the code is peer bytes and may hold control characters (#650).
+                error = "Invalid HTTP status code";
                 return false;
             }
 
