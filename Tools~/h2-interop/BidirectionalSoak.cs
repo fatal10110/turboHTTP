@@ -161,8 +161,9 @@ namespace TurboHTTP.Tools.H2Interop
                     // A refused or failed connect must not spin until the deadline.
                     await Task.Delay(1000, CancellationToken.None).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException)
+                catch (Exception) when (hardStop.IsCancellationRequested)
                 {
+                    // Past the hard stop: hung requests are counted by the caller; keep the summary reachable.
                 }
                 finally
                 {
@@ -378,13 +379,16 @@ namespace TurboHTTP.Tools.H2Interop
             {
                 string text = Describe(ex);
                 // Http2Connection.Lifecycle: FailConnectionIfSendStalled ("send stalled") and CreateStallTimeoutError
-                // ("response body stalled"); Http2Connection.Send QueueControlFrame and GOAWAY from the server name
-                // the RFC 9113 Section 7 code.
+                // ("response body stalled"). The client's own bounds (QueueControlFrame, the CONTINUATION limits)
+                // throw Http2ProtocolException(EnhanceYourCalm) with a message that does not name the code, so the
+                // exception chain is checked by type; a GOAWAY from the server names it in the text
+                // ("error=EnhanceYourCalm").
                 if (text.IndexOf("send stalled", StringComparison.OrdinalIgnoreCase) >= 0)
                     Interlocked.Increment(ref _sendStalls);
                 else if (text.IndexOf("body stalled", StringComparison.OrdinalIgnoreCase) >= 0)
                     Interlocked.Increment(ref _bodyStalls);
-                else if (text.Replace("_", "").IndexOf("EnhanceYourCalm", StringComparison.OrdinalIgnoreCase) >= 0)
+                else if (IsEnhanceYourCalm(ex) ||
+                    text.Replace("_", "").IndexOf("EnhanceYourCalm", StringComparison.OrdinalIgnoreCase) >= 0)
                     Interlocked.Increment(ref _calm);
                 else
                     Interlocked.Increment(ref _other);
@@ -414,6 +418,17 @@ namespace TurboHTTP.Tools.H2Interop
                     _messages.TryGetValue(message, out int count);
                     _messages[message] = count + 1;
                 }
+            }
+
+            private static bool IsEnhanceYourCalm(Exception ex)
+            {
+                for (var link = ex; link != null; link = link.InnerException)
+                {
+                    if (link is Http2ProtocolException protocol && protocol.ErrorCode == Http2ErrorCode.EnhanceYourCalm)
+                        return true;
+                }
+
+                return false;
             }
 
             private static string Describe(Exception ex)

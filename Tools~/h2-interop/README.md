@@ -136,7 +136,8 @@ HTTP/2 control-frame queue, #686 / #1344).
 - **Result**: progress every 30 s (`NO PROGRESS` marks an interval with no completed request). At the end: the
   effective buffers, completed requests, MiB each way, throughput, p50/p99/max request latency, and one counter for
   each failure kind. The kinds are send stall (`HTTP/2 connection send stalled`, #197), response-body stall
-  (`HTTP/2 response body stalled`), ENHANCE_YOUR_CALM (the client's queue bound, or a GOAWAY from the server),
+  (`HTTP/2 response body stalled`), ENHANCE_YOUR_CALM (an `Http2ProtocolException` with that code anywhere in the
+  exception chain, such as the client's control-frame queue or CONTINUATION bounds, or a server GOAWAY naming it),
   body mismatch, hung, and other. The ten most frequent messages are listed. `PASS` needs at least one completed
   request and zero failures.
 
