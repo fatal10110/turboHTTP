@@ -66,10 +66,22 @@ namespace TurboHTTP.Unity
                     "Path traversal is not allowed.",
                     parameterName);
             }
+
+            // The target must name a file: a trailing separator or a path made only of "."
+            // segments resolves to a directory (the selected root itself for "." or "./"), and the
+            // atomic writers stage their temp file next to the target, i.e. outside the root (#991).
+            if (EndsWithDirectorySeparator(relativePath) || NamesNoFile(relativePath))
+            {
+                throw new ArgumentException(
+                    "Path must name a file inside the selected Unity data directory.",
+                    parameterName);
+            }
         }
 
         /// <summary>
         /// Resolves <paramref name="relativePath"/> under <paramref name="rootPath"/> and blocks traversal.
+        /// The result is a file path strictly inside the root: a target equal to the root itself or
+        /// ending in a directory separator throws <see cref="ArgumentException"/>.
         /// </summary>
         public static string ResolvePathWithinRoot(
             string rootPath,
@@ -93,6 +105,14 @@ namespace TurboHTTP.Unity
             {
                 throw new ArgumentException(
                     "Path escapes the selected root directory.",
+                    parameterName);
+            }
+
+            if (!IsStrictlyWithinRoot(canonicalRoot, canonicalTarget) ||
+                EndsWithDirectorySeparator(canonicalTarget))
+            {
+                throw new ArgumentException(
+                    "Path must name a file inside the selected root directory, not the root itself.",
                     parameterName);
             }
 
@@ -126,6 +146,9 @@ namespace TurboHTTP.Unity
 
         /// <summary>
         /// Writes to a temporary sibling path and then promotes to final path.
+        /// <paramref name="finalPath"/> must name a file: a path ending in a directory separator or
+        /// naming an existing directory throws <see cref="ArgumentException"/> before anything is
+        /// written, since the temp sibling would otherwise be staged in that directory's parent.
         /// </summary>
         public static async Task WriteAtomicAsync(
             string finalPath,
@@ -135,6 +158,7 @@ namespace TurboHTTP.Unity
         {
             if (string.IsNullOrWhiteSpace(finalPath))
                 throw new ArgumentException("Path cannot be null or empty.", nameof(finalPath));
+            EnsureFileTarget(finalPath);
 
             options ??= new UnityAtomicWriteOptions();
             EnsureDirectoryForFile(finalPath);
@@ -170,6 +194,7 @@ namespace TurboHTTP.Unity
         /// <paramref name="maxValidatorPayloadBytes"/> (0 = unlimited).
         /// </summary>
         internal static async Task WriteAtomicFromStreamAsync(
+            string rootPath,
             string finalPath,
             Stream source,
             UnityAtomicWriteOptions options,
@@ -181,9 +206,14 @@ namespace TurboHTTP.Unity
             if (source == null) throw new ArgumentNullException(nameof(source));
 
             options ??= new UnityAtomicWriteOptions();
-            EnsureDirectoryForFile(finalPath);
 
+            // Assert containment before any directory is created or byte is written (#991): the
+            // destination and the temp sibling (and so the safe-copy staging sibling, which shares
+            // the temp's directory) must lie strictly inside the root.
+            EnsureFileTarget(finalPath);
             var tempPath = CreateTempSiblingPath(finalPath);
+            EnsureStagingWithinRoot(rootPath, finalPath, tempPath);
+            EnsureDirectoryForFile(finalPath);
             var promoted = false;
             var expectedSha256 = options.ExpectedSha256Hex;
             var verifySha256 = !string.IsNullOrWhiteSpace(expectedSha256);
@@ -441,6 +471,66 @@ namespace TurboHTTP.Unity
             var fileName = Path.GetFileName(path);
             var tempName = fileName + ".tmp-" + Guid.NewGuid().ToString("N");
             return Path.Combine(directory ?? string.Empty, tempName);
+        }
+
+        private static void EnsureStagingWithinRoot(string rootPath, string finalPath, string tempPath)
+        {
+            if (string.IsNullOrWhiteSpace(rootPath))
+                throw new ArgumentException("Root path cannot be null or empty.", nameof(rootPath));
+
+            var canonicalRoot = Path.GetFullPath(rootPath);
+            if (!IsStrictlyWithinRoot(canonicalRoot, Path.GetFullPath(finalPath)) ||
+                !IsStrictlyWithinRoot(canonicalRoot, Path.GetFullPath(tempPath)))
+            {
+                throw new ArgumentException(
+                    "Destination and temporary paths must lie inside the selected root directory.",
+                    nameof(finalPath));
+            }
+        }
+
+        private static void EnsureFileTarget(string finalPath)
+        {
+            if (EndsWithDirectorySeparator(finalPath) || Directory.Exists(finalPath))
+            {
+                throw new ArgumentException(
+                    "Destination path must name a file, not a directory.",
+                    nameof(finalPath));
+            }
+        }
+
+        private static bool IsStrictlyWithinRoot(string canonicalRoot, string canonicalTarget)
+        {
+            if (!IsPathWithinRoot(canonicalRoot, canonicalTarget))
+                return false;
+
+            var relative = Path.GetRelativePath(canonicalRoot, canonicalTarget);
+            return !string.IsNullOrEmpty(relative) &&
+                   !string.Equals(relative, ".", StringComparison.Ordinal);
+        }
+
+        // Both separators on every platform: a trailing '\\' never names a portable file.
+        private static bool EndsWithDirectorySeparator(string path)
+        {
+            if (string.IsNullOrEmpty(path))
+                return false;
+
+            var last = path[path.Length - 1];
+            return last == '/' || last == '\\' ||
+                   last == Path.DirectorySeparatorChar ||
+                   last == Path.AltDirectorySeparatorChar;
+        }
+
+        private static bool NamesNoFile(string path)
+        {
+            var segments = path.Split('/', '\\');
+            for (var i = 0; i < segments.Length; i++)
+            {
+                var segment = segments[i];
+                if (segment.Length != 0 && !string.Equals(segment, ".", StringComparison.Ordinal))
+                    return false;
+            }
+
+            return true;
         }
 
         private static bool ContainsTraversalSegment(string path)
