@@ -30,6 +30,7 @@ namespace TurboHTTP.Cache
         private async ValueTask CompleteNotModifiedRevalidationAsync(
             IHttpHandler handler,
             UHttpRequest request,
+            UHttpRequest effectiveRequest,
             RequestContext context,
             HttpHeaders notModifiedHeaders,
             IResponseBodySource body,
@@ -47,9 +48,12 @@ namespace TurboHTTP.Cache
 
             context.RecordEvent("CacheRevalidateNotModified");
 
-            // RFC 9111 section 4.3.4: freshen the stored response with the 304's header fields.
+            // RFC 9111 section 4.3.4: freshen the stored response with the 304's header fields. The storage rules
+            // (no-store, private, Authorization) run on the merged fields and the conditional request as it was
+            // sent (#487, #495); when they refuse, the stored body answers this request and the entry is removed.
             var merged = MergeNotModifiedEntry(
                 request,
+                effectiveRequest?.Headers ?? request.Headers,
                 lookup.Entry,
                 notModifiedHeaders ?? HttpHeaders.Empty,
                 baseKey,
@@ -102,6 +106,20 @@ namespace TurboHTTP.Cache
             DateTime requestTimeUtc,
             CancellationToken cancellationToken)
         {
+            if (!ValidationResponseReplacesStoredEntry(statusCode))
+            {
+                // RFC 9111 section 4.3.3 (and RFC 5861 section 3 for background revalidation): an answer that says
+                // nothing about the stored representation (5xx, 429, 408 and any other status outside 2xx/404/410)
+                // is forwarded as is; the stored entry is neither removed nor replaced (#461).
+                context.RecordEvent("CacheRevalidateKept", new Dictionary<string, object>
+                {
+                    { "status", statusCode }
+                });
+                handler.OnRequestStart(request, context);
+                await handler.OnResponseStartAsync(statusCode, headers, body, context).ConfigureAwait(false);
+                return;
+            }
+
             context.RecordEvent("CacheRevalidateModified");
 
             try
@@ -133,6 +151,39 @@ namespace TurboHTTP.Cache
             if (effectiveTargetChanged)
                 storingHandler.MarkTargetChanged();
             await storingHandler.OnResponseStartAsync(statusCode, headers, body, context).ConfigureAwait(false);
+        }
+
+        // RFC 9111 section 4.3.3: a full successful response replaces the stored one and 404/410 say the representation
+        // is gone. Any other answer (5xx, 429, 408, 3xx, 401, 403, ...) leaves the stored entry in place (#461).
+        internal static bool ValidationResponseReplacesStoredEntry(int statusCode)
+        {
+            return (statusCode >= 200 && statusCode < 300) || statusCode == 404 || statusCode == 410;
+        }
+
+        // RFC 9111 section 4.3.4: a 304 updates the stored response its validator selects. Without an ETag it selects
+        // the entry as before; with one, only an entry whose ETag is equal under weak comparison (RFC 9110
+        // section 8.8.3.2) is selected (#485).
+        internal static bool NotModifiedSelectsStoredEntry(HttpHeaders notModifiedHeaders, string storedETag)
+        {
+            var eTag = notModifiedHeaders?.Get("ETag");
+            if (string.IsNullOrWhiteSpace(eTag))
+                return true;
+
+            return !string.IsNullOrWhiteSpace(storedETag) && WeakETagEquals(eTag, storedETag);
+        }
+
+        // RFC 9110 section 8.8.3.2: weak comparison matches the opaque-tags character by character, either tag may be weak.
+        internal static bool WeakETagEquals(string left, string right)
+        {
+            if (left == null || right == null)
+                return false;
+
+            return StripWeakPrefix(left.AsSpan().Trim()).SequenceEqual(StripWeakPrefix(right.AsSpan().Trim()));
+        }
+
+        private static ReadOnlySpan<char> StripWeakPrefix(ReadOnlySpan<char> eTag)
+        {
+            return eTag.Length >= 2 && eTag[0] == 'W' && eTag[1] == '/' ? eTag.Slice(2) : eTag;
         }
 
         /// <summary>
@@ -205,8 +256,10 @@ namespace TurboHTTP.Cache
 
         /// <summary>
         /// Receives the conditional (validation) response. 304: the empty body is released and the merged
-        /// stored entry is served. Any other status: the stored entry is removed and the response streams to
-        /// the caller through <see cref="CacheStoringHandler"/>, which tees it into the store when storable.
+        /// stored entry is served; a 304 whose ETag does not select the stored entry is not delivered and marks the
+        /// request for an unconditional refetch (<see cref="RefetchRequired"/>, #485). 2xx/404/410: the stored entry
+        /// is removed and the response streams to the caller through <see cref="CacheStoringHandler"/>, which tees
+        /// it into the store when storable. Any other status is forwarded and the stored entry is kept (#461).
         /// The caller's OnRequestStart is deferred to that point because a 304 synthesizes its own lifecycle.
         /// Callbacks for one dispatch are sequential; the flags only order OnResponseError against them.
         /// </summary>
@@ -228,6 +281,12 @@ namespace TurboHTTP.Cache
             // OnResponseStartAsync of the same dispatch.
             private UHttpRequest _effectiveRequest;
             private int _effectiveTargetChanged;
+            // Set by OnResponseStartAsync when a 304 does not select the stored entry; read by RevalidateAsync after
+            // the dispatch completed.
+            private int _refetchRequired;
+            // Set by OnResponseError: the caller's lifecycle has ended (e.g. the mismatched 304's body disposal failed
+            // and the safety wrapper reported it), so no refetch may start another one.
+            private int _callerErrored;
 
             internal RevalidationHandler(
                 CacheInterceptor owner,
@@ -258,13 +317,31 @@ namespace TurboHTTP.Cache
                 Volatile.Write(ref _transportRequestStarted, 1);
             }
 
+            /// <summary>
+            /// True when the validation answer was a 304 for another representation and the caller's lifecycle is still
+            /// unstarted and unended, so RevalidateAsync may refetch with the same handler.
+            /// </summary>
+            internal bool RefetchRequired =>
+                Volatile.Read(ref _refetchRequired) != 0 &&
+                Volatile.Read(ref _innerRequestStarted) == 0 &&
+                Volatile.Read(ref _callerErrored) == 0;
+
             public ValueTask OnResponseStartAsync(
                 int statusCode,
                 HttpHeaders headers,
                 IResponseBodySource body,
                 RequestContext context)
             {
-                // Both branches start the caller's lifecycle with the original (unconditional) request.
+                if (statusCode == 304 && !NotModifiedSelectsStoredEntry(headers, _lookup.Entry.ETag))
+                {
+                    // RFC 9111 section 4.3.4: the 304 updates no stored response. The caller's lifecycle stays unstarted:
+                    // RevalidateAsync drops the entry and refetches unconditionally once this dispatch has completed.
+                    Volatile.Write(ref _refetchRequired, 1);
+                    context.RecordEvent("CacheRevalidateValidatorMismatch");
+                    return body != null ? body.DisposeAsync() : default;
+                }
+
+                // Every other branch starts the caller's lifecycle with the original (unconditional) request.
                 Interlocked.Exchange(ref _innerRequestStarted, 1);
                 context.UpdateRequest(_request);
 
@@ -273,6 +350,7 @@ namespace TurboHTTP.Cache
                     return _owner.CompleteNotModifiedRevalidationAsync(
                         _inner,
                         _request,
+                        Volatile.Read(ref _effectiveRequest),
                         context,
                         headers,
                         body,
@@ -299,6 +377,7 @@ namespace TurboHTTP.Cache
 
             public void OnResponseError(UHttpException error, RequestContext context)
             {
+                Volatile.Write(ref _callerErrored, 1);
                 context.UpdateRequest(_request);
                 if (Volatile.Read(ref _transportRequestStarted) != 0 &&
                     Interlocked.Exchange(ref _innerRequestStarted, 1) == 0)

@@ -276,12 +276,21 @@ namespace TurboHTTP.Transport.Http1
                                 ct)
                             .ConfigureAwait(false);
 
-                        var continuedHead = await ReadExpectContinueFinalHeadAsync(
-                                reader,
-                                request,
+                        var continuedHeadRead = StartExpectContinueFinalHeadRead(
+                            reader,
+                            request,
+                            context,
+                            interim1xxCount,
+                            bodySendException,
+                            options,
+                            ct,
+                            out int continuedHeadGraceMs);
+                        pendingHeadRead = continuedHeadRead;
+                        var continuedHead = await AwaitExpectContinueFinalHeadAsync(
+                                continuedHeadRead,
                                 context,
-                                interim1xxCount,
                                 bodySendException,
+                                continuedHeadGraceMs,
                                 ct)
                             .ConfigureAwait(false);
 
@@ -304,6 +313,19 @@ namespace TurboHTTP.Transport.Http1
                             options.StreamingOptions,
                             ct)
                         .ConfigureAwait(false);
+
+                    // #676: the body send failed and no head arrived during the expect wait. Give a
+                    // final response (413, 401, ...) one more expect-continue period, then give up:
+                    // the finally block closes the connection and drains the pending read.
+                    if (timeoutBodySendException != null &&
+                        !await CompletesWithinAsync(
+                                initialHeadTask,
+                                options.StreamingOptions.ExpectContinueTimeoutMs,
+                                ct)
+                            .ConfigureAwait(false))
+                    {
+                        ThrowCapturedBodySendException(timeoutBodySendException, context);
+                    }
 
                     Http11ResponseParser.ParsedResponseHeadData timedHead;
                     try
@@ -328,12 +350,21 @@ namespace TurboHTTP.Transport.Http1
 
                     interim1xxCount = IncrementExpectContinueInterimCount(interim1xxCount);
 
-                    var finalHead = await ReadExpectContinueFinalHeadAsync(
-                            reader,
-                            request,
+                    var finalHeadRead = StartExpectContinueFinalHeadRead(
+                        reader,
+                        request,
+                        context,
+                        interim1xxCount,
+                        timeoutBodySendException,
+                        options,
+                        ct,
+                        out int finalHeadGraceMs);
+                    pendingHeadRead = finalHeadRead;
+                    var finalHead = await AwaitExpectContinueFinalHeadAsync(
+                            finalHeadRead,
                             context,
-                            interim1xxCount,
                             timeoutBodySendException,
+                            finalHeadGraceMs,
                             ct)
                         .ConfigureAwait(false);
 
@@ -380,6 +411,21 @@ namespace TurboHTTP.Transport.Http1
                 : ct.Register(DisposeStream, stream);
         }
 
+        /// <summary>
+        /// True when <paramref name="task"/> completed within <paramref name="timeoutMs"/>; false on
+        /// expiry or caller cancellation. The task is neither awaited nor observed here.
+        /// </summary>
+        private static async Task<bool> CompletesWithinAsync(Task task, int timeoutMs, CancellationToken ct)
+        {
+            if (task.IsCompleted)
+                return true;
+
+            using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var winner = await Task.WhenAny(task, Task.Delay(timeoutMs, delayCts.Token)).ConfigureAwait(false);
+            delayCts.Cancel();
+            return winner == task;
+        }
+
         private static async Task<bool> WaitForAbortedReadAsync(Task read)
         {
             using var delayCts = new CancellationTokenSource();
@@ -400,24 +446,56 @@ namespace TurboHTTP.Transport.Http1
             return false;
         }
 
-        private static async Task<ParsedResponseHead> ReadExpectContinueFinalHeadAsync(
+        /// <summary>
+        /// Starts the read of the final head after the body was sent (or failed). The caller records
+        /// the returned task as its pending head read, so a read abandoned below is drained before the
+        /// reader buffer is returned. <paramref name="graceMs"/> bounds the wait when the body send
+        /// failed and no response byte is buffered yet (#676, RFC 9110 Section 10.1.1): the server
+        /// still waits for the rest of the body, so only a final response already on its way is
+        /// worth the request timeout; <see cref="Timeout.Infinite"/> otherwise.
+        /// </summary>
+        private static Task<ParsedResponseHead> StartExpectContinueFinalHeadRead(
             Http11ResponseParser.BufferedStreamReader reader,
             UHttpRequest request,
             RequestContext context,
             int interim1xxCount,
             Exception bodySendException,
+            Http11ExchangeOptions options,
+            CancellationToken ct,
+            out int graceMs)
+        {
+            // No read is in flight here, so the reader state is ours to inspect.
+            graceMs = bodySendException != null && !reader.HasBufferedData
+                ? options.StreamingOptions.ExpectContinueTimeoutMs
+                : Timeout.Infinite;
+            return Http11ResponseParser.ParseHeadAsync(
+                reader,
+                request.Method,
+                ct,
+                context,
+                initialInterim1xxCount: interim1xxCount);
+        }
+
+        private static async Task<ParsedResponseHead> AwaitExpectContinueFinalHeadAsync(
+            Task<ParsedResponseHead> finalHeadRead,
+            RequestContext context,
+            Exception bodySendException,
+            int graceMs,
             CancellationToken ct)
         {
+            // #676: no final head within the grace period after a failed body send. Surface the send
+            // failure; the caller's finally block closes the connection and drains the read.
+            if (bodySendException != null &&
+                graceMs != Timeout.Infinite &&
+                !await CompletesWithinAsync(finalHeadRead, graceMs, ct).ConfigureAwait(false))
+            {
+                ThrowCapturedBodySendException(bodySendException, context);
+            }
+
             ParsedResponseHead finalHead;
             try
             {
-                finalHead = await Http11ResponseParser.ParseHeadAsync(
-                        reader,
-                        request.Method,
-                        ct,
-                        context,
-                        initialInterim1xxCount: interim1xxCount)
-                    .ConfigureAwait(false);
+                finalHead = await finalHeadRead.ConfigureAwait(false);
             }
             catch (Exception responseReadException) when (bodySendException != null)
             {
@@ -626,6 +704,11 @@ namespace TurboHTTP.Transport.Http1
                         requestWriteState,
                         streamingOptions)
                     .ConfigureAwait(false);
+
+                // The whole message (for an empty chunked body only its terminator) went to the
+                // stream: from here the server may have it, so a non-idempotent request is not
+                // replayed (RFC 9110 Section 9.2.2, #665). Marked before the flush, as SerializeAsync does.
+                requestWriteState?.MarkMessageWritten();
                 await stream.FlushAsync(ct).ConfigureAwait(false);
                 return null;
             }
