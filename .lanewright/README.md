@@ -1,7 +1,7 @@
 # lanewright profile for TurboHTTP
 
 Multi-PR runs use the [lanewright](https://github.com/fatal10110/lanewright) plugin (this
-profile targets lanewright 0.6.5; it replaced the in-repo `turbohttp-waves` runner). The
+profile targets lanewright 0.6.6; it replaced the in-repo `turbohttp-waves` runner). The
 profile is `profile.json`; its prompt texts are in `prompts/`. `plan.example.json` is a
 waves-and-tracks plan in lanewright's format (its issue numbers are historical).
 
