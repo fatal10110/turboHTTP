@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
@@ -345,7 +346,17 @@ namespace TurboHTTP.Transport.Http2
                 return totalBufferedBytes;
             }
 
-            using var session = await content.OpenReadSessionAsync(ct).ConfigureAwait(false);
+            RequestBodyReadSession openedSession;
+            try
+            {
+                openedSession = await content.OpenReadSessionAsync(ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (IsBodySourceFault(ex, ct))
+            {
+                throw Http11RequestException.FromBodySource(ex);
+            }
+
+            using var session = openedSession;
             return await SendStreamingDataAsync(streamId, session, content.TrailerProvider, stream, ct)
                 .ConfigureAwait(false);
         }
@@ -467,13 +478,24 @@ namespace TurboHTTP.Transport.Http2
                         int bytesToRead = remaining.Value > buffer.Length
                             ? buffer.Length
                             : (int)remaining.Value;
-                        int bytesRead = await session.ReadAsync(
-                                new Memory<byte>(buffer, 0, bytesToRead),
-                                ct)
-                            .ConfigureAwait(false);
+                        int bytesRead;
+                        try
+                        {
+                            bytesRead = await session.ReadAsync(
+                                    new Memory<byte>(buffer, 0, bytesToRead),
+                                    ct)
+                                .ConfigureAwait(false);
+                        }
+                        catch (Exception ex) when (IsBodySourceFault(ex, ct))
+                        {
+                            throw Http11RequestException.FromBodySource(ex);
+                        }
+
                         if (bytesRead <= 0)
                         {
-                            throw new IOException(
+                            // The declared length cannot be honored (RFC 9110 Section 8.6, RFC 9113
+                            // Section 8.1.1): the caller's fault, never replayed (#1345).
+                            throw new Http11RequestException(
                                 "Request body ended before the declared Content-Length was fully produced.");
                         }
 
@@ -508,10 +530,19 @@ namespace TurboHTTP.Transport.Http2
                     if (buffer == null)
                         buffer = ByteArrayPool.Rent(_streamingSendBufferBytes);
 
-                    int bytesRead = await session.ReadAsync(
-                            new Memory<byte>(buffer, 0, buffer.Length),
-                            ct)
-                        .ConfigureAwait(false);
+                    int bytesRead;
+                    try
+                    {
+                        bytesRead = await session.ReadAsync(
+                                new Memory<byte>(buffer, 0, buffer.Length),
+                                ct)
+                            .ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (IsBodySourceFault(ex, ct))
+                    {
+                        throw Http11RequestException.FromBodySource(ex);
+                    }
+
                     if (bytesRead == 0)
                     {
                         var trailers = CollectRequestTrailers(trailerProvider, stream);
@@ -602,6 +633,21 @@ namespace TurboHTTP.Transport.Http2
             {
                 await ReleaseWriteLockAsync().ConfigureAwait(false);
             }
+        }
+
+        /// <summary>
+        /// True for a failure of the request body source (opening or reading it) that is the request's own
+        /// fault, reported as <see cref="UHttpErrorType.InvalidRequest"/> and never replayed (#1345, as on
+        /// HTTP/1.1, #669). Cancellation and already-mapped errors are not; neither is an I/O fault while the
+        /// dispatch token is cancelled: a stream that reports the caller's cancellation, the deadline or a
+        /// transport dispose as an I/O fault keeps that cause (RawSocketTransport maps it).
+        /// </summary>
+        private static bool IsBodySourceFault(Exception ex, CancellationToken ct)
+        {
+            if (ex is OperationCanceledException || ex is UHttpException)
+                return false;
+
+            return !(ct.IsCancellationRequested && (ex is IOException || ex is SocketException));
         }
 
         /// <summary>
