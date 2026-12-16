@@ -304,12 +304,25 @@ namespace TurboHTTP.Transport.Http2
                         dataLength,
                         flowControlledLength);
                 }
-                else if (flowControlledLength > 0 && !IsStreamClosedForReceive(frame.StreamId))
+                else
                 {
-                    // Credit the window before advertising it (RFC 9113 Section 6.9). A queued frame is
-                    // dropped only when the connection fails, so the credit is never observed by a live stream.
-                    stream.AdjustRecvWindowSize(flowControlledLength);
-                    QueueWindowUpdate(frame.StreamId, flowControlledLength);
+                    // RFC 9113 Section 10.5: empty DATA frames without END_STREAM count toward the same
+                    // tiny-frame bound as 1-byte payloads, so an empty-frame flood is reset too (#723).
+                    if (!frame.HasFlag(Http2FrameFlags.EndStream))
+                    {
+                        enqueueResult = stream.ResponseBodySource?.OnEmptyDataFrame()
+                                        ?? Http2ResponseBodyEnqueueResult.Accepted;
+                    }
+
+                    if (enqueueResult == Http2ResponseBodyEnqueueResult.Accepted &&
+                        flowControlledLength > 0 && !IsStreamClosedForReceive(frame.StreamId))
+                    {
+                        // Credit the window before advertising it (RFC 9113 Section 6.9). A queued frame is
+                        // dropped only when the connection fails, so the credit is never observed by a live
+                        // stream.
+                        stream.AdjustRecvWindowSize(flowControlledLength);
+                        QueueWindowUpdate(frame.StreamId, flowControlledLength);
+                    }
                 }
 
                 QueueConnectionWindowUpdateIfNeeded();
@@ -323,6 +336,21 @@ namespace TurboHTTP.Transport.Http2
                             $"HTTP/2 response body exceeded the per-stream receive buffer ({PerStreamReceiveBufferBytes} bytes).")));
                         TrackRecentlyResetStream(frame.StreamId);
                         QueueRstStream(frame.StreamId, Http2ErrorCode.Cancel);
+                    }
+                    return;
+                }
+
+                if (enqueueResult == Http2ResponseBodyEnqueueResult.TooManySmallFrames)
+                {
+                    // RFC 9113 Section 10.5: a flood of tiny DATA frames the reader is not consuming is
+                    // abusive; only this stream is reset, with ENHANCE_YOUR_CALM (#723).
+                    if (RemoveActiveStream(frame.StreamId, stream))
+                    {
+                        stream.FaultResponseBody(new UHttpException(new UHttpError(
+                            UHttpErrorType.NetworkError,
+                            $"HTTP/2 peer sent more than {Http2ResponseBodySource.MaxUnconsumedTinyDataFrames} tiny DATA frames that were not yet read; the stream was reset (ENHANCE_YOUR_CALM).")));
+                        TrackRecentlyResetStream(frame.StreamId);
+                        QueueRstStream(frame.StreamId, Http2ErrorCode.EnhanceYourCalm);
                     }
                     return;
                 }

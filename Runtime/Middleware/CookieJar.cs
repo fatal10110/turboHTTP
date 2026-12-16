@@ -125,6 +125,8 @@ namespace TurboHTTP.Middleware
         /// <summary>RFC 6265bis 5.6: an attribute value longer than this is ignored.</summary>
         internal const int MaxAttributeValueLength = 1024;
 
+        private static readonly Comparison<KeyValuePair<string, CookieRecord>> LeastRecentlyUsedFirst = CompareLeastRecentlyUsedFirst;
+
         private readonly ReaderWriterLockSlim _lock = new ReaderWriterLockSlim(LockRecursionPolicy.NoRecursion);
         private readonly Dictionary<string, CookieRecord> _cookies = new Dictionary<string, CookieRecord>(StringComparer.Ordinal);
         private readonly int _maxCookiesPerDomain;
@@ -145,21 +147,34 @@ namespace TurboHTTP.Middleware
             public CookieSameSite SameSite;
             public DateTime CreatedAtUtc;
 
+            // Registrable domain the per-domain limit counts against (GetLimitGroup); set before
+            // the record is stored.
+            public string LimitGroup;
+
             // Written by concurrent readers of GetCookieHeader under the read lock: ticks updated
             // with Interlocked so 32-bit IL2CPP never tears the 64-bit value.
             public long LastAccessedTicks;
         }
 
         /// <summary>Creates an empty, bounded cookie jar.</summary>
-        /// <param name="maxCookiesPerDomain">Per-domain cookie limit; least recently used cookies are evicted first.</param>
-        /// <param name="maxTotalCookies">Total cookie limit; least recently used cookies are evicted first.</param>
+        /// <param name="maxCookiesPerDomain">
+        /// Per-domain cookie limit, counted by registrable domain (public suffix plus one label, by
+        /// the same public-suffix check as <paramref name="isPublicSuffix"/>): cookies for
+        /// <c>a.example.com</c>, <c>b.example.com</c> and <c>example.com</c> share one budget, and
+        /// IP-literal hosts count by the exact address. Enforced before the total limit (RFC 6265
+        /// section 5.3), evicting the domain's least recently used cookies, so one site cannot
+        /// evict other sites' cookies.
+        /// </param>
+        /// <param name="maxTotalCookies">Total cookie limit, enforced after the per-domain limit; least recently used cookies are evicted first.</param>
         /// <param name="isPublicSuffix">
         /// Optional predicate that reports whether a lower-case domain (no leading dot) is a public
         /// suffix, for example backed by the full Public Suffix List. It is consulted in addition to
         /// the built-in list: a <c>Domain</c> attribute naming a public suffix is rejected unless it
         /// equals the request host, in which case the cookie becomes host-only (RFC 6265 section 5.3
-        /// step 5). Called under the jar's write lock; it must be fast, thread-safe and must not call
-        /// back into the jar.
+        /// step 5). It also drives the per-domain limit grouping (see
+        /// <paramref name="maxCookiesPerDomain"/>): it is called for each tail of every stored cookie
+        /// domain, host-only cookies included, once per distinct domain per response. Called under
+        /// the jar's write lock; it must be fast, thread-safe and must not call back into the jar.
         /// </param>
         public CookieJar(int maxCookiesPerDomain = 50, int maxTotalCookies = 3000, Func<string, bool> isPublicSuffix = null)
         {
@@ -288,6 +303,12 @@ namespace TurboHTTP.Middleware
 
             var nowUtc = EnsureUtcNow(utcNowOverride);
             bool isSecureOrigin = string.Equals(requestUri.Scheme, "https", StringComparison.OrdinalIgnoreCase);
+            bool isIpHost = requestUri.HostNameType == UriHostNameType.IPv4 ||
+                            requestUri.HostNameType == UriHostNameType.IPv6;
+
+            // Every stored domain domain-matches the request host, so one response names at most
+            // one domain per label of the host: resolve each limit group once per response.
+            Dictionary<string, string> limitGroups = null;
 
             _lock.EnterWriteLock();
             try
@@ -314,6 +335,15 @@ namespace TurboHTTP.Middleware
                         _cookies.Remove(key);
                         continue;
                     }
+
+                    limitGroups ??= new Dictionary<string, string>(StringComparer.Ordinal);
+                    if (!limitGroups.TryGetValue(cookie.Domain, out var limitGroup))
+                    {
+                        limitGroup = GetLimitGroup(cookie.Domain, isIpHost, _isPublicSuffix);
+                        limitGroups[cookie.Domain] = limitGroup;
+                    }
+
+                    cookie.LimitGroup = limitGroup;
 
                     _cookies[key] = cookie;
                 }
@@ -652,85 +682,99 @@ namespace TurboHTTP.Middleware
             // Same clock as the rest of the store (utcNowOverride), never the wall clock.
             RemoveExpiredUnsafe(nowUtc);
 
-            var domainCounts = BuildDomainCountsUnsafe();
-
-            while (_cookies.Count > _maxTotalCookies)
-            {
-                if (!TryEvictOldestUnsafe(domain: null, out var evictedDomain))
-                    break;
-
-                if (!string.IsNullOrEmpty(evictedDomain)
-                    && domainCounts.TryGetValue(evictedDomain, out var count))
-                {
-                    domainCounts[evictedDomain] = Math.Max(0, count - 1);
-                }
-            }
-
-            var domains = new List<string>(domainCounts.Keys);
-            for (int i = 0; i < domains.Count; i++)
-            {
-                var domain = domains[i];
-                if (!domainCounts.TryGetValue(domain, out var count))
-                    continue;
-
-                while (count > _maxCookiesPerDomain)
-                {
-                    if (!TryEvictOldestUnsafe(domain, out _))
-                        break;
-
-                    count--;
-                }
-
-                domainCounts[domain] = count;
-            }
-        }
-
-        private Dictionary<string, int> BuildDomainCountsUnsafe()
-        {
-            var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+            // RFC 6265 section 5.3: expired cookies go first, then the excess cookies of a domain
+            // that holds more than its share, and only then any cookie to meet the total limit.
+            // Trimming per domain first keeps one site from evicting every other site's cookies.
+            // The per-domain count groups by registrable domain (LimitGroup) so a response cannot
+            // multiply its share by setting cookies on every parent domain of a deep host.
+            var groupCounts = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (var cookie in _cookies.Values)
             {
-                if (!counts.TryGetValue(cookie.Domain, out var count))
-                    count = 0;
-
-                counts[cookie.Domain] = count + 1;
+                groupCounts.TryGetValue(cookie.LimitGroup, out var count);
+                groupCounts[cookie.LimitGroup] = count + 1;
             }
 
-            return counts;
+            foreach (var pair in groupCounts)
+            {
+                if (pair.Value > _maxCookiesPerDomain)
+                    EvictLeastRecentlyUsedUnsafe(pair.Key, pair.Value - _maxCookiesPerDomain);
+            }
+
+            if (_cookies.Count > _maxTotalCookies)
+                EvictLeastRecentlyUsedUnsafe(group: null, _cookies.Count - _maxTotalCookies);
         }
 
-        private bool TryEvictOldestUnsafe(string domain, out string evictedDomain)
+        /// <summary>
+        /// Removes the <paramref name="count"/> least recently used cookies of <paramref name="group"/>
+        /// (every cookie when null): last access, then creation time, then key, so the order is
+        /// deterministic. One sort per call instead of a scan per evicted cookie.
+        /// </summary>
+        private void EvictLeastRecentlyUsedUnsafe(string group, int count)
         {
-            CookieRecord oldest = null;
-            string oldestKey = null;
-
+            var candidates = new List<KeyValuePair<string, CookieRecord>>();
             foreach (var pair in _cookies)
             {
-                var candidate = pair.Value;
-                if (domain != null && !string.Equals(candidate.Domain, domain, StringComparison.Ordinal))
-                    continue;
-
-                if (oldest == null
-                    || candidate.LastAccessedTicks < oldest.LastAccessedTicks
-                    || (candidate.LastAccessedTicks == oldest.LastAccessedTicks && candidate.CreatedAtUtc < oldest.CreatedAtUtc)
-                    || (candidate.LastAccessedTicks == oldest.LastAccessedTicks
-                        && candidate.CreatedAtUtc == oldest.CreatedAtUtc
-                        && string.CompareOrdinal(pair.Key, oldestKey) < 0))
-                {
-                    oldest = candidate;
-                    oldestKey = pair.Key;
-                }
+                if (group == null || string.Equals(pair.Value.LimitGroup, group, StringComparison.Ordinal))
+                    candidates.Add(pair);
             }
 
-            if (oldestKey == null)
+            candidates.Sort(LeastRecentlyUsedFirst);
+
+            int evict = Math.Min(count, candidates.Count);
+            for (int i = 0; i < evict; i++)
+                _cookies.Remove(candidates[i].Key);
+        }
+
+        private static int CompareLeastRecentlyUsedFirst(
+            KeyValuePair<string, CookieRecord> x,
+            KeyValuePair<string, CookieRecord> y)
+        {
+            int byAccess = x.Value.LastAccessedTicks.CompareTo(y.Value.LastAccessedTicks);
+            if (byAccess != 0)
+                return byAccess;
+
+            int byCreation = x.Value.CreatedAtUtc.CompareTo(y.Value.CreatedAtUtc);
+            if (byCreation != 0)
+                return byCreation;
+
+            return string.CompareOrdinal(x.Key, y.Key);
+        }
+
+        /// <summary>
+        /// The group a cookie counts against for the per-domain limit: the registrable domain
+        /// (public suffix plus one label) of <paramref name="domain"/>, found with the same
+        /// public-suffix predicate that scopes <c>Domain</c> attributes (the built-in heuristic
+        /// list plus the caller's predicate; no bundled Public Suffix List). An IP literal, or a
+        /// domain that is itself a public suffix (a host-only cookie on a single-label or suffix
+        /// host), groups by the exact domain.
+        /// </summary>
+        internal static string GetLimitGroup(string domain, bool isIpHost, Func<string, bool> isPublicSuffix)
+        {
+            if (isIpHost || string.IsNullOrEmpty(domain))
+                return domain;
+
+            int dot = domain.LastIndexOf('.');
+            if (dot < 0)
+                return domain;
+
+            // Walk the tails from the shortest ("com") to the whole domain. The registrable domain
+            // is the longest public-suffix tail plus the label before it. Normalized domains have
+            // no leading dot and no empty label, so a tail that does not start at 0 starts at >= 2.
+            string group = domain;
+            int tailStart = dot + 1;
+            while (true)
             {
-                evictedDomain = null;
-                return false;
+                int longerTailStart = tailStart >= 2 ? domain.LastIndexOf('.', tailStart - 2) + 1 : 0;
+                if (IsPublicSuffix(domain.Substring(tailStart), isPublicSuffix))
+                    group = tailStart == 0 ? domain : domain.Substring(longerTailStart);
+
+                if (tailStart == 0)
+                    break;
+
+                tailStart = longerTailStart;
             }
 
-            evictedDomain = oldest.Domain;
-            _cookies.Remove(oldestKey);
-            return true;
+            return group;
         }
 
         private void RemoveExpiredUnsafe(DateTime nowUtc)
