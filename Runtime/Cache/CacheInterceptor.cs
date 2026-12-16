@@ -524,6 +524,27 @@ namespace TurboHTTP.Cache
                 context.UpdateRequest(request);
                 conditionalRequest.Dispose();
             }
+
+            if (!revalidationHandler.RefetchRequired)
+                return;
+
+            // RFC 9111 section 4.3.4: the 304 named another representation than the stored one, so it updates nothing
+            // (#485). Drop the entry and fetch the resource without the cache's validators, exactly like a miss; the
+            // queued removal runs before the replacement's store (both keyed by baseKey).
+            try
+            {
+                await RemoveStoredEntryAsync(baseKey, lookup.StorageKey, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
+            {
+                TurboDiagnostics.Log("[TurboHTTP][Cache] Validator-mismatch removal failed", ex);
+            }
+
+            await next(
+                request,
+                new CacheStoringHandler(handler, this, request, baseKey, context),
+                context,
+                cancellationToken).ConfigureAwait(false);
         }
 
         // Called with the base key's background slot held (TryBeginBackgroundRevalidation); the slot passes to the
@@ -740,23 +761,8 @@ namespace TurboHTTP.Cache
             var responseHeadersForStorage = responseHeaders?.Clone() ?? new HttpHeaders();
             StripHopByHopHeaders(responseHeadersForStorage);
 
-            if (!_policy.AllowSetCookieResponses && responseHeadersForStorage.Contains("Set-Cookie"))
-                return default;
-
             var responseCacheControl = ParseCacheControl(responseHeadersForStorage.GetValues("Cache-Control"));
-            var requestCacheControl = ParseCacheControl(requestHeaders.GetValues("Cache-Control"));
-
-            if (!_policy.AllowCacheForAuthorizedRequests
-                && requestHeaders.Contains("Authorization")
-                && !responseCacheControl.Public)
-            {
-                return default;
-            }
-
-            if (responseCacheControl.NoStore || requestCacheControl.NoStore)
-                return default;
-
-            if (responseCacheControl.Private && !_policy.AllowPrivateResponses)
+            if (!PassesStorageRules(requestHeaders, responseHeadersForStorage, responseCacheControl))
                 return default;
 
             if (!TryResolveVary(responseHeadersForStorage, out var varyHeaders, out var varyIsWildcard))
@@ -823,6 +829,32 @@ namespace TurboHTTP.Cache
             return new PreparedCacheEntry(entry, signature);
         }
 
+        // RFC 9111 sections 3, 5.2.1.5, 5.2.2.3, 5.2.2.5 and 3.5 plus the policy: the request and response rules every
+        // stored response passes, whether it is a full response or a stored one freshened by a 304 (#487).
+        private bool PassesStorageRules(
+            HttpHeaders requestHeaders,
+            HttpHeaders responseHeaders,
+            in CacheControlDirectives responseCacheControl)
+        {
+            if (!_policy.AllowSetCookieResponses && responseHeaders.Contains("Set-Cookie"))
+                return false;
+
+            if (!_policy.AllowCacheForAuthorizedRequests
+                && requestHeaders.Contains("Authorization")
+                && !responseCacheControl.Public)
+            {
+                return false;
+            }
+
+            if (responseCacheControl.NoStore)
+                return false;
+
+            if (responseCacheControl.Private && !_policy.AllowPrivateResponses)
+                return false;
+
+            return !ParseCacheControl(requestHeaders.GetValues("Cache-Control")).NoStore;
+        }
+
         // A response without explicit freshness (no max-age/s-maxage/Expires). Returns false when it must not be stored.
         // - no-cache with a validator: stored without an expiry; AlwaysValidate makes every use revalidate.
         // - must-revalidate with a validator: stored even under DoNotCacheWithoutFreshness, with a zero lifetime (or the
@@ -866,8 +898,11 @@ namespace TurboHTTP.Cache
             return true;
         }
 
+        // storageRequestHeaders: the conditional request as it was sent (#495), for the storage rules; request.Headers
+        // still select the variant (the lookup-time headers).
         private PreparedCacheEntry MergeNotModifiedEntry(
             UHttpRequest request,
+            HttpHeaders storageRequestHeaders,
             CacheEntry existing,
             HttpHeaders notModifiedHeaders,
             string baseKey,
@@ -919,6 +954,11 @@ namespace TurboHTTP.Cache
             EnsureDateHeader(mergedHeaders, nowUtc);
             ApplyResponseDelay(mergedHeaders, requestTimeUtc, nowUtc);
             var cacheControl = ParseCacheControl(mergedHeaders.GetValues("Cache-Control"));
+            // A 304 can make the stored response unstorable (no-store, private) or arrive for a request that forbids
+            // storing (no-store, Authorization): the same rules as a full response (#487).
+            if (!PassesStorageRules(storageRequestHeaders ?? request.Headers, mergedHeaders, cacheControl))
+                return default;
+
             var expiresAtUtc = ResolveExpiry(nowUtc, cacheControl, mergedHeaders, isSharedCache: false);
             var eTag = mergedHeaders.Get("ETag");
             var lastModified = mergedHeaders.Get("Last-Modified");
