@@ -488,8 +488,16 @@ namespace TurboHTTP.WebSocket
                     if (_options.CloseHandshakeTimeout > TimeSpan.Zero)
                         replyCts.CancelAfter(_options.CloseHandshakeTimeout);
 
-                    await SendCloseFrameIfNeededAsync(replyCode, string.Empty, replyCts.Token)
-                        .ConfigureAwait(false);
+                    // The reply can stall on TCP backpressure and ignore its token like CloseAsync's own Close
+                    // write (#1374): when the reply budget expires the connection is aborted, which disposes the
+                    // stream and faults the write, so this loop ends and a CloseAsync waiting on it returns.
+                    using (replyCts.Token.Register(
+                        static state => ((WebSocketConnection)state).AbortCore(validateDisposed: false),
+                        this))
+                    {
+                        await SendCloseFrameIfNeededAsync(replyCode, string.Empty, replyCts.Token)
+                            .ConfigureAwait(false);
+                    }
 
                     return true;
                 }

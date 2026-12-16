@@ -128,6 +128,47 @@ namespace TurboHTTP.Tests.WebSocket
             });
         }
 
+        [Test]
+        public void PeerClose_ReplyWriteStalled_AbortsAtCloseHandshakeTimeout()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var options = CreateOptions();
+                options.CloseHandshakeTimeout = TimeSpan.FromMilliseconds(200);
+
+                StallingWriteStream stalling = null;
+                using var peer = new InMemoryWebSocketPeer(inner => stalling = new StallingWriteStream(inner));
+                var connection = new WebSocketConnection();
+                try
+                {
+                    await connection.ConnectAsync(TestUri, peer, options, CancellationToken.None)
+                        .ConfigureAwait(false);
+
+                    // The receive loop's reply Close stalls; a CloseAsync then finds the Close already sent and
+                    // the peer's Close already received, and waits only for the receive loop to end.
+                    stalling.Stall();
+                    await peer.SendFrameAsync(WebSocketOpcode.Close, new byte[] { 0x03, 0xE8 }, fin: true)
+                        .ConfigureAwait(false);
+                    await WaitUntilAsync(() => stalling.StalledWrites > 0, "The reply Close write never stalled.")
+                        .ConfigureAwait(false);
+
+                    var closeTask = connection.CloseAsync(
+                        WebSocketCloseCode.NormalClosure, "bye", CancellationToken.None);
+
+                    await AssertCompletesAsync(closeTask, "CloseAsync behind a stalled reply Close write")
+                        .ConfigureAwait(false);
+                    await closeTask.ConfigureAwait(false);
+
+                    Assert.AreEqual(WebSocketState.Closed, connection.State);
+                    Assert.AreEqual(WebSocketCloseCode.AbnormalClosure, connection.CloseStatus?.Code);
+                }
+                finally
+                {
+                    await connection.DisposeAsync().ConfigureAwait(false);
+                }
+            });
+        }
+
         private static WebSocketConnectionOptions CreateOptions()
         {
             return new WebSocketConnectionOptions
