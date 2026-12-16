@@ -205,7 +205,7 @@ namespace TurboHTTP.Observability
             return false;
         }
 
-        private static string GetBodyAsString(
+        internal static string GetBodyAsString(
             ReadOnlyMemory<byte> body,
             IReadOnlyDictionary<string, string> headers,
             bool isBinary,

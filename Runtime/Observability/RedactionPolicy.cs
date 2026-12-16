@@ -11,6 +11,9 @@ namespace TurboHTTP.Observability
     /// and the Editor HTTP Monitor. Redaction is on by default: values of sensitive headers, URL query
     /// values (names are kept) and URL user-info are replaced by <see cref="RedactedValue"/>, including the
     /// URLs carried by <c>Location</c>, <c>Content-Location</c>, <c>Referer</c>, <c>Link</c> and <c>Refresh</c>.
+    /// While a policy <see cref="IsEnabled"/>, the HTTP Monitor also replaces sensitive fields of captured
+    /// JSON and <c>application/x-www-form-urlencoded</c> bodies and keeps a body it cannot parse only as
+    /// <see cref="RedactedValue"/>.
     /// </summary>
     /// <remarks>
     /// Instances are immutable and safe to share across threads. Derive a custom policy with

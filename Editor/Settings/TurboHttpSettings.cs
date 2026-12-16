@@ -90,8 +90,10 @@ namespace TurboHTTP.Editor
         }
 
         /// <summary>
-        /// Redact secrets (sensitive header values, URL query values and user-info) when the Monitor
-        /// captures a request. Default <c>true</c>; turning it off stores raw credentials in memory.
+        /// Redact secrets (sensitive header values, URL query values and user-info, sensitive JSON and form
+        /// body fields) when the Monitor captures a request. Default <c>true</c>; turning it off stores raw
+        /// credentials in memory. Applied only while the active policy is <see cref="RedactionPolicy.Default"/>
+        /// or <see cref="RedactionPolicy.None"/>: a custom policy installed by application code is kept.
         /// </summary>
         public static bool RedactCapturedSecrets
         {
@@ -124,7 +126,8 @@ namespace TurboHTTP.Editor
 
         /// <summary>
         /// Write captured request and response bodies into HTTP Monitor JSON exports. Default <c>false</c>:
-        /// bodies are not redacted (tokens in JSON or form bodies), so exports omit them unless opted in.
+        /// sensitive JSON and form fields are redacted (#1058), but other body text (XML, plain text) is
+        /// written as captured, so exports omit bodies unless opted in.
         /// </summary>
         internal static bool IncludeBodiesInExport
         {
@@ -139,7 +142,21 @@ namespace TurboHTTP.Editor
             ApplyMonitorPreferences();
         }
 
-        private static void OnPlayModeStateChanged(PlayModeStateChange state)
+        // Preference values last written to the MonitorInterceptor statics (#1014). The statics have one
+        // owner at a time: these preferences are applied on load (domain reload) and whenever one of them
+        // changes; a value application code set afterwards (for example in a BeforeSceneLoad initializer) is
+        // left alone until the user changes that preference. Editor main thread only.
+        private static bool _preferencesApplied;
+        private static bool _appliedEnableMonitor;
+        private static int _appliedHistoryCapacity;
+        private static int _appliedMaxCaptureSizeMb;
+        private static int _appliedBinaryPreviewKb;
+        private static int _appliedMaxTotalCaptureMb;
+        private static bool _appliedCaptureWhileClosed;
+        private static bool _appliedRedactCapturedSecrets;
+        private static bool _appliedMaskConfidentialHeaders;
+
+        internal static void OnPlayModeStateChanged(PlayModeStateChange state)
         {
             if (state != PlayModeStateChange.EnteredPlayMode
                 && state != PlayModeStateChange.EnteredEditMode)
@@ -150,18 +167,91 @@ namespace TurboHTTP.Editor
             ApplyMonitorPreferences();
         }
 
-        private static void ApplyMonitorPreferences()
+        /// <summary>
+        /// Writes each monitor preference to its <see cref="MonitorInterceptor"/> static on the first call
+        /// after a domain reload and afterwards only when that preference changed, so a value application
+        /// code installed survives play-mode transitions (#1014). "Redact Captured Secrets" switches only
+        /// between <see cref="RedactionPolicy.Default"/> and <see cref="RedactionPolicy.None"/>: it never
+        /// replaces a custom policy application code installed.
+        /// </summary>
+        internal static void ApplyMonitorPreferences()
         {
-            MonitorInterceptor.CaptureEnabled = EnableMonitor;
-            MonitorInterceptor.HistoryCapacity = HistoryCapacity;
-            MonitorInterceptor.MaxCaptureSizeBytes = MaxCaptureSizeMb * 1024 * 1024;
-            MonitorInterceptor.BinaryPreviewBytes = BinaryPreviewKb * 1024;
-            MonitorInterceptor.MaxTotalCaptureBytes = MaxTotalCaptureMb * 1024L * 1024L;
-            MonitorInterceptor.CaptureWithoutViewer = CaptureWhileMonitorClosed;
-            MonitorInterceptor.RedactionPolicy = RedactCapturedSecrets
-                ? RedactionPolicy.Default
-                : RedactionPolicy.None;
-            HttpMonitorWindow.DefaultMaskConfidentialHeaders = MaskConfidentialHeaders;
+            var all = !_preferencesApplied;
+
+            var enableMonitor = EnableMonitor;
+            if (all || enableMonitor != _appliedEnableMonitor)
+            {
+                MonitorInterceptor.CaptureEnabled = enableMonitor;
+                _appliedEnableMonitor = enableMonitor;
+            }
+
+            var historyCapacity = HistoryCapacity;
+            if (all || historyCapacity != _appliedHistoryCapacity)
+            {
+                MonitorInterceptor.HistoryCapacity = historyCapacity;
+                _appliedHistoryCapacity = historyCapacity;
+            }
+
+            var maxCaptureSizeMb = MaxCaptureSizeMb;
+            if (all || maxCaptureSizeMb != _appliedMaxCaptureSizeMb)
+            {
+                MonitorInterceptor.MaxCaptureSizeBytes = maxCaptureSizeMb * 1024 * 1024;
+                _appliedMaxCaptureSizeMb = maxCaptureSizeMb;
+            }
+
+            var binaryPreviewKb = BinaryPreviewKb;
+            if (all || binaryPreviewKb != _appliedBinaryPreviewKb)
+            {
+                MonitorInterceptor.BinaryPreviewBytes = binaryPreviewKb * 1024;
+                _appliedBinaryPreviewKb = binaryPreviewKb;
+            }
+
+            var maxTotalCaptureMb = MaxTotalCaptureMb;
+            if (all || maxTotalCaptureMb != _appliedMaxTotalCaptureMb)
+            {
+                MonitorInterceptor.MaxTotalCaptureBytes = maxTotalCaptureMb * 1024L * 1024L;
+                _appliedMaxTotalCaptureMb = maxTotalCaptureMb;
+            }
+
+            var captureWhileClosed = CaptureWhileMonitorClosed;
+            if (all || captureWhileClosed != _appliedCaptureWhileClosed)
+            {
+                MonitorInterceptor.CaptureWithoutViewer = captureWhileClosed;
+                _appliedCaptureWhileClosed = captureWhileClosed;
+            }
+
+            var redactSecrets = RedactCapturedSecrets;
+            if (all || redactSecrets != _appliedRedactCapturedSecrets)
+            {
+                if (!IsCustomRedactionPolicy(MonitorInterceptor.RedactionPolicy))
+                {
+                    MonitorInterceptor.RedactionPolicy = redactSecrets
+                        ? RedactionPolicy.Default
+                        : RedactionPolicy.None;
+                }
+
+                _appliedRedactCapturedSecrets = redactSecrets;
+            }
+
+            var maskHeaders = MaskConfidentialHeaders;
+            if (all || maskHeaders != _appliedMaskConfidentialHeaders)
+            {
+                HttpMonitorWindow.DefaultMaskConfidentialHeaders = maskHeaders;
+                _appliedMaskConfidentialHeaders = maskHeaders;
+            }
+
+            _preferencesApplied = true;
+        }
+
+        /// <summary>
+        /// Whether <paramref name="policy"/> was installed by application code: anything but the two policies
+        /// the "Redact Captured Secrets" preference writes.
+        /// </summary>
+        internal static bool IsCustomRedactionPolicy(RedactionPolicy policy)
+        {
+            return policy != null
+                && !ReferenceEquals(policy, RedactionPolicy.Default)
+                && !ReferenceEquals(policy, RedactionPolicy.None);
         }
 
         [SettingsProvider]
@@ -196,8 +286,9 @@ namespace TurboHTTP.Editor
                     var includeBodiesInExport = EditorGUILayout.Toggle(
                         new GUIContent(
                             "Include Bodies In Export",
-                            "Write captured request and response bodies into JSON exports. Bodies are not " +
-                            "redacted, so they are omitted by default."),
+                            "Write captured request and response bodies into JSON exports. Sensitive JSON and " +
+                            "form fields are redacted, but other body text is written as captured, so bodies " +
+                            "are omitted by default."),
                         IncludeBodiesInExport);
 
                     if (EditorGUI.EndChangeCheck())
@@ -212,6 +303,14 @@ namespace TurboHTTP.Editor
                         MaskConfidentialHeaders = maskHeaders;
                         IncludeBodiesInExport = includeBodiesInExport;
                         ApplyMonitorPreferences();
+                    }
+
+                    if (IsCustomRedactionPolicy(MonitorInterceptor.RedactionPolicy))
+                    {
+                        EditorGUILayout.HelpBox(
+                            "Application code installed a custom MonitorInterceptor.RedactionPolicy; " +
+                            "\"Redact Captured Secrets\" does not replace it.",
+                            MessageType.Info);
                     }
 
                     EditorGUILayout.HelpBox(
