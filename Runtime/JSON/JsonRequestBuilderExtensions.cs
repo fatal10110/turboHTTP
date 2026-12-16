@@ -16,9 +16,11 @@ namespace TurboHTTP.JSON
         /// with their own IL2CPP-safe serializer (Unity's JsonUtility, Newtonsoft with AOT,
         /// or source-generated System.Text.Json).
         /// </summary>
-        /// <exception cref="ArgumentNullException">Thrown when <paramref name="json"/> is null.</exception>
+        /// <exception cref="ArgumentNullException">Thrown when <paramref name="request"/> or <paramref name="json"/> is null.</exception>
+        /// <exception cref="ObjectDisposedException">Thrown when <paramref name="request"/> is disposed; nothing is serialised.</exception>
         public static UHttpRequest WithJsonBody(this UHttpRequest request, string json)
         {
+            ValidateRequest(request);
             if (json == null) throw new ArgumentNullException(nameof(json));
             // UTF-8 encode into a pooled buffer. Uses GetByteCount+GetBytes (two passes) because
             // Encoding.UTF8.GetBytes(ReadOnlySpan<char>, Span<byte>) requires .NET Core 2.1+
@@ -32,8 +34,7 @@ namespace TurboHTTP.JSON
                 var bytes = Encoding.UTF8.GetBytes(json);
                 bytes.CopyTo(span);
                 writer.Advance(byteCount);
-                var owner = writer.DetachAsOwner();
-                return request.WithLeasedBody(owner, owner.Memory.Length).WithHeader("Content-Type", ContentTypes.Json);
+                return AttachJsonBody(request, writer);
             }
             catch
             {
@@ -59,12 +60,12 @@ namespace TurboHTTP.JSON
         /// </remarks>
         public static UHttpRequest WithJsonBody<T>(this UHttpRequest request, T value)
         {
+            ValidateRequest(request);
             var writer = new PooledArrayBufferWriter();
             try
             {
                 JsonSerializer.Default.Serialize(value, writer);
-                var owner = writer.DetachAsOwner();
-                return request.WithLeasedBody(owner, owner.Memory.Length).WithHeader("Content-Type", ContentTypes.Json);
+                return AttachJsonBody(request, writer);
             }
             catch
             {
@@ -83,13 +84,13 @@ namespace TurboHTTP.JSON
         /// <param name="serializer">Serializer to use (overrides default).</param>
         public static UHttpRequest WithJsonBody<T>(this UHttpRequest request, T value, IJsonSerializer serializer)
         {
+            ValidateRequest(request);
             if (serializer == null) throw new ArgumentNullException(nameof(serializer));
             var writer = new PooledArrayBufferWriter();
             try
             {
                 serializer.Serialize(value, writer);
-                var owner = writer.DetachAsOwner();
-                return request.WithLeasedBody(owner, owner.Memory.Length).WithHeader("Content-Type", ContentTypes.Json);
+                return AttachJsonBody(request, writer);
             }
             catch
             {
@@ -105,6 +106,7 @@ namespace TurboHTTP.JSON
         /// </summary>
         public static UHttpRequest WithJsonBody<T>(this UHttpRequest request, T value, System.Text.Json.JsonSerializerOptions options)
         {
+            ValidateRequest(request);
             var writer = new PooledArrayBufferWriter();
             try
             {
@@ -112,8 +114,7 @@ namespace TurboHTTP.JSON
                 using var jsonWriter = new System.Text.Json.Utf8JsonWriter(writer);
                 System.Text.Json.JsonSerializer.Serialize(jsonWriter, value, options);
                 jsonWriter.Flush();
-                var owner = writer.DetachAsOwner();
-                return request.WithLeasedBody(owner, owner.Memory.Length).WithHeader("Content-Type", ContentTypes.Json);
+                return AttachJsonBody(request, writer);
             }
             catch
             {
@@ -122,5 +123,34 @@ namespace TurboHTTP.JSON
             }
         }
 #endif
+
+        // Checked before serialising (#1035) so a null or disposed request costs no pooled buffer.
+        private static void ValidateRequest(UHttpRequest request)
+        {
+            if (request == null) throw new ArgumentNullException(nameof(request));
+            request.ThrowIfDisposed();
+        }
+
+        // Transfers the writer's buffer to the request exactly once (#1035). WithLeasedBody can fail
+        // before it stores the body only through its disposed check (the length always fits the
+        // owner), so that ObjectDisposedException returns the detached owner to the pool here. Any
+        // other failure comes after the request stored the body (disposing its previous body), and
+        // so does a WithHeader failure: the request owns the buffer then and must be the only one
+        // to return it, or a pooled array could be returned while the request still sends from it.
+        private static UHttpRequest AttachJsonBody(UHttpRequest request, PooledArrayBufferWriter writer)
+        {
+            var owner = writer.DetachAsOwner();
+            try
+            {
+                request.WithLeasedBody(owner, owner.Memory.Length);
+            }
+            catch (ObjectDisposedException)
+            {
+                owner.Dispose();
+                throw;
+            }
+
+            return request.WithHeader("Content-Type", ContentTypes.Json);
+        }
     }
 }

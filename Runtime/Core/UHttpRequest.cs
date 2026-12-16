@@ -719,7 +719,9 @@ namespace TurboHTTP.Core
             DisposeContent();
         }
 
-        private void ThrowIfDisposed()
+        // Internal so body-building modules (JSON, Files) can reject a disposed request before they
+        // rent a pooled buffer for it (#1035).
+        internal void ThrowIfDisposed()
         {
             if (_leaseOwner == null)
             {

@@ -125,6 +125,13 @@ namespace TurboHTTP.Auth
         /// Core 1.0 section 3.1.3.7); <c>null</c> skips the nonce check.
         /// </summary>
         public string Nonce { get; set; }
+        /// <summary>
+        /// Key under which <see cref="OAuthClient.ExchangeCodeAsync"/> stores the exchanged token in
+        /// <see cref="OAuthClient.TokenStore"/>, so <see cref="OAuthClient.GetValidTokenAsync"/> and
+        /// <see cref="OAuthTokenProvider"/> find it; for example
+        /// <see cref="OAuthClient.BuildTokenStoreKey"/>. Blank (the default) stores nothing.
+        /// </summary>
+        public string TokenStoreKey { get; set; }
     }
 
     /// <summary> Represents a request to refresh an existing OAuth token. </summary>
