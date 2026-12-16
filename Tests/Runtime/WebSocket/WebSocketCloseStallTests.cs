@@ -105,9 +105,9 @@ namespace TurboHTTP.Tests.WebSocket
         {
             AssertAsync.Run(async () =>
             {
-                // CloseHandshakeTimeout (CreateOptions: 30 s) is longer than the hang guard, so only DisposeAsync's
-                // own 1 s budget can end the close.
+                // DisposeAsync's budget is CloseHandshakeTimeout (#1122), well inside the hang guard.
                 var options = CreateOptions();
+                options.CloseHandshakeTimeout = TimeSpan.FromSeconds(1);
 
                 StallingWriteStream stalling = null;
                 using var peer = new InMemoryWebSocketPeer(inner => stalling = new StallingWriteStream(inner));
