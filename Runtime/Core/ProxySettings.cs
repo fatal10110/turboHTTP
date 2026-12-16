@@ -506,7 +506,7 @@ namespace TurboHTTP.Core
                         "Set ProxySettings.AllowPlaintextProxyAuth = true in UHttpClientOptions.Proxy to use them, or remove them from the variable."));
                 }
 
-                credentials = ParseUserInfo(proxyUri.UserInfo);
+                credentials = ParseUserInfo(proxyUri.UserInfo, envName);
                 proxyUri = new UriBuilder(proxyUri) { UserName = string.Empty, Password = string.Empty }.Uri;
             }
 
@@ -524,13 +524,37 @@ namespace TurboHTTP.Core
         }
 
         // Uri.UserInfo is percent-encoded (RFC 3986 section 3.2.1): split at the first ':' before
-        // decoding, so an encoded ':' (%3A) stays inside the user name or password.
-        private static NetworkCredential ParseUserInfo(string userInfo)
+        // decoding, so an encoded ':' (%3A) can stay inside the password. RFC 7617 section 2: a user-id
+        // containing ':' is invalid (Basic would split it at that colon and send another credential),
+        // and neither part may contain a control character. Such values are rejected with a typed
+        // error that names only the variable, never the value.
+        private static NetworkCredential ParseUserInfo(string userInfo, string envName)
         {
             var separator = userInfo.IndexOf(':');
-            var userName = separator < 0 ? userInfo : userInfo.Substring(0, separator);
-            var password = separator < 0 ? string.Empty : userInfo.Substring(separator + 1);
-            return new NetworkCredential(Uri.UnescapeDataString(userName), Uri.UnescapeDataString(password));
+            var userName = Uri.UnescapeDataString(separator < 0 ? userInfo : userInfo.Substring(0, separator));
+            var password = Uri.UnescapeDataString(separator < 0 ? string.Empty : userInfo.Substring(separator + 1));
+            if (userName.IndexOf(':') >= 0 || ContainsControlCharacter(userName) || ContainsControlCharacter(password))
+            {
+                throw new UHttpException(new UHttpError(
+                    UHttpErrorType.InvalidRequest,
+                    "The " + envName + " environment variable carries proxy credentials that Basic authentication cannot send " +
+                    "(RFC 7617: the user name must not contain ':' and neither part may contain control characters). " +
+                    "Fix the variable, or configure UHttpClientOptions.Proxy.Credentials instead."));
+            }
+
+            return new NetworkCredential(userName, password);
+        }
+
+        private static bool ContainsControlCharacter(string value)
+        {
+            for (var i = 0; i < value.Length; i++)
+            {
+                var c = value[i];
+                if (c < 0x20 || c == 0x7F)
+                    return true;
+            }
+
+            return false;
         }
 
         private static string ResolveEnvironmentProxy(string scheme, bool allowHttpFallbackForHttps, out string envName)

@@ -173,8 +173,9 @@ namespace TurboHTTP.Transport
         }
 
         /// <summary>
-        /// Sends <paramref name="request"/> over HTTP/1.1 or HTTP/2 (direct, or through the proxy in
-        /// <see cref="RequestMetadataKeys.ProxySettings"/>) and reports the response to
+        /// Sends <paramref name="request"/> over HTTP/1.1 or HTTP/2 (direct, or through the proxy
+        /// <c>RequestProxyResolver.ResolveForDispatch</c> selects for the request: a request-level
+        /// <see cref="RequestMetadataKeys.ProxySettings"/> override, else the client's proxy policy) and reports the response to
         /// <paramref name="handler"/>. Network and protocol failures reach the handler as
         /// <see cref="UHttpException"/>; HTTP error statuses are normal responses. Thread-safe: any number
         /// of dispatches may run concurrently.

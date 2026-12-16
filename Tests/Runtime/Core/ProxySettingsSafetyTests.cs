@@ -179,6 +179,43 @@ namespace TurboHTTP.Tests.Core
             });
         }
 
+        [TestCase("http://env%3Auser:env-secret-552@env-proxy.example:3128")]
+        [TestCase("http://env-user:env-secret%0A552@env-proxy.example:3128")]
+        [TestCase("http://env-user:env-secret%7F552@env-proxy.example:3128")]
+        public void EnvProxyUserInfo_NotSendableAsBasic_ThrowsTypedErrorThatDoesNotEchoIt(string envValue)
+        {
+            WithHttpProxyEnv(envValue, () =>
+            {
+                var ex = Assert.Throws<UHttpException>(() => ProxyEnvironmentResolver.Resolve(
+                    new Uri("http://api.example.com/x"),
+                    new ProxySettings { AllowPlaintextProxyAuth = true }));
+
+                Assert.AreEqual(UHttpErrorType.InvalidRequest, ex.HttpError.Type);
+                StringAssert.Contains("HTTP_PROXY", ex.Message);
+                foreach (var text in new[] { ex.Message, ex.ToString() })
+                {
+                    StringAssert.DoesNotContain("env-secret", text);
+                    StringAssert.DoesNotContain("env-user", text);
+                    StringAssert.DoesNotContain("env:user", text);
+                    StringAssert.DoesNotContain("env-proxy.example", text);
+                }
+            });
+        }
+
+        [Test]
+        public void EnvProxyUserInfo_EncodedColonInPassword_StaysInThePassword()
+        {
+            WithHttpProxyEnv("http://env-user:a%3Ab@env-proxy.example:3128", () =>
+            {
+                var resolved = ProxyEnvironmentResolver.Resolve(
+                    new Uri("http://api.example.com/x"),
+                    new ProxySettings { AllowPlaintextProxyAuth = true });
+
+                Assert.AreEqual("env-user", resolved.Credentials.UserName);
+                Assert.AreEqual("a:b", resolved.Credentials.Password);
+            });
+        }
+
         [Test]
         public void EnvProxyUserInfo_ClientRequest_KeepsCredentialsOutOfMetadata()
         {
