@@ -12,6 +12,83 @@ namespace TurboHTTP.Testing
 {
     public sealed partial class RecordReplayTransport
     {
+        // Immutable copy of the caller's RecordReplayRedactionPolicy, taken by the constructor (#1083): a later
+        // change to the caller's sets or placeholder never reaches a transport that is recording, the sets are
+        // never read while the caller mutates them, the names are normalized once instead of per lookup, and
+        // the placeholder is never null.
+        private sealed class RedactionSnapshot
+        {
+            private readonly HashSet<string> _headerNames;
+            private readonly bool _matchSensitiveHeaderPatterns;
+            private readonly HashSet<string> _queryNames;
+            private readonly HashSet<string> _normalizedQueryNames;
+            private readonly HashSet<string> _jsonFieldNames;
+            private readonly HashSet<string> _normalizedJsonFieldNames;
+
+            internal RedactionSnapshot(RecordReplayRedactionPolicy policy)
+            {
+                _headerNames = new HashSet<string>(policy.HeaderNames, StringComparer.OrdinalIgnoreCase);
+                _matchSensitiveHeaderPatterns = policy.MatchSensitiveHeaderPatterns;
+                _queryNames = new HashSet<string>(policy.QueryParameterNames, StringComparer.OrdinalIgnoreCase);
+                _normalizedQueryNames = Normalize(_queryNames);
+                _jsonFieldNames = new HashSet<string>(policy.JsonBodyFieldNames, StringComparer.OrdinalIgnoreCase);
+                _normalizedJsonFieldNames = Normalize(_jsonFieldNames);
+                RedactedValue = policy.RedactedValue ?? RecordReplayRedactionPolicy.DefaultRedactedValue;
+                QueryParameterPredicate = ShouldRedactQueryParameter;
+                FormFieldPredicate = ShouldRedactFormField;
+            }
+
+            internal string RedactedValue { get; }
+            internal int QueryParameterNameCount => _queryNames.Count;
+            internal int JsonBodyFieldNameCount => _jsonFieldNames.Count;
+            internal Func<string, bool> QueryParameterPredicate { get; }
+            internal Func<string, bool> FormFieldPredicate { get; }
+
+            // Same rules as RecordReplayRedactionPolicy.ShouldRedactHeader.
+            internal bool ShouldRedactHeader(string headerName)
+            {
+                if (string.IsNullOrWhiteSpace(headerName))
+                    return false;
+
+                return _headerNames.Contains(headerName)
+                       || (_matchSensitiveHeaderPatterns && SensitiveHeaders.MatchesPattern(headerName.Trim()));
+            }
+
+            internal bool ShouldRedactQueryParameter(string queryKey)
+            {
+                return Matches(_queryNames, _normalizedQueryNames, queryKey);
+            }
+
+            internal bool ShouldRedactJsonField(string fieldName)
+            {
+                return Matches(_jsonFieldNames, _normalizedJsonFieldNames, fieldName);
+            }
+
+            internal bool ShouldRedactFormField(string fieldName)
+            {
+                return Matches(_jsonFieldNames, _normalizedJsonFieldNames, fieldName)
+                       || Matches(_queryNames, _normalizedQueryNames, fieldName);
+            }
+
+            private static HashSet<string> Normalize(HashSet<string> names)
+            {
+                var normalized = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var name in names)
+                    normalized.Add(RecordReplayRedactionPolicy.NormalizeFieldName(name));
+                return normalized;
+            }
+
+            // Same result as RecordReplayRedactionPolicy.MatchesNormalized, with the names normalized up front.
+            private static bool Matches(HashSet<string> names, HashSet<string> normalizedNames, string candidate)
+            {
+                if (string.IsNullOrWhiteSpace(candidate) || names.Count == 0)
+                    return false;
+
+                return names.Contains(candidate)
+                       || normalizedNames.Contains(RecordReplayRedactionPolicy.NormalizeFieldName(candidate));
+            }
+        }
+
         private Dictionary<string, List<string>> ToDictionary(HttpHeaders headers, bool redact)
         {
             var result = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
@@ -33,12 +110,15 @@ namespace TurboHTTP.Testing
                     {
                         // Location, Content-Location, Referer, Link and Refresh carry URLs: user-info and the
                         // sensitive query values are redacted like the match key's query (#1067), so a
-                        // replayed redirect still matches the recorded next hop.
+                        // replayed redirect still matches the recorded next hop. A key-less query component is
+                        // replaced whole, as in the key, and the fragment, which may carry a token, is dropped
+                        // (RFC 3986 sections 3.4, 3.5; #1404).
                         copiedValues.Add(UrlRedaction.RedactUrlHeaderValue(
                             name,
                             value,
-                            _redactionPolicy.ShouldRedactQueryParameter,
-                            _redactionPolicy.RedactedValue));
+                            _redactionPolicy.QueryParameterPredicate,
+                            _redactionPolicy.RedactedValue,
+                            redactOpaqueParts: true));
                     }
                     else
                     {
@@ -163,11 +243,11 @@ namespace TurboHTTP.Testing
             switch (kind)
             {
                 case RedactableBodyKind.Json:
-                    return _redactionPolicy.JsonBodyFieldNames.Count > 0;
+                    return _redactionPolicy.JsonBodyFieldNameCount > 0;
                 case RedactableBodyKind.FormUrlEncoded:
                 case RedactableBodyKind.MultipartFormData:
-                    return _redactionPolicy.JsonBodyFieldNames.Count > 0 ||
-                           _redactionPolicy.QueryParameterNames.Count > 0;
+                    return _redactionPolicy.JsonBodyFieldNameCount > 0 ||
+                           _redactionPolicy.QueryParameterNameCount > 0;
                 default:
                     return false;
             }
@@ -289,7 +369,7 @@ namespace TurboHTTP.Testing
 
         private byte[] RedactJsonBody(ReadOnlyMemory<byte> body)
         {
-            if (_redactionPolicy.JsonBodyFieldNames.Count == 0)
+            if (_redactionPolicy.JsonBodyFieldNameCount == 0)
                 return ToExactByteArray(body);
 
             object parsedBody;
@@ -368,13 +448,13 @@ namespace TurboHTTP.Testing
         // no close delimiter, a part without a name, too many parts) is kept only as the placeholder.
         private byte[] RedactMultipartBody(ReadOnlyMemory<byte> body, string contentType)
         {
-            if (_redactionPolicy.JsonBodyFieldNames.Count == 0 && _redactionPolicy.QueryParameterNames.Count == 0)
+            if (_redactionPolicy.JsonBodyFieldNameCount == 0 && _redactionPolicy.QueryParameterNameCount == 0)
                 return ToExactByteArray(body);
 
             switch (MultipartFormRedaction.Redact(
                         body.Span,
                         contentType,
-                        _redactionPolicy.ShouldRedactFormField,
+                        _redactionPolicy.FormFieldPredicate,
                         _redactionPolicy.RedactedValue,
                         out var redacted))
             {
