@@ -111,6 +111,48 @@ export WSLENV="TURBOHTTP_H2_ROWS_URL:TURBOHTTP_H2_ROWS_ROOT/p"
 
 An in-process server that needs no extra process is #1209; the player-smoke rows are #1210.
 
+## Bidirectional soak (`--only soak`, #1343)
+
+A host-side soak, minutes long, run by hand: CI runs `run.sh` without `--only`, so it never runs there. No docker.
+It checks that a client sending DATA on a socket TCP has blocked still answers the server with WINDOW_UPDATE (the
+HTTP/2 control-frame queue, #686 / #1344).
+
+- **Server**: in-process Kestrel, HTTP/2 over TLS. `SO_SNDBUF` and `SO_RCVBUF` are set on the listening socket
+  before listen (so the SYN-ACK window fits the small buffer) and again on every accepted socket. The values the
+  kernel kept are read back and printed (Linux doubles the request: 4096 becomes 8192). Kestrel's minimum
+  request and response data rates are off, so the client's timers catch a stall first, not the server.
+  `POST /echo` is a full-duplex echo: it reads 16 KB, writes the chunk back and flushes it before the next read,
+  so the server reads the upload only as fast as the client reads the download.
+- **Client**: TurboHTTP has no socket-buffer setting and no connect hook. The harness opens each socket itself,
+  with the same buffers set before connect and `NoDelay` as `HappyEyeballsConnector` sets it. TLS is `SslStream`
+  with ALPN h2 and the platform verifier, which trusts the per-run root through `SSL_CERT_FILE` only (no
+  validation callback). The harness gives the TLS stream to `Http2Connection` as `Http2ConnectionManager` does,
+  then sends every request through `DispatchAsync` with the default `Http2Options` and `StreamingOptions` (60 s
+  `Http2StallTimeoutSeconds`).
+- **Load**: per connection, N workers each POST a 4 MiB body (a seeded pattern) to `/echo`, check that the echo is
+  identical, and repeat until the deadline. After a failure the connection is closed and its slot reconnects, so
+  one stall does not hide the next one. Requests still running two stall periods plus 30 s after the deadline are
+  cancelled and counted as hung.
+- **Result**: progress every 30 s (`NO PROGRESS` marks an interval with no completed request). At the end: the
+  effective buffers, completed requests, MiB each way, throughput, p50/p99/max request latency, and one counter for
+  each failure kind. The kinds are send stall (`HTTP/2 connection send stalled`, #197), response-body stall
+  (`HTTP/2 response body stalled`), ENHANCE_YOUR_CALM (an `Http2ProtocolException` with that code anywhere in the
+  exception chain, such as the client's control-frame queue or CONTINUATION bounds, or a server GOAWAY naming it),
+  body mismatch, hung, and other. The ten most frequent messages are listed. `PASS` needs at least one completed
+  request and zero failures.
+
+| Option (after `--`) | Default |
+| --- | --- |
+| `--duration <s>` | 300 |
+| `--connections <n>` | 2 |
+| `--streams <n>` (concurrent streams per connection, 1 to 100, Kestrel's `MaxStreamsPerConnection`) | 16 |
+| `--body-bytes <n>` | 4194304 |
+| `--socket-buffer <bytes>` (0 = the OS default, autotuned) | 4096 |
+
+To compare with another commit (for example the one before a fix), check it out in a scratch worktree, copy
+`Tools~/h2-interop/` over, and run the same command there: the harness builds against that tree's shadow DLLs.
+Recorded runs: `Development~/docs/implementation-journal/2026-12-h2-bidirectional-soak.md`.
+
 ## Usage
 
 ```bash
@@ -120,6 +162,8 @@ export PATH="$HOME/.dotnet:$PATH" DOTNET_ROOT="$HOME/.dotnet"
 'Tools~/h2-interop/run.sh' --only interop --no-shadow-build
 'Tools~/h2-interop/run.sh' --only interop --row /envoy/   # rows of one server (the others print "no row matches" and fail)
 'Tools~/h2-interop/run.sh' --serve 0                       # Kestrel for the Unity rows, until Ctrl+C (above)
+'Tools~/h2-interop/run.sh' --only soak                     # the bidirectional soak, 5 min (above)
+'Tools~/h2-interop/run.sh' --only soak -- --duration 180 --connections 1 --streams 100
 ```
 
 Exit codes:
@@ -127,6 +171,6 @@ Exit codes:
 - 0: every row passed (or is N/A or KNOWN-FAIL, as above).
 - 1: a row or a precondition failed. Nothing is ever skipped.
 - 2: usage error.
-- 3: dotnet or docker is missing.
+- 3: dotnet or docker is missing (`--only adversarial` and `--only soak` need no docker).
 
-Logs are written to `.build/h2-interop/run` (`interop.log`, `docker-<server>.log`).
+Logs are written to `.build/h2-interop/run` (`interop.log`, `docker-<server>.log`, `soak.log`).
