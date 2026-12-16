@@ -36,7 +36,7 @@ namespace TurboHTTP.Auth
         public string TokenType { get; }
         /// <summary>When the access token expires, in UTC.</summary>
         public DateTime ExpiresAtUtc { get; }
-        /// <summary>The OpenID Connect ID token, or <c>null</c>. It is not validated by this library.</summary>
+        /// <summary>The OpenID Connect ID token, or <c>null</c>. <see cref="OAuthClient.ExchangeCodeAsync"/> validates its <c>iss</c>, <c>aud</c>, <c>azp</c>, <c>exp</c> and <c>nonce</c> claims (OpenID Connect Core 1.0 section 3.1.3.7); its signature is not verified (the token came straight from the token endpoint over TLS), and an ID token returned by a refresh is not validated.</summary>
         public string IdToken { get; }
         /// <summary>The scope the server granted, or <c>null</c> when it did not say.</summary>
         public string Scope { get; }

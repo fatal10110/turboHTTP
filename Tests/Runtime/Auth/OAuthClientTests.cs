@@ -75,7 +75,7 @@ namespace TurboHTTP.Tests.Auth
                 var transport = new MockTransport((request, context, ct) =>
                 {
                     StringAssert.Contains("grant_type=authorization_code", request.GetBodyAsString());
-                    var body = Encoding.UTF8.GetBytes("{\"access_token\":\"access-1\",\"refresh_token\":\"refresh-1\",\"token_type\":\"Bearer\",\"expires_in\":120,\"scope\":\"openid profile\",\"id_token\":\"id-1\"}");
+                    var body = Encoding.UTF8.GetBytes("{\"access_token\":\"access-1\",\"refresh_token\":\"refresh-1\",\"token_type\":\"Bearer\",\"expires_in\":120,\"scope\":\"openid profile\",\"id_token\":\"" + IdToken + "\"}");
                     return Task.FromResult(new UHttpResponse(
                         HttpStatusCode.OK,
                         new HttpHeaders(),
@@ -102,7 +102,7 @@ namespace TurboHTTP.Tests.Auth
                 Assert.AreEqual("access-1", token.AccessToken);
                 Assert.AreEqual("refresh-1", token.RefreshToken);
                 Assert.AreEqual("Bearer", token.TokenType);
-                Assert.AreEqual("id-1", token.IdToken);
+                Assert.AreEqual(IdToken, token.IdToken);
                 Assert.Greater(token.ExpiresAtUtc, DateTime.UtcNow);
             }).GetAwaiter().GetResult();
         }
@@ -443,6 +443,10 @@ namespace TurboHTTP.Tests.Auth
                 StringAssert.DoesNotContain("secret-token", ex.Message);
             }).GetAwaiter().GetResult();
         }
+
+        // exp 4102444800 = 2100-01-01: ExchangeCodeAsync validates the ID token claims (#754).
+        private static readonly string IdToken = OAuthClientHardeningTests.Jwt(
+            "{\"iss\":\"https://auth.example.com\",\"aud\":\"client-1\",\"exp\":4102444800}");
 
         private static OAuthConfig CreateConfig()
         {
