@@ -16,6 +16,11 @@ namespace TurboHTTP.Core
         /// </summary>
         /// <param name="interceptors">The list of interceptors to compose.</param>
         /// <param name="transport">The terminal transport used to send the request.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="interceptors"/> or <paramref name="transport"/> is null.</exception>
+        /// <exception cref="ArgumentException">
+        /// <paramref name="interceptors"/> contains a null element, or an interceptor's
+        /// <see cref="IHttpInterceptor.Wrap"/> returned null.
+        /// </exception>
         public InterceptorPipeline(IReadOnlyList<IHttpInterceptor> interceptors, IHttpTransport transport)
         {
             if (interceptors == null)
@@ -32,6 +37,13 @@ namespace TurboHTTP.Core
 
                 var next = terminal;
                 terminal = interceptor.Wrap(next);
+                if (terminal == null)
+                {
+                    // A null chain would only fail later, at dispatch; reject it while composing (#558).
+                    throw new ArgumentException(
+                        "Interceptor '" + interceptor.GetType().FullName + "' returned a null dispatch function from Wrap.",
+                        nameof(interceptors));
+                }
             }
 
             _pipeline = terminal;
