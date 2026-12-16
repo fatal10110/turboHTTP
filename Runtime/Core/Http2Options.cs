@@ -115,7 +115,8 @@ namespace TurboHTTP.Core
         /// Section 6.5.2): the largest response field section, counted as name + value + 32 bytes per
         /// field, the client accepts. A larger list that still fits the hard limit
         /// (<see cref="MaxDecodedHeaderBytes"/>, raised to this value when lower) fails only its own
-        /// request (stream error); the connection stays usable. Defaults to 65536 (64 KB).
+        /// request (stream error); the connection stays usable. Values above 4 MiB are advertised and
+        /// enforced as 4 MiB, the transport's absolute header block ceiling. Defaults to 65536 (64 KB).
         /// </summary>
         public int MaxHeaderListSize
         {
@@ -132,8 +133,8 @@ namespace TurboHTTP.Core
         /// the buffered encoded block. Used as decompression-bomb protection for HPACK decoding; a block
         /// above it is a connection error, because the HPACK state cannot be kept in sync without
         /// decoding the block (RFC 9113 Section 4.3). The connection uses the larger of this value and
-        /// <see cref="MaxHeaderListSize"/>, so every list within the advertised size is accepted.
-        /// Default is 256KB.
+        /// <see cref="MaxHeaderListSize"/>, so every list within the advertised size is accepted, capped
+        /// at 4 MiB (the transport's absolute header block ceiling). Default is 256KB.
         /// </summary>
         public int MaxDecodedHeaderBytes
         {

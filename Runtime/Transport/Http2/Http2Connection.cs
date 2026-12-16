@@ -132,9 +132,15 @@ namespace TurboHTTP.Transport.Http2
         // The frame-count floor is raised when the byte limit needs more full-size frames (#681).
         internal const int MaxContinuationFramesPerHeaderBlock = 128;
 
+        // Absolute ceiling on one header block (encoded and decoded) and on the advertised
+        // SETTINGS_MAX_HEADER_LIST_SIZE, whatever the options say: a peer-controlled size stays bounded
+        // even when MaxHeaderListSize or MaxDecodedHeaderBytes is set to int.MaxValue (#681).
+        internal const int MaxHeaderBlockBytesCeiling = 4 * 1024 * 1024;
+
         // Hard limit on one header block, encoded (buffered) and decoded: the larger of
         // MaxDecodedHeaderBytes and the advertised MaxHeaderListSize, so every list within the advertised
-        // size is accepted and a larger one that fits is only a stream error (#681).
+        // size is accepted and a larger one that fits is only a stream error (#681); never above
+        // MaxHeaderBlockBytesCeiling.
         private readonly int _maxHeaderBlockBytes;
 
         // Initialization handshake
@@ -201,7 +207,8 @@ namespace TurboHTTP.Transport.Http2
             Port = port;
             _codec = new Http2FrameCodec(stream);
             _hpackEncoder = new HpackEncoder();
-            _maxHeaderBlockBytes = Math.Max(options.MaxDecodedHeaderBytes, options.MaxHeaderListSize);
+            _maxHeaderBlockBytes = Math.Min(MaxHeaderBlockBytesCeiling,
+                Math.Max(options.MaxDecodedHeaderBytes, options.MaxHeaderListSize));
             _hpackDecoder = new HpackDecoder(maxDecodedHeaderBytes: _maxHeaderBlockBytes);
             _schemeHeader = "https";
             _localSettings = new Http2Settings(options);

@@ -372,6 +372,64 @@ namespace TurboHTTP.Tests.Transport.Http2
             });
         }
 
+        [Test]
+        public void MaxHeaderListSize_IntMax_IsAdvertisedAsCeiling()
+        {
+            var options = new Http2Options { MaxHeaderListSize = int.MaxValue };
+            var local = new Http2Settings(options);
+            Assert.AreEqual(Http2Connection.MaxHeaderBlockBytesCeiling, local.MaxHeaderListSize,
+                "The enforced list size (ApplyDecodedHeaders) is the clamped value");
+
+            bool found = false;
+            foreach (var (id, value) in Http2Settings.ParsePayload(local.SerializeClientSettings()))
+            {
+                if (id != Http2SettingId.MaxHeaderListSize)
+                    continue;
+                found = true;
+                Assert.AreEqual((uint)Http2Connection.MaxHeaderBlockBytesCeiling, value, "Advertised = enforced");
+            }
+            Assert.IsTrue(found);
+        }
+
+        [Test]
+        public void MaxHeaderListSize_IntMax_HeaderBlockAboveCeiling_IsEnhanceYourCalm()
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var cts = new CancellationTokenSource(15000);
+                var options = new Http2Options { MaxHeaderListSize = int.MaxValue, MaxDecodedHeaderBytes = int.MaxValue };
+                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token, options);
+                var serverCodec = new Http2FrameCodec(serverStream);
+
+                var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/flood"));
+                var task = conn.SendRequestAsync(request, new RequestContext(request), cts.Token).AsTask();
+                var headers = await serverCodec.ReadFrameAsync(16384, cts.Token);
+
+                // One byte past the ceiling, in full-size frames: rejected on buffering, before any decode.
+                var block = new byte[Http2Connection.MaxHeaderBlockBytesCeiling + 1];
+                var writeTask = Task.Run(() =>
+                    WriteChunkedFieldBlockAsync(serverCodec, headers.StreamId, block, endStream: false, cts.Token));
+
+                var goaway = await ReadMatchingFrameAsync(serverCodec, f => f.Type == Http2FrameType.GoAway, 10000);
+                Assert.AreEqual((uint)Http2ErrorCode.EnhanceYourCalm, ReadGoAwayErrorCode(goaway),
+                    "CLAUDE.md section 3 / RFC 9113 Section 10.5.1: the buffered block stays bounded");
+
+                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await task);
+                Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+
+                conn.Dispose();
+                cts.Cancel();
+                try
+                {
+                    await writeTask;
+                }
+                catch (Exception)
+                {
+                    // The client closed the connection while the flood was still being written.
+                }
+            });
+        }
+
         private static Task WriteServerSettingsAsync(Http2FrameCodec codec, byte[] payload, CancellationToken ct)
         {
             return codec.WriteFrameAsync(new Http2Frame

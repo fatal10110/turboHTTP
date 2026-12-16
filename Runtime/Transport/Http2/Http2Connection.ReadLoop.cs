@@ -597,9 +597,10 @@ namespace TurboHTTP.Transport.Http2
             }
         }
 
-        // Encoded block cap: the hard header block limit (at least the advertised header list size, whose
-        // per-field 32-byte overhead covers the encoding overhead), never below one full frame so a
-        // single-frame block that is accepted is also accepted when split.
+        // Encoded block cap: the hard header block limit (at least the advertised header list size),
+        // never below one full frame so a single-frame block that is accepted is also accepted when split.
+        // Huffman codes can expand a field past its list size (RFC 7541 Appendix B); such a block is a
+        // connection error, which RFC 9113 Section 10.5.1 allows.
         private int HeaderBlockByteLimit => Math.Max(_inboundMaxFrameSize, _maxHeaderBlockBytes);
 
         // CONTINUATION count cap: 128, or more when the byte limit needs more full-size frames.
