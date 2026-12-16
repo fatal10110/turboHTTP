@@ -125,8 +125,9 @@ namespace TurboHTTP.Editor
 
         /// <summary>
         /// The policy the window display (when masking is on) and every export apply: the active capture
-        /// policy with <see cref="RedactionPolicy.DefaultSensitiveHeaderNames"/> and URL query-value redaction
-        /// always added, so custom sensitive headers stay masked and defaults cannot be dropped from an export.
+        /// policy with <see cref="RedactionPolicy.DefaultSensitiveHeaderNames"/>, the default credential header
+        /// name pattern (#1066) and URL query-value redaction always added, so custom sensitive headers stay
+        /// masked and defaults cannot be dropped from an export.
         /// </summary>
         internal static RedactionPolicy ResolveExportPolicy(RedactionPolicy activePolicy)
         {
@@ -137,14 +138,7 @@ namespace TurboHTTP.Editor
                 return cached.Export;
             }
 
-            var defaults = RedactionPolicy.DefaultSensitiveHeaderNames;
-            var names = new string[defaults.Count];
-            for (int i = 0; i < names.Length; i++)
-            {
-                names[i] = defaults[i];
-            }
-
-            var export = activePolicy.WithSensitiveHeaders(names).WithQueryValueRedaction(true);
+            var export = activePolicy.WithDefaultSensitiveHeaders().WithQueryValueRedaction(true);
             Volatile.Write(ref _exportPolicyCache, new ExportPolicyCache(activePolicy, export));
             return export;
         }

@@ -240,7 +240,7 @@ namespace TurboHTTP.Tests.Observability
         {
             var policy = RedactionPolicy.Default;
             Assert.AreEqual(
-                "https://[REDACTED]@h.test/p?a=[REDACTED]#f",
+                "https://[REDACTED]@h.test/p?a=[REDACTED]",
                 policy.RedactHeaderValue("location", "https://u:p@h.test/p?a=1#f"));
             Assert.AreEqual(
                 "<https://h.test/1?a=[REDACTED]>; rel=next, <https://h.test/2>; rel=last",

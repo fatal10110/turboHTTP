@@ -161,11 +161,11 @@ namespace TurboHTTP.Tests.Pipeline
         }
 
         [Test]
-        public void RedactUrl_KeepsNamesFlagsAndFragment()
+        public void RedactUrl_KeepsNamesRedactsKeylessComponentsAndDropsFragment()
         {
             var policy = RedactionPolicy.Default;
             Assert.AreEqual(
-                "https://h/p?a=[REDACTED]&flag&empty=#frag",
+                "https://h/p?a=[REDACTED]&[REDACTED]&empty=",
                 policy.RedactUrl("https://h/p?a=1&flag&empty=#frag"));
             Assert.AreEqual("https://h/p", policy.RedactUrl("https://h/p"));
             Assert.AreEqual("/relative?x=[REDACTED]", policy.RedactUrl("/relative?x=y"));
