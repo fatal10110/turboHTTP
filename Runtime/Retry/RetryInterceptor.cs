@@ -55,8 +55,8 @@ namespace TurboHTTP.Retry
                     handler,
                     cancellationToken,
                     ResponseDiscardTimeout,
-                    _policy.MaxDelay);
-                var terminalObserver = new RetryTerminalObserverHandler(handler);
+                    _policy);
+                var terminalObserver = new RetryTerminalObserverHandler(handler, _policy);
 
                 while (true)
                 {
@@ -160,11 +160,13 @@ namespace TurboHTTP.Retry
         private sealed class RetryTerminalObserverHandler : IHttpHandler
         {
             private readonly IHttpHandler _inner;
+            private readonly RetryPolicy _policy;
             private bool _forwardRequestStart;
 
-            internal RetryTerminalObserverHandler(IHttpHandler inner)
+            internal RetryTerminalObserverHandler(IHttpHandler inner, RetryPolicy policy)
             {
                 _inner = inner ?? throw new ArgumentNullException(nameof(inner));
+                _policy = policy ?? throw new ArgumentNullException(nameof(policy));
             }
 
             internal bool WasRetryableFailure { get; private set; }
@@ -195,14 +197,14 @@ namespace TurboHTTP.Retry
                 RequestContext context)
             {
                 WasCommitted = true;
-                WasRetryableFailure |= statusCode >= 500 && statusCode < 600;
+                WasRetryableFailure |= _policy.IsRetryableStatus(statusCode);
                 return _inner.OnResponseStartAsync(statusCode, headers, body, context);
             }
 
             public void OnResponseError(UHttpException error, RequestContext context)
             {
                 DeliveredError = true;
-                WasRetryableFailure |= error?.HttpError != null && error.HttpError.IsRetryable();
+                WasRetryableFailure |= _policy.IsRetryableError(error);
                 _inner.OnResponseError(error, context);
             }
         }

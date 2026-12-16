@@ -342,8 +342,10 @@ namespace TurboHTTP.Core
         {
             if (_maxBodyBytes > 0 && bufferedBytes > _maxBodyBytes)
             {
+                // A local policy limit, not a network failure: the same response exceeds it on every
+                // attempt, so it must not be retryable (#540).
                 throw new UHttpException(new UHttpError(
-                    UHttpErrorType.NetworkError,
+                    UHttpErrorType.LimitExceeded,
                     $"Response body exceeds maximum size for a buffered response ({_maxBodyBytes} bytes, " +
                     "UHttpClientOptions.MaxBufferedResponseBodySize)"));
             }

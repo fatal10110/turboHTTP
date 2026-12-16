@@ -13,6 +13,7 @@ namespace TurboHTTP.Retry
         private readonly CancellationToken _dispatchCancellationToken;
         private readonly TimeSpan _responseDiscardTimeout;
         private readonly TimeSpan _maxRetryAfter;
+        private readonly RetryPolicy _policy;
         private bool _committed;
         private bool _forwardRequestStart;
 
@@ -20,7 +21,7 @@ namespace TurboHTTP.Retry
             IHttpHandler inner,
             CancellationToken dispatchCancellationToken,
             TimeSpan responseDiscardTimeout,
-            TimeSpan maxRetryAfter)
+            RetryPolicy policy)
         {
             _inner = inner ?? throw new ArgumentNullException(nameof(inner));
             _dispatchCancellationToken = dispatchCancellationToken;
@@ -28,7 +29,8 @@ namespace TurboHTTP.Retry
                 throw new ArgumentOutOfRangeException(nameof(responseDiscardTimeout));
 
             _responseDiscardTimeout = responseDiscardTimeout;
-            _maxRetryAfter = maxRetryAfter;
+            _policy = policy ?? throw new ArgumentNullException(nameof(policy));
+            _maxRetryAfter = policy.MaxDelay;
         }
 
         internal bool WasRetryable { get; private set; }
@@ -37,7 +39,7 @@ namespace TurboHTTP.Retry
         internal TimeSpan? RetryAfterDelay { get; private set; }
 
         /// <summary>
-        /// True when the last response was a retryable 5xx whose <c>Retry-After</c> exceeded the
+        /// True when the last response had a retryable status (<see cref="RetryPolicy.RetryableStatusCodes"/>) whose <c>Retry-After</c> exceeded the
         /// policy's <c>MaxDelay</c>; the response was then delivered to the caller instead of retried.
         /// </summary>
         internal bool RetryAfterExceededCap { get; private set; }
@@ -67,7 +69,9 @@ namespace TurboHTTP.Retry
             IResponseBodySource body,
             RequestContext context)
         {
-            if (statusCode >= 500 && statusCode < 600)
+            // Only the policy's statuses are retried (default 500, 502, 503, 504; #513). Any other
+            // status, including 501, 505 and 511, is committed to the caller below.
+            if (_policy.IsRetryableStatus(statusCode))
             {
                 var retryAfter = ParseRetryAfter(headers);
                 if (retryAfter.HasValue && retryAfter.Value > _maxRetryAfter)
@@ -82,7 +86,7 @@ namespace TurboHTTP.Retry
                     return;
                 }
 
-                // Retryable 5xx responses are suppressed so the outer interceptor can re-dispatch.
+                // Retryable responses are suppressed so the outer interceptor can re-dispatch.
                 WasRetryable = true;
                 RetryAfterDelay = retryAfter;
                 if (body != null)
@@ -96,7 +100,7 @@ namespace TurboHTTP.Retry
 
         public void OnResponseError(UHttpException error, RequestContext context)
         {
-            if (error?.HttpError != null && error.HttpError.IsRetryable())
+            if (_policy.IsRetryableError(error))
             {
                 WasRetryable = true;
                 if (_committed)
@@ -131,11 +135,8 @@ namespace TurboHTTP.Retry
                 if (string.IsNullOrWhiteSpace(value))
                     continue;
 
-                if (int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var seconds) &&
-                    seconds >= 0)
-                {
-                    return TimeSpan.FromSeconds(seconds);
-                }
+                if (TryParseDelaySeconds(value, out var delaySeconds))
+                    return delaySeconds;
 
                 if (DateTimeOffset.TryParse(
                     value,
@@ -149,6 +150,42 @@ namespace TurboHTTP.Retry
             }
 
             return null;
+        }
+
+        // Whole seconds TimeSpan can hold; a larger delay saturates to TimeSpan.MaxValue.
+        private const long MaxDelaySeconds = long.MaxValue / TimeSpan.TicksPerSecond;
+
+        /// <summary>
+        /// Parses <c>delay-seconds = 1*DIGIT</c> (RFC 9110 section 10.2.3) of any length: a value too
+        /// large for <see cref="TimeSpan"/> (including one beyond <see cref="long.MaxValue"/>) saturates
+        /// to <see cref="TimeSpan.MaxValue"/> instead of being treated as absent (#515), so it stays
+        /// above any <see cref="RetryPolicy.MaxDelay"/> and the response is returned to the caller.
+        /// </summary>
+        internal static bool TryParseDelaySeconds(string value, out TimeSpan delay)
+        {
+            delay = default;
+            if (string.IsNullOrEmpty(value))
+                return false;
+
+            long seconds = 0;
+            bool saturated = false;
+            for (int i = 0; i < value.Length; i++)
+            {
+                int digit = value[i] - '0';
+                if (digit < 0 || digit > 9)
+                    return false;
+
+                if (!saturated)
+                {
+                    if (seconds > (MaxDelaySeconds - digit) / 10)
+                        saturated = true;
+                    else
+                        seconds = (seconds * 10) + digit;
+                }
+            }
+
+            delay = saturated ? TimeSpan.MaxValue : TimeSpan.FromTicks(seconds * TimeSpan.TicksPerSecond);
+            return true;
         }
     }
 }

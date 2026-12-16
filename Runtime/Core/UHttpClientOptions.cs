@@ -163,7 +163,7 @@ namespace TurboHTTP.Core
         /// <summary>
         /// Maximum size, in bytes, of a response body that is collected into memory
         /// (<see cref="UHttpClient.SendBufferedAsync"/> and the other buffered APIs). A larger body fails the
-        /// request with a <see cref="UHttpErrorType.NetworkError"/> and the transfer is aborted.
+        /// request with a non-retryable <see cref="UHttpErrorType.LimitExceeded"/> and the transfer is aborted.
         /// Defaults to 100 MB; 0 means unlimited. Streaming responses
         /// (<see cref="UHttpClient.SendStreamingAsync"/>) are not capped by this option, because their
         /// bytes do not accumulate in memory; <see cref="Http2Options.MaxResponseBodySize"/> is an
