@@ -21,12 +21,14 @@ namespace TurboHTTP.WebSocket
         private IWebSocketClient _client;
         private CancellationTokenSource _lifecycleCts;
         private Task _receivePumpTask;
-        private BoundedAsyncQueue<WebSocketMessage> _incomingQueue;
+
+        // The session's delivery queue (swapped by ConnectAsync under _sync), receive exclusivity and OnMessage
+        // dispatch, shared with WebSocketClient (#1101). It is the only queue holding the receive budget: the inner
+        // client is a pass-through over its connection's one-message hand-off (#1099).
+        private readonly WebSocketReceiveFrontEnd _receiver;
 
         private int _disposed;
         private int _manualClose;
-        private int _receiveInProgress;
-        private int _receiveAllInProgress;
         private int _reconnectLoopActive;
         private int _closedEventRaised;
         private int _nextReconnectAttempt = 1;
@@ -59,7 +61,12 @@ namespace TurboHTTP.WebSocket
         /// <inheritdoc />
         public event Action OnConnected;
         /// <inheritdoc />
-        public event Action<WebSocketMessage> OnMessage;
+        public event Action<WebSocketMessage> OnMessage
+        {
+            add => _receiver.AddHandler(value);
+            remove => _receiver.RemoveHandler(value);
+        }
+
         /// <inheritdoc />
         public event Action<WebSocketException> OnError;
         /// <inheritdoc />
@@ -75,13 +82,14 @@ namespace TurboHTTP.WebSocket
 
         /// <summary>Creates a reconnecting client that uses the transport registered with <see cref="WebSocketTransportFactory"/>.</summary>
         public ResilientWebSocketClient()
+            : this(null, null)
         {
         }
 
         /// <summary>Creates a reconnecting client over <paramref name="transport"/>; the caller keeps ownership of the transport.</summary>
         public ResilientWebSocketClient(IWebSocketTransport transport)
+            : this(transport ?? throw new ArgumentNullException(nameof(transport)), null)
         {
-            _providedTransport = transport ?? throw new ArgumentNullException(nameof(transport));
         }
 
         /// <summary>
@@ -93,7 +101,14 @@ namespace TurboHTTP.WebSocket
         {
             _providedTransport = transport;
             _boundOptions = options;
+            _receiver = new WebSocketReceiveFrontEnd(ThrowIfDisposed, null, RaiseError);
         }
+
+        /// <summary>The receive front end and its delivery queue (tests and diagnostics).</summary>
+        internal WebSocketReceiveFrontEnd Receiver => _receiver;
+
+        /// <summary>The current inner connection, or null between connections (tests and diagnostics).</summary>
+        internal WebSocketConnection CurrentConnection => (Volatile.Read(ref _client) as WebSocketClient)?.Connection;
 
         /// <inheritdoc />
         public WebSocketState State
@@ -184,8 +199,7 @@ namespace TurboHTTP.WebSocket
 
                     _uri = uri;
                     _options = options;
-                    previousQueue = _incomingQueue;
-                    _incomingQueue = WebSocketMessageQueue.Create(options);
+                    previousQueue = _receiver.ReplaceQueue(WebSocketMessageQueue.Create(options));
                     if (ReferenceEquals(_receivePumpTask, previousPump))
                         _receivePumpTask = null;
                     _lifecycleCts?.Dispose();
@@ -280,9 +294,10 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <inheritdoc />
-        public async ValueTask<WebSocketMessage> ReceiveAsync(CancellationToken ct = default)
+        public ValueTask<WebSocketMessage> ReceiveAsync(CancellationToken ct = default)
         {
-            return await ReceiveCoreAsync(ct, fromAsyncEnumerable: false).ConfigureAwait(false);
+            // Before the first ConnectAsync the front end has no queue and throws InvalidOperationException (#1101).
+            return _receiver.ReceiveAsync(ct);
         }
 
         /// <inheritdoc />
@@ -297,46 +312,7 @@ namespace TurboHTTP.WebSocket
                     "ReceiveAllAsync requires Open, Connecting, Closing, or Closed state. Current state: " + state + ".");
             }
 
-            if (Interlocked.CompareExchange(ref _receiveAllInProgress, 1, 0) != 0)
-                throw new InvalidOperationException("Concurrent ReceiveAllAsync calls are not supported.");
-
-            if (Volatile.Read(ref _receiveInProgress) != 0)
-            {
-                Interlocked.Exchange(ref _receiveAllInProgress, 0);
-                throw new InvalidOperationException("ReceiveAllAsync cannot start while ReceiveAsync is in progress.");
-            }
-
-            return new WebSocketAsyncEnumerable(
-                token => ReceiveCoreAsync(token, fromAsyncEnumerable: true),
-                () => Interlocked.Exchange(ref _receiveAllInProgress, 0),
-                ct);
-        }
-
-        private async ValueTask<WebSocketMessage> ReceiveCoreAsync(CancellationToken ct, bool fromAsyncEnumerable)
-        {
-            ThrowIfDisposed();
-
-            if (!fromAsyncEnumerable && Volatile.Read(ref _receiveAllInProgress) != 0)
-                throw new InvalidOperationException("ReceiveAsync cannot run while ReceiveAllAsync is active.");
-
-            if (Interlocked.CompareExchange(ref _receiveInProgress, 1, 0) != 0)
-                throw new InvalidOperationException("Concurrent ReceiveAsync calls are not supported.");
-
-            try
-            {
-                return await _incomingQueue.DequeueAsync(ct).ConfigureAwait(false);
-            }
-            catch (AsyncQueueCompletedException ex)
-            {
-                throw new WebSocketException(
-                    WebSocketError.ConnectionClosed,
-                    "WebSocket connection is closed.",
-                    ex);
-            }
-            finally
-            {
-                Interlocked.Exchange(ref _receiveInProgress, 0);
-            }
+            return _receiver.ReceiveAll(ct);
         }
 
         /// <inheritdoc />
@@ -458,9 +434,8 @@ namespace TurboHTTP.WebSocket
             if (stopPreviousReceivePump)
                 await StopReceivePumpAsync().ConfigureAwait(false);
 
-            var nextClient = _providedTransport != null
-                ? (IWebSocketClient)new WebSocketClient(_providedTransport)
-                : new WebSocketClient();
+            // #1099: the inner client has no delivery queue of its own; the pump below reads its connection directly.
+            IWebSocketClient nextClient = WebSocketClient.CreatePassThrough(_providedTransport);
             nextClient.OnMetricsUpdated += HandleChildMetricsUpdated;
             nextClient.OnConnectionQualityChanged += HandleChildConnectionQualityChanged;
 
@@ -520,85 +495,19 @@ namespace TurboHTTP.WebSocket
 
         private async Task RunReceivePumpAsync(IWebSocketClient client, CancellationToken ct)
         {
-            WebSocketException terminalError = null;
-
-            try
-            {
-                while (!ct.IsCancellationRequested)
-                {
-                    var message = await client.ReceiveAsync(ct).ConfigureAwait(false);
-
-                    // A successfully received application message marks the connection as healthy again.
-                    Interlocked.Exchange(ref _nextReconnectAttempt, 1);
-
-                    var messageHandler = OnMessage;
-                    if (messageHandler == null)
-                    {
-                        // Pull-only consumer: lossless, the puller drives backpressure.
-                        try
-                        {
-                            await _incomingQueue.EnqueueAsync(message, ct).ConfigureAwait(false);
-                        }
-                        catch
-                        {
-                            message.Dispose();
-                            throw;
-                        }
-
-                        continue;
-                    }
-
-                    // Handlers subscribed: never wait on the pull queue, or an event-only consumer stalls
-                    // this pump and the inner connection's read loop (#78). The copy is taken before the
-                    // original is published to a puller that may dispose it.
-                    var detachedCopy = WebSocketClient.PublishDroppingOldest(_incomingQueue, message);
-                    RaiseMessage(messageHandler, detachedCopy);
-                }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                // Expected when disposing/closing.
-            }
-            catch (AsyncQueueCompletedException ex)
-            {
-                terminalError = new WebSocketException(
-                    WebSocketError.ConnectionClosed,
-                    "WebSocket receive queue is completed.",
-                    ex);
-            }
-            catch (WebSocketException ex)
-            {
-                terminalError = ex;
-            }
-            catch (ObjectDisposedException) when (ct.IsCancellationRequested)
-            {
-                // Expected during disposal.
-            }
-            catch (Exception ex)
-            {
-                terminalError = new WebSocketException(
-                    WebSocketError.ReceiveFailed,
-                    "WebSocket receive pump failed.",
-                    ex);
-            }
+            // The session's queue, swapped only by a ConnectAsync that first waits for this pump to end (#1100).
+            var terminalError = await _receiver
+                .PumpAsync(client.ReceiveAsync, _receiver.Queue, ResetReconnectAttempts, ct)
+                .ConfigureAwait(false);
 
             if (terminalError != null && !ct.IsCancellationRequested)
                 await HandleUnexpectedDisconnectAsync(client, terminalError, ct).ConfigureAwait(false);
         }
 
-        private void RaiseMessage(Action<WebSocketMessage> messageHandler, WebSocketMessage detachedCopy)
+        // A successfully received application message marks the connection as healthy again.
+        private void ResetReconnectAttempts()
         {
-            try
-            {
-                messageHandler(detachedCopy);
-            }
-            catch (Exception ex)
-            {
-                RaiseError(new WebSocketException(
-                    WebSocketError.ReceiveFailed,
-                    "WebSocket OnMessage callback failed.",
-                    ex));
-            }
+            Interlocked.Exchange(ref _nextReconnectAttempt, 1);
         }
 
         private async Task HandleUnexpectedDisconnectAsync(
@@ -632,7 +541,7 @@ namespace TurboHTTP.WebSocket
                             ex,
                             terminalError.CloseCode,
                             terminalError.CloseReason);
-                        _incomingQueue?.Complete(closedBy);
+                        _receiver.Complete(closedBy);
                     }
                     finally
                     {
@@ -827,7 +736,7 @@ namespace TurboHTTP.WebSocket
             // The connection ended on its own: messages already queued stay readable ahead of the
             // ConnectionClosed error (#1106, as WebSocketClient does since #217). Explicit CloseAsync, Abort
             // and Dispose drain whatever is left.
-            _incomingQueue?.Complete(terminalError);
+            _receiver.Complete(terminalError);
             return terminalError;
         }
 
@@ -950,16 +859,12 @@ namespace TurboHTTP.WebSocket
 
         private void CompleteAndDrainQueue(Exception error)
         {
-            CompleteAndDrainQueue(_incomingQueue, error);
+            _receiver.CompleteAndDrain(error);
         }
 
         private static void CompleteAndDrainQueue(BoundedAsyncQueue<WebSocketMessage> queue, Exception error)
         {
-            if (queue == null)
-                return;
-
-            queue.Complete(error);
-            queue.Drain(static message => message?.Dispose());
+            WebSocketReceiveFrontEnd.CompleteAndDrain(queue, error);
         }
 
         private bool IsClosedByCaller()

@@ -22,19 +22,28 @@ namespace TurboHTTP.WebSocket
         private bool _ownsTransport;
         private WebSocketConnection _connection;
         private WebSocketConnectionOptions _options;
-        private BoundedAsyncQueue<WebSocketMessage> _messageQueue;
         private CancellationTokenSource _listenerCts;
         private Task _listenerTask;
 
+        // The delivery queue, receive exclusivity and OnMessage dispatch, shared with ResilientWebSocketClient (#1101).
+        private readonly WebSocketReceiveFrontEnd _receiver;
+
+        // Inner client of a ResilientWebSocketClient (#1099): no delivery queue and no listener; ReceiveAsync reads
+        // the connection's one-message hand-off directly, and the resilient client's pump is its only consumer.
+        private readonly bool _passThrough;
+
         private int _disposed;
-        private int _receiveInProgress;
-        private int _receiveAllInProgress;
         private int _closeEventRaised;
 
         /// <inheritdoc />
         public event Action OnConnected;
         /// <inheritdoc />
-        public event Action<WebSocketMessage> OnMessage;
+        public event Action<WebSocketMessage> OnMessage
+        {
+            add => _receiver.AddHandler(value);
+            remove => _receiver.RemoveHandler(value);
+        }
+
         /// <inheritdoc />
         public event Action<WebSocketException> OnError;
         /// <inheritdoc />
@@ -46,22 +55,42 @@ namespace TurboHTTP.WebSocket
 
         /// <summary>Creates a client that uses the transport registered with <see cref="WebSocketTransportFactory"/>; that transport is created at connect and disposed by the client.</summary>
         public WebSocketClient()
+            : this(null, null)
         {
         }
 
         /// <summary>Creates a client over <paramref name="transport"/>; the caller keeps ownership of the transport.</summary>
         public WebSocketClient(IWebSocketTransport transport)
+            : this(transport ?? throw new ArgumentNullException(nameof(transport)), null)
         {
-            _providedTransport = transport ?? throw new ArgumentNullException(nameof(transport));
         }
 
         // Used by Create: options already cloned and validated; a null transport means the registered default
         // factory (#1110).
-        private WebSocketClient(IWebSocketTransport transport, WebSocketConnectionOptions options)
+        private WebSocketClient(IWebSocketTransport transport, WebSocketConnectionOptions options, bool passThrough = false)
         {
             _providedTransport = transport;
             _boundOptions = options;
+            _passThrough = passThrough;
+            _receiver = new WebSocketReceiveFrontEnd(EnsureCanReceive, GetCloseStatus, RaiseError);
         }
+
+        /// <summary>
+        /// The inner client of a <see cref="ResilientWebSocketClient"/>: <see cref="ReceiveAsync"/> reads the
+        /// connection directly, so the resilient client's delivery queue is the only one holding the receive budget
+        /// (#1099). Only <see cref="ReceiveAsync"/> receives; <c>OnMessage</c> and <c>ReceiveAllAsync</c> are not used.
+        /// A null transport means the registered default factory.
+        /// </summary>
+        internal static WebSocketClient CreatePassThrough(IWebSocketTransport transport)
+        {
+            return new WebSocketClient(transport, null, passThrough: true);
+        }
+
+        /// <summary>The current connection (tests and diagnostics).</summary>
+        internal WebSocketConnection Connection => Volatile.Read(ref _connection);
+
+        /// <summary>The receive front end and its delivery queue (tests and diagnostics).</summary>
+        internal WebSocketReceiveFrontEnd Receiver => _receiver;
 
         /// <summary>
         /// Validates and clones <paramref name="options"/> and returns a client bound to them: a
@@ -180,7 +209,10 @@ namespace TurboHTTP.WebSocket
                 if (_ownsTransport)
                     DisposeTransportIfOwned();
 
-                CompleteAndDrainQueue(null);
+                // #208: a new delivery queue per connection; the previous one is released here. The pass-through
+                // inner client of a resilient client has none (#1099).
+                queue = _passThrough ? null : WebSocketMessageQueue.Create(options);
+                WebSocketReceiveFrontEnd.CompleteAndDrain(_receiver.ReplaceQueue(queue), null);
 
                 // #208: the previous listener is canceled (not just disposed) and observed below; it
                 // only ever completes the queue it was started with, never the new one.
@@ -190,8 +222,6 @@ namespace TurboHTTP.WebSocket
                 _listenerTask = null;
 
                 _options = options;
-                queue = WebSocketMessageQueue.Create(options);
-                Volatile.Write(ref _messageQueue, queue);
                 listenerCts = new CancellationTokenSource();
                 listenerToken = listenerCts.Token;
                 _listenerCts = listenerCts;
@@ -223,7 +253,12 @@ namespace TurboHTTP.WebSocket
 
             try
             {
-                await connection.ConnectAsync(uri, transport, options, ct).ConfigureAwait(false);
+                // #1099: the connection's queue is a one-message hand-off; the delivery queue holds the budget.
+                await connection.ConnectAsync(
+                    uri,
+                    transport,
+                    WebSocketReceiveFrontEnd.CreateConnectionOptions(options),
+                    ct).ConfigureAwait(false);
             }
             catch
             {
@@ -236,11 +271,14 @@ namespace TurboHTTP.WebSocket
             // awaiting it keeps its last OnMessage ahead of this connection's OnConnected.
             await ObservePreviousListenerAsync(previousListener, previousListenerCts).ConfigureAwait(false);
 
-            var listenerTask = RunReceiveListenerAsync(connection, queue, listenerToken);
-            lock (_sync)
+            if (!_passThrough)
             {
-                if (ReferenceEquals(_listenerCts, listenerCts))
-                    _listenerTask = listenerTask;
+                var listenerTask = RunReceiveListenerAsync(connection, queue, listenerToken);
+                lock (_sync)
+                {
+                    if (ReferenceEquals(_listenerCts, listenerCts))
+                        _listenerTask = listenerTask;
+                }
             }
 
             // #1116: a throwing handler does not turn the completed connect into a failure.
@@ -276,9 +314,9 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <inheritdoc />
-        public async ValueTask<WebSocketMessage> ReceiveAsync(CancellationToken ct = default)
+        public ValueTask<WebSocketMessage> ReceiveAsync(CancellationToken ct = default)
         {
-            return await ReceiveCoreAsync(ct, fromAsyncEnumerable: false).ConfigureAwait(false);
+            return _passThrough ? ReceiveFromConnectionAsync(ct) : _receiver.ReceiveAsync(ct);
         }
 
         /// <inheritdoc />
@@ -295,27 +333,18 @@ namespace TurboHTTP.WebSocket
                     "ReceiveAllAsync requires Open, Closing, or Closed state. Current state: " + state + ".");
             }
 
-            if (Interlocked.CompareExchange(ref _receiveAllInProgress, 1, 0) != 0)
-                throw new InvalidOperationException("Concurrent ReceiveAllAsync calls are not supported.");
-
-            if (Volatile.Read(ref _receiveInProgress) != 0)
-            {
-                Interlocked.Exchange(ref _receiveAllInProgress, 0);
-                throw new InvalidOperationException("ReceiveAllAsync cannot start while ReceiveAsync is in progress.");
-            }
-
-            return new WebSocketAsyncEnumerable(
-                token => ReceiveCoreAsync(token, fromAsyncEnumerable: true),
-                () => Interlocked.Exchange(ref _receiveAllInProgress, 0),
-                ct);
+            return _receiver.ReceiveAll(ct);
         }
 
-        private async ValueTask<WebSocketMessage> ReceiveCoreAsync(CancellationToken ct, bool fromAsyncEnumerable)
+        /// <summary>
+        /// Runs before every receive. Closed is not an error by itself (#217): messages received before the
+        /// peer's close frame stay readable; the queue the listener completes after them then reports
+        /// ConnectionClosed.
+        /// </summary>
+        private void EnsureCanReceive()
         {
             ThrowIfDisposed();
 
-            // Closed is not an error by itself (#217): messages received before the peer's close frame
-            // stay readable; the queue the listener completes after them then reports ConnectionClosed.
             var state = State;
             if (state != WebSocketState.Open &&
                 state != WebSocketState.Closing &&
@@ -324,33 +353,23 @@ namespace TurboHTTP.WebSocket
                 throw new InvalidOperationException(
                     "ReceiveAsync requires Open, Closing, or Closed state. Current state: " + state + ".");
             }
+        }
 
-            if (!fromAsyncEnumerable && Volatile.Read(ref _receiveAllInProgress) != 0)
-                throw new InvalidOperationException("ReceiveAsync cannot run while ReceiveAllAsync is active.");
+        private WebSocketCloseStatus? GetCloseStatus()
+        {
+            return Volatile.Read(ref _connection)?.CloseStatus;
+        }
 
-            if (Interlocked.CompareExchange(ref _receiveInProgress, 1, 0) != 0)
-                throw new InvalidOperationException("Concurrent ReceiveAsync calls are not supported.");
+        // Pass-through (#1099): the connection reports ConnectionClosed with its close status after its queue drains.
+        private ValueTask<WebSocketMessage> ReceiveFromConnectionAsync(CancellationToken ct)
+        {
+            ThrowIfDisposed();
 
-            try
-            {
-                return await Volatile.Read(ref _messageQueue).DequeueAsync(ct).ConfigureAwait(false);
-            }
-            catch (AsyncQueueCompletedException ex)
-            {
-                var connection = Volatile.Read(ref _connection);
-                WebSocketCloseStatus? status = connection?.CloseStatus;
+            var connection = Volatile.Read(ref _connection);
+            if (connection == null)
+                throw new InvalidOperationException("ReceiveAsync requires Open, Closing, or Closed state. Current state: None.");
 
-                throw new WebSocketException(
-                    WebSocketError.ConnectionClosed,
-                    "WebSocket connection is closed.",
-                    ex,
-                    status?.Code,
-                    status?.Reason);
-            }
-            finally
-            {
-                Interlocked.Exchange(ref _receiveInProgress, 0);
-            }
+            return connection.ReceiveAsync(ct);
         }
 
         /// <inheritdoc />
@@ -445,111 +464,15 @@ namespace TurboHTTP.WebSocket
             BoundedAsyncQueue<WebSocketMessage> queue,
             CancellationToken ct)
         {
-            Exception completionError = null;
-
+            WebSocketException completionError = null;
             try
             {
-                while (!ct.IsCancellationRequested)
-                {
-                    WebSocketMessage message = await connection.ReceiveAsync(ct).ConfigureAwait(false);
-
-                    var messageHandler = OnMessage;
-                    if (messageHandler == null)
-                    {
-                        // Pull-only consumer: lossless, the puller drives backpressure.
-                        try
-                        {
-                            await queue.EnqueueAsync(message, ct).ConfigureAwait(false);
-                        }
-                        catch
-                        {
-                            message.Dispose();
-                            throw;
-                        }
-
-                        continue;
-                    }
-
-                    // Handlers subscribed: never wait on the pull queue, or an event-only consumer stalls
-                    // this listener and, behind it, the connection read loop (#78). The copy is taken
-                    // before the original is published to a puller that may dispose it.
-                    var detachedCopy = PublishDroppingOldest(queue, message);
-                    RaiseMessage(messageHandler, detachedCopy);
-                }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                // Expected during close/dispose.
-            }
-            catch (AsyncQueueCompletedException ex)
-            {
-                completionError = ex;
-            }
-            catch (WebSocketException ex)
-            {
-                completionError = ex;
-            }
-            catch (ObjectDisposedException) when (ct.IsCancellationRequested)
-            {
-                // Expected during disposal.
-            }
-            catch (Exception ex)
-            {
-                completionError = new WebSocketException(
-                    WebSocketError.ReceiveFailed,
-                    "WebSocket receive loop failed.",
-                    ex);
+                completionError = await _receiver.PumpAsync(connection.ReceiveAsync, queue, null, ct)
+                    .ConfigureAwait(false);
             }
             finally
             {
                 queue.Complete(completionError);
-            }
-        }
-
-        /// <summary>
-        /// Takes the detached copy for <c>OnMessage</c>, then hands the pooled original to the pull queue
-        /// without waiting (drop-oldest). Every path disposes the original or the dropped message once.
-        /// </summary>
-        internal static WebSocketMessage PublishDroppingOldest(
-            BoundedAsyncQueue<WebSocketMessage> queue,
-            WebSocketMessage message)
-        {
-            WebSocketMessage detachedCopy;
-            try
-            {
-                detachedCopy = WebSocketMessage.CreateDetachedCopy(message);
-                queue.EnqueueDropOldest(message, DisposeDroppedMessage);
-            }
-            catch
-            {
-                message.Dispose();
-                throw;
-            }
-
-            return detachedCopy;
-        }
-
-        private static readonly Action<WebSocketMessage> DisposeDroppedMessage = DisposeDropped;
-
-        private static void DisposeDropped(WebSocketMessage dropped)
-        {
-            dropped?.Dispose();
-        }
-
-        private void RaiseMessage(Action<WebSocketMessage> messageHandler, WebSocketMessage detachedCopy)
-        {
-            try
-            {
-                messageHandler(detachedCopy);
-            }
-            catch (Exception ex)
-            {
-                var error = new WebSocketException(
-                    WebSocketError.ReceiveFailed,
-                    "WebSocket OnMessage callback failed.",
-                    ex);
-
-                RaiseError(error);
             }
         }
 
@@ -743,16 +666,12 @@ namespace TurboHTTP.WebSocket
 
         private void CompleteAndDrainQueue(Exception error)
         {
-            CompleteAndDrainQueue(Volatile.Read(ref _messageQueue), error);
+            _receiver.CompleteAndDrain(error);
         }
 
         private static void CompleteAndDrainQueue(BoundedAsyncQueue<WebSocketMessage> queue, Exception error)
         {
-            if (queue == null)
-                return;
-
-            queue.Complete(error);
-            queue.Drain(static message => message?.Dispose());
+            WebSocketReceiveFrontEnd.CompleteAndDrain(queue, error);
         }
 
         private async Task StopListenerAsync()

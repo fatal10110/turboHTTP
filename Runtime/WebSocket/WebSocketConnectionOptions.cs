@@ -35,15 +35,22 @@ namespace TurboHTTP.WebSocket
         /// <summary> Frame payload size at which automatic fragmentation triggers. </summary>
         public int FragmentationThreshold { get; set; } = WebSocketConstants.DefaultFragmentationThreshold;
 
-        /// <summary> Maximum number of incoming messages to buffer if not consumed fast enough. </summary>
+        /// <summary>
+        /// Maximum number of incoming messages to buffer if not consumed fast enough. Like
+        /// <see cref="ReceiveQueueMaxBytes"/>, it bounds the one receive delivery queue of a client.
+        /// </summary>
         public int ReceiveQueueCapacity { get; set; } = WebSocketConstants.DefaultReceiveQueueCapacity;
 
         /// <summary>
-        /// Maximum total payload bytes held by each receive delivery queue (the connection queue and the
-        /// client queue). Default is 8 MB. When the budget is reached the connection stops reading the
-        /// socket until the application consumes messages (pull consumers) or the oldest queued messages are
-        /// dropped (<c>OnMessage</c> subscribers). An empty queue always admits one message, so a message up
-        /// to <see cref="MaxMessageSize"/> is delivered even when it exceeds this budget.
+        /// Maximum total payload bytes held by the receive delivery queue. Default is 8 MB.
+        /// <see cref="WebSocketClient"/> and <see cref="ResilientWebSocketClient"/> hold one delivery queue each,
+        /// across reconnects too; their connection hands messages to it through a one-message slot, so besides this
+        /// budget at most three messages are in hand-off (the one being delivered to the queue, the one in the slot
+        /// and the one the paused reader has assembled). A <see cref="WebSocketConnection"/> used
+        /// directly applies the budget to its own queue. When the budget is reached the connection stops reading
+        /// the socket until the application consumes messages (pull consumers); with <c>OnMessage</c> subscribers
+        /// the oldest queued messages are dropped instead. An empty queue always admits one message, so a message
+        /// up to <see cref="MaxMessageSize"/> is delivered even when it exceeds this budget.
         /// </summary>
         public int ReceiveQueueMaxBytes { get; set; } = WebSocketConstants.DefaultReceiveQueueMaxBytes;
 

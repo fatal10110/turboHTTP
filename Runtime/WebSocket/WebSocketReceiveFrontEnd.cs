@@ -1,0 +1,336 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace TurboHTTP.WebSocket
+{
+    /// <summary>
+    /// The receive front end of <see cref="WebSocketClient"/> and <see cref="ResilientWebSocketClient"/> (#1101):
+    /// the client's delivery queue, <c>ReceiveAsync</c>/<c>ReceiveAllAsync</c> exclusivity, the <c>OnMessage</c>
+    /// handlers and their dispatch, the pump that feeds the queue, and the ConnectionClosed exception a completed
+    /// queue reports.
+    /// </summary>
+    /// <remarks>
+    /// One delivery queue per client (#1099): the queue here holds the <see cref="WebSocketConnectionOptions.ReceiveQueueCapacity"/>
+    /// and <see cref="WebSocketConnectionOptions.ReceiveQueueMaxBytes"/> budget. The connection a client reads from is
+    /// opened with <see cref="CreateConnectionOptions"/>, so its own queue is a one-message hand-off to the pump and
+    /// a stalled consumer parks the connection's read loop once this queue is full: besides this budget at most three
+    /// messages are held (the pump's, the hand-off slot's and the parked read loop's).
+    /// One pump task per client remains (<see cref="PumpAsync"/>): it decouples the socket reader from
+    /// <c>OnMessage</c> dispatch and drop-oldest, which a handler can subscribe to at any time.
+    /// <para>
+    /// Ownership: the queue reference is swapped by the owning client (under its lock, read with
+    /// <see cref="Volatile"/>); the exclusivity flags and the handler list are owned by <see cref="Interlocked"/>.
+    /// A message taken by <see cref="PumpAsync"/> is owned by the pump until the queue accepts it, and is disposed
+    /// on every path that does not hand it on (enqueue failure, drop-oldest eviction, drain).
+    /// </para>
+    /// </remarks>
+    internal sealed class WebSocketReceiveFrontEnd
+    {
+        private static readonly Action<WebSocketMessage> DisposeDroppedMessage = DisposeMessage;
+
+        private readonly Action _ensureCanReceive;
+        private readonly Func<WebSocketCloseStatus?> _closeStatusFallback;
+        private readonly Action<WebSocketException> _raiseError;
+
+        private BoundedAsyncQueue<WebSocketMessage> _queue;
+        private Action<WebSocketMessage> _onMessage;
+        private int _receiveInProgress;
+        private int _receiveAllInProgress;
+
+        /// <param name="ensureCanReceive">Throws when the owner cannot receive now (disposed, wrong state); runs before every receive.</param>
+        /// <param name="closeStatusFallback">The owner's close status for a completed queue whose error carries none; may be null.</param>
+        /// <param name="raiseError">Raises the owner's <c>OnError</c> (an <c>OnMessage</c> handler threw).</param>
+        public WebSocketReceiveFrontEnd(
+            Action ensureCanReceive,
+            Func<WebSocketCloseStatus?> closeStatusFallback,
+            Action<WebSocketException> raiseError)
+        {
+            _ensureCanReceive = ensureCanReceive ?? throw new ArgumentNullException(nameof(ensureCanReceive));
+            _closeStatusFallback = closeStatusFallback;
+            _raiseError = raiseError ?? throw new ArgumentNullException(nameof(raiseError));
+        }
+
+        /// <summary>The current delivery queue; null until the owner's first connect.</summary>
+        public BoundedAsyncQueue<WebSocketMessage> Queue => Volatile.Read(ref _queue);
+
+        /// <summary>Payload bytes held by the current delivery queue (diagnostics and tests).</summary>
+        public long QueuedBytes => Volatile.Read(ref _queue)?.QueuedBytes ?? 0;
+
+        /// <summary>Messages held by the current delivery queue (diagnostics and tests).</summary>
+        public int QueuedCount => Volatile.Read(ref _queue)?.Count ?? 0;
+
+        /// <summary>
+        /// The options a client opens its connection with: <paramref name="options"/> with a one-message connection
+        /// queue, so the client's delivery queue is the only one that holds the receive budget (#1099).
+        /// </summary>
+        public static WebSocketConnectionOptions CreateConnectionOptions(WebSocketConnectionOptions options)
+        {
+            var connectionOptions = options.Clone();
+            connectionOptions.ReceiveQueueCapacity = 1;
+            return connectionOptions;
+        }
+
+        /// <summary>
+        /// Publishes <paramref name="queue"/> as the delivery queue and returns the previous one, which the caller
+        /// completes and drains. Called by the owner under its lock.
+        /// </summary>
+        public BoundedAsyncQueue<WebSocketMessage> ReplaceQueue(BoundedAsyncQueue<WebSocketMessage> queue)
+        {
+            return Interlocked.Exchange(ref _queue, queue);
+        }
+
+        /// <summary>Completes the current queue; messages already in it stay readable ahead of the error.</summary>
+        public void Complete(Exception error)
+        {
+            Volatile.Read(ref _queue)?.Complete(error);
+        }
+
+        /// <summary>Completes the current queue and disposes every message still in it.</summary>
+        public void CompleteAndDrain(Exception error)
+        {
+            CompleteAndDrain(Volatile.Read(ref _queue), error);
+        }
+
+        public static void CompleteAndDrain(BoundedAsyncQueue<WebSocketMessage> queue, Exception error)
+        {
+            if (queue == null)
+                return;
+
+            queue.Complete(error);
+            queue.Drain(DisposeDroppedMessage);
+        }
+
+        public void AddHandler(Action<WebSocketMessage> handler)
+        {
+            var current = Volatile.Read(ref _onMessage);
+            while (true)
+            {
+                var combined = (Action<WebSocketMessage>)Delegate.Combine(current, handler);
+                var observed = Interlocked.CompareExchange(ref _onMessage, combined, current);
+                if (ReferenceEquals(observed, current))
+                    return;
+                current = observed;
+            }
+        }
+
+        public void RemoveHandler(Action<WebSocketMessage> handler)
+        {
+            var current = Volatile.Read(ref _onMessage);
+            while (true)
+            {
+                var remaining = (Action<WebSocketMessage>)Delegate.Remove(current, handler);
+                var observed = Interlocked.CompareExchange(ref _onMessage, remaining, current);
+                if (ReferenceEquals(observed, current))
+                    return;
+                current = observed;
+            }
+        }
+
+        public ValueTask<WebSocketMessage> ReceiveAsync(CancellationToken ct)
+        {
+            return ReceiveCoreAsync(ct, fromAsyncEnumerable: false);
+        }
+
+        /// <summary>
+        /// The <c>ReceiveAllAsync</c> sequence. Its exclusivity flag is taken here and released when the enumerator
+        /// is disposed. The owner validates its state first.
+        /// </summary>
+        public IAsyncEnumerable<WebSocketMessage> ReceiveAll(CancellationToken ct)
+        {
+            if (Interlocked.CompareExchange(ref _receiveAllInProgress, 1, 0) != 0)
+                throw new InvalidOperationException("Concurrent ReceiveAllAsync calls are not supported.");
+
+            if (Volatile.Read(ref _receiveInProgress) != 0)
+            {
+                Interlocked.Exchange(ref _receiveAllInProgress, 0);
+                throw new InvalidOperationException("ReceiveAllAsync cannot start while ReceiveAsync is in progress.");
+            }
+
+            return new WebSocketAsyncEnumerable(
+                token => ReceiveCoreAsync(token, fromAsyncEnumerable: true),
+                () => Interlocked.Exchange(ref _receiveAllInProgress, 0),
+                ct);
+        }
+
+        private async ValueTask<WebSocketMessage> ReceiveCoreAsync(CancellationToken ct, bool fromAsyncEnumerable)
+        {
+            _ensureCanReceive();
+
+            if (!fromAsyncEnumerable && Volatile.Read(ref _receiveAllInProgress) != 0)
+                throw new InvalidOperationException("ReceiveAsync cannot run while ReceiveAllAsync is active.");
+
+            var queue = Volatile.Read(ref _queue);
+            if (queue == null)
+            {
+                throw new InvalidOperationException(
+                    "ReceiveAsync requires a connected client. Call ConnectAsync first.");
+            }
+
+            if (Interlocked.CompareExchange(ref _receiveInProgress, 1, 0) != 0)
+                throw new InvalidOperationException("Concurrent ReceiveAsync calls are not supported.");
+
+            try
+            {
+                return await queue.DequeueAsync(ct).ConfigureAwait(false);
+            }
+            catch (AsyncQueueCompletedException ex)
+            {
+                throw CreateClosedException(ex);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _receiveInProgress, 0);
+            }
+        }
+
+        /// <summary>
+        /// ConnectionClosed for a receive on a completed queue. The close code and reason come from the error the
+        /// queue was completed with (the connection's terminal <see cref="WebSocketException"/>), else from the
+        /// owner's close status, so both clients report the peer's close code to a pull consumer.
+        /// </summary>
+        private WebSocketException CreateClosedException(AsyncQueueCompletedException ex)
+        {
+            WebSocketCloseCode? code = null;
+            string reason = null;
+
+            if (ex.InnerException is WebSocketException terminal && terminal.CloseCode.HasValue)
+            {
+                code = terminal.CloseCode;
+                reason = terminal.CloseReason;
+            }
+            else if (_closeStatusFallback != null)
+            {
+                var status = _closeStatusFallback();
+                code = status?.Code;
+                reason = status?.Reason;
+            }
+
+            return new WebSocketException(
+                WebSocketError.ConnectionClosed,
+                "WebSocket connection is closed.",
+                ex,
+                code,
+                reason);
+        }
+
+        /// <summary>
+        /// Moves messages from <paramref name="receiveAsync"/> into <paramref name="queue"/> until the source ends or
+        /// <paramref name="ct"/> is canceled, and returns the error that ended it (null when canceled). It never
+        /// throws. Pull-only consumers get every message (lossless, the puller drives backpressure); with
+        /// <c>OnMessage</c> handlers subscribed the pump never waits on the queue (#78): each handler gets a detached
+        /// copy and the queue keeps the newest messages (drop-oldest).
+        /// </summary>
+        /// <param name="receiveAsync">The connection-side source; one delegate per connection.</param>
+        /// <param name="queue">The queue this pump feeds (the one created for this connection or session, #208).</param>
+        /// <param name="onMessageReceived">Runs after each received message; may be null.</param>
+        /// <param name="ct">Stops the pump (close, dispose, reconnect).</param>
+        public async Task<WebSocketException> PumpAsync(
+            Func<CancellationToken, ValueTask<WebSocketMessage>> receiveAsync,
+            BoundedAsyncQueue<WebSocketMessage> queue,
+            Action onMessageReceived,
+            CancellationToken ct)
+        {
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    var message = await receiveAsync(ct).ConfigureAwait(false);
+                    onMessageReceived?.Invoke();
+
+                    var messageHandler = Volatile.Read(ref _onMessage);
+                    if (messageHandler == null)
+                    {
+                        try
+                        {
+                            await queue.EnqueueAsync(message, ct).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            message.Dispose();
+                            throw;
+                        }
+
+                        continue;
+                    }
+
+                    // The copy is taken before the original is published to a puller that may dispose it.
+                    var detachedCopy = PublishDroppingOldest(queue, message);
+                    RaiseMessage(messageHandler, detachedCopy);
+                }
+
+                return null;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return null;
+            }
+            catch (ObjectDisposedException) when (ct.IsCancellationRequested)
+            {
+                return null;
+            }
+            catch (AsyncQueueCompletedException ex)
+            {
+                return new WebSocketException(
+                    WebSocketError.ConnectionClosed,
+                    "WebSocket receive queue is completed.",
+                    ex);
+            }
+            catch (WebSocketException ex)
+            {
+                return ex;
+            }
+            catch (Exception ex)
+            {
+                return new WebSocketException(
+                    WebSocketError.ReceiveFailed,
+                    "WebSocket receive loop failed.",
+                    ex);
+            }
+        }
+
+        /// <summary>
+        /// Takes the detached copy for <c>OnMessage</c>, then hands the pooled original to the pull queue
+        /// without waiting (drop-oldest). Every path disposes the original or the dropped message once.
+        /// </summary>
+        internal static WebSocketMessage PublishDroppingOldest(
+            BoundedAsyncQueue<WebSocketMessage> queue,
+            WebSocketMessage message)
+        {
+            WebSocketMessage detachedCopy;
+            try
+            {
+                detachedCopy = WebSocketMessage.CreateDetachedCopy(message);
+                queue.EnqueueDropOldest(message, DisposeDroppedMessage);
+            }
+            catch
+            {
+                message.Dispose();
+                throw;
+            }
+
+            return detachedCopy;
+        }
+
+        private void RaiseMessage(Action<WebSocketMessage> messageHandler, WebSocketMessage detachedCopy)
+        {
+            try
+            {
+                messageHandler(detachedCopy);
+            }
+            catch (Exception ex)
+            {
+                _raiseError(new WebSocketException(
+                    WebSocketError.ReceiveFailed,
+                    "WebSocket OnMessage callback failed.",
+                    ex));
+            }
+        }
+
+        private static void DisposeMessage(WebSocketMessage message)
+        {
+            message?.Dispose();
+        }
+    }
+}
