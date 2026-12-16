@@ -38,6 +38,7 @@
   },
   "commitTrailer": "Co-Authored-By: Claude <noreply@anthropic.com>",
   "prFooter": "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+  "metrics": true,
   "text": {
     "checks": "@prompts/checks.md",
     "env": "@prompts/env.md",
