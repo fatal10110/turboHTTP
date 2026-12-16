@@ -67,6 +67,29 @@ namespace TurboHTTP.Files
         /// <summary>Receives progress as bytes are written to disk; <c>null</c> for none.</summary>
         public IProgress<DownloadProgress> Progress { get; set; }
 
+        private long _maxBytes;
+
+        /// <summary>
+        /// Maximum size, in bytes, of the downloaded file, including a resumed partial. A response
+        /// whose <c>Content-Length</c> (added to the resumed partial) or <c>Content-Range</c>
+        /// complete length is larger is rejected before anything is written; a body that grows past
+        /// the limit while streaming is stopped before the excess bytes reach the disk. Either way
+        /// <see cref="FileDownloader.DownloadFileAsync"/> throws a <see cref="UHttpException"/> with
+        /// <see cref="UHttpErrorType.NetworkError"/> and deletes the partial file and its validator
+        /// sidecar, also when <see cref="EnableResume"/> is set. Defaults to 0, which means unlimited.
+        /// </summary>
+        /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
+        public long MaxBytes
+        {
+            get => _maxBytes;
+            set
+            {
+                if (value < 0)
+                    throw new ArgumentOutOfRangeException(nameof(value), "Must be non-negative.");
+                _maxBytes = value;
+            }
+        }
+
 #pragma warning disable CS0618 // reads the obsolete flag only to reject a meaningless combination
         internal bool HasVerifyFlagWithoutExpectedHash =>
             VerifyChecksum &&
@@ -169,7 +192,10 @@ namespace TurboHTTP.Files
         /// the download from scratch. Error responses (4xx/5xx) throw and leave every file
         /// untouched. Partials without a strong validator are not resumed.</para>
         /// </summary>
-        /// <exception cref="UHttpException">HTTP request failed</exception>
+        /// <exception cref="UHttpException">
+        /// HTTP request failed, or the file would exceed <see cref="DownloadOptions.MaxBytes"/>
+        /// (the partial is deleted).
+        /// </exception>
         /// <exception cref="ChecksumMismatchException">
         /// <see cref="DownloadOptions.ExpectedSha256"/> or <see cref="DownloadOptions.ExpectedMd5"/>
         /// is set and the downloaded bytes do not match; the partial is deleted.
@@ -195,6 +221,9 @@ namespace TurboHTTP.Files
                     "set an expected hash (it enables verification by itself) or clear the flag.",
                     nameof(options));
             }
+
+            // Read once: the bound must not change while the body streams (0 = unlimited).
+            long maxBytes = options.MaxBytes;
 
             // Path traversal protection: canonicalize and validate against BasePath
             destinationPath = Path.GetFullPath(destinationPath);
@@ -296,10 +325,24 @@ namespace TurboHTTP.Files
 
                 // Determine total size from Content-Length
                 long totalSize = 0;
+                long contentLength = -1;
                 var contentLengthHeader = response.Headers.Get("Content-Length");
                 if (!string.IsNullOrEmpty(contentLengthHeader) && long.TryParse(contentLengthHeader, out var cl))
                 {
+                    contentLength = cl;
                     totalSize = existingSize + cl;
+                }
+
+                // A representation announced larger than MaxBytes is refused before any file is
+                // touched; the resumed partial counts toward the limit and is discarded with it.
+                // Written as subtractions so a hostile Content-Length cannot overflow the check.
+                if (maxBytes > 0 &&
+                    (existingSize > maxBytes ||
+                     contentLength > maxBytes - existingSize ||
+                     expectedCompleteLength > maxBytes))
+                {
+                    DeletePartFiles(partPath, validatorPath);
+                    throw MaxBytesExceeded(maxBytes);
                 }
 
                 // Ensure directory exists
@@ -318,6 +361,7 @@ namespace TurboHTTP.Files
                 }
 
                 bool bodyComplete = false;
+                bool maxBytesExceeded = false;
                 try
                 {
                     using (var hashState = CreateHashState(options))
@@ -363,6 +407,15 @@ namespace TurboHTTP.Files
                                         .ConfigureAwait(false);
                                     if (bytesRead == 0)
                                         break;
+
+                                    // Checked before the write, so the file never holds more
+                                    // than MaxBytes (existingSize + downloaded <= MaxBytes here).
+                                    if (maxBytes > 0 &&
+                                        bytesRead > maxBytes - existingSize - downloadedThisSession)
+                                    {
+                                        maxBytesExceeded = true;
+                                        throw MaxBytesExceeded(maxBytes);
+                                    }
 
                                     await fileStream.WriteAsync(
                                             new ReadOnlyMemory<byte>(buffer, 0, bytesRead),
@@ -414,8 +467,9 @@ namespace TurboHTTP.Files
                 }
                 finally
                 {
-                    // Without resume an interrupted partial has no further use.
-                    if (!bodyComplete && !options.EnableResume)
+                    // Without resume an interrupted partial has no further use; an oversized one
+                    // must not keep occupying storage either. The file stream is closed here.
+                    if (!bodyComplete && (!options.EnableResume || maxBytesExceeded))
                         DeletePartFiles(partPath, validatorPath);
                 }
 
@@ -655,6 +709,17 @@ namespace TurboHTTP.Files
                 File.Replace(partPath, destinationPath, null);
             else
                 File.Move(partPath, destinationPath);
+        }
+
+        private static UHttpException MaxBytesExceeded(long maxBytes)
+        {
+            // NetworkError is the project's type for an exceeded size bound (UHttpErrorType docs,
+            // UHttpClientOptions.MaxBufferedResponseBodySize).
+            return new UHttpException(new UHttpError(
+                UHttpErrorType.NetworkError,
+                "Download exceeds DownloadOptions.MaxBytes (" +
+                maxBytes.ToString(CultureInfo.InvariantCulture) +
+                " bytes); the partial file was deleted."));
         }
 
         private static void DeletePartFiles(string partPath, string validatorPath)
