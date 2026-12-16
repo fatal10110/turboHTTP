@@ -395,10 +395,19 @@ namespace TurboHTTP.WebSocket
                 // The captured token: an abort from here on clears _lifecycleCts.
                 _receiveLoopTask = ReceiveLoopAsync(lifecycleToken);
 
-                if (_options.PingInterval > TimeSpan.Zero)
+                // The idle timer runs on its own, so IdleTimeout holds with PingInterval zero (#1137). Both
+                // timer loops share _keepAliveCts; FinalizeClose cancels it and disposes it once both ended.
+                bool keepAlive = _options.PingInterval > TimeSpan.Zero;
+                bool idleTimeout = _options.IdleTimeout > TimeSpan.Zero;
+                if (keepAlive || idleTimeout)
                 {
                     _keepAliveCts = CancellationTokenSource.CreateLinkedTokenSource(lifecycleToken);
-                    _keepAliveTask = RunKeepAliveLoopAsync(_keepAliveCts.Token);
+                    var timerToken = _keepAliveCts.Token;
+                    var keepAliveTask = keepAlive ? RunKeepAliveLoopAsync(timerToken) : null;
+                    var idleTask = idleTimeout ? RunIdleTimeoutLoopAsync(timerToken) : null;
+                    _keepAliveTask = keepAliveTask == null ? idleTask
+                        : idleTask == null ? keepAliveTask
+                        : Task.WhenAll(keepAliveTask, idleTask);
                 }
             }
             catch (Exception ex) when (ct.IsCancellationRequested &&

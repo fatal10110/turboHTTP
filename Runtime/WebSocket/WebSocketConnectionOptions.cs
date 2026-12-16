@@ -90,8 +90,12 @@ namespace TurboHTTP.WebSocket
         public bool EnableHealthMonitoring { get; set; }
 
         /// <summary>
-        /// Maximum time without application data frames before considering the socket idle.
-        /// Set to <see cref="TimeSpan.Zero"/> to disable.
+        /// Maximum time without an application message sent or received before the connection is closed as idle
+        /// (default <see cref="TimeSpan.Zero"/>: disabled). It runs on its own timer, independent of
+        /// <see cref="PingInterval"/>: on expiry the client sends a Close frame with 1001 (Going Away) and the
+        /// connection ends with <see cref="WebSocketError.ConnectionClosed"/>; a Close that cannot be written within
+        /// <see cref="CloseHandshakeTimeout"/> aborts the connection. Control frames (Ping, Pong) do not count as
+        /// activity; messages waiting for the application to read them do.
         /// </summary>
         public TimeSpan IdleTimeout { get; set; } = TimeSpan.Zero;
 
@@ -181,7 +185,7 @@ namespace TurboHTTP.WebSocket
             return this;
         }
 
-        /// <summary>Offers permessage-deflate (RFC 7692, experimental) with default options and returns this instance. Uses the current <see cref="MaxMessageSize"/>, so set that first.</summary>
+        /// <summary>Offers permessage-deflate (RFC 7692, experimental) with default options and returns this instance. Inbound messages are decompressed up to the <see cref="MaxMessageSize"/> in effect when the connection is opened, whether it was set before or after this call.</summary>
         public WebSocketConnectionOptions WithCompression()
         {
             return WithCompression(PerMessageDeflateOptions.Default);
@@ -194,12 +198,14 @@ namespace TurboHTTP.WebSocket
             return WithCompression(PerMessageDeflateOptions.Default);
         }
 
-        /// <summary>Offers permessage-deflate (RFC 7692, experimental) with <paramref name="options"/> (null means defaults) and returns this instance. Uses the current <see cref="MaxMessageSize"/>, so set that first.</summary>
+        /// <summary>Offers permessage-deflate (RFC 7692, experimental) with <paramref name="options"/> (null means defaults) and returns this instance. Inbound messages are decompressed up to the <see cref="MaxMessageSize"/> in effect when the connection is opened, whether it was set before or after this call.</summary>
         public WebSocketConnectionOptions WithCompression(PerMessageDeflateOptions options)
         {
             var effectiveOptions = options ?? PerMessageDeflateOptions.Default;
-            int maxMessageSize = MaxMessageSize;
-            return WithExtension(() => new PerMessageDeflateExtension(effectiveOptions, maxMessageSize));
+
+            // The limit is not captured here: the connection applies its own MaxMessageSize when it creates the
+            // extension (#1141).
+            return WithExtension(() => PerMessageDeflateExtension.CreateWithConnectionLimit(effectiveOptions));
         }
 
         /// <summary>Returns a copy. Lists and <see cref="CustomHeaders"/> are copied; <see cref="TlsProvider"/>, <see cref="ProxySettings"/> and <see cref="ReconnectPolicy"/> are shared (the settings and policy are immutable).</summary>

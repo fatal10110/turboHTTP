@@ -160,6 +160,11 @@ in Unity players app resume is reported to every connection (`WebSocketClient`,
 `ResilientWebSocketClient` and `UnityWebSocketClient` alike), so time spent suspended does not count against
 the timeout.
 
+`IdleTimeout` (default zero: disabled) closes a connection that sent and received no application message
+for that long, whatever `PingInterval` is; pings and pongs do not count as activity. The client sends a
+Close frame with 1001 (Going Away) and the connection ends with `WebSocketError.ConnectionClosed`; if the
+Close cannot be written within `CloseHandshakeTimeout`, the connection is aborted.
+
 ### Message size limits
 
 `MaxMessageSize` (default 4 MB) bounds every received message: single-frame, reassembled from
@@ -239,6 +244,10 @@ using TurboHTTP.WebSocket;
 var options = new WebSocketConnectionOptions().WithCompression();          // optional
 var strict = new WebSocketConnectionOptions().WithRequiredCompression();   // close 1010 if declined
 ```
+
+Inbound messages are decompressed up to the `MaxMessageSize` in effect when the connection opens, so it
+may be set before or after `WithCompression`. An extension you construct yourself
+(`new PerMessageDeflateExtension(options, maxMessageSize)`) keeps the limit you pass.
 
 The client offers `server_no_context_takeover` and requires it in the server's response, because
 incoming messages are inflated without keeping context between messages. It never offers

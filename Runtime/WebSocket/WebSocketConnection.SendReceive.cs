@@ -528,6 +528,18 @@ namespace TurboHTTP.WebSocket
                 ex,
                 ex.CloseCode);
 
+            await SendCloseAndFinalizeAsync(new WebSocketCloseStatus(ex.CloseCode), error, ct).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Fails the connection with <paramref name="error"/> after a best-effort Close frame carrying
+        /// <paramref name="status"/> (RFC 6455 section 7.1.7): used on protocol violations and on an idle timeout.
+        /// </summary>
+        private async Task SendCloseAndFinalizeAsync(
+            WebSocketCloseStatus status,
+            WebSocketException error,
+            CancellationToken ct)
+        {
             // The Close waits for an in-flight message and the frame lock, either of which a data write stalled
             // on TCP backpressure can hold indefinitely: bound it by CloseHandshakeTimeout (#1129). On timeout
             // the connection is finalized, and disposing the stream faults a write that ignores the token.
@@ -538,25 +550,26 @@ namespace TurboHTTP.WebSocket
             using var finalizeOnTimeout = closeCts.Token.Register(
                 static state =>
                 {
-                    var (connection, closeCode, terminal) =
-                        ((WebSocketConnection, WebSocketCloseCode, WebSocketException))state;
-                    connection.FinalizeClose(new WebSocketCloseStatus(closeCode), terminal);
+                    var (connection, closeStatus, terminal) =
+                        ((WebSocketConnection, WebSocketCloseStatus, WebSocketException))state;
+                    connection.FinalizeClose(closeStatus, terminal);
                 },
-                (this, ex.CloseCode, error));
+                (this, status, error));
 
             try
             {
                 if (State == WebSocketState.Open)
                     _ = TryTransitionState(WebSocketState.Open, WebSocketState.Closing);
 
-                await SendCloseFrameIfNeededAsync(ex.CloseCode, string.Empty, closeCts.Token).ConfigureAwait(false);
+                await SendCloseFrameIfNeededAsync(status.Code, status.Reason ?? string.Empty, closeCts.Token)
+                    .ConfigureAwait(false);
             }
             catch
             {
-                // Best effort close frame send on protocol violation.
+                // Best effort: the connection is finalized below either way.
             }
 
-            FinalizeClose(new WebSocketCloseStatus(ex.CloseCode), error);
+            FinalizeClose(status, error);
         }
 
         /// <summary>
@@ -953,6 +966,74 @@ namespace TurboHTTP.WebSocket
                 Volatile.Read(ref _receiveUnparkedTimestamp) >= timestamp;
         }
 
+        private const string IdleTimeoutCloseReason = "Idle timeout";
+
+        /// <summary>
+        /// Enforces <see cref="WebSocketConnectionOptions.IdleTimeout"/> on its own timer, whatever PingInterval is
+        /// (#1137). Once no application message was sent or received for the timeout, a Close frame with 1001
+        /// (Going Away) is sent and the connection is finalized with <see cref="WebSocketError.ConnectionClosed"/>;
+        /// a Close that cannot be written within CloseHandshakeTimeout falls back to an abort.
+        /// </summary>
+        private async Task RunIdleTimeoutLoopAsync(CancellationToken ct)
+        {
+            var idleTimeout = _options.IdleTimeout;
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    var idleFor = ElapsedSinceStopwatch(
+                        Volatile.Read(ref _lastApplicationMessageStopwatchTimestamp));
+                    if (idleFor < idleTimeout)
+                    {
+                        await Task.Delay(ClampTimerDelay(idleTimeout - idleFor), ct).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    if (State != WebSocketState.Open)
+                        break;
+
+                    if (Volatile.Read(ref _receiveParked) != 0)
+                    {
+                        // Received messages wait for the application to read them: the connection is in use.
+                        await Task.Delay(ClampTimerDelay(idleTimeout), ct).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    var idleError = new WebSocketException(
+                        WebSocketError.ConnectionClosed,
+                        "WebSocket idle timeout elapsed.",
+                        null,
+                        WebSocketCloseCode.GoingAway,
+                        IdleTimeoutCloseReason);
+
+                    await SendCloseAndFinalizeAsync(
+                        new WebSocketCloseStatus(WebSocketCloseCode.GoingAway, IdleTimeoutCloseReason),
+                        idleError,
+                        ct).ConfigureAwait(false);
+                    break;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                // Expected during shutdown.
+            }
+            catch (Exception ex)
+            {
+                var wsEx = ex as WebSocketException ??
+                    new WebSocketException(WebSocketError.ConnectionClosed, ex.Message, ex);
+
+                FinalizeClose(new WebSocketCloseStatus(WebSocketCloseCode.AbnormalClosure), wsEx);
+            }
+        }
+
+        // Task.Delay rejects delays above int.MaxValue milliseconds (about 24.8 days).
+        private static TimeSpan ClampTimerDelay(TimeSpan delay)
+        {
+            return delay.TotalMilliseconds > int.MaxValue
+                ? TimeSpan.FromMilliseconds(int.MaxValue)
+                : delay;
+        }
+
         private async Task RunKeepAliveLoopAsync(CancellationToken ct)
         {
             try
@@ -973,21 +1054,6 @@ namespace TurboHTTP.WebSocket
                         Interlocked.Increment(ref _keepAliveBackpressureSkips);
                         await Task.Delay(_options.PingInterval, ct).ConfigureAwait(false);
                         continue;
-                    }
-
-                    if (_options.IdleTimeout > TimeSpan.Zero)
-                    {
-                        var idleFor = ElapsedSinceStopwatch(
-                            Volatile.Read(ref _lastApplicationMessageStopwatchTimestamp));
-                        if (idleFor > _options.IdleTimeout)
-                        {
-                            var timeoutEx = new WebSocketException(
-                                WebSocketError.ConnectionClosed,
-                                "WebSocket idle timeout elapsed.");
-
-                            FinalizeClose(new WebSocketCloseStatus(WebSocketCloseCode.AbnormalClosure), timeoutEx);
-                            break;
-                        }
                     }
 
                     long pingCounter = Interlocked.Increment(ref _pingCounter);
