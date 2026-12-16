@@ -79,6 +79,26 @@ namespace TurboHTTP.Tests.Transport.Http1
         }
 
         [Test]
+        public void Serialize_ProxyAbsoluteForm_TwoCallerHostValues_FailsAsInvalidRequest()
+        {
+            var headers = new HttpHeaders();
+            headers.Add("Host", "a.example.com");
+            headers.Add("Host", "b.example.com");
+            var metadata = new Dictionary<string, object> { [RequestMetadataKeys.ProxyAbsoluteForm] = true };
+            var request = new UHttpRequest(
+                HttpMethod.GET,
+                new Uri("http://example.com/"),
+                headers,
+                metadata: metadata);
+
+            var ex = AssertAsync.ThrowsAsync<Http11RequestException>(async () => await SerializeHeadLinesAsync(request));
+
+            var mapped = Http11Failure.TryMap(ex);
+            Assert.IsNotNull(mapped);
+            Assert.AreEqual(UHttpErrorType.InvalidRequest, mapped.HttpError.Type);
+        }
+
+        [Test]
         public void Serialize_ProxyAbsoluteForm_HostIsUriAuthority_WhateverTheCallerSet()
         {
             AssertAsync.Run(async () =>

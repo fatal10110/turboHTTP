@@ -587,26 +587,28 @@ namespace TurboHTTP.Transport.Http1
             HttpFieldValidator.ValidateField(name, value);
 
         /// <summary>
-        /// The one Host value of the request (RFC 9112 Section 3.2, #628). An absolute-form request
-        /// (forward proxy) carries the target URI's authority whatever the caller set, because the
-        /// two must agree (RFC 9112 Section 3.2.2). Otherwise a single caller value overrides the
-        /// URI authority (A-label IDN host, single-bracketed IPv6 literal, #46); more than one caller
-        /// value is a request HTTP/1.1 cannot send.
+        /// The one Host value of the request (RFC 9112 Section 3.2, #628). More than one caller value
+        /// is a request HTTP/1.1 cannot send, direct or proxied. An absolute-form request (forward
+        /// proxy) carries the target URI's authority whatever single value the caller set, because
+        /// the two must agree (RFC 9112 Section 3.2.2). Otherwise a single caller value overrides the
+        /// URI authority (A-label IDN host, single-bracketed IPv6 literal, #46).
         /// </summary>
         private static string ResolveHostValue(UHttpRequest request)
         {
-            if (request.Headers.Contains("Host") && !IsProxyAbsoluteForm(request))
+            if (request.Headers.Contains("Host"))
             {
                 var values = request.Headers.GetValues("Host");
                 if (values.Count > 1)
                 {
                     // The caller's fault, InvalidRequest (#669): RFC 9112 Section 3.2 allows one Host.
+                    // Checked before the proxy override so the same request fails the same way
+                    // whether it goes direct or through a forward proxy.
                     throw new Http11RequestException(
                         "The request carries " + values.Count.ToString(CultureInfo.InvariantCulture) +
                         " Host header values; HTTP/1.1 allows exactly one.");
                 }
 
-                if (values.Count == 1)
+                if (values.Count == 1 && !IsProxyAbsoluteForm(request))
                     return values[0];
             }
 
