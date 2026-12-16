@@ -111,7 +111,15 @@ namespace TurboHTTP.WebSocket
     /// </summary>
     internal static class WebSocketHandshakeValidator
     {
-        private const int DefaultMaxResponseHeaderBytes = 8 * 1024;
+        /// <summary>Default cap on the handshake response head (WebSocketConnectionOptions.MaxHandshakeHeaderBytes).</summary>
+        internal const int DefaultMaxResponseHeaderBytes = 8 * 1024;
+
+        /// <summary>Smallest accepted handshake response head cap.</summary>
+        internal const int MinResponseHeaderBytes = 1024;
+
+        /// <summary>Largest accepted handshake response head cap.</summary>
+        internal const int MaxResponseHeaderBytesLimit = 1024 * 1024;
+
         private const int DefaultMaxErrorBodyBytes = 4 * 1024;
         private const string RequiredUpgradeToken = "websocket";
         private const string RequiredConnectionToken = "Upgrade";
@@ -127,15 +135,17 @@ namespace TurboHTTP.WebSocket
                 throw new ArgumentNullException(nameof(stream));
             if (request == null)
                 throw new ArgumentNullException(nameof(request));
-            if (maxResponseHeaderBytes < 1024)
-                throw new ArgumentOutOfRangeException(nameof(maxResponseHeaderBytes), "Header limit must be >= 1024.");
+            if (maxResponseHeaderBytes < MinResponseHeaderBytes || maxResponseHeaderBytes > MaxResponseHeaderBytesLimit)
+                throw new ArgumentOutOfRangeException(nameof(maxResponseHeaderBytes), "Header limit must be between 1024 and 1048576 bytes.");
             if (maxErrorBodyBytes < 0)
                 throw new ArgumentOutOfRangeException(nameof(maxErrorBodyBytes), "Body limit must be non-negative.");
 
-            (byte[] HeaderBytes, byte[] TrailingBytes) raw;
+            // The head is read and parsed by the reader the HTTP/1.1 transport shares (#1153); this
+            // class keeps only the RFC 6455 Section 4.2.2 checks and the bounded error body.
+            HttpResponseHeadBytes raw;
             try
             {
-                raw = await ReadResponseHeadAsync(stream, ct, maxResponseHeaderBytes).ConfigureAwait(false);
+                raw = await HttpResponseHeadReader.ReadAsync(stream, maxResponseHeaderBytes, ct).ConfigureAwait(false);
             }
             catch (Exception ex) when (!(ex is OperationCanceledException))
             {
@@ -160,7 +170,7 @@ namespace TurboHTTP.WebSocket
                     prefetchedBytes: Array.Empty<byte>());
             }
 
-            if (!TryParseHttpResponse(raw.HeaderBytes, out var statusCode, out var reasonPhrase, out var headers, out var parseError))
+            if (!HttpResponseHeadReader.TryParse(raw.Head, out var statusCode, out var reasonPhrase, out var headers, out var parseError))
             {
                 return new WebSocketHandshakeResult(
                     success: false,
@@ -170,9 +180,9 @@ namespace TurboHTTP.WebSocket
                     negotiatedSubProtocol: null,
                     negotiatedExtensions: Array.Empty<string>(),
                     // The head is malformed, so its framing cannot be trusted: keep only what was read.
-                    errorBody: CopyPrefetchedBody(raw.TrailingBytes, maxErrorBodyBytes),
+                    errorBody: CopyPrefetchedBody(raw.Trailing, maxErrorBodyBytes),
                     errorMessage: parseError,
-                    prefetchedBytes: raw.TrailingBytes);
+                    prefetchedBytes: raw.Trailing);
             }
 
             if (statusCode != 101)
@@ -188,11 +198,11 @@ namespace TurboHTTP.WebSocket
                         stream,
                         statusCode,
                         headers,
-                        raw.TrailingBytes,
+                        raw.Trailing,
                         maxErrorBodyBytes,
                         ct).ConfigureAwait(false),
                     errorMessage: "Expected status 101 Switching Protocols.",
-                    prefetchedBytes: raw.TrailingBytes);
+                    prefetchedBytes: raw.Trailing);
             }
 
             if (!HeaderContainsToken(headers, "Upgrade", RequiredUpgradeToken))
@@ -202,7 +212,7 @@ namespace TurboHTTP.WebSocket
                     reasonPhrase,
                     headers,
                     "Missing required Upgrade: websocket token.",
-                    raw.TrailingBytes);
+                    raw.Trailing);
             }
 
             if (!HeaderContainsToken(headers, "Connection", RequiredConnectionToken))
@@ -212,7 +222,7 @@ namespace TurboHTTP.WebSocket
                     reasonPhrase,
                     headers,
                     "Missing required Connection: Upgrade token.",
-                    raw.TrailingBytes);
+                    raw.Trailing);
             }
 
             var acceptValue = headers.Get("Sec-WebSocket-Accept");
@@ -223,7 +233,7 @@ namespace TurboHTTP.WebSocket
                     reasonPhrase,
                     headers,
                     "Missing Sec-WebSocket-Accept header.",
-                    raw.TrailingBytes);
+                    raw.Trailing);
             }
 
             var expectedAccept = WebSocketConstants.ComputeAcceptKey(request.ClientKey);
@@ -234,7 +244,7 @@ namespace TurboHTTP.WebSocket
                     reasonPhrase,
                     headers,
                     "Sec-WebSocket-Accept mismatch.",
-                    raw.TrailingBytes);
+                    raw.Trailing);
             }
 
             if (!TryValidateSubProtocol(headers, request.RequestedSubProtocols, out var selectedSubProtocol, out var subProtocolError))
@@ -244,7 +254,7 @@ namespace TurboHTTP.WebSocket
                     reasonPhrase,
                     headers,
                     subProtocolError,
-                    raw.TrailingBytes);
+                    raw.Trailing);
             }
 
             var negotiatedExtensions = ParseHeaderTokenList(headers.GetValues("Sec-WebSocket-Extensions"));
@@ -258,203 +268,7 @@ namespace TurboHTTP.WebSocket
                 negotiatedExtensions: negotiatedExtensions,
                 errorBody: Array.Empty<byte>(),
                 errorMessage: string.Empty,
-                prefetchedBytes: raw.TrailingBytes);
-        }
-
-        private static async Task<(byte[] HeaderBytes, byte[] TrailingBytes)> ReadResponseHeadAsync(
-            Stream stream,
-            CancellationToken ct,
-            int maxResponseHeaderBytes)
-        {
-            var headerBuffer = ByteArrayPool.Rent(maxResponseHeaderBytes);
-            var readBuffer = ByteArrayPool.Rent(Math.Min(1024, maxResponseHeaderBytes));
-            Task<int> abandonedRead = null;
-
-            try
-            {
-                int totalBytes = 0;
-
-                while (true)
-                {
-                    int remaining = maxResponseHeaderBytes - totalBytes;
-                    if (remaining <= 0)
-                    {
-                        throw new IOException("Handshake response headers exceeded the configured size limit.");
-                    }
-
-                    int toRead = Math.Min(remaining, readBuffer.Length);
-                    var pending = stream.ReadAsync(readBuffer, 0, toRead, ct);
-                    int read;
-                    if (!ct.CanBeCanceled || pending.IsCompleted)
-                    {
-                        read = await pending.ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        // #226/#345: Mono and IL2CPP may never end a pending socket read after the token
-                        // fired and the connection disposed the stream, so the token wins the race.
-                        // The abandoned read keeps readBuffer (see finally) and its end disposes the
-                        // stream, which can no longer be read in order.
-                        abandonedRead = pending;
-                        read = await AbandonOnCancel.WaitAsync(pending, ct, stream).ConfigureAwait(false);
-                        abandonedRead = null;
-                    }
-
-                    if (read == 0)
-                    {
-                        throw new IOException("Unexpected end of stream while reading handshake response headers.");
-                    }
-
-                    Buffer.BlockCopy(readBuffer, 0, headerBuffer, totalBytes, read);
-                    totalBytes += read;
-
-                    if (TryFindHeaderTerminator(headerBuffer, totalBytes, out var endIndex))
-                    {
-                        var headerBytes = new byte[endIndex];
-                        Buffer.BlockCopy(headerBuffer, 0, headerBytes, 0, endIndex);
-
-                        int trailingCount = totalBytes - endIndex;
-                        if (trailingCount <= 0)
-                            return (headerBytes, Array.Empty<byte>());
-
-                        var trailing = new byte[trailingCount];
-                        Buffer.BlockCopy(headerBuffer, endIndex, trailing, 0, trailingCount);
-                        return (headerBytes, trailing);
-                    }
-                }
-            }
-            finally
-            {
-                // An abandoned read may still write into readBuffer: it goes to the GC, not the pool.
-                if (abandonedRead == null || abandonedRead.IsCompleted)
-                    ByteArrayPool.Return(readBuffer);
-                else
-                    ByteArrayPool.Abandon(readBuffer);
-                ByteArrayPool.Return(headerBuffer);
-            }
-        }
-
-        private static bool TryFindHeaderTerminator(byte[] buffer, int length, out int endIndex)
-        {
-            endIndex = -1;
-            if (length < 4)
-                return false;
-
-            for (int i = 0; i <= length - 4; i++)
-            {
-                if (buffer[i] == (byte)'\r' &&
-                    buffer[i + 1] == (byte)'\n' &&
-                    buffer[i + 2] == (byte)'\r' &&
-                    buffer[i + 3] == (byte)'\n')
-                {
-                    endIndex = i + 4;
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        private static bool TryParseHttpResponse(
-            byte[] headerBytes,
-            out int statusCode,
-            out string reasonPhrase,
-            out HttpHeaders headers,
-            out string error)
-        {
-            statusCode = 0;
-            reasonPhrase = string.Empty;
-            headers = new HttpHeaders();
-            error = string.Empty;
-
-            if (headerBytes == null || headerBytes.Length == 0)
-            {
-                error = "Handshake response headers are empty.";
-                return false;
-            }
-
-            var text = Encoding.ASCII.GetString(headerBytes);
-            var lines = text.Split(new[] { "\r\n" }, StringSplitOptions.None);
-
-            if (lines.Length == 0 || string.IsNullOrWhiteSpace(lines[0]))
-            {
-                error = "Handshake response status line is missing.";
-                return false;
-            }
-
-            if (!TryParseStatusLine(lines[0], out statusCode, out reasonPhrase, out error))
-                return false;
-
-            for (int i = 1; i < lines.Length; i++)
-            {
-                var line = lines[i];
-                if (line.Length == 0)
-                    break;
-
-                int colon = line.IndexOf(':');
-                if (colon <= 0)
-                {
-                    error = "Malformed response header line: " + line;
-                    return false;
-                }
-
-                var name = line.Substring(0, colon).Trim();
-                var value = line.Substring(colon + 1).Trim();
-
-                if (name.Length == 0)
-                {
-                    error = "Malformed response header line with empty name.";
-                    return false;
-                }
-
-                headers.Add(name, value);
-            }
-
-            return true;
-        }
-
-        private static bool TryParseStatusLine(
-            string statusLine,
-            out int statusCode,
-            out string reasonPhrase,
-            out string error)
-        {
-            statusCode = 0;
-            reasonPhrase = string.Empty;
-            error = string.Empty;
-
-            int firstSpace = statusLine.IndexOf(' ');
-            if (firstSpace <= 0)
-            {
-                error = "Invalid HTTP status line.";
-                return false;
-            }
-
-            var version = statusLine.Substring(0, firstSpace);
-            if (!version.StartsWith("HTTP/", StringComparison.OrdinalIgnoreCase))
-            {
-                error = "Invalid HTTP version in status line.";
-                return false;
-            }
-
-            int secondSpace = statusLine.IndexOf(' ', firstSpace + 1);
-            var statusCodeText = secondSpace > 0
-                ? statusLine.Substring(firstSpace + 1, secondSpace - firstSpace - 1)
-                : statusLine.Substring(firstSpace + 1);
-
-            if (!int.TryParse(statusCodeText, NumberStyles.None, CultureInfo.InvariantCulture, out statusCode))
-            {
-                error = "Invalid HTTP status code in handshake response.";
-                return false;
-            }
-            if (statusCode < 100 || statusCode > 999)
-            {
-                error = "HTTP status code out of range in handshake response.";
-                return false;
-            }
-
-            reasonPhrase = secondSpace > 0 ? statusLine.Substring(secondSpace + 1).Trim() : string.Empty;
-            return true;
+                prefetchedBytes: raw.Trailing);
         }
 
         private static bool HeaderContainsToken(HttpHeaders headers, string name, string token)

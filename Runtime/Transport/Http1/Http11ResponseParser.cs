@@ -649,50 +649,15 @@ namespace TurboHTTP.Transport.Http1
             return string.Equals(httpVersion, Http11Version, StringComparison.Ordinal);
         }
 
-        private static bool TryParseStatusCode(ReadOnlySpan<char> statusCodeSpan, out int statusCode)
-        {
-            statusCode = 0;
-            if (statusCodeSpan.Length != 3)
-                return false;
-
-            int c0 = statusCodeSpan[0] - '0';
-            int c1 = statusCodeSpan[1] - '0';
-            int c2 = statusCodeSpan[2] - '0';
-            if ((uint)c0 > 9 || (uint)c1 > 9 || (uint)c2 > 9)
-                return false;
-
-            statusCode = (c0 * 100) + (c1 * 10) + c2;
-            return statusCode >= 100 && statusCode <= 999;
-        }
-
+        // The status-line rule is shared with the WebSocket handshake (#1153): RFC 9112 Section 2.3
+        // HTTP-version (exactly HTTP/1.0, or HTTP/1.1..HTTP/1.9 processed as HTTP/1.1 per RFC 9110
+        // Section 2.5) and a three-digit status code.
         private static void ParseStatusLine(string statusLine, out string httpVersion, out int statusCode)
         {
-            var statusSpan = statusLine.AsSpan();
-            int firstSpace = statusSpan.IndexOf(' ');
-            if (firstSpace <= 0)
-                throw Http11ResponseException.Malformed("Invalid HTTP status line");
+            if (!HttpResponseHeadReader.TryParseStatusLine(statusLine.AsSpan(), out bool isHttp10, out statusCode, out _, out var error))
+                throw Http11ResponseException.Malformed(error);
 
-            // RFC 9112 Section 2.3: HTTP-version = "HTTP" "/" DIGIT "." DIGIT, case-sensitive.
-            // This parser speaks HTTP/1.x only. RFC 9110 Section 2.5: a higher minor version
-            // (HTTP/1.2..HTTP/1.9) is processed as the highest supported minor, HTTP/1.1.
-            var versionSpan = statusSpan.Slice(0, firstSpace);
-            if (versionSpan.SequenceEqual(Http10Version.AsSpan()))
-                httpVersion = Http10Version;
-            else if (versionSpan.Length == Http11Version.Length
-                && versionSpan.StartsWith("HTTP/1.".AsSpan())
-                && versionSpan[7] >= '1' && versionSpan[7] <= '9')
-                httpVersion = Http11Version;
-            else
-                throw Http11ResponseException.Malformed("Invalid HTTP version in status line");
-
-            var statusCodeSpan = statusSpan.Slice(firstSpace + 1);
-            int secondSpace = statusCodeSpan.IndexOf(' ');
-            if (secondSpace >= 0)
-                statusCodeSpan = statusCodeSpan.Slice(0, secondSpace);
-            statusCodeSpan = HttpFieldSyntax.TrimOws(statusCodeSpan);
-
-            if (!TryParseStatusCode(statusCodeSpan, out statusCode))
-                throw Http11ResponseException.Malformed($"Invalid HTTP status code: {statusCodeSpan.ToString()}");
+            httpVersion = isHttp10 ? Http10Version : Http11Version;
         }
 
         /// <summary>
@@ -719,24 +684,12 @@ namespace TurboHTTP.Transport.Http1
         /// </summary>
         private static void ParseFieldLine(string line, ResponseFieldSection section, out string name, out string value)
         {
-            string kind = section == ResponseFieldSection.Trailer ? "trailer" : "header";
-            var lineSpan = line.AsSpan();
-            if (lineSpan.Length > 0 && (lineSpan[0] == ' ' || lineSpan[0] == '\t'))
-                throw Http11ResponseException.Malformed($"Obsolete line folding (obs-fold) in response {kind}s is not supported");
-
-            int colonIndex = lineSpan.IndexOf(':');
-            if (colonIndex < 0)
-                throw Http11ResponseException.Malformed($"Response {kind} line has no ':' separator");
-            if (colonIndex == 0)
-                throw Http11ResponseException.Malformed($"Response {kind} field name is empty");
-
-            var nameSpan = lineSpan.Slice(0, colonIndex);
-            char last = nameSpan[nameSpan.Length - 1];
-            if (last == ' ' || last == '\t')
-                throw Http11ResponseException.Malformed($"Whitespace between response {kind} field name and colon");
-
-            name = nameSpan.ToString();
-            value = HttpFieldSyntax.TrimOws(lineSpan.Slice(colonIndex + 1)).ToString();
+            // The grammar is shared with the WebSocket handshake (HttpFieldSyntax, #1153).
+            if (!HttpFieldSyntax.TrySplitFieldLine(line.AsSpan(), section == ResponseFieldSection.Trailer,
+                    out name, out value, out var error))
+            {
+                throw Http11ResponseException.Malformed(error);
+            }
         }
 
         /// <summary>

@@ -233,6 +233,15 @@ and 429. Protocol violations from the server keep their specific error (`Invalid
 
 `WebSocketConnectionOptions.ProxySettings` (a `WebSocketProxySettings`) routes the connection through an HTTP CONNECT proxy; `TlsBackend` selects the TLS provider with the same rules as HTTP (see [Transport](Transport.md)); left at `Auto`, the backend passed to the `RawSocketWebSocketTransport` constructor applies; `MaxMessageSize`, `MaxFrameSize` and the receive-queue bounds cap what a peer can make the client buffer.
 
+### Handshake response limits
+
+The HTTP upgrade response is read with the same field rules as HTTP/1.1 responses: a malformed status
+line, obs-fold, whitespace before a header colon, a header name that is not a token, or a control
+character in a value fails the handshake with `WebSocketError.HandshakeFailed`. Each response line may
+be up to 8192 bytes, and the whole response head (status line, headers and the blank line) up to
+`WebSocketConnectionOptions.MaxHandshakeHeaderBytes` (default 8192, range 1024 to 1048576). Raise it for
+servers or gateways that send large headers, such as several big `Set-Cookie` fields.
+
 ## Extensions & Compression
 
 Per-Message Deflate (`permessage-deflate`, RFC 7692) is opt-in and **experimental**: its verification
