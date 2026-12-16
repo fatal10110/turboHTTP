@@ -496,13 +496,32 @@ namespace TurboHTTP.WebSocket
             WebSocketException completionError = null;
             try
             {
-                completionError = await _receiver.PumpAsync(connection.ReceiveAsync, queue, null, ct)
+                // #1336: while the pump waits for room in the pull queue (no OnMessage handler took the message),
+                // the listener is away from the gate, so a deferred OnClosed is not held behind a queue that only
+                // a puller drains (a handler removed, or added, after the Closed transition deferred it).
+                completionError = await _receiver.PumpAsync(
+                        connection.ReceiveAsync,
+                        queue,
+                        null,
+                        ct,
+                        waiting =>
+                        {
+                            if (waiting)
+                            {
+                                if (closedEventGate.ListenerLeave())
+                                    RaiseClosedFromConnection(connection, closedEventGate);
+                            }
+                            else
+                            {
+                                closedEventGate.ListenerReturn();
+                            }
+                        })
                     .ConfigureAwait(false);
             }
             finally
             {
                 queue.Complete(completionError);
-                if (closedEventGate.Arrive())
+                if (closedEventGate.ListenerLeave())
                     RaiseClosedFromConnection(connection, closedEventGate);
             }
         }
@@ -756,19 +775,46 @@ namespace TurboHTTP.WebSocket
 
         /// <summary>
         /// #1336: one per connect attempt. Its two parties are the connection's Closed transition (when it defers
-        /// OnClosed) and the end of the attempt's listener (or the failed connect that never starts one); the
-        /// second to arrive raises OnClosed, so OnClosed follows every OnMessage of the connection. It also holds
-        /// the attempt's once-only OnClosed flag.
+        /// OnClosed) and the attempt's listener (or the failed connect that never starts one); the second to
+        /// arrive raises OnClosed, so OnClosed follows every OnMessage of the connection. The listener arrives
+        /// when it ends, and also for the time it waits on a full pull queue (it returns, when the gate has not
+        /// fired, once the wait ends). It also holds the attempt's once-only OnClosed flag.
         /// </summary>
         private sealed class ClosedEventGate
         {
             private int _arrivals;
             private int _raised;
 
+            // Owned by the listener's sequential flow (pump callbacks, then its finally): never shared.
+            private bool _listenerArrived;
+
             /// <summary>Records one party; true for the second, which raises OnClosed.</summary>
             internal bool Arrive()
             {
                 return Interlocked.Increment(ref _arrivals) == 2;
+            }
+
+            /// <summary>
+            /// The listener's arrival: when it ends or starts waiting on a full pull queue. Idempotent while it
+            /// is away; true when it is the second party, which raises OnClosed.
+            /// </summary>
+            internal bool ListenerLeave()
+            {
+                if (_listenerArrived)
+                    return false;
+
+                _listenerArrived = true;
+                return Arrive();
+            }
+
+            /// <summary>
+            /// The listener is back from a pull-queue wait: its arrival is withdrawn unless the gate already
+            /// fired (then OnClosed was raised and nothing is left to order).
+            /// </summary>
+            internal void ListenerReturn()
+            {
+                if (_listenerArrived && Interlocked.CompareExchange(ref _arrivals, 0, 1) == 1)
+                    _listenerArrived = false;
             }
 
             /// <summary>True for the first caller only: OnClosed is raised once per connect attempt.</summary>

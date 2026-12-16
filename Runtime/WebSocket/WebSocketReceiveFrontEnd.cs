@@ -230,11 +230,16 @@ namespace TurboHTTP.WebSocket
         /// <param name="queue">The queue this pump feeds (the one created for this connection or session, #208).</param>
         /// <param name="onMessageReceived">Runs after each received message; may be null.</param>
         /// <param name="ct">Stops the pump (close, dispose, reconnect).</param>
+        /// <param name="onPullWait">
+        /// Runs with true before the pump waits for room in a full pull queue and with false when that wait ends
+        /// (also on cancellation or failure); may be null.
+        /// </param>
         public async Task<WebSocketException> PumpAsync(
             Func<CancellationToken, ValueTask<WebSocketMessage>> receiveAsync,
             BoundedAsyncQueue<WebSocketMessage> queue,
             Action onMessageReceived,
-            CancellationToken ct)
+            CancellationToken ct,
+            Action<bool> onPullWait = null)
         {
             try
             {
@@ -248,7 +253,18 @@ namespace TurboHTTP.WebSocket
                     {
                         try
                         {
-                            await queue.EnqueueAsync(message, ct).ConfigureAwait(false);
+                            if (!queue.TryEnqueue(message))
+                            {
+                                onPullWait?.Invoke(true);
+                                try
+                                {
+                                    await queue.EnqueueAsync(message, ct).ConfigureAwait(false);
+                                }
+                                finally
+                                {
+                                    onPullWait?.Invoke(false);
+                                }
+                            }
                         }
                         catch
                         {
