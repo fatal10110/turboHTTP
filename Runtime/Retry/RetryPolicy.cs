@@ -1,5 +1,8 @@
 #pragma warning disable UAL0010, UAL0013 // Unity 6.7 domain-reload analyzer (#1327)
 using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using TurboHTTP.Core;
 using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Retry
@@ -10,6 +13,14 @@ namespace TurboHTTP.Retry
     /// </summary>
     public class RetryPolicy
     {
+        // RFC 9110 section 15.6: 500, 502, 503 and 504 describe conditions that can pass; 501, 505
+        // and 511 (RFC 6585) do not change on a retry (#513). The arrays are never mutated after
+        // assignment, so copies share them safely. They stay above DefaultPolicy: static
+        // initializers run in textual order.
+        private static readonly int[] DefaultRetryableStatusCodes = { 500, 502, 503, 504 };
+        private static readonly ReadOnlyCollection<int> DefaultRetryableStatusCodesView =
+            Array.AsReadOnly(DefaultRetryableStatusCodes);
+
         private static readonly RetryPolicy DefaultPolicy = new RetryPolicy();
         private static readonly RetryPolicy NoRetryPolicy = new RetryPolicy { MaxRetries = 0 };
 
@@ -17,6 +28,8 @@ namespace TurboHTTP.Retry
         private TimeSpan _initialDelay = TimeSpan.FromSeconds(1);
         private double _backoffMultiplier = 2.0;
         private TimeSpan _maxDelay = TimeSpan.FromSeconds(30);
+        private int[] _retryableStatusCodes = DefaultRetryableStatusCodes;
+        private ReadOnlyCollection<int> _retryableStatusCodesView = DefaultRetryableStatusCodesView;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="RetryPolicy"/> class.
@@ -34,6 +47,8 @@ namespace TurboHTTP.Retry
             _initialDelay = source._initialDelay;
             _backoffMultiplier = source._backoffMultiplier;
             _maxDelay = source._maxDelay;
+            _retryableStatusCodes = source._retryableStatusCodes;
+            _retryableStatusCodesView = source._retryableStatusCodesView;
             OnlyRetryIdempotent = source.OnlyRetryIdempotent;
             UseJitter = source.UseJitter;
         }
@@ -112,6 +127,47 @@ namespace TurboHTTP.Retry
         }
 
         /// <summary>
+        /// Response status codes that are retried. Default: 500, 502, 503 and 504. 501 Not Implemented,
+        /// 505 HTTP Version Not Supported and 511 Network Authentication Required are not retried by
+        /// default: they do not change on a retry (RFC 9110 section 15.6).
+        /// <para>Each code must be in the range 500-599; duplicates are ignored, and an empty collection
+        /// turns status-based retries off (network errors and timeouts are still retried). The setter
+        /// copies the values, so later changes to the source collection have no effect. The set also
+        /// applies to an <see cref="UHttpErrorType.HttpError"/> failure that carries a
+        /// status code, such as a proxy's 5xx reply to CONNECT.</para>
+        /// </summary>
+        /// <exception cref="ArgumentNullException">The value is null.</exception>
+        /// <exception cref="ArgumentOutOfRangeException">A code is outside 500-599.</exception>
+        public IReadOnlyCollection<int> RetryableStatusCodes
+        {
+            get => _retryableStatusCodesView;
+            set
+            {
+                if (value == null)
+                    throw new ArgumentNullException(nameof(RetryableStatusCodes));
+
+                var codes = new List<int>(value.Count);
+                foreach (var code in value)
+                {
+                    if (code < 500 || code > 599)
+                    {
+                        throw new ArgumentOutOfRangeException(
+                            nameof(RetryableStatusCodes),
+                            code,
+                            "Retryable status codes must be in the range 500-599.");
+                    }
+
+                    if (!codes.Contains(code))
+                        codes.Add(code);
+                }
+
+                var snapshot = codes.ToArray();
+                _retryableStatusCodes = snapshot;
+                _retryableStatusCodesView = Array.AsReadOnly(snapshot);
+            }
+        }
+
+        /// <summary>
         /// When true, only retry idempotent methods (GET, HEAD, PUT, DELETE, OPTIONS).
         /// POST and PATCH are not retried to prevent duplicate side effects.
         /// </summary>
@@ -131,6 +187,37 @@ namespace TurboHTTP.Retry
         /// No retry policy: disables all retries.
         /// </summary>
         public static RetryPolicy NoRetry => new RetryPolicy(NoRetryPolicy);
+
+        /// <summary>True when a response with <paramref name="statusCode"/> is retried under this policy.</summary>
+        internal bool IsRetryableStatus(int statusCode)
+        {
+            var codes = _retryableStatusCodes;
+            for (int i = 0; i < codes.Length; i++)
+            {
+                if (codes[i] == statusCode)
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// True when <paramref name="error"/> is retried under this policy: an
+        /// <see cref="UHttpErrorType.HttpError"/> with a status code follows
+        /// <see cref="RetryableStatusCodes"/>; every other error follows
+        /// <see cref="UHttpError.IsRetryable"/>.
+        /// </summary>
+        internal bool IsRetryableError(UHttpException error)
+        {
+            var httpError = error?.HttpError;
+            if (httpError == null)
+                return false;
+
+            if (httpError.Type == UHttpErrorType.HttpError && httpError.StatusCode.HasValue)
+                return IsRetryableStatus((int)httpError.StatusCode.Value);
+
+            return httpError.IsRetryable();
+        }
 
         internal TimeSpan ComputeDelay(int attempt, TimeSpan? minimumDelayOverride = null)
         {

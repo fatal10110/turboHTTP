@@ -198,5 +198,89 @@ namespace TurboHTTP.Tests.Retry
                 Assert.IsFalse(context.Timeline.Any(evt => evt.Name == "RetryAfterExceedsMaxDelay"));
             });
         }
+
+        // #515: delay-seconds is 1*DIGIT with no upper bound (RFC 9110 section 10.2.3). Values past
+        // int.MaxValue are real delays, and values past what TimeSpan holds saturate.
+        [TestCase("0", 0L)]
+        [TestCase("2147483646", 2147483646L)]
+        [TestCase("2147483647", 2147483647L)]
+        [TestCase("2147483648", 2147483648L)]
+        [TestCase("4294967296", 4294967296L)]
+        [TestCase("922337203685", 922337203685L)]
+        public void TryParseDelaySeconds_ParsesLargeValues(string value, long expectedSeconds)
+        {
+            Assert.IsTrue(RetryDetectorHandler.TryParseDelaySeconds(value, out var delay));
+            Assert.AreEqual(TimeSpan.FromTicks(expectedSeconds * TimeSpan.TicksPerSecond), delay);
+        }
+
+        [TestCase("922337203686")]
+        [TestCase("9223372036854775806")]
+        [TestCase("9223372036854775807")]
+        [TestCase("9223372036854775808")]
+        [TestCase("99999999999999999999999999")]
+        public void TryParseDelaySeconds_ValueBeyondTimeSpan_SaturatesToMaxValue(string value)
+        {
+            Assert.IsTrue(RetryDetectorHandler.TryParseDelaySeconds(value, out var delay));
+            Assert.AreEqual(TimeSpan.MaxValue, delay);
+        }
+
+        [TestCase("")]
+        [TestCase("-1")]
+        [TestCase("+5")]
+        [TestCase("1.5")]
+        [TestCase(" 5")]
+        [TestCase("5a")]
+        [TestCase("Wed, 21 Oct 2015 07:28:00 GMT")]
+        public void TryParseDelaySeconds_NonDigits_AreNotDelaySeconds(string value)
+        {
+            Assert.IsFalse(RetryDetectorHandler.TryParseDelaySeconds(value, out _));
+        }
+
+        [TestCase("2147483647")]
+        [TestCase("2147483648")]
+        [TestCase("4294967296")]
+        [TestCase("9223372036854775807")]
+        [TestCase("9223372036854775808")]
+        public void RetryAfterAboveIntMaxValue_ReturnsServerResponseImmediately_WithoutRetrying(string retryAfter)
+        {
+            AssertAsync.Run(async () =>
+            {
+                int callCount = 0;
+                var transport = new MockTransport((req, ctx, ct) =>
+                {
+                    int call = Interlocked.Increment(ref callCount);
+                    var headers = new HttpHeaders();
+                    if (call == 1)
+                    {
+                        headers.Set("Retry-After", retryAfter);
+                        return Task.FromResult(new UHttpResponse(
+                            HttpStatusCode.ServiceUnavailable, headers, Array.Empty<byte>(), ctx.Elapsed, req));
+                    }
+
+                    return Task.FromResult(new UHttpResponse(
+                        HttpStatusCode.OK, headers, Array.Empty<byte>(), ctx.Elapsed, req));
+                });
+
+                var interceptor = new RetryInterceptor(new RetryPolicy
+                {
+                    MaxRetries = 3,
+                    InitialDelay = TimeSpan.FromMilliseconds(1),
+                    MaxDelay = TimeSpan.FromMilliseconds(50),
+                    UseJitter = false
+                });
+                var pipeline = new TestInterceptorPipeline(new[] { interceptor }, transport);
+                var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.com/retry-after-huge"));
+                var context = new RequestContext(request);
+
+                using var guard = new CancellationTokenSource(HangGuard);
+                using var response = await pipeline.ExecuteAsync(request, context, guard.Token);
+
+                Assert.AreEqual(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+                Assert.AreEqual(retryAfter, response.Headers.Get("Retry-After"));
+                Assert.AreEqual(1, callCount);
+                Assert.IsFalse(context.Timeline.Any(evt => evt.Name == "RetryScheduled"));
+                Assert.IsTrue(context.Timeline.Any(evt => evt.Name == "RetryAfterExceedsMaxDelay"));
+            });
+        }
     }
 }
