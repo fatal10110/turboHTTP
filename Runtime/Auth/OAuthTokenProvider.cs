@@ -50,8 +50,9 @@ namespace TurboHTTP.Auth
         /// refreshes unconditionally.</param>
         /// <param name="cancellationToken">Cancels this wait; a refresh shared with other callers
         /// continues.</param>
-        /// <exception cref="InvalidOperationException">The refresh token is missing or was rejected;
-        /// reauthorization is required.</exception>
+        /// <exception cref="OAuthException">The refresh failed: the refresh token is missing or was
+        /// rejected (<see cref="OAuthException.ReauthorizationRequired"/> is set for a missing token and
+        /// for <c>invalid_grant</c>), or the token response failed validation.</exception>
         public async Task<string> InvalidateTokenAsync(
             string rejectedToken,
             CancellationToken cancellationToken = default)

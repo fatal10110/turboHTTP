@@ -201,7 +201,7 @@ namespace TurboHTTP.Tests.Auth
                     Scope = "openid profile"
                 };
 
-                await TestHelpers.AssertThrowsAsync<InvalidOperationException>(async () =>
+                await TestHelpers.AssertThrowsAsync<OAuthException>(async () =>
                 {
                     await oauth.GetValidTokenAsync(key, refresh, CancellationToken.None);
                 });
@@ -395,7 +395,7 @@ namespace TurboHTTP.Tests.Auth
                 });
                 using var oauth = new OAuthClient(client);
 
-                await TestHelpers.AssertThrowsAsync<InvalidOperationException>(async () =>
+                await TestHelpers.AssertThrowsAsync<OAuthException>(async () =>
                 {
                     await oauth.ExchangeCodeAsync(new OAuthCodeExchangeRequest
                     {
@@ -430,7 +430,7 @@ namespace TurboHTTP.Tests.Auth
                 });
                 using var oauth = new OAuthClient(client);
 
-                var ex = await TestHelpers.AssertThrowsAsync<InvalidOperationException>(async () =>
+                var ex = await TestHelpers.AssertThrowsAsync<OAuthException>(async () =>
                 {
                     await oauth.ExchangeCodeAsync(new OAuthCodeExchangeRequest
                     {

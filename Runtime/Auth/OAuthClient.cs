@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -41,6 +40,23 @@ namespace TurboHTTP.Auth
         private readonly CancellationTokenSource _lifetimeCts = new CancellationTokenSource();
         private int _disposed;
 
+        // Validated discovery documents of UseOidcDiscovery configs, by issuer (#742). _discoveryLock
+        // owns the map; an entry is added only after its document passed the issuer checks, and the
+        // map is cleared when it would exceed MaxCachedDiscoveries issuers.
+        private const int MaxCachedDiscoveries = 8;
+        private readonly object _discoveryLock = new object();
+        private readonly Dictionary<string, OpenIdProviderMetadata> _discoveries
+            = new Dictionary<string, OpenIdProviderMetadata>(StringComparer.Ordinal);
+
+        // RFC 6749 section 5.2 error codes, the only ones a message names.
+        private static readonly string[] RegisteredErrorCodes =
+        {
+            "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client",
+            "unsupported_grant_type", "invalid_scope"
+        };
+
+        private const int MaxErrorParameterLength = 1024;
+
         /// <summary> Initializes a new instance of <see cref="OAuthClient"/>. </summary>
         public OAuthClient(
             UHttpClient client = null,
@@ -67,7 +83,10 @@ namespace TurboHTTP.Auth
         /// <summary>The token store this client reads and writes: the one passed to the constructor, or the default <see cref="InMemoryTokenStore"/> this client created (disposed with the client). Use it to store, read or remove tokens yourself, for example on sign-out. Thread-safe.</summary>
         public ITokenStore TokenStore => _tokenStore;
 
-        /// <summary> Creates an authorization request. </summary>
+        /// <summary>Creates an authorization request. A <see cref="OAuthConfig.UseOidcDiscovery"/> config without an <see cref="OAuthConfig.AuthorizationEndpoint"/> gets it from the issuer's discovery document first.</summary>
+        /// <exception cref="ArgumentException">The config is invalid (see <see cref="OAuthConfig.Validate"/>).</exception>
+        /// <exception cref="InvalidOperationException">Discovery was needed and the document failed validation (see <see cref="DiscoverAsync"/>) or names another issuer.</exception>
+        /// <exception cref="UHttpException">Discovery was needed and the discovery request failed.</exception>
         public Task<OAuthAuthorizationRequest> CreateAuthorizationRequestAsync(
             OAuthConfig config,
             CancellationToken ct)
@@ -75,8 +94,24 @@ namespace TurboHTTP.Auth
             ThrowIfDisposed();
             if (config == null) throw new ArgumentNullException(nameof(config));
             config.Validate();
+            if (config.NeedsDiscovery)
+                return CreateDiscoveredAuthorizationRequestAsync(config, ct);
             ct.ThrowIfCancellationRequested();
 
+            return Task.FromResult(BuildAuthorizationRequest(config));
+        }
+
+        private async Task<OAuthAuthorizationRequest> CreateDiscoveredAuthorizationRequestAsync(
+            OAuthConfig config,
+            CancellationToken ct)
+        {
+            var resolved = await ResolveConfigAsync(config, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            return BuildAuthorizationRequest(resolved);
+        }
+
+        private static OAuthAuthorizationRequest BuildAuthorizationRequest(OAuthConfig config)
+        {
             var state = GenerateOpaqueToken(32);
             var nonce = ContainsScope(config.Scopes, "openid") ? GenerateOpaqueToken(24) : null;
 
@@ -109,14 +144,14 @@ namespace TurboHTTP.Auth
             }
 
             var uri = AppendQuery(config.AuthorizationEndpoint, query);
-            return Task.FromResult(new OAuthAuthorizationRequest
+            return new OAuthAuthorizationRequest
             {
                 AuthorizationUri = uri,
                 State = state,
                 Nonce = nonce,
                 CodeVerifier = verifier,
                 CodeChallenge = challenge
-            });
+            };
         }
 
         /// <summary>Applies OIDC discovery to <paramref name="config"/>. Without <c>UseOidcDiscovery</c> it returns <paramref name="config"/> itself; otherwise it returns a validated copy whose endpoints come from <see cref="DiscoverAsync"/> where the provider named them. The input is not changed. Thread-safe.</summary>
@@ -136,28 +171,14 @@ namespace TurboHTTP.Auth
 
             // DiscoverAsync has already required the issuer and compared it with the discovery URL.
             var metadata = await DiscoverAsync(discoveryEndpoint, ct).ConfigureAwait(false);
-            if (!string.IsNullOrEmpty(config.Issuer) &&
-                !string.Equals(config.Issuer, metadata.IssuerIdentifier, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException(
-                    "OIDC discovery issuer does not match the configured issuer.");
-            }
-
-            var resolved = CloneConfig(config);
-            resolved.Issuer = metadata.IssuerIdentifier;
-            if (metadata.AuthorizationEndpoint != null)
-                resolved.AuthorizationEndpoint = metadata.AuthorizationEndpoint;
-            if (metadata.TokenEndpoint != null)
-                resolved.TokenEndpoint = metadata.TokenEndpoint;
-
-            resolved.Validate();
-            return resolved;
+            return ApplyDiscovery(config, metadata, replaceConfiguredEndpoints: true);
         }
 
-        /// <summary>Exchanges an authorization code for an OAuth token. The token request does not follow redirects. When the response carries an ID token, its <c>iss</c> (against <see cref="OAuthConfig.Issuer"/> when set), <c>aud</c>/<c>azp</c> (the client id), <c>exp</c> and <c>nonce</c> (against <see cref="OAuthCodeExchangeRequest.Nonce"/> when set) claims are validated (OpenID Connect Core 1.0 section 3.1.3.7); the signature is not.</summary>
-        /// <exception cref="UHttpException">The request failed, or the token endpoint answered with a non-2xx status, a redirect included.</exception>
+        /// <summary>Exchanges an authorization code for an OAuth token. The token request does not follow redirects. When the response carries an ID token, its <c>iss</c> (against <see cref="OAuthConfig.Issuer"/> when set), <c>aud</c>/<c>azp</c> (the client id), <c>exp</c> and <c>nonce</c> (against <see cref="OAuthCodeExchangeRequest.Nonce"/> when set) claims are validated (OpenID Connect Core 1.0 section 3.1.3.7); the signature is not. A <see cref="OAuthConfig.UseOidcDiscovery"/> config without a <see cref="OAuthConfig.TokenEndpoint"/> gets it from the issuer's discovery document first.</summary>
+        /// <exception cref="OAuthException">The token endpoint answered with an error status (<see cref="OAuthException.Error"/> holds the RFC 6749 section 5.2 code when the body carried one), the token response is invalid, an ID token required by the <c>openid</c> scope is missing, or the ID token fails claim validation.</exception>
+        /// <exception cref="UHttpException">The request failed, or the token endpoint answered with a redirect.</exception>
         /// <remarks>When <see cref="OAuthCodeExchangeRequest.TokenStoreKey"/> is set, the validated token is stored under it in <see cref="TokenStore"/> (a token that fails validation is not stored); once the token response is received that write is not cancelled by <paramref name="ct"/>. When it is blank, nothing is stored.</remarks>
-        /// <exception cref="InvalidOperationException">The token response is invalid, an ID token required by the <c>openid</c> scope is missing, or the ID token fails claim validation.</exception>
+        /// <exception cref="InvalidOperationException">Discovery was needed and the document failed validation or names another issuer.</exception>
         public async Task<OAuthToken> ExchangeCodeAsync(
             OAuthCodeExchangeRequest request,
             CancellationToken ct)
@@ -171,25 +192,32 @@ namespace TurboHTTP.Auth
             request.Config.Validate();
             // Read before the first await, like every other request field (#751).
             var storeKey = string.IsNullOrWhiteSpace(request.TokenStoreKey) ? null : request.TokenStoreKey;
+            var code = request.AuthorizationCode;
+            var redirectUri = request.RedirectUri;
+            var codeVerifier = request.CodeVerifier;
+            var nonce = request.Nonce;
 
+            var config = await ResolveConfigAsync(request.Config, ct).ConfigureAwait(false);
             var form = new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["grant_type"] = "authorization_code",
-                ["code"] = request.AuthorizationCode,
-                ["client_id"] = request.Config.ClientId,
-                ["redirect_uri"] = request.RedirectUri ?? request.Config.RedirectUri.OriginalString
+                ["code"] = code,
+                ["client_id"] = config.ClientId,
+                ["redirect_uri"] = redirectUri ?? config.RedirectUri.OriginalString
             };
 
-            if (!string.IsNullOrEmpty(request.CodeVerifier))
-                form["code_verifier"] = request.CodeVerifier;
+            if (!string.IsNullOrEmpty(codeVerifier))
+                form["code_verifier"] = codeVerifier;
 
-            using var response = await SendTokenRequestAsync(request.Config.TokenEndpoint, form, ct)
+            using var response = await SendTokenRequestAsync(config.TokenEndpoint, form, ct)
                 .ConfigureAwait(false);
-            response.EnsureSuccessStatusCode();
+            if (!response.IsSuccessStatusCode)
+                throw CreateErrorResponseException(response, "authorization code");
 
             var token = ParseTokenResponse(response.GetBodyAsString());
-            ValidateOidcTokenPresence(request.Config, token);
-            ValidateIdTokenClaims(request, token);
+            ValidateOidcTokenPresence(config, token);
+            if (!string.IsNullOrEmpty(token.IdToken))
+                ValidateIdTokenClaims(config, nonce, token.IdToken);
             if (storeKey != null)
                 await PersistTokenAsync(storeKey, token).ConfigureAwait(false);
             return token;
@@ -205,8 +233,17 @@ namespace TurboHTTP.Auth
         /// refresh token sent is the stored one when the store holds a token, so a token rotated by
         /// an earlier refresh is never presented again; <see cref="OAuthRefreshRequest.RefreshToken"/>
         /// is used only while the store is empty (#746). Cancelling <paramref name="ct"/> stops this
-        /// caller's wait; the shared refresh continues for the other callers.
+        /// caller's wait; the shared refresh continues for the other callers. A refreshed ID token is
+        /// validated like the first one and must keep its <c>iss</c>, <c>sub</c> and <c>aud</c>
+        /// (OpenID Connect Core 1.0 section 12.2); a rejected one leaves the stored token unchanged. A refresh
+        /// response without an ID token keeps the stored one.
         /// </remarks>
+        /// <exception cref="OAuthException">No refresh token is available, the token endpoint answered
+        /// with an error (only <c>invalid_grant</c> removes the stored token and sets
+        /// <see cref="OAuthException.ReauthorizationRequired"/>), or the token response or its ID token
+        /// failed validation.</exception>
+        /// <exception cref="UHttpException">The token request or, when discovery was needed, the discovery request failed.</exception>
+        /// <exception cref="InvalidOperationException">Discovery was needed and the document failed validation (see <see cref="DiscoverAsync"/>) or names another issuer.</exception>
         public async Task<OAuthToken> RefreshTokenAsync(
             OAuthRefreshRequest request,
             CancellationToken ct)
@@ -222,9 +259,12 @@ namespace TurboHTTP.Auth
             var key = string.IsNullOrWhiteSpace(request.TokenStoreKey)
                 ? BuildTokenStoreKey(request.Config, request.Scope)
                 : request.TokenStoreKey;
+            var scope = request.Scope;
+            var refreshToken = request.RefreshToken;
 
+            var config = await ResolveConfigAsync(request.Config, ct).ConfigureAwait(false);
             return await RefreshSharedAsync(
-                    key, request.Config, request.Scope, request.RefreshToken, presentedAccessToken: null, ct)
+                    key, config, scope, refreshToken, presentedAccessToken: null, ct)
                 .ConfigureAwait(false);
         }
 
@@ -245,9 +285,12 @@ namespace TurboHTTP.Auth
         /// <param name="ct">Cancels this caller's wait; a refresh shared with other callers continues.</param>
         /// <returns>The replacement token, or <c>null</c> when the store holds no token for
         /// <paramref name="key"/> and <paramref name="rejectedAccessToken"/> is set.</returns>
-        /// <exception cref="InvalidOperationException">No refresh token is available, or the token
-        /// endpoint rejected it (<c>invalid_grant</c>, after which the stored token is removed).
-        /// Reauthorization is required.</exception>
+        /// <exception cref="OAuthException">No refresh token is available, or the token endpoint
+        /// rejected the refresh (<see cref="OAuthException.Error"/>; for <c>invalid_grant</c> the stored
+        /// token is removed and <see cref="OAuthException.ReauthorizationRequired"/> is set), or the
+        /// token response or its ID token failed validation.</exception>
+        /// <exception cref="UHttpException">The token request or, when discovery was needed, the discovery request failed.</exception>
+        /// <exception cref="InvalidOperationException">Discovery was needed and the document failed validation (see <see cref="DiscoverAsync"/>) or names another issuer.</exception>
         public async Task<OAuthToken> ForceRefreshTokenAsync(
             string key,
             OAuthRefreshRequest refreshRequest,
@@ -262,12 +305,15 @@ namespace TurboHTTP.Auth
                 throw new ArgumentException("Config is required.", nameof(refreshRequest));
 
             refreshRequest.Config.Validate();
+            var scope = refreshRequest.Scope;
+            var refreshToken = refreshRequest.RefreshToken;
 
+            var config = await ResolveConfigAsync(refreshRequest.Config, ct).ConfigureAwait(false);
             return await RefreshSharedAsync(
                     key,
-                    refreshRequest.Config,
-                    refreshRequest.Scope,
-                    refreshRequest.RefreshToken,
+                    config,
+                    scope,
+                    refreshToken,
                     string.IsNullOrEmpty(rejectedAccessToken) ? null : rejectedAccessToken,
                     ct)
                 .ConfigureAwait(false);
@@ -329,8 +375,10 @@ namespace TurboHTTP.Auth
         /// <summary>Returns the stored token for <paramref name="key"/>, refreshing it first when it is expired (or within the refresh skew of expiring) and a refresh token and <paramref name="refreshRequest"/> are available. Concurrent callers for one key share a single refresh. Thread-safe.</summary>
         /// <returns>The token, or <c>null</c> when nothing is stored under the key, or when the stored token has expired and cannot be refreshed (<paramref name="refreshRequest"/> is <c>null</c> or the token has no refresh token). Without a refresh, a token within the refresh skew of expiring but not yet expired is returned as stored. A stored token that has expired is never returned without a refresh. The <paramref name="refreshRequest"/> object is not modified.</returns>
         /// <exception cref="ArgumentException"><paramref name="key"/> is blank, or <paramref name="refreshRequest"/> has no config.</exception>
-        /// <exception cref="InvalidOperationException">The refresh was rejected; reauthorization is required.</exception>
+        /// <exception cref="OAuthException">The refresh failed: see <see cref="RefreshTokenAsync"/>.</exception>
         /// <exception cref="ObjectDisposedException">The client is disposed.</exception>
+        /// <exception cref="UHttpException">The token request or, when discovery was needed, the discovery request failed.</exception>
+        /// <exception cref="InvalidOperationException">Discovery was needed and the document failed validation (see <see cref="DiscoverAsync"/>) or names another issuer.</exception>
         public async Task<OAuthToken> GetValidTokenAsync(
             string key,
             OAuthRefreshRequest refreshRequest,
@@ -353,12 +401,13 @@ namespace TurboHTTP.Auth
 
             if (refreshRequest.Config == null)
                 throw new ArgumentException("Config is required.", nameof(refreshRequest));
-            refreshRequest.Config.Validate();
+            var scope = refreshRequest.Scope;
+            var config = await ResolveConfigAsync(refreshRequest.Config, ct).ConfigureAwait(false);
 
             // Present the expired access token: when another caller has already replaced it, the
             // refresh returns the stored token without a token request (#745).
             return await RefreshSharedAsync(
-                    key, refreshRequest.Config, refreshRequest.Scope, token.RefreshToken, token.AccessToken, ct)
+                    key, config, scope, token.RefreshToken, token.AccessToken, ct)
                 .ConfigureAwait(false);
         }
 
@@ -535,7 +584,12 @@ namespace TurboHTTP.Auth
                 ? existing.RefreshToken
                 : fallbackRefreshToken;
             if (string.IsNullOrWhiteSpace(refreshToken))
-                throw new InvalidOperationException("No refresh token is available. Reauthorization is required.");
+            {
+                throw new OAuthException(
+                    UHttpErrorType.InvalidRequest,
+                    "No refresh token is available. Reauthorization is required.",
+                    reauthorizationRequired: true);
+            }
 
             var form = new Dictionary<string, string>(StringComparer.Ordinal)
             {
@@ -552,30 +606,38 @@ namespace TurboHTTP.Auth
 
             if (!response.IsSuccessStatusCode)
             {
-                var body = response.GetBodyAsString() ?? string.Empty;
-                if (response.StatusCode == HttpStatusCode.BadRequest &&
-                    body.IndexOf("invalid_grant", StringComparison.OrdinalIgnoreCase) >= 0)
+                // RFC 6749 section 5.2, parsed (#747): only the invalid_grant code retires the grant.
+                var failure = CreateErrorResponseException(response, "refresh");
+                if (failure.ReauthorizationRequired)
                 {
                     // Not cancellable once the response is received (#748): the rejected token must go.
                     await _tokenStore.RemoveAsync(key, CancellationToken.None).ConfigureAwait(false);
-                    throw new InvalidOperationException("Refresh token invalid. Reauthorization is required.");
                 }
 
-                response.EnsureSuccessStatusCode();
+                throw failure;
             }
 
             var token = ParseTokenResponse(response.GetBodyAsString());
 
+            // OpenID Connect Core 1.0 section 12.2 (#1389): checked before anything is stored, so a
+            // rejected ID token leaves the stored token as it was.
+            if (!string.IsNullOrEmpty(token.IdToken))
+                ValidateRefreshedIdToken(config, existing, token.IdToken);
+
             // RFC 6749 section 6: the server MAY issue a new refresh token; when it does not,
-            // the client keeps using the one it just presented.
-            if (string.IsNullOrEmpty(token.RefreshToken))
+            // the client keeps using the one it just presented. OpenID Connect Core 1.0 section 12.2:
+            // the response might not contain an id_token; the stored one is kept so a later refreshed
+            // ID token is still compared with the one from the original authentication.
+            var keepRefreshToken = string.IsNullOrEmpty(token.RefreshToken);
+            var keepIdToken = string.IsNullOrEmpty(token.IdToken) && !string.IsNullOrEmpty(existing?.IdToken);
+            if (keepRefreshToken || keepIdToken)
             {
                 token = new OAuthToken(
                     token.AccessToken,
                     token.ExpiresAtUtc,
-                    refreshToken,
+                    keepRefreshToken ? refreshToken : token.RefreshToken,
                     token.TokenType,
-                    token.IdToken,
+                    keepIdToken ? existing.IdToken : token.IdToken,
                     token.Scope);
             }
 
@@ -630,19 +692,18 @@ namespace TurboHTTP.Auth
         private OAuthToken ParseTokenResponse(string json)
         {
             if (string.IsNullOrWhiteSpace(json))
-                throw new InvalidOperationException("Token endpoint returned an empty payload.");
+                throw InvalidTokenResponse("Token endpoint returned an empty payload.");
 
-            var data = DeserializeToDictionary(json);
+            var data = ParseJsonObject(json, "Token response");
             var accessToken = GetString(data, "access_token");
             if (string.IsNullOrWhiteSpace(accessToken))
-                throw new InvalidOperationException("Token response missing access_token.");
+                throw InvalidTokenResponse("Token response missing access_token.");
 
             var tokenType = GetString(data, "token_type");
             if (string.IsNullOrWhiteSpace(tokenType))
                 tokenType = "Bearer";
             else if (!string.Equals(tokenType, "Bearer", StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException(
-                    $"Unsupported token_type '{tokenType}'. Only Bearer tokens are supported.");
+                throw InvalidTokenResponse("Unsupported token_type. Only Bearer tokens are supported.");
 
             var expiresIn = GetNumber(data, "expires_in", fallback: 3600);
 
@@ -737,6 +798,160 @@ namespace TurboHTTP.Auth
             return result as Dictionary<string, object> ?? new Dictionary<string, object>(StringComparer.Ordinal);
         }
 
+        private static Dictionary<string, object> ParseJsonObject(string json, string what)
+        {
+            try
+            {
+                return DeserializeToDictionary(json);
+            }
+            catch (InvalidOperationException ex)
+            {
+                throw InvalidTokenResponse(what + " is not valid JSON.", ex);
+            }
+        }
+
+        private static OAuthException InvalidTokenResponse(string message, Exception innerException = null)
+        {
+            return new OAuthException(UHttpErrorType.Unknown, message, innerException: innerException);
+        }
+
+        // RFC 6749 section 5.2: the error response is a JSON object; error, error_description and
+        // error_uri are read from it, never searched for in the body (#747). Only a 4xx invalid_grant
+        // marks the grant as unusable. The message names the status and a registered error code only.
+        private static OAuthException CreateErrorResponseException(UHttpResponse response, string grant)
+        {
+            string error = null;
+            string description = null;
+            string errorUri = null;
+            var body = response.GetBodyAsString();
+            if (!string.IsNullOrWhiteSpace(body))
+            {
+                Dictionary<string, object> data = null;
+                try
+                {
+                    data = DeserializeToDictionary(body);
+                }
+                catch (InvalidOperationException)
+                {
+                    // Not JSON: the response carries no RFC 6749 section 5.2 parameters.
+                }
+
+                if (data != null)
+                {
+                    error = GetErrorParameter(data, "error", allowSpace: true);
+                    description = GetErrorParameter(data, "error_description", allowSpace: true);
+                    errorUri = GetErrorParameter(data, "error_uri", allowSpace: false);
+                }
+            }
+
+            var status = (int)response.StatusCode;
+            var reauthorize = status >= 400 && status < 500 &&
+                              string.Equals(error, "invalid_grant", StringComparison.Ordinal);
+
+            var message = new StringBuilder("The token endpoint rejected the ")
+                .Append(grant)
+                .Append(" request (HTTP ")
+                .Append(status.ToString(CultureInfo.InvariantCulture));
+            if (error != null && Array.IndexOf(RegisteredErrorCodes, error) >= 0)
+                message.Append(", error ").Append(error);
+            message.Append(").");
+            if (reauthorize)
+                message.Append(" Reauthorization is required.");
+
+            return new OAuthException(
+                UHttpErrorType.HttpError,
+                message.ToString(),
+                response.StatusCode,
+                error,
+                description,
+                errorUri,
+                reauthorize);
+        }
+
+        // A string parameter within the RFC 6749 section 5.2 character set (%x20-21 / %x23-5B /
+        // %x5D-7E; error_uri without %x20) and MaxErrorParameterLength; anything else is null.
+        private static string GetErrorParameter(IReadOnlyDictionary<string, object> data, string key, bool allowSpace)
+        {
+            if (!data.TryGetValue(key, out var value) || !(value is string text) ||
+                text.Length == 0 || text.Length > MaxErrorParameterLength)
+            {
+                return null;
+            }
+
+            for (int i = 0; i < text.Length; i++)
+            {
+                var c = text[i];
+                var allowed = c == 0x21 || (c >= 0x23 && c <= 0x5B) || (c >= 0x5D && c <= 0x7E) ||
+                              (allowSpace && c == 0x20);
+                if (!allowed)
+                    return null;
+            }
+
+            return text;
+        }
+
+        // A UseOidcDiscovery config with an issuer gets its missing endpoints from the issuer's
+        // discovery document (#742), fetched once per issuer by this client; any other config is
+        // validated and returned as is.
+        private async ValueTask<OAuthConfig> ResolveConfigAsync(OAuthConfig config, CancellationToken ct)
+        {
+            config.Validate();
+            if (!config.NeedsDiscovery)
+                return config;
+
+            var issuer = config.Issuer;
+            OpenIdProviderMetadata metadata;
+            lock (_discoveryLock)
+                _discoveries.TryGetValue(issuer, out metadata);
+
+            var fetched = metadata == null;
+            if (fetched)
+                metadata = await DiscoverAsync(config.BuildDiscoveryUri(), ct).ConfigureAwait(false);
+
+            var resolved = ApplyDiscovery(config, metadata, replaceConfiguredEndpoints: false);
+            if (fetched)
+            {
+                lock (_discoveryLock)
+                {
+                    if (_discoveries.Count >= MaxCachedDiscoveries && !_discoveries.ContainsKey(issuer))
+                        _discoveries.Clear();
+                    _discoveries[issuer] = metadata;
+                }
+            }
+
+            return resolved;
+        }
+
+        // A validated copy of config with the discovered issuer and endpoints. DiscoverAsync has
+        // already checked the document's issuer against the discovery URL; a configured issuer must
+        // also be identical to it.
+        private static OAuthConfig ApplyDiscovery(
+            OAuthConfig config,
+            OpenIdProviderMetadata metadata,
+            bool replaceConfiguredEndpoints)
+        {
+            if (!string.IsNullOrEmpty(config.Issuer) &&
+                !string.Equals(config.Issuer, metadata.IssuerIdentifier, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    "OIDC discovery issuer does not match the configured issuer.");
+            }
+
+            var resolved = CloneConfig(config);
+            resolved.Issuer = metadata.IssuerIdentifier;
+            if (metadata.AuthorizationEndpoint != null &&
+                (replaceConfiguredEndpoints || resolved.AuthorizationEndpoint == null))
+            {
+                resolved.AuthorizationEndpoint = metadata.AuthorizationEndpoint;
+            }
+
+            if (metadata.TokenEndpoint != null && (replaceConfiguredEndpoints || resolved.TokenEndpoint == null))
+                resolved.TokenEndpoint = metadata.TokenEndpoint;
+
+            resolved.Validate(requireEndpoints: true);
+            return resolved;
+        }
+
         private static OAuthConfig CloneConfig(OAuthConfig source)
         {
             if (source == null)
@@ -800,7 +1015,7 @@ namespace TurboHTTP.Auth
                 return;
 
             if (string.IsNullOrWhiteSpace(token.IdToken))
-                throw new InvalidOperationException("id_token is required for openid scope.");
+                throw InvalidTokenResponse("id_token is required for openid scope.");
         }
 
         private static void ThrowIfRedirect(UHttpResponse response, string endpointName)
@@ -885,42 +1100,126 @@ namespace TurboHTTP.Auth
             return issuerUri;
         }
 
-        // OpenID Connect Core 1.0 section 3.1.3.7 checks that need no key (#754). The signature is
-        // not verified: the token came straight from the token endpoint over TLS (same section).
-        private void ValidateIdTokenClaims(OAuthCodeExchangeRequest request, OAuthToken token)
+        // OpenID Connect Core 1.0 section 3.1.3.7 checks that need no key (#754), for the code
+        // exchange and a refresh (#1389). The signature is not verified: the token came straight from
+        // the token endpoint over TLS (same section). Returns the claims.
+        private Dictionary<string, object> ValidateIdTokenClaims(OAuthConfig config, string expectedNonce, string idToken)
         {
-            if (string.IsNullOrEmpty(token.IdToken))
-                return;
-
-            var claims = DecodeJwtPayload(token.IdToken);
-            var clientId = request.Config.ClientId;
+            var claims = DecodeJwtPayload(idToken);
+            var clientId = config.ClientId;
 
             if (!claims.TryGetValue("iss", out var issValue) || !(issValue is string iss) || iss.Length == 0)
-                throw new InvalidOperationException("id_token has no iss claim.");
-            var expectedIssuer = request.Config.Issuer;
+                throw InvalidTokenResponse("id_token has no iss claim.");
+            var expectedIssuer = config.Issuer;
             if (!string.IsNullOrEmpty(expectedIssuer) && !string.Equals(iss, expectedIssuer, StringComparison.Ordinal))
-                throw new InvalidOperationException("id_token iss does not match the configured issuer.");
+                throw InvalidTokenResponse("id_token iss does not match the configured issuer.");
 
             if (!AudienceContains(claims, clientId))
-                throw new InvalidOperationException("id_token aud does not contain the client_id.");
+                throw InvalidTokenResponse("id_token aud does not contain the client_id.");
             if (claims.TryGetValue("azp", out var azp) && azp != null &&
                 !(azp is string azpString && string.Equals(azpString, clientId, StringComparison.Ordinal)))
             {
-                throw new InvalidOperationException("id_token azp is not the client_id.");
+                throw InvalidTokenResponse("id_token azp is not the client_id.");
             }
 
             if (!TryGetNumericDate(claims, "exp", out var exp))
-                throw new InvalidOperationException("id_token has no numeric exp claim.");
+                throw InvalidTokenResponse("id_token has no numeric exp claim.");
             var now = (_utcNow() - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
             if (now >= exp + IdTokenExpiryLeewaySeconds)
-                throw new InvalidOperationException("id_token is expired.");
+                throw InvalidTokenResponse("id_token is expired.");
 
-            if (!string.IsNullOrEmpty(request.Nonce) &&
+            if (!string.IsNullOrEmpty(expectedNonce) &&
                 !(claims.TryGetValue("nonce", out var nonce) && nonce is string nonceString &&
-                  string.Equals(nonceString, request.Nonce, StringComparison.Ordinal)))
+                  string.Equals(nonceString, expectedNonce, StringComparison.Ordinal)))
             {
-                throw new InvalidOperationException("id_token nonce does not match the authorization request.");
+                throw InvalidTokenResponse("id_token nonce does not match the authorization request.");
             }
+
+            return claims;
+        }
+
+        // OpenID Connect Core 1.0 section 12.2 (#1389): a refreshed ID token passes the section
+        // 3.1.3.7 checks (no nonce is expected) and keeps the iss, sub and aud of the ID token it
+        // replaces; its iat is not older, a present auth_time is unchanged, and a present nonce equals
+        // the original one. Without a stored ID token only the base checks apply.
+        private void ValidateRefreshedIdToken(OAuthConfig config, OAuthToken previous, string idToken)
+        {
+            var claims = ValidateIdTokenClaims(config, expectedNonce: null, idToken);
+            if (previous == null || string.IsNullOrEmpty(previous.IdToken))
+                return;
+
+            var original = DecodeJwtPayload(previous.IdToken);
+            if (!SameStringClaim(claims, original, "iss"))
+                throw InvalidTokenResponse("id_token iss differs from the ID token it replaces.");
+            if (!SameStringClaim(claims, original, "sub"))
+                throw InvalidTokenResponse("id_token sub differs from the ID token it replaces.");
+            if (!SameAudience(claims, original))
+                throw InvalidTokenResponse("id_token aud differs from the ID token it replaces.");
+
+            if (TryGetNumericDate(claims, "iat", out var iat) &&
+                TryGetNumericDate(original, "iat", out var originalIat) && iat < originalIat)
+            {
+                throw InvalidTokenResponse("id_token iat is older than the ID token it replaces.");
+            }
+
+            if (claims.ContainsKey("auth_time") && original.ContainsKey("auth_time") &&
+                !(TryGetNumericDate(claims, "auth_time", out var authTime) &&
+                  TryGetNumericDate(original, "auth_time", out var originalAuthTime) &&
+                  authTime == originalAuthTime))
+            {
+                throw InvalidTokenResponse("id_token auth_time differs from the ID token it replaces.");
+            }
+
+            if (claims.TryGetValue("nonce", out var nonce) && nonce != null && !SameStringClaim(claims, original, "nonce"))
+                throw InvalidTokenResponse("id_token nonce differs from the ID token it replaces.");
+        }
+
+        // Equal when both are absent (or null) or both are the same string.
+        private static bool SameStringClaim(
+            IReadOnlyDictionary<string, object> claims,
+            IReadOnlyDictionary<string, object> original,
+            string name)
+        {
+            claims.TryGetValue(name, out var value);
+            original.TryGetValue(name, out var originalValue);
+            if (value == null && originalValue == null)
+                return true;
+
+            return value is string text && originalValue is string originalText &&
+                   string.Equals(text, originalText, StringComparison.Ordinal);
+        }
+
+        // aud is a string or an array of strings (RFC 7519 section 4.1.3); compared as sets.
+        private static bool SameAudience(IReadOnlyDictionary<string, object> claims, IReadOnlyDictionary<string, object> original)
+        {
+            var audience = AudienceSet(claims);
+            var originalAudience = AudienceSet(original);
+            return audience != null && originalAudience != null && audience.SetEquals(originalAudience);
+        }
+
+        private static HashSet<string> AudienceSet(IReadOnlyDictionary<string, object> claims)
+        {
+            if (!claims.TryGetValue("aud", out var aud) || aud == null)
+                return null;
+
+            var set = new HashSet<string>(StringComparer.Ordinal);
+            if (aud is string single)
+            {
+                set.Add(single);
+                return set;
+            }
+
+            if (!(aud is List<object> list))
+                return null;
+
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (!(list[i] is string entry))
+                    return null;
+                set.Add(entry);
+            }
+
+            return set;
         }
 
         // The claims of a JWS compact serialization (header.payload.signature), base64url payload.
@@ -930,7 +1229,7 @@ namespace TurboHTTP.Auth
             var firstDot = jwt.IndexOf('.');
             var secondDot = firstDot < 0 ? -1 : jwt.IndexOf('.', firstDot + 1);
             if (firstDot <= 0 || secondDot < 0 || jwt.IndexOf('.', secondDot + 1) >= 0)
-                throw new InvalidOperationException("id_token is not a signed JWT (JWS compact serialization).");
+                throw InvalidTokenResponse("id_token is not a signed JWT (JWS compact serialization).");
 
             var payload = jwt.Substring(firstDot + 1, secondDot - firstDot - 1)
                 .Replace('-', '+')
@@ -939,7 +1238,7 @@ namespace TurboHTTP.Auth
             {
                 case 2: payload += "=="; break;
                 case 3: payload += "="; break;
-                case 1: throw new InvalidOperationException("id_token payload is not valid base64url.");
+                case 1: throw InvalidTokenResponse("id_token payload is not valid base64url.");
             }
 
             byte[] bytes;
@@ -949,10 +1248,10 @@ namespace TurboHTTP.Auth
             }
             catch (FormatException)
             {
-                throw new InvalidOperationException("id_token payload is not valid base64url.");
+                throw InvalidTokenResponse("id_token payload is not valid base64url.");
             }
 
-            return DeserializeToDictionary(Encoding.UTF8.GetString(bytes));
+            return ParseJsonObject(Encoding.UTF8.GetString(bytes), "id_token payload");
         }
 
         private static bool AudienceContains(IReadOnlyDictionary<string, object> claims, string clientId)
