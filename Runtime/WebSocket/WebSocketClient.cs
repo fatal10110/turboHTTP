@@ -25,6 +25,10 @@ namespace TurboHTTP.WebSocket
         private CancellationTokenSource _listenerCts;
         private Task _listenerTask;
 
+        // #1336: the current connection's OnClosed state (once-only raise, hand-off between its Closed transition and
+        // its listener); set with _connection under _sync.
+        private ClosedEventGate _closedEventGate;
+
         // The delivery queue, receive exclusivity and OnMessage dispatch, shared with ResilientWebSocketClient (#1101).
         private readonly WebSocketReceiveFrontEnd _receiver;
 
@@ -33,7 +37,6 @@ namespace TurboHTTP.WebSocket
         private readonly bool _passThrough;
 
         private int _disposed;
-        private int _closeEventRaised;
 
         /// <inheritdoc />
         public event Action OnConnected;
@@ -189,6 +192,7 @@ namespace TurboHTTP.WebSocket
             BoundedAsyncQueue<WebSocketMessage> queue;
             CancellationTokenSource listenerCts;
             CancellationToken listenerToken;
+            ClosedEventGate closedEventGate;
             CancellationTokenSource previousListenerCts;
             Task previousListener;
 
@@ -225,7 +229,8 @@ namespace TurboHTTP.WebSocket
                 listenerCts = new CancellationTokenSource();
                 listenerToken = listenerCts.Token;
                 _listenerCts = listenerCts;
-                _closeEventRaised = 0;
+                closedEventGate = new ClosedEventGate();
+                _closedEventGate = closedEventGate;
 
                 connection = new WebSocketConnection();
                 connection.StateChanged += HandleConnectionStateChanged;
@@ -263,7 +268,7 @@ namespace TurboHTTP.WebSocket
             catch
             {
                 await ObservePreviousListenerAsync(previousListener, previousListenerCts).ConfigureAwait(false);
-                await CleanupAfterFailedConnectAsync(connection, queue, listenerCts).ConfigureAwait(false);
+                await CleanupAfterFailedConnectAsync(connection, queue, listenerCts, closedEventGate).ConfigureAwait(false);
                 throw;
             }
 
@@ -273,7 +278,7 @@ namespace TurboHTTP.WebSocket
 
             if (!_passThrough)
             {
-                var listenerTask = RunReceiveListenerAsync(connection, queue, listenerToken);
+                var listenerTask = RunReceiveListenerAsync(connection, queue, closedEventGate, listenerToken);
                 lock (_sync)
                 {
                     if (ReferenceEquals(_listenerCts, listenerCts))
@@ -380,21 +385,42 @@ namespace TurboHTTP.WebSocket
         {
             ThrowIfDisposed();
 
-            var connection = Volatile.Read(ref _connection);
+            WebSocketConnection connection;
+            ClosedEventGate closedEventGate;
+            lock (_sync)
+            {
+                connection = _connection;
+                closedEventGate = _closedEventGate;
+            }
+
             if (connection == null)
                 return;
 
             await connection.CloseAsync(code, reason, ct).ConfigureAwait(false);
 
             await StopListenerAsync().ConfigureAwait(false);
-            RaiseClosedFromConnection(connection);
+            RaiseClosedFromConnection(connection, closedEventGate);
         }
 
         /// <inheritdoc />
         public void Abort()
         {
-            var connection = Volatile.Read(ref _connection);
-            connection?.Abort();
+            WebSocketConnection connection;
+            ClosedEventGate closedEventGate;
+            lock (_sync)
+            {
+                connection = _connection;
+                closedEventGate = _closedEventGate;
+            }
+
+            if (connection == null)
+                return;
+
+            connection.Abort();
+
+            // A local abort has no Close frame to order behind (#1336): OnClosed is raised before Abort returns, also
+            // when the Closed transition deferred it to a listener that is still inside OnMessage.
+            RaiseClosedFromConnection(connection, closedEventGate);
         }
 
         /// <inheritdoc />
@@ -457,22 +483,46 @@ namespace TurboHTTP.WebSocket
 
         /// <summary>
         /// Pumps <paramref name="connection"/> into <paramref name="queue"/>, the queue created with it
-        /// (#208): a listener outliving a reconnect never touches the next connection's queue.
+        /// (#208): a listener outliving a reconnect never touches the next connection's queue. Its end is the
+        /// listener's arrival at <paramref name="closedEventGate"/> (#1336): an OnClosed the Closed transition
+        /// deferred is raised here, after the last OnMessage.
         /// </summary>
         private async Task RunReceiveListenerAsync(
             WebSocketConnection connection,
             BoundedAsyncQueue<WebSocketMessage> queue,
+            ClosedEventGate closedEventGate,
             CancellationToken ct)
         {
             WebSocketException completionError = null;
             try
             {
-                completionError = await _receiver.PumpAsync(connection.ReceiveAsync, queue, null, ct)
+                // #1336: while the pump waits for room in the pull queue (no OnMessage handler took the message),
+                // the listener is away from the gate, so a deferred OnClosed is not held behind a queue that only
+                // a puller drains (a handler removed, or added, after the Closed transition deferred it).
+                completionError = await _receiver.PumpAsync(
+                        connection.ReceiveAsync,
+                        queue,
+                        null,
+                        ct,
+                        waiting =>
+                        {
+                            if (waiting)
+                            {
+                                if (closedEventGate.ListenerLeave())
+                                    RaiseClosedFromConnection(connection, closedEventGate);
+                            }
+                            else
+                            {
+                                closedEventGate.ListenerReturn();
+                            }
+                        })
                     .ConfigureAwait(false);
             }
             finally
             {
                 queue.Complete(completionError);
+                if (closedEventGate.ListenerLeave())
+                    RaiseClosedFromConnection(connection, closedEventGate);
             }
         }
 
@@ -483,16 +533,27 @@ namespace TurboHTTP.WebSocket
 
             // #208: only the current connection raises OnClosed. A replaced connection's late event
             // (already dispatched when it was unsubscribed) is stale.
+            ClosedEventGate closedEventGate;
             lock (_sync)
             {
                 if (!ReferenceEquals(_connection, connection))
                     return;
+
+                closedEventGate = _closedEventGate;
             }
 
             // The queue is not completed here (#217): the listener may still hold a message it took from
             // the connection ahead of the close. It completes the queue itself once the connection's
             // drained queue reports the close.
-            RaiseClosedFromConnection(connection);
+            // #1336: with OnMessage handlers subscribed, the listener may still be raising OnMessage for data
+            // frames that arrived ahead of the Close frame (RFC 6455 section 7.1.4: the close comes after them),
+            // so OnClosed waits for the listener's end; whichever of the two arrives second raises it. A pull
+            // consumer's messages stay readable after OnClosed (#217), so it is raised at once then: the listener
+            // may be waiting on a full queue that only the consumer drains.
+            if (!_passThrough && _receiver.HasMessageHandlers && !closedEventGate.Arrive())
+                return;
+
+            RaiseClosedFromConnection(connection, closedEventGate);
         }
 
         private void HandleConnectionError(WebSocketConnection connection, Exception error)
@@ -521,9 +582,15 @@ namespace TurboHTTP.WebSocket
                 "[TurboHTTP] A WebSocket OnConnectionQualityChanged handler threw.");
         }
 
-        private void RaiseClosedFromConnection(WebSocketConnection connection)
+        /// <summary>
+        /// Raises OnClosed for <paramref name="connection"/> once (its <paramref name="closedEventGate"/>). The flag
+        /// belongs to the connect attempt, so a deferred OnClosed of a connection a new ConnectAsync replaced is still
+        /// raised once (ahead of the new OnConnected: ConnectAsync awaits the previous listener) and never suppresses
+        /// or doubles the new connection's.
+        /// </summary>
+        private void RaiseClosedFromConnection(WebSocketConnection connection, ClosedEventGate closedEventGate)
         {
-            if (Interlocked.CompareExchange(ref _closeEventRaised, 1, 0) != 0)
+            if (!closedEventGate.TryClaimRaise())
                 return;
 
             var status = connection.CloseStatus ??
@@ -582,10 +649,16 @@ namespace TurboHTTP.WebSocket
         private async Task CleanupAfterFailedConnectAsync(
             WebSocketConnection failedConnection,
             BoundedAsyncQueue<WebSocketMessage> queue,
-            CancellationTokenSource listenerCts)
+            CancellationTokenSource listenerCts,
+            ClosedEventGate closedEventGate)
         {
             if (failedConnection == null)
                 return;
+
+            // #1336: no listener runs for a failed connect, so its arrival is made here; an OnClosed the Closed
+            // transition deferred is raised now (before the release below, as a synchronous one was).
+            if (closedEventGate.Arrive())
+                RaiseClosedFromConnection(failedConnection, closedEventGate);
 
             failedConnection.StateChanged -= HandleConnectionStateChanged;
             failedConnection.Error -= HandleConnectionError;
@@ -697,6 +770,57 @@ namespace TurboHTTP.WebSocket
             catch
             {
                 // Listener faults are surfaced via OnError / terminal state.
+            }
+        }
+
+        /// <summary>
+        /// #1336: one per connect attempt. Its two parties are the connection's Closed transition (when it defers
+        /// OnClosed) and the attempt's listener (or the failed connect that never starts one); the second to
+        /// arrive raises OnClosed, so OnClosed follows every OnMessage of the connection. The listener arrives
+        /// when it ends, and also for the time it waits on a full pull queue (it returns, when the gate has not
+        /// fired, once the wait ends). It also holds the attempt's once-only OnClosed flag.
+        /// </summary>
+        private sealed class ClosedEventGate
+        {
+            private int _arrivals;
+            private int _raised;
+
+            // Owned by the listener's sequential flow (pump callbacks, then its finally): never shared.
+            private bool _listenerArrived;
+
+            /// <summary>Records one party; true for the second, which raises OnClosed.</summary>
+            internal bool Arrive()
+            {
+                return Interlocked.Increment(ref _arrivals) == 2;
+            }
+
+            /// <summary>
+            /// The listener's arrival: when it ends or starts waiting on a full pull queue. Idempotent while it
+            /// is away; true when it is the second party, which raises OnClosed.
+            /// </summary>
+            internal bool ListenerLeave()
+            {
+                if (_listenerArrived)
+                    return false;
+
+                _listenerArrived = true;
+                return Arrive();
+            }
+
+            /// <summary>
+            /// The listener is back from a pull-queue wait: its arrival is withdrawn unless the gate already
+            /// fired (then OnClosed was raised and nothing is left to order).
+            /// </summary>
+            internal void ListenerReturn()
+            {
+                if (_listenerArrived && Interlocked.CompareExchange(ref _arrivals, 0, 1) == 1)
+                    _listenerArrived = false;
+            }
+
+            /// <summary>True for the first caller only: OnClosed is raised once per connect attempt.</summary>
+            internal bool TryClaimRaise()
+            {
+                return Interlocked.CompareExchange(ref _raised, 1, 0) == 0;
             }
         }
 

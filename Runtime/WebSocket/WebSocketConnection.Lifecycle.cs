@@ -40,7 +40,8 @@ namespace TurboHTTP.WebSocket
                 {
                     // The close core, not CloseAsync: CloseAsync rejects the disposed connection, so the Close
                     // frame was never sent and the peer saw an abnormal closure (#301). The budget bounds the
-                    // wait for the peer's Close and FIN; when it expires the canceled close aborts (#86).
+                    // wait for the peer's Close and FIN; when it expires the canceled close aborts (#86), also
+                    // under a Close write stalled on backpressure that ignores its token (#1374).
                     using var cts = new CancellationTokenSource(DisposeCloseBudget);
                     await CloseCoreAsync(WebSocketCloseCode.NormalClosure, "Disposing connection.", cts.Token)
                         .ConfigureAwait(false);

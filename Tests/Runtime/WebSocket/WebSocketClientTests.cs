@@ -75,13 +75,17 @@ namespace TurboHTTP.Tests.WebSocket
                 await client.ConnectAsync(server.CreateUri("/concurrent-receive"), CreateOptions(), CancellationToken.None)
                     .ConfigureAwait(false);
 
-                using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+                // Canceled by the test once the second call was rejected, not by a timer that could release the
+                // receive slot first under load (#1333).
+                using var cts = new CancellationTokenSource();
                 var firstReceiveTask = client.ReceiveAsync(cts.Token).AsTask();
-                // delay-ok: head start for the first receive; no registration event to await yet (#1333)
-                await Task.Delay(10).ConfigureAwait(false);
+                // The receive slot is taken before ReceiveAsync returns; nothing is sent, so the first receive waits.
+                Assert.IsFalse(firstReceiveTask.IsCompleted, "The first receive completed without a message.");
 
                 AssertAsync.ThrowsAsync<InvalidOperationException>(async () =>
                     await client.ReceiveAsync(CancellationToken.None).ConfigureAwait(false));
+
+                cts.Cancel();
 
                 try
                 {

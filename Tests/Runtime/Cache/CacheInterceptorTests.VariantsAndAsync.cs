@@ -486,8 +486,10 @@ namespace TurboHTTP.Tests.Cache
                 var secondRequest = new UHttpRequest(HttpMethod.GET, uri);
                 var secondTask = pipeline.ExecuteAsync(secondRequest, new RequestContext(secondRequest));
 
-                var earlyCompletion = await Task.WhenAny(secondTask, Task.Delay(50)).ConfigureAwait(false);
-                Assert.AreNotSame(secondTask, earlyCompletion, "Second lookup should wait for the pending store.");
+                // The store is held in Set, so a lookup that waits for it (TryLookupAsync) cannot have finished or
+                // reached the transport yet (#1333: no fixed window).
+                Assert.IsFalse(secondTask.IsCompleted, "Second lookup should wait for the pending store.");
+                Assert.AreEqual(1, transport.RequestCount, "Second lookup should wait for the pending store.");
 
                 storage.ReleaseSet();
 
@@ -528,8 +530,10 @@ namespace TurboHTTP.Tests.Cache
                 var secondRequest = new UHttpRequest(HttpMethod.GET, uri);
                 var secondTask = pipeline.ExecuteAsync(secondRequest, new RequestContext(secondRequest));
 
-                var earlyCompletion = await Task.WhenAny(secondTask, Task.Delay(50)).ConfigureAwait(false);
-                Assert.AreNotSame(secondTask, earlyCompletion, "Second lookup should wait for the pending store.");
+                // The store is held in Set, so a lookup that waits for it (TryLookupAsync) cannot have finished or
+                // reached the transport yet (#1333: no fixed window).
+                Assert.IsFalse(secondTask.IsCompleted, "Second lookup should wait for the pending store.");
+                Assert.AreEqual(1, transport.RequestCount, "Second lookup should wait for the pending store.");
 
                 storage.FailSet();
 
