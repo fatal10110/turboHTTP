@@ -26,12 +26,29 @@ namespace TurboHTTP.Observability
 
         private readonly RedactionPolicy _redactionPolicy;
 
+        /// <summary>Verbosity of <see cref="LoggingInterceptor"/>.</summary>
         public enum LogLevel
         {
+            /// <summary>No logging.</summary>
             None,
-            Minimal,   // Only log URL and status
-            Standard,  // Log URL, status, elapsed time
-            Detailed   // Log everything including headers and body
+
+            /// <summary>
+            /// URL and status only: one request line (<c>-&gt; GET url</c>) and one response line
+            /// (<c>&lt;- GET url -&gt; 200</c>), or an error line without the elapsed time.
+            /// </summary>
+            Minimal,
+
+            /// <summary>
+            /// <see cref="Minimal"/> plus the elapsed time: a completion line
+            /// (<c>&lt;= GET url completed in Nms (B bytes)</c>), and the elapsed time on error lines.
+            /// </summary>
+            Standard,
+
+            /// <summary>
+            /// <see cref="Standard"/> plus the headers and the body preview, when enabled by the
+            /// <c>logHeaders</c> and <c>logBody</c> constructor arguments.
+            /// </summary>
+            Detailed
         }
 
         /// <summary>
