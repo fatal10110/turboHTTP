@@ -10,8 +10,9 @@ namespace TurboHTTP.Core
     {
         /// <summary>
         /// Network connectivity issue (no internet, DNS failure, connection refused, reset) or a bounded size
-        /// was exceeded on the wire. A response over a client-configured size limit is
-        /// <see cref="LimitExceeded"/> instead.
+        /// was exceeded on the wire. A buffered response over
+        /// <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/> is <see cref="LimitExceeded"/> instead;
+        /// the HTTP/2 <see cref="Http2Options.MaxResponseBodySize"/> cap still reports NetworkError (#1442).
         /// </summary>
         NetworkError,
 
