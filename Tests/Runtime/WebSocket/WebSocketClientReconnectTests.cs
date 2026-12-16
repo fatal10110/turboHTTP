@@ -44,11 +44,12 @@ namespace TurboHTTP.Tests.WebSocket
                 await transport.Peer(0).SendTextAsync("old");
                 await AwaitGuarded(listener.FirstMessageEntered, "the first listener never delivered its message");
 
-                // The peer closes while the first listener is still inside OnMessage.
+                // The peer closes while the first listener is still inside OnMessage. OnClosed follows that
+                // OnMessage (#1336), so the reconnect runs from the old listener's own end, while it still runs.
                 await transport.Peer(0).SendFrameAsync(WebSocketOpcode.Close, new byte[] { 0x03, 0xE8 }, fin: true);
-                var reconnectTask = await AwaitGuarded(reconnect.Task, "OnClosed was not raised for the peer close");
-
                 await listener.ReleaseAsync();
+
+                var reconnectTask = await AwaitGuarded(reconnect.Task, "OnClosed was not raised for the peer close");
                 await AwaitGuarded(reconnectTask, "reconnect from OnClosed did not complete");
 
                 await AssertNewConnectionUsableAsync(client, transport.Peer(1));

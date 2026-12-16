@@ -96,15 +96,15 @@ namespace TurboHTTP.Tests.Cache
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/stream-abandon"));
                 var context = new RequestContext(request);
 
+                // The handler disposed the body before the pipeline returned, so the store decision is made. The
+                // next lookup waits for any store queued for this key (TryLookupAsync), so a stored abandoned
+                // prefix would be served as a HIT without a second transport call (#1333).
                 await pipeline.Pipeline(request, new PartialReadAndDisposeHandler(5), context, CancellationToken.None);
-                // delay-ok: must-not-happen window, an abandoned stream stores nothing; no commit event to await yet (#1333)
-                await Task.Delay(50).ConfigureAwait(false);
-
-                Assert.AreEqual(0, await storage.GetCountAsync().ConfigureAwait(false));
 
                 var bufferedPipeline = new TestInterceptorPipeline(new[] { middleware }, transport);
                 using var second = await bufferedPipeline.ExecuteAsync(request, new RequestContext(request));
                 Assert.AreEqual(2, callCount);
+                Assert.AreNotEqual("HIT", second.Headers.Get("X-Cache"));
                 Assert.AreEqual("first-second", second.GetBodyAsString());
             });
         }
@@ -239,9 +239,10 @@ namespace TurboHTTP.Tests.Cache
                 var pipeline = new TestInterceptorPipeline(new[] { middleware }, transport);
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/write-failure"));
 
+                // The first body is read and disposed before ExecuteAsync returns, so its store decision is made;
+                // the second lookup waits for any store queued for this key (TryLookupAsync), so a background
+                // store of the first response would be served as a HIT without a second transport call (#1333).
                 using var first = await pipeline.ExecuteAsync(request, new RequestContext(request));
-                // delay-ok: must-not-happen window, a failed accumulator must not store in the background; no commit seam yet (#1333)
-                await Task.Delay(50).ConfigureAwait(false);
                 using var second = await pipeline.ExecuteAsync(request, new RequestContext(request));
 
                 Assert.AreEqual("payload", first.GetBodyAsString());
