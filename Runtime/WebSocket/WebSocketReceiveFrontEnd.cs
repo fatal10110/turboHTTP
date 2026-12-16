@@ -39,6 +39,7 @@ namespace TurboHTTP.WebSocket
         private int _receiveInProgress;
         private int _receiveAllInProgress;
 
+        /// <summary>Creates a front end bound to its owner's receive guard, close status and error event.</summary>
         /// <param name="ensureCanReceive">Throws when the owner cannot receive now (disposed, wrong state); runs before every receive.</param>
         /// <param name="closeStatusFallback">The owner's close status for a completed queue whose error carries none; may be null.</param>
         /// <param name="raiseError">Raises the owner's <c>OnError</c> (an <c>OnMessage</c> handler threw).</param>

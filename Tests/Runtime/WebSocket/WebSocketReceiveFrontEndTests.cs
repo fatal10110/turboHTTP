@@ -79,6 +79,7 @@ namespace TurboHTTP.Tests.WebSocket
                     error = ex;
                 }
 
+                Assert.IsNotNull(error, "Expected a WebSocketException after the peer's close.");
                 Assert.AreEqual(WebSocketError.ConnectionClosed, error.Error);
                 Assert.AreEqual((WebSocketCloseCode)4001, error.CloseCode, "The pull consumer lost the close code.");
                 Assert.AreEqual("bye", error.CloseReason);
