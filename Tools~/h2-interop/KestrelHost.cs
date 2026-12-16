@@ -46,6 +46,9 @@ namespace TurboHTTP.Tools.H2Interop
         public (int Send, int Receive) MaxEffectiveSocketBuffers =>
             (Volatile.Read(ref _probe.MaxSend), Volatile.Read(ref _probe.MaxReceive));
 
+        /// <summary>
+        /// Starts Kestrel on 127.0.0.1 with the per-run leaf certificate (HTTP/2 only unless <paramref name="allowHttp1"/>).
+        /// </summary>
         /// <param name="socketBufferBytes">
         /// When positive: SO_SNDBUF and SO_RCVBUF of the listening socket (before listen, so the SYN-ACK window and
         /// accepted sockets inherit it) and of every accepted socket, read back per connection.
@@ -168,6 +171,7 @@ namespace TurboHTTP.Tools.H2Interop
                 while (value > (current = Volatile.Read(ref field)) &&
                     Interlocked.CompareExchange(ref field, value, current) != current)
                 {
+                    // Lost the race to another connection: re-read and retry while the value is still larger.
                 }
             }
         }

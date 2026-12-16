@@ -8,6 +8,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
@@ -53,7 +54,7 @@ namespace TurboHTTP.Tools.H2Interop
             if (settings == null)
                 return 2;
 
-            string expectedRoots = Path.Combine(dir, TestPki.RootFile);
+            string expectedRoots = Path.Join(dir, TestPki.RootFile);
             if (!string.Equals(Environment.GetEnvironmentVariable("SSL_CERT_FILE"), expectedRoots, StringComparison.Ordinal))
             {
                 Console.WriteLine("FAIL precondition: SSL_CERT_FILE must be " + expectedRoots + " (run through Tools~/h2-interop/run.sh --only soak)");
@@ -78,7 +79,7 @@ namespace TurboHTTP.Tools.H2Interop
             var clock = Stopwatch.StartNew();
             var deadline = TimeSpan.FromSeconds(settings.DurationSeconds);
             // In-flight requests get two stall periods to finish after the deadline; what is still running then is hung.
-            var drain = TimeSpan.FromSeconds(2 * streaming.Http2StallTimeoutSeconds + 30);
+            var drain = TimeSpan.FromSeconds(2.0 * streaming.Http2StallTimeoutSeconds + 30);
             using var hardStop = new CancellationTokenSource(deadline + drain);
             var slots = new Task[settings.Connections];
             for (int slot = 0; slot < slots.Length; slot++)
@@ -142,10 +143,9 @@ namespace TurboHTTP.Tools.H2Interop
             while (clock.Elapsed < deadline && !hardStop.IsCancellationRequested)
             {
                 using var round = CancellationTokenSource.CreateLinkedTokenSource(hardStop);
-                Http2Connection connection = null;
                 try
                 {
-                    connection = await OpenAsync(port, settings.SocketBufferBytes, tally, hardStop).ConfigureAwait(false);
+                    using var connection = await OpenAsync(port, settings.SocketBufferBytes, tally, hardStop).ConfigureAwait(false);
                     var workers = new Task[settings.Streams];
                     for (int i = 0; i < workers.Length; i++)
                     {
@@ -164,10 +164,6 @@ namespace TurboHTTP.Tools.H2Interop
                 catch (Exception) when (hardStop.IsCancellationRequested)
                 {
                     // Past the hard stop: hung requests are counted by the caller; keep the summary reachable.
-                }
-                finally
-                {
-                    connection?.Dispose();
                 }
             }
         }
@@ -215,6 +211,7 @@ namespace TurboHTTP.Tools.H2Interop
                 }
                 catch (Exception ex)
                 {
+                    // Deliberately broad: every request failure (stall, protocol, I/O, TLS) is classified and counted.
                     tally.Fail(ex, true);
                     round.Cancel();
                     return;
@@ -433,10 +430,10 @@ namespace TurboHTTP.Tools.H2Interop
 
             private static string Describe(Exception ex)
             {
-                var text = ex.GetType().Name + ": " + ex.Message;
+                var text = new StringBuilder(ex.GetType().Name).Append(": ").Append(ex.Message);
                 for (var inner = ex.InnerException; inner != null; inner = inner.InnerException)
-                    text += " <- " + inner.GetType().Name + ": " + inner.Message;
-                return text;
+                    text.Append(" <- ").Append(inner.GetType().Name).Append(": ").Append(inner.Message);
+                return text.ToString();
             }
         }
     }
