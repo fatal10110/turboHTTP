@@ -60,6 +60,15 @@ namespace TurboHTTP.WebSocket
         /// <summary> Timeout for the initial HTTP upgrade handshake. </summary>
         public TimeSpan HandshakeTimeout { get; set; } = WebSocketConstants.DefaultHandshakeTimeout;
 
+        /// <summary>
+        /// Largest HTTP upgrade response head accepted, in bytes: the status line, every header line and
+        /// the blank line that ends them, line terminators included. Each line is also limited to 8192
+        /// bytes, as in HTTP requests. A larger head fails the handshake with
+        /// <see cref="WebSocketError.HandshakeFailed"/>. Raise it for servers or gateways that send large
+        /// headers (for example several big Set-Cookie fields). Default 8192; valid range 1024 to 1048576.
+        /// </summary>
+        public int MaxHandshakeHeaderBytes { get; set; } = WebSocketHandshakeValidator.DefaultMaxResponseHeaderBytes;
+
         /// <summary> Interval for sending automated keep-alive pings. </summary>
         public TimeSpan PingInterval { get; set; } = WebSocketConstants.DefaultPingInterval;
 
@@ -221,6 +230,7 @@ namespace TurboHTTP.WebSocket
                 ReceiveQueueMaxBytes = ReceiveQueueMaxBytes,
                 CloseHandshakeTimeout = CloseHandshakeTimeout,
                 HandshakeTimeout = HandshakeTimeout,
+                MaxHandshakeHeaderBytes = MaxHandshakeHeaderBytes,
                 PingInterval = PingInterval,
                 PongTimeout = PongTimeout,
                 MetricsUpdateMessageInterval = MetricsUpdateMessageInterval,
@@ -265,6 +275,9 @@ namespace TurboHTTP.WebSocket
                 throw new ArgumentOutOfRangeException(nameof(CloseHandshakeTimeout), "Must be >= 0.");
             if (HandshakeTimeout <= TimeSpan.Zero)
                 throw new ArgumentOutOfRangeException(nameof(HandshakeTimeout), "Must be > 0.");
+            if (MaxHandshakeHeaderBytes < WebSocketHandshakeValidator.MinResponseHeaderBytes
+                || MaxHandshakeHeaderBytes > WebSocketHandshakeValidator.MaxResponseHeaderBytesLimit)
+                throw new ArgumentOutOfRangeException(nameof(MaxHandshakeHeaderBytes), "Must be between 1024 and 1048576.");
             if (PingInterval < TimeSpan.Zero)
                 throw new ArgumentOutOfRangeException(nameof(PingInterval), "Must be >= 0.");
             if (PongTimeout < TimeSpan.Zero)

@@ -1,5 +1,6 @@
 using System;
 using TurboHTTP.Core;
+using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Transport.Internal
 {

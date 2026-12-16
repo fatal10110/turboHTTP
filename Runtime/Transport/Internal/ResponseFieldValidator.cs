@@ -1,4 +1,5 @@
 using System;
+using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Transport.Internal
 {
@@ -96,37 +97,16 @@ namespace TurboHTTP.Transport.Internal
             return name != null && TrailerFieldValidator.ProhibitedResponseTrailers.Contains(name);
         }
 
+        // The syntax rules live in Core so the WebSocket handshake, which may reference only Core,
+        // applies them too (#1153).
         private static string GetNameRejectReason(string name, ResponseFieldProtocol protocol)
         {
-            if (string.IsNullOrEmpty(name))
-                return "field name is empty";
-
-            for (int i = 0; i < name.Length; i++)
-            {
-                char c = name[i];
-                if (!EncodingHelper.IsRfc9110TChar(c))
-                    return "field name is not a valid token";
-                if (protocol == ResponseFieldProtocol.Http2 && c >= 'A' && c <= 'Z')
-                    return "field name contains an uppercase character";
-            }
-
-            return null;
+            return HttpFieldSyntax.GetFieldNameRejectReason(name, protocol == ResponseFieldProtocol.Http2);
         }
 
         private static string GetValueRejectReason(string name, string value)
         {
-            if (string.IsNullOrEmpty(value))
-                return null;
-
-            var span = value.AsSpan();
-            int invalid = HttpFieldSyntax.IndexOfInvalidFieldValueChar(span);
-            if (invalid >= 0)
-                return $"value of field '{name}' contains invalid character 0x{(int)span[invalid]:X2}";
-
-            if (HttpFieldSyntax.IsOws(span[0]) || HttpFieldSyntax.IsOws(span[span.Length - 1]))
-                return "value of field '" + name + "' has leading or trailing whitespace";
-
-            return null;
+            return HttpFieldSyntax.GetFieldValueRejectReason(name, value);
         }
 
         // RFC 9113 Section 8.2.2. Names reaching here are lowercase tokens (HTTP/2 name rule).

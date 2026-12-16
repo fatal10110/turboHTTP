@@ -312,7 +312,8 @@ namespace TurboHTTP.WebSocket
                 var handshakeResult = await WebSocketHandshakeValidator.ValidateAsync(
                     _stream,
                     handshakeRequest,
-                    handshakeToken).ConfigureAwait(false);
+                    handshakeToken,
+                    options.MaxHandshakeHeaderBytes).ConfigureAwait(false);
 
                 if (!handshakeResult.Success)
                     throw new WebSocketHandshakeException(handshakeResult);
