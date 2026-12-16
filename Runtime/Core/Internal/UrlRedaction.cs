@@ -7,7 +7,10 @@ namespace TurboHTTP.Core.Internal
     /// URL redaction shared by the modules that put URLs into logs, timeline events, exception messages,
     /// captures and recordings (Observability, Middleware, Cache, Testing). User-info (RFC 3986 section 3.2.1)
     /// is always replaced; query values are replaced (names kept) for every parameter, or only for the ones a
-    /// caller-supplied predicate selects. The fragment is kept.
+    /// caller-supplied predicate selects. Without a predicate (redact everything) a query component with no
+    /// <c>=</c> is replaced whole and the fragment is dropped (RFC 3986 sections 3.4, 3.5: the query is opaque and
+    /// the fragment is never sent but may carry a token); with a predicate both are kept, since a key-less
+    /// component has no name to select (#1068).
     /// </summary>
     internal static class UrlRedaction
     {
@@ -16,16 +19,21 @@ namespace TurboHTTP.Core.Internal
         /// <summary>
         /// Returns <paramref name="url"/> with user-info and query values replaced by
         /// <paramref name="placeholder"/>. <paramref name="redactQueryName"/> selects the parameters whose
-        /// value is replaced (it receives the unescaped name); <c>null</c> replaces every value. Returns the
-        /// same instance when nothing needs redacting.
+        /// value is replaced (it receives the unescaped name); <c>null</c> replaces every value, replaces a
+        /// key-less query component whole and drops the fragment. Returns the same instance when nothing needs
+        /// redacting.
         /// </summary>
         internal static string RedactUrl(
             string url,
             Func<string, bool> redactQueryName = null,
             string placeholder = Placeholder)
         {
-            if (string.IsNullOrEmpty(url) || (url.IndexOf('?') < 0 && url.IndexOf('@') < 0))
+            var redactAll = redactQueryName == null;
+            if (string.IsNullOrEmpty(url)
+                || (url.IndexOf('?') < 0 && url.IndexOf('@') < 0 && (!redactAll || url.IndexOf('#') < 0)))
+            {
                 return url;
+            }
 
             placeholder ??= Placeholder;
             var fragmentIndex = url.IndexOf('#');
@@ -47,7 +55,7 @@ namespace TurboHTTP.Core.Internal
                     placeholder);
             }
 
-            if (fragmentIndex >= 0)
+            if (fragmentIndex >= 0 && !redactAll)
                 builder.Append(url, fragmentIndex, url.Length - fragmentIndex);
 
             return builder.ToString();
@@ -304,7 +312,12 @@ namespace TurboHTTP.Core.Internal
                 var equals = pairEnd > pairStart ? url.IndexOf('=', pairStart, pairEnd - pairStart) : -1;
                 if (equals < 0)
                 {
-                    builder.Append(url, pairStart, pairEnd - pairStart);
+                    // A component without '=' is opaque data (RFC 3986 section 3.4), such as ?SIGNEDTOKEN: it is
+                    // replaced whole when every value is redacted; a predicate has no name to select it by.
+                    if (redactQueryName == null && pairEnd > pairStart)
+                        builder.Append(placeholder);
+                    else
+                        builder.Append(url, pairStart, pairEnd - pairStart);
                 }
                 else if (equals + 1 < pairEnd
                          && (redactQueryName == null

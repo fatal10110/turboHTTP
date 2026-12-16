@@ -159,6 +159,23 @@ namespace TurboHTTP.Tests.Editor
             Assert.IsTrue(HttpMonitorWindow.ResolveExportPolicy(null).IsSensitiveHeader("Cookie"));
         }
 
+        [Test]
+        public void ExportPolicy_AlwaysAddsDefaultHeaderNamePattern()
+        {
+            // #1066: an opt-out or an explicit-list capture policy cannot drop the pattern defaults from an export.
+            var optedOut = RedactionPolicy.Default.WithoutSensitiveHeaders("X-Access-Token");
+            var explicitList = new RedactionPolicy(new[] { "X-Custom-Secret" });
+            Assert.IsFalse(optedOut.IsSensitiveHeader("X-Access-Token"));
+            Assert.IsFalse(explicitList.IsSensitiveHeader("PRIVATE-TOKEN"));
+
+            Assert.IsTrue(HttpMonitorWindow.ResolveExportPolicy(optedOut).IsSensitiveHeader("X-Access-Token"));
+            var export = HttpMonitorWindow.ResolveExportPolicy(explicitList);
+            Assert.IsTrue(export.IsSensitiveHeader("PRIVATE-TOKEN"));
+            Assert.IsTrue(export.IsSensitiveHeader("X-Custom-Secret"));
+            Assert.IsTrue(export.IsSensitiveHeader("Authorization"));
+            Assert.IsFalse(export.IsSensitiveHeader("Content-Type"));
+        }
+
         private static HttpMonitorEvent CreateRawEvent()
         {
             var requestHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
