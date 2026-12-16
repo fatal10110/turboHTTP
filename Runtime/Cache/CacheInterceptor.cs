@@ -1248,13 +1248,15 @@ namespace TurboHTTP.Cache
             await _policy.Storage
                 .SetAsync(prepared.Entry.Key, prepared.Entry, cancellationToken)
                 .ConfigureAwait(false);
-            var evictedVariant = RegisterStoredVariant(baseKey, prepared.Signature, prepared.Entry.Key);
+            var evictedVariant = RegisterStoredVariant(
+                baseKey, prepared.Signature, prepared.Entry.Key, recordSynced, out var recreated);
             if (evictedVariant != null)
                 await RemoveEvictedVariantAsync(evictedVariant).ConfigureAwait(false);
 
             // Rewritten on every Vary store, not only when the list changes, so an LRU store keeps the record at
-            // least as recent as the variant it lists.
-            if (recordSynced && (prepared.Signature.Length != 0 || evictedVariant != null))
+            // least as recent as the variant it lists. A re-created bucket (#1387) replaces the record too: the
+            // variants the old record lists are queued for removal.
+            if (recordSynced && (prepared.Signature.Length != 0 || evictedVariant != null || recreated))
                 await WriteVariantRecordAsync(baseKey).ConfigureAwait(false);
         }
 
