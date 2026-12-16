@@ -88,6 +88,9 @@ public static class TurboHttpSmokeRows
         "System.Security.Cryptography.SHA1, mscorlib",
         "System.Security.Cryptography.SHA1Managed, mscorlib",
         "System.Security.Cryptography.RandomNumberGenerator, mscorlib",
+        "System.Security.Cryptography.HMACSHA256, mscorlib",
+        "System.Security.Cryptography.SHA256Managed, mscorlib",
+        "System.Security.Cryptography.RNGCryptoServiceProvider, mscorlib",
         "TurboHTTP.WebSocket.Transport.WebSocketTransportModuleInitializer, TurboHTTP.WebSocket.Transport",
         "TurboHTTP.WebSocket.Transport.RawSocketWebSocketTransport, TurboHTTP.WebSocket.Transport",
     };
