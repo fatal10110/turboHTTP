@@ -46,9 +46,9 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token);
                 var serverCodec = new Http2FrameCodec(serverStream);
 
-                var headers = new HttpHeaders();
-                headers.Set(name, value);
-                var bad = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/path"), headers);
+                var bad = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/path"));
+                // Bypasses the request-side check (#573) to reach the transport's last-line check.
+                bad.Headers.AddUnvalidatedForTesting(name, value);
 
                 UHttpException ex = null;
                 try

@@ -115,9 +115,9 @@ namespace TurboHTTP.Tests.Transport
         {
             AssertAsync.Run(async () =>
             {
-                var headers = new HttpHeaders();
-                headers.Set("X-Test", value);
-                var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"), headers);
+                var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
+                // Bypasses the request-side check (#573) to reach the transport's last-line check.
+                request.Headers.AddUnvalidatedForTesting("X-Test", value);
 
                 using var ms = new MemoryStream();
                 AssertAsync.ThrowsAsync<ArgumentException>(

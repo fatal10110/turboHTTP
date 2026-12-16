@@ -716,12 +716,9 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void Serialize_EmptyHeaderName_ThrowsArgumentException()
         {
-            var headers = new HttpHeaders();
-            var field = typeof(HttpHeaders).GetField("_headers", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-            var dict = (System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<string>>)field.GetValue(headers);
-            dict[""] = new System.Collections.Generic.List<string> { "value" };
-
-            var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"), headers);
+            var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
+            // Bypasses the request-side check (#573) to reach the transport's last-line check.
+            request.Headers.AddUnvalidatedForTesting("", "value");
             AssertAsync.ThrowsAsync<ArgumentException>(async () => await SerializeAsync(request));
         }
 

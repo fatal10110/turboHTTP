@@ -35,6 +35,21 @@ namespace TurboHTTP.Tests.Core
             Assert.AreEqual("POST /items", request.ToString());
         }
 
+        [TestCase("//user:secret@host/p?x=1", "GET //host/p")]
+        [TestCase("//user:secret@host", "GET //host")]
+        [TestCase("//user:secret@host#frag", "GET //host")]
+        [TestCase("//host/p?token=secret", "GET //host/p")]
+        public void ToString_NetworkPathReference_DropsUserinfoAndQuery(string url, string expected)
+        {
+            var request = new UHttpRequest(HttpMethod.GET, new Uri(url, UriKind.Relative));
+
+            var text = request.ToString();
+
+            Assert.AreEqual(expected, text);
+            StringAssert.DoesNotContain("secret", text);
+            StringAssert.DoesNotContain("user", text);
+        }
+
         [Test]
         public void ToString_ClientRequest_DropsUserinfoAndQuery()
         {
