@@ -32,6 +32,9 @@ namespace TurboHTTP.Core
         private Task _abandonedBufferedWrite;
         private Func<HttpHeaders> _trailerProvider;
         private string[] _declaredTrailerNames = EmptyDeclaredTrailerNames;
+#if DEBUG || UNITY_EDITOR
+        private static int s_undisposedFinalizedCount;
+#endif
 
         /// <summary>
         /// Creates a body. Only TurboHTTP assemblies derive request bodies (see the remarks on
@@ -217,11 +220,39 @@ namespace TurboHTTP.Core
                 throw new ObjectDisposedException(GetType().Name);
         }
 
-        /// <summary>For finalizers of derived classes: runs the one-time resource release without touching other managed objects.</summary>
-        protected void DisposeCoreFromFinalizer()
+        /// <summary>
+        /// Number of <see cref="OwnedMemoryRequestBody"/> and <see cref="StreamRequestBody"/> instances
+        /// collected without a prior dispose since start-up (debug, editor and development builds only;
+        /// always 0 otherwise). Lets tests attribute a dropped body to the test that dropped it (#575).
+        /// </summary>
+        internal static int UndisposedFinalizedCountForTesting
         {
-            DisposeCoreOnce();
+            get
+            {
+#if DEBUG || UNITY_EDITOR
+                return Volatile.Read(ref s_undisposedFinalizedCount);
+#else
+                return 0;
+#endif
+            }
         }
+
+#if DEBUG || UNITY_EDITOR
+        /// <summary>
+        /// Called by the development-build finalizers of bodies that hold a caller-supplied owner or stream:
+        /// reports a body that was never disposed. It releases nothing: the caller's object is disposed only
+        /// by an explicit <see cref="Dispose"/> (#575), and a finalizer never calls pool callbacks.
+        /// </summary>
+        private protected void ReportUndisposedFromFinalizer()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                return;
+
+            Interlocked.Increment(ref s_undisposedFinalizedCount);
+            TurboDiagnostics.Log(
+                "[TurboHTTP] " + GetType().Name + " was not disposed. Dispose the request (or the body) to release the memory owner or stream it holds.");
+        }
+#endif
 
         private void BeginSession()
         {
@@ -486,11 +517,16 @@ namespace TurboHTTP.Core
             Interlocked.Exchange(ref _owner, null)?.Dispose();
         }
 
-        /// <summary>Finalizer: releases the owned memory when the body was not disposed.</summary>
+#if DEBUG || UNITY_EDITOR
+        /// <summary>
+        /// Development builds only: reports a body that was never disposed. It does not dispose the owner,
+        /// which may be pooled or caller-owned (#575); release builds have no finalizer.
+        /// </summary>
         ~OwnedMemoryRequestBody()
         {
-            DisposeCoreFromFinalizer();
+            ReportUndisposedFromFinalizer();
         }
+#endif
 
         /// <inheritdoc/>
         public override int GetHashCode()
@@ -576,11 +612,16 @@ namespace TurboHTTP.Core
                 _stream.Dispose();
         }
 
-        /// <summary>Finalizer: closes the stream (unless left open) when the body was not disposed.</summary>
+#if DEBUG || UNITY_EDITOR
+        /// <summary>
+        /// Development builds only: reports a body that was never disposed. It does not close the
+        /// caller's stream (#575); release builds have no finalizer.
+        /// </summary>
         ~StreamRequestBody()
         {
-            DisposeCoreFromFinalizer();
+            ReportUndisposedFromFinalizer();
         }
+#endif
 
         /// <inheritdoc/>
         public override int GetHashCode()

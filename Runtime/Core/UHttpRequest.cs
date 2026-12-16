@@ -29,6 +29,10 @@ namespace TurboHTTP.Core
         // reference can never observe a later lease (#62). _disposeRequested is CASed 0->1 once by Dispose.
         // _sendInProgress is owned by BeginSend/EndSend of the single in-flight send; _responseHoldCount is
         // incremented by the pipeline while that send is in progress and decremented by response disposal.
+        // BeginSend vs Dispose (#572): each side writes its own flag with an Interlocked CAS (a full fence)
+        // and then reads the other's (BeginSend re-reads _disposeRequested/_isLeased after claiming
+        // _sendInProgress; Dispose's TryCompleteLease reads _sendInProgress after setting _disposeRequested),
+        // so at least one side sees the other: either the send never starts, or the lease completes in EndSend.
         // _content/_ownsContent are written by the caller's mutators before the send and by the single
         // thread that wins the _isLeased CAS (DisposeContent); _disposed is used only by standalone requests.
         private UHttpRequestBody _content;
@@ -39,6 +43,11 @@ namespace TurboHTTP.Core
         private int _sendInProgress;
         private int _disposed;
         private int _hasManagedTrailerHeader;
+
+        // Test seam (#572): runs inside BeginSend of a client-created request after the disposed and
+        // hold-count checks and before _sendInProgress is claimed, so a test can interleave a Dispose there
+        // deterministically. Always null outside tests.
+        internal Action BeforeSendClaimForTesting;
 
         // True when the caller chose Timeout (the public constructor's timeout argument or WithTimeout).
         // A standalone request without one takes the sending client's DefaultTimeout (#564). Written
@@ -551,9 +560,21 @@ namespace TurboHTTP.Core
                     "Cannot send a client-created request while a previous response still references it.");
             }
 
+            BeforeSendClaimForTesting?.Invoke();
+
             if (Interlocked.CompareExchange(ref _sendInProgress, 1, 0) != 0)
             {
                 throw new InvalidOperationException("Request is already being sent.");
+            }
+
+            // A Dispose that ran after ThrowIfDisposed may have read _sendInProgress == 0 and completed the
+            // lease (content disposed), or may have seen this claim and left the completion to EndSend.
+            // Either way the send must not start: release the claim, complete the lease and fail (#572).
+            if (Volatile.Read(ref _disposeRequested) != 0 || Volatile.Read(ref _isLeased) == 0)
+            {
+                Interlocked.Exchange(ref _sendInProgress, 0);
+                TryCompleteLease();
+                throw new ObjectDisposedException(nameof(UHttpRequest));
             }
         }
 
