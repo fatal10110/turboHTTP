@@ -20,6 +20,15 @@ namespace TurboHTTP.Auth
     /// client is used with, so use a dedicated client per authenticated origin or set the list.
     /// </para>
     /// <para>
+    /// Cleartext guard: by default the token is attached only to <c>https</c> requests and to
+    /// loopback hosts (<c>localhost</c>, <c>127.0.0.0/8</c>, <c>::1</c>); any other request, such as
+    /// a plain <c>http://</c> URL, passes through without an <c>Authorization</c> header from the
+    /// interceptor and the token provider is not asked (RFC 6750 section 5.3, RFC 7617 section 4).
+    /// This holds for every scheme (Bearer, Basic, custom) and also for allowed origins that use
+    /// <c>http</c>. Set <see cref="AuthInterceptorOptions.AllowCleartext"/> to send the credential
+    /// over cleartext anyway.
+    /// </para>
+    /// <para>
     /// A request that already carries an <c>Authorization</c> header (for example one set with
     /// <see cref="AuthBuilderExtensions.WithBearerToken"/>) is sent unchanged unless
     /// <see cref="AuthInterceptorOptions.OverrideExistingAuthorization"/> is set.
@@ -69,23 +78,33 @@ namespace TurboHTTP.Auth
         private readonly Uri[] _allowedOrigins;
         private readonly bool _overrideExistingAuthorization;
 
+        // AuthInterceptorOptions.AllowCleartext; false = credential only over https or loopback (#739).
+        private readonly bool _allowCleartext;
+
         /// <summary>
-        /// Creates an interceptor that attaches the token to requests for every origin and leaves a
-        /// request that already carries an <c>Authorization</c> header unchanged. Use
+        /// Creates an interceptor that attaches the token to <c>https</c> and loopback requests for
+        /// every origin and leaves a request that already carries an <c>Authorization</c> header
+        /// unchanged. Use
         /// <see cref="AuthInterceptor(IAuthTokenProvider, AuthInterceptorOptions)"/> to restrict the
         /// origins.
         /// </summary>
         /// <param name="tokenProvider">Provider that supplies auth tokens</param>
         /// <param name="scheme">Auth scheme (e.g., "Bearer", "Basic"). Default: "Bearer"</param>
         public AuthInterceptor(IAuthTokenProvider tokenProvider, string scheme = "Bearer")
-            : this(tokenProvider, scheme, Array.Empty<Uri>(), overrideExistingAuthorization: false, retryOnUnauthorized: false)
+            : this(
+                tokenProvider,
+                scheme,
+                Array.Empty<Uri>(),
+                overrideExistingAuthorization: false,
+                retryOnUnauthorized: false,
+                allowCleartext: false)
         {
         }
 
         /// <summary>
         /// Creates an interceptor configured by <paramref name="options"/>: the scheme, the origins
-        /// the token may be sent to, and whether an existing <c>Authorization</c> header is replaced.
-        /// The options are copied; later changes to them have no effect on this interceptor.
+        /// the token may be sent to, whether an existing <c>Authorization</c> header is replaced, and
+        /// whether the token may be sent over cleartext <c>http</c>. The options are copied; later changes to them have no effect on this interceptor.
         /// </summary>
         /// <param name="tokenProvider">Provider that supplies auth tokens</param>
         /// <param name="options">Scheme, allowed origins and override setting</param>
@@ -101,7 +120,8 @@ namespace TurboHTTP.Auth
                 (options ?? throw new ArgumentNullException(nameof(options))).Scheme,
                 SnapshotOrigins(options),
                 options.OverrideExistingAuthorization,
-                options.RetryOnUnauthorized)
+                options.RetryOnUnauthorized,
+                options.AllowCleartext)
         {
         }
 
@@ -110,7 +130,8 @@ namespace TurboHTTP.Auth
             string scheme,
             Uri[] allowedOrigins,
             bool overrideExistingAuthorization,
-            bool retryOnUnauthorized)
+            bool retryOnUnauthorized,
+            bool allowCleartext)
         {
             _tokenProvider = tokenProvider ?? throw new ArgumentNullException(nameof(tokenProvider));
             if (retryOnUnauthorized)
@@ -125,6 +146,7 @@ namespace TurboHTTP.Auth
             _scheme = scheme;
             _allowedOrigins = allowedOrigins;
             _overrideExistingAuthorization = overrideExistingAuthorization;
+            _allowCleartext = allowCleartext;
             _originStateKey = "TurboHTTP.Auth.AuthInterceptor.Origin." +
                               Interlocked.Increment(ref s_nextInstanceId).ToString(CultureInfo.InvariantCulture);
         }
@@ -145,7 +167,8 @@ namespace TurboHTTP.Auth
                 if (!boundOrigin ||
                     IsSkipRequested(request) ||
                     (!_overrideExistingAuthorization && request.Headers.Contains("Authorization")) ||
-                    !IsAllowedOrigin(request.Uri))
+                    !IsAllowedOrigin(request.Uri) ||
+                    !IsProtectedTarget(request.Uri))
                 {
                     await next(request, handler, context, cancellationToken).ConfigureAwait(false);
                     return;
@@ -271,6 +294,20 @@ namespace TurboHTTP.Auth
                    metadata.TryGetValue(SkipAuthMetadataKey, out var raw) &&
                    raw is bool skip &&
                    skip;
+        }
+
+        // RFC 6750 section 5.3 / RFC 7617 section 4: credentials only over TLS, unless the request
+        // stays on this machine (loopback) or the caller opted into cleartext (#739).
+        private bool IsProtectedTarget(Uri uri)
+        {
+            if (_allowCleartext)
+                return true;
+
+            if (uri == null || !uri.IsAbsoluteUri)
+                return false;
+
+            return string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+                   OAuthConfig.IsLocalhostUri(uri);
         }
 
         private bool IsAllowedOrigin(Uri uri)
