@@ -32,7 +32,7 @@ namespace TurboHTTP.Auth
             _refreshTemplate = refreshTemplate;
         }
 
-        /// <summary>Returns the access token, refreshing it first when it is expired and a refresh template is set. Returns <c>null</c> when no token is stored, and an expired token when it cannot be refreshed (see <see cref="OAuthClient.GetValidTokenAsync"/>). Thread-safe.</summary>
+        /// <summary>Returns the access token, refreshing it first when it is expired and a refresh template is set. Returns <c>null</c> when no token is stored, or when the stored token has expired and cannot be refreshed, so an expired access token is never sent (see <see cref="OAuthClient.GetValidTokenAsync"/>). Thread-safe.</summary>
         public async Task<string> GetTokenAsync(CancellationToken cancellationToken = default)
         {
             var token = await _oauthClient.GetValidTokenAsync(_tokenStoreKey, CopyTemplate(), cancellationToken)
@@ -43,7 +43,8 @@ namespace TurboHTTP.Auth
         /// <summary>
         /// Refreshes the stored token through the token endpoint when its access token is still
         /// <paramref name="rejectedToken"/>, and returns the current access token. Without a refresh
-        /// template nothing can be refreshed and the stored access token is returned.
+        /// template nothing can be refreshed: the stored access token is returned unless it has expired,
+        /// in which case the result is <c>null</c>.
         /// </summary>
         /// <param name="rejectedToken">The access token the server rejected; <c>null</c> or empty
         /// refreshes unconditionally.</param>

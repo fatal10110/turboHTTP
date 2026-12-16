@@ -18,6 +18,8 @@ namespace TurboHTTP.Auth
         private readonly UHttpClient _client;
         private readonly bool _ownsClient;
         private readonly ITokenStore _tokenStore;
+        // The default store, created and disposed by this client; null when the caller passed one.
+        private readonly InMemoryTokenStore _ownedStore;
         private readonly Func<DateTime> _utcNow;
         private readonly TimeSpan _defaultRefreshSkew;
 
@@ -48,10 +50,22 @@ namespace TurboHTTP.Auth
         {
             _client = client ?? new UHttpClient();
             _ownsClient = client == null;
-            _tokenStore = tokenStore ?? new InMemoryTokenStore();
+            if (tokenStore == null)
+            {
+                _ownedStore = new InMemoryTokenStore();
+                _tokenStore = _ownedStore;
+            }
+            else
+            {
+                _tokenStore = tokenStore;
+            }
+
             _utcNow = utcNow ?? (() => DateTime.UtcNow);
             _defaultRefreshSkew = defaultRefreshSkew ?? TimeSpan.FromMinutes(1);
         }
+
+        /// <summary>The token store this client reads and writes: the one passed to the constructor, or the default <see cref="InMemoryTokenStore"/> this client created (disposed with the client). Use it to store, read or remove tokens yourself, for example on sign-out. Thread-safe.</summary>
+        public ITokenStore TokenStore => _tokenStore;
 
         /// <summary> Creates an authorization request. </summary>
         public Task<OAuthAuthorizationRequest> CreateAuthorizationRequestAsync(
@@ -142,6 +156,7 @@ namespace TurboHTTP.Auth
 
         /// <summary>Exchanges an authorization code for an OAuth token. The token request does not follow redirects. When the response carries an ID token, its <c>iss</c> (against <see cref="OAuthConfig.Issuer"/> when set), <c>aud</c>/<c>azp</c> (the client id), <c>exp</c> and <c>nonce</c> (against <see cref="OAuthCodeExchangeRequest.Nonce"/> when set) claims are validated (OpenID Connect Core 1.0 section 3.1.3.7); the signature is not.</summary>
         /// <exception cref="UHttpException">The request failed, or the token endpoint answered with a non-2xx status, a redirect included.</exception>
+        /// <remarks>When <see cref="OAuthCodeExchangeRequest.TokenStoreKey"/> is set, the validated token is stored under it in <see cref="TokenStore"/> (a token that fails validation is not stored); once the token response is received that write is not cancelled by <paramref name="ct"/>. When it is blank, nothing is stored.</remarks>
         /// <exception cref="InvalidOperationException">The token response is invalid, an ID token required by the <c>openid</c> scope is missing, or the ID token fails claim validation.</exception>
         public async Task<OAuthToken> ExchangeCodeAsync(
             OAuthCodeExchangeRequest request,
@@ -154,6 +169,8 @@ namespace TurboHTTP.Auth
                 throw new ArgumentException("Authorization code is required.", nameof(request));
 
             request.Config.Validate();
+            // Read before the first await, like every other request field (#751).
+            var storeKey = string.IsNullOrWhiteSpace(request.TokenStoreKey) ? null : request.TokenStoreKey;
 
             var form = new Dictionary<string, string>(StringComparer.Ordinal)
             {
@@ -173,6 +190,8 @@ namespace TurboHTTP.Auth
             var token = ParseTokenResponse(response.GetBodyAsString());
             ValidateOidcTokenPresence(request.Config, token);
             ValidateIdTokenClaims(request, token);
+            if (storeKey != null)
+                await PersistTokenAsync(storeKey, token).ConfigureAwait(false);
             return token;
         }
 
@@ -308,7 +327,7 @@ namespace TurboHTTP.Auth
         }
 
         /// <summary>Returns the stored token for <paramref name="key"/>, refreshing it first when it is expired (or within the refresh skew of expiring) and a refresh token and <paramref name="refreshRequest"/> are available. Concurrent callers for one key share a single refresh. Thread-safe.</summary>
-        /// <returns>The token, or <c>null</c> when nothing is stored under the key. The token can be expired: it is returned as stored when <paramref name="refreshRequest"/> is <c>null</c> or the token has no refresh token, so check <see cref="IsTokenExpired"/> if that matters.</returns>
+        /// <returns>The token, or <c>null</c> when nothing is stored under the key, or when the stored token has expired and cannot be refreshed (<paramref name="refreshRequest"/> is <c>null</c> or the token has no refresh token). Without a refresh, a token within the refresh skew of expiring but not yet expired is returned as stored. An expired token is never returned. The <paramref name="refreshRequest"/> object is not modified.</returns>
         /// <exception cref="ArgumentException"><paramref name="key"/> is blank, or <paramref name="refreshRequest"/> has no config.</exception>
         /// <exception cref="InvalidOperationException">The refresh was rejected; reauthorization is required.</exception>
         /// <exception cref="ObjectDisposedException">The client is disposed.</exception>
@@ -328,8 +347,9 @@ namespace TurboHTTP.Auth
             if (!token.IsExpired(_utcNow(), _defaultRefreshSkew))
                 return token;
 
+            // Nothing can refresh it: hand it out only while it has not actually expired (#750).
             if (refreshRequest == null || string.IsNullOrWhiteSpace(token.RefreshToken))
-                return token;
+                return token.IsExpired(_utcNow(), TimeSpan.Zero) ? null : token;
 
             if (refreshRequest.Config == null)
                 throw new ArgumentException("Config is required.", nameof(refreshRequest));
@@ -374,7 +394,7 @@ namespace TurboHTTP.Auth
             }
         }
 
-        /// <summary>Cancels refreshes in flight (their waiters see the cancellation) and disposes the <see cref="UHttpClient"/> when this client created it. A client or token store passed to the constructor stays owned by the caller. Idempotent.</summary>
+        /// <summary>Cancels refreshes in flight (their waiters see the cancellation), disposes the <see cref="UHttpClient"/> when this client created it, and clears and disposes the default <see cref="InMemoryTokenStore"/> when this client created it (no store was passed to the constructor). A client or token store passed to the constructor stays owned by the caller. A refresh whose token response has already arrived still writes its token to a caller-owned store. Idempotent.</summary>
         public void Dispose()
         {
             if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0)
@@ -386,6 +406,9 @@ namespace TurboHTTP.Auth
 
             if (_ownsClient)
                 _client.Dispose();
+
+            // After _disposed is set: PersistTokenAsync clears a write that races this call.
+            _ownedStore?.Dispose();
         }
 
         /// <summary>Number of keys with a refresh in flight (tests, #743).</summary>
@@ -533,7 +556,8 @@ namespace TurboHTTP.Auth
                 if (response.StatusCode == HttpStatusCode.BadRequest &&
                     body.IndexOf("invalid_grant", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
-                    await _tokenStore.RemoveAsync(key, ct).ConfigureAwait(false);
+                    // Not cancellable once the response is received (#748): the rejected token must go.
+                    await _tokenStore.RemoveAsync(key, CancellationToken.None).ConfigureAwait(false);
                     throw new InvalidOperationException("Refresh token invalid. Reauthorization is required.");
                 }
 
@@ -555,8 +579,21 @@ namespace TurboHTTP.Auth
                     token.Scope);
             }
 
-            await _tokenStore.SetAsync(key, token, ct).ConfigureAwait(false);
+            await PersistTokenAsync(key, token).ConfigureAwait(false);
             return token;
+        }
+
+        // Once the token response is received the store write is not cancellable (#748): a rotated
+        // refresh token the store never sees is lost, and the next refresh presents a retired one.
+        // A write into the client's own store that races Dispose is undone, so a disposed client
+        // keeps no token in memory (#749): Dispose sets _disposed (a full fence) before it clears
+        // the store, and the read below is a full fence after the write, so either the read sees
+        // the flag or the clear runs after the write.
+        private async Task PersistTokenAsync(string key, OAuthToken token)
+        {
+            await _tokenStore.SetAsync(key, token, CancellationToken.None).ConfigureAwait(false);
+            if (_ownedStore != null && Interlocked.CompareExchange(ref _disposed, 0, 0) != 0)
+                _ownedStore.Clear();
         }
 
         private async ValueTask<UHttpResponse> SendTokenRequestAsync(
