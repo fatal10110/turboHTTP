@@ -306,7 +306,7 @@ namespace TurboHTTP.Tests.Cache
                     Respond = (call, req) => (200, Headers("ETag", "\"v2\"", "Cache-Control", "no-cache"), "fresh")
                 };
                 var storage = new MemoryCacheStorage();
-                var cache = new CacheInterceptor(new CachePolicy { Storage = storage });
+                using var cache = new CacheInterceptor(new CachePolicy { Storage = storage });
                 var transport = new MockTransport((req, ctx, ct) => origin.HandleAsync(req, ctx));
                 var recorder = new LifecycleRecorder();
                 var pipeline = new TestInterceptorPipeline(
@@ -333,7 +333,6 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual(1, recorder.RequestStarts, "The caller sees one lifecycle.");
                 Assert.AreEqual(0, recorder.ResponseStarts);
                 Assert.AreEqual(1, recorder.ResponseErrors);
-                cache.Dispose();
             }).GetAwaiter().GetResult();
         }
 
@@ -560,7 +559,7 @@ namespace TurboHTTP.Tests.Cache
                     }
                 };
                 var storage = new MemoryCacheStorage();
-                var cache = new CacheInterceptor(new CachePolicy { Storage = storage });
+                using var cache = new CacheInterceptor(new CachePolicy { Storage = storage });
                 var transport = new MockTransport((req, ctx, ct) => origin.HandleAsync(req, ctx));
                 var pipeline = new TestInterceptorPipeline(
                     new IHttpInterceptor[] { cache, new AuthorizeConditionalRequests() },
@@ -573,7 +572,6 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("REVALIDATED", answered.Headers.Get("X-Cache"));
                 Assert.AreEqual("stored", answered.GetBodyAsString());
                 Assert.AreEqual(0, await storage.GetCountAsync(), "The response to an authorized request is not stored.");
-                cache.Dispose();
             }).GetAwaiter().GetResult();
         }
 
