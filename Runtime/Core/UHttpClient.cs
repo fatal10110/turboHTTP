@@ -152,6 +152,11 @@ namespace TurboHTTP.Core
             if (orderViolation != null)
                 throw new ArgumentException(orderViolation, nameof(options));
 
+            // #558: compose once against a probe so a null entry or a Wrap that throws or returns null
+            // fails here, before a transport (and its idle scavenger) exists. Wrap is already called
+            // again on every plugin change (RebuildPipelineSnapshot_NoLock), so a second call is allowed.
+            _ = new InterceptorPipeline(_baseInterceptors, CompositionProbeTransport.Instance);
+
             WarnIfRedirectsAreNotFollowed(_options, _baseInterceptors);
             _ownsInterceptors = _options.DisposeInterceptors;
 
@@ -182,7 +187,38 @@ namespace TurboHTTP.Core
                 _usesSharedDefault = true;
             }
 
-            _pipeline = new InterceptorPipeline(_baseInterceptors, _transport).Pipeline;
+            try
+            {
+                _pipeline = new InterceptorPipeline(_baseInterceptors, _transport).Pipeline;
+            }
+            catch
+            {
+                // #558: no client exists to dispose a transport it owns, so release it here (an owned
+                // transport runs an idle scavenger). A caller's transport with DisposeTransport=false
+                // and the shared default are never owned and stay untouched.
+                if (_ownsTransport)
+                    DisposeTransportQuietly();
+                throw;
+            }
+        }
+
+        // Terminal of the constructor's composition probe (#558); never dispatched to.
+        private sealed class CompositionProbeTransport : IHttpTransport
+        {
+            internal static readonly CompositionProbeTransport Instance = new CompositionProbeTransport();
+
+            public Task DispatchAsync(
+                UHttpRequest request,
+                IHttpHandler handler,
+                RequestContext context,
+                CancellationToken cancellationToken = default)
+            {
+                throw new InvalidOperationException("The interceptor composition probe is never dispatched.");
+            }
+
+            public void Dispose()
+            {
+            }
         }
 
         private static void WarnIfRedirectsAreNotFollowed(
@@ -316,6 +352,7 @@ namespace TurboHTTP.Core
                 }
 
                 string orderViolation = null;
+                Exception compositionError = null;
                 lock (_pluginLock)
                 {
                     // Re-checked under the lock Dispose clears _plugins under: a plugin added here is
@@ -326,9 +363,25 @@ namespace TurboHTTP.Core
                         orderViolation = InterceptorOrdering.FindViolation(combined);
                         if (orderViolation == null)
                         {
-                            _plugins.Add(registration);
-                            _pipeline = new InterceptorPipeline(combined, _transport).Pipeline;
-                            return;
+                            // Composed before the plugin is added, so a contributed interceptor whose
+                            // Wrap throws or returns null leaves the registered set and _pipeline as they
+                            // were; a null _pipeline only ever means disposed (#561, #558).
+                            DispatchFunc pipeline = null;
+                            try
+                            {
+                                pipeline = new InterceptorPipeline(combined, _transport).Pipeline;
+                            }
+                            catch (Exception ex)
+                            {
+                                compositionError = ex;
+                            }
+
+                            if (compositionError == null)
+                            {
+                                _plugins.Add(registration);
+                                _pipeline = pipeline;
+                                return;
+                            }
                         }
                     }
                 }
@@ -338,6 +391,15 @@ namespace TurboHTTP.Core
 
                 if (orderViolation != null)
                     throw new PluginException(pluginName, "register", orderViolation);
+
+                if (compositionError != null)
+                {
+                    throw new PluginException(
+                        pluginName,
+                        "register",
+                        $"Plugin '{pluginName}' contributed an interceptor that could not be composed.",
+                        compositionError);
+                }
 
                 throw new ObjectDisposedException(nameof(UHttpClient));
             }
@@ -444,6 +506,7 @@ namespace TurboHTTP.Core
                 throw new ArgumentNullException(nameof(request));
 
             ThrowIfDisposed();
+            var pipeline = AcquirePipelineOrThrow();
 
             if (request.IsClientOwned && !request.IsOwnedBy(this))
             {
@@ -461,10 +524,9 @@ namespace TurboHTTP.Core
 
             try
             {
-                var pipelineSnapshot = _pipeline ?? _transport.DispatchAsync;
                 response = await BufferedDispatchBridge
                     .CollectResponseAsync(
-                        pipelineSnapshot,
+                        pipeline,
                         sendRequest,
                         context,
                         cancellationToken,
@@ -516,6 +578,7 @@ namespace TurboHTTP.Core
                 throw new ArgumentNullException(nameof(request));
 
             ThrowIfDisposed();
+            var pipeline = AcquirePipelineOrThrow();
 
             if (request.IsClientOwned && !request.IsOwnedBy(this))
             {
@@ -534,9 +597,8 @@ namespace TurboHTTP.Core
 
             try
             {
-                var pipelineSnapshot = _pipeline ?? _transport.DispatchAsync;
                 response = await StreamingDispatchBridge
-                    .CollectResponseAsync(pipelineSnapshot, sendRequest, context, cancellationToken)
+                    .CollectResponseAsync(pipeline, sendRequest, context, cancellationToken)
                     .ConfigureAwait(false);
 
                 context.RecordEvent("RequestComplete");
@@ -659,18 +721,21 @@ namespace TurboHTTP.Core
                 DisposeConfiguredInterceptors();
 
             if (_ownsTransport)
-            {
-                try
-                {
-                    _transport.Dispose();
-                }
-                catch (Exception ex)
-                {
-                    TurboDiagnostics.Log("[TurboHTTP] Transport dispose failed", ex);
-                }
-            }
+                DisposeTransportQuietly();
 
             // _pluginLifecycleGate is deliberately not disposed (see its declaration, #178).
+        }
+
+        private void DisposeTransportQuietly()
+        {
+            try
+            {
+                _transport.Dispose();
+            }
+            catch (Exception ex)
+            {
+                TurboDiagnostics.Log("[TurboHTTP] Transport dispose failed", ex);
+            }
         }
 
         // Awaits one plugin's shutdown for at most PluginShutdownTimeout. The plugin's token is
@@ -743,6 +808,15 @@ namespace TurboHTTP.Core
         {
             if (Volatile.Read(ref _disposed) != 0)
                 throw new ObjectDisposedException(nameof(UHttpClient));
+        }
+
+        // #561: the one read of _pipeline per send. Dispose nulls it after setting _disposed, so a send
+        // that passed ThrowIfDisposed before Dispose landed fails here, before BeginSend and outside the
+        // send's catch-all, with the same ObjectDisposedException, and never reaches the transport
+        // without the interceptors. A non-null snapshot keeps the full chain for that send.
+        private DispatchFunc AcquirePipelineOrThrow()
+        {
+            return _pipeline ?? throw new ObjectDisposedException(nameof(UHttpClient));
         }
 
         private PluginRegistration FindPluginByName_NoLock(string pluginName)
