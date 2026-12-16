@@ -239,6 +239,14 @@ namespace TurboHTTP.Tests.Transport
             var ex = AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(
                 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\nX-T: one\r\n two\r\n\r\n"));
             Assert.AreEqual(Http11FailureKind.MalformedResponse, ex.Kind);
+
+            // The same fold in the header section is unfolded, so only the trailer side stays strict.
+            AssertAsync.Run(async () =>
+            {
+                var parsed = await ParseAsync(
+                    "HTTP/1.1 200 OK\r\nX-T: one\r\n two\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n");
+                Assert.AreEqual("one two", parsed.Headers.Get("X-T"));
+            });
         }
     }
 }

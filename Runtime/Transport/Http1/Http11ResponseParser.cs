@@ -807,7 +807,8 @@ namespace TurboHTTP.Transport.Http1
         /// whitespace-led line (Section 5.2, Section 2.2), a missing colon, an empty name, and
         /// whitespace between name and colon (Section 5.1). The value has its OWS removed.
         /// Name and value rules are <see cref="ResponseFieldValidator"/>'s. Messages never echo
-        /// the line.
+        /// the line. The header loop unfolds obs-fold continuation lines (Section 5.2, #651)
+        /// before they reach here, so only trailers see a whitespace-led line.
         /// </summary>
         private static void ParseFieldLine(string line, ResponseFieldSection section, out string name, out string value)
         {
