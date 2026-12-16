@@ -31,6 +31,9 @@ namespace TurboHTTP.Tests.Cache
 
             public string PrimeCacheControl = "no-cache";
 
+            /// <summary>ETag of the primed response; null primes it with Last-Modified only.</summary>
+            public string PrimeETag = StoredETag;
+
             public Func<int, UHttpRequest, (int Status, HttpHeaders Headers, string Body)> Respond;
 
             public int Calls => Volatile.Read(ref _calls);
@@ -59,7 +62,10 @@ namespace TurboHTTP.Tests.Cache
                     status = 200;
                     headers = new HttpHeaders();
                     headers.Set("Cache-Control", PrimeCacheControl);
-                    headers.Set("ETag", StoredETag);
+                    if (PrimeETag != null)
+                        headers.Set("ETag", PrimeETag);
+                    else
+                        headers.Set("Last-Modified", "Tue, 01 Dec 2026 00:00:00 GMT");
                     body = "stored";
                 }
                 else
@@ -259,6 +265,199 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("fresh", next.GetBodyAsString());
                 cache.Dispose();
             }).GetAwaiter().GetResult();
+        }
+
+        // #485: a stored entry without an ETag is not selected by a 304 that carries one (RFC 9111 section 4.3.4).
+        [Test]
+        public void NotModified_WithETagWhenStoredEntryHasNone_RefetchesUnconditionally()
+        {
+            Task.Run(async () =>
+            {
+                var origin = new Origin
+                {
+                    PrimeETag = null,
+                    Respond = (call, req) => call == 2
+                        ? (304, Headers("ETag", "\"v2\"", "Cache-Control", "max-age=60"), string.Empty)
+                        : (200, Headers("ETag", "\"v2\"", "Cache-Control", "no-cache"), "fresh")
+                };
+                var (cache, storage, pipeline) = Create(origin);
+                var request = Get("no-stored-etag");
+
+                await PrimeAsync(pipeline, storage, request);
+                var answered = await SendAsync(pipeline, request);
+
+                Assert.AreEqual(3, origin.Calls, "The 304 is followed by one refetch.");
+                Assert.AreEqual(HttpStatusCode.OK, answered.StatusCode);
+                Assert.AreEqual("fresh", answered.GetBodyAsString());
+                Assert.AreNotEqual("REVALIDATED", answered.Headers.Get("X-Cache"));
+                cache.Dispose();
+            }).GetAwaiter().GetResult();
+        }
+
+        // #485 review round 1: when disposing the mismatched 304's body fails and the safety wrapper reports it through
+        // OnResponseError, the caller's lifecycle has ended; no refetch may start a second one on the same handler.
+        [Test]
+        public void NotModified_MismatchedETagBodyDisposeFails_DoesNotRefetch()
+        {
+            Task.Run(async () =>
+            {
+                var origin = new Origin
+                {
+                    Respond = (call, req) => (200, Headers("ETag", "\"v2\"", "Cache-Control", "no-cache"), "fresh")
+                };
+                var storage = new MemoryCacheStorage();
+                var cache = new CacheInterceptor(new CachePolicy { Storage = storage });
+                var transport = new MockTransport((req, ctx, ct) => origin.HandleAsync(req, ctx));
+                var recorder = new LifecycleRecorder();
+                var pipeline = new TestInterceptorPipeline(
+                    new IHttpInterceptor[] { recorder, cache, new MismatchedNotModifiedWithFailingDispose() },
+                    transport);
+                var request = Get("dispose-fails");
+
+                await PrimeAsync(pipeline, storage, request);
+                recorder.Reset();
+
+                UHttpException thrown = null;
+                try
+                {
+                    await SendAsync(pipeline, request);
+                }
+                catch (UHttpException ex)
+                {
+                    thrown = ex;
+                }
+
+                Assert.IsNotNull(thrown, "The caller sees the reported error.");
+
+                Assert.AreEqual(1, origin.Calls, "Nothing is refetched after the caller's lifecycle ended.");
+                Assert.AreEqual(1, recorder.RequestStarts, "The caller sees one lifecycle.");
+                Assert.AreEqual(0, recorder.ResponseStarts);
+                Assert.AreEqual(1, recorder.ResponseErrors);
+                cache.Dispose();
+            }).GetAwaiter().GetResult();
+        }
+
+        /// <summary>Counts the lifecycle callbacks the caller's handler receives (outside the cache).</summary>
+        private sealed class LifecycleRecorder : IHttpInterceptor
+        {
+            private int _requestStarts;
+            private int _responseStarts;
+            private int _responseErrors;
+
+            public int RequestStarts => Volatile.Read(ref _requestStarts);
+            public int ResponseStarts => Volatile.Read(ref _responseStarts);
+            public int ResponseErrors => Volatile.Read(ref _responseErrors);
+
+            public void Reset()
+            {
+                Volatile.Write(ref _requestStarts, 0);
+                Volatile.Write(ref _responseStarts, 0);
+                Volatile.Write(ref _responseErrors, 0);
+            }
+
+            public DispatchFunc Wrap(DispatchFunc next)
+            {
+                return (request, handler, context, cancellationToken) =>
+                    next(request, new Counting(this, handler), context, cancellationToken);
+            }
+
+            private sealed class Counting : IHttpHandler
+            {
+                private readonly LifecycleRecorder _owner;
+                private readonly IHttpHandler _inner;
+
+                public Counting(LifecycleRecorder owner, IHttpHandler inner)
+                {
+                    _owner = owner;
+                    _inner = inner;
+                }
+
+                public void OnRequestStart(UHttpRequest request, RequestContext context)
+                {
+                    Interlocked.Increment(ref _owner._requestStarts);
+                    _inner.OnRequestStart(request, context);
+                }
+
+                public ValueTask OnResponseStartAsync(
+                    int statusCode,
+                    HttpHeaders headers,
+                    IResponseBodySource body,
+                    RequestContext context)
+                {
+                    Interlocked.Increment(ref _owner._responseStarts);
+                    return _inner.OnResponseStartAsync(statusCode, headers, body, context);
+                }
+
+                public void OnResponseError(UHttpException error, RequestContext context)
+                {
+                    Interlocked.Increment(ref _owner._responseErrors);
+                    _inner.OnResponseError(error, context);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Answers conditional requests with a 304 for another representation whose body fails to dispose, and reports
+        /// that failure through OnResponseError as the handler safety wrapper does; other requests pass through.
+        /// </summary>
+        private sealed class MismatchedNotModifiedWithFailingDispose : IHttpInterceptor
+        {
+            public DispatchFunc Wrap(DispatchFunc next)
+            {
+                return async (request, handler, context, cancellationToken) =>
+                {
+                    if (!request.Headers.Contains("If-None-Match"))
+                    {
+                        await next(request, handler, context, cancellationToken).ConfigureAwait(false);
+                        return;
+                    }
+
+                    handler.OnRequestStart(request, context);
+                    try
+                    {
+                        await handler.OnResponseStartAsync(
+                            304,
+                            Headers("ETag", "\"v2\"", "Cache-Control", "max-age=60"),
+                            new FailingDisposeBody(),
+                            context).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        handler.OnResponseError(
+                            new UHttpException(new UHttpError(UHttpErrorType.NetworkError, "body disposal failed", ex)),
+                            context);
+                    }
+                };
+            }
+        }
+
+        private sealed class FailingDisposeBody : IResponseBodySource
+        {
+            public long? Length => 0;
+
+            public bool TryGetBufferedData(out ReadOnlyMemory<byte> data)
+            {
+                data = ReadOnlyMemory<byte>.Empty;
+                return true;
+            }
+
+            public bool TryDetachBufferedBody(out DetachedBufferedBody body)
+            {
+                body = default;
+                return false;
+            }
+
+            public ValueTask<int> ReadAsync(Memory<byte> destination, CancellationToken ct) => new ValueTask<int>(0);
+
+            public ValueTask DrainAsync(CancellationToken ct) => default;
+
+            public void Abort()
+            {
+            }
+
+            public ValueTask<HttpHeaders> GetTrailersAsync(CancellationToken ct) => new ValueTask<HttpHeaders>((HttpHeaders)null);
+
+            public ValueTask DisposeAsync() => throw new InvalidOperationException("dispose failed");
         }
 
         // #485: a matching (weak comparison) or absent ETag merges as before.

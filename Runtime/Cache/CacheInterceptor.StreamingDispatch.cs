@@ -284,6 +284,9 @@ namespace TurboHTTP.Cache
             // Set by OnResponseStartAsync when a 304 does not select the stored entry; read by RevalidateAsync after
             // the dispatch completed.
             private int _refetchRequired;
+            // Set by OnResponseError: the caller's lifecycle has ended (e.g. the mismatched 304's body disposal failed
+            // and the safety wrapper reported it), so no refetch may start another one.
+            private int _callerErrored;
 
             internal RevalidationHandler(
                 CacheInterceptor owner,
@@ -314,8 +317,14 @@ namespace TurboHTTP.Cache
                 Volatile.Write(ref _transportRequestStarted, 1);
             }
 
-            /// <summary>True when the validation answer was a 304 for another representation; nothing reached the caller.</summary>
-            internal bool RefetchRequired => Volatile.Read(ref _refetchRequired) != 0;
+            /// <summary>
+            /// True when the validation answer was a 304 for another representation and the caller's lifecycle is still
+            /// unstarted and unended, so RevalidateAsync may refetch with the same handler.
+            /// </summary>
+            internal bool RefetchRequired =>
+                Volatile.Read(ref _refetchRequired) != 0 &&
+                Volatile.Read(ref _innerRequestStarted) == 0 &&
+                Volatile.Read(ref _callerErrored) == 0;
 
             public ValueTask OnResponseStartAsync(
                 int statusCode,
@@ -368,6 +377,7 @@ namespace TurboHTTP.Cache
 
             public void OnResponseError(UHttpException error, RequestContext context)
             {
+                Volatile.Write(ref _callerErrored, 1);
                 context.UpdateRequest(_request);
                 if (Volatile.Read(ref _transportRequestStarted) != 0 &&
                     Interlocked.Exchange(ref _innerRequestStarted, 1) == 0)
