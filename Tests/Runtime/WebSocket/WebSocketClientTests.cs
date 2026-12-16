@@ -95,7 +95,7 @@ namespace TurboHTTP.Tests.WebSocket
         }
 
         [Test]
-        public void SendAfterClose_ThrowsInvalidOperationException()
+        public void SendAfterClose_ThrowsConnectionClosedWithCloseStatus()
         {
             AssertAsync.Run(async () =>
             {
@@ -103,14 +103,27 @@ namespace TurboHTTP.Tests.WebSocket
                 using var transport = new TestTcpWebSocketTransport();
                 await using var client = new WebSocketClient(transport);
 
+                // #1113: a send before any connect is a usage error.
+                AssertAsync.ThrowsAsync<InvalidOperationException>(async () =>
+                    await client.SendAsync("not-connected", CancellationToken.None).ConfigureAwait(false));
+
                 await client.ConnectAsync(server.CreateUri("/send-after-close"), CreateOptions(), CancellationToken.None)
                     .ConfigureAwait(false);
 
                 await client.CloseAsync(WebSocketCloseCode.NormalClosure, "done", CancellationToken.None)
                     .ConfigureAwait(false);
 
-                AssertAsync.ThrowsAsync<InvalidOperationException>(async () =>
+                // #1113: a closed connection is a network outcome carrying the close status, not a usage error.
+                var text = AssertAsync.ThrowsAsync<WebSocketException>(async () =>
                     await client.SendAsync("should-fail", CancellationToken.None).ConfigureAwait(false));
+                Assert.AreEqual(WebSocketError.ConnectionClosed, text.Error);
+                Assert.AreEqual(WebSocketCloseCode.NormalClosure, text.CloseCode);
+                Assert.AreEqual("done", text.CloseReason);
+
+                var binary = AssertAsync.ThrowsAsync<WebSocketException>(async () =>
+                    await client.SendAsync(new byte[] { 1 }, CancellationToken.None).ConfigureAwait(false));
+                Assert.AreEqual(WebSocketError.ConnectionClosed, binary.Error);
+                Assert.AreEqual(WebSocketCloseCode.NormalClosure, binary.CloseCode);
             });
         }
 

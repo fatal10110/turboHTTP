@@ -8,7 +8,7 @@ listed under [Interop](#interop).
 
 ## Creating a Connection
 
-Create a client with `WebSocketClient.Create(options)` and connect it to a `ws://` or `wss://` URI. The raw-socket WebSocket transport (`TurboHTTP.WebSocket.Transport`) registers itself at startup, so no setup code is needed.
+Create a client with `WebSocketClient.Create(options)` and connect it to a `ws://` or `wss://` URI. `Create` validates and copies the options and binds them to the client: `ConnectAsync(uri)` connects with them (compression, reconnect policy, headers, limits), and options passed to `ConnectAsync(uri, options)` replace them for that connect. The raw-socket WebSocket transport (`TurboHTTP.WebSocket.Transport`) registers itself at startup, so no setup code is needed.
 
 <!-- snippet: with CancellationToken ct = default; -->
 ```csharp
@@ -176,9 +176,14 @@ wire, a partial message cannot be recovered (RFC 6455 sections 5.2 and 5.4), so 
 the send from that point aborts the connection (local close code 1006) and throws a
 `WebSocketException` with `WebSocketError.SendFailed`.
 
+A send before the client has connected (state `None`, or `Connecting` during the first connect) throws
+`InvalidOperationException`. A send on a connection that is closing, closed, or being replaced by a
+reconnect throws `WebSocketException` with `WebSocketError.ConnectionClosed` and the close code and
+reason when they are known.
+
 ## Reconnection & Resilience
 
-Set a `WebSocketReconnectPolicy` on the connection options and `WebSocketClient.Create` returns a `ResilientWebSocketClient`, which reconnects with exponential backoff and jitter.
+Set a `WebSocketReconnectPolicy` on the connection options and `WebSocketClient.Create` returns a `ResilientWebSocketClient` bound to those options, which reconnects with exponential backoff and jitter. The reconnect events are on `ResilientWebSocketClient`, not on `IWebSocketClient`, so subscribing to them needs the concrete type.
 
 <!-- snippet: with CancellationToken ct = default; -->
 ```csharp
@@ -194,8 +199,13 @@ ws.OnReconnecting += (attempt, delay) => Debug.Log($"Reconnecting (attempt {atte
 ws.OnReconnected += () => Debug.Log("Reconnected!");
 ws.OnClosed += (code, reason) => Debug.Log($"Closed: {code} {reason}");
 
-await ws.ConnectAsync(new Uri("wss://api.example.com/stream"), options, ct);
+await ws.ConnectAsync(new Uri("wss://api.example.com/stream"), ct);
 ```
+
+While a reconnect is in progress `State` is `Connecting` and `ConnectAsync` throws
+`InvalidOperationException`; call `CloseAsync` or `Abort` first to start a new session. `OnClosed` is raised
+once the retries are exhausted (or the loop fails), after the loop has stopped, so an `OnClosed` handler may
+call `ConnectAsync`.
 
 `WebSocketReconnectPolicy.Default`, `.Infinite` and `.None` are ready-made policies.
 
