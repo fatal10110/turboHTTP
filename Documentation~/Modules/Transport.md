@@ -46,9 +46,10 @@ options.Proxy = new ProxySettings
 
 *   Without `Address`, the standard environment variables are used (`HTTPS_PROXY`/`HTTP_PROXY`, `NO_PROXY`, lower-case spellings too). Set `UseEnvironmentVariables = false` to ignore them.
     Only `http://` proxy URLs are supported: an `https://` (or other) value fails the request with `UHttpException` (`InvalidRequest`), never echoing the value.
+    A `user:password@` part in an environment proxy URL becomes the proxy credentials only when `UHttpClientOptions.Proxy` sets `AllowPlaintextProxyAuth = true`. Without it the request fails with `UHttpException` (`InvalidRequest`), which does not echo the value, instead of silently dropping the credentials. The userinfo is never kept in the resolved proxy address. The same rule applies to `client.WebSocket()` (see [WebSocket](WebSocket.md)).
 *   Bypass rules (`BypassList` and the comma-separated `NO_PROXY`): `example.com` matches that host only; `.example.com` matches `example.com` and every subdomain (curl semantics); `*.example.com` matches subdomains only, not the apex; CIDR rules (`10.0.0.0/8`, `fd00::/8`) match IP-literal hosts only, host names are never resolved for them. Any rule may end in `:port`.
 *   `ProxySettings.AllowHttpProxyFallbackForHttps` (default `false`) only matters for environment-variable proxies: an `https://` target reads `HTTPS_PROXY` alone, so without `HTTPS_PROXY` it connects directly; with the flag set it falls back to `HTTP_PROXY`. It has no effect on an explicit `Address`.
-*   Proxy credentials are sent only to the proxy, as `Proxy-Authorization`, and only in answer to a 407 that offers `Basic`; because the proxy leg is cleartext, `AllowCleartext` and `ProxySettings.AllowPlaintextProxyAuth` must both allow it. `Basic` (RFC 7617 section 4) puts the password in cleartext on the wire, so without `AllowPlaintextProxyAuth = true` the credentials are not sent. On iOS and Android players also set `AllowCleartext = true`, since the proxy leg is cleartext there too (default `false` on mobile). They never reach the origin server, logs or exceptions. See PlatformNotes, "Cleartext traffic".
+*   Proxy credentials are sent only to the proxy, as `Proxy-Authorization`, and only in answer to a 407 that offers `Basic`; because the proxy leg is cleartext, `AllowCleartext` and `ProxySettings.AllowPlaintextProxyAuth` must both allow it. `Basic` (RFC 7617 section 4) puts the password in cleartext on the wire, so without `AllowPlaintextProxyAuth = true` the credentials are not sent. On iOS and Android players also set `AllowCleartext = true`, since the proxy leg is cleartext there too (default `false` on mobile). They never reach the origin server, logs or exceptions. A CONNECT tunnel is reused only by requests that use the same proxy credentials as the one that opened it, so two users of one process never share an authenticated tunnel. `RequestMetadataKeys.ProxySettings` holds only a request-level override (`WithProxy` stores an opaque, read-only copy there): the client's resolved proxy is not readable from request metadata. See PlatformNotes, "Cleartext traffic".
 *   **HTTP/2 through CONNECT is off by default.** Inside a CONNECT tunnel the TLS handshake offers only ALPN `http/1.1`, so requests through a proxy use HTTP/1.1. Set `UHttpClientOptions.Http2.EnableHttp2ThroughConnectTunnels = true` to offer `h2` then `http/1.1`, like a direct connection: an origin that selects `h2` then gets one shared HTTP/2 connection per origin and proxy. HTTP/2 through a tunnel has passed Editor validation only, not yet on iOS or Android devices (#103), so leave it off for device builds until that validation is recorded. Direct connections are not affected by this option; they offer `h2` whenever the TLS backend can negotiate ALPN, which on Unity means `TlsBackend.BouncyCastle` (see "HTTP/2" below).
 
 <!-- snippet: with UHttpClientOptions options = new UHttpClientOptions(); -->
@@ -84,6 +85,23 @@ options.Http2.ReuseProbeIdleThreshold = TimeSpan.FromSeconds(60);   // default T
 - **Header parsing:** HTTP/1.1 and HTTP/2 headers are parsed directly from read spans.
 
 Every peer-controlled size (header bytes and lines, frames, CONTINUATION blocks, decompressed bodies, queues) is bounded.
+
+### HTTP/1.1 response limits
+
+*   A response head (status line and field lines) is capped at 100 KB of wire bytes, counting the CRLF of every line, and at 512 field lines. The budget is per head: every `1xx` interim response has its own budget, and the final head starts a new one. An over-limit head fails the response with a `UHttpException` and a fixed message that never echoes peer bytes.
+*   A trailer section is capped at 32 KB and 512 field lines.
+*   Chunk-size lines follow RFC 9112 section 7.1 exactly: hexadecimal size, optional well-formed chunk extensions (checked, then ignored), CRLF, at most 256 bytes. A bare LF or CR, whitespace before the size, or trailing garbage fails the response with a `UHttpException` instead of being tolerated. The same grammar applies when a proxy CONNECT reply body is drained.
+
+### HTTP/2 flood protection
+
+A server that sends more than 1024 tiny DATA frames (payload under 16 bytes) or empty DATA frames while the application has not read them gets that stream reset with `RST_STREAM(ENHANCE_YOUR_CALM)` (RFC 9113 section 10.5). It is a stream error: other streams of the connection keep running, and the body read of the reset response fails with `UHttpException` (`NetworkError`). Reading the body steadily keeps the counter low, so only a peer that floods a reader that is not consuming is affected.
+
+### Connection reuse after a response
+
+A keep-alive HTTP/1.1 connection is returned to the pool only when nothing but the complete response arrived. Bytes the server sent after the end of a response (a protocol violation, or a response smuggled onto the connection) close the connection instead of being parsed as the answer to the next request. Detection depends on the TLS backend:
+
+*   **BouncyCastle:** the stream reports plaintext it has already decrypted, and the start of a record it cannot decrypt yet, so such a connection is always closed instead of reused.
+*   **SslStream:** `SslStream` exposes no such information. Only bytes still in the kernel receive buffer (`Socket.Available`) are noticed; plaintext that `SslStream` has already buffered is not visible, so detection there is best effort.
 
 ## Supported transports
 

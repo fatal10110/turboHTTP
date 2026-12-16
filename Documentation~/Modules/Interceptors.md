@@ -33,6 +33,8 @@ copies the list but shares the instances, so several clients can use one cache, 
 limiter, and disposing one of them does not break the others. Set `DisposeInterceptors = true` only when a
 client is the sole user of its interceptors. Interceptors that a plugin contributes belong to the plugin.
 
+A shared `CacheInterceptor` (or one `ICacheStorage` behind several) also shares what it stored: if the clients act for different users or accounts, set `CachePolicy.PartitionKeyProvider` so one identity's responses are never served to another (see [CacheInterceptor](#cacheinterceptor)).
+
 <!-- snippet: with UHttpClientOptions options = new UHttpClientOptions(); -->
 ```csharp
 using TurboHTTP.Cache;
@@ -117,7 +119,26 @@ fails with `UHttpException` (`UHttpErrorType.InvalidRequest`).
 `DefaultHeadersInterceptor` attach its `Authorization`, `Proxy-Authorization` or `Cookie` defaults
 (RFC 9110 section 15.4), and `CookieInterceptor` sends each hop only the cookies stored for that hop's
 host (RFC 6265 section 5.4). Other headers, such as an `X-Api-Key` set by the caller or as a default,
-are forwarded to every hop.
+are forwarded to every hop unless you name them as origin-bound. A named header is removed from a hop
+to another origin, and `DefaultHeadersInterceptor` does not add it back as a default there, in either
+interceptor order. Name the headers for the whole client in the constructor, or per request with
+`RequestMetadataKeys.CrossOriginStrippedHeaders` (a `string` or any `IEnumerable<string>`; names match
+case-insensitively):
+
+<!-- snippet: with UHttpClientOptions options = new UHttpClientOptions(); UHttpClient client = null; -->
+```csharp
+using TurboHTTP.Middleware;
+
+// Client-wide: X-Api-Key stays with the origin it was set for.
+options.Interceptors.Add(new RedirectInterceptor(new[] { "X-Api-Key" }));
+
+// One request only:
+using var request = client.Get("https://api.example.com/items")
+    .WithHeader("X-Api-Key", "secret")
+    .WithMetadata(RequestMetadataKeys.CrossOriginStrippedHeaders, new[] { "X-Api-Key" });
+```
+
+For `SameSite` cookies, a redirect hop to another origin is cross-site, and so is every later hop of the same chain, even one that returns to the first origin: `Strict` cookies are never sent on those hops and `Lax` cookies only on safe methods. A request you mark with `RequestMetadataKeys.IsCrossSiteRequest = true` stays cross-site through its same-origin redirects as well.
 
 <!-- snippet: with UHttpClientOptions options = new UHttpClientOptions(); -->
 ```csharp
@@ -182,6 +203,23 @@ options.Interceptors.Add(new CacheInterceptor(new CachePolicy
 *   **`AllowCacheForAuthorizedRequests`**, **`AllowSetCookieResponses`**, **`AllowVaryCookie`**, **`AllowVaryAuthorization`**: all default `false`; per-user responses are not stored unless you opt in.
 *   **`InvalidateOnUnsafeMethods`**: a successful POST, PUT, PATCH or DELETE invalidates the cached entry for its URL. Default `true`.
 *   **`Storage`**: an `ICacheStorage`; defaults to an in-memory `MemoryCacheStorage` (100 entries, 10 MB).
+*   **`PartitionKeyProvider`**: a `Func<UHttpRequest, string>` that returns the cache partition of a request, for example the signed-in user's or account's id. Default `null`: every request shares one partition. The partition is part of the cache key (RFC 9111 section 2), so a response stored for one partition is never returned to another. A `null` or empty result selects the shared partition. An unsafe request (POST, PUT, PATCH, DELETE) invalidates the target in its own partition and in the shared one only; other partitions' entries stay until they expire, are replaced or the storage is cleared. The delegate runs once per cacheable or unsafe request on the calling thread: keep it fast and thread-safe.
+
+When one `CacheInterceptor` or one storage serves several identities (users, accounts, tenants) on the same device, set `PartitionKeyProvider`, or clear the storage when the identity changes (for example on logout). Without it, responses a cache may store for several users share one entry per URL and `Vary` combination.
+
+<!-- snippet: with UHttpClientOptions options = new UHttpClientOptions(); string currentUserId = ""; -->
+```csharp
+using TurboHTTP.Cache;
+
+options.Interceptors.Add(new CacheInterceptor(new CachePolicy
+{
+    PartitionKeyProvider = request => currentUserId
+}));
+```
+
+**Storage keys are hashes.** The `Vary` request-header values and the partition id reach storage keys, `CacheEntry.Key` and `CacheEntry.VaryKey` only as truncated SHA-256 hashes, never as raw values. A custom `ICacheStorage` that uses keys as file names or database keys can rely on them being short and free of header or user data; it must still treat them as opaque.
+
+**Upgrading.** A persistent `ICacheStorage` written by an earlier version may still hold entries keyed by raw `Vary` values. They are no longer looked up (so they are never served), but they stay subject to invalidation and eviction until then. Call `ICacheStorage.ClearAsync` once after upgrading to purge them right away.
 
 There is no default TTL: an entry lives exactly as long as the response's own freshness allows. Lifetimes (`max-age`, `s-maxage`, `stale-while-revalidate`, `Age`) larger than 2147483648 seconds (about 68 years) are treated as 2147483648 seconds (RFC 9111 section 1.2.2).
 
@@ -189,7 +227,9 @@ There is no default TTL: an entry lives exactly as long as the response's own fr
 
 `AuthInterceptor` is documented in [Auth](Auth.md).
 
-`LoggingInterceptor` writes request and response lines to a callback you provide. `Authorization`, `Cookie` and similar headers are redacted unless you turn `redactSensitiveHeaders` off.
+`AuthInterceptor` sends its token only over `https` or to a loopback host unless `AuthInterceptorOptions.AllowCleartext` is `true`; the samples in this documentation use `https` URLs for that reason.
+
+`LoggingInterceptor` writes request and response lines to a callback you provide. `Authorization`, `Cookie` and similar headers are redacted unless you turn `redactSensitiveHeaders` off. What it writes is sanitized: control characters in body previews, error text and header values are escaped (`\r`, `\n`, `\x1b`, ...), so a peer cannot forge log lines or terminal escape sequences. With `logBody: true` a body preview is the first 500 bytes. A binary body (a binary content type or a NUL byte in the preview) is shown as `<binary N bytes>` instead. Bodies are still not redacted: leave `logBody` off wherever bodies can carry secrets.
 
 <!-- snippet: with UHttpClientOptions options = new UHttpClientOptions(); -->
 ```csharp
@@ -201,6 +241,8 @@ options.Interceptors.Insert(0, new LoggingInterceptor(
     logHeaders: true,
     logBody: false));
 ```
+
+**Redaction defaults.** `RedactionPolicy.Default` (used by `LoggingInterceptor`, `MonitorInterceptor`, the HTTP Monitor and its exports) treats a header as sensitive when its name is on the default list or contains `auth`, `token`, `secret`, `session`, `signature` or `password`, or ends in `-key`, case-insensitively. So `X-Access-Token`, `Ocp-Apim-Subscription-Key` and `PRIVATE-TOKEN` are redacted without being listed. The pattern also matches some harmless names (`X-Session-Id`, `Idempotency-Key`); `RedactionPolicy.WithoutSensitiveHeaders(name)` opts a name out, and `WithSensitiveHeaders(name)` opts it back in. A policy built from an explicit header list keeps exact-name matching, and `RedactionPolicy.None` redacts nothing. In redacted URLs the fragment is dropped (it is never sent and may carry `#access_token=`), and a query component without a key (`?secretvalue`) is shown as `[REDACTED]`.
 
 `LogLevel` is `None`, `Minimal` (URL and status), `Standard` (adds elapsed time, the default) or `Detailed` (headers and body when enabled).
 
@@ -235,7 +277,7 @@ options.Interceptors.Add(new ConcurrencyInterceptor(maxConnectionsPerHost: 6, ma
 
 ## Redirect-adjacent interceptors
 
-*   **`CookieInterceptor`** keeps a `CookieJar` (RFC 6265): `options.Interceptors.Add(new CookieInterceptor());` The jar is exposed as `Jar`.
+*   **`CookieInterceptor`** keeps a `CookieJar` (RFC 6265): `options.Interceptors.Add(new CookieInterceptor());` The jar is exposed as `Jar`. `new CookieJar(maxCookiesPerDomain: 50, maxTotalCookies: 3000, isPublicSuffix: null)` bounds it: `maxCookiesPerDomain` counts per registrable domain (public suffix plus one label), so `a.example.com`, `b.example.com` and `example.com` share one budget, while IP hosts count per exact address. It is enforced before `maxTotalCookies` (RFC 6265 section 5.3), evicting that domain's least recently used cookies, so one site cannot evict the cookies of other sites. A custom `isPublicSuffix` predicate, for example one backed by the full Public Suffix List, also controls this grouping.
 *   **`DecompressionInterceptor`** decodes `gzip` and `deflate` bodies with a bound on the decompressed size (default 32 MB), which also caps the compressed input. The codings of every `Content-Encoding` field line are combined in order; a response naming any other coding (such as `br`) is passed through undecoded. At most 3 stacked codings are decoded (`identity` does not count): a longer chain fails with a `UHttpException` before decoding starts, and the inner layers of a stacked chain may produce at most 3 times the size bound in total.
 *   **`DefaultHeadersInterceptor`** adds headers to every request, optionally overriding the ones already set. `Authorization`, `Proxy-Authorization` and `Cookie` defaults are added only for the origin of the request's first hop, never to a redirect hop for another origin.
 

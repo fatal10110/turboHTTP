@@ -77,7 +77,7 @@ A mutable request bound to the client that created it. It is single-use: sending
 
 | Method | Description | Example |
 | :--- | :--- | :--- |
-| `WithHeader(name, value)` | Set a header | `.WithHeader("Accept", "application/json")` |
+| `WithHeader(name, value)` | Set a header. Throws `ArgumentException` for a name that is not an RFC 9110 token, or a value with control characters (HTAB is allowed), DEL, characters above U+00FF, or leading or trailing whitespace; `WithHeaders`, the constructor, `Headers.Set`/`Add`/indexer and `UHttpClientOptions.DefaultHeaders` apply the same rule | `.WithHeader("Accept", "application/json")` |
 | `WithHeaders(headers)` | **Replaces all headers** on the request with `headers`, including those that came from `DefaultHeaders`; to add or change one header and keep the rest, use `WithHeader` | `.WithHeaders(myHeaders)` |
 | `WithBody(byte[])` / `WithBody(ReadOnlyMemory<byte>)` / `WithBody(string)` | Set a buffered body | `.WithBody("plain text")` |
 | `WithLeasedBody(owner, length)`, `WithBodyFactory(...)` | Pooled or re-creatable bodies | |
@@ -88,7 +88,11 @@ A mutable request bound to the client that created it. It is single-use: sending
 | `SendBufferedAsync(ct)` | Send; buffer the body (`ValueTask<UHttpResponse>`) | `await request.SendBufferedAsync()` |
 | `SendStreamingAsync(ct)` | Send; stream the body (`ValueTask<UHttpStreamingResponse>`) | `await request.SendStreamingAsync()` |
 
-Extension methods from the modules add `WithJsonBody(...)` (JSON), `WithBearerToken(token)` (Auth), `WithFileBody(...)` (Files) and `WithBackgroundReplayKey(...)` (Unity).
+`ToString()` prints `METHOD scheme://host[:port]/path` without user information, query or fragment, so a request can be logged.
+
+Extension methods from the modules add `WithJsonBody(...)` (JSON), `WithBearerToken(token)` (Auth), `WithFileBody(...)` (Files) and `WithBackgroundReplayKey(...)` (Unity, `TurboHTTP.Unity.Mobile`).
+
+`WithBackgroundReplayKey(key)` sets the replay key that background networking uses to deduplicate a request it queued. Without it the key is `sha256:` plus the hex SHA-256 of the method and the URL, and never contains the URL. A key you set is persisted by deferred background work (on Android as WorkManager input data and as the unique work name) and exposed on `BackgroundRequestQueuedException.ReplayDedupeKey` and `BackgroundRequestQueuedEventArgs.ReplayDedupeKey`, so do not put secrets, tokens, user data or URLs in it (see PlatformNotes, "Replaying queued requests").
 
 ### UHttpResponse
 
@@ -139,7 +143,7 @@ Configuration options for `UHttpClient`.
 | :--- | :--- | :--- |
 | `BaseUrl` | `string` | Prefix that relative request URLs are appended to (leading slashes stripped): `https://host/api/v1` + `/users` gives `https://host/api/v1/users` |
 | `DefaultTimeout` | `TimeSpan` | Default timeout (default: 30s). For streaming responses it ends when the response headers arrive; body reads are not bounded |
-| `DefaultHeaders` | `HttpHeaders` | Headers applied to every request |
+| `DefaultHeaders` | `HttpHeaders` | Headers applied to every request. Validated like `WithHeader`: an invalid name or value makes `CreateRequest` throw `ArgumentException` |
 | `Transport` | `IHttpTransport` | Transport to use instead of the shared default: a `RawSocketTransport` or a `TurboHTTP.Testing` transport (`MockTransport`, `MockHttpServer.CreateTransport()`, `RecordReplayTransport`). Third-party `IHttpTransport` implementations are not supported in 1.0 ([Supported transports](Modules/Transport.md#supported-transports)) |
 | `DisposeTransport` | `bool` | Dispose the `Transport` you set together with the client |
 | `DisposeInterceptors` | `bool` | Dispose the `IDisposable` interceptors in `Interceptors` together with the client (default `false`: the creator owns them, and `Clone()` shares them between clients) |
@@ -237,6 +241,8 @@ AudioClip clip = await client.GetAudioClipAsync(url, AudioClipType.MP3);
 string path = await client.DownloadToPersistentDataAsync(url, "file.zip");
 ```
 
+`DownloadToPersistentDataAsync` and `DownloadToTempCacheAsync` throw `ArgumentException` when `relativePath` is absolute, leaves the folder with `..`, names the folder itself (`"."`) or ends in a directory separator: it must name a file.
+
 ---
 
 ## Interceptors
@@ -260,6 +266,8 @@ options.Interceptors.Add(new RetryInterceptor(new RetryPolicy { MaxRetries = 3 }
 options.Interceptors.Add(new ConcurrencyInterceptor(maxConnectionsPerHost: 6));
 ```
 
+`AuthInterceptor` sends the token only over `https` or to a loopback host (`localhost`, `127.0.0.0/8`, `::1`) by default. `AuthInterceptorOptions.AllowCleartext` (`bool`, default `false`) also allows it over plain `http` to other hosts: enable it only for trusted networks such as a LAN development server. Other `AuthInterceptorOptions`: `AllowedOrigins`, `Scheme`, `OverrideExistingAuthorization`, `RetryOnUnauthorized` (see [Auth](Modules/Auth.md)).
+
 The client disposes these interceptors only when `DisposeInterceptors` is `true`; otherwise the code that created them disposes them (see [Interceptor lifetime](Modules/Interceptors.md#interceptor-lifetime)).
 
 ---
@@ -275,8 +283,10 @@ The client disposes these interceptors only when `DisposeInterceptors` is `true`
 | `HttpError` | HTTP error status (4xx, 5xx), raised by `EnsureSuccessStatusCode()` |
 | `CertificateError` | TLS certificate rejection only (the platform or the certificate verifier rejected the server's chain or name, or the server rejected the client certificate). Other TLS handshake failures are a non-retryable `Unknown` whose `Message` carries the provider detail (the inner exception is a `TlsHandshakeException` with a `Category`); a TLS backend missing from the build is `InvalidRequest` |
 | `Cancelled` | Not retryable. Raised only when background networking's expiry (not your token) ended a request that was not queued; the inner exception is the `OperationCanceledException`. Cancelling through your `CancellationToken` throws `OperationCanceledException` |
-| `InvalidRequest` | Bad request configuration (for example a refused cleartext request) |
+| `InvalidRequest` | Bad request configuration (for example a refused cleartext request). On HTTP/2 as on HTTP/1.1, a request body source that fails to open or read, or that ends before its declared `Content-Length`, is `InvalidRequest`: it is not retryable and the source's exception is the cause |
 | `Unknown` | Unexpected error |
+
+Disposing the transport (or a client that owns it) while a response is in flight is `NetworkError`, never `Timeout`; `Timeout` is raised only when a timeout expired.
 
 ### Catching exceptions
 
@@ -317,7 +327,7 @@ var downloadOptions = new DownloadOptions
 DownloadResult result = await downloader.DownloadFileAsync(url, savePath, downloadOptions);
 ```
 
-Downloads are written to `savePath + ".part"` and moved to `savePath` only after the body completed and the checksum (if any) matched; an existing file at `savePath` is replaced atomically and is never touched by a failed download. With `EnableResume`, the response's strong validator (strong `ETag`, or a `Last-Modified` at least one second older than `Date`) is stored in `savePath + ".part.validator"`, and the next call resumes with `Range`, `If-Range` and `Accept-Encoding: identity`. A changed resource (200), a 416, or a 206 whose `Content-Range` does not continue the partial restarts from scratch; 4xx/5xx responses throw and leave the partial and the destination untouched. Setting `ExpectedSha256` turns verification on by itself; a mismatch deletes the partial and throws `ChecksumMismatchException` (a `UHttpException`), leaving `savePath` untouched. `ExpectedMd5` is a legacy option for existing manifests that only publish MD5; prefer SHA-256. The obsolete `VerifyChecksum` flag is no longer needed, and setting it without an expected hash throws `ArgumentException`.
+Downloads are written to `savePath + ".part"` and moved to `savePath` only after the body completed and the checksum (if any) matched; an existing file at `savePath` is replaced atomically and is never touched by a failed download. With `EnableResume`, the response's strong validator (strong `ETag`, or a `Last-Modified` at least one second older than `Date`) is stored in `savePath + ".part.validator"`, and the next call resumes with `Range`, `If-Range` and `Accept-Encoding: identity`. A changed resource (200), a 416, or a 206 whose `Content-Range` does not continue the partial restarts from scratch; 4xx/5xx responses throw and leave the partial and the destination untouched. `DownloadOptions.MaxBytes` (`long`, default `0` = unlimited) is the largest file the download may produce, a resumed partial included. A negative value throws `ArgumentOutOfRangeException`. A response whose `Content-Length` (added to the resumed partial) or `Content-Range` complete length is larger is refused before anything is written, and a body that grows past the limit while streaming is stopped before the extra bytes reach the disk. Either way the `.part` file and its validator are deleted (also with `EnableResume`) and a `UHttpException` with `UHttpErrorType.NetworkError` is thrown. Set it whenever the URL or the server is not fully trusted. Setting `ExpectedSha256` turns verification on by itself; a mismatch deletes the partial and throws `ChecksumMismatchException` (a `UHttpException`), leaving `savePath` untouched. `ExpectedMd5` is a legacy option for existing manifests that only publish MD5; prefer SHA-256. The obsolete `VerifyChecksum` flag is no longer needed, and setting it without an expected hash throws `ArgumentException`.
 
 ### Multipart Uploads
 
@@ -333,6 +343,8 @@ using var request = client.Post("https://api.example.com/upload");
 multipart.ApplyTo(request);
 using var response = await request.SendBufferedAsync();
 ```
+
+`MultipartFormDataBuilder()` picks a random boundary and is the constructor to use in production. `MultipartFormDataBuilder(string boundary)` takes a fixed boundary (1-70 RFC 2046 characters) for tests and reproducible output; because a fixed boundary can be known in advance, `Build`, `WriteTo`, `BuildAsOwner` and `ApplyTo` throw `InvalidOperationException` when `--` plus that boundary appears at the start of a line in a field value or file content. The `contentType` argument of `AddFile` and `AddFileFromDisk` must be an RFC 9110 media type (for example `image/png` or `text/plain; charset=utf-8`), otherwise `ArgumentException`; `null` means `application/octet-stream`.
 
 ### Record/Replay and mock servers
 
