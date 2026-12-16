@@ -145,6 +145,20 @@ namespace TurboHTTP.WebSocket
         /// Optional TLS provider override. Expected runtime type in transport assembly:
         /// TurboHTTP.Transport.Tls.ITlsProvider.
         /// </summary>
+        /// <remarks>
+        /// <para><b>Security (#919).</b> When set, this provider replaces the built-in TLS providers for
+        /// <c>wss://</c> connections made with these options, and the connection trusts whatever stream
+        /// it returns: no other layer checks the server again. The provider alone is responsible for
+        /// certificate path validation against trusted anchors, host-name validation of the leaf
+        /// (subjectAltName only, RFC 9525 section 6), a TLS 1.2 minimum, and a bounded handshake that
+        /// stops when the token passed to it fires (<see cref="HandshakeTimeout"/>); the full contract is
+        /// in the <c>ITlsProvider</c> remarks. A provider that accepts every certificate (for example
+        /// one written for local testing) makes these connections unauthenticated.</para>
+        /// <para>Leave it <see langword="null"/> unless you need a TLS implementation of your own: the
+        /// built-in providers are chosen with <see cref="TlsBackend"/>, and they can only be selected,
+        /// not relaxed. This property is not a supported way to add trust exceptions or certificate
+        /// pinning (#117).</para>
+        /// </remarks>
         public object TlsProvider { get; set; }
 
         /// <summary>
