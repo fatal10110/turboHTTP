@@ -164,6 +164,10 @@ namespace TurboHTTP.Unity
             if (string.IsNullOrWhiteSpace(url))
                 throw new ArgumentException("URL cannot be null or empty.", nameof(url));
 
+            // Invalid options fail before the request is sent, not after the download (#993).
+            options ??= new TextureOptions();
+            ValidateOptions(options);
+
             using var response = await client
                 .Get(url)
                 .WithHeader("Accept", "image/*")
@@ -216,13 +220,7 @@ namespace TurboHTTP.Unity
         public static Sprite AsSprite(this Texture2D texture, Vector2? pivot = null, float pixelsPerUnit = 100f)
         {
             if (texture == null) throw new ArgumentNullException(nameof(texture));
-            if (pixelsPerUnit <= 0f)
-            {
-                throw new ArgumentOutOfRangeException(
-                    nameof(pixelsPerUnit),
-                    pixelsPerUnit,
-                    "pixelsPerUnit must be > 0.");
-            }
+            ValidatePixelsPerUnit(pixelsPerUnit);
 
             return MainThreadDispatcher.Execute(() => CreateSprite(texture, pivot, pixelsPerUnit));
         }
@@ -238,6 +236,9 @@ namespace TurboHTTP.Unity
             float pixelsPerUnit = 100f,
             CancellationToken cancellationToken = default)
         {
+            // Before the download: GetTextureAsync validates the options the same way (#993).
+            ValidatePixelsPerUnit(pixelsPerUnit);
+
             var texture = await client
                 .GetTextureAsync(url, options, cancellationToken)
                 .ConfigureAwait(false);
@@ -272,15 +273,52 @@ namespace TurboHTTP.Unity
             }
         }
 
-        private static async Task<Texture2D> DecodeScheduledAsync(
+        private static Task<Texture2D> DecodeScheduledAsync(
             UHttpResponse response,
             DecodeInput decodeInput,
             CancellationToken cancellationToken)
         {
+            IImageDecoder managedDecoder = null;
+            string contentType = null;
+
             if (ShouldUseThreadedDecode(decodeInput))
             {
+                contentType = response.Headers?.Get("Content-Type");
+                var sourcePath = response.Request?.Uri?.AbsolutePath ?? string.Empty;
+
+                if (!DecoderRegistry.TryResolveImageDecoder(
+                        contentType,
+                        sourcePath,
+                        out managedDecoder,
+                        out var reason))
+                {
+                    Debug.LogWarning(
+                        "[TurboHTTP] Threaded image decode unavailable (" + reason + "). " +
+                        "Falling back to Unity Texture2D.LoadImage.");
+                    managedDecoder = null;
+                    decodeInput.LastDecodeFellBackToUnity = true;
+                }
+            }
+
+            return DecodeAsync(managedDecoder, contentType, decodeInput, cancellationToken);
+        }
+
+        /// <summary>
+        /// Decodes through <paramref name="managedDecoder"/> when given, else (or when it fails with
+        /// anything but a limit violation or cancellation) through <c>Texture2D.LoadImage</c>.
+        /// Internal for tests.
+        /// </summary>
+        internal static async Task<Texture2D> DecodeAsync(
+            IImageDecoder managedDecoder,
+            string contentType,
+            DecodeInput decodeInput,
+            CancellationToken cancellationToken)
+        {
+            if (managedDecoder != null)
+            {
                 var threadedTexture = await TryThreadedDecodeAsync(
-                    response,
+                    managedDecoder,
+                    contentType,
                     decodeInput,
                     cancellationToken).ConfigureAwait(false);
 
@@ -291,12 +329,14 @@ namespace TurboHTTP.Unity
                     return threadedTexture;
                 }
 
-                decodeInput.LastDecodeUsedThreaded = false;
                 decodeInput.LastDecodeFellBackToUnity = true;
             }
 
             decodeInput.LastDecodeUsedThreaded = false;
-            return await MainThreadDispatcher.ExecuteAsync(
+
+            // Control lane: a full user lane must not fail a download that already completed; the
+            // decode scheduler bounds how many finalizations are in flight (#994).
+            return await MainThreadDispatcher.ExecuteFinalizationAsync(
                 () => DecodeTexture(decodeInput),
                 UnityObjects.Destroy,
                 cancellationToken).ConfigureAwait(false);
@@ -324,25 +364,11 @@ namespace TurboHTTP.Unity
         }
 
         private static async Task<Texture2D> TryThreadedDecodeAsync(
-            UHttpResponse response,
+            IImageDecoder decoder,
+            string contentType,
             DecodeInput decodeInput,
             CancellationToken cancellationToken)
         {
-            var contentType = response.Headers?.Get("Content-Type");
-            var sourcePath = response.Request?.Uri?.AbsolutePath ?? string.Empty;
-
-            if (!DecoderRegistry.TryResolveImageDecoder(
-                    contentType,
-                    sourcePath,
-                    out var decoder,
-                    out var reason))
-            {
-                Debug.LogWarning(
-                    "[TurboHTTP] Threaded image decode unavailable (" + reason + "). " +
-                    "Falling back to Unity Texture2D.LoadImage.");
-                return null;
-            }
-
             try
             {
                 var decoded = await decoder.DecodeAsync(
@@ -355,18 +381,24 @@ namespace TurboHTTP.Unity
                     var pixelCount = (long)decoded.Width * decoded.Height;
                     if (pixelCount > decodeInput.Options.MaxPixels.Value)
                     {
-                        throw new InvalidOperationException(
+                        throw new TextureDecodeLimitException(
                             "Image exceeds configured MaxPixels limit after managed decode.");
                     }
                 }
 
-                return await MainThreadDispatcher.ExecuteAsync(
+                return await MainThreadDispatcher.ExecuteFinalizationAsync(
                     () => CreateTextureFromDecodedImage(decoded, decodeInput.Options),
                     UnityObjects.Destroy,
                     cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
+                throw;
+            }
+            catch (TextureDecodeLimitException)
+            {
+                // A limit violation is the image's, not the decoder's: a second decode through
+                // LoadImage would allocate the same oversized image (#995).
                 throw;
             }
             catch (Exception ex)
@@ -411,12 +443,13 @@ namespace TurboHTTP.Unity
             }
         }
 
-        private static DecodeInput PrepareDecodeInput(UHttpResponse response, TextureOptions options)
+        internal static DecodeInput PrepareDecodeInput(UHttpResponse response, TextureOptions options)
         {
             if (response == null) throw new ArgumentNullException(nameof(response));
             response.EnsureSuccessStatusCode();
 
             options ??= new TextureOptions();
+            ValidateOptions(options);
             ApplyLegacySchedulerOptions(options);
 
             if (response.Body.IsEmpty)
@@ -433,7 +466,14 @@ namespace TurboHTTP.Unity
             return new DecodeInput(bytes, options);
         }
 
-        private static void ApplyLegacySchedulerOptions(TextureOptions options)
+        /// <summary>
+        /// Range checks of every bounded <see cref="TextureOptions"/> value, run before a request is
+        /// sent (#993) and again before decode (the options object is mutable).
+        /// <see cref="TextureOptions.ThreadedDecodeMinBytes"/> and
+        /// <see cref="TextureOptions.ThreadedDecodeMinPixels"/> have no invalid value: zero or less
+        /// means no threshold.
+        /// </summary>
+        private static void ValidateOptions(TextureOptions options)
         {
             if (options.MaxConcurrentDecodes < 1)
             {
@@ -451,6 +491,38 @@ namespace TurboHTTP.Unity
                     "MaxQueuedDecodes must be greater than 0.");
             }
 
+            var maxSource = options.EffectiveMaxSourceBytes;
+            if (maxSource.HasValue && maxSource.Value <= 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(options.MaxSourceBytes),
+                    maxSource.Value,
+                    "MaxSourceBytes must be greater than 0 when set.");
+            }
+
+            if (options.MaxPixels.HasValue && options.MaxPixels.Value <= 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(options.MaxPixels),
+                    options.MaxPixels.Value,
+                    "MaxPixels must be greater than 0 when set.");
+            }
+        }
+
+        private static void ValidatePixelsPerUnit(float pixelsPerUnit)
+        {
+            // Written so that NaN is rejected too.
+            if (!(pixelsPerUnit > 0f))
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(pixelsPerUnit),
+                    pixelsPerUnit,
+                    "pixelsPerUnit must be > 0.");
+            }
+        }
+
+        private static void ApplyLegacySchedulerOptions(TextureOptions options)
+        {
             if (options.MaxConcurrentDecodes == DefaultSchedulerMaxConcurrentDecodes &&
                 options.MaxQueuedDecodes == DefaultSchedulerMaxQueuedDecodes)
             {
@@ -503,14 +575,6 @@ namespace TurboHTTP.Unity
             if (!maxSource.HasValue)
                 return;
 
-            if (maxSource.Value <= 0)
-            {
-                throw new ArgumentOutOfRangeException(
-                    nameof(options.MaxSourceBytes),
-                    maxSource.Value,
-                    "MaxSourceBytes must be greater than 0 when set.");
-            }
-
             var contentLengthHeader = response.Headers?.Get("Content-Length");
             if (!string.IsNullOrWhiteSpace(contentLengthHeader) &&
                 long.TryParse(contentLengthHeader, out var contentLength) &&
@@ -533,14 +597,6 @@ namespace TurboHTTP.Unity
             if (!options.MaxPixels.HasValue)
                 return;
 
-            if (options.MaxPixels.Value <= 0)
-            {
-                throw new ArgumentOutOfRangeException(
-                    nameof(options.MaxPixels),
-                    options.MaxPixels.Value,
-                    "MaxPixels must be greater than 0 when set.");
-            }
-
             // Fail closed: without dimensions from the header the decoder would allocate an image
             // of unknown size before the post-decode check could run.
             if (!TryReadImageDimensions(bytes, out var width, out var height))
@@ -554,7 +610,7 @@ namespace TurboHTTP.Unity
             var pixels = (long)width * height;
             if (pixels > options.MaxPixels.Value)
             {
-                throw new InvalidOperationException(
+                throw new TextureDecodeLimitException(
                     "Image dimensions exceed configured MaxPixels limit.");
             }
         }
@@ -583,7 +639,7 @@ namespace TurboHTTP.Unity
                     var pixelCount = (long)texture.width * texture.height;
                     if (pixelCount > decodeInput.Options.MaxPixels.Value)
                     {
-                        throw new InvalidOperationException(
+                        throw new TextureDecodeLimitException(
                             "Image exceeds configured MaxPixels limit.");
                     }
                 }
@@ -781,7 +837,7 @@ namespace TurboHTTP.Unity
             }
         }
 
-        private sealed class DecodeInput
+        internal sealed class DecodeInput
         {
             public DecodeInput(byte[] imageBytes, TextureOptions options)
             {
@@ -793,6 +849,19 @@ namespace TurboHTTP.Unity
             public TextureOptions Options { get; }
             public bool LastDecodeUsedThreaded { get; set; }
             public bool LastDecodeFellBackToUnity { get; set; }
+        }
+    }
+
+    /// <summary>
+    /// A configured <see cref="TextureOptions"/> limit (<see cref="TextureOptions.MaxPixels"/>) was
+    /// exceeded. Unlike a decoder failure it never falls back to a second decode (#995). Derives from
+    /// <see cref="InvalidOperationException"/>, the type these limit failures had before.
+    /// </summary>
+    internal sealed class TextureDecodeLimitException : InvalidOperationException
+    {
+        public TextureDecodeLimitException(string message)
+            : base(message)
+        {
         }
     }
 }

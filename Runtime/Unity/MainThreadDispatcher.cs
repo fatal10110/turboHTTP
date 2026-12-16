@@ -251,6 +251,19 @@ namespace TurboHTTP.Unity
             WorkQueue.FailAll(new OperationCanceledException(
                 "MainThreadDispatcher static state reset during domain reload."));
             WorkQueue.Reset();
+
+            Application.quitting -= HandleApplicationQuitting;
+            Application.quitting += HandleApplicationQuitting;
+        }
+
+        // Application quit is terminal even when the dispatcher object was destroyed before it and so never
+        // receives OnApplicationQuit: the PlayerLoop recovery (#1356) must not recreate it while quitting.
+        // BeginShutdown is idempotent, so the usual OnApplicationQuit path is unaffected. Internal for tests.
+        internal static void HandleApplicationQuitting()
+        {
+            BeginShutdown(
+                "MainThreadDispatcher shutting down during application quit.",
+                MainThreadDispatcherLifecycleState.Disposing);
         }
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
@@ -496,6 +509,41 @@ namespace TurboHTTP.Unity
 
             RejectIfUnavailable();
             return ExecuteQueuedAsync(func, releaseAbandoned, cancellationToken, MainThreadDispatcherWorkKind.User);
+        }
+
+        /// <summary>
+        /// Like <see cref="ExecuteAsync{T}(Func{T}, Action{T}, CancellationToken)"/>, but queued work goes
+        /// on the control lane, which is neither capacity-rejected nor shed on low memory. For asset
+        /// finalization whose in-flight count the caller already bounds (texture decode scheduler, audio
+        /// decode limiter), so a full user lane does not fail a download that already completed (#994).
+        /// Inline execution follows <see cref="MainThreadDispatcherSettings.AllowInlineExecutionOnMainThread"/>.
+        /// </summary>
+        internal static Task<T> ExecuteFinalizationAsync<T>(
+            Func<T> func,
+            Action<T> releaseAbandoned,
+            CancellationToken cancellationToken)
+        {
+            if (func == null) throw new ArgumentNullException(nameof(func));
+            if (cancellationToken.IsCancellationRequested)
+                return Task.FromCanceled<T>(cancellationToken);
+
+            EnsureInitializedIfMainThread();
+
+            var settings = GetSettings();
+            if (settings.AllowInlineExecutionOnMainThread && IsMainThread())
+            {
+                try
+                {
+                    return Task.FromResult(func());
+                }
+                catch (Exception ex)
+                {
+                    return Task.FromException<T>(ex);
+                }
+            }
+
+            RejectIfUnavailable();
+            return ExecuteQueuedAsync(func, releaseAbandoned, cancellationToken, MainThreadDispatcherWorkKind.Control);
         }
 
         /// <summary>
@@ -1009,7 +1057,37 @@ namespace TurboHTTP.Unity
         private static void PlayerLoopDispatch()
         {
             Volatile.Write(ref _lastPlayerLoopFrame, Time.frameCount);
+            RecoverAfterUnexpectedDestroy();
             DispatchQueuedWorkOncePerFrame();
+        }
+
+        /// <summary>
+        /// Recreates the dispatcher after an unexpected destroy (#967) without waiting for a main-thread
+        /// access (#1356). The destroy leaves the state <see cref="MainThreadDispatcherLifecycleState.Uninitialized"/>
+        /// and the queue closed, so worker-thread dispatch would fail until main-thread code touched the
+        /// dispatcher; the PlayerLoop hook outlives the object and runs on the main thread every frame, so it
+        /// recreates it here. Only in Play Mode, only once the main thread was captured, and never from a
+        /// terminal state: application quit, Play Mode exit and domain reload stay final.
+        /// </summary>
+        private static void RecoverAfterUnexpectedDestroy()
+        {
+            if (State != MainThreadDispatcherLifecycleState.Uninitialized)
+                return;
+
+            if (Volatile.Read(ref _mainThreadManagedId) <= 0 || _unitySynchronizationContext == null)
+                return;
+
+            if (!IsMainThread() || !Application.isPlaying)
+                return;
+
+            try
+            {
+                EnsureInstanceReady();
+            }
+            catch (Exception ex)
+            {
+                Debug.LogException(ex);
+            }
         }
 
         private static void DispatchQueuedWorkOncePerFrame()
@@ -1090,7 +1168,14 @@ namespace TurboHTTP.Unity
                 Interlocked.Exchange(ref _maxDrainLateStartTicks, lateStartTicks);
         }
 
-        private static void HandleLowMemory()
+        /// <summary>
+        /// The <c>Application.lowMemory</c> handler: sheds up to
+        /// <see cref="MainThreadDispatcherSettings.LowMemoryDropCount"/> queued user items. They fault with
+        /// <see cref="MainThreadDispatchRejectedException"/> (<see cref="MainThreadDispatchRejectionReason.LowMemory"/>),
+        /// not a cancellation, so callers such as the WebSocket bridge can tell the shed apart from their own
+        /// cancellation and move lifecycle callbacks to the control lane (#972). Internal for tests.
+        /// </summary>
+        internal static void HandleLowMemory()
         {
             if (State != MainThreadDispatcherLifecycleState.Ready)
                 return;
@@ -1102,7 +1187,8 @@ namespace TurboHTTP.Unity
             }
 
             var dropped = WorkQueue.DropUserWork(
-                new OperationCanceledException(
+                new MainThreadDispatchRejectedException(
+                    MainThreadDispatchRejectionReason.LowMemory,
                     "MainThreadDispatcher dropped queued user work due to low-memory pressure."),
                 settings.LowMemoryDropCount);
 

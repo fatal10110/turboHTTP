@@ -40,8 +40,8 @@ namespace TurboHTTP.Transport.Connection
         }
 
         // RFC 8305 section 5: "a subsequent connection MUST NOT be started within 10 milliseconds of
-        // the previous attempt". Applied to the starts that do not wait for their due time.
-        private static readonly TimeSpan MinAttemptInterval = TimeSpan.FromMilliseconds(10);
+        // the previous attempt". Applied to every start, due or early (#810).
+        private static readonly TimeSpan MinAttemptInterval = HappyEyeballsOptions.MinConnectionAttemptDelay;
 
         // RFC 8305 section 5 "Minimum Connection Attempt Delay": the floor of StalledAttemptAge.
         private static readonly TimeSpan MinStalledAttemptAge = TimeSpan.FromMilliseconds(100);
@@ -168,13 +168,14 @@ namespace TurboHTTP.Transport.Connection
 
                     // Every due attempt starts while a slot is free. With nothing in flight the next
                     // address starts now instead of at its due time (#815): the failure of the only
-                    // attempt ends its Connection Attempt Delay (RFC 8305 section 5, RFC 6555), but never
-                    // within MinAttemptInterval of the previous start.
+                    // attempt ends its Connection Attempt Delay (RFC 8305 section 5, RFC 6555). No start
+                    // is ever within MinAttemptInterval of the previous one, even when several are due at
+                    // once (zero delays, or slots freed together) (#810).
                     while (scheduleIndex < schedule.Count && activeTasks.Count < cap)
                     {
                         var now = started.Elapsed;
-                        if (schedule[scheduleIndex].Due > now &&
-                            (activeTasks.Count > 0 || now < EarliestNextStart(lastStart)))
+                        if (now < EarliestNextStart(lastStart) ||
+                            (schedule[scheduleIndex].Due > now && activeTasks.Count > 0))
                         {
                             break;
                         }
@@ -186,7 +187,9 @@ namespace TurboHTTP.Transport.Connection
                         activeAddresses.Add(attempt.Address);
                         activeStarts.Add(now);
                         activeTasks.Add(AttemptAsync(attempt.Address, port, attemptCts.Token, connector));
-                        lastStart = now;
+                        // Read after the connector was invoked (AttemptAsync calls it synchronously), so
+                        // the 10 ms floor counts from when the attempt actually started.
+                        lastStart = started.Elapsed;
                     }
 
                     // When the loop next has to look at the schedule again (null: only a completion).
@@ -196,12 +199,12 @@ namespace TurboHTTP.Transport.Connection
                         var due = schedule[scheduleIndex].Due;
                         if (activeTasks.Count == 0)
                         {
-                            var floor = EarliestNextStart(lastStart);
-                            wakeAt = due < floor ? due : floor;
+                            // Nothing in flight: the next address starts as soon as the floor allows.
+                            wakeAt = EarliestNextStart(lastStart);
                         }
                         else if (activeTasks.Count < cap)
                         {
-                            wakeAt = due;
+                            wakeAt = Max(due, EarliestNextStart(lastStart));
                         }
                         else if (!activeCts[0].IsCancellationRequested)
                         {
@@ -338,7 +341,7 @@ namespace TurboHTTP.Transport.Connection
         /// </summary>
         private static TimeSpan StalledAttemptAge(HappyEyeballsOptions options)
         {
-            var attemptDelay = Max(options.FamilyStaggerDelay, options.AttemptSpacingDelay);
+            var attemptDelay = Max(options.EffectiveFamilyStaggerDelay, options.EffectiveAttemptSpacingDelay);
             long doubled = attemptDelay.Ticks > long.MaxValue / 2 ? long.MaxValue : attemptDelay.Ticks * 2;
             return Max(new TimeSpan(doubled), MinStalledAttemptAge);
         }
@@ -476,10 +479,11 @@ namespace TurboHTTP.Transport.Connection
 
             // The first alternate always follows the first preferred attempt (Partition keeps the
             // preferred list non-empty whenever an alternate exists).
+            // Delays below the RFC 8305 section 5 floor of 10 ms are raised to it (#519, #810).
             if (firstAlternate)
-                return options.FamilyStaggerDelay;
+                return options.EffectiveFamilyStaggerDelay;
 
-            return schedule[schedule.Count - 1].Due + options.AttemptSpacingDelay;
+            return schedule[schedule.Count - 1].Due + options.EffectiveAttemptSpacingDelay;
         }
 
         private static async Task<Socket> ConnectSequentialAsync(

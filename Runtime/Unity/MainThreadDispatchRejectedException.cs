@@ -29,7 +29,15 @@ namespace TurboHTTP.Unity
         /// The queued item was evicted to make room for newer work
         /// (<see cref="MainThreadBackpressurePolicy.DropOldest"/>, or a capacity reduction).
         /// </summary>
-        DroppedOldest = 3
+        DroppedOldest = 3,
+
+        /// <summary>
+        /// The queued item was shed because the application reported low memory
+        /// (<see cref="MainThreadDispatcherSettings.LowMemoryDropCount"/> user items per
+        /// <c>Application.lowMemory</c> callback), or a queued texture decode was shed by the texture
+        /// decode scheduler for the same reason.
+        /// </summary>
+        LowMemory = 4
     }
 
     /// <summary>
@@ -42,7 +50,9 @@ namespace TurboHTTP.Unity
     /// Derives from <see cref="InvalidOperationException"/> so callers that already catch the queue-full
     /// rejection keep working. Work evicted under <see cref="MainThreadBackpressurePolicy.DropOldest"/>
     /// faults with this exception instead of being reported as canceled, so a drop can be told apart
-    /// from the caller's own cancellation.
+    /// from the caller's own cancellation. Work shed under low-memory pressure faults with it too
+    /// (<see cref="MainThreadDispatchRejectionReason.LowMemory"/>), as do queued texture decodes shed by
+    /// <see cref="TextureDecodeScheduler"/>.
     /// </remarks>
     public sealed class MainThreadDispatchRejectedException : InvalidOperationException
     {

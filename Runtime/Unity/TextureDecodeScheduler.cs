@@ -95,6 +95,11 @@ namespace TurboHTTP.Unity
         private long _dropped;
         private long _rejected;
 
+        // Set while this thread runs PumpWorkers: a decode that finishes synchronously inside the
+        // loop leaves its freed slot to that loop instead of pumping again one stack level deeper (#1001).
+        [ThreadStatic]
+        private static TextureDecodeScheduler t_pumping;
+
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetStaticState()
         {
@@ -145,8 +150,9 @@ namespace TurboHTTP.Unity
             lock (_gate)
             {
                 _options = clone;
-                PumpWorkers_NoLock();
             }
+
+            PumpWorkers();
         }
 
         internal Task<ScheduledTextureDecodeResult> ScheduleAsync(
@@ -185,10 +191,9 @@ namespace TurboHTTP.Unity
                     cancellationToken,
                     Stopwatch.GetTimestamp()));
                 _scheduled++;
-
-                PumpWorkers_NoLock();
             }
 
+            PumpWorkers();
             return tcs.Task;
         }
 
@@ -211,15 +216,43 @@ namespace TurboHTTP.Unity
             return DecoderRegistry.WarmupImageDecodersAsync(cancellationToken);
         }
 
-        private void PumpWorkers_NoLock()
+        /// <summary>
+        /// Starts queued decodes up to the concurrency limit. Called without <see cref="_gate"/>: each
+        /// item is taken (and its worker slot counted) under the lock, and its decode delegate starts
+        /// only after the lock is released, so no decoder, dispatcher or Unity code runs under it (#1001).
+        /// </summary>
+        private void PumpWorkers()
         {
-            while (_activeWorkers < _options.MaxConcurrentDecodes && _pending.Count > 0)
+            if (ReferenceEquals(t_pumping, this))
+                return;
+
+            t_pumping = this;
+            try
             {
-                var item = _pending.Dequeue();
-                _activeWorkers++;
-                _ = RunDecodeAsync(item);
+                while (true)
+                {
+                    PendingDecode item;
+                    lock (_gate)
+                    {
+                        if (_activeWorkers >= _options.MaxConcurrentDecodes || _pending.Count == 0)
+                            return;
+
+                        item = _pending.Dequeue();
+                        _activeWorkers++;
+                    }
+
+                    // Owned by its own finally, which releases the worker slot on every path.
+                    _ = RunDecodeAsync(item);
+                }
+            }
+            finally
+            {
+                t_pumping = null;
             }
         }
+
+        /// <summary>Whether the calling thread holds the scheduler lock. Internal for tests (#1001).</summary>
+        internal bool IsGateHeldByCurrentThread => Monitor.IsEntered(_gate);
 
         private async Task RunDecodeAsync(PendingDecode item)
         {
@@ -262,12 +295,19 @@ namespace TurboHTTP.Unity
                 {
                     _completed++;
                     _activeWorkers = Math.Max(0, _activeWorkers - 1);
-                    PumpWorkers_NoLock();
                 }
+
+                PumpWorkers();
             }
         }
 
-        private void OnLowMemory()
+        /// <summary>
+        /// The <c>Application.lowMemory</c> handler: sheds half of the queued (not yet started) decodes.
+        /// They fault with <see cref="MainThreadDispatchRejectedException"/>
+        /// (<see cref="MainThreadDispatchRejectionReason.LowMemory"/>), not a cancellation, so a shed is
+        /// distinguishable from the caller's own cancellation (#972). Internal for tests.
+        /// </summary>
+        internal void OnLowMemory()
         {
             List<PendingDecode> dropped = null;
 
@@ -285,11 +325,13 @@ namespace TurboHTTP.Unity
                 }
             }
 
+            var shed = new MainThreadDispatchRejectedException(
+                MainThreadDispatchRejectionReason.LowMemory,
+                "Texture decode queue item dropped due to low-memory pressure.");
             for (var i = 0; i < dropped.Count; i++)
             {
                 dropped[i].Registration.Dispose();
-                dropped[i].Task.TrySetException(new OperationCanceledException(
-                    "Texture decode queue item dropped due to low-memory pressure."));
+                dropped[i].Task.TrySetException(shed);
             }
 
             Debug.LogWarning(
