@@ -72,6 +72,154 @@ namespace TurboHTTP.Core.Internal
         }
 
         /// <summary>
+        /// Longest chunk-size line, CRLF excluded, that <see cref="TryParseChunkSizeLine(ReadOnlySpan{char}, out long)"/>
+        /// accepts: the cap the HTTP/1.1 body readers apply to the byte form.
+        /// </summary>
+        internal const int MaxChunkSizeLineLength = 256;
+
+        /// <summary>
+        /// Parses one chunk-size line without its CRLF (RFC 9112 Section 7.1, 7.1.1):
+        /// <c>chunk-size [ chunk-ext ]</c> with <c>chunk-size = 1*HEXDIG</c> and
+        /// <c>chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )</c>, where a
+        /// name is a token and a value a token or quoted-string. Anything else fails: leading or
+        /// trailing whitespace, whitespace without a following ';', any CR, LF or other control
+        /// character outside a quoted-string's HTAB, a malformed extension, or a size that overflows
+        /// <see cref="long"/>. Extensions are checked, then ignored. Allocation-free.
+        /// </summary>
+        internal static bool TryParseChunkSizeLine(ReadOnlySpan<byte> line, out long chunkSize)
+        {
+            chunkSize = 0;
+            int i = 0;
+            long size = 0;
+            while (i < line.Length)
+            {
+                int digit = HexValue(line[i]);
+                if (digit < 0)
+                    break;
+
+                if (size > ((long.MaxValue - digit) / 16))
+                    return false;
+
+                size = (size * 16) + digit;
+                i++;
+            }
+
+            if (i == 0)
+                return false;
+
+            while (i < line.Length)
+            {
+                i = SkipOws(line, i);
+                if (i >= line.Length || line[i] != (byte)';')
+                    return false;
+
+                i = SkipOws(line, i + 1);
+                int nameStart = i;
+                while (i < line.Length && IsTokenChar((char)line[i]))
+                    i++;
+                if (i == nameStart)
+                    return false;
+
+                int afterName = SkipOws(line, i);
+                if (afterName >= line.Length || line[afterName] != (byte)'=')
+                    continue;
+
+                i = SkipOws(line, afterName + 1);
+                if (i < line.Length && line[i] == (byte)'"')
+                {
+                    i = SkipQuotedString(line, i);
+                    if (i < 0)
+                        return false;
+                }
+                else
+                {
+                    int valueStart = i;
+                    while (i < line.Length && IsTokenChar((char)line[i]))
+                        i++;
+                    if (i == valueStart)
+                        return false;
+                }
+            }
+
+            chunkSize = size;
+            return true;
+        }
+
+        /// <summary>
+        /// The <see cref="TryParseChunkSizeLine(ReadOnlySpan{byte}, out long)"/> rule for a line already
+        /// decoded to text (the proxy CONNECT reply reader). A character above U+00FF, or a line longer
+        /// than <see cref="MaxChunkSizeLineLength"/>, fails.
+        /// </summary>
+        internal static bool TryParseChunkSizeLine(ReadOnlySpan<char> line, out long chunkSize)
+        {
+            chunkSize = 0;
+            if (line.Length > MaxChunkSizeLineLength)
+                return false;
+
+            Span<byte> bytes = stackalloc byte[MaxChunkSizeLineLength];
+            for (int i = 0; i < line.Length; i++)
+            {
+                char c = line[i];
+                if (c > 0xFF)
+                    return false;
+                bytes[i] = (byte)c;
+            }
+
+            return TryParseChunkSizeLine((ReadOnlySpan<byte>)bytes.Slice(0, line.Length), out chunkSize);
+        }
+
+        private static int HexValue(byte b)
+        {
+            if (b >= (byte)'0' && b <= (byte)'9')
+                return b - '0';
+            if (b >= (byte)'a' && b <= (byte)'f')
+                return b - 'a' + 10;
+            if (b >= (byte)'A' && b <= (byte)'F')
+                return b - 'A' + 10;
+            return -1;
+        }
+
+        private static int SkipOws(ReadOnlySpan<byte> line, int i)
+        {
+            while (i < line.Length && (line[i] == (byte)' ' || line[i] == (byte)'\t'))
+                i++;
+            return i;
+        }
+
+        /// <summary>
+        /// Skips the quoted-string (RFC 9110 Section 5.6.4) that opens at <paramref name="i"/> and
+        /// returns the index after its closing DQUOTE, or -1 when it is malformed or unterminated.
+        /// </summary>
+        private static int SkipQuotedString(ReadOnlySpan<byte> line, int i)
+        {
+            i++;
+            while (i < line.Length)
+            {
+                byte b = line[i];
+                if (b == (byte)'"')
+                    return i + 1;
+
+                if (b == (byte)'\\')
+                {
+                    // quoted-pair = "\" ( HTAB / SP / VCHAR / obs-text )
+                    if (i + 1 >= line.Length || !IsQuotedPairOctet(line[i + 1]))
+                        return -1;
+                    i += 2;
+                    continue;
+                }
+
+                // qdtext = HTAB / SP / %x21 / %x23-5B / %x5D-7E / obs-text
+                if (!IsQuotedPairOctet(b))
+                    return -1;
+                i++;
+            }
+
+            return -1;
+        }
+
+        private static bool IsQuotedPairOctet(byte b) => b == (byte)'\t' || (b >= 0x20 && b != 0x7F);
+
+        /// <summary>
         /// Returns the index of the first character a field value may not contain (a control
         /// character other than HTAB, DEL, or anything above U+00FF), or -1 when every character
         /// is allowed.

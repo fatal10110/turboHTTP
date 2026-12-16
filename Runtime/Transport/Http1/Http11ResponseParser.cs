@@ -156,7 +156,23 @@ namespace TurboHTTP.Transport.Http1
     {
         internal const int MaxHeaderLineLength = 8192;
         internal const int MaxTotalTrailerBytes = 32 * 1024;
+        /// <summary>
+        /// Byte budget of one response head: the status line and every field line, each charged its
+        /// length plus a CRLF whatever terminator it used (#647). The budget is per head: each 1xx
+        /// interim head gets a fresh one. At most <see cref="Max1xxResponses"/> interim heads are read,
+        /// so the heads of one response total at most (Max1xxResponses + 1) times this, and only one
+        /// head's fields are held at a time.
+        /// </summary>
         private const int MaxTotalHeaderBytes = 102400; // 100KB
+
+        /// <summary>
+        /// Most field lines one response head may carry (#647), with the per-head scope of
+        /// <see cref="MaxTotalHeaderBytes"/>. Bounds the parsed field list, not only its bytes:
+        /// minimal "a:" lines would otherwise fit tens of thousands of fields in the byte budget.
+        /// </summary>
+        internal const int MaxHeaderFieldCount = 512;
+
+        private const string InvalidChunkSizeMessage = "Invalid chunk size";
         private const int MaxResponseBodySize = 100 * 1024 * 1024; // 100MB, buffered parse paths only
         internal const int Max1xxResponses = 10;
         private const string Http10Version = "HTTP/1.0";
@@ -281,7 +297,9 @@ namespace TurboHTTP.Transport.Http1
                 ParseStatusLine(statusLine, out var httpVersion, out var statusCode);
 
                 scratch.RawHeaders.Clear();
-                int totalHeaderBytes = 0;
+                // #647: the status line and every field line are charged their bytes plus CRLF, and
+                // a line past either cap fails before it is parsed or stored.
+                int totalHeaderBytes = statusLine.Length + 2;
                 while (true)
                 {
                     var line = await reader.ReadLineAsync(ct, MaxHeaderLineLength).ConfigureAwait(false);
@@ -294,9 +312,12 @@ namespace TurboHTTP.Transport.Http1
                     if (line.Length == 0)
                         break;
 
-                    totalHeaderBytes += line.Length;
+                    totalHeaderBytes += line.Length + 2;
                     if (totalHeaderBytes > MaxTotalHeaderBytes)
                         throw Http11ResponseException.Malformed("Response headers exceed maximum size");
+
+                    if (scratch.RawHeaders.Count >= MaxHeaderFieldCount)
+                        throw Http11ResponseException.Malformed("Response header field count exceeds maximum");
 
                     ParseResponseHeaderLine(line, out var name, out var value);
                     scratch.RawHeaders.Add((name, value));
@@ -717,74 +738,18 @@ namespace TurboHTTP.Transport.Http1
             }
         }
 
+        /// <summary>
+        /// Parses a chunk-size line whose CRLF the caller has already checked and removed (the proxy
+        /// CONNECT reply reader). Same rule as the body readers: RFC 9112 Section 7.1
+        /// <c>chunk-size [ chunk-ext ]</c> and nothing else (<see cref="HttpFieldSyntax.TryParseChunkSizeLine(ReadOnlySpan{char}, out long)"/>, #661).
+        /// The message never echoes the line (#650).
+        /// </summary>
         internal static long ParseChunkSizeLine(string sizeLine)
         {
-            // Strip chunk extensions (RFC 9112 Section 7.1.1): "1A; ext=value"
-            var sizeSpan = sizeLine.AsSpan();
-            int semiIndex = sizeSpan.IndexOf(';');
-            if (semiIndex >= 0)
-                sizeSpan = sizeSpan.Slice(0, semiIndex);
-
-            int spaceIndex = sizeSpan.IndexOf(' ');
-            if (spaceIndex >= 0)
-                sizeSpan = sizeSpan.Slice(0, spaceIndex);
-
-            sizeSpan = HttpFieldSyntax.TrimOws(sizeSpan);
-            return ParseChunkSizeToken(sizeSpan);
-        }
-
-        private static long ParseChunkSizeToken(ReadOnlySpan<char> sizeSpan)
-        {
-            if (sizeSpan.IsEmpty)
-                throw Http11ResponseException.Malformed("Invalid chunk size: empty");
-
-            long chunkSize = 0;
-            for (int i = 0; i < sizeSpan.Length; i++)
-            {
-                int value = HexValue(sizeSpan[i]);
-                if (value < 0)
-                    throw Http11ResponseException.Malformed($"Invalid chunk size: {sizeSpan.ToString()}");
-
-                if (chunkSize > ((long.MaxValue - value) / 16))
-                    throw Http11ResponseException.Malformed($"Invalid chunk size: {sizeSpan.ToString()}");
-
-                chunkSize = (chunkSize * 16) + value;
-            }
+            if (sizeLine == null || !HttpFieldSyntax.TryParseChunkSizeLine(sizeLine.AsSpan(), out var chunkSize))
+                throw Http11ResponseException.Malformed(InvalidChunkSizeMessage);
 
             return chunkSize;
-        }
-
-        private static long ParseChunkSizeToken(ReadOnlySpan<byte> sizeSpan)
-        {
-            if (sizeSpan.IsEmpty)
-                throw Http11ResponseException.Malformed("Invalid chunk size: empty");
-
-            long chunkSize = 0;
-            for (int i = 0; i < sizeSpan.Length; i++)
-            {
-                int value = HexValue((char)sizeSpan[i]);
-                if (value < 0)
-                    throw Http11ResponseException.Malformed($"Invalid chunk size: {EncodingHelper.Latin1.GetString(sizeSpan)}");
-
-                if (chunkSize > ((long.MaxValue - value) / 16))
-                    throw Http11ResponseException.Malformed($"Invalid chunk size: {EncodingHelper.Latin1.GetString(sizeSpan)}");
-
-                chunkSize = (chunkSize * 16) + value;
-            }
-
-            return chunkSize;
-        }
-
-        private static int HexValue(char c)
-        {
-            if (c >= '0' && c <= '9')
-                return c - '0';
-            if (c >= 'A' && c <= 'F')
-                return c - 'A' + 10;
-            if (c >= 'a' && c <= 'f')
-                return c - 'a' + 10;
-
-            return -1;
         }
 
         /// <returns>
@@ -804,7 +769,7 @@ namespace TurboHTTP.Transport.Http1
             {
                 while (true)
                 {
-                    var chunkSize = await reader.ReadChunkSizeAsync(ct, maxLength: 256).ConfigureAwait(false);
+                    var chunkSize = await reader.ReadChunkSizeAsync(ct, maxLength: HttpFieldSyntax.MaxChunkSizeLineLength).ConfigureAwait(false);
 
                     if (chunkSize == 0)
                         break;
@@ -860,6 +825,7 @@ namespace TurboHTTP.Transport.Http1
         {
             HttpHeaders trailers = null;
             int totalTrailerBytes = 0;
+            int trailerLineCount = 0;
             while (true)
             {
                 var line = await reader.ReadLineAsync(ct, MaxHeaderLineLength).ConfigureAwait(false);
@@ -872,9 +838,12 @@ namespace TurboHTTP.Transport.Http1
                 if (line.Length == 0)
                     break;
 
-                totalTrailerBytes += line.Length;
+                // Same accounting as the header section (#647): bytes plus CRLF, and a line count.
+                totalTrailerBytes += line.Length + 2;
                 if (totalTrailerBytes > MaxTotalTrailerBytes)
                     throw Http11ResponseException.Malformed("Response trailers exceed maximum size");
+                if (++trailerLineCount > MaxHeaderFieldCount)
+                    throw Http11ResponseException.Malformed("Response trailer field count exceeds maximum");
 
                 trailers ??= new HttpHeaders();
                 // ResponseFieldValidator: a malformed line throws as in the header section; a
@@ -1218,10 +1187,9 @@ namespace TurboHTTP.Transport.Http1
                         int read = await FillBufferAsync(ct).ConfigureAwait(false);
                         if (read == 0)
                         {
-                            if (accumulatorCount == 0)
-                                throw Http11ResponseException.Malformed("Invalid chunk size: empty");
-
-                            return ParseChunkSizeFromBuffer(accumulator, 0, accumulatorCount, maxLength);
+                            // RFC 9112 Section 8: a chunked body that ends before a chunk-size
+                            // line's CRLF is incomplete; the partial line is never parsed (#661).
+                            throw new IOException("Unexpected end of stream in a chunk-size line");
                         }
                     }
                 }
@@ -1561,51 +1529,25 @@ namespace TurboHTTP.Transport.Http1
                 return EncodingHelper.Latin1.GetString(source, offset, payloadLength);
             }
 
+            /// <summary>
+            /// Parses the chunk-size line in <paramref name="source"/>, whose last byte is its LF.
+            /// RFC 9112 Section 7.1 requires CRLF: the bare-LF tolerance of Section 2.2 covers the
+            /// start-line and fields only, so a bare LF fails, and a CR anywhere but before the LF
+            /// fails the grammar (#661). Messages never echo the line (#650).
+            /// </summary>
             private static long ParseChunkSizeFromBuffer(byte[] source, int offset, int length, int maxLength)
             {
-                int end = offset + length;
-                if (source[end - 1] == (byte)'\n')
-                    end--;
-                if (end > offset && source[end - 1] == (byte)'\r')
-                    end--;
+                if (length < 2 || source[offset + length - 2] != (byte)'\r')
+                    throw Http11ResponseException.Malformed("Chunk-size line is not terminated by CRLF");
 
-                int payloadLength = end - offset;
+                int payloadLength = length - 2;
                 if (payloadLength > maxLength)
                     throw Http11ResponseException.Malformed("HTTP header line exceeds maximum length");
 
-                var payload = new ReadOnlySpan<byte>(source, offset, payloadLength);
-                int semiIndex = payload.IndexOf((byte)';');
-                if (semiIndex >= 0)
-                    payload = payload.Slice(0, semiIndex);
+                if (!HttpFieldSyntax.TryParseChunkSizeLine(new ReadOnlySpan<byte>(source, offset, payloadLength), out var chunkSize))
+                    throw Http11ResponseException.Malformed(InvalidChunkSizeMessage);
 
-                int start = 0;
-                while (start < payload.Length && IsAsciiWhitespace(payload[start]))
-                    start++;
-
-                int tokenEnd = start;
-                while (tokenEnd < payload.Length &&
-                    payload[tokenEnd] != (byte)' ' &&
-                    payload[tokenEnd] != (byte)'\t')
-                {
-                    tokenEnd++;
-                }
-
-                int endOfToken = tokenEnd - 1;
-                while (endOfToken >= start && IsAsciiWhitespace(payload[endOfToken]))
-                    endOfToken--;
-
-                if (endOfToken < start)
-                    return ParseChunkSizeToken(ReadOnlySpan<byte>.Empty);
-
-                return ParseChunkSizeToken(payload.Slice(start, endOfToken - start + 1));
-            }
-
-            private static bool IsAsciiWhitespace(byte value)
-            {
-                return value == (byte)' ' ||
-                    value == (byte)'\t' ||
-                    value == (byte)'\r' ||
-                    value == (byte)'\n';
+                return chunkSize;
             }
 
             private static void EnsureCapacity(ref byte[] buffer, int required, int bytesToCopy)

@@ -3,6 +3,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
+using TurboHTTP.Core.Internal;
 using TurboHTTP.Transport.Internal;
 
 namespace TurboHTTP.Transport.Http1
@@ -21,7 +22,7 @@ namespace TurboHTTP.Transport.Http1
     /// </remarks>
     internal sealed class Http11BodyDecoder : IDisposable
     {
-        private const int MaxChunkLineLength = 256;
+        private const int MaxChunkLineLength = HttpFieldSyntax.MaxChunkSizeLineLength;
 
         private readonly Http11ResponseParser.BufferedStreamReader _reader;
         private readonly Http11ResponseBodyKind _bodyKind;
@@ -202,6 +203,7 @@ namespace TurboHTTP.Transport.Http1
         {
             HttpHeaders trailers = null;
             int totalTrailerBytes = 0;
+            int trailerLineCount = 0;
             while (true)
             {
                 var line = await AwaitReaderOperationAsync(
@@ -218,9 +220,12 @@ namespace TurboHTTP.Transport.Http1
                 if (line.Length == 0)
                     break;
 
-                totalTrailerBytes += line.Length;
+                // Same accounting as the header section (#647): bytes plus CRLF, and a line count.
+                totalTrailerBytes += line.Length + 2;
                 if (totalTrailerBytes > Http11ResponseParser.MaxTotalTrailerBytes)
                     throw Http11ResponseException.Malformed("Response trailers exceed maximum size");
+                if (++trailerLineCount > Http11ResponseParser.MaxHeaderFieldCount)
+                    throw Http11ResponseException.Malformed("Response trailer field count exceeds maximum");
 
                 trailers ??= new HttpHeaders();
                 // Same rule as the buffered parser (ResponseFieldValidator): a malformed line throws,

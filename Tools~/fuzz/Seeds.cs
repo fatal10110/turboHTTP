@@ -62,6 +62,12 @@ namespace TurboHTTP.Tools.Fuzz
             Add("bare-lf", 16, "5\n12345\n0\n\n");
             Add("leading-zeros", 2, "000005\r\nhello\r\n0\r\n\r\n");
             Add("quoted-extension", 9, "3;a=\"x;y\"\r\nabc\r\n0;last\r\n\r\n");
+            // Rejected shapes (RFC 9112 Section 7.1, #661): the size line must be 1*HEXDIG [chunk-ext] CRLF.
+            Add("reject-bare-lf-size", 5, "5\nhello\r\n0\r\n\r\n");
+            Add("reject-bare-cr", 8, "5\r;x\r\nhello\r\n0\r\n\r\n");
+            Add("reject-leading-space", 3, " 5\r\nhello\r\n0\r\n\r\n");
+            Add("reject-digits-after-bws", 1, "5 6\r\nhello\r\n0\r\n\r\n");
+            Add("reject-trailing-garbage", 11, "5 \0junk\r\nhello\r\n0\r\n\r\n");
             return seeds;
         }
 

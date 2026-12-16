@@ -21,6 +21,13 @@ namespace TurboHTTP.Auth
         private readonly Func<DateTime> _utcNow;
         private readonly TimeSpan _defaultRefreshSkew;
 
+        // Leeway for the ID token's exp claim against the device clock (OpenID Connect Core 1.0
+        // section 2: "some small leeway, usually no more than a few minutes").
+        private const double IdTokenExpiryLeewaySeconds = 120;
+        private const string OidcWellKnownSuffix = "/.well-known/openid-configuration";
+        private const string WellKnownPrefix = "/.well-known/";
+        private static readonly char[] QueryOrFragmentStart = { '?', '#' };
+
         // One in-flight refresh per token-store key (#744). _refreshLock owns _refreshFlights: the
         // caller that finds no entry adds one and starts RunRefreshFlightAsync, which removes the entry
         // before it completes the shared task, so a key holds state only while its refresh runs (#743).
@@ -99,7 +106,8 @@ namespace TurboHTTP.Auth
         }
 
         /// <summary>Applies OIDC discovery to <paramref name="config"/>. Without <c>UseOidcDiscovery</c> it returns <paramref name="config"/> itself; otherwise it returns a validated copy whose endpoints come from <see cref="DiscoverAsync"/> where the provider named them. The input is not changed. Thread-safe.</summary>
-        /// <exception cref="InvalidOperationException">The discovered issuer does not match the discovery endpoint.</exception>
+        /// <remarks>The returned copy's <see cref="OAuthConfig.Issuer"/> is the discovered issuer, which <see cref="ExchangeCodeAsync"/> then requires in the ID token's <c>iss</c> claim.</remarks>
+        /// <exception cref="InvalidOperationException">The discovery document fails validation (see <see cref="DiscoverAsync"/>), or <see cref="OAuthConfig.Issuer"/> is set and differs from the discovered issuer.</exception>
         /// <exception cref="ArgumentNullException"><paramref name="config"/> is null.</exception>
         /// <exception cref="ObjectDisposedException">The client is disposed.</exception>
         public async Task<OAuthConfig> ResolveEndpointsAsync(
@@ -112,10 +120,17 @@ namespace TurboHTTP.Auth
             if (!config.UseOidcDiscovery)
                 return config;
 
+            // DiscoverAsync has already required the issuer and compared it with the discovery URL.
             var metadata = await DiscoverAsync(discoveryEndpoint, ct).ConfigureAwait(false);
-            ValidateDiscoveredIssuer(discoveryEndpoint, metadata.Issuer);
+            if (!string.IsNullOrEmpty(config.Issuer) &&
+                !string.Equals(config.Issuer, metadata.IssuerIdentifier, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    "OIDC discovery issuer does not match the configured issuer.");
+            }
 
             var resolved = CloneConfig(config);
+            resolved.Issuer = metadata.IssuerIdentifier;
             if (metadata.AuthorizationEndpoint != null)
                 resolved.AuthorizationEndpoint = metadata.AuthorizationEndpoint;
             if (metadata.TokenEndpoint != null)
@@ -125,7 +140,9 @@ namespace TurboHTTP.Auth
             return resolved;
         }
 
-        /// <summary> Exchanges an authorization code for an OAuth token. </summary>
+        /// <summary>Exchanges an authorization code for an OAuth token. The token request does not follow redirects. When the response carries an ID token, its <c>iss</c> (against <see cref="OAuthConfig.Issuer"/> when set), <c>aud</c>/<c>azp</c> (the client id), <c>exp</c> and <c>nonce</c> (against <see cref="OAuthCodeExchangeRequest.Nonce"/> when set) claims are validated (OpenID Connect Core 1.0 section 3.1.3.7); the signature is not.</summary>
+        /// <exception cref="UHttpException">The request failed, or the token endpoint answered with a non-2xx status, a redirect included.</exception>
+        /// <exception cref="InvalidOperationException">The token response is invalid, an ID token required by the <c>openid</c> scope is missing, or the ID token fails claim validation.</exception>
         public async Task<OAuthToken> ExchangeCodeAsync(
             OAuthCodeExchangeRequest request,
             CancellationToken ct)
@@ -155,6 +172,7 @@ namespace TurboHTTP.Auth
 
             var token = ParseTokenResponse(response.GetBodyAsString());
             ValidateOidcTokenPresence(request.Config, token);
+            ValidateIdTokenClaims(request, token);
             return token;
         }
 
@@ -236,9 +254,10 @@ namespace TurboHTTP.Auth
                 .ConfigureAwait(false);
         }
 
-        /// <summary>Fetches the provider metadata document (OpenID Connect Discovery; RFC 8414) from <paramref name="discoveryEndpoint"/>, which must be <c>https://</c> or a localhost URI. The request carries no authorization. Missing fields are <c>null</c>. Thread-safe.</summary>
-        /// <exception cref="ArgumentException">The endpoint is not https and not localhost.</exception>
-        /// <exception cref="UHttpException">The request failed.</exception>
+        /// <summary>Fetches the provider metadata document (OpenID Connect Discovery; RFC 8414) from <paramref name="discoveryEndpoint"/>, which must be <c>https://</c> or a localhost URI and a well-known URL: <c>{issuer}/.well-known/openid-configuration</c> (OpenID Connect Discovery 1.0 section 4.1) or <c>https://host/.well-known/{suffix}{issuer path}</c> (RFC 8414 section 3.1); a query is allowed and ignored for the issuer. The request carries no authorization and does not follow redirects. The document's <c>issuer</c> must be present, absolute, <c>https</c> (loopback <c>http</c> only for a loopback endpoint) and identical, as a string, to the issuer the URL was built from (that issuer with or without its terminating <c>/</c>, which the URL construction removes) (OpenID Connect Discovery 1.0 section 4.3, RFC 8414 section 3.3). Missing endpoint fields are <c>null</c>. Thread-safe.</summary>
+        /// <exception cref="ArgumentException">The endpoint is not https and not localhost, contains user information, or is not a well-known discovery URL.</exception>
+        /// <exception cref="UHttpException">The request failed, or the server answered with a non-2xx status, a redirect included.</exception>
+        /// <exception cref="InvalidOperationException">The document's <c>issuer</c> is missing, is not an absolute https URL, or is not identical to the expected issuer.</exception>
         /// <exception cref="ObjectDisposedException">The client is disposed.</exception>
         public async Task<OpenIdProviderMetadata> DiscoverAsync(Uri discoveryEndpoint, CancellationToken ct)
         {
@@ -250,18 +269,39 @@ namespace TurboHTTP.Auth
                 throw new ArgumentException("OIDC discovery endpoint must use HTTPS.", nameof(discoveryEndpoint));
             }
 
+            // An issuer carries no credentials, and the URL would otherwise reach exception text.
+            if (!string.IsNullOrEmpty(discoveryEndpoint.UserInfo))
+            {
+                throw new ArgumentException(
+                    "OIDC discovery endpoint must not contain user information.", nameof(discoveryEndpoint));
+            }
+
+            var expectedIssuer = BuildExpectedIssuer(discoveryEndpoint);
+            if (expectedIssuer == null)
+            {
+                throw new ArgumentException(
+                    "OIDC discovery endpoint must be a well-known URL ('{issuer}/.well-known/openid-configuration' " +
+                    "or 'https://host/.well-known/{suffix}{issuer path}') so the issuer can be validated.",
+                    nameof(discoveryEndpoint));
+            }
+
+            // No redirects (#752): RFC 8414 section 3.3 binds the issuer to the URL the metadata came from.
             using var response = await _client.Get(discoveryEndpoint.OriginalString)
                 .WithMetadata(AuthInterceptor.SkipAuthMetadataKey, true)
+                .WithMetadata(RequestMetadataKeys.FollowRedirects, false)
                 .SendBufferedAsync(ct)
                 .ConfigureAwait(false);
+            ThrowIfRedirect(response, "OIDC discovery endpoint");
             response.EnsureSuccessStatusCode();
 
             var data = DeserializeToDictionary(response.GetBodyAsString());
+            var issuer = ValidateDiscoveredIssuer(discoveryEndpoint, expectedIssuer, data);
             var metadata = new OpenIdProviderMetadata
             {
                 AuthorizationEndpoint = CreateUriIfPresent(data, "authorization_endpoint"),
                 TokenEndpoint = CreateUriIfPresent(data, "token_endpoint"),
-                Issuer = CreateUriIfPresent(data, "issuer")
+                Issuer = issuer,
+                IssuerIdentifier = issuer.OriginalString
             };
 
             return metadata;
@@ -532,8 +572,21 @@ namespace TurboHTTP.Auth
                 // Never attach (or fetch) the access token on token-endpoint requests: an OAuth
                 // AuthInterceptor on _client would re-enter the refresh gate held by the caller.
                 .WithMetadata(AuthInterceptor.SkipAuthMetadataKey, true)
+                // A 307/308 would replay the code or refresh token to the Location (#752); the
+                // grant is only ever sent to the configured token endpoint (RFC 6749 section 10.4).
+                .WithMetadata(RequestMetadataKeys.FollowRedirects, false)
                 .SendBufferedAsync(ct)
                 .ConfigureAwait(false);
+            try
+            {
+                ThrowIfRedirect(response, "token endpoint");
+            }
+            catch
+            {
+                response.Dispose();
+                throw;
+            }
+
             return response;
         }
 
@@ -662,7 +715,8 @@ namespace TurboHTTP.Auth
                 UsePkce = source.UsePkce,
                 UseOidcDiscovery = source.UseOidcDiscovery,
                 AllowInsecureEndpointsForDevelopment = source.AllowInsecureEndpointsForDevelopment,
-                AllowEmptyScopes = source.AllowEmptyScopes
+                AllowEmptyScopes = source.AllowEmptyScopes,
+                Issuer = source.Issuer
             };
         }
 
@@ -712,65 +766,193 @@ namespace TurboHTTP.Auth
                 throw new InvalidOperationException("id_token is required for openid scope.");
         }
 
-        private static void ValidateDiscoveredIssuer(Uri discoveryEndpoint, Uri issuer)
+        private static void ThrowIfRedirect(UHttpResponse response, string endpointName)
         {
-            if (issuer == null)
+            var status = (int)response.StatusCode;
+            if (status < 300 || status >= 400)
                 return;
 
-            var expected = BuildExpectedIssuerFromDiscoveryEndpoint(discoveryEndpoint);
-            if (expected == null)
-                return;
-
-            if (!AreEquivalentIssuers(expected, issuer))
-            {
-                throw new InvalidOperationException(
-                    $"OIDC discovery issuer mismatch. Expected '{expected}', got '{issuer}'.");
-            }
+            throw new UHttpException(new UHttpError(
+                UHttpErrorType.HttpError,
+                $"The {endpointName} answered with redirect status {status}; OAuth token and discovery " +
+                "requests do not follow redirects.",
+                statusCode: response.StatusCode));
         }
 
-        private static Uri BuildExpectedIssuerFromDiscoveryEndpoint(Uri discoveryEndpoint)
+        // The issuer the discovery URL was built from, without its terminating "/" (OpenID Connect
+        // Discovery 1.0 section 4.1 appends the suffix; RFC 8414 section 3.1 inserts it after the
+        // host). Built from the original string: no URI normalization (#755). Null when the URL is
+        // not a well-known URL.
+        private static string BuildExpectedIssuer(Uri discoveryEndpoint)
         {
             if (discoveryEndpoint == null || !discoveryEndpoint.IsAbsoluteUri)
                 return null;
 
-            const string marker = "/.well-known/openid-configuration";
-            var path = discoveryEndpoint.AbsolutePath ?? string.Empty;
-            var markerIndex = path.IndexOf(marker, StringComparison.Ordinal);
-            var issuerPath = markerIndex >= 0
-                ? path.Substring(0, markerIndex)
-                : path;
+            var url = discoveryEndpoint.OriginalString.Trim();
+            var queryOrFragment = url.IndexOfAny(QueryOrFragmentStart);
+            if (queryOrFragment >= 0)
+                url = url.Substring(0, queryOrFragment);
 
-            var builder = new UriBuilder(discoveryEndpoint.Scheme, discoveryEndpoint.Host, discoveryEndpoint.Port)
-            {
-                Path = issuerPath
-            };
+            var schemeEnd = url.IndexOf("://", StringComparison.Ordinal);
+            if (schemeEnd <= 0)
+                return null;
 
-            var expectedIssuer = builder.Uri.GetLeftPart(UriPartial.Path).TrimEnd('/');
-            if (string.IsNullOrEmpty(expectedIssuer))
-                expectedIssuer = builder.Uri.GetLeftPart(UriPartial.Authority);
-            return new Uri(expectedIssuer);
+            var pathStart = url.IndexOf('/', schemeEnd + 3);
+            var authority = pathStart < 0 ? url : url.Substring(0, pathStart);
+            var path = pathStart < 0 ? string.Empty : url.Substring(pathStart);
+
+            if (path.EndsWith(OidcWellKnownSuffix, StringComparison.Ordinal))
+                return authority + path.Substring(0, path.Length - OidcWellKnownSuffix.Length);
+
+            if (!path.StartsWith(WellKnownPrefix, StringComparison.Ordinal))
+                return null;
+
+            var afterPrefix = path.Substring(WellKnownPrefix.Length);
+            var suffixEnd = afterPrefix.IndexOf('/');
+            var suffix = suffixEnd < 0 ? afterPrefix : afterPrefix.Substring(0, suffixEnd);
+            if (suffix.Length == 0)
+                return null;
+
+            return authority + (suffixEnd < 0 ? string.Empty : afterPrefix.Substring(suffixEnd));
         }
 
-        private static bool AreEquivalentIssuers(Uri expected, Uri actual)
+        // OpenID Connect Discovery 1.0 sections 3 and 4.3, RFC 8414 section 3.3: the issuer is
+        // required, is an https URL, and is identical to the issuer the discovery URL was built from.
+        // The construction removes a terminating "/", so that issuer is expected with or without it;
+        // anything else (case, default port, percent-encoding, a query) is a mismatch.
+        private static Uri ValidateDiscoveredIssuer(
+            Uri discoveryEndpoint,
+            string expectedIssuer,
+            IReadOnlyDictionary<string, object> data)
         {
-            if (expected == null || actual == null)
+            if (!data.TryGetValue("issuer", out var value) || !(value is string issuer) || issuer.Length == 0)
+                throw new InvalidOperationException("OIDC discovery document has no issuer.");
+
+            if (!Uri.TryCreate(issuer, UriKind.Absolute, out var issuerUri))
+                throw new InvalidOperationException("OIDC discovery issuer is not an absolute URL.");
+
+            var isHttps = string.Equals(issuerUri.Scheme, "https", StringComparison.Ordinal);
+            var isLoopbackHttp = string.Equals(issuerUri.Scheme, "http", StringComparison.Ordinal) &&
+                                 OAuthConfig.IsLocalhostUri(issuerUri) &&
+                                 OAuthConfig.IsLocalhostUri(discoveryEndpoint);
+            if (!isHttps && !isLoopbackHttp)
+                throw new InvalidOperationException("OIDC discovery issuer must be an https URL.");
+
+            if (!string.Equals(issuer, expectedIssuer, StringComparison.Ordinal) &&
+                !string.Equals(issuer, expectedIssuer + "/", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    "OIDC discovery issuer mismatch: the document's issuer is not identical to the issuer of the discovery URL.");
+            }
+
+            return issuerUri;
+        }
+
+        // OpenID Connect Core 1.0 section 3.1.3.7 checks that need no key (#754). The signature is
+        // not verified: the token came straight from the token endpoint over TLS (same section).
+        private void ValidateIdTokenClaims(OAuthCodeExchangeRequest request, OAuthToken token)
+        {
+            if (string.IsNullOrEmpty(token.IdToken))
+                return;
+
+            var claims = DecodeJwtPayload(token.IdToken);
+            var clientId = request.Config.ClientId;
+
+            if (!claims.TryGetValue("iss", out var issValue) || !(issValue is string iss) || iss.Length == 0)
+                throw new InvalidOperationException("id_token has no iss claim.");
+            var expectedIssuer = request.Config.Issuer;
+            if (!string.IsNullOrEmpty(expectedIssuer) && !string.Equals(iss, expectedIssuer, StringComparison.Ordinal))
+                throw new InvalidOperationException("id_token iss does not match the configured issuer.");
+
+            if (!AudienceContains(claims, clientId))
+                throw new InvalidOperationException("id_token aud does not contain the client_id.");
+            if (claims.TryGetValue("azp", out var azp) && azp != null &&
+                !(azp is string azpString && string.Equals(azpString, clientId, StringComparison.Ordinal)))
+            {
+                throw new InvalidOperationException("id_token azp is not the client_id.");
+            }
+
+            if (!TryGetNumericDate(claims, "exp", out var exp))
+                throw new InvalidOperationException("id_token has no numeric exp claim.");
+            var now = (_utcNow() - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+            if (now >= exp + IdTokenExpiryLeewaySeconds)
+                throw new InvalidOperationException("id_token is expired.");
+
+            if (!string.IsNullOrEmpty(request.Nonce) &&
+                !(claims.TryGetValue("nonce", out var nonce) && nonce is string nonceString &&
+                  string.Equals(nonceString, request.Nonce, StringComparison.Ordinal)))
+            {
+                throw new InvalidOperationException("id_token nonce does not match the authorization request.");
+            }
+        }
+
+        // The claims of a JWS compact serialization (header.payload.signature), base64url payload.
+        // Messages never include the token.
+        private static Dictionary<string, object> DecodeJwtPayload(string jwt)
+        {
+            var firstDot = jwt.IndexOf('.');
+            var secondDot = firstDot < 0 ? -1 : jwt.IndexOf('.', firstDot + 1);
+            if (firstDot <= 0 || secondDot < 0 || jwt.IndexOf('.', secondDot + 1) >= 0)
+                throw new InvalidOperationException("id_token is not a signed JWT (JWS compact serialization).");
+
+            var payload = jwt.Substring(firstDot + 1, secondDot - firstDot - 1)
+                .Replace('-', '+')
+                .Replace('_', '/');
+            switch (payload.Length % 4)
+            {
+                case 2: payload += "=="; break;
+                case 3: payload += "="; break;
+                case 1: throw new InvalidOperationException("id_token payload is not valid base64url.");
+            }
+
+            byte[] bytes;
+            try
+            {
+                bytes = Convert.FromBase64String(payload);
+            }
+            catch (FormatException)
+            {
+                throw new InvalidOperationException("id_token payload is not valid base64url.");
+            }
+
+            return DeserializeToDictionary(Encoding.UTF8.GetString(bytes));
+        }
+
+        private static bool AudienceContains(IReadOnlyDictionary<string, object> claims, string clientId)
+        {
+            if (!claims.TryGetValue("aud", out var aud) || aud == null)
+                return false;
+            if (aud is string single)
+                return string.Equals(single, clientId, StringComparison.Ordinal);
+            if (aud is List<object> list)
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (list[i] is string entry && string.Equals(entry, clientId, StringComparison.Ordinal))
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool TryGetNumericDate(IReadOnlyDictionary<string, object> claims, string key, out double seconds)
+        {
+            seconds = 0;
+            if (!claims.TryGetValue(key, out var value))
                 return false;
 
-            var expectedNormalized = NormalizeIssuer(expected);
-            var actualNormalized = NormalizeIssuer(actual);
-            return string.Equals(expectedNormalized, actualNormalized, StringComparison.Ordinal);
-        }
-
-        private static string NormalizeIssuer(Uri issuer)
-        {
-            var builder = new UriBuilder(issuer.Scheme, issuer.Host, issuer.Port)
+            switch (value)
             {
-                Path = issuer.AbsolutePath?.TrimEnd('/') ?? string.Empty,
-                Query = string.Empty,
-                Fragment = string.Empty
-            };
+                case int i: seconds = i; break;
+                case long l: seconds = l; break;
+                case double d: seconds = d; break;
+                case float f: seconds = f; break;
+                case decimal m: seconds = (double)m; break;
+                default: return false;
+            }
 
-            return builder.Uri.GetLeftPart(UriPartial.Path).TrimEnd('/');
+            return !double.IsNaN(seconds) && !double.IsInfinity(seconds);
         }
 
         private void ThrowIfDisposed()
