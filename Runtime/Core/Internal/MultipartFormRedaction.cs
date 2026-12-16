@@ -169,6 +169,9 @@ namespace TurboHTTP.Core.Internal
             isSensitive = false;
 
             var headers = new List<string>();
+            // The field being read; obs-fold continuation lines are appended in place, so a header block
+            // of many short fold lines costs linear time and memory, not a string copy per line.
+            var field = new StringBuilder();
             var position = 0;
             var terminated = false;
             while (position < part.Length)
@@ -206,17 +209,22 @@ namespace TurboHTTP.Core.Internal
                 if (text[0] == ' ' || text[0] == '\t')
                 {
                     // obs-fold (RFC 5322 section 2.2.3 unfolding): continues the previous field.
-                    if (headers.Count == 0)
+                    if (field.Length == 0)
                         return false;
-                    headers[headers.Count - 1] = headers[headers.Count - 1] + " " + text.Trim();
+                    field.Append(' ').Append(text.Trim());
                     continue;
                 }
 
                 if (text.IndexOf(':') <= 0)
                     return false;
 
-                headers.Add(text);
+                if (field.Length > 0)
+                    headers.Add(field.ToString());
+                field.Clear().Append(text);
             }
+
+            if (field.Length > 0)
+                headers.Add(field.ToString());
 
             // A header block that runs into the delimiter's line break (no empty line) has empty content.
             if (!terminated && position != part.Length)

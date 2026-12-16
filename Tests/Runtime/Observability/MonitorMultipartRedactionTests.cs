@@ -211,6 +211,34 @@ namespace TurboHTTP.Tests.Observability
         }
 
         [Test]
+        public void HeaderBlockOfManyFoldLines_NearTheBound_IsParsedAndRedacted()
+        {
+            // obs-fold continuation lines are unfolded in one builder per field (review of #1368): a part
+            // header block close to MaxPartHeaderBytes made of short fold lines still parses, the folded
+            // Content-Disposition is read, and the password part is redacted.
+            var headers = new StringBuilder();
+            headers.Append("Content-Disposition: form-data;\r\n name=\"password\"\r\n");
+            headers.Append("X-Fold: start\r\n");
+            var foldLines = (MultipartFormRedaction.MaxPartHeaderBytes - 256) / 4;
+            for (int i = 0; i < foldLines; i++)
+                headers.Append(" a\r\n");
+            Assert.Less(headers.Length + 2, MultipartFormRedaction.MaxPartHeaderBytes, "stays within the bound");
+
+            var body = "--" + Boundary + "\r\n" +
+                       headers + "\r\n" +
+                       Password + "\r\n" +
+                       "--" + Boundary + "\r\n" +
+                       "Content-Disposition: form-data; name=\"username\"\r\n\r\n" +
+                       "alice\r\n" +
+                       "--" + Boundary + "--\r\n";
+
+            var redacted = Redact(body, ContentType);
+
+            Assert.That(redacted, Does.Not.Contain(Password));
+            Assert.AreEqual(body.Replace(Password, Placeholder), redacted);
+        }
+
+        [Test]
         public void MultipartMixed_IsNotParsed()
         {
             var body = "--" + Boundary + "\r\nContent-Type: text/plain\r\n\r\nhello\r\n--" + Boundary + "--";
