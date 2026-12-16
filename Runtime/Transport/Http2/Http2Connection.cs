@@ -156,6 +156,7 @@ namespace TurboHTTP.Transport.Http2
         private readonly int _connectionRecvWindowTarget;
         private readonly TimeSpan _maintenanceInterval;
         private readonly int _expectContinueTimeoutMs;
+        private readonly int _streamingResponseIdleTimeoutMs;
         private long _stallTimeoutMs;
         private readonly ConcurrentDictionary<int, long> _recentlyResetStreams =
             new ConcurrentDictionary<int, long>();
@@ -165,6 +166,9 @@ namespace TurboHTTP.Transport.Http2
         internal int StreamingSendBufferBytes => _streamingSendBufferBytes;
         internal int MaxConnectionBufferedBytes => _maxConnectionBufferedBytes;
         internal long StallTimeoutMilliseconds => Volatile.Read(ref _stallTimeoutMs);
+
+        /// <summary><see cref="StreamingOptions.StreamingResponseIdleTimeoutMs"/> of this connection (0: off, #1227).</summary>
+        internal int StreamingResponseIdleTimeoutMs => _streamingResponseIdleTimeoutMs;
 
         /// <summary>
         /// True while the connection works: initialized, not failed and not disposed. A connection that
@@ -226,6 +230,7 @@ namespace TurboHTTP.Transport.Http2
                 Http2Constants.DefaultInitialWindowSize,
                 Math.Min(DefaultConnectionReceiveWindowTargetBytes, _maxConnectionBufferedBytes));
             _expectContinueTimeoutMs = streamingOptions.ExpectContinueTimeoutMs;
+            _streamingResponseIdleTimeoutMs = streamingOptions.StreamingResponseIdleTimeoutMs;
             _stallTimeoutMs = options.TestStallTimeoutMillisecondsOverride > 0
                 ? options.TestStallTimeoutMillisecondsOverride
                 : (long)TimeSpan.FromSeconds(streamingOptions.Http2StallTimeoutSeconds).TotalMilliseconds;

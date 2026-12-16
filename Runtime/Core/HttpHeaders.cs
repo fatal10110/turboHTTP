@@ -92,6 +92,34 @@ namespace TurboHTTP.Core
         }
 
         /// <summary>
+        /// Appends a copy of every value of <paramref name="source"/> to this collection, keeping the
+        /// values already here (<see cref="Add"/> per value). Every field of <paramref name="source"/> is
+        /// validated first (skipped when it is itself a request-field collection), so an invalid field
+        /// throws <see cref="ArgumentException"/> and leaves this collection unchanged. Null or this
+        /// collection itself: nothing changes.
+        /// </summary>
+        internal void AddRequestFields(HttpHeaders source)
+        {
+            ThrowIfFrozen();
+            if (source == null || ReferenceEquals(source, this))
+                return;
+
+            if (!source._requestFields)
+                ValidateRequestFields(source);
+
+            foreach (var kvp in source._headers)
+            {
+                if (kvp.Value.Count == 0)
+                    continue;
+
+                if (_headers.TryGetValue(kvp.Key, out var values))
+                    values.AddRange(kvp.Value);
+                else
+                    _headers[kvp.Key] = new List<string>(kvp.Value);
+            }
+        }
+
+        /// <summary>
         /// Test seam: adds a field with no validation at all, so transport tests can prove the
         /// transport's last-line check still rejects a field that reached it. No production caller.
         /// </summary>

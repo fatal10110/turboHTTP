@@ -77,6 +77,9 @@ namespace TurboHTTP.JSON
         /// Send a GET request and deserialize the JSON response.
         /// Throws on non-2xx status.
         /// </summary>
+        /// <exception cref="UHttpException">The request failed, or the response is not 2xx: then the
+        /// error is <see cref="UHttpErrorType.HttpError"/> and <see cref="UHttpError.ResponseBody"/> holds a
+        /// bounded, redacted copy of the response body.</exception>
         public static async Task<T> GetJsonAsync<T>(
             this UHttpClient client,
             string url,
@@ -90,7 +93,7 @@ namespace TurboHTTP.JSON
                 .SendBufferedAsync(cancellationToken)
                 .ConfigureAwait(false);
 
-            response.EnsureSuccessStatusCode();
+            JsonErrorBody.EnsureSuccessStatusCode(response);
             return response.AsJson<T>();
         }
 
@@ -98,6 +101,9 @@ namespace TurboHTTP.JSON
         /// Send a POST request with JSON body and deserialize the response.
         /// Throws on non-2xx status.
         /// </summary>
+        /// <exception cref="UHttpException">The request failed, or the response is not 2xx: then the
+        /// error is <see cref="UHttpErrorType.HttpError"/> and <see cref="UHttpError.ResponseBody"/> holds a
+        /// bounded, redacted copy of the response body.</exception>
         public static async Task<TResponse> PostJsonAsync<TRequest, TResponse>(
             this UHttpClient client,
             string url,
@@ -113,7 +119,7 @@ namespace TurboHTTP.JSON
                 .SendBufferedAsync(cancellationToken)
                 .ConfigureAwait(false);
 
-            response.EnsureSuccessStatusCode();
+            JsonErrorBody.EnsureSuccessStatusCode(response);
             return response.AsJson<TResponse>();
         }
 
@@ -121,6 +127,9 @@ namespace TurboHTTP.JSON
         /// Send a PUT request with JSON body and deserialize the response.
         /// Throws on non-2xx status.
         /// </summary>
+        /// <exception cref="UHttpException">The request failed, or the response is not 2xx: then the
+        /// error is <see cref="UHttpErrorType.HttpError"/> and <see cref="UHttpError.ResponseBody"/> holds a
+        /// bounded, redacted copy of the response body.</exception>
         public static async Task<TResponse> PutJsonAsync<TRequest, TResponse>(
             this UHttpClient client,
             string url,
@@ -136,7 +145,7 @@ namespace TurboHTTP.JSON
                 .SendBufferedAsync(cancellationToken)
                 .ConfigureAwait(false);
 
-            response.EnsureSuccessStatusCode();
+            JsonErrorBody.EnsureSuccessStatusCode(response);
             return response.AsJson<TResponse>();
         }
 
@@ -144,6 +153,9 @@ namespace TurboHTTP.JSON
         /// Send a PATCH request with JSON body and deserialize the response.
         /// Throws on non-2xx status.
         /// </summary>
+        /// <exception cref="UHttpException">The request failed, or the response is not 2xx: then the
+        /// error is <see cref="UHttpErrorType.HttpError"/> and <see cref="UHttpError.ResponseBody"/> holds a
+        /// bounded, redacted copy of the response body.</exception>
         public static async Task<TResponse> PatchJsonAsync<TRequest, TResponse>(
             this UHttpClient client,
             string url,
@@ -159,7 +171,7 @@ namespace TurboHTTP.JSON
                 .SendBufferedAsync(cancellationToken)
                 .ConfigureAwait(false);
 
-            response.EnsureSuccessStatusCode();
+            JsonErrorBody.EnsureSuccessStatusCode(response);
             return response.AsJson<TResponse>();
         }
 
@@ -167,6 +179,9 @@ namespace TurboHTTP.JSON
         /// Send a DELETE request and deserialize the JSON response.
         /// Throws on non-2xx status.
         /// </summary>
+        /// <exception cref="UHttpException">The request failed, or the response is not 2xx: then the
+        /// error is <see cref="UHttpErrorType.HttpError"/> and <see cref="UHttpError.ResponseBody"/> holds a
+        /// bounded, redacted copy of the response body.</exception>
         public static async Task<T> DeleteJsonAsync<T>(
             this UHttpClient client,
             string url,
@@ -180,7 +195,7 @@ namespace TurboHTTP.JSON
                 .SendBufferedAsync(cancellationToken)
                 .ConfigureAwait(false);
 
-            response.EnsureSuccessStatusCode();
+            JsonErrorBody.EnsureSuccessStatusCode(response);
             return response.AsJson<T>();
         }
     }
