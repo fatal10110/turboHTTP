@@ -140,18 +140,45 @@ namespace TurboHTTP.WebSocket
             bool timedOut = false;
             try
             {
-                await SendCloseFrameIfNeededAsync(code, reason, closeToken).ConfigureAwait(false);
+                // A Close write stalled on TCP backpressure can ignore its token, and so can the frame lock held by
+                // a stalled data write (#1374). When the close token fires (the handshake timeout, or the caller's
+                // token, which carries DisposeAsync's budget) the connection is aborted, as SendCloseAndFinalizeAsync
+                // does: disposing the stream faults the write (RFC 6455 section 7.1.1). Only the send is covered;
+                // the wait for the peer's Close below honours the token itself.
+                using (closeToken.Register(
+                    static state =>
+                    {
+                        var (connection, callerToken) = ((WebSocketConnection, CancellationToken))state;
+                        if (callerToken.IsCancellationRequested)
+                            connection.AbortCanceledClose();
+                        else
+                            connection.AbortCore(validateDisposed: false);
+                    },
+                    (this, ct)))
+                {
+                    await SendCloseFrameIfNeededAsync(code, reason, closeToken).ConfigureAwait(false);
+                }
+
                 await AwaitWithCancellation(_remoteCloseTcs.Task, closeToken).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            catch (Exception ex) when (ex is OperationCanceledException || closeToken.IsCancellationRequested)
             {
-                timedOut = true;
-            }
-            catch (OperationCanceledException)
-            {
-                // A canceled close must not leave the connection half-closed in Closing (#86).
-                AbortCanceledClose();
-                throw;
+                // One clause (IL2CPP filtered-try behavior, #320). A write faulted by the abort above surfaces as a
+                // SendFailed WebSocketException; once the close token fired it means the same as a cancellation.
+                if (!ct.IsCancellationRequested)
+                {
+                    timedOut = true;
+                }
+                else
+                {
+                    // A canceled close must not leave the connection half-closed in Closing (#86).
+                    AbortCanceledClose();
+                    if (ex is OperationCanceledException)
+                        throw;
+
+                    throw new OperationCanceledException(
+                        "WebSocket close was canceled; the connection was aborted.", ex, ct);
+                }
             }
 
             if (timedOut)
@@ -461,8 +488,16 @@ namespace TurboHTTP.WebSocket
                     if (_options.CloseHandshakeTimeout > TimeSpan.Zero)
                         replyCts.CancelAfter(_options.CloseHandshakeTimeout);
 
-                    await SendCloseFrameIfNeededAsync(replyCode, string.Empty, replyCts.Token)
-                        .ConfigureAwait(false);
+                    // The reply can stall on TCP backpressure and ignore its token like CloseAsync's own Close
+                    // write (#1374): when the reply budget expires the connection is aborted, which disposes the
+                    // stream and faults the write, so this loop ends and a CloseAsync waiting on it returns.
+                    using (replyCts.Token.Register(
+                        static state => ((WebSocketConnection)state).AbortCore(validateDisposed: false),
+                        this))
+                    {
+                        await SendCloseFrameIfNeededAsync(replyCode, string.Empty, replyCts.Token)
+                            .ConfigureAwait(false);
+                    }
 
                     return true;
                 }
