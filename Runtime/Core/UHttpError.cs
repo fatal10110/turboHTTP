@@ -8,7 +8,12 @@ namespace TurboHTTP.Core
     /// </summary>
     public enum UHttpErrorType
     {
-        /// <summary>Network connectivity issue (no internet, DNS failure, connection refused, reset) or a bounded size was exceeded</summary>
+        /// <summary>
+        /// Network connectivity issue (no internet, DNS failure, connection refused, reset) or a bounded size
+        /// was exceeded on the wire. A buffered response over
+        /// <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/> is <see cref="LimitExceeded"/> instead;
+        /// the HTTP/2 <see cref="Http2Options.MaxResponseBodySize"/> cap still reports NetworkError (#1442).
+        /// </summary>
         NetworkError,
 
         /// <summary>Request timeout</summary>
@@ -38,7 +43,15 @@ namespace TurboHTTP.Core
         InvalidRequest,
 
         /// <summary>Unexpected exception</summary>
-        Unknown
+        Unknown,
+
+        /// <summary>
+        /// Not retryable. A size limit configured on the client was exceeded, for example a buffered
+        /// response body larger than <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. The
+        /// same request would exceed it again, so retrying only repeats the download; raise the limit or
+        /// use a streaming API instead.
+        /// </summary>
+        LimitExceeded
     }
 
     /// <summary>
@@ -123,6 +136,7 @@ namespace TurboHTTP.Core
                 case UHttpErrorType.CertificateError:
                 case UHttpErrorType.InvalidRequest:
                 case UHttpErrorType.Unknown:
+                case UHttpErrorType.LimitExceeded:
                 default:
                     return false;
             }
