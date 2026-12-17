@@ -28,23 +28,28 @@ namespace TurboHTTP.Tests.Transport.Http1
         [TestCase("X-Bad", " leading")]
         [TestCase("X Bad", "value")]
         [TestCaseSource(nameof(NulHeaderCases))]
-        public void InvalidRequestHeader_FailsWithInvalidRequest_AndSendsNoBytes(string name, string value)
+        public void InvalidRequestHeader_FailsWithInvalidRequest_AndOpensNoConnection(string name, string value)
         {
-            AssertAsync.Run(async () =>
+            // Never accepts: a connection the transport opened would stay pending (#626).
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            try
             {
-                using var server = new DrainingServer();
                 using var client = CreateClient();
 
-                var request = client.Get("http://127.0.0.1:" + server.Port + "/x");
+                var request = client.Get("http://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint).Port + "/x");
                 // Bypasses the request-side check (#573) to reach the transport's last-line check.
                 request.Headers.AddUnvalidatedForTesting(name, value);
 
                 var ex = AssertAsync.ThrowsAsync<UHttpException>(async () => await request.SendBufferedAsync());
 
                 AssertInvalidRequest(ex, value);
-                Assert.AreEqual(0, await server.ReceivedByteCountAsync(),
-                    "the field is validated before any request byte is written");
-            });
+                Assert.IsFalse(listener.Pending(), "the field is validated before a connection is opened (#626)");
+            }
+            finally
+            {
+                listener.Stop();
+            }
         }
 
         [Test]

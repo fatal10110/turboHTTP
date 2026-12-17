@@ -119,15 +119,15 @@ namespace TurboHTTP.Tests.Transport
         }
 
         [Test]
-        public void HandlerFault_ReturnsTheHandlerException()
+        public void HandlerFault_KeepsItsType_AndRecordsNothing()
         {
+            // #668: DispatchAsync unwraps it (and records RequestFailed once) without re-reporting it.
             var context = new RequestContext(Get);
-            var handlerError = new InvalidOperationException("handler threw");
+            var fault = new HandlerCallbackException(new InvalidOperationException("handler threw"));
 
-            var mapped = Map(new HandlerCallbackException(handlerError), false, false, context);
-
-            Assert.AreSame(handlerError, mapped);
-            Assert.IsTrue(context.Timeline.Any(e => e.Name == "RequestFailed"));
+            Assert.AreSame(fault, Map(fault, false, false, context));
+            Assert.IsNull(RawSocketTransport.FindH2Retryable(fault), "a handler fault is never replayed");
+            Assert.IsFalse(context.Timeline.Any(e => e.Name == "RequestFailed"));
         }
 
         [Test]

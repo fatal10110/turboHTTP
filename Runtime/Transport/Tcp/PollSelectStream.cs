@@ -58,9 +58,10 @@ namespace TurboHTTP.Transport.Tcp
             ThrowIfDisposed();
             if (!MemoryMarshal.TryGetArray((ReadOnlyMemory<byte>)buffer, out var segment))
             {
-                // Non-array-backed Memory — use a pooled temp array and copy result back.
+                // Non-array-backed Memory — use a pooled temp array and copy result back. The pool
+                // may return a larger array: ask for no more than the destination holds (#842).
                 var tmp = ByteArrayPool.Rent(buffer.Length);
-                var vt = _channel.ReceiveAsync(tmp, 0, tmp.Length, cancellationToken);
+                var vt = _channel.ReceiveAsync(tmp, 0, buffer.Length, cancellationToken);
                 return CopyAndReturnPooledAsync(vt, tmp, buffer);
             }
             return _channel.ReceiveAsync(segment.Array!, segment.Offset, segment.Count, cancellationToken);
