@@ -677,7 +677,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         }
 
         [Test]
-        public void PostHeaderBufferedFailure_ReportsNetworkError()
+        public void PostHeaderBufferedFailure_ReportsTheBodyFault()
         {
             AssertAsync.Run(async () =>
             {
@@ -711,7 +711,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                 }, cts.Token);
 
                 var error = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await responseTask);
-                Assert.AreEqual(UHttpErrorType.NetworkError, error.HttpError.Type);
+                // The response body cap's fault (LimitExceeded, #1442) reaches the caller unchanged.
+                Assert.AreEqual(UHttpErrorType.LimitExceeded, error.HttpError.Type);
 
                 conn.Dispose();
             });
