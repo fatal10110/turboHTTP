@@ -69,6 +69,9 @@ ALLOWED_REFS = {
     "TurboHTTP.UniTask": {"TurboHTTP.Core", "UniTask"},
     "TurboHTTP.UniTask.WebSocket": {"TurboHTTP.Core", "TurboHTTP.WebSocket", "UniTask"},  # split out of TurboHTTP.UniTask (#116)
     "TurboHTTP.Editor": {"TurboHTTP.Core", "TurboHTTP.Observability"},
+    # The bundled Public Suffix List registers its matcher with the cookie jar at startup; Middleware never
+    # references it, and TurboHTTP.Complete leaves it out (#772).
+    "TurboHTTP.PublicSuffix": {"TurboHTTP.Core", "TurboHTTP.Middleware"},
     "TurboHTTP.Complete": None,  # aggregation assembly: exactly COMPLETE_REFS (checked separately)
     "TurboHTTP.Tests.Runtime": None,
     "TurboHTTP.Tests.Editor": None,
@@ -110,6 +113,7 @@ ASMDEF_EXPECTED = {
     "TurboHTTP.Files": (True, [], [], []),
     "TurboHTTP.JSON": (True, [], [], []),
     "TurboHTTP.Middleware": (True, [], [], []),
+    "TurboHTTP.PublicSuffix": (False, ["!TURBOHTTP_NO_PUBLIC_SUFFIX_LIST"], [], []),  # on by default, opt-out define (#772)
     "TurboHTTP.Observability": (True, [], [], []),
     "TurboHTTP.RateLimit": (True, [], [], []),
     "TurboHTTP.Retry": (True, [], [], []),
