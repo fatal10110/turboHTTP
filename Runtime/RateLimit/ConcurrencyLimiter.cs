@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using TurboHTTP.Core;
 
 namespace TurboHTTP.RateLimit
 {
@@ -14,6 +15,17 @@ namespace TurboHTTP.RateLimit
     /// failed acquire) unpins it, and only unpinned entries are evicted. A release therefore always
     /// returns its permit to the same semaphore it was taken from, and two semaphores never exist
     /// for one host at the same time (#73).</para>
+    /// <para><b>Release accounting:</b> each host entry counts the permits it holds. A
+    /// <see cref="Release"/> without a matching successful <see cref="AcquireAsync"/> (a double
+    /// release, a release after a failed or cancelled acquire, an unknown host) is a no-op, so the
+    /// per-host and global limits never exceed their configured values (#509).</para>
+    /// <para><b>Waiting:</b> by default a permit wait is unbounded, and the request
+    /// <see cref="UHttpRequest.Timeout"/> does not cover it (the timeout starts in the transport, after
+    /// the permit). Build the limiter with
+    /// <see cref="ConcurrencyLimiter(int, int, int, TimeSpan)"/> to bound the number of waiters
+    /// (<see cref="UHttpErrorType.LimitExceeded"/>) and the wait itself
+    /// (<see cref="UHttpErrorType.Timeout"/>); a <see cref="ConcurrencyInterceptor"/> then also ends a
+    /// request's permit wait at that request's own <see cref="UHttpRequest.Timeout"/> (#506).</para>
     /// </summary>
     public sealed class ConcurrencyLimiter : IDisposable
     {
@@ -27,9 +39,15 @@ namespace TurboHTTP.RateLimit
         private readonly SemaphoreSlim _globalSemaphore;
         private readonly CancellationTokenSource _disposeCts = new CancellationTokenSource();
         private readonly int _maxConnectionsPerHost;
+        private readonly int _maxQueueLength;
+        private readonly TimeSpan _maxWait;
         private int _disposing;
         private int _activeOperations;
         private int _disposed;
+
+        // AcquireAsync calls currently waiting for a permit (not admitted on the synchronous path).
+        // Interlocked only.
+        private int _queuedWaiters;
 
         /// <summary>
         /// Maximum concurrent connections allowed per host.
@@ -40,6 +58,25 @@ namespace TurboHTTP.RateLimit
         /// Maximum total concurrent connections across all hosts.
         /// </summary>
         public int MaxTotalConnections { get; }
+
+        /// <summary>
+        /// Maximum number of <see cref="AcquireAsync"/> calls that may wait for a permit at once, across
+        /// all hosts; 0 means unbounded (the default). A call that would exceed it fails at once with a
+        /// <see cref="UHttpException"/> of type <see cref="UHttpErrorType.LimitExceeded"/>. Calls
+        /// admitted without waiting do not count.
+        /// </summary>
+        public int MaxQueueLength => _maxQueueLength;
+
+        /// <summary>
+        /// Longest time an <see cref="AcquireAsync"/> call waits for its per-host and global permits;
+        /// <see cref="Timeout.InfiniteTimeSpan"/> means unbounded (the default). A wait that runs out
+        /// fails with a <see cref="UHttpException"/> of type <see cref="UHttpErrorType.Timeout"/> and
+        /// holds no permit.
+        /// </summary>
+        public TimeSpan MaxWait => _maxWait;
+
+        /// <summary>Number of <see cref="AcquireAsync"/> calls currently waiting for a permit.</summary>
+        internal int QueuedWaiters => Volatile.Read(ref _queuedWaiters);
 
         /// <summary>
         /// Creates a new concurrency limiter.
@@ -58,7 +95,38 @@ namespace TurboHTTP.RateLimit
 
             _maxConnectionsPerHost = maxConnectionsPerHost;
             MaxTotalConnections = maxTotalConnections;
+            _maxWait = Timeout.InfiniteTimeSpan;
             _globalSemaphore = new SemaphoreSlim(maxTotalConnections, maxTotalConnections);
+        }
+
+        /// <summary>
+        /// Creates a concurrency limiter whose permit waits are bounded (#506).
+        /// </summary>
+        /// <param name="maxConnectionsPerHost">Maximum concurrent connections per host.</param>
+        /// <param name="maxTotalConnections">Maximum total concurrent connections.</param>
+        /// <param name="maxQueueLength">Maximum number of calls waiting for a permit at once, across all
+        /// hosts (see <see cref="MaxQueueLength"/>); 0 means unbounded.</param>
+        /// <param name="maxWait">Longest permit wait (see <see cref="MaxWait"/>), or
+        /// <see cref="Timeout.InfiniteTimeSpan"/> for no bound.</param>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxConnectionsPerHost"/> or
+        /// <paramref name="maxTotalConnections"/> is less than 1, <paramref name="maxQueueLength"/> is
+        /// negative, or <paramref name="maxWait"/> is neither <see cref="Timeout.InfiniteTimeSpan"/> nor
+        /// between 1 millisecond and <see cref="int.MaxValue"/> milliseconds.</exception>
+        public ConcurrencyLimiter(int maxConnectionsPerHost, int maxTotalConnections, int maxQueueLength, TimeSpan maxWait)
+            : this(maxConnectionsPerHost, maxTotalConnections)
+        {
+            if (maxQueueLength < 0)
+                throw new ArgumentOutOfRangeException(nameof(maxQueueLength), maxQueueLength,
+                    "Must be 0 (unbounded) or more.");
+            if (maxWait != Timeout.InfiniteTimeSpan &&
+                (maxWait < TimeSpan.FromMilliseconds(1) || maxWait.TotalMilliseconds > int.MaxValue))
+            {
+                throw new ArgumentOutOfRangeException(nameof(maxWait), maxWait,
+                    "Must be Timeout.InfiniteTimeSpan or between 1 ms and int.MaxValue ms.");
+            }
+
+            _maxQueueLength = maxQueueLength;
+            _maxWait = maxWait;
         }
 
         /// <summary>
@@ -66,23 +134,60 @@ namespace TurboHTTP.RateLimit
         /// Blocks asynchronously until both a per-host and global permit are available. The per-host
         /// permit is taken first, so waiters queued behind a saturated host hold no global permit.
         /// The caller MUST call <see cref="Release"/> when the operation completes.
+        /// The wait is bounded only when <see cref="MaxQueueLength"/> or <see cref="MaxWait"/> is set.
         /// </summary>
         /// <param name="host">The host key (typically hostname or host:port).</param>
         /// <param name="cancellationToken">Token to cancel the wait.</param>
         /// <exception cref="ObjectDisposedException">The limiter has been disposed.</exception>
         /// <exception cref="ArgumentNullException"><paramref name="host"/> is null.</exception>
         /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
+        /// <exception cref="UHttpException"><see cref="UHttpErrorType.LimitExceeded"/>: the call would
+        /// wait while <see cref="MaxQueueLength"/> calls already wait. <see cref="UHttpErrorType.Timeout"/>:
+        /// no permit within <see cref="MaxWait"/>.</exception>
         public async Task AcquireAsync(string host, CancellationToken cancellationToken = default)
+        {
+            await AcquireCoreAsync(host, _maxWait, cancellationToken).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Acquires a permit as <see cref="AcquireAsync"/> does and returns it as a lease whose
+        /// <see cref="Lease.Dispose"/> releases it exactly once (#509). With <see cref="MaxWait"/> set,
+        /// the wait also ends at <paramref name="requestTimeout"/> when that is shorter (#506).
+        /// </summary>
+        internal async ValueTask<Lease> AcquireLeaseAsync(string host, TimeSpan requestTimeout,
+            CancellationToken cancellationToken)
+        {
+            var entry = await AcquireCoreAsync(host, EffectiveWait(requestTimeout), cancellationToken)
+                .ConfigureAwait(false);
+            return new Lease(this, entry);
+        }
+
+        // Without a configured MaxWait the permit wait stays unbounded (the documented default); with
+        // one, a request never waits for a permit longer than its own Timeout either.
+        private TimeSpan EffectiveWait(TimeSpan requestTimeout)
+        {
+            if (_maxWait == Timeout.InfiniteTimeSpan)
+                return Timeout.InfiniteTimeSpan;
+            if (requestTimeout <= TimeSpan.Zero || requestTimeout >= _maxWait)
+                return _maxWait;
+            return requestTimeout < TimeSpan.FromMilliseconds(1) ? TimeSpan.FromMilliseconds(1) : requestTimeout;
+        }
+
+        private async ValueTask<HostEntry> AcquireCoreAsync(string host, TimeSpan maxWait,
+            CancellationToken cancellationToken)
         {
             if (host == null)
                 throw new ArgumentNullException(nameof(host));
 
             ThrowIfDisposed();
+            cancellationToken.ThrowIfCancellationRequested();
 
             Interlocked.Increment(ref _activeOperations);
 
             bool globalAcquired = false;
             bool hostAcquired = false;
+            bool queued = false;
+            bool waitBounded = false;
             HostEntry hostEntry = null;
 
             try
@@ -90,19 +195,44 @@ namespace TurboHTTP.RateLimit
                 if (IsDisposingOrDisposed())
                     throw new ObjectDisposedException(nameof(ConcurrencyLimiter));
 
-                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
-                    cancellationToken, _disposeCts.Token);
-
                 // Per-host permit first, global second: a waiter queued behind a saturated host holds
                 // nothing global, so requests to idle hosts are still admitted (#508). A waiter that
                 // holds a host permit while waiting for a global one only delays its own host.
                 hostEntry = PinHostEntry(host);
 
-                await hostEntry.Semaphore.WaitAsync(linkedCts.Token).ConfigureAwait(false);
-                hostAcquired = true;
+                // Synchronous path: no waiter queue and no timer when both permits are free. A
+                // SemaphoreSlim with queued waiters has no free count, so this never overtakes them.
+                hostAcquired = hostEntry.Semaphore.Wait(0, cancellationToken);
+                if (hostAcquired)
+                    globalAcquired = _globalSemaphore.Wait(0, cancellationToken);
 
-                await _globalSemaphore.WaitAsync(linkedCts.Token).ConfigureAwait(false);
-                globalAcquired = true;
+                if (!globalAcquired)
+                {
+                    EnterQueue();
+                    queued = true;
+
+                    using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
+                        cancellationToken, _disposeCts.Token);
+                    if (maxWait != Timeout.InfiniteTimeSpan)
+                    {
+                        waitBounded = true;
+                        linkedCts.CancelAfter(maxWait);
+                    }
+
+                    if (!hostAcquired)
+                    {
+                        await hostEntry.Semaphore.WaitAsync(linkedCts.Token).ConfigureAwait(false);
+                        hostAcquired = true;
+                    }
+
+                    await _globalSemaphore.WaitAsync(linkedCts.Token).ConfigureAwait(false);
+                    globalAcquired = true;
+                }
+
+                lock (_hostLock)
+                    hostEntry.Held++;
+
+                return hostEntry;
             }
             catch (Exception ex)
             {
@@ -123,17 +253,27 @@ namespace TurboHTTP.RateLimit
 
                 // One clause: under IL2CPP an exception thrown by an earlier clause of a filtered try is
                 // caught by a later one (#320).
-                if (ex is OperationCanceledException &&
-                    IsDisposingOrDisposed() &&
-                    !cancellationToken.IsCancellationRequested)
+                if (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested)
                 {
-                    throw new ObjectDisposedException(nameof(ConcurrencyLimiter));
+                    if (IsDisposingOrDisposed())
+                        throw new ObjectDisposedException(nameof(ConcurrencyLimiter));
+
+                    if (waitBounded)
+                    {
+                        throw new UHttpException(new UHttpError(UHttpErrorType.Timeout,
+                            "No concurrency permit became available within " +
+                            ((long)maxWait.TotalMilliseconds).ToString(System.Globalization.CultureInfo.InvariantCulture) +
+                            " ms.", ex));
+                    }
                 }
 
                 throw;
             }
             finally
             {
+                if (queued)
+                    Interlocked.Decrement(ref _queuedWaiters);
+
                 // Failed acquires still consume an active-operation slot that must be released.
                 if (!globalAcquired)
                 {
@@ -144,11 +284,27 @@ namespace TurboHTTP.RateLimit
             }
         }
 
+        private void EnterQueue()
+        {
+            int queued = Interlocked.Increment(ref _queuedWaiters);
+            if (_maxQueueLength == 0 || queued <= _maxQueueLength)
+                return;
+
+            Interlocked.Decrement(ref _queuedWaiters);
+            throw new UHttpException(new UHttpError(UHttpErrorType.LimitExceeded,
+                "Concurrency permit queue is full (" +
+                _maxQueueLength.ToString(System.Globalization.CultureInfo.InvariantCulture) +
+                " waiting)."));
+        }
+
         /// <summary>
         /// Release a concurrency permit for the given host.
         /// Must be called exactly once per successful <see cref="AcquireAsync"/> call.
         /// The permit goes back to the host semaphore it was acquired from, even when other hosts
-        /// have churned through the entry cache in between.
+        /// have churned through the entry cache in between. A release while the host holds no permit
+        /// (double release, failed or cancelled acquire, unknown host) does nothing (#509); because the
+        /// host key is shared, an extra release while other permits of the host are held still frees
+        /// one of them early.
         /// </summary>
         /// <param name="host">The host key used in the corresponding <see cref="AcquireAsync"/> call.</param>
         /// <exception cref="ArgumentNullException"><paramref name="host"/> is null.</exception>
@@ -157,25 +313,52 @@ namespace TurboHTTP.RateLimit
             if (host == null)
                 throw new ArgumentNullException(nameof(host));
 
+            HostEntry entry;
+            lock (_hostLock)
+            {
+                // A held permit pins its entry and a pinned entry is never evicted, so the entry of a
+                // held permit is still here; no entry or no held permit means nothing to release.
+                if (!_hostSemaphores.TryGetValue(host, out entry) || !TryTakeHeld_NoLock(entry))
+                    return;
+            }
+
+            ReleaseTaken(entry);
+        }
+
+        // Owned by _hostLock.
+        private static bool TryTakeHeld_NoLock(HostEntry entry)
+        {
+            if (entry.Held == 0)
+                return false;
+
+            entry.Held--;
+            return true;
+        }
+
+        private void ReleaseHeld(HostEntry entry)
+        {
+            lock (_hostLock)
+            {
+                if (!TryTakeHeld_NoLock(entry))
+                    return;
+            }
+
+            ReleaseTaken(entry);
+        }
+
+        // Returns one permit taken from entry.Held: the host permit, the pin, the global permit and the
+        // active-operation slot, each exactly once.
+        private void ReleaseTaken(HostEntry entry)
+        {
             try
             {
-                HostEntry entry;
-                lock (_hostLock)
+                try
                 {
-                    // A pinned entry is never evicted, so the entry of a held permit is still here.
-                    _hostSemaphores.TryGetValue(host, out entry);
+                    entry.Semaphore.Release();
                 }
-
-                if (entry != null)
+                finally
                 {
-                    try
-                    {
-                        entry.Semaphore.Release();
-                    }
-                    finally
-                    {
-                        UnpinHostEntry(entry);
-                    }
+                    UnpinHostEntry(entry);
                 }
             }
             catch (ObjectDisposedException) when (IsDisposingOrDisposed())
@@ -232,6 +415,26 @@ namespace TurboHTTP.RateLimit
 
             if (remaining == 0)
                 TryFinalizeDispose();
+        }
+
+        /// <summary>Free global permits, for tests.</summary>
+        internal int AvailableGlobalPermits => _globalSemaphore.CurrentCount;
+
+        /// <summary>Pin count and free permits of a cached host entry (-1, -1 when absent), for tests.</summary>
+        internal void GetHostStateForTest(string host, out int refCount, out int availablePermits)
+        {
+            lock (_hostLock)
+            {
+                if (_hostSemaphores.TryGetValue(host, out var entry))
+                {
+                    refCount = entry.RefCount;
+                    availablePermits = entry.Semaphore.CurrentCount;
+                    return;
+                }
+            }
+
+            refCount = -1;
+            availablePermits = -1;
         }
 
         /// <summary>Number of cached host entries (pinned or idle), for tests.</summary>
@@ -325,7 +528,7 @@ namespace TurboHTTP.RateLimit
             _disposeCts.Dispose();
         }
 
-        private sealed class HostEntry
+        internal sealed class HostEntry
         {
             public HostEntry(SemaphoreSlim semaphore)
             {
@@ -336,6 +539,36 @@ namespace TurboHTTP.RateLimit
 
             // Acquirers between lookup and release/failed acquire. Guarded by _hostLock.
             public int RefCount;
+
+            // Permits taken by successful acquires and not yet released (<= RefCount). Guarded by
+            // _hostLock.
+            public int Held;
+        }
+
+        /// <summary>
+        /// One acquired permit (#509). <see cref="Dispose"/> releases the host permit, the global permit
+        /// and the pin exactly once, however often it is called.
+        /// </summary>
+        internal sealed class Lease : IDisposable
+        {
+            private readonly ConcurrencyLimiter _owner;
+            private readonly HostEntry _entry;
+            private int _released;
+
+            internal Lease(ConcurrencyLimiter owner, HostEntry entry)
+            {
+                _owner = owner;
+                _entry = entry;
+            }
+
+            /// <summary>Releases the permit; later calls do nothing.</summary>
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _released, 1) != 0)
+                    return;
+
+                _owner.ReleaseHeld(_entry);
+            }
         }
     }
 }
