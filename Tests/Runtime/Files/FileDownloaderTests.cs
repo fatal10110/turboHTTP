@@ -64,7 +64,7 @@ namespace TurboHTTP.Tests.Files
                 var part2 = new byte[] { 6, 7, 8, 9, 10 };
 
                 // Write initial partial file and its strong validator
-                WritePartial(dest, part1, "\"v1\"");
+                WritePartial(dest, part1, "\"v1\"", "https://test.com/big.bin");
 
                 // Mock server returns 206 with remaining bytes
                 var headers = new HttpHeaders();
@@ -409,6 +409,7 @@ namespace TurboHTTP.Tests.Files
                 var headers = new HttpHeaders();
                 headers.Set("Content-Length", suffix.Length.ToString());
                 headers.Set("Content-Range", "bytes 6-10/11");
+                headers.Set("ETag", "\"v1\"");
                 var transport = new CallbackTransport((req, handler, ctx, ct) =>
                 {
                     handler.OnRequestStart(req, ctx);
@@ -493,10 +494,16 @@ namespace TurboHTTP.Tests.Files
 
         // --- Helpers ---
 
-        private static void WritePartial(string destination, byte[] partial, string validator)
+        private static void WritePartial(
+            string destination,
+            byte[] partial,
+            string validator,
+            string url = "https://test.com/file.bin")
         {
             File.WriteAllBytes(destination + ".part", partial);
-            File.WriteAllText(destination + ".part.validator", validator);
+            File.WriteAllText(
+                destination + ".part.validator",
+                FileDownloader.CreateValidatorRecord(validator, url));
         }
 
         private static bool IsCaseInsensitiveFileSystem()

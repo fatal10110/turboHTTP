@@ -2,8 +2,9 @@ using System;
 using System.Globalization;
 using System.IO;
 using System.Net;
-using System.Security.Cryptography;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
@@ -154,6 +155,9 @@ namespace TurboHTTP.Files
         private const int DownloadBufferSize = 32 * 1024;
         private const int MaxValidatorLength = 1024;
 
+        // The sidecar is "<validator>\n<SHA-256 hex of the request URL>" (#1027): room for both lines.
+        private const int MaxValidatorRecordLength = MaxValidatorLength + 128;
+
         /// <summary>Suffix of the in-progress file written next to the destination.</summary>
         internal const string PartFileSuffix = ".part";
 
@@ -161,14 +165,29 @@ namespace TurboHTTP.Files
         internal const string ValidatorFileSuffix = ".part.validator";
 
         private readonly UHttpClient _client;
-        private static readonly StringComparison PathComparison =
+
+        /// <summary>
+        /// Case-insensitive only on Windows and macOS desktop, whose default volumes are
+        /// case-insensitive. Mono and IL2CPP report <see cref="OSPlatform.OSX"/> on iOS, tvOS and
+        /// visionOS too, where the data volume is case-sensitive, so those players compare ordinally
+        /// (#1020). Ordinal never accepts a path outside the base; it can only reject a differently
+        /// cased spelling of an inside path.
+        /// </summary>
+        internal static readonly StringComparison PathComparison =
+#if (UNITY_IOS || UNITY_TVOS || UNITY_VISIONOS) && !UNITY_EDITOR
+            StringComparison.Ordinal;
+#else
             RuntimeInformation.IsOSPlatform(OSPlatform.Windows) || RuntimeInformation.IsOSPlatform(OSPlatform.OSX)
                 ? StringComparison.OrdinalIgnoreCase
                 : StringComparison.Ordinal;
+#endif
 
         /// <summary>
         /// Optional base directory to restrict file writes. When set, all destination paths
-        /// are validated to be within this directory after canonicalization.
+        /// are validated to be within this directory after canonicalization, and no existing
+        /// path component below it (directory, destination, <c>.part</c> or validator sidecar) may
+        /// be a symbolic link, junction or other reparse point, because the file system would
+        /// follow it outside the base. The base directory itself may contain links.
         /// Prevents path traversal attacks when paths are constructed from untrusted input.
         /// </summary>
         public string BasePath { get; set; }
@@ -185,12 +204,18 @@ namespace TurboHTTP.Files
         /// failed, cancelled or corrupt download never leaves a truncated file at the destination
         /// and never touches an existing complete file there.</para>
         /// <para>With <see cref="DownloadOptions.EnableResume"/>, the strong validator of the
-        /// response (strong <c>ETag</c>, or a strong <c>Last-Modified</c>) is kept in
-        /// <c>destinationPath + ".part.validator"</c>, and a later call resumes the partial with
-        /// <c>Range</c> + <c>If-Range</c> and <c>Accept-Encoding: identity</c>. A changed resource
-        /// (200), a 416, or a 206 whose <c>Content-Range</c> does not continue the partial restarts
-        /// the download from scratch. Error responses (4xx/5xx) throw and leave every file
-        /// untouched. Partials without a strong validator are not resumed.</para>
+        /// response (strong <c>ETag</c>, or a strong <c>Last-Modified</c>) and a hash of
+        /// <paramref name="url"/> are kept in <c>destinationPath + ".part.validator"</c>, and a later
+        /// call with the same URL resumes the partial with <c>Range</c> + <c>If-Range</c> and
+        /// <c>Accept-Encoding: identity</c>. A changed resource (200), a 416, or a 206 whose
+        /// <c>Content-Range</c> does not continue the partial or that does not repeat the stored
+        /// validator restarts the download from scratch. Error responses (4xx/5xx) throw and leave
+        /// every file untouched; any other failure of a resumed transfer except cancellation and
+        /// timeout discards the partial. Partials without a strong validator, or recorded for
+        /// another URL, are not resumed; a validator that cannot be written only disables resume.
+        /// Resumable downloads are not transparently decoded by a decompression interceptor: a
+        /// server that sends a content-coded body despite <c>Accept-Encoding: identity</c> has its
+        /// bytes saved as sent.</para>
         /// </summary>
         /// <exception cref="UHttpException">
         /// HTTP request failed, or the file would exceed <see cref="DownloadOptions.MaxBytes"/>
@@ -202,7 +227,8 @@ namespace TurboHTTP.Files
         /// </exception>
         /// <exception cref="ArgumentException">
         /// The obsolete <c>VerifyChecksum</c> flag is set without an expected hash, or
-        /// <paramref name="destinationPath"/> escapes <see cref="BasePath"/>.
+        /// <paramref name="destinationPath"/> escapes <see cref="BasePath"/> (lexically, or through
+        /// a symbolic link or reparse point below it).
         /// </exception>
         public async Task<DownloadResult> DownloadFileAsync(
             string url,
@@ -227,21 +253,12 @@ namespace TurboHTTP.Files
 
             // Path traversal protection: canonicalize and validate against BasePath
             destinationPath = Path.GetFullPath(destinationPath);
-            if (BasePath != null)
-            {
-                // NOTE: Path.GetFullPath does not resolve symbolic links. Symlink-aware
-                // canonicalization is deferred to a future hardening phase.
-                var canonicalBase = EnsureTrailingDirectorySeparator(Path.GetFullPath(BasePath));
-                if (!destinationPath.StartsWith(canonicalBase, PathComparison))
-                    throw new ArgumentException(
-                        $"Destination path escapes the allowed base directory. " +
-                        $"Base: {canonicalBase}, Resolved: {destinationPath}",
-                        nameof(destinationPath));
-            }
-
-            var startTime = DateTime.UtcNow;
             var partPath = destinationPath + PartFileSuffix;
             var validatorPath = destinationPath + ValidatorFileSuffix;
+            if (BasePath != null)
+                EnsureWithinBasePath(BasePath, destinationPath, partPath, validatorPath);
+
+            var startTime = DateTime.UtcNow;
             long existingSize = 0;
             string ifRange = null;
 
@@ -250,7 +267,8 @@ namespace TurboHTTP.Files
             // itself always holds a complete file and is never appended to.
             if (options.EnableResume && File.Exists(partPath))
             {
-                ifRange = TryReadValidator(validatorPath);
+                // Only a partial started for this same URL is resumed (#1027).
+                ifRange = TryReadValidator(validatorPath, url);
                 if (ifRange != null)
                     existingSize = new FileInfo(partPath).Length;
                 if (existingSize <= 0)
@@ -388,12 +406,14 @@ namespace TurboHTTP.Files
                             if (existingSize == 0)
                             {
                                 // The partial is now truncated and belongs to the new
-                                // representation: record its strong validator before writing its
-                                // bytes, so an interrupted download resumes only against the same
-                                // representation. No strong validator: it will not be resumed.
-                                WriteValidator(
+                                // representation: record its strong validator and URL before
+                                // writing its bytes, so an interrupted download resumes only
+                                // against the same representation of the same URL. No strong
+                                // validator, or a sidecar that cannot be written: not resumed.
+                                WriteValidatorBestEffort(
                                     validatorPath,
-                                    options.EnableResume ? SelectStrongValidator(response.Headers) : null);
+                                    options.EnableResume ? SelectStrongValidator(response.Headers) : null,
+                                    url);
                             }
 
                             byte[] buffer = ByteArrayPool.Rent(DownloadBufferSize);
@@ -465,6 +485,16 @@ namespace TurboHTTP.Files
                         }
                     }
                 }
+                catch (Exception ex) when (existingSize > 0 && !bodyComplete && !IsCancellation(ex, cancellationToken))
+                {
+                    // A resumed attempt that fails for any reason other than cancellation (a body
+                    // that cannot be decoded or read, a disk error) may fail the same way on every
+                    // later attempt: discard the partial so the next call starts over (#1026).
+                    // The file stream is closed here.
+                    TryDeleteFile(partPath);
+                    TryDeleteFile(validatorPath);
+                    throw;
+                }
                 finally
                 {
                     // Without resume an interrupted partial has no further use; an oversized one
@@ -475,7 +505,9 @@ namespace TurboHTTP.Files
 
                 // The destination only ever receives a complete, verified file.
                 CommitPartFile(partPath, destinationPath);
-                DeleteFileIfExists(validatorPath);
+
+                // The download succeeded: a sidecar left behind has no partial to resume.
+                TryDeleteFile(validatorPath);
 
                 return new DownloadResult
                 {
@@ -505,6 +537,11 @@ namespace TurboHTTP.Files
                 // Byte offsets are only meaningful against one fixed coding of the representation,
                 // and a content-coded range cannot be decoded on its own: keep downloads identity.
                 request.WithHeader("Accept-Encoding", "identity");
+
+                // A server may send a coded body anyway (objects stored with Content-Encoding).
+                // Opt out of transparent decoding so the partial holds the representation's wire
+                // bytes and a Range offset refers to the same bytes (RFC 9110 section 14.2, #1026).
+                request.WithMetadata(RequestMetadataKeys.DisableTransparentDecompression, true);
             }
 
             if (rangeStart > 0)
@@ -521,8 +558,11 @@ namespace TurboHTTP.Files
         /// True when a 206 response continues the partial file exactly up to the end of the
         /// representation: a single <c>Content-Range: bytes first-last/complete</c> with a known
         /// complete length, whose first byte equals the partial's length and whose last byte is
-        /// the representation's last byte (RFC 9110 section 14.4), and, when the response carries
-        /// an <c>ETag</c> and the stored validator is an entity-tag, the same entity-tag.
+        /// the representation's last byte (RFC 9110 section 14.4), and that repeats the stored
+        /// strong validator: the same entity-tag, or for a date validator the same
+        /// <c>Last-Modified</c>. Parts combine only when they share the same strong validator
+        /// (RFC 9110 section 15.3.7.3), so a 206 without it is not appended even when the server
+        /// should have honoured <c>If-Range</c> (#1027).
         /// </summary>
         private static bool IsResumableContinuation(HttpHeaders headers, long existingSize, string storedValidator)
         {
@@ -536,14 +576,21 @@ namespace TurboHTTP.Files
                 return false;
             }
 
-            if (storedValidator != null && storedValidator.Length > 0 && storedValidator[0] == '"')
+            if (string.IsNullOrEmpty(storedValidator))
+                return false;
+
+            if (storedValidator[0] == '"')
             {
+                // Strong comparison (RFC 9110 section 8.8.3.2): a weak or missing tag never matches.
                 var etag = headers.Get("ETag");
-                if (etag != null && !string.Equals(etag.Trim(), storedValidator, StringComparison.Ordinal))
-                    return false;
+                return etag != null && string.Equals(etag.Trim(), storedValidator, StringComparison.Ordinal);
             }
 
-            return true;
+            var lastModified = headers.Get("Last-Modified");
+            return lastModified != null &&
+                   TryParseHttpDate(lastModified.Trim(), out var responseDate) &&
+                   TryParseHttpDate(storedValidator, out var storedDate) &&
+                   responseDate == storedDate;
         }
 
         /// <summary>
@@ -667,15 +714,53 @@ namespace TurboHTTP.Files
             return true;
         }
 
-        private static string TryReadValidator(string validatorPath)
+        /// <summary>
+        /// The validator sidecar's content: the strong validator, a line feed, and the lowercase
+        /// hex SHA-256 of the request URL the partial was started for (#1027). The URL itself is
+        /// not stored, so a signed query string never reaches the disk.
+        /// </summary>
+        internal static string CreateValidatorRecord(string validator, string url)
+        {
+            return validator + "\n" + HashUrl(url);
+        }
+
+        private static string HashUrl(string url)
+        {
+            // IncrementalHash, like the checksum path: no CryptoConfig name lookup for stripping to break.
+            using (var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
+            {
+                sha256.AppendData(Encoding.UTF8.GetBytes(url));
+                return ToHexLower(sha256.GetHashAndReset());
+            }
+        }
+
+        private static string ToHexLower(byte[] hash)
+        {
+            return BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
+        }
+
+        /// <summary>
+        /// Reads the strong validator recorded for <paramref name="url"/>; null when the sidecar is
+        /// missing, unreadable, malformed, from an older format without a URL, or recorded for
+        /// another URL. Any null means the partial is not resumed.
+        /// </summary>
+        private static string TryReadValidator(string validatorPath, string url)
         {
             try
             {
                 var info = new FileInfo(validatorPath);
-                if (!info.Exists || info.Length == 0 || info.Length > MaxValidatorLength)
+                if (!info.Exists || info.Length == 0 || info.Length > MaxValidatorRecordLength)
                     return null;
 
-                var value = File.ReadAllText(validatorPath).Trim();
+                var record = File.ReadAllText(validatorPath);
+                int newline = record.IndexOf('\n');
+                if (newline <= 0 ||
+                    !string.Equals(record.Substring(newline + 1), HashUrl(url), StringComparison.Ordinal))
+                {
+                    return null;
+                }
+
+                var value = record.Substring(0, newline);
                 if (!IsSafeValidator(value))
                     return null;
 
@@ -692,7 +777,12 @@ namespace TurboHTTP.Files
             }
         }
 
-        private static void WriteValidator(string validatorPath, string validator)
+        /// <summary>
+        /// Records the partial's validator; the sidecar only enables resume, so a failed write
+        /// (a path over the platform limit, a directory or a read-only entry in the way, a full
+        /// disk) leaves no sidecar behind and the download continues without resume (#1021).
+        /// </summary>
+        private static void WriteValidatorBestEffort(string validatorPath, string validator, string url)
         {
             if (validator == null)
             {
@@ -700,7 +790,20 @@ namespace TurboHTTP.Files
                 return;
             }
 
-            File.WriteAllText(validatorPath, validator);
+            try
+            {
+                File.WriteAllText(validatorPath, CreateValidatorRecord(validator, url));
+            }
+            catch (IOException)
+            {
+                // Includes PathTooLongException and DirectoryNotFoundException. A half-written
+                // record fails the URL-hash check on read even if this delete fails too.
+                TryDeleteFile(validatorPath);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                TryDeleteFile(validatorPath);
+            }
         }
 
         private static void CommitPartFile(string partPath, string destinationPath)
@@ -732,6 +835,91 @@ namespace TurboHTTP.Files
         {
             if (File.Exists(path))
                 File.Delete(path);
+        }
+
+        private static void TryDeleteFile(string path)
+        {
+            try
+            {
+                DeleteFileIfExists(path);
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+
+        private static bool IsCancellation(Exception exception, CancellationToken cancellationToken)
+        {
+            // The request timeout and background expiry are transport cancellations too: the
+            // partial is intact and resumable.
+            return cancellationToken.IsCancellationRequested ||
+                   exception is OperationCanceledException ||
+                   (exception is UHttpException httpException &&
+                    (httpException.HttpError.Type == UHttpErrorType.Timeout ||
+                     httpException.HttpError.Type == UHttpErrorType.Cancelled));
+        }
+
+        /// <summary>
+        /// Rejects a destination outside <paramref name="basePath"/>. <see cref="Path.GetFullPath(string)"/>
+        /// is lexical, so the prefix test alone would pass a path through a symbolic link (or a
+        /// Windows junction) below the base that points outside it; every existing component
+        /// below the base, the destination and both sidecars must therefore not be a reparse
+        /// point (#1020). The base itself is the caller's and may contain links (Android's
+        /// <c>/data/user/0</c>, macOS <c>/var</c>). A link created between this check and the
+        /// open is not caught: netstandard2.1 has no no-follow open (#1497).
+        /// </summary>
+        private static void EnsureWithinBasePath(
+            string basePath,
+            string destinationPath,
+            string partPath,
+            string validatorPath)
+        {
+            var canonicalBase = EnsureTrailingDirectorySeparator(Path.GetFullPath(basePath));
+            if (!destinationPath.StartsWith(canonicalBase, PathComparison))
+                throw EscapesBasePath(canonicalBase, destinationPath);
+
+            if (IsLinkOrReparsePoint(partPath) || IsLinkOrReparsePoint(validatorPath))
+                throw EscapesBasePath(canonicalBase, destinationPath);
+
+            // Strictly below the base: the base keeps its trailing separator, so a component of
+            // the base itself is shorter than it.
+            for (var current = destinationPath;
+                 current != null && current.Length >= canonicalBase.Length;
+                 current = Path.GetDirectoryName(current))
+            {
+                if (IsLinkOrReparsePoint(current))
+                    throw EscapesBasePath(canonicalBase, destinationPath);
+            }
+        }
+
+        private static bool IsLinkOrReparsePoint(string path)
+        {
+            try
+            {
+                // Mono, IL2CPP and .NET report a symbolic link (also a dangling one) as
+                // ReparsePoint from lstat; Windows reports junctions and symlinks the same way.
+                return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+            }
+            catch (FileNotFoundException)
+            {
+                return false;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return false;
+            }
+        }
+
+        private static ArgumentException EscapesBasePath(string canonicalBase, string destinationPath)
+        {
+            return new ArgumentException(
+                "Destination path escapes the allowed base directory (lexically, or through a " +
+                "symbolic link or reparse point below it). " +
+                $"Base: {canonicalBase}, Resolved: {destinationPath}",
+                nameof(destinationPath));
         }
 
         private static string EnsureTrailingDirectorySeparator(string path)
@@ -874,23 +1062,18 @@ namespace TurboHTTP.Files
 
             internal string GetMd5HexAndReset()
             {
-                return ToHexLower(_md5.GetHashAndReset());
+                return FileDownloader.ToHexLower(_md5.GetHashAndReset());
             }
 
             internal string GetSha256HexAndReset()
             {
-                return ToHexLower(_sha256.GetHashAndReset());
+                return FileDownloader.ToHexLower(_sha256.GetHashAndReset());
             }
 
             public void Dispose()
             {
                 _md5?.Dispose();
                 _sha256?.Dispose();
-            }
-
-            private static string ToHexLower(byte[] hash)
-            {
-                return BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
             }
         }
     }
