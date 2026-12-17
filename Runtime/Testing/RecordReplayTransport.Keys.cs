@@ -10,17 +10,15 @@ namespace TurboHTTP.Testing
 {
     public sealed partial class RecordReplayTransport
     {
-        private string BuildRequestKey(UHttpRequest request)
+        // Body part of the key of an incoming request with an in-memory body. Version-1 recordings hashed the raw
+        // body; later ones hash the body as recorded, after redaction (#1079). A body redaction leaves unchanged is
+        // hashed in place, without the copy RedactBodyIfNeeded makes.
+        private string ComputeKeyBodyHash(ReadOnlyMemory<byte> body, HttpHeaders headers)
         {
-            var normalizedUrl = NormalizeUriForKey(request.Uri);
-            string bodyHash;
-            if (!request.Content.TryGetBufferedData(out var bufferedBody))
-                bodyHash = "sha256:empty";
-            else if (_rawBodyRequestKeys)
-                bodyHash = ComputeBodyHash(bufferedBody, _keySalt);
-            else
-                bodyHash = ComputeBodyHash(RedactBodyIfNeeded(bufferedBody, request.Headers), _keySalt); // #1079
-            return BuildRequestKey(request.Method.ToUpperString(), normalizedUrl, request.Headers, bodyHash);
+            if (_rawBodyRequestKeys || !BodyNeedsRedaction(ClassifyBody(headers?.Get("Content-Type"))))
+                return ComputeBodyHash(body, _keySalt);
+
+            return ComputeBodyHash(RedactBodyIfNeeded(body, headers), _keySalt);
         }
 
         private string BuildRequestKeyFromEntry(RecordingEntryDto entry)
@@ -30,7 +28,7 @@ namespace TurboHTTP.Testing
                 entry.Method,
                 entry.Url,
                 keyHeaders,
-                entry.RequestBodyHash ?? "sha256:empty");
+                entry.RequestBodyHash ?? EmptyBodyHash);
         }
 
         private string BuildRequestKey(string method, string normalizedUrl, HttpHeaders headers, string bodyHash)
@@ -53,7 +51,7 @@ namespace TurboHTTP.Testing
                 "|",
                 headerSignature,
                 "|",
-                bodyHash ?? "sha256:empty");
+                bodyHash ?? EmptyBodyHash);
         }
 
         private static string BuildRelaxedKey(string method, string normalizedUrl)
@@ -106,17 +104,9 @@ namespace TurboHTTP.Testing
             return _matchHeaders.Contains(headerName);
         }
 
-        private string NormalizeUriForStorage(Uri uri)
-        {
-            return NormalizeUri(uri, redactSensitiveQueryValues: true);
-        }
-
-        private string NormalizeUriForKey(Uri uri)
-        {
-            return NormalizeUri(uri, redactSensitiveQueryValues: true);
-        }
-
-        private string NormalizeUri(Uri uri, bool redactSensitiveQueryValues)
+        // The URL as stored in an entry and as matched: one form, so a key re-derived from a stored URL
+        // (BuildRequestKeyFromEntry) equals the key of the live request.
+        private string NormalizeUri(Uri uri)
         {
             if (uri == null)
                 return string.Empty;
@@ -130,7 +120,7 @@ namespace TurboHTTP.Testing
                 : host + ":" + uri.Port.ToString(CultureInfo.InvariantCulture);
 
             var path = string.IsNullOrEmpty(uri.AbsolutePath) ? "/" : uri.AbsolutePath;
-            var normalizedQuery = NormalizeQuery(uri.Query, redactSensitiveQueryValues);
+            var normalizedQuery = NormalizeQuery(uri.Query);
 
             return string.Concat(
                 scheme,
@@ -140,7 +130,11 @@ namespace TurboHTTP.Testing
                 normalizedQuery);
         }
 
-        private string NormalizeQuery(string query, bool redactSensitiveQueryValues)
+        // Sorted query with the values of sensitive parameters replaced by the placeholder. A component without
+        // '=' has no name a policy could select (RFC 3986 section 3.4: the query is opaque), and may be a whole
+        // credential such as a pre-signed ?SIGNEDTOKEN, so it is replaced by the placeholder too (#1404); the
+        // live request is normalized the same way, so it still matches.
+        private string NormalizeQuery(string query)
         {
             if (string.IsNullOrEmpty(query))
                 return string.Empty;
@@ -162,18 +156,15 @@ namespace TurboHTTP.Testing
                 string value;
                 if (equalsIndex < 0)
                 {
-                    key = segment;
+                    key = _redactionPolicy.RedactedValue;
                     value = string.Empty;
                 }
                 else
                 {
                     key = segment.Substring(0, equalsIndex);
-                    value = segment.Substring(equalsIndex + 1);
-                }
-
-                if (redactSensitiveQueryValues && _redactionPolicy.ShouldRedactQueryParameter(Uri.UnescapeDataString(key)))
-                {
-                    value = _redactionPolicy.RedactedValue;
+                    value = _redactionPolicy.ShouldRedactQueryParameter(Uri.UnescapeDataString(key))
+                        ? _redactionPolicy.RedactedValue
+                        : segment.Substring(equalsIndex + 1);
                 }
 
                 items.Add(new KeyValuePair<string, string>(key, value));

@@ -1,15 +1,12 @@
 #pragma warning disable UAL0010, UAL0013 // Unity 6.7 domain-reload analyzer (#1327)
 using System;
 using System.Buffers;
-using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
-using System.Reflection;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -132,7 +129,7 @@ namespace TurboHTTP.Testing
             return false;
         }
 
-        private static string NormalizeFieldName(string name)
+        internal static string NormalizeFieldName(string name)
         {
             if (string.IsNullOrEmpty(name))
                 return string.Empty;
@@ -197,6 +194,13 @@ namespace TurboHTTP.Testing
         public RecordReplayMode Mode { get; set; } = RecordReplayMode.Passthrough;
         public string RecordingPath { get; set; }
         public RecordReplayMismatchPolicy MismatchPolicy { get; set; } = RecordReplayMismatchPolicy.Strict;
+        /// <summary>
+        /// What recordings redact (default: <see cref="RecordReplayRedactionPolicy.CreateDefault"/>). The transport
+        /// copies the policy when it is constructed: later changes to its name sets or
+        /// <see cref="RecordReplayRedactionPolicy.RedactedValue"/> do not affect that transport, and a <c>null</c>
+        /// <see cref="RecordReplayRedactionPolicy.RedactedValue"/> is replaced by
+        /// <see cref="RecordReplayRedactionPolicy.DefaultRedactedValue"/>.
+        /// </summary>
         public RecordReplayRedactionPolicy RedactionPolicy { get; set; } = RecordReplayRedactionPolicy.CreateDefault();
         public bool AutoFlushOnDispose { get; set; } = true;
         public Action<string> Logger { get; set; }
@@ -225,6 +229,16 @@ namespace TurboHTTP.Testing
     /// Transport wrapper that records HTTP interactions to disk or replays them deterministically.
     /// Uses schema-versioned DTOs and a stable request key for replay matching.
     /// </summary>
+    /// <remarks>
+    /// The request key holds the method, the redacted URL, the match headers and a hash of the whole request
+    /// body (SHA-256, or HMAC-SHA256 under the recording's salt), taken after body redaction and fed in chunks.
+    /// A stream-backed body is hashed through a fresh read session when it can be read again (a file body, a
+    /// seekable stream, a body factory). A non-replayable stream, or a stream-backed JSON, form or multipart
+    /// body (which would be hashed unredacted), is not read: its key carries <c>body-not-compared</c>, the
+    /// recording logs that, and a mismatch message says so, so such requests match whatever body they send.
+    /// A query component without <c>=</c> (such as <c>?SIGNEDTOKEN</c>) is stored, and matched, as the redaction
+    /// placeholder, and URL-valued response headers lose their fragment.
+    /// </remarks>
     public sealed partial class RecordReplayTransport : IHttpTransport
     {
         // Version 2 (#1079): RequestBodyHash and the body part of RequestKey are computed over the redacted
@@ -236,8 +250,9 @@ namespace TurboHTTP.Testing
 
         /// <summary>Default for <see cref="RecordReplayTransportOptions.MaxRecordBytes"/> (16 MB).</summary>
         public const long DefaultMaxRecordBytes = 16L * 1024 * 1024;
-        private const int LargeBodyThresholdBytes = 1024 * 1024;
-        private const int BodyEdgeSliceBytes = 64 * 1024;
+        private const string EmptyBodyHash = "sha256:empty";
+        // Key body part of a request whose body is not read (see the class remarks, #1080).
+        private const string BodyNotComparedHash = "body-not-compared";
         private static readonly Encoding Utf8 = new UTF8Encoding(false);
         private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, throwOnInvalidBytes: true);
 
@@ -270,7 +285,8 @@ namespace TurboHTTP.Testing
         private readonly RecordReplayMode _mode;
         private readonly string _recordingPath;
         private readonly RecordReplayMismatchPolicy _mismatchPolicy;
-        private readonly RecordReplayRedactionPolicy _redactionPolicy;
+        // Immutable copy of the caller's policy (#1083).
+        private readonly RedactionSnapshot _redactionPolicy;
         private readonly bool _autoFlushOnDispose;
         private readonly Action<string> _logger;
         private readonly HashSet<string> _matchHeaders;
@@ -317,7 +333,7 @@ namespace TurboHTTP.Testing
             _mode = options.Mode;
             _recordingPath = options.RecordingPath;
             _mismatchPolicy = options.MismatchPolicy;
-            _redactionPolicy = options.RedactionPolicy ?? RecordReplayRedactionPolicy.CreateDefault();
+            _redactionPolicy = new RedactionSnapshot(options.RedactionPolicy ?? RecordReplayRedactionPolicy.CreateDefault());
             _autoFlushOnDispose = options.AutoFlushOnDispose;
             _logger = options.Logger;
             _matchHeaders = new HashSet<string>(
@@ -419,7 +435,10 @@ namespace TurboHTTP.Testing
                 return;
             }
 
-            if (TryResolveReplay(request, out var entry, out var fallbackToInner, out var mismatchMessage))
+            var requestBodyHash = request.Content.TryGetBufferedData(out var bufferedBody)
+                ? ComputeKeyBodyHash(bufferedBody, request.Headers)
+                : await ComputeStreamingBodyHashAsync(request, cancellationToken).ConfigureAwait(false);
+            if (TryResolveReplay(request, requestBodyHash, out var entry, out var fallbackToInner, out var mismatchMessage))
             {
                 safeHandler.OnRequestStart(request, context);
                 cancellationToken.ThrowIfCancellationRequested();
@@ -526,7 +545,16 @@ namespace TurboHTTP.Testing
             if (_innerTransport == null)
                 throw new InvalidOperationException("Record mode requires an inner transport.");
 
-            var recordingHandler = new RecordingHandler(this, request, handler, cancellationToken);
+            // A stream-backed body is hashed before the inner transport sends it: afterwards a replayable body
+            // could still be in use by that send (a server may answer before the upload ends).
+            string streamingBodyHash = null;
+            if (!request.Content.TryGetBufferedData(out _))
+            {
+                streamingBodyHash = await ComputeStreamingBodyHashAsync(request, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            var recordingHandler = new RecordingHandler(this, request, handler, cancellationToken, streamingBodyHash);
 
             try
             {
@@ -564,6 +592,7 @@ namespace TurboHTTP.Testing
 
         private bool TryResolveReplay(
             UHttpRequest request,
+            string requestBodyHash,
             out RecordingEntryDto entry,
             out bool fallbackToInner,
             out string mismatchMessage)
@@ -572,7 +601,8 @@ namespace TurboHTTP.Testing
             fallbackToInner = false;
             mismatchMessage = null;
 
-            var strictKey = BuildRequestKey(request);
+            var normalizedUrl = NormalizeUri(request.Uri);
+            var strictKey = BuildRequestKey(request.Method.ToUpperString(), normalizedUrl, request.Headers, requestBodyHash);
             if (TryDequeue(_replayByRequestKey, strictKey, out entry))
             {
                 return true;
@@ -580,10 +610,10 @@ namespace TurboHTTP.Testing
 
             if (_mismatchPolicy == RecordReplayMismatchPolicy.Relaxed)
             {
-                var relaxedKey = BuildRelaxedKey(request.Method.ToUpperString(), NormalizeUriForKey(request.Uri));
+                var relaxedKey = BuildRelaxedKey(request.Method.ToUpperString(), normalizedUrl);
                 if (TryDequeue(_replayByRelaxedKey, relaxedKey, out entry))
                 {
-                    Log($"RecordReplay mismatch relaxed: using relaxed key match for '{request.Method} {NormalizeUriForStorage(request.Uri)}'.");
+                    Log($"RecordReplay mismatch relaxed: using relaxed key match for '{request.Method} {normalizedUrl}'.");
                     return true;
                 }
             }
@@ -591,6 +621,8 @@ namespace TurboHTTP.Testing
             mismatchMessage =
                 $"No replay recording matched request key '{strictKey}'. " +
                 $"Mode={_mode}, MismatchPolicy={_mismatchPolicy}, RecordingPath='{_recordingPath}'.";
+            if (requestBodyHash == BodyNotComparedHash)
+                mismatchMessage += " " + BodyNotComparedNote;
 
             if (_mismatchPolicy == RecordReplayMismatchPolicy.Warn && _innerTransport != null)
             {
@@ -666,24 +698,41 @@ namespace TurboHTTP.Testing
 
         private void RecordInteraction(
             UHttpRequest request,
+            string streamingBodyHash,
             HttpStatusCode? statusCode,
             HttpHeaders responseHeaders,
             ReadOnlySequence<byte> responseBody,
             UHttpError error,
             bool threwException)
         {
-            var normalizedUrl = NormalizeUriForStorage(request.Uri);
-            var requestBody = request.Content.TryGetBufferedData(out var bufferedRequestBody)
-                ? bufferedRequestBody
-                : ReadOnlyMemory<byte>.Empty;
-            // The HMAC key (KeySalt) is stored in the file, so the digest is taken over the redacted body:
-            // a redacted value never enters it and cannot be guessed from it (#1079). Replay redacts the
-            // incoming request the same way before hashing (BuildRequestKey).
-            var redactedRequestBody = RedactBodyIfNeeded(requestBody, request.Headers);
-            var requestHash = ComputeBodyHash(redactedRequestBody, _keySalt);
+            var normalizedUrl = NormalizeUri(request.Uri);
+            byte[] redactedRequestBody = null;
+            string requestHash;
+            if (request.Content.TryGetBufferedData(out var bufferedRequestBody))
+            {
+                // The HMAC key (KeySalt) is stored in the file, so the digest is taken over the redacted body:
+                // a redacted value never enters it and cannot be guessed from it (#1079). Replay redacts the
+                // incoming request the same way before hashing (ComputeKeyBodyHash).
+                redactedRequestBody = RedactBodyIfNeeded(bufferedRequestBody, request.Headers);
+                requestHash = ComputeBodyHash(redactedRequestBody, _keySalt);
+            }
+            else
+            {
+                requestHash = streamingBodyHash ?? BodyNotComparedHash;
+                if (requestHash == BodyNotComparedHash)
+                {
+                    Log(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "RecordReplay: the request body of {0} {1} is not part of the match key. {2}",
+                        request.Method.ToUpperString(),
+                        normalizedUrl,
+                        BodyNotComparedNote));
+                }
+            }
+
             var requestKey = BuildRequestKey(
                 request.Method.ToUpperString(),
-                NormalizeUriForKey(request.Uri),
+                normalizedUrl,
                 request.Headers,
                 requestHash);
 
@@ -789,6 +838,7 @@ namespace TurboHTTP.Testing
             private readonly RecordReplayTransport _owner;
             private readonly IHttpHandler _inner;
             private readonly CancellationToken _cancellationToken;
+            private readonly string _streamingBodyHash;
             private SegmentedBuffer _responseBody;
             private UHttpRequest _request;
             private HttpHeaders _responseHeaders;
@@ -799,12 +849,14 @@ namespace TurboHTTP.Testing
                 RecordReplayTransport owner,
                 UHttpRequest request,
                 IHttpHandler inner,
-                CancellationToken cancellationToken)
+                CancellationToken cancellationToken,
+                string streamingBodyHash)
             {
                 _owner = owner ?? throw new ArgumentNullException(nameof(owner));
                 _request = request ?? throw new ArgumentNullException(nameof(request));
                 _inner = inner ?? throw new ArgumentNullException(nameof(inner));
                 _cancellationToken = cancellationToken;
+                _streamingBodyHash = streamingBodyHash;
             }
 
             public bool TerminalCallbackSeen { get; private set; }
@@ -911,6 +963,7 @@ namespace TurboHTTP.Testing
                 {
                     _owner.RecordInteraction(
                         _request,
+                        _streamingBodyHash,
                         (HttpStatusCode)_statusCode,
                         _responseHeaders,
                         _responseBody?.AsSequence() ?? ReadOnlySequence<byte>.Empty,
@@ -928,22 +981,44 @@ namespace TurboHTTP.Testing
                 EnsureRequestStarted(context);
                 TerminalCallbackSeen = true;
 
-                try
+                if (IsCallerCancellation(error))
                 {
-                    _owner.RecordInteraction(
-                        _request,
-                        _responseHeaders != null ? (HttpStatusCode?)_statusCode : null,
-                        _responseHeaders,
-                        _responseBody?.AsSequence() ?? ReadOnlySequence<byte>.Empty,
-                        error?.HttpError,
-                        threwException: true);
-                }
-                finally
-                {
+                    // The caller cancelled (for example mid-body, after the drain above rethrew and the inner
+                    // transport's callback wrapper turned that into an error): nothing happened that a replay
+                    // should reproduce, so no entry is recorded (#1086). The error still reaches the caller.
                     DisposeBufferedBody();
+                }
+                else
+                {
+                    try
+                    {
+                        _owner.RecordInteraction(
+                            _request,
+                            _streamingBodyHash,
+                            _responseHeaders != null ? (HttpStatusCode?)_statusCode : null,
+                            _responseHeaders,
+                            _responseBody?.AsSequence() ?? ReadOnlySequence<byte>.Empty,
+                            error?.HttpError,
+                            threwException: true);
+                    }
+                    finally
+                    {
+                        DisposeBufferedBody();
+                    }
                 }
 
                 _inner.OnResponseError(error, context);
+            }
+
+            // The error is, or wraps, a cancellation (CancellationClassification) or is typed Cancelled, and the
+            // caller's token has fired.
+            private bool IsCallerCancellation(UHttpException error)
+            {
+                if (error == null || !_cancellationToken.IsCancellationRequested)
+                    return false;
+
+                return error.HttpError?.Type == UHttpErrorType.Cancelled
+                       || CancellationClassification.TryGetCallerCancellation(error, _cancellationToken, out _);
             }
 
             public void DisposeBufferedBody()
@@ -994,7 +1069,7 @@ namespace TurboHTTP.Testing
                     "at least {3} bytes received). Recordings are never truncated: raise MaxRecordBytes " +
                     "or exclude this request from recording.",
                     _request.Method.ToUpperString(),
-                    _owner.NormalizeUriForStorage(_request.Uri),
+                    _owner.NormalizeUri(_request.Uri),
                     _owner._maxRecordBytes,
                     observedBytes);
                 _owner.MarkRecordingFailed(message);
@@ -1027,7 +1102,6 @@ namespace TurboHTTP.Testing
             }
         }
 
-        [Serializable]
         private sealed class RecordingFileDto
         {
             public int Version { get; set; }
@@ -1037,7 +1111,6 @@ namespace TurboHTTP.Testing
             public List<RecordingEntryDto> Entries { get; set; } = new List<RecordingEntryDto>();
         }
 
-        [Serializable]
         private sealed class RecordingEntryDto
         {
             public long Sequence { get; set; }
@@ -1055,7 +1128,6 @@ namespace TurboHTTP.Testing
             public long TimestampUtcTicks { get; set; }
         }
 
-        [Serializable]
         private sealed class RecordingErrorDto
         {
             public string Type { get; set; }

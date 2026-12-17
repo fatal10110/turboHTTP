@@ -10,7 +10,8 @@ namespace TurboHTTP.Core.Internal
     /// caller-supplied predicate selects. Without a predicate (redact everything) a query component with no
     /// <c>=</c> is replaced whole and the fragment is dropped (RFC 3986 sections 3.4, 3.5: the query is opaque and
     /// the fragment is never sent but may carry a token); with a predicate both are kept, since a key-less
-    /// component has no name to select (#1068).
+    /// component has no name to select (#1068), unless the caller also asks for the opaque parts to be
+    /// redacted (record/replay recordings, #1404).
     /// </summary>
     internal static class UrlRedaction
     {
@@ -20,17 +21,19 @@ namespace TurboHTTP.Core.Internal
         /// Returns <paramref name="url"/> with user-info and query values replaced by
         /// <paramref name="placeholder"/>. <paramref name="redactQueryName"/> selects the parameters whose
         /// value is replaced (it receives the unescaped name); <c>null</c> replaces every value, replaces a
-        /// key-less query component whole and drops the fragment. Returns the same instance when nothing needs
-        /// redacting.
+        /// key-less query component whole and drops the fragment. <paramref name="redactOpaqueParts"/> does the
+        /// latter two with a predicate as well (a key-less component has no name a predicate could select, and the
+        /// fragment may carry a token). Returns the same instance when nothing needs redacting.
         /// </summary>
         internal static string RedactUrl(
             string url,
             Func<string, bool> redactQueryName = null,
-            string placeholder = Placeholder)
+            string placeholder = Placeholder,
+            bool redactOpaqueParts = false)
         {
-            var redactAll = redactQueryName == null;
+            var redactOpaque = redactOpaqueParts || redactQueryName == null;
             if (string.IsNullOrEmpty(url)
-                || (url.IndexOf('?') < 0 && url.IndexOf('@') < 0 && (!redactAll || url.IndexOf('#') < 0)))
+                || (url.IndexOf('?') < 0 && url.IndexOf('@') < 0 && (!redactOpaque || url.IndexOf('#') < 0)))
             {
                 return url;
             }
@@ -52,10 +55,11 @@ namespace TurboHTTP.Core.Internal
                     queryIndex + 1,
                     beforeFragmentLength,
                     redactQueryName,
-                    placeholder);
+                    placeholder,
+                    redactOpaque);
             }
 
-            if (fragmentIndex >= 0 && !redactAll)
+            if (fragmentIndex >= 0 && !redactOpaque)
                 builder.Append(url, fragmentIndex, url.Length - fragmentIndex);
 
             return builder.ToString();
@@ -134,24 +138,26 @@ namespace TurboHTTP.Core.Internal
         /// Redacts the URI parts of a URL-valued header (see <see cref="IsUrlValuedHeader"/>): the whole
         /// value of <c>Location</c>, <c>Content-Location</c> and <c>Referer</c>, every <c>&lt;...&gt;</c>
         /// target of <c>Link</c>, and the target of <c>Refresh</c> (with or without the <c>url=</c> prefix). Other headers are returned as is.
+        /// <paramref name="redactOpaqueParts"/> is passed to <see cref="RedactUrl"/> for each URI.
         /// </summary>
         internal static string RedactUrlHeaderValue(
             string headerName,
             string value,
             Func<string, bool> redactQueryName = null,
-            string placeholder = Placeholder)
+            string placeholder = Placeholder,
+            bool redactOpaqueParts = false)
         {
             if (string.IsNullOrEmpty(value) || !IsUrlValuedHeader(headerName))
                 return value;
 
             var name = headerName.Trim();
             if (string.Equals(name, "Link", StringComparison.OrdinalIgnoreCase))
-                return RedactLinkTargets(value, redactQueryName, placeholder);
+                return RedactLinkTargets(value, redactQueryName, placeholder, redactOpaqueParts);
 
             if (string.Equals(name, "Refresh", StringComparison.OrdinalIgnoreCase))
-                return RedactRefreshTarget(value, redactQueryName, placeholder);
+                return RedactRefreshTarget(value, redactQueryName, placeholder, redactOpaqueParts);
 
-            return RedactUrl(value, redactQueryName, placeholder);
+            return RedactUrl(value, redactQueryName, placeholder, redactOpaqueParts);
         }
 
         /// <summary>
@@ -175,7 +181,11 @@ namespace TurboHTTP.Core.Internal
         /// optional and may carry whitespace around <c>=</c>. A value that does not start with a time is
         /// redacted as a whole URL (conservative).
         /// </summary>
-        private static string RedactRefreshTarget(string value, Func<string, bool> redactQueryName, string placeholder)
+        private static string RedactRefreshTarget(
+            string value,
+            Func<string, bool> redactQueryName,
+            string placeholder,
+            bool redactOpaqueParts)
         {
             var length = value.Length;
             var i = SkipWhitespace(value, 0);
@@ -184,7 +194,7 @@ namespace TurboHTTP.Core.Internal
                 i++;
 
             if (i == timeStart)
-                return RedactUrl(value, redactQueryName, placeholder);
+                return RedactUrl(value, redactQueryName, placeholder, redactOpaqueParts);
 
             i = SkipWhitespace(value, i);
             if (i < length && (value[i] == ';' || value[i] == ','))
@@ -211,7 +221,7 @@ namespace TurboHTTP.Core.Internal
             }
 
             var target = value.Substring(targetStart, targetEnd - targetStart);
-            var redactedTarget = RedactUrl(target, redactQueryName, placeholder);
+            var redactedTarget = RedactUrl(target, redactQueryName, placeholder, redactOpaqueParts);
             return ReferenceEquals(redactedTarget, target)
                 ? value
                 : value.Substring(0, targetStart) + redactedTarget + value.Substring(targetEnd);
@@ -226,7 +236,11 @@ namespace TurboHTTP.Core.Internal
             return index;
         }
 
-        private static string RedactLinkTargets(string value, Func<string, bool> redactQueryName, string placeholder)
+        private static string RedactLinkTargets(
+            string value,
+            Func<string, bool> redactQueryName,
+            string placeholder,
+            bool redactOpaqueParts)
         {
             StringBuilder builder = null;
             var copied = 0;
@@ -238,7 +252,7 @@ namespace TurboHTTP.Core.Internal
                     close = value.Length;
 
                 var target = value.Substring(open + 1, close - open - 1);
-                var redacted = RedactUrl(target, redactQueryName, placeholder);
+                var redacted = RedactUrl(target, redactQueryName, placeholder, redactOpaqueParts);
                 if (!ReferenceEquals(redacted, target))
                 {
                     builder ??= new StringBuilder(value.Length + 16);
@@ -300,7 +314,8 @@ namespace TurboHTTP.Core.Internal
             int start,
             int end,
             Func<string, bool> redactQueryName,
-            string placeholder)
+            string placeholder,
+            bool redactKeyless)
         {
             var pairStart = start;
             while (pairStart <= end)
@@ -313,8 +328,9 @@ namespace TurboHTTP.Core.Internal
                 if (equals < 0)
                 {
                     // A component without '=' is opaque data (RFC 3986 section 3.4), such as ?SIGNEDTOKEN: it is
-                    // replaced whole when every value is redacted; a predicate has no name to select it by.
-                    if (redactQueryName == null && pairEnd > pairStart)
+                    // replaced whole when every value is redacted or the caller asks for it; a predicate has no
+                    // name to select it by.
+                    if (redactKeyless && pairEnd > pairStart)
                         builder.Append(placeholder);
                     else
                         builder.Append(url, pairStart, pairEnd - pairStart);
