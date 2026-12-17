@@ -28,7 +28,7 @@ namespace TurboHTTP.Middleware
         // Written by OnRequestStart, read by OnResponseStartAsync of the same dispatch.
         private int _isHeadRequest;
 
-        private enum CompressionKind
+        internal enum CompressionKind
         {
             Gzip,
             Deflate
@@ -116,7 +116,7 @@ namespace TurboHTTP.Middleware
                 body.Abort();
                 _inner.OnResponseError(
                     CreateDecompressionError(
-                        new IOException(
+                        new DecompressionLimitException(
                             $"Compressed response body exceeded the maximum size ({_maxCompressedBodySizeBytes} bytes).")),
                     context);
                 return;
@@ -263,7 +263,7 @@ namespace TurboHTTP.Middleware
                     {
                         if (decompressionStream.Read(probe) > 0)
                         {
-                            throw new IOException(
+                            throw new DecompressionLimitException(
                                 $"Response decompression exceeded the maximum size ({maxDecompressedBodySizeBytes} bytes).");
                         }
 
@@ -290,7 +290,7 @@ namespace TurboHTTP.Middleware
             }
         }
 
-        private sealed class DecompressionBodySource : IResponseBodySource
+        internal sealed class DecompressionBodySource : IResponseBodySource
         {
             private const int DecodeToEndBufferBytes = 16 * 1024;
 
@@ -311,6 +311,13 @@ namespace TurboHTTP.Middleware
             private int _completed;
             private int _lifecycle;
             private int _disposed;
+
+            // #776: the decoder chain has one owner at a time. A read in flight owns it until it unwinds; Abort and
+            // DisposeAsync release it only when no read is in flight, else the read releases it on its way out.
+            // Both sides write with a full fence (Interlocked) before they read the other side's field, so at least
+            // one of them sees the other and the chain is always released, exactly once (_streamsReleased).
+            private int _readsInFlight;
+            private int _streamsReleased;
 
             internal DecompressionBodySource(
                 IResponseBodySource inner,
@@ -360,6 +367,9 @@ namespace TurboHTTP.Middleware
                 return false;
             }
 
+            /// <summary>Test view (#776): true once the decoder chain was released.</summary>
+            internal bool DecoderReleased => Volatile.Read(ref _streamsReleased) != 0;
+
             public async ValueTask<int> ReadAsync(Memory<byte> destination, CancellationToken ct)
             {
                 ThrowIfDisposed();
@@ -371,49 +381,69 @@ namespace TurboHTTP.Middleware
                 if (Volatile.Read(ref _completed) != 0)
                     return 0;
 
-                // Synchronous source reads inside the chain have no token argument; they observe this read's (#774).
-                _budget.CancellationToken = ct;
+                // #776: publish the read before using the chain, then re-check: an Abort that ran before this
+                // increment released the chain and set _disposed first, so the check below stops this read.
+                Interlocked.Increment(ref _readsInFlight);
                 try
                 {
-                    var remainingBudget = _maxDecompressedBodySizeBytes - Interlocked.Read(ref _bytesRead);
-                    if (remainingBudget <= 0)
-                        return await ProbePastLimitAsync(ct).ConfigureAwait(false);
+                    ThrowIfDisposed();
 
-                    var boundedDestination = destination.Slice(
-                        0,
-                        (int)Math.Min(destination.Length, remainingBudget));
-
-                    var read = await ReadFromDecompressionStreamAsync(boundedDestination, ct).ConfigureAwait(false);
-                    if (read == 0)
+                    // Synchronous source reads inside the chain have no token argument; they observe this read's (#774).
+                    _budget.CancellationToken = ct;
+                    try
                     {
-                        Volatile.Write(ref _completed, 1);
-                        return 0;
+                        var remainingBudget = _maxDecompressedBodySizeBytes - Interlocked.Read(ref _bytesRead);
+                        if (remainingBudget <= 0)
+                            return await ProbePastLimitAsync(ct).ConfigureAwait(false);
+
+                        var boundedDestination = destination.Slice(
+                            0,
+                            (int)Math.Min(destination.Length, remainingBudget));
+
+                        var read = await ReadFromDecompressionStreamAsync(boundedDestination, ct).ConfigureAwait(false);
+
+                        // An Abort or dispose while this read was in flight ends it with an exception (#776).
+                        ThrowIfDisposed();
+                        if (read == 0)
+                        {
+                            Volatile.Write(ref _completed, 1);
+                            return 0;
+                        }
+
+                        var totalRead = Interlocked.Add(ref _bytesRead, read);
+                        if (totalRead > _maxDecompressedBodySizeBytes)
+                            ThrowLimitExceeded();
+
+                        return read;
                     }
-
-                    var totalRead = Interlocked.Add(ref _bytesRead, read);
-                    if (totalRead > _maxDecompressedBodySizeBytes)
-                        ThrowLimitExceeded();
-
-                    return read;
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (UHttpException)
+                    {
+                        Abort();
+                        throw;
+                    }
+                    catch (InvalidDataException ex)
+                    {
+                        Abort();
+                        throw CreateDecompressionError(ex);
+                    }
+                    catch (IOException ex)
+                    {
+                        Abort();
+                        throw CreateDecompressionError(ex);
+                    }
                 }
-                catch (OperationCanceledException)
+                finally
                 {
-                    throw;
-                }
-                catch (UHttpException)
-                {
-                    Abort();
-                    throw;
-                }
-                catch (InvalidDataException ex)
-                {
-                    Abort();
-                    throw CreateDecompressionError(ex);
-                }
-                catch (IOException ex)
-                {
-                    Abort();
-                    throw CreateDecompressionError(ex);
+                    // The last read out releases the chain when an Abort or dispose came while it was in flight.
+                    if (Interlocked.Decrement(ref _readsInFlight) == 0 &&
+                        Volatile.Read(ref _lifecycle) != LifecycleOpen)
+                    {
+                        ReleaseStreams();
+                    }
                 }
             }
 
@@ -439,14 +469,24 @@ namespace TurboHTTP.Middleware
                 var previous = Interlocked.CompareExchange(ref _lifecycle, LifecycleClosed, LifecycleOpen);
                 if (previous == LifecycleOpen)
                 {
+                    // #776: aborting the inner source ends a pending read; the decoder chain is released here only
+                    // when no read is in flight, else by that read as it unwinds (never under a running inflater).
                     Interlocked.Exchange(ref _disposed, 1);
-                    DisposeStreams();
-                    _inner.Abort();
+                    try
+                    {
+                        _inner.Abort();
+                    }
+                    finally
+                    {
+                        ReleaseStreamsIfIdle();
+                    }
+
                     return;
                 }
 
                 // While DisposeAsync waits on the inner source's own dispose (which may drain the connection), Abort
-                // still tears the inner source down (#779). DisposeAsync already released the decoder streams.
+                // still tears the inner source down (#779). DisposeAsync already released (or handed off) the
+                // decoder streams.
                 if (previous == LifecycleDisposing &&
                     Interlocked.CompareExchange(ref _lifecycle, LifecycleClosed, LifecycleDisposing) == LifecycleDisposing)
                 {
@@ -481,7 +521,7 @@ namespace TurboHTTP.Middleware
                     return;
 
                 Interlocked.Exchange(ref _disposed, 1);
-                DisposeStreams();
+                ReleaseStreamsIfIdle();
 
                 var disposed = false;
                 try
@@ -522,6 +562,7 @@ namespace TurboHTTP.Middleware
             {
                 var overflowProbe = new byte[1];
                 var read = await ReadFromDecompressionStreamAsync(overflowProbe, ct).ConfigureAwait(false);
+                ThrowIfDisposed();
                 if (read == 0)
                 {
                     Volatile.Write(ref _completed, 1);
@@ -536,7 +577,7 @@ namespace TurboHTTP.Middleware
             {
                 Abort();
                 throw CreateDecompressionError(
-                    new IOException(
+                    new DecompressionLimitException(
                         $"Response decompression exceeded the maximum size ({_maxDecompressedBodySizeBytes} bytes)."));
             }
 
@@ -549,8 +590,17 @@ namespace TurboHTTP.Middleware
                 return _decompressionStream.ReadAsync(destination, ct);
             }
 
-            private void DisposeStreams()
+            private void ReleaseStreamsIfIdle()
             {
+                if (Volatile.Read(ref _readsInFlight) == 0)
+                    ReleaseStreams();
+            }
+
+            private void ReleaseStreams()
+            {
+                if (Interlocked.Exchange(ref _streamsReleased, 1) != 0)
+                    return;
+
                 // Disposal runs after the body outcome is already decided: a truncation or trailer failure was
                 // thrown from ReadAsync (and surfaced to the consumer) before Abort() reaches this point, so a
                 // dispose-time failure cannot mask it. Record it in the diagnostic sink instead of swallowing it
@@ -757,10 +807,42 @@ namespace TurboHTTP.Middleware
             }
         }
 
+        /// <summary>
+        /// Maps a decode failure to the error type Core uses for the same class (#781, #780): a limit derived from
+        /// the configured maximum decompressed size (<see cref="DecompressionLimitException"/>) is
+        /// <see cref="UHttpErrorType.LimitExceeded"/>, like a buffered body over
+        /// <c>MaxBufferedResponseBodySize</c> (not retryable: the same response exceeds it again). Every other
+        /// failure is malformed response content (a truncated or corrupt coding, a coding chain over
+        /// <see cref="MaxContentCodings"/>, a failed read of the coded body) and is
+        /// <see cref="UHttpErrorType.NetworkError"/>, the type the transport gives a malformed or truncated
+        /// identity response, so retry policies treat a cut gzip body like a cut identity body. The message carries
+        /// the decoder's own reason (for example "GZIP payload is truncated."); decoder messages hold no body bytes.
+        /// </summary>
         private static UHttpException CreateDecompressionError(Exception ex)
         {
+            if (IsLimitFailure(ex))
+            {
+                return new UHttpException(
+                    new UHttpError(
+                        UHttpErrorType.LimitExceeded,
+                        "Response decompression exceeded a size limit: " + ex.Message,
+                        ex));
+            }
+
             return new UHttpException(
-                new UHttpError(UHttpErrorType.Unknown, "Response decompression failed.", ex));
+                new UHttpError(UHttpErrorType.NetworkError, "Response decompression failed: " + ex.Message, ex));
+        }
+
+        private static bool IsLimitFailure(Exception ex)
+        {
+            // A wrapping stream may report the limit of the layer below as its inner exception.
+            for (var current = ex; current != null; current = current.InnerException)
+            {
+                if (current is DecompressionLimitException)
+                    return true;
+            }
+
+            return false;
         }
 
         /// <summary>
