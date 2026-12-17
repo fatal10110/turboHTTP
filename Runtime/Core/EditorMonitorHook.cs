@@ -18,7 +18,7 @@ namespace TurboHTTP.Core
         /// <summary>
         /// Registers (or with <c>null</c> clears) the factory. The factory receives the interceptors
         /// already configured for the client and returns the monitor interceptor to append, or
-        /// <c>null</c> when none should be appended (capture disabled, or one is already present).
+        /// <c>null</c> when none should be appended (one is already present).
         /// </summary>
         internal static void Register(Func<IReadOnlyList<IHttpInterceptor>, IHttpInterceptor> factory)
         {

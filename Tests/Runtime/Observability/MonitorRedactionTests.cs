@@ -206,10 +206,11 @@ namespace TurboHTTP.Tests.Observability
             Assert.IsFalse(EditorMonitorHook.TryAppend(interceptors), "a configured monitor is not duplicated");
             Assert.AreEqual(1, interceptors.Count);
 
+            // CaptureEnabled is checked per request (#1061), so a client built while it is off still gets the monitor.
             MonitorInterceptor.CaptureEnabled = false;
             var disabled = new List<IHttpInterceptor>();
-            Assert.IsFalse(EditorMonitorHook.TryAppend(disabled));
-            Assert.IsEmpty(disabled);
+            Assert.IsTrue(EditorMonitorHook.TryAppend(disabled));
+            Assert.AreEqual(1, disabled.Count);
         }
 
         [Test]
