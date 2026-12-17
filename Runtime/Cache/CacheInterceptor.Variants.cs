@@ -283,6 +283,26 @@ namespace TurboHTTP.Cache
             }
         }
 
+        // The registered storage keys of baseKey whose Vary signature differs from signature, or null (#479).
+        private string[] GetOtherSignatureStorageKeys(string baseKey, string signature)
+        {
+            signature ??= string.Empty;
+            lock (_indexLock)
+            {
+                if (!_variantIndex.TryGetValue(baseKey, out var bucket) || bucket.Signatures.Count < 2)
+                    return null;
+
+                List<string> keys = null;
+                foreach (var pair in bucket.SignatureByStorageKey)
+                {
+                    if (!string.Equals(pair.Value, signature, StringComparison.Ordinal))
+                        (keys ??= new List<string>()).Add(pair.Key);
+                }
+
+                return keys?.ToArray();
+            }
+        }
+
         // Admission check before a store (#469): a new Vary variant is refused once its full bucket has
         // already evicted _maxVariantsPerBaseKey variants, so a per-request Vary value stops churning
         // storage. Existing variants (a refresh or a 304 merge) and unvaried entries are always stored.

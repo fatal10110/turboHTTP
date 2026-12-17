@@ -2,12 +2,17 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Net;
+using System.Text;
 using TurboHTTP.Core;
 
 namespace TurboHTTP.Cache
 {
     public sealed partial class CacheInterceptor
     {
+        // RFC 9111 section 5.2: cache-directive = token [ "=" ( token / quoted-string ) ], case-insensitive names, and
+        // recipients accept both argument forms. A comma inside a quoted-string does not end the directive (#458), so
+        // the field names of no-cache="set-cookie, max-age=600" never become directives of their own. Every field line
+        // is one list: a directive repeated on a later line is a duplicate too.
         private static CacheControlDirectives ParseCacheControl(IReadOnlyList<string> values)
         {
             bool noStore = false;
@@ -15,9 +20,11 @@ namespace TurboHTTP.Cache
             bool @private = false;
             bool @public = false;
             bool mustRevalidate = false;
-            TimeSpan? sharedMaxAge = null;
-            TimeSpan? maxAge = null;
-            TimeSpan? staleWhileRevalidate = null;
+            bool onlyIfCached = false;
+            var sharedMaxAge = default(DeltaDirective);
+            var maxAge = default(DeltaDirective);
+            var staleWhileRevalidate = default(DeltaDirective);
+            var minFresh = default(DeltaDirective);
 
             if (values != null)
             {
@@ -27,74 +34,33 @@ namespace TurboHTTP.Cache
                     if (string.IsNullOrWhiteSpace(value))
                         continue;
 
-                    var directives = value.Split(',');
-                    for (int j = 0; j < directives.Length; j++)
+                    var position = 0;
+                    while (TryReadCacheDirective(value, ref position, out var name, out var argument))
                     {
-                        var directive = directives[j].Trim();
-                        if (directive.Length == 0)
-                            continue;
-
-                        if (string.Equals(directive, "no-store", StringComparison.OrdinalIgnoreCase))
-                        {
+                        // The qualified forms no-cache="..." and private="..." are honoured as the unqualified ones:
+                        // the conservative reading (RFC 9111 sections 5.2.2.4 and 5.2.2.7 allow it).
+                        if (string.Equals(name, "no-store", StringComparison.OrdinalIgnoreCase))
                             noStore = true;
-                            continue;
-                        }
-
-                        if (string.Equals(directive, "no-cache", StringComparison.OrdinalIgnoreCase))
-                        {
+                        else if (string.Equals(name, "no-cache", StringComparison.OrdinalIgnoreCase))
                             noCache = true;
-                            continue;
-                        }
-
-                        if (directive.StartsWith("no-cache", StringComparison.OrdinalIgnoreCase))
-                        {
-                            var remainder = directive.Substring("no-cache".Length).TrimStart();
-                            if (remainder.Length > 0 && remainder[0] != '=')
-                                continue;
-
-                            noCache = true;
-                            continue;
-                        }
-
-                        if (string.Equals(directive, "private", StringComparison.OrdinalIgnoreCase))
-                        {
+                        else if (string.Equals(name, "private", StringComparison.OrdinalIgnoreCase))
                             @private = true;
-                            continue;
-                        }
-
-                        if (string.Equals(directive, "public", StringComparison.OrdinalIgnoreCase))
-                        {
+                        else if (string.Equals(name, "public", StringComparison.OrdinalIgnoreCase))
                             @public = true;
-                            continue;
-                        }
-
-                        if (string.Equals(directive, "must-revalidate", StringComparison.OrdinalIgnoreCase))
-                        {
+                        else if (string.Equals(name, "must-revalidate", StringComparison.OrdinalIgnoreCase))
                             mustRevalidate = true;
-                            continue;
-                        }
-
-                        if (directive.StartsWith("s-maxage=", StringComparison.OrdinalIgnoreCase))
-                        {
-                            // RFC 9111 section 1.2.2: delta-seconds saturate at 2^31 instead of overflowing.
-                            if (CacheDeltaSeconds.TryParseLifetime(directive.Substring("s-maxage=".Length), out var sharedLifetime))
-                                sharedMaxAge = sharedLifetime;
-                            continue;
-                        }
-
-                        if (directive.StartsWith("max-age=", StringComparison.OrdinalIgnoreCase))
-                        {
-                            if (CacheDeltaSeconds.TryParseLifetime(directive.Substring("max-age=".Length), out var lifetime))
-                                maxAge = lifetime;
-                            continue;
-                        }
-
-                        if (directive.StartsWith("stale-while-revalidate=", StringComparison.OrdinalIgnoreCase))
-                        {
-                            // RFC 5861 section 3: the window is delta-seconds too, so the same 2^31 clamp applies.
-                            if (CacheDeltaSeconds.TryParseLifetime(directive.Substring("stale-while-revalidate=".Length), out var window))
-                                staleWhileRevalidate = window;
-                        }
+                        else if (string.Equals(name, "only-if-cached", StringComparison.OrdinalIgnoreCase))
+                            onlyIfCached = true;
+                        // RFC 9111 section 1.2.2: delta-seconds saturate at 2^31 instead of overflowing; RFC 5861
+                        // section 3 makes the stale-while-revalidate window delta-seconds too.
+                        else if (string.Equals(name, "s-maxage", StringComparison.OrdinalIgnoreCase))
+                            sharedMaxAge.Read(argument);
+                        else if (string.Equals(name, "max-age", StringComparison.OrdinalIgnoreCase))
+                            maxAge.Read(argument);
+                        else if (string.Equals(name, "stale-while-revalidate", StringComparison.OrdinalIgnoreCase))
+                            staleWhileRevalidate.Read(argument);
+                        else if (string.Equals(name, "min-fresh", StringComparison.OrdinalIgnoreCase))
+                            minFresh.Read(argument);
                     }
                 }
             }
@@ -105,9 +71,122 @@ namespace TurboHTTP.Cache
                 @private,
                 @public,
                 mustRevalidate,
-                sharedMaxAge,
-                maxAge,
-                staleWhileRevalidate);
+                sharedMaxAge.Value,
+                sharedMaxAge.Invalid,
+                maxAge.Value,
+                maxAge.Invalid,
+                staleWhileRevalidate.Value,
+                minFresh.Value,
+                onlyIfCached);
+        }
+
+        // RFC 9111 section 4.2.1: of duplicated directives the first occurrence is used, and a present but invalid
+        // value (non-integer, missing) is remembered so the response is treated as stale instead of falling back to
+        // Expires (#458).
+        private struct DeltaDirective
+        {
+            public TimeSpan? Value;
+            public bool Invalid;
+            private bool _seen;
+
+            public void Read(string argument)
+            {
+                if (_seen)
+                    return;
+
+                _seen = true;
+                if (CacheDeltaSeconds.TryParseLifetime(argument, out var lifetime))
+                    Value = lifetime;
+                else
+                    Invalid = true;
+            }
+        }
+
+        // Reads the next directive of one Cache-Control field line from position: its trimmed name, and its argument
+        // (unquoted, escapes resolved) or null. Empty list elements are skipped. An unterminated quoted-string runs to
+        // the end of the line, so nothing inside it is read as a directive.
+        private static bool TryReadCacheDirective(string value, ref int position, out string name, out string argument)
+        {
+            var length = value.Length;
+            while (position < length)
+            {
+                while (position < length && (value[position] == ',' || value[position] == ' ' || value[position] == '\t'))
+                    position++;
+
+                if (position >= length)
+                    break;
+
+                var nameStart = position;
+                while (position < length && value[position] != '=' && value[position] != ',')
+                    position++;
+
+                name = value.Substring(nameStart, position - nameStart).Trim();
+                argument = null;
+                if (position < length && value[position] == '=')
+                {
+                    position++;
+                    while (position < length && (value[position] == ' ' || value[position] == '\t'))
+                        position++;
+
+                    if (position < length && value[position] == '"')
+                    {
+                        argument = ReadQuotedString(value, ref position);
+                    }
+                    else
+                    {
+                        var argumentStart = position;
+                        while (position < length && value[position] != ',')
+                            position++;
+
+                        argument = value.Substring(argumentStart, position - argumentStart).Trim();
+                    }
+                }
+
+                // Anything after the argument up to the next comma is malformed and ignored.
+                while (position < length && value[position] != ',')
+                    position++;
+
+                if (name.Length != 0)
+                    return true;
+            }
+
+            name = null;
+            argument = null;
+            return false;
+        }
+
+        // RFC 9110 section 5.6.4: quoted-string = DQUOTE *( qdtext / quoted-pair ) DQUOTE. position is at the opening
+        // quote and ends after the closing one (or at the end of the line).
+        private static string ReadQuotedString(string value, ref int position)
+        {
+            position++;
+            var start = position;
+            StringBuilder unescaped = null;
+            while (position < value.Length)
+            {
+                var c = value[position];
+                if (c == '"')
+                {
+                    var result = unescaped == null
+                        ? value.Substring(start, position - start)
+                        : unescaped.ToString();
+                    position++;
+                    return result;
+                }
+
+                if (c == '\\' && position + 1 < value.Length)
+                {
+                    unescaped ??= new StringBuilder(value, start, position - start, value.Length - start);
+                    unescaped.Append(value[position + 1]);
+                    position += 2;
+                    continue;
+                }
+
+                unescaped?.Append(c);
+                position++;
+            }
+
+            return unescaped == null ? value.Substring(start) : unescaped.ToString();
         }
 
         private static DateTime? ResolveExpiry(
@@ -116,10 +195,23 @@ namespace TurboHTTP.Cache
             HttpHeaders headers,
             bool isSharedCache)
         {
-            // RFC 9111 Section 5.2.2.10: s-maxage applies only to shared caches.
-            var freshnessLifetime = (isSharedCache && cacheControl.SharedMaxAge.HasValue)
-                ? cacheControl.SharedMaxAge
-                : cacheControl.MaxAge;
+            // RFC 9111 Section 5.2.2.10: s-maxage applies only to shared caches. Section 4.2.1: a present but invalid
+            // lifetime directive makes the response stale; it never falls back to Expires (#458).
+            TimeSpan? freshnessLifetime;
+            if (isSharedCache && (cacheControl.SharedMaxAge.HasValue || cacheControl.SharedMaxAgeInvalid))
+            {
+                if (cacheControl.SharedMaxAgeInvalid)
+                    return nowUtc.AddSeconds(-1);
+
+                freshnessLifetime = cacheControl.SharedMaxAge;
+            }
+            else
+            {
+                if (cacheControl.MaxAgeInvalid)
+                    return nowUtc.AddSeconds(-1);
+
+                freshnessLifetime = cacheControl.MaxAge;
+            }
 
             if (!freshnessLifetime.HasValue)
             {
@@ -356,6 +448,14 @@ namespace TurboHTTP.Cache
 
             return (int)total;
         }
+
+        // RFC 9110 section 15.1: the status codes defined as heuristically cacheable, minus 206 (never stored here).
+        private static bool IsHeuristicallyCacheable(HttpStatusCode statusCode)
+        {
+            var code = (int)statusCode;
+            return code == 200 || code == 203 || code == 204 || IsRfc9111CacheableByDefault(statusCode);
+        }
+
         private static bool IsRfc9111CacheableByDefault(HttpStatusCode statusCode)
         {
             var code = (int)statusCode;
