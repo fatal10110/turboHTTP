@@ -362,7 +362,7 @@ namespace TurboHTTP.Tests.Retry
         }
 
         [Test]
-        public void Retryable5xxResponse_DrainsBodyBeforeRetry()
+        public void Retryable5xxResponse_SelfDrainingTransport_DisposesBodyWithoutReadingBeforeRetry()
         {
             AssertAsync.Run(async () =>
             {
@@ -403,14 +403,16 @@ namespace TurboHTTP.Tests.Retry
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
                 Assert.AreEqual(2, callCount);
                 Assert.NotNull(probeBody);
-                Assert.AreEqual(1, probeBody.DrainAsyncCount);
+                // #514: the transport bounds its own drain on dispose, so the detector reads nothing.
+                Assert.AreEqual(0, probeBody.DrainAsyncCount);
+                Assert.AreEqual(0, probeBody.ReadAsyncCount);
                 Assert.AreEqual(0, probeBody.AbortCount);
                 Assert.AreEqual(1, probeBody.DisposeAsyncCount);
             });
         }
 
         [Test]
-        public void Retryable5xxStreamingResponse_DrainsNonBufferedBodyBeforeRetry()
+        public void Retryable5xxStreamingResponse_NonSelfDrainingTransport_ReadsSmallBodyBeforeRetry()
         {
             AssertAsync.Run(async () =>
             {
@@ -448,7 +450,7 @@ namespace TurboHTTP.Tests.Retry
                             new BufferedResponseBodySource(Array.Empty<byte>(), HttpHeaders.Empty),
                             ctx)
                         .AsTask();
-                });
+                }, selfDrainsResponseBody: false);
 
                 var middleware = new RetryInterceptor(CreatePolicy(maxRetries: 1));
                 var pipeline = new TestInterceptorPipeline(new[] { middleware }, transport);
@@ -468,7 +470,7 @@ namespace TurboHTTP.Tests.Retry
         }
 
         [Test]
-        public void Retryable5xxResponse_DrainFailure_AbortsBodyBeforeRetry()
+        public void Retryable5xxResponse_DiscardReadFailure_AbortsBodyBeforeRetry()
         {
             AssertAsync.Run(async () =>
             {
@@ -481,7 +483,7 @@ namespace TurboHTTP.Tests.Retry
 
                     if (currentCall == 1)
                     {
-                        probeBody = new ProbeResponseBodySource { ThrowOnDrain = true };
+                        probeBody = new ProbeResponseBodySource { ThrowOnRead = true };
                         return handler.OnResponseStartAsync(
                                 (int)HttpStatusCode.InternalServerError,
                                 new HttpHeaders(),
@@ -496,7 +498,7 @@ namespace TurboHTTP.Tests.Retry
                             new BufferedResponseBodySource(Array.Empty<byte>(), HttpHeaders.Empty),
                             ctx)
                         .AsTask();
-                });
+                }, selfDrainsResponseBody: false);
 
                 var middleware = new RetryInterceptor(CreatePolicy(maxRetries: 1));
                 var pipeline = new TestInterceptorPipeline(new[] { middleware }, transport);
@@ -509,7 +511,7 @@ namespace TurboHTTP.Tests.Retry
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
                 Assert.AreEqual(2, callCount);
                 Assert.NotNull(probeBody);
-                Assert.AreEqual(1, probeBody.DrainAsyncCount);
+                Assert.AreEqual(1, probeBody.ReadAsyncCount);
                 Assert.AreEqual(1, probeBody.AbortCount);
                 Assert.AreEqual(1, probeBody.DisposeAsyncCount);
             });
@@ -817,9 +819,14 @@ namespace TurboHTTP.Tests.Retry
         {
             private readonly Func<UHttpRequest, IHttpHandler, RequestContext, CancellationToken, Task> _dispatch;
 
-            internal CallbackTransport(Func<UHttpRequest, IHttpHandler, RequestContext, CancellationToken, Task> dispatch)
+            private readonly bool _selfDrainsResponseBody;
+
+            internal CallbackTransport(
+                Func<UHttpRequest, IHttpHandler, RequestContext, CancellationToken, Task> dispatch,
+                bool selfDrainsResponseBody = true)
             {
                 _dispatch = dispatch ?? throw new ArgumentNullException(nameof(dispatch));
+                _selfDrainsResponseBody = selfDrainsResponseBody;
             }
 
             public Task DispatchAsync(
@@ -828,7 +835,8 @@ namespace TurboHTTP.Tests.Retry
                 RequestContext context,
                 CancellationToken cancellationToken = default)
             {
-                context.SetState(TransportBehaviorFlags.SelfDrainsResponseBody, true);
+                if (_selfDrainsResponseBody)
+                    context.SetState(TransportBehaviorFlags.SelfDrainsResponseBody, true);
                 return _dispatch(request, handler, context, cancellationToken);
             }
 
@@ -875,9 +883,11 @@ namespace TurboHTTP.Tests.Retry
 
         private sealed class ProbeResponseBodySource : IResponseBodySource
         {
-            public bool ThrowOnDrain { get; set; }
+            public bool ThrowOnRead { get; set; }
 
             public int DrainAsyncCount { get; private set; }
+
+            public int ReadAsyncCount { get; private set; }
 
             public int AbortCount { get; private set; }
 
@@ -899,17 +909,18 @@ namespace TurboHTTP.Tests.Retry
 
             public ValueTask<int> ReadAsync(Memory<byte> destination, CancellationToken ct)
             {
+                ReadAsyncCount++;
+                ct.ThrowIfCancellationRequested();
+
+                if (ThrowOnRead)
+                    throw new IOException("read failed");
+
                 return new ValueTask<int>(0);
             }
 
             public ValueTask DrainAsync(CancellationToken ct)
             {
                 DrainAsyncCount++;
-                ct.ThrowIfCancellationRequested();
-
-                if (ThrowOnDrain)
-                    throw new IOException("drain failed");
-
                 return default;
             }
 
