@@ -66,6 +66,9 @@ namespace TurboHTTP.Editor
             _captureViewer?.Dispose();
             _captureViewer = MonitorInterceptor.AttachViewer();
             MonitorInterceptor.OnRequestCaptured += OnRequestCaptured;
+            // Captures arrive on pool threads; the main-thread pump picks them up (#1013).
+            EditorApplication.update -= PumpPendingCapture;
+            EditorApplication.update += PumpPendingCapture;
             _historyDirty = true;
             _filterDirty = true;
             RefreshHistoryCacheIfDirty();
@@ -74,6 +77,7 @@ namespace TurboHTTP.Editor
         private void OnDisable()
         {
             MonitorInterceptor.OnRequestCaptured -= OnRequestCaptured;
+            EditorApplication.update -= PumpPendingCapture;
             _captureViewer?.Dispose();
             _captureViewer = null;
             EditorApplication.update -= DeferredRepaint;
@@ -81,28 +85,39 @@ namespace TurboHTTP.Editor
             Interlocked.Exchange(ref _pendingUiRefresh, 0);
         }
 
+        // Runs on the capturing thread (usually a pool thread). It only sets a flag: EditorApplication
+        // delegates are plain static fields that are not safe to change off the main thread (#1013).
         private void OnRequestCaptured(HttpMonitorEvent _)
         {
-            if (Interlocked.Exchange(ref _pendingUiRefresh, 1) == 1)
-            {
-                return;
-            }
-
-            EditorApplication.delayCall += FlushCaptureOnMainThread;
+            Interlocked.Exchange(ref _pendingUiRefresh, 1);
         }
 
-        private void FlushCaptureOnMainThread()
+        /// <summary>
+        /// Main-thread pump (<see cref="EditorApplication.update"/>, subscribed in <c>OnEnable</c>): refreshes the
+        /// window once per editor tick when captures arrived since the last tick.
+        /// </summary>
+        internal void PumpPendingCapture()
         {
             if (this == null)
             {
+                EditorApplication.update -= PumpPendingCapture;
                 return;
             }
 
-            Interlocked.Exchange(ref _pendingUiRefresh, 0);
+            // Cheap read on idle ticks; the exchange claims the pending refresh.
+            if (Volatile.Read(ref _pendingUiRefresh) == 0 || Interlocked.Exchange(ref _pendingUiRefresh, 0) == 0)
+            {
+                return;
+            }
+
             _historyDirty = true;
             _filterDirty = true;
             ScheduleThrottledRepaint();
         }
+
+        internal bool HasPendingUiRefresh => Volatile.Read(ref _pendingUiRefresh) != 0;
+
+        internal bool IsHistoryDirty => _historyDirty;
 
         private void ScheduleThrottledRepaint()
         {

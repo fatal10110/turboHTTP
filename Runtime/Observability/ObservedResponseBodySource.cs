@@ -38,6 +38,13 @@ namespace TurboHTTP.Observability
         private readonly Action<ReadOnlyMemory<byte>> _onChunkRead;
         private readonly Action<ObservedResponseBodyCompletion> _onDispose;
 
+        // Serialises the chunk and dispose callbacks (#1062). The handlers' callbacks share pooled capture and
+        // preview buffers that the dispose callback returns, so a chunk callback must never run while (or
+        // after) the dispose callback runs: a chunk callback checks _disposed under this lock and is skipped
+        // once disposal started, and the dispose callback takes the lock, so it waits for a chunk callback
+        // already in flight. Nothing is awaited while it is held.
+        private readonly object _callbackLock = new object();
+
         private long _totalBytesObserved;
         private int _completedNaturally;
         private int _aborted;
@@ -91,7 +98,7 @@ namespace TurboHTTP.Observability
                 }
 
                 Interlocked.Add(ref _totalBytesObserved, read);
-                _onChunkRead?.Invoke(destination.Slice(0, read));
+                InvokeChunkCallback(destination.Slice(0, read));
                 return read;
             }
             catch (Exception ex) when (!(ex is OperationCanceledException && ct.IsCancellationRequested))
@@ -176,7 +183,7 @@ namespace TurboHTTP.Observability
                     continue;
 
                 Interlocked.Add(ref _totalBytesObserved, segment.Length);
-                _onChunkRead?.Invoke(segment);
+                InvokeChunkCallback(segment);
             }
         }
 
@@ -188,24 +195,45 @@ namespace TurboHTTP.Observability
             InvokeDisposeCallback();
         }
 
+        private void InvokeChunkCallback(ReadOnlyMemory<byte> chunk)
+        {
+            var onChunkRead = _onChunkRead;
+            if (onChunkRead == null)
+                return;
+
+            lock (_callbackLock)
+            {
+                // Disposal started (DisposeAsync or a detached body's completion): the dispose callback may
+                // already have returned the buffers this callback writes into (#1062).
+                if (Volatile.Read(ref _disposed) != 0)
+                    return;
+
+                onChunkRead(chunk);
+            }
+        }
+
         private void InvokeDisposeCallback()
         {
             var onDispose = _onDispose;
             if (onDispose == null)
                 return;
 
-            try
+            // Waits for a chunk callback in flight; later chunk callbacks see _disposed and are skipped.
+            lock (_callbackLock)
             {
-                onDispose(new ObservedResponseBodyCompletion(
-                    Interlocked.Read(ref _totalBytesObserved),
-                    Volatile.Read(ref _completedNaturally) != 0,
-                    Volatile.Read(ref _aborted) != 0,
-                    Volatile.Read(ref _error)));
-            }
-            catch (Exception)
-            {
-                // An observer must never change the dispose outcome the caller sees (#1053): the body is
-                // already released, and Metrics/Monitor record their own failures.
+                try
+                {
+                    onDispose(new ObservedResponseBodyCompletion(
+                        Interlocked.Read(ref _totalBytesObserved),
+                        Volatile.Read(ref _completedNaturally) != 0,
+                        Volatile.Read(ref _aborted) != 0,
+                        Volatile.Read(ref _error)));
+                }
+                catch (Exception)
+                {
+                    // An observer must never change the dispose outcome the caller sees (#1053): the body is
+                    // already released, and Metrics/Monitor record their own failures.
+                }
             }
         }
 

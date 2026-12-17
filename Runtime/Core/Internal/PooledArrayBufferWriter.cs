@@ -4,6 +4,7 @@
 using System;
 using System.Buffers;
 using System.Runtime.CompilerServices;
+using System.Threading;
 
 namespace TurboHTTP.Core.Internal
 {
@@ -144,10 +145,13 @@ namespace TurboHTTP.Core.Internal
         {
             ThrowIfDetachedOrDisposed();
 
-            var array = _buffer;
             int length = _written;
+            // Claimed atomically like Dispose/AbandonToGc, so a racing Dispose cannot return the array
+            // this owner is about to adopt (#532).
+            var array = Interlocked.Exchange(ref _buffer, null);
+            if (array == null)
+                throw new ObjectDisposedException(nameof(PooledArrayBufferWriter));
 
-            _buffer = null;
             _written = 0;
             _detached = true;
 
@@ -184,14 +188,11 @@ namespace TurboHTTP.Core.Internal
         /// <summary>
         /// Returns the backing array to the pool. After disposal the writer must not be used.
         /// If ownership was already transferred via <see cref="DetachAsOwner"/>, this is a no-op.
+        /// Safe to call concurrently: the buffer is claimed atomically and returned exactly once (#532).
         /// </summary>
         public void Dispose()
         {
-            if (_detached)
-                return;
-
-            var buffer = _buffer;
-            _buffer = null;
+            var buffer = Interlocked.Exchange(ref _buffer, null);
             _written = 0;
             _detached = true; // treat disposed as unusable
 
@@ -206,11 +207,7 @@ namespace TurboHTTP.Core.Internal
         /// </summary>
         public void AbandonToGc()
         {
-            if (_detached)
-                return;
-
-            var buffer = _buffer;
-            _buffer = null;
+            var buffer = Interlocked.Exchange(ref _buffer, null);
             _written = 0;
             _detached = true;
 
