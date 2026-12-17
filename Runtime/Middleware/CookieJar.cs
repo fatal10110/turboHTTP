@@ -795,6 +795,40 @@ namespace TurboHTTP.Middleware
         }
 
         /// <summary>
+        /// Whether <paramref name="first"/> and <paramref name="second"/> are same-site (RFC 6265bis
+        /// section 5.2, HTML "same site"): the same scheme and the same registrable domain, an IP
+        /// literal or a host that is itself a public suffix comparing as the whole host. The
+        /// registrable domain comes from the registered Public Suffix List (#772), else the built-in
+        /// fallback list: the predicate of a jar created without its own. A host with no A-label
+        /// form is never same-site. Used for the redirect chain's cross-site flag (#801).
+        /// </summary>
+        internal static bool IsSameSite(Uri first, Uri second)
+        {
+            if (first == null || second == null || !first.IsAbsoluteUri || !second.IsAbsoluteUri)
+                return false;
+
+            if (!string.Equals(first.Scheme, second.Scheme, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            if (!TryGetCanonicalHost(first, out var firstHost) || !TryGetCanonicalHost(second, out var secondHost))
+                return false;
+
+            if (string.Equals(firstHost, secondHost, StringComparison.Ordinal))
+                return true;
+
+            var isPublicSuffix = Volatile.Read(ref s_registeredPublicSuffixList);
+            return string.Equals(
+                GetLimitGroup(firstHost, IsIpHost(first), isPublicSuffix),
+                GetLimitGroup(secondHost, IsIpHost(second), isPublicSuffix),
+                StringComparison.Ordinal);
+        }
+
+        private static bool IsIpHost(Uri uri)
+        {
+            return uri.HostNameType == UriHostNameType.IPv4 || uri.HostNameType == UriHostNameType.IPv6;
+        }
+
+        /// <summary>
         /// The group a cookie counts against for the per-domain limit: the registrable domain
         /// (public suffix plus one label) of <paramref name="domain"/>, found with the same
         /// public-suffix check that scopes <c>Domain</c> attributes (<paramref name="isPublicSuffix"/>,

@@ -39,7 +39,16 @@ namespace TurboHTTP.Auth
     /// <c>RedirectInterceptor</c> and a redirect hop targets a different origin, no
     /// <c>Authorization</c> header is attached to that hop (RFC 9110 section 15.4), even when the
     /// other origin is allowed, so the interceptor order does not decide whether a token leaks.
-    /// Redirects back to the original origin carry the credential again.
+    /// </para>
+    /// <para>
+    /// Return hops (A to B to A) carry the credential again in either order (#738). Inside a
+    /// <c>RedirectInterceptor</c> (redirect outer, auth inner) the interceptor sees every hop and
+    /// attaches the credential to the hop back to the original origin. Outside it, the interceptor
+    /// sees only the first request; the redirect interceptor removes <c>Authorization</c> on the hop
+    /// to the other origin, so the interceptor observes the redirect hops and puts back the
+    /// <c>Authorization</c> value it attached on a hop to the original origin that carries none (still
+    /// subject to the allowed origins and the cleartext guard). A credential the caller set on the
+    /// request is not restored. Neither order sends the interceptor's credential to the other origin.
     /// </para>
     /// <para>
     /// Token provider waits (<see cref="IAuthTokenProvider.GetTokenAsync"/> and, for
@@ -49,7 +58,7 @@ namespace TurboHTTP.Auth
     /// with <see cref="UHttpErrorType.Timeout"/>.
     /// </para>
     /// </remarks>
-    public sealed class AuthInterceptor : IHttpInterceptor, IInterceptorRole
+    public sealed class AuthInterceptor : IHttpInterceptor, IInterceptorRole, IRedirectHopRequestObserver
     {
         // Pipeline ordering role, checked by UHttpClient (#55).
         InterceptorRole IInterceptorRole.Role => InterceptorRole.Auth;
@@ -73,6 +82,10 @@ namespace TurboHTTP.Auth
         private readonly IAuthTokenInvalidator _invalidator;
         private readonly string _scheme;
         private readonly string _originStateKey;
+
+        // Context state: the Authorization value this interceptor attached while running outside a
+        // redirect interceptor, put back on a return hop to the bound origin (#738).
+        private readonly string _returnHopStateKey;
 
         // Immutable snapshot of AuthInterceptorOptions.AllowedOrigins; empty = every origin.
         private readonly Uri[] _allowedOrigins;
@@ -147,8 +160,9 @@ namespace TurboHTTP.Auth
             _allowedOrigins = allowedOrigins;
             _overrideExistingAuthorization = overrideExistingAuthorization;
             _allowCleartext = allowCleartext;
-            _originStateKey = "TurboHTTP.Auth.AuthInterceptor.Origin." +
-                              Interlocked.Increment(ref s_nextInstanceId).ToString(CultureInfo.InvariantCulture);
+            var instanceId = Interlocked.Increment(ref s_nextInstanceId).ToString(CultureInfo.InvariantCulture);
+            _originStateKey = "TurboHTTP.Auth.AuthInterceptor.Origin." + instanceId;
+            _returnHopStateKey = "TurboHTTP.Auth.AuthInterceptor.ReturnHop." + instanceId;
         }
 
         /// <summary>Adds the token of the configured provider to requests as an <c>Authorization</c> header, only for the origins the interceptor allows (see the class remarks). Thread-safe.</summary>
@@ -196,7 +210,6 @@ namespace TurboHTTP.Auth
                 var replacement = await GetProviderTokenAsync(request, token, cancellationToken)
                     .ConfigureAwait(false);
                 detector.BeginFinalAttempt();
-                context.UpdateRequest(request);
                 await DispatchWithTokenAsync(next, request, replacement, detector, context, cancellationToken)
                     .ConfigureAwait(false);
             };
@@ -211,34 +224,68 @@ namespace TurboHTTP.Auth
             CancellationToken cancellationToken)
         {
             var requestForNext = request;
+            string authorization = null;
 
             if (!string.IsNullOrEmpty(token))
             {
                 if (token.Contains('\r') || token.Contains('\n'))
                     throw new ArgumentException("Auth token must not contain CR or LF characters");
 
+                authorization = BuildAuthorizationValue(token);
                 requestForNext = request.CopyWithSharedContent();
-                requestForNext.WithHeader("Authorization", BuildAuthorizationValue(token));
-                context.UpdateRequest(requestForNext);
-            }
-
-            Task dispatchTask;
-            try
-            {
-                dispatchTask = next(requestForNext, handler, context, cancellationToken);
-            }
-            catch (Exception)
-            {
-                if (!ReferenceEquals(requestForNext, request))
+                try
                 {
-                    context.UpdateRequest(request);
-                    requestForNext.Dispose();
+                    requestForNext.WithHeader("Authorization", authorization);
                 }
-
-                throw;
+                catch
+                {
+                    requestForNext.Dispose();
+                    throw;
+                }
             }
 
-            await dispatchTask.ConfigureAwait(false);
+            // Outside a redirect interceptor this interceptor never sees the hops: remember the value it
+            // attached (null clears a value from an earlier attempt) and observe the hops, so a hop
+            // back to the bound origin gets it again after a cross-origin hop stripped it (#738).
+            // Registration happens before next() runs, where the redirect handler snapshots observers.
+            if (context != null && !RedirectHopObservers.IsRedirectScopeActive(context))
+            {
+                context.SetState(_returnHopStateKey, authorization);
+                if (authorization != null)
+                    RedirectHopObservers.Add(context, this);
+            }
+
+            // Copy on the context while it is dispatched, caller's request restored after (also
+            // before a 401 retry), copy disposed when next() fails (#758).
+            await RequestRewriteDispatch.DispatchAsync(next, request, requestForNext, handler, context, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Redirect hop observer (#738): runs only when this interceptor sits outside the redirect
+        /// interceptor and attached its credential to the first request. A hop to the bound origin that
+        /// lost <c>Authorization</c> (a cross-origin hop before it stripped it) gets the attached value
+        /// again; hops to any other origin, hops the guards reject and hops that already carry an
+        /// <c>Authorization</c> header are left unchanged. Called by the redirect handler for one hop at
+        /// a time.
+        /// </summary>
+        void IRedirectHopRequestObserver.OnRedirectRequest(UHttpRequest hopRequest, RequestContext context)
+        {
+            var uri = hopRequest?.Uri;
+            if (context == null || uri == null || !uri.IsAbsoluteUri)
+                return;
+
+            var authorization = context.GetState<string>(_returnHopStateKey);
+            var bound = context.GetState<Uri>(_originStateKey);
+            if (authorization == null || bound == null ||
+                !IsSameOrigin(bound, uri) ||
+                !IsAllowedOrigin(uri) ||
+                !IsProtectedTarget(uri) ||
+                IsSkipRequested(hopRequest) ||
+                hopRequest.Headers.Contains("Authorization"))
+                return;
+
+            hopRequest.WithHeader("Authorization", authorization);
         }
 
         /// <summary>

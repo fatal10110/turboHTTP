@@ -599,6 +599,9 @@ namespace TurboHTTP.Tests.Transport
                 var response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\nContent-Length: 5\r\n\r\nHello";
                 var parsed = await ParseAsync(response);
                 Assert.AreEqual("Hello", Encoding.ASCII.GetString(parsed.Body.Span));
+                // RFC 9112 Section 6.3 item 3: Transfer-Encoding with Content-Length is a possible
+                // smuggling attempt, so the connection is closed after this response (#888).
+                Assert.IsFalse(parsed.KeepAlive);
             }).GetAwaiter().GetResult();
         }
 

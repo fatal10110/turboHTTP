@@ -234,18 +234,17 @@ namespace TurboHTTP.Tests.Transport
         }
 
         [Test]
-        public void Parse_ObsFoldInTrailerSection_IsStillRejected()
+        public void Parse_ObsFoldInTrailerSection_IsUnfoldedLikeTheHeaderSection()
         {
-            var ex = AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(
-                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\nX-T: one\r\n two\r\n\r\n"));
-            Assert.AreEqual(Http11FailureKind.MalformedResponse, ex.Kind);
-
-            // The same fold in the header section is unfolded, so only the trailer side stays strict.
+            // #1430: RFC 9112 Section 5.2 applies to every field section of a response; the trailer
+            // fold is joined with SP exactly as the header fold is (#651).
             AssertAsync.Run(async () =>
             {
                 var parsed = await ParseAsync(
-                    "HTTP/1.1 200 OK\r\nX-T: one\r\n two\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n");
+                    "HTTP/1.1 200 OK\r\nX-T: one\r\n two\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\nX-T: one\r\n two\r\n\r\n");
                 Assert.AreEqual("one two", parsed.Headers.Get("X-T"));
+                Assert.AreEqual("one two", parsed.Trailers.Get("X-T"));
+                Assert.AreEqual(1, parsed.Trailers.GetValues("X-T").Count);
             });
         }
     }

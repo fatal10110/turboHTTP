@@ -380,5 +380,154 @@ namespace TurboHTTP.Tests.Transport
                 head.Dispose();
             }
         }
+
+        // ---- #1430: obs-fold in the chunked trailer section (RFC 9112 Sections 5.2, 7.1.2) ----
+
+        private const string ChunkedPrefix = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n";
+
+        [Test]
+        public void Parse_ObsFoldInTrailer_IsJoinedWithSpAndNeverCreatesAField()
+        {
+            AssertAsync.Run(async () =>
+            {
+                // The tab-led continuation looks like a field line but stays part of X-T's value.
+                var parsed = await ParseAsync(ChunkedPrefix +
+                    "X-T: one\r\n  two  \r\n\tX-Injected: 1\r\n \t \r\nX-U: u\r\n\r\n");
+                Assert.AreEqual("one two X-Injected: 1", parsed.Trailers.Get("X-T"));
+                Assert.AreEqual(1, parsed.Trailers.GetValues("X-T").Count);
+                Assert.IsNull(parsed.Trailers.Get("X-Injected"));
+                Assert.AreEqual("u", parsed.Trailers.Get("X-U"));
+                Assert.AreEqual("a", Encoding.ASCII.GetString(parsed.Body.Span));
+            });
+        }
+
+        [Test]
+        public void Parse_TrailerContinuationWithNoPreviousTrailer_IsRejected()
+        {
+            var ex = AssertAsync.ThrowsAsync<Http11ResponseException>(
+                async () => await ParseAsync(ChunkedPrefix + " X-T: one\r\n\r\n"));
+            Assert.AreEqual(Http11FailureKind.MalformedResponse, ex.Kind);
+            StringAssert.DoesNotContain("X-T", ex.Message);
+        }
+
+        [Test]
+        public void Parse_FoldedTrailerValue_IsValidatedAsAWhole()
+        {
+            var ex = AssertAsync.ThrowsAsync<Http11ResponseException>(
+                async () => await ParseAsync(ChunkedPrefix + "X-T: one\r\n t\u0001wo\r\n\r\n"));
+            Assert.AreEqual(Http11FailureKind.MalformedResponse, ex.Kind);
+        }
+
+        [Test]
+        public void Parse_ProhibitedTrailer_IsDroppedWithItsContinuationLines()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var parsed = await ParseAsync(ChunkedPrefix +
+                    "Content-Type: text/plain;\r\n charset=utf-8\r\nX-U: u\r\n\r\n");
+                Assert.IsNull(parsed.Trailers.Get("Content-Type"));
+                Assert.IsNull(parsed.Trailers.Get("charset"));
+                Assert.AreEqual("u", parsed.Trailers.Get("X-U"));
+                Assert.AreEqual(1, parsed.Trailers.Count);
+            });
+        }
+
+        [Test]
+        public void Parse_TrailerContinuationBytes_CountAgainstTheTrailerByteCap()
+        {
+            // One field and continuation lines just past MaxTotalTrailerBytes (each line well under
+            // the line cap): the cap counts every line, continuations included.
+            var sb = new StringBuilder(ChunkedPrefix).Append("X-T: a\r\n");
+            var continuation = " " + new string('b', 4000) + "\r\n";
+            for (int i = 0; i * 4003 <= Http11ResponseParser.MaxTotalTrailerBytes; i++)
+                sb.Append(continuation);
+            sb.Append("\r\n");
+
+            var ex = AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(sb.ToString()));
+            Assert.AreEqual(Http11FailureKind.MalformedResponse, ex.Kind);
+            Assert.AreEqual("Response trailers exceed maximum size", ex.Message);
+        }
+
+        [Test]
+        public void Parse_TrailerContinuationLines_AreNotCountedAsFields()
+        {
+            AssertAsync.Run(async () =>
+            {
+                // More continuation lines than MaxHeaderFieldCount, under the byte cap: one field.
+                var sb = new StringBuilder(ChunkedPrefix).Append("X-T: a\r\n");
+                for (int i = 0; i < Http11ResponseParser.MaxHeaderFieldCount + 8; i++)
+                    sb.Append(" b\r\n");
+                sb.Append("\r\n");
+
+                var parsed = await ParseAsync(sb.ToString());
+                var value = parsed.Trailers.Get("X-T");
+                Assert.IsNotNull(value);
+                Assert.AreEqual(1 + (2 * (Http11ResponseParser.MaxHeaderFieldCount + 8)), value.Length);
+            });
+        }
+
+        [Test]
+        public void StreamingDecoder_ObsFoldInTrailer_IsUnfoldedLikeTheBufferedParser()
+        {
+            AssertAsync.Run(async () =>
+            {
+                // Http11BodyDecoder reads the trailer section of streamed responses with the same rules.
+                var wire = "1\r\na\r\n0\r\nX-T: one\r\n\ttwo\r\nX-U: u\r\n\r\n";
+                using var decoder = new Http11BodyDecoder(
+                    new Http11ResponseParser.BufferedStreamReader(
+                        new MemoryStream(Encoding.ASCII.GetBytes(wire), writable: false)),
+                    Http11ResponseBodyKind.Chunked,
+                    contentLength: null);
+
+                var buffer = new byte[16];
+                int total = 0;
+                int read;
+                while ((read = await decoder.ReadAsync(buffer, CancellationToken.None, CancellationToken.None)) > 0)
+                    total += read;
+
+                Assert.AreEqual(1, total);
+                Assert.IsTrue(decoder.IsComplete);
+                Assert.AreEqual("one two", decoder.Trailers.Get("X-T"));
+                Assert.AreEqual("u", decoder.Trailers.Get("X-U"));
+            });
+        }
+
+        [Test]
+        public void StreamingDecoder_TrailerContinuationWithNoPreviousTrailer_IsRejected()
+        {
+            var ex = AssertAsync.ThrowsAsync<Http11ResponseException>(async () =>
+            {
+                using var decoder = new Http11BodyDecoder(
+                    new Http11ResponseParser.BufferedStreamReader(
+                        new MemoryStream(Encoding.ASCII.GetBytes("0\r\n\tX-T: one\r\n\r\n"), writable: false)),
+                    Http11ResponseBodyKind.Chunked,
+                    contentLength: null);
+                var buffer = new byte[16];
+                while (await decoder.ReadAsync(buffer, CancellationToken.None, CancellationToken.None) > 0)
+                {
+                }
+            });
+            Assert.AreEqual(Http11FailureKind.MalformedResponse, ex.Kind);
+        }
+
+        // ---- #888: one rule for malformed field lines in headers and trailers (RFC 9112 Sections 5, 7.1.2) ----
+
+        [TestCase("missing colon", "X-A 1")]
+        [TestCase("empty name", ": 1")]
+        [TestCase("space before colon", "X-A : 1")]
+        [TestCase("tab before colon", "X-A\t: 1")]
+        [TestCase("non-token name", "X A: 1")]
+        [TestCase("control char in value", "X-A: a\u0001b")]
+        [TestCase("whitespace-led first line", " X-A: 1")]
+        public void Parse_MalformedFieldLine_FailsTheResponseInHeadersAndTrailersAlike(string fault, string line)
+        {
+            var inHeaders = AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(
+                "HTTP/1.1 200 OK\r\n" + line + "\r\nContent-Length: 0\r\n\r\n"));
+            Assert.AreEqual(Http11FailureKind.MalformedResponse, inHeaders.Kind, fault + " (header section)");
+
+            var inTrailers = AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(
+                ChunkedPrefix + line + "\r\n\r\n"));
+            Assert.AreEqual(Http11FailureKind.MalformedResponse, inTrailers.Kind, fault + " (trailer section)");
+        }
     }
 }

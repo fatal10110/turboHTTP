@@ -802,13 +802,17 @@ namespace TurboHTTP.Transport.Http1
         }
 
         /// <summary>
-        /// Splits one header or trailer field line; both sections share the field-line grammar
-        /// (RFC 9112 Sections 5 and 7.1.2), so both reject the same framing faults: obs-fold or a
-        /// whitespace-led line (Section 5.2, Section 2.2), a missing colon, an empty name, and
-        /// whitespace between name and colon (Section 5.1). The value has its OWS removed.
-        /// Name and value rules are <see cref="ResponseFieldValidator"/>'s. Messages never echo
-        /// the line. The header loop unfolds obs-fold continuation lines (Section 5.2, #651)
-        /// before they reach here, so only trailers see a whitespace-led line.
+        /// Splits one header or trailer field line. One rule covers both sections (RFC 9112
+        /// Sections 5 and 7.1.2, #888): they share the field-line grammar, so a malformed line fails
+        /// the response with <see cref="Http11FailureKind.MalformedResponse"/> in either section,
+        /// never skipped: a missing colon, an empty name, whitespace between name and colon
+        /// (Section 5.1). Both sections unfold obs-fold continuation lines into the previous field
+        /// before they reach here (Section 5.2: headers #651, trailers #1430), and both reject a
+        /// whitespace-led line that has no field to continue (Section 2.2), so a whitespace-led line
+        /// reaching here is rejected as well. The value has its OWS removed. Name and value rules
+        /// are <see cref="ResponseFieldValidator"/>'s; the only difference between the sections is
+        /// its verdict for a well-formed prohibited trailer (dropped, never a header). Messages
+        /// never echo the line.
         /// </summary>
         private static void ParseFieldLine(string line, ResponseFieldSection section, out string name, out string value)
         {
@@ -832,6 +836,11 @@ namespace TurboHTTP.Transport.Http1
                 throw new ArgumentNullException(nameof(trailers));
 
             ParseFieldLine(line, ResponseFieldSection.Trailer, out var name, out var value);
+            return AddResponseTrailerField(trailers, name, value);
+        }
+
+        private static bool AddResponseTrailerField(HttpHeaders trailers, string name, string value)
+        {
             switch (ResponseFieldValidator.Validate(name, value, ResponseFieldProtocol.Http11,
                         ResponseFieldSection.Trailer, out var reason))
             {
@@ -842,6 +851,90 @@ namespace TurboHTTP.Transport.Http1
                     return false;
                 default:
                     throw Http11ResponseException.Malformed("Response trailer " + reason);
+            }
+        }
+
+        /// <summary>
+        /// The trailer section of one chunked response (RFC 9112 Section 7.1.2), shared by the
+        /// buffered parser and <see cref="Http11BodyDecoder"/>. Trailer field lines follow the header
+        /// rules: an obs-fold continuation line is joined to the previous trailer with SP before the
+        /// value is validated (Section 5.2, #1430), so it never creates a field, and it is not counted
+        /// against <see cref="MaxHeaderFieldCount"/>; every line's bytes plus CRLF count against
+        /// <see cref="MaxTotalTrailerBytes"/> (#647). A continuation with no previous trailer is
+        /// rejected. A prohibited trailer is dropped together with its continuation lines. A mutable
+        /// struct owned by the one reading flow; an empty section allocates nothing.
+        /// </summary>
+        internal struct ResponseTrailerSection
+        {
+            private HttpHeaders _trailers;
+            private int _totalBytes;
+            private int _fieldCount;
+            private string _pendingName;
+            private string _pendingValue;
+            private StringBuilder _foldedValue;
+            private bool _pendingFolded;
+
+            /// <summary>Adds one trailer line (CRLF removed); the empty line ending the section is the caller's.</summary>
+            internal void AddLine(string line)
+            {
+                if (string.IsNullOrEmpty(line))
+                    throw new ArgumentException("A trailer line is never empty.", nameof(line));
+
+                _totalBytes += line.Length + 2;
+                if (_totalBytes > MaxTotalTrailerBytes)
+                    throw Http11ResponseException.Malformed("Response trailers exceed maximum size");
+
+                if (HttpFieldSyntax.IsOws(line[0]))
+                {
+                    // RFC 9112 Section 5.2: an obs-fold continues the previous field; with no
+                    // previous trailer it continues nothing and is invalid (as in Section 2.2).
+                    if (_pendingName == null)
+                    {
+                        throw Http11ResponseException.Malformed(
+                            "Whitespace-led line before the first response trailer field");
+                    }
+
+                    if (!_pendingFolded)
+                    {
+                        _foldedValue ??= new StringBuilder();
+                        _foldedValue.Clear();
+                        _foldedValue.Append(_pendingValue);
+                        _pendingFolded = true;
+                    }
+
+                    AppendObsFoldContinuation(_foldedValue, line);
+                    return;
+                }
+
+                FlushPending();
+                if (++_fieldCount > MaxHeaderFieldCount)
+                    throw Http11ResponseException.Malformed("Response trailer field count exceeds maximum");
+
+                ParseFieldLine(line, ResponseFieldSection.Trailer, out _pendingName, out _pendingValue);
+            }
+
+            /// <summary>Ends the section (its empty line was read) and returns the kept trailers.</summary>
+            internal HttpHeaders Complete()
+            {
+                FlushPending();
+                return _trailers == null || _trailers.Count == 0
+                    ? HttpHeaders.Empty
+                    : _trailers;
+            }
+
+            // The joined value is validated as a whole: continuation text was never checked.
+            private void FlushPending()
+            {
+                if (_pendingName == null)
+                    return;
+
+                var name = _pendingName;
+                var value = _pendingFolded ? _foldedValue.ToString() : _pendingValue;
+                _pendingName = null;
+                _pendingValue = null;
+                _pendingFolded = false;
+                _trailers ??= new HttpHeaders();
+                AddResponseTrailerField(_trailers, name, value);
             }
         }
 
@@ -930,9 +1023,8 @@ namespace TurboHTTP.Transport.Http1
             BufferedStreamReader reader,
             CancellationToken ct)
         {
-            HttpHeaders trailers = null;
-            int totalTrailerBytes = 0;
-            int trailerLineCount = 0;
+            // Caps, obs-fold unfolding and ResponseFieldValidator verdicts: ResponseTrailerSection.
+            var section = default(ResponseTrailerSection);
             while (true)
             {
                 var line = await reader.ReadLineAsync(ct, MaxHeaderLineLength).ConfigureAwait(false);
@@ -943,24 +1035,10 @@ namespace TurboHTTP.Transport.Http1
                 }
 
                 if (line.Length == 0)
-                    break;
+                    return section.Complete();
 
-                // Same accounting as the header section (#647): bytes plus CRLF, and a line count.
-                totalTrailerBytes += line.Length + 2;
-                if (totalTrailerBytes > MaxTotalTrailerBytes)
-                    throw Http11ResponseException.Malformed("Response trailers exceed maximum size");
-                if (++trailerLineCount > MaxHeaderFieldCount)
-                    throw Http11ResponseException.Malformed("Response trailer field count exceeds maximum");
-
-                trailers ??= new HttpHeaders();
-                // ResponseFieldValidator: a malformed line throws as in the header section; a
-                // well-formed prohibited trailer is dropped.
-                AddResponseTrailer(trailers, line);
+                section.AddLine(line);
             }
-
-            return trailers == null || trailers.Count == 0
-                ? HttpHeaders.Empty
-                : trailers;
         }
 
         private static async Task<(ReadOnlyMemory<byte> Body, bool BodyFromPool)> ReadFixedBodyAsync(
@@ -1082,6 +1160,18 @@ namespace TurboHTTP.Transport.Http1
             // never write into caller memory (often a pooled buffer the caller returns on cancel).
             private byte[] _bodyBuffer;
 
+            // #1176: reader methods running now (Interlocked), and whether the buffers were released
+            // (Interlocked; Dispose or the last running method's exit releases them, once).
+            private int _activeOperations;
+            private int _buffersReleased;
+
+            /// <summary>
+            /// Test seam (#1176): runs inside <see cref="ReadAsync(Memory{byte}, CancellationToken)"/>
+            /// after the operation entered and right before bytes already buffered are copied out.
+            /// Null outside tests.
+            /// </summary>
+            internal Action BeforeBufferedCopyForTest;
+
             public BufferedStreamReader(Stream stream, int bufferSize = DefaultBufferSize)
             {
                 _stream = stream ?? throw new ArgumentNullException(nameof(stream));
@@ -1102,15 +1192,42 @@ namespace TurboHTTP.Transport.Http1
             /// <see cref="ObjectDisposedException"/> at once, even when the platform never ends the
             /// socket read: it may still write into the reader's buffers, so they go to the GC instead
             /// of the pool, and its later end disposes the stream. Safe to call while another thread
-            /// reads; the buffers are returned to the pool at most once.
+            /// reads: while a reader method still runs (a buffered copy included, #1176) the pool
+            /// return is left to that method's exit, so no method ever touches a returned buffer.
+            /// The buffers are released exactly once.
             /// </summary>
             public void Dispose()
             {
-                // Full fence: a read that starts after this sees _disposed, or this sees its state.
+                // Full fence: an operation that enters after this sees _disposed (EnterOperation), or
+                // this sees its count below; a body read that starts after this sees _disposed, or
+                // this sees its state.
                 if (Interlocked.Exchange(ref _disposed, 1) != 0)
                     return;
 
                 bool abandon = TryAbandonBodyReadOnDispose();
+
+                // A head read raced against its token (#293) and still pending may never end on Mono
+                // or IL2CPP: its buffer goes to the GC now (as before #1176) rather than waiting for
+                // the token or the socket. Decided once here: a race read that completes after this
+                // check must not turn the release into a pool return while its method still copies.
+                var raceRead = Volatile.Read(ref _raceRead);
+                if (raceRead != null && !raceRead.IsCompleted)
+                    abandon = true;
+
+                // A buffer that goes to the GC is safe at once even while a method still reads it;
+                // a pool return waits for the last running method (ExitOperation).
+                if (abandon)
+                    ReleaseBuffers(abandon: true);
+                else if (Volatile.Read(ref _activeOperations) == 0)
+                    ReleaseBuffers(abandon: false);
+            }
+
+            // Runs once, from Dispose or from the exit of the last operation that was running when
+            // Dispose ran. Whoever loses the race does nothing.
+            private void ReleaseBuffers(bool abandon)
+            {
+                if (Interlocked.Exchange(ref _buffersReleased, 1) != 0)
+                    return;
 
                 // A head read (#293) or body read (#345, #656) abandoned on cancellation or dispose may
                 // still write into the reader's buffers: they go to the GC instead of the pool.
@@ -1127,6 +1244,26 @@ namespace TurboHTTP.Transport.Http1
                 ByteArrayPool.Return(_buffer);
                 if (_bodyBuffer != null)
                     ByteArrayPool.Return(_bodyBuffer);
+            }
+
+            // #1176: every method that reads or writes _buffer/_bodyBuffer runs between these two.
+            // Interlocked full fence, then the _disposed check (Dekker with Dispose): either this sees
+            // _disposed and refuses to start, or Dispose sees the count and leaves the pool return to
+            // the last ExitOperation. Two Interlocked operations per call, no allocation.
+            private void EnterOperation()
+            {
+                Interlocked.Increment(ref _activeOperations);
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    ExitOperation();
+                    throw CreateAbandonedReadException();
+                }
+            }
+
+            private void ExitOperation()
+            {
+                if (Interlocked.Decrement(ref _activeOperations) == 0 && Volatile.Read(ref _disposed) != 0)
+                    ReleaseBuffers(abandon: false);
             }
 
             private bool TryAbandonBodyReadOnDispose()
@@ -1166,10 +1303,18 @@ namespace TurboHTTP.Transport.Http1
             /// </summary>
             public async Task<bool> EnsureBufferedAsync(CancellationToken ct)
             {
-                if (_end > _start)
-                    return true;
+                EnterOperation();
+                try
+                {
+                    if (_end > _start)
+                        return true;
 
-                return await FillBufferAsync(ct).ConfigureAwait(false) > 0;
+                    return await FillBufferAsync(ct).ConfigureAwait(false) > 0;
+                }
+                finally
+                {
+                    ExitOperation();
+                }
             }
 
             /// <summary>
@@ -1185,6 +1330,7 @@ namespace TurboHTTP.Transport.Http1
                 byte[] accumulator = null;
                 int accumulatorCount = 0;
 
+                EnterOperation();
                 try
                 {
                     while (true)
@@ -1238,6 +1384,7 @@ namespace TurboHTTP.Transport.Http1
                 }
                 finally
                 {
+                    ExitOperation();
                     if (accumulator != null)
                         // clearArray: true — accumulator may contain sensitive header values
                         // (Authorization, Cookie, etc.). Clearing before pool return prevents
@@ -1254,6 +1401,7 @@ namespace TurboHTTP.Transport.Http1
                 byte[] accumulator = null;
                 int accumulatorCount = 0;
 
+                EnterOperation();
                 try
                 {
                     while (true)
@@ -1302,6 +1450,7 @@ namespace TurboHTTP.Transport.Http1
                 }
                 finally
                 {
+                    ExitOperation();
                     if (accumulator != null)
                         ByteArrayPool.Return(accumulator, clearArray: true);
                 }
@@ -1309,8 +1458,19 @@ namespace TurboHTTP.Transport.Http1
 
             public async ValueTask ReadExpectedCrlfAsync(CancellationToken ct)
             {
-                var first = await ReadRequiredByteAsync(ct).ConfigureAwait(false);
-                var second = await ReadRequiredByteAsync(ct).ConfigureAwait(false);
+                byte first;
+                byte second;
+                EnterOperation();
+                try
+                {
+                    first = await ReadRequiredByteAsync(ct).ConfigureAwait(false);
+                    second = await ReadRequiredByteAsync(ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    ExitOperation();
+                }
+
                 if (first != (byte)'\r' || second != (byte)'\n')
                     throw Http11ResponseException.Malformed("Unexpected data after chunk body (expected CRLF)");
             }
@@ -1342,41 +1502,51 @@ namespace TurboHTTP.Transport.Http1
                 if (destination.IsEmpty)
                     return 0;
 
-                int available = _end - _start;
-                if (available > 0)
+                // One state machine: a nested async layer would box a second ValueTask per read.
+                EnterOperation();
+                try
                 {
-                    int toCopy = Math.Min(available, destination.Length);
-                    new ReadOnlyMemory<byte>(_buffer, _start, toCopy).CopyTo(destination);
-                    _start += toCopy;
-                    return toCopy;
-                }
+                    int available = _end - _start;
+                    if (available > 0)
+                    {
+                        BeforeBufferedCopyForTest?.Invoke();
+                        int toCopy = Math.Min(available, destination.Length);
+                        new ReadOnlyMemory<byte>(_buffer, _start, toCopy).CopyTo(destination);
+                        _start += toCopy;
+                        return toCopy;
+                    }
 
-                if (destination.Length >= _buffer.Length)
+                    if (destination.Length >= _buffer.Length)
+                    {
+                        if (!_headComplete)
+                            return await _stream.ReadAsync(destination, ct).ConfigureAwait(false);
+
+                        // Every body read can be abandoned (token or Dispose, #656), so it targets
+                        // reader-owned memory, never the caller's.
+                        var bodyBuffer = _bodyBuffer ??= ByteArrayPool.Rent(
+                            Math.Min(destination.Length, MaxBodyReadBufferBytes));
+                        int direct = await ReadBodyAsync(
+                            bodyBuffer,
+                            Math.Min(destination.Length, bodyBuffer.Length),
+                            ct).ConfigureAwait(false);
+                        if (direct > 0)
+                            new ReadOnlySpan<byte>(bodyBuffer, 0, direct).CopyTo(destination.Span);
+                        return direct;
+                    }
+
+                    int read = await FillBufferAsync(ct).ConfigureAwait(false);
+                    if (read == 0)
+                        return 0;
+
+                    int copy = Math.Min(read, destination.Length);
+                    new ReadOnlyMemory<byte>(_buffer, _start, copy).CopyTo(destination);
+                    _start += copy;
+                    return copy;
+                }
+                finally
                 {
-                    if (!_headComplete)
-                        return await _stream.ReadAsync(destination, ct).ConfigureAwait(false);
-
-                    // Every body read can be abandoned (token or Dispose, #656), so it targets
-                    // reader-owned memory, never the caller's.
-                    var bodyBuffer = _bodyBuffer ??= ByteArrayPool.Rent(
-                        Math.Min(destination.Length, MaxBodyReadBufferBytes));
-                    int direct = await ReadBodyAsync(
-                        bodyBuffer,
-                        Math.Min(destination.Length, bodyBuffer.Length),
-                        ct).ConfigureAwait(false);
-                    if (direct > 0)
-                        new ReadOnlySpan<byte>(bodyBuffer, 0, direct).CopyTo(destination.Span);
-                    return direct;
+                    ExitOperation();
                 }
-
-                int read = await FillBufferAsync(ct).ConfigureAwait(false);
-                if (read == 0)
-                    return 0;
-
-                int copy = Math.Min(read, destination.Length);
-                new ReadOnlyMemory<byte>(_buffer, _start, copy).CopyTo(destination);
-                _start += copy;
-                return copy;
             }
 
             private int IndexOfLf()
@@ -1428,7 +1598,8 @@ namespace TurboHTTP.Transport.Http1
                     // the token fired and the transport disposed the connection, so the token wins
                     // the race and the read is abandoned. The abandoned read keeps the buffer
                     // (Dispose leaves it to the GC) and its end disposes the stream.
-                    _raceRead = pending;
+                    // Published before the await so a concurrent Dispose sees it (Volatile: ARM64).
+                    Volatile.Write(ref _raceRead, pending);
                     read = await AbandonableTask.WaitAsync(pending, ct, _stream).ConfigureAwait(false);
                     _raceRead = null;
                 }

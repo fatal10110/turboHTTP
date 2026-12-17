@@ -1,7 +1,12 @@
 using System;
+using System.Collections.Generic;
+using System.Net;
+using System.Threading;
+using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Middleware;
+using TurboHTTP.Testing;
 
 namespace TurboHTTP.Tests.Middleware
 {
@@ -60,6 +65,73 @@ namespace TurboHTTP.Tests.Middleware
             var result = RedirectInterceptor.ApplyTotalRedirectTimeoutBudget(request, context, TimeSpan.FromHours(1));
 
             Assert.AreEqual(hopTimeout, result.Timeout);
+        }
+
+        [Test]
+        public void InfiniteBudget_KeepsInfiniteHopTimeout()
+        {
+            // #1420: Timeout.InfiniteTimeSpan is -1 ms; treated as a budget, "remaining" was always
+            // negative and the first hop failed with a Timeout error.
+            using var request = new UHttpRequest(
+                HttpMethod.GET,
+                new Uri("https://example.test/next"),
+                timeout: Timeout.InfiniteTimeSpan);
+            var context = new RequestContext(request);
+
+            var result = RedirectInterceptor.ApplyTotalRedirectTimeoutBudget(request, context, Timeout.InfiniteTimeSpan);
+
+            Assert.AreSame(request, result);
+            Assert.AreEqual(Timeout.InfiniteTimeSpan, result.Timeout);
+        }
+
+        [Test]
+        public void InfiniteHopTimeoutWithFiniteBudget_TakesRemainingBudget()
+        {
+            using var request = new UHttpRequest(
+                HttpMethod.GET,
+                new Uri("https://example.test/next"),
+                timeout: Timeout.InfiniteTimeSpan);
+            var context = new RequestContext(request);
+
+            var result = RedirectInterceptor.ApplyTotalRedirectTimeoutBudget(request, context, TimeSpan.FromHours(1));
+
+            Assert.That(result.Timeout, Is.GreaterThan(TimeSpan.Zero));
+            Assert.That(result.Timeout, Is.LessThanOrEqualTo(TimeSpan.FromHours(1)));
+        }
+
+        [Test]
+        public void InfiniteRequestTimeout_FollowsRedirectWithInfiniteHopTimeout()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var hopTimeouts = new List<TimeSpan>();
+                var transport = new MockTransport((req, ctx, ct) =>
+                {
+                    hopTimeouts.Add(req.Timeout);
+                    if (req.Uri.AbsolutePath == "/start")
+                    {
+                        var headers = new HttpHeaders();
+                        headers.Set("Location", "https://example.test/final");
+                        return Task.FromResult(new UHttpResponse(
+                            HttpStatusCode.Found, headers, Array.Empty<byte>(), ctx.Elapsed, req));
+                    }
+
+                    return Task.FromResult(new UHttpResponse(
+                        HttpStatusCode.OK, new HttpHeaders(), Array.Empty<byte>(), ctx.Elapsed, req));
+                });
+
+                // EnforceRedirectTotalTimeout is on by default.
+                var pipeline = new TestInterceptorPipeline(new IHttpInterceptor[] { new RedirectInterceptor() }, transport);
+                using var request = new UHttpRequest(
+                    HttpMethod.GET,
+                    new Uri("https://example.test/start"),
+                    timeout: Timeout.InfiniteTimeSpan);
+
+                using (var response = await pipeline.ExecuteAsync(request, new RequestContext(request)))
+                    Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+
+                CollectionAssert.AreEqual(new[] { Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan }, hopTimeouts);
+            });
         }
     }
 }
