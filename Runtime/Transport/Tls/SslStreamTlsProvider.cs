@@ -425,7 +425,9 @@ namespace TurboHTTP.Transport.Tls
         /// runtime cannot encode (empty or longer than 255 bytes, RFC 7301 section 3.1) throws
         /// <see cref="ArgumentException"/> before any byte reaches the wire. A fresh list per
         /// call: the options are per connection and nothing mutable is shared between concurrent
-        /// connects.
+        /// connects. An offer that contains "h2" sets
+        /// <see cref="SslClientAuthenticationOptions.AllowRenegotiation"/> to false (RFC 9113
+        /// section 9.2.1, #928).
         /// </summary>
         [MethodImpl(MethodImplOptions.NoInlining)]
         internal static SslClientAuthenticationOptions BuildAlpnOptions(string host, string[] alpnProtocols)
@@ -435,11 +437,15 @@ namespace TurboHTTP.Transport.Tls
             // NoInlining keeps a runtime failure (missing AOT code or type) inside this call,
             // where ResolveAlpnOptions turns it into the HTTP/1.1 fallback.
             var protocols = new List<SslApplicationProtocol>(alpnProtocols.Length);
+            bool offersH2 = false;
             for (int i = 0; i < alpnProtocols.Length; i++)
             {
                 string protocol = alpnProtocols[i];
                 if (string.Equals(protocol, "h2", StringComparison.Ordinal))
+                {
                     protocols.Add(SslApplicationProtocol.Http2);
+                    offersH2 = true;
+                }
                 else if (string.Equals(protocol, Http11Protocol, StringComparison.Ordinal))
                     protocols.Add(SslApplicationProtocol.Http11);
                 else
@@ -448,12 +454,20 @@ namespace TurboHTTP.Transport.Tls
 
             // Certificate validation stays with the SslStream constructor callback
             // (ValidateServerCertificate); the options set no callback of their own.
-            return new SslClientAuthenticationOptions
+            var options = new SslClientAuthenticationOptions
             {
                 TargetHost = host,
                 EnabledSslProtocols = HandshakeProtocols,
                 ApplicationProtocols = protocols
             };
+
+            // RFC 9113 section 9.2.1 (#928): HTTP/2 over TLS 1.2 must not renegotiate. The server
+            // picks the protocol after these options are fixed, so offering h2 is enough to refuse
+            // renegotiation; an HTTP/1.1-only offer keeps the runtime default.
+            if (offersH2)
+                options.AllowRenegotiation = false;
+
+            return options;
         }
 
         /// <summary>
