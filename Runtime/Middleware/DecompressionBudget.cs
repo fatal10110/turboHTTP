@@ -14,8 +14,8 @@ namespace TurboHTTP.Middleware
     /// <item>every other layer reads the output of the layer below it, which is charged against one total
     /// for all intermediate output.</item>
     /// </list>
-    /// Exceeding either fails the body with an <see cref="IOException"/>, which the handler surfaces as a
-    /// <c>UHttpException</c>.
+    /// Exceeding either fails the body with a <see cref="DecompressionLimitException"/>, which the handler surfaces
+    /// as a <c>UHttpException</c> of type <c>LimitExceeded</c> (#780).
     /// </summary>
     /// <remarks>
     /// Threading: one reader at a time (the response body source contract). The counters are written only by
@@ -53,7 +53,7 @@ namespace TurboHTTP.Middleware
         /// <summary>Charges <paramref name="bytes"/> read by a layer from its source.</summary>
         /// <param name="bytes">Bytes the layer read.</param>
         /// <param name="wire">True for the layer that reads the wire bytes.</param>
-        /// <exception cref="IOException">The read passed its limit.</exception>
+        /// <exception cref="DecompressionLimitException">The read passed its limit.</exception>
         internal void Charge(int bytes, bool wire)
         {
             if (bytes <= 0)
@@ -64,7 +64,7 @@ namespace TurboHTTP.Middleware
                 _wireBytes += bytes;
                 if (_wireBytes > _maxWireBytes)
                 {
-                    throw new IOException(
+                    throw new DecompressionLimitException(
                         $"Compressed response body exceeded the maximum size ({_maxWireBytes} bytes).");
                 }
 
@@ -74,7 +74,7 @@ namespace TurboHTTP.Middleware
             _intermediateBytes += bytes;
             if (_intermediateBytes > _maxIntermediateBytes)
             {
-                throw new IOException(
+                throw new DecompressionLimitException(
                     "Response decompression exceeded the maximum intermediate size of stacked content codings " +
                     $"({_maxIntermediateBytes} bytes).");
             }
@@ -84,6 +84,20 @@ namespace TurboHTTP.Middleware
         internal void ThrowIfCancellationRequested()
         {
             CancellationToken.ThrowIfCancellationRequested();
+        }
+    }
+
+    /// <summary>
+    /// A decode passed a size limit derived from the configured maximum decompressed body size (#780): the
+    /// decoded size, the compressed input or the intermediate output of stacked codings. An
+    /// <see cref="IOException"/> so the decoders' failure handling covers it; the handler tells it apart from a
+    /// truncated or corrupt body by type, never by message text.
+    /// </summary>
+    internal sealed class DecompressionLimitException : IOException
+    {
+        internal DecompressionLimitException(string message)
+            : base(message)
+        {
         }
     }
 }

@@ -152,9 +152,14 @@ namespace TurboHTTP.Tests.Middleware
 
         [TestCase(true)]
         [TestCase(false)]
-        public void Gzip_WithTrailingGarbage_Fails(bool buffered)
+        public void Gzip_WithTrailingGarbagePastTheBound_Fails(bool buffered)
         {
-            AssertFails("gzip", Concat(GzipCompress(s_payload), new byte[] { 0x00, 0x01, 0x02 }), buffered);
+            // #789: the wire layer skips at most MaxBytesAfterRawEnd bytes after its last member
+            // (DecompressionErrorMappingTests covers the bytes within the bound).
+            AssertFails(
+                "gzip",
+                Concat(GzipCompress(s_payload), new byte[InflateLayerStream.MaxBytesAfterRawEnd + 1]),
+                buffered);
         }
 
         [TestCase(true)]
