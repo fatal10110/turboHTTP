@@ -104,6 +104,8 @@ namespace TurboHTTP.Tests.UnityModule
 
         public bool CompleteReceive(WebSocketMessage message) => _pendingReceive != null && _pendingReceive.TrySetResult(message);
 
+        public bool FailReceive(Exception error) => _pendingReceive != null && _pendingReceive.TrySetException(error);
+
         public IAsyncEnumerable<WebSocketMessage> ReceiveAllAsync(CancellationToken ct = default)
         {
             throw new InvalidOperationException("Not used by this fake.");

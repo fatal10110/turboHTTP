@@ -169,6 +169,73 @@ namespace TurboHTTP.Tests.UnityModule
             }
         }
 
+        // #951: without an onError callback a receive failure is logged, not swallowed.
+        [UnityTest]
+        public IEnumerator ReceiveFailure_WithoutOnError_IsLogged_AndEndsTheCoroutine()
+        {
+            _ = MainThreadDispatcher.Instance;
+            var go = new GameObject("ws-coroutine-fault-log");
+            var host = go.AddComponent<WebSocketCoroutineHost>();
+            var fake = new ScriptedWebSocketClient();
+            var bridge = new UnityWebSocketBridge(fake);
+            try
+            {
+                var handle = bridge.ReceiveAsCoroutine(m => m.Dispose(), callbackOwner: host);
+                host.StartCoroutine(handle);
+                yield return null;
+
+                LogAssert.Expect(LogType.Exception, new Regex(@"receive failed \(951 log\)"));
+                Assert.IsTrue(fake.FailReceive(
+                    new WebSocketException(WebSocketError.ConnectionClosed, "receive failed (951 log)")));
+
+                for (int frame = 0; frame < MaxFrames && !handle.IsDisposed; frame++)
+                    yield return null;
+
+                Assert.IsTrue(handle.IsDisposed, "The failed receive ends the coroutine.");
+                Assert.IsFalse(handle.MoveNext());
+                LogAssert.NoUnexpectedReceived();
+            }
+            finally
+            {
+                bridge.Dispose();
+                Object.DestroyImmediate(go);
+            }
+        }
+
+        // #951: with an onError callback the failure goes to the callback only, never also to the log.
+        [UnityTest]
+        public IEnumerator ReceiveFailure_WithOnError_InvokesCallback_WithoutLogging()
+        {
+            _ = MainThreadDispatcher.Instance;
+            var go = new GameObject("ws-coroutine-fault-callback");
+            var host = go.AddComponent<WebSocketCoroutineHost>();
+            var fake = new ScriptedWebSocketClient();
+            var bridge = new UnityWebSocketBridge(fake);
+            try
+            {
+                var errors = new List<Exception>();
+                var handle = bridge.ReceiveAsCoroutine(m => m.Dispose(), errors.Add, callbackOwner: host);
+                host.StartCoroutine(handle);
+                yield return null;
+
+                var failure = new WebSocketException(WebSocketError.ConnectionClosed, "receive failed (951 callback)");
+                Assert.IsTrue(fake.FailReceive(failure));
+
+                for (int frame = 0; frame < MaxFrames && errors.Count == 0; frame++)
+                    yield return null;
+
+                Assert.AreEqual(1, errors.Count, "onError is called once.");
+                Assert.AreSame(failure, errors[0]);
+                Assert.IsTrue(handle.IsDisposed, "The failed receive ends the coroutine.");
+                LogAssert.NoUnexpectedReceived();
+            }
+            finally
+            {
+                bridge.Dispose();
+                Object.DestroyImmediate(go);
+            }
+        }
+
         [Test]
         public void Dispose_BeforeFirstMoveNext_IsSafe_AndEndsTheCoroutine()
         {

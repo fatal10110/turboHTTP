@@ -122,8 +122,9 @@ namespace TurboHTTP.Unity.WebSocket
             set => _allowCleartext = value;
         }
 
+        // Internal for tests (#964).
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
-        private static void ResetStatics()
+        internal static void ResetStatics()
         {
             lock (ActiveGate)
             {
@@ -760,11 +761,16 @@ namespace TurboHTTP.Unity.WebSocket
             return attempt;
         }
 
-        private static void EnsureQuittingHook()
+        // Internal for tests (#964).
+        internal static void EnsureQuittingHook()
         {
             if (Interlocked.CompareExchange(ref _quittingHookRegistered, 1, 0) != 0)
                 return;
 
+            // ResetStatics clears the flag, but with Enter Play Mode without a domain reload the
+            // previous session's subscription is still on Application.quitting: remove it first so the
+            // handler runs once on quit, not once per earlier session (#964, #1329).
+            Application.quitting -= HandleApplicationQuitting;
             Application.quitting += HandleApplicationQuitting;
         }
 

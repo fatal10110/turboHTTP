@@ -93,7 +93,11 @@ namespace TurboHTTP.WebSocket
         ValueTask<WebSocketMessage> ReceiveAsync(CancellationToken ct = default);
 
         /// <summary> Returns an asynchronous enumerable that yields messages as they arrive. </summary>
-        /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
+        /// <remarks>
+        /// One enumeration at a time: it holds the receive side from <c>GetAsyncEnumerator</c> until its enumerator
+        /// is disposed, and <c>GetAsyncEnumerator</c> throws <see cref="System.InvalidOperationException"/> while
+        /// another enumeration or a <see cref="ReceiveAsync"/> is active. Creating the sequence takes nothing.
+        /// Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
         IAsyncEnumerable<WebSocketMessage> ReceiveAllAsync(CancellationToken ct = default);
 
         /// <summary> Initiates a clean closure handshake with the server. </summary>

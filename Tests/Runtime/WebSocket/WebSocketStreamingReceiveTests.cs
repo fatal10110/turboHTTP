@@ -50,7 +50,8 @@ namespace TurboHTTP.Tests.WebSocket
                     .ConfigureAwait(false);
 
                 await using var enumerator = client.ReceiveAllAsync(CancellationToken.None).GetAsyncEnumerator();
-                Assert.Throws<InvalidOperationException>(() => _ = client.ReceiveAllAsync(CancellationToken.None));
+                var second = client.ReceiveAllAsync(CancellationToken.None);
+                Assert.Throws<InvalidOperationException>(() => _ = second.GetAsyncEnumerator());
             });
         }
 
