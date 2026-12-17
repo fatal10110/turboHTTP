@@ -207,38 +207,22 @@ namespace TurboHTTP.Core
         /// Detect the character encoding from the Content-Type header's charset parameter.
         /// Falls back to UTF-8 if no charset is specified or the charset is not recognized.
         /// </summary>
+        /// <remarks>
+        /// The media type parameters are parsed (RFC 9110 Section 8.3.1): they are split on ';' outside
+        /// quoted strings, the parameter name is matched to "charset" case-insensitively, and a
+        /// quoted-string value is unquoted (Section 5.6.4). The first charset parameter wins; a parameter
+        /// such as x-charset, or "charset=" inside another parameter's quoted value, is ignored.
+        /// </remarks>
         public Encoding GetContentEncoding()
         {
             var contentType = Headers.Get("Content-Type");
             if (string.IsNullOrEmpty(contentType))
                 return Encoding.UTF8;
 
-            var charsetIndex = contentType.IndexOf("charset", StringComparison.OrdinalIgnoreCase);
-            if (charsetIndex < 0)
+            var charset = FindCharsetParameter(contentType);
+            if (string.IsNullOrEmpty(charset))
                 return Encoding.UTF8;
 
-            var eqIndex = contentType.IndexOf('=', charsetIndex + 7);
-            if (eqIndex < 0)
-                return Encoding.UTF8;
-
-            var start = eqIndex + 1;
-            while (start < contentType.Length && contentType[start] == ' ')
-                start++;
-            if (start >= contentType.Length)
-                return Encoding.UTF8;
-
-            bool quoted = contentType[start] == '"';
-            if (quoted) start++;
-
-            var end = start;
-            while (end < contentType.Length && contentType[end] != '"'
-                   && contentType[end] != ';' && contentType[end] != ' ')
-                end++;
-
-            if (end == start)
-                return Encoding.UTF8;
-
-            var charset = contentType.Substring(start, end - start);
             try
             {
                 return Encoding.GetEncoding(charset);
@@ -248,6 +232,107 @@ namespace TurboHTTP.Core
                 return Encoding.UTF8;
             }
         }
+
+        /// <summary>
+        /// Returns the unquoted value of the first charset parameter of a Content-Type field value, or null
+        /// (#579). Whitespace around a parameter name or before its value is tolerated, as before; an
+        /// unterminated quoted string ends the parse.
+        /// </summary>
+        private static string FindCharsetParameter(string contentType)
+        {
+            // The media type (type "/" subtype) is made of tokens, so the first ';' ends it.
+            var i = contentType.IndexOf(';');
+            if (i < 0)
+                return null;
+
+            var length = contentType.Length;
+            i++;
+            while (i < length)
+            {
+                while (i < length && IsOws(contentType[i]))
+                    i++;
+
+                var nameStart = i;
+                while (i < length && contentType[i] != '=' && contentType[i] != ';')
+                    i++;
+
+                var nameEnd = i;
+                while (nameEnd > nameStart && IsOws(contentType[nameEnd - 1]))
+                    nameEnd--;
+
+                if (i >= length || contentType[i] == ';')
+                {
+                    // A parameter without '=' carries no value.
+                    i++;
+                    continue;
+                }
+
+                i++; // '='
+                while (i < length && IsOws(contentType[i]))
+                    i++;
+
+                var isCharset = nameEnd - nameStart == 7
+                    && string.Compare(contentType, nameStart, "charset", 0, 7, StringComparison.OrdinalIgnoreCase) == 0;
+
+                string value = null;
+                if (i < length && contentType[i] == '"')
+                {
+                    // quoted-string = DQUOTE *( qdtext / quoted-pair ) DQUOTE (RFC 9110 Section 5.6.4).
+                    i++;
+                    StringBuilder unquoted = isCharset ? new StringBuilder() : null;
+                    var closed = false;
+                    while (i < length)
+                    {
+                        var c = contentType[i];
+                        if (c == '"')
+                        {
+                            closed = true;
+                            i++;
+                            break;
+                        }
+
+                        if (c == '\\' && i + 1 < length)
+                        {
+                            i++;
+                            c = contentType[i];
+                        }
+
+                        unquoted?.Append(c);
+                        i++;
+                    }
+
+                    if (!closed)
+                        return null;
+
+                    value = unquoted?.ToString();
+                }
+                else
+                {
+                    var valueStart = i;
+                    while (i < length && contentType[i] != ';')
+                        i++;
+
+                    var valueEnd = i;
+                    while (valueEnd > valueStart && IsOws(contentType[valueEnd - 1]))
+                        valueEnd--;
+
+                    if (isCharset)
+                        value = contentType.Substring(valueStart, valueEnd - valueStart);
+                }
+
+                if (isCharset)
+                    return value;
+
+                // Skip anything after a quoted value up to the next parameter.
+                while (i < length && contentType[i] != ';')
+                    i++;
+                i++;
+            }
+
+            return null;
+        }
+
+        private static bool IsOws(char c) => c == ' ' || c == '\t';
 
         /// <summary>
         /// Throws an exception if the response is not successful or has an error.
@@ -338,10 +423,22 @@ namespace TurboHTTP.Core
 
             // Release the detached body owner (for example SegmentedBuffer or an
             // ArrayPool-backed response-body owner).
+            // A throwing owner (a custom DetachedBufferedBody owner) must not skip the request release
+            // below (#537), so the callback runs in finally and the owner's exception still surfaces.
             var owner = Interlocked.Exchange(ref _segmentedBodyOwner, null);
-            owner?.Dispose();
-            _body = ReadOnlySequence<byte>.Empty;
+            try
+            {
+                owner?.Dispose();
+            }
+            finally
+            {
+                _body = ReadOnlySequence<byte>.Empty;
+                InvokeDisposeCallback();
+            }
+        }
 
+        private void InvokeDisposeCallback()
+        {
             // IMPORTANT: Only invoke managed callbacks on the explicit-Dispose path.
             // The _onDispose callback triggers ReleaseResponseHold -> TryCompleteLease,
             // which disposes the request's owned body content (possibly returning pooled

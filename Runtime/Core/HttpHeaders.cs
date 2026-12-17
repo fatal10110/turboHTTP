@@ -191,14 +191,52 @@ namespace TurboHTTP.Core
         }
 
         /// <summary>
-        /// Get the first header value, or null if not present.
-        /// For multi-value headers, use GetValues() instead.
+        /// Get the first field line's value, or null if not present.
         /// </summary>
+        /// <remarks>
+        /// Use this for singleton fields (for example Content-Type, Content-Length, Location, ETag): any
+        /// later field line with the same name is ignored. For list-based fields (for example
+        /// Cache-Control, Vary, Content-Encoding, Accept), use <see cref="GetCombined"/> for the combined
+        /// field value or <see cref="GetValues"/> for the individual field lines.
+        /// </remarks>
         public string Get(string name)
         {
             if (_headers.TryGetValue(name, out var values) && values.Count > 0)
                 return values[0];
             return null;
+        }
+
+        /// <summary>
+        /// Get the combined field value of a list-based field: every field line with this name, in the
+        /// order received, joined with <c>", "</c> (RFC 9110 Section 5.3). Returns null if the field is
+        /// not present; a single field line is returned unchanged.
+        /// </summary>
+        /// <remarks>
+        /// Set-Cookie is refused: its field lines cannot be combined (RFC 9110 Section 5.3, RFC 6265
+        /// Section 3), because a cookie value or an Expires attribute may itself contain a comma. Read
+        /// Set-Cookie with <see cref="GetValues"/>. Empty field line values are kept as empty list
+        /// elements, which list-based field parsers ignore (RFC 9110 Section 5.6.1).
+        /// </remarks>
+        /// <param name="name">The field name, matched case-insensitively.</param>
+        /// <returns>The combined field value, or null if no field line with this name is present.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="name"/> is null.</exception>
+        /// <exception cref="ArgumentException"><paramref name="name"/> is Set-Cookie.</exception>
+        public string GetCombined(string name)
+        {
+            if (name == null)
+                throw new ArgumentNullException(nameof(name));
+            if (string.Equals(name, "Set-Cookie", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ArgumentException(
+                    "Set-Cookie field lines cannot be combined (RFC 9110 Section 5.3); read them with GetValues.",
+                    nameof(name));
+            }
+
+            if (!_headers.TryGetValue(name, out var values) || values.Count == 0)
+                return null;
+            if (values.Count == 1)
+                return values[0];
+            return string.Join(", ", values);
         }
 
         /// <summary>

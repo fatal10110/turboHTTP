@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Threading;
 
 namespace TurboHTTP.Core.Internal
 {
@@ -37,7 +38,9 @@ namespace TurboHTTP.Core.Internal
         private PooledSegment _head;
         private PooledSegment _tail;
         private long _totalWritten;
-        private bool _disposed;
+        // 0 = live, 1 = disposed or abandoned; claimed with Interlocked so concurrent Dispose/AbandonToGc
+        // calls return each segment exactly once (#532).
+        private int _disposed;
 
         public SegmentedBuffer() : this(DefaultSegmentSize) { }
 
@@ -233,8 +236,7 @@ namespace TurboHTTP.Core.Internal
         /// <inheritdoc/>
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             ReturnAllSegments();
             _head = null;
             _tail = null;
@@ -247,8 +249,7 @@ namespace TurboHTTP.Core.Internal
         /// </remarks>
         public void AbandonToGc()
         {
-            if (_disposed) return;
-            _disposed = true;
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             var seg = _head;
             while (seg != null)
             {
@@ -298,7 +299,7 @@ namespace TurboHTTP.Core.Internal
 
         private void ThrowIfDisposed()
         {
-            if (_disposed)
+            if (Volatile.Read(ref _disposed) != 0)
                 throw new ObjectDisposedException(nameof(SegmentedBuffer));
         }
     }
