@@ -70,7 +70,8 @@ namespace TurboHTTP.Transport.Tcp
         private readonly byte[] _recvBuffer;
         private readonly byte[] _sendBuffer;
 
-        // In-flight tracking: 0 = idle, 1 = operation submitted to OS.
+        // In-flight tracking: 0 = idle, 1 = operation submitted to OS (and, for a receive that
+        // ended with a result, until its caller copied out of _recvBuffer, #847).
         // Used to guard against concurrent same-direction calls (runtime detection)
         // and to defer ArrayPool.Return until the OS completion has fired (correct
         // buffer lifetime on every platform, where the kernel owns the buffer
@@ -146,6 +147,12 @@ namespace TurboHTTP.Transport.Tcp
         /// </summary>
         internal Action TestHookActivated { get; set; }
 
+        /// <summary>
+        /// Test hook: runs on the awaiting thread once a receive ended with a result, right before
+        /// the channel copies it out of its pooled buffer, so a test can dispose the channel there (#847).
+        /// </summary>
+        internal Action TestHookBeforeReceiveCopy { get; set; }
+
         /// <summary>True once <see cref="Dispose"/> returned the pooled buffers (test hook, #168).</summary>
         internal bool BuffersReleased => Volatile.Read(ref _buffersReleased) != 0;
 
@@ -215,24 +222,27 @@ namespace TurboHTTP.Transport.Tcp
                 reg = ct.Register(static state => ((SaeaSocketChannel)state).Dispose(), this);
             }
 
-            bool submitted = false;
+            // True while this call holds _recvActive for its own use of _recvBuffer: before the OS
+            // took the receive, and again once a result was handed over with the flag still set.
+            bool holdsFlag = true;
             try
             {
                 bool isPending = _socket.ReceiveAsync(_recvSaea);
+                // From here the completion owns the flag. A submitted receive failed by Dispose is
+                // still in flight: its completion clears the flag (#384).
+                holdsFlag = false;
                 if (!isPending)
                 {
                     // Synchronous completion — the Completed event is NOT raised (BCL contract).
-                    // Clear the active flag and resolve the source inline.
-                    Interlocked.Exchange(ref _recvActive, 0);
-                    ResolveFromSaea(_recvSaea, _recvSource);
-                }
-                else
-                {
-                    submitted = true;
+                    CompleteReceive(_recvSaea.SocketError, _recvSaea.BytesTransferred);
                 }
 
                 int bytesRead = await _recvSource.AsValueTask().ConfigureAwait(false);
 
+                // A result comes with _recvActive still set, so Dispose cannot return _recvBuffer to
+                // the pool before this copy out of it (#847).
+                holdsFlag = true;
+                TestHookBeforeReceiveCopy?.Invoke();
                 if (bytesRead > 0)
                     Buffer.BlockCopy(_recvBuffer, 0, buffer, offset, bytesRead);
 
@@ -240,18 +250,18 @@ namespace TurboHTTP.Transport.Tcp
             }
             catch (Exception ex)
             {
-                // Only an operation the OS never took is over here. A submitted one failed by
-                // Dispose is still in flight: its completion clears the flag (#384).
-                if (!submitted)
-                    Interlocked.CompareExchange(ref _recvActive, 0, 1);
                 if (IsCancellationRace(ex, ct))
                     throw new OperationCanceledException("Socket I/O was cancelled.", ex, ct);
                 throw;
             }
             finally
             {
+                // After the copy above. Interlocked (a full fence): Dispose sets _disposed and then
+                // reads this flag; this thread clears it and then reads _disposed, so one releases.
+                if (holdsFlag)
+                    Interlocked.Exchange(ref _recvActive, 0);
                 reg.Dispose();
-                // After the copy above: releasing returns the receive buffer to the pool.
+                // Releasing returns the receive buffer to the pool.
                 ReleaseIfDisposed();
             }
         }
@@ -338,11 +348,30 @@ namespace TurboHTTP.Transport.Tcp
             _recvCompleting = 1;
             TestHookReceiveCompletionMarked?.Invoke(saea.SocketError);
 
+            // A handed-over result: the awaiting ReceiveAsync clears the flag and releases.
+            if (!CompleteReceive(saea.SocketError, saea.BytesTransferred))
+                ReleaseIfDisposed();
+        }
+
+        /// <summary>
+        /// Ends the current receive from its OS result. A result goes to the awaiting
+        /// <see cref="ReceiveAsync"/> with <c>_recvActive</c> still set, so the flag also covers the
+        /// copy out of <c>_recvBuffer</c> and <see cref="Dispose"/> cannot return the buffer to the
+        /// pool before it (#847). An error, or a receive Dispose already failed, clears the flag here,
+        /// before its caller sees the failure. Returns true when the flag was handed over.
+        /// </summary>
+        private bool CompleteReceive(SocketError reported, int bytesTransferred)
+        {
+            var table = SocketErrorNormalizer.CurrentTable;
+            if (SocketErrorNormalizer.Normalize(reported, table) == SocketError.Success
+                && _recvSource.TrySetResult(bytesTransferred))
+                return true;
+
             // Interlocked (a full fence): Dispose sets _disposed and then reads this flag; this
             // thread clears the flag and then reads _disposed, so one of the two releases.
             Interlocked.Exchange(ref _recvActive, 0);
-            ResolveFromSaea(saea, _recvSource);
-            ReleaseIfDisposed();
+            ResolveFromSaea(reported, bytesTransferred, _recvSource, table);
+            return false;
         }
 
         private void OnSendCompleted(object sender, SocketAsyncEventArgs saea)

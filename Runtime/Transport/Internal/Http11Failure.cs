@@ -76,6 +76,23 @@ namespace TurboHTTP.Transport.Internal
 
             return new Http11RequestException("The request body source failed: " + ex.Message, ex);
         }
+
+        /// <summary>
+        /// Wraps a failure thrown by the request trailer provider, on HTTP/1.1 and HTTP/2 alike: the
+        /// caller's code, like the body source, so a non-retryable request fault (#1397). Cancellation
+        /// and already-mapped errors pass through unchanged; so does a failure already wrapped.
+        /// </summary>
+        internal static Exception FromTrailerProvider(Exception ex)
+        {
+            if (ex is OperationCanceledException ||
+                ex is UHttpException ||
+                ex is Http11RequestException)
+            {
+                return ex;
+            }
+
+            return new Http11RequestException("The request trailer provider failed: " + ex.Message, ex);
+        }
     }
 
     /// <summary>

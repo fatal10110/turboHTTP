@@ -178,6 +178,22 @@ namespace TurboHTTP.Transport.Tcp
         internal Action TestHookBeforeClose { get; set; }
 
         /// <summary>
+        /// Test hook: runs on the poll thread once a receive read its bytes from the socket, before it
+        /// claims the pending receive to copy and complete it, so a test can fail the receive in
+        /// between (#839).
+        /// </summary>
+        internal Action TestHookReceiveServiced { get; set; }
+
+        /// <summary>Test hook: as <see cref="TestHookReceiveServiced"/>, once a queued send wrote its last byte.</summary>
+        internal Action TestHookSendServiced { get; set; }
+
+        /// <summary>
+        /// Test hook: runs on the caller's thread when an operation was published as pending and
+        /// before the channel checks for a racing dispose, so a test can dispose it there (#839).
+        /// </summary>
+        internal Action TestHookBeforePublish { get; set; }
+
+        /// <summary>
         /// <see cref="BuffersOwned"/>, <see cref="BuffersReturned"/> or <see cref="BuffersAbandoned"/>.
         /// </summary>
         internal int BufferState => Volatile.Read(ref _bufferState);
@@ -414,9 +430,6 @@ namespace TurboHTTP.Transport.Tcp
                 // peer's end of stream. Leave the receive pending; the loop exits and aborts it.
                 if (received == 0 && Volatile.Read(ref _disposed) != 0)
                     return;
-
-                if (received > 0)
-                    Buffer.BlockCopy(_recvBuffer, 0, target, offset, received);
             }
             catch (Exception ex)
             {
@@ -424,7 +437,19 @@ namespace TurboHTTP.Transport.Tcp
                 return;
             }
 
-            lock (_recvLock) { _recvPending = false; }
+            TestHookReceiveServiced?.Invoke();
+
+            // Claim the receive under the guard FailRecv and AbortPendingOperations use: a dispose
+            // may have failed it since the sample, and then its caller owns the target array again
+            // and the source is already complete (#839). Only the winner copies and completes.
+            lock (_recvLock)
+            {
+                if (!_recvPending) return;
+                _recvPending = false;
+            }
+
+            if (received > 0)
+                Buffer.BlockCopy(_recvBuffer, 0, target, offset, received);
             src.SetResult(received);
         }
 
@@ -461,8 +486,12 @@ namespace TurboHTTP.Transport.Tcp
                 return;
             }
 
+            TestHookSendServiced?.Invoke();
+
+            // Claim the send as ServiceRecv claims its receive: a dispose may have failed it (#839).
             lock (_sendLock)
             {
+                if (!_sendPending) return;
                 _sendPending = false;
                 _sendBusy = false;
                 _sendData = default;
@@ -601,6 +630,7 @@ namespace TurboHTTP.Transport.Tcp
 
         private void PublishWork()
         {
+            TestHookBeforePublish?.Invoke();
             _workSignal.Set();
 
             // Dispose raced the publish: the poll thread may already be gone, so fail the
