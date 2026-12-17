@@ -1019,7 +1019,9 @@ namespace TurboHTTP.Tests.Transport.Http1
                 await transport.DispatchAsync(request, handler, context, CancellationToken.None);
 
                 Assert.AreEqual("100-continue", handler.RequestExpectHeader);
-                Assert.AreEqual("100-continue", context.Request.Headers.Get("Expect"));
+                // #667: the injected copy is sent, never published through the context.
+                Assert.AreSame(request, context.Request);
+                Assert.IsFalse(context.Request.Headers.Contains("Expect"));
                 Assert.AreEqual("100-continue", expectHeader);
                 Assert.AreEqual("payload", requestBody);
                 Assert.AreEqual(200, handler.ResponseStatusCode);
