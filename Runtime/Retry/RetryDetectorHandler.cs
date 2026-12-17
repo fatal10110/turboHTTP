@@ -9,11 +9,24 @@ namespace TurboHTTP.Retry
 {
     internal sealed class RetryDetectorHandler : IHttpHandler
     {
+        /// <summary>
+        /// Bytes of a suppressed retryable body read to keep the connection reusable when the
+        /// transport does not drain bodies itself (#514). A longer body, or one declaring a longer
+        /// <see cref="IResponseBodySource.Length"/>, is aborted instead: a peer must not make a retry
+        /// download an unbounded error body. Matches the HTTP/1.1 transport's keep-alive drain budget.
+        /// </summary>
+        internal const int SuppressedBodyDiscardBudgetBytes = 64 * 1024;
+
+        private const int DiscardReadBufferBytes = 8 * 1024;
+
+        private static readonly Func<DateTimeOffset> SystemUtcNow = () => DateTimeOffset.UtcNow;
+
         private readonly IHttpHandler _inner;
         private readonly CancellationToken _dispatchCancellationToken;
         private readonly TimeSpan _responseDiscardTimeout;
         private readonly TimeSpan _maxRetryAfter;
         private readonly RetryPolicy _policy;
+        private readonly Func<DateTimeOffset> _utcNow;
         private bool _committed;
         private bool _forwardRequestStart;
 
@@ -21,7 +34,8 @@ namespace TurboHTTP.Retry
             IHttpHandler inner,
             CancellationToken dispatchCancellationToken,
             TimeSpan responseDiscardTimeout,
-            RetryPolicy policy)
+            RetryPolicy policy,
+            Func<DateTimeOffset> utcNow = null)
         {
             _inner = inner ?? throw new ArgumentNullException(nameof(inner));
             _dispatchCancellationToken = dispatchCancellationToken;
@@ -31,6 +45,7 @@ namespace TurboHTTP.Retry
             _responseDiscardTimeout = responseDiscardTimeout;
             _policy = policy ?? throw new ArgumentNullException(nameof(policy));
             _maxRetryAfter = policy.MaxDelay;
+            _utcNow = utcNow ?? SystemUtcNow;
         }
 
         internal bool WasRetryable { get; private set; }
@@ -73,7 +88,7 @@ namespace TurboHTTP.Retry
             // status, including 501, 505 and 511, is committed to the caller below.
             if (_policy.IsRetryableStatus(statusCode))
             {
-                var retryAfter = ParseRetryAfter(headers);
+                var retryAfter = ParseRetryAfter(headers, _utcNow);
                 if (retryAfter.HasValue && retryAfter.Value > _maxRetryAfter)
                 {
                     // The server asked for a longer pause than the policy allows. Retrying earlier
@@ -90,7 +105,7 @@ namespace TurboHTTP.Retry
                 WasRetryable = true;
                 RetryAfterDelay = retryAfter;
                 if (body != null)
-                    await DiscardBodyAsync(body).ConfigureAwait(false);
+                    await DiscardBodyAsync(body, context).ConfigureAwait(false);
                 return;
             }
 
@@ -116,14 +131,53 @@ namespace TurboHTTP.Retry
             _inner.OnResponseError(error, context);
         }
 
-        private async ValueTask DiscardBodyAsync(IResponseBodySource body)
+        private async ValueTask DiscardBodyAsync(IResponseBodySource body, RequestContext context)
         {
+            if (context != null && context.GetState(TransportBehaviorFlags.SelfDrainsResponseBody, false))
+            {
+                // #514: the transport bounds the drain on dispose (HTTP/1.1 drains at most 64 KiB
+                // within 2 s for keep-alive, else closes the connection; HTTP/2 resets the stream),
+                // so the body is handed straight back instead of being read to its end here.
+                await DisposeSuppressedBodyAsync(body).ConfigureAwait(false);
+                return;
+            }
+
+            // Any other transport: read at most the budget, then abort (#514).
             await ResponseBodyDiscardHelper
-                .DiscardAsync(body, _dispatchCancellationToken, _responseDiscardTimeout)
+                .DiscardAsync(
+                    new BudgetedDiscardBody(body, SuppressedBodyDiscardBudgetBytes),
+                    _dispatchCancellationToken,
+                    _responseDiscardTimeout)
                 .ConfigureAwait(false);
         }
 
-        private static TimeSpan? ParseRetryAfter(HttpHeaders headers)
+        private static async ValueTask DisposeSuppressedBodyAsync(IResponseBodySource body)
+        {
+            try
+            {
+                await body.DisposeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                // A dispose that cannot complete releases the transport resources instead; the
+                // suppressed body's failure is not the caller's (the request is retried).
+                try
+                {
+                    body.Abort();
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        /// <summary>
+        /// Parses <c>Retry-After</c> (RFC 9110 section 10.2.3). An HTTP-date is absolute, so it is
+        /// measured against the response's <c>Date</c> (section 6.6.1, the origin's clock), which
+        /// cancels any skew between the origin's clock and <paramref name="utcNow"/>; the local clock
+        /// is used only when <c>Date</c> is absent or invalid (#516). A date in the past is zero.
+        /// </summary>
+        internal static TimeSpan? ParseRetryAfter(HttpHeaders headers, Func<DateTimeOffset> utcNow)
         {
             if (headers == null)
                 return null;
@@ -138,18 +192,37 @@ namespace TurboHTTP.Retry
                 if (TryParseDelaySeconds(value, out var delaySeconds))
                     return delaySeconds;
 
-                if (DateTimeOffset.TryParse(
-                    value,
-                    CultureInfo.InvariantCulture,
-                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
-                    out var retryAt))
+                if (TryParseHttpDate(value, out var retryAt))
                 {
-                    var delay = retryAt - DateTimeOffset.UtcNow;
+                    var now = TryGetResponseDate(headers, out var responseDate)
+                        ? responseDate
+                        : (utcNow ?? SystemUtcNow)();
+                    var delay = retryAt - now;
                     return delay > TimeSpan.Zero ? delay : TimeSpan.Zero;
                 }
             }
 
             return null;
+        }
+
+        // Date is a singleton field (RFC 9110 section 5.3): more than one value is invalid.
+        private static bool TryGetResponseDate(HttpHeaders headers, out DateTimeOffset date)
+        {
+            var values = headers.GetValues("Date");
+            if (values.Count == 1 && TryParseHttpDate(values[0], out date))
+                return true;
+
+            date = default;
+            return false;
+        }
+
+        private static bool TryParseHttpDate(string value, out DateTimeOffset date)
+        {
+            return DateTimeOffset.TryParse(
+                value,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                out date);
         }
 
         // Whole seconds TimeSpan can hold; a larger delay saturates to TimeSpan.MaxValue.
@@ -186,6 +259,71 @@ namespace TurboHTTP.Retry
 
             delay = saturated ? TimeSpan.MaxValue : TimeSpan.FromTicks(seconds * TimeSpan.TicksPerSecond);
             return true;
+        }
+        /// <summary>
+        /// Wraps a suppressed body so <see cref="ResponseBodyDiscardHelper"/>'s drain reads at most
+        /// <c>budgetBytes</c> (plus one byte that tells a body ending at the budget from a longer one)
+        /// and aborts the rest (#514). Every other member forwards to the wrapped body, which the
+        /// helper still disposes or aborts exactly once.
+        /// </summary>
+        private sealed class BudgetedDiscardBody : IResponseBodySource
+        {
+            private readonly IResponseBodySource _inner;
+            private readonly long _budgetBytes;
+
+            internal BudgetedDiscardBody(IResponseBodySource inner, long budgetBytes)
+            {
+                _inner = inner;
+                _budgetBytes = budgetBytes;
+            }
+
+            public long? Length => _inner.Length;
+
+            public bool TryGetBufferedData(out ReadOnlyMemory<byte> data) => _inner.TryGetBufferedData(out data);
+
+            public bool TryDetachBufferedBody(out DetachedBufferedBody body) => _inner.TryDetachBufferedBody(out body);
+
+            public ValueTask<int> ReadAsync(Memory<byte> destination, CancellationToken ct) => _inner.ReadAsync(destination, ct);
+
+            public async ValueTask DrainAsync(CancellationToken ct)
+            {
+                var length = _inner.Length;
+                if (length.HasValue && length.Value > _budgetBytes)
+                {
+                    _inner.Abort();
+                    return;
+                }
+
+                var buffer = ByteArrayPool.Rent((int)Math.Min(DiscardReadBufferBytes, _budgetBytes + 1));
+                try
+                {
+                    long total = 0;
+                    while (true)
+                    {
+                        var toRead = (int)Math.Min(buffer.Length, _budgetBytes - total + 1);
+                        var read = await _inner.ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
+                        if (read <= 0)
+                            return;
+
+                        total += read;
+                        if (total > _budgetBytes)
+                        {
+                            _inner.Abort();
+                            return;
+                        }
+                    }
+                }
+                finally
+                {
+                    ByteArrayPool.Return(buffer);
+                }
+            }
+
+            public void Abort() => _inner.Abort();
+
+            public ValueTask<HttpHeaders> GetTrailersAsync(CancellationToken ct) => _inner.GetTrailersAsync(ct);
+
+            public ValueTask DisposeAsync() => _inner.DisposeAsync();
         }
     }
 }

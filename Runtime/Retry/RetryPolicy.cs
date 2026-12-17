@@ -21,6 +21,13 @@ namespace TurboHTTP.Retry
         private static readonly ReadOnlyCollection<int> DefaultRetryableStatusCodesView =
             Array.AsReadOnly(DefaultRetryableStatusCodes);
 
+        /// <summary>
+        /// The longest delay <c>Task.Delay</c> accepts on every supported runtime: <see cref="int.MaxValue"/>
+        /// milliseconds (about 24.8 days). <see cref="MaxDelay"/> is clamped to it (#1443).
+        /// Above DefaultPolicy: static initializers run in textual order.
+        /// </summary>
+        internal static readonly TimeSpan MaxSupportedDelay = TimeSpan.FromTicks(int.MaxValue * TimeSpan.TicksPerMillisecond);
+
         private static readonly RetryPolicy DefaultPolicy = new RetryPolicy();
         private static readonly RetryPolicy NoRetryPolicy = new RetryPolicy { MaxRetries = 0 };
 
@@ -113,7 +120,11 @@ namespace TurboHTTP.Retry
         /// raises the computed delay to the server's value; a value greater than <see cref="MaxDelay"/>
         /// is not waited for: the retryable response (with its <c>Retry-After</c> header) is returned
         /// to the caller immediately, so the caller decides whether to wait that long.</para>
+        /// <para>A value above <see cref="int.MaxValue"/> milliseconds (about 24.8 days), the longest
+        /// delay <c>Task.Delay</c> accepts on Mono and IL2CPP, is clamped to that limit: the property
+        /// then returns the limit, and no computed retry delay exceeds it.</para>
         /// </summary>
+        /// <exception cref="ArgumentOutOfRangeException">The value is zero or negative.</exception>
         public TimeSpan MaxDelay
         {
             get => _maxDelay;
@@ -122,7 +133,8 @@ namespace TurboHTTP.Retry
                 if (value <= TimeSpan.Zero)
                     throw new ArgumentOutOfRangeException(nameof(MaxDelay), "Max delay must be > 0.");
 
-                _maxDelay = value;
+                // #1443: clamped rather than rejected, so a value accepted before stays accepted.
+                _maxDelay = value > MaxSupportedDelay ? MaxSupportedDelay : value;
             }
         }
 
@@ -255,7 +267,9 @@ namespace TurboHTTP.Retry
                     delayMs = overrideDelayMs;
             }
 
-            return TimeSpan.FromMilliseconds(delayMs);
+            // MaxDelay itself when the delay reached it: no double round trip can then exceed the
+            // Task.Delay limit MaxDelay is clamped to (#1443).
+            return delayMs >= maxDelayMs ? MaxDelay : TimeSpan.FromMilliseconds(delayMs);
         }
     }
 }
