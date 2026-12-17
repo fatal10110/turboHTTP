@@ -80,16 +80,15 @@ namespace TurboHTTP.Core
             return cts.IsCancellationRequested;
         }
 
-        private static bool CheckCoreReflection()
+        internal static bool CheckCoreReflection()
         {
-            // Verify we can reflect on a visible type.
-            // TurboHTTP Core minimizes reflection, but we need to ensure Type.GetType() works with assembly-qualified names.
-            var assemblyQualified = typeof(PlatformInfo).AssemblyQualifiedName;
-            if (string.IsNullOrEmpty(assemblyQualified))
-                return false;
-
-            var type = Type.GetType(assemblyQualified);
-            return type == typeof(PlatformInfo);
+            // Verify the type metadata Core reads (names and owning assembly, e.g. in diagnostics) survives
+            // stripping. TurboHTTP never resolves a type by name (#186), so this check does not either:
+            // Type.GetType is banned under IL2CPP/AOT (Tools~/ci/BannedSymbols.txt, #876).
+            var type = typeof(PlatformInfo);
+            return type.Assembly == typeof(IL2CPPCompatibility).Assembly
+                && type.Name == nameof(PlatformInfo)
+                && !string.IsNullOrEmpty(type.AssemblyQualifiedName);
         }
     }
 }
