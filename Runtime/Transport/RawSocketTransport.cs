@@ -100,14 +100,18 @@ namespace TurboHTTP.Transport
                 tlsBackend: tlsBackend);
             _staleRetryPolicy = new Http11StaleRetryPolicy(_pool.ReusedConnectionFirstByteTimeout);
             _streamingOptions = streamingOptions.Clone();
-            _h2Manager = new Http2ConnectionManager(http2Options, _streamingOptions);
+            // #820: the transport's own copy, so a later change to the caller's instance neither reaches
+            // connections being created (the manager hands its options to every new connection) nor
+            // races their reads. Every HTTP/2 setting below is read from this copy.
+            var h2Options = http2Options.Clone();
+            _h2Manager = new Http2ConnectionManager(h2Options, _streamingOptions);
             _h2UsableAfterPermitWait = (h, p) => _h2Manager.GetIfExists(h, p) != null;
             _h2HandOff = new Http2HandOff(_h2Manager);
             // EnableHttp2ThroughConnectTunnels (#103) is fixed here; read-only afterwards.
             _proxyConnector = new ProxyConnector(
                 _pool,
                 tlsBackend,
-                http2Options.EnableHttp2ThroughConnectTunnels);
+                h2Options.EnableHttp2ThroughConnectTunnels);
         }
 
         /// <summary>
@@ -119,6 +123,9 @@ namespace TurboHTTP.Transport
         /// the current <see cref="HttpTransportFactory.Default"/> instance, so clients created
         /// earlier keep sharing it and no created default is dropped undisposed. It replaces any
         /// other registration (a custom factory or <see cref="HttpTransportFactory.SetForTesting"/>).
+        /// The registered options factory (<see cref="HttpTransportFactory.CreateWithOptions(TlsBackend, ConnectionPoolOptions, Http2Options, StreamingOptions)"/>)
+        /// throws <see cref="ArgumentNullException"/> for a null <see cref="ConnectionPoolOptions"/>,
+        /// <see cref="Http2Options"/> or <see cref="StreamingOptions"/>, before it creates a connection pool.
         /// </summary>
         public static void EnsureRegistered()
         {
@@ -131,7 +138,7 @@ namespace TurboHTTP.Transport
 
         // The factories live in static fields so every EnsureRegistered call passes the same
         // delegate instances and HttpTransportFactory can recognize its own registration (#275).
-        private static class Registration
+        internal static class Registration
         {
             internal static readonly Func<IHttpTransport> Default = () => new RawSocketTransport();
 
@@ -139,20 +146,37 @@ namespace TurboHTTP.Transport
                 tlsBackend => new RawSocketTransport(tlsBackend: tlsBackend);
 
             internal static readonly Func<TlsBackend, ConnectionPoolOptions, Http2Options, StreamingOptions, IHttpTransport>
-                WithOptions = (tlsBackend, poolOptions, http2Options, streamingOptions) =>
-                    new RawSocketTransport(
-                        pool: new TcpConnectionPool(
-                            maxConnectionsPerHost: poolOptions.MaxConnectionsPerHost,
-                            connectionIdleTimeout: poolOptions.ConnectionIdleTimeout,
-                            tlsBackend: tlsBackend,
-                            dnsTimeout: TimeSpan.FromMilliseconds(poolOptions.DnsTimeoutMs),
-                            happyEyeballsOptions: poolOptions.HappyEyeballs,
-                            socketIoMode: poolOptions.SocketIoMode,
-                            connectTimeout: poolOptions.ConnectTimeout,
-                            reusedConnectionFirstByteTimeout: poolOptions.ReusedConnectionFirstByteTimeout),
+                WithOptions = CreateWithOptions;
+
+            // #820: every argument is checked before the pool exists, so a null fails with
+            // ArgumentNullException (not a NullReferenceException) and leaves no undisposed pool behind.
+            internal static IHttpTransport CreateWithOptions(
+                TlsBackend tlsBackend,
+                ConnectionPoolOptions poolOptions,
+                Http2Options http2Options,
+                StreamingOptions streamingOptions)
+            {
+                if (poolOptions == null)
+                    throw new ArgumentNullException(nameof(poolOptions));
+                if (http2Options == null)
+                    throw new ArgumentNullException(nameof(http2Options));
+                if (streamingOptions == null)
+                    throw new ArgumentNullException(nameof(streamingOptions));
+
+                return new RawSocketTransport(
+                    pool: new TcpConnectionPool(
+                        maxConnectionsPerHost: poolOptions.MaxConnectionsPerHost,
+                        connectionIdleTimeout: poolOptions.ConnectionIdleTimeout,
                         tlsBackend: tlsBackend,
-                        http2Options: http2Options,
-                        streamingOptions: streamingOptions);
+                        dnsTimeout: TimeSpan.FromMilliseconds(poolOptions.DnsTimeoutMs),
+                        happyEyeballsOptions: poolOptions.HappyEyeballs,
+                        socketIoMode: poolOptions.SocketIoMode,
+                        connectTimeout: poolOptions.ConnectTimeout,
+                        reusedConnectionFirstByteTimeout: poolOptions.ReusedConnectionFirstByteTimeout),
+                    tlsBackend: tlsBackend,
+                    http2Options: http2Options,
+                    streamingOptions: streamingOptions);
+            }
 
             internal static readonly Func<TransportCapabilities> Capabilities = ProbeCapabilities;
         }
@@ -179,7 +203,12 @@ namespace TurboHTTP.Transport
         /// <see cref="RequestMetadataKeys.ProxySettings"/> override, else the client's proxy policy) and reports the response to
         /// <paramref name="handler"/>. Network and protocol failures reach the handler as
         /// <see cref="UHttpException"/>; HTTP error statuses are normal responses. Thread-safe: any number
-        /// of dispatches may run concurrently.
+        /// of dispatches may run concurrently. <paramref name="context"/>'s <see cref="RequestContext.Request"/>
+        /// is <paramref name="request"/> for the whole dispatch: the transport's wire-level copies (an
+        /// automatic <c>Expect: 100-continue</c>, its repeat without it after a 417) are never published
+        /// through the context (#667); <see cref="IHttpHandler.OnRequestStart"/> receives the request as
+        /// sent. A handler whose own <see cref="IHttpHandler.OnResponseError"/> throws gets no second
+        /// error callback: its exception is rethrown from this method (#668).
         /// </summary>
         /// <param name="request">The request.</param>
         /// <param name="handler">Receives the response events; must not be null.</param>
@@ -222,6 +251,15 @@ namespace TurboHTTP.Transport
             {
                 await DispatchCoreAsync(effectiveRequest, handler, context, cancellationToken)
                     .ConfigureAwait(false);
+            }
+            catch (HandlerCallbackException handlerFault)
+            {
+                // #668: the handler's own OnResponseError threw while the safety wrapper reported a callback
+                // fault, so it already had its terminal callback: surface its exception, never report again
+                // (architecture.md, "Handler callbacks").
+                context.RecordEvent("RequestFailed");
+                ExceptionDispatchInfo.Capture(handlerFault.InnerException ?? handlerFault).Throw();
+                throw;
             }
             catch (UHttpException ex)
             {
@@ -337,17 +375,15 @@ namespace TurboHTTP.Transport
             if (request == null)
                 throw new ArgumentNullException(nameof(request));
 
-            if (!ShouldAutoInjectExpectContinue(request))
-            {
-                if (!ReferenceEquals(context?.Request, request))
-                    context?.UpdateRequest(request);
+            if (!ReferenceEquals(context?.Request, request))
+                context?.UpdateRequest(request);
 
-                return request;
-            }
-
-            var effectiveRequest = request.CopyWithSharedContent().WithExpectContinue();
-            context?.UpdateRequest(effectiveRequest);
-            return effectiveRequest;
+            // #667: the Expect-injected copy is dispatch input only (DispatchCoreAsync sends it), never
+            // published through the context, so handlers, observers and the caller see the request they
+            // built, without a header the application never set. The copy owns no content.
+            return ShouldAutoInjectExpectContinue(request)
+                ? request.CopyWithSharedContent().WithExpectContinue()
+                : request;
         }
 
         private bool ShouldAutoInjectExpectContinue(UHttpRequest request)
@@ -385,6 +421,40 @@ namespace TurboHTTP.Transport
             }
 
             return true;
+        }
+
+        /// <summary>
+        /// The request checks that need no connection (#626), run by DispatchCoreAsync before the dispatch
+        /// loop leases one. Every caller field passes the validator the HTTP/2 pre-check and the HTTP/1.1
+        /// serializer share (<see cref="HttpFieldValidator"/>, RFC 9110 Sections 5.1 and 5.5; RFC 9113
+        /// Section 8.2.1), so both protocols reject the same fields. An http:// request always goes out
+        /// as HTTP/1.1 (no h2c), which carries request trailers only in chunked framing (RFC 9112
+        /// Section 7.1.2), so trailers on a body of known length fail here; over https:// the protocol is
+        /// known only after ALPN (HTTP/2 sends trailers with any body, RFC 9113 Section 8.1), so the
+        /// HTTP/1.1 serializer keeps that check. Failures are <see cref="UHttpErrorType.InvalidRequest"/>,
+        /// with the same inner exceptions the serializer path reports.
+        /// </summary>
+        internal static void ValidateRequestBeforeConnect(UHttpRequest request, bool secure)
+        {
+            try
+            {
+                HttpFieldValidator.ValidateFields(request.Headers);
+            }
+            catch (HttpFieldValidationException invalidField)
+            {
+                throw new UHttpException(new UHttpError(
+                    UHttpErrorType.InvalidRequest, invalidField.Message, invalidField));
+            }
+
+            var content = request.Content;
+            if (!secure &&
+                content?.TrailerProvider != null &&
+                RequestBodyFraming.Resolve(content).Kind != RequestBodyWriteKind.Chunked)
+            {
+                throw Http11Failure.TryMap(new Http11RequestException(
+                    "Request trailers require chunked transfer encoding. " +
+                    "Use an unknown-length body or remove the trailer provider."));
+            }
         }
 
         private async Task DispatchCoreAsync(
@@ -474,6 +544,11 @@ namespace TurboHTTP.Transport
                     "UHttpClientOptions.AllowCleartext = true (the platform cleartext policy must also permit the host)."));
             }
 
+            // #626: the request's own fields and body shape, checked before any connection is leased, so
+            // an invalid request neither dials nor takes (and then destroys) a pooled connection. The
+            // serializer and the HTTP/2 send path keep their checks as a backstop.
+            ValidateRequestBeforeConnect(request, secure);
+
             // 3. Record transport start
             context.RecordEvent("TransportStart");
 
@@ -509,8 +584,9 @@ namespace TurboHTTP.Transport
                 {
                     if (ex is ExpectationFailedRetrySignal)
                     {
+                        // Dispatch input only, like the injected copy (#667): context.Request stays the
+                        // caller's request.
                         dispatchRequest = dispatchRequest.CopyWithSharedContent().WithExpectContinue(false);
-                        context.UpdateRequest(dispatchRequest);
                         continue;
                     }
 
@@ -706,7 +782,8 @@ namespace TurboHTTP.Transport
         /// without the caller's token) a <see cref="UHttpErrorType.Timeout"/>, anything else a
         /// <see cref="UHttpException"/>. An exception already mapped by the pool, TLS or HTTP/2 layer
         /// (including <see cref="Http2RetryableRequestException"/>) is returned as is, never re-wrapped;
-        /// a handler fault returns the handler's own exception. When <paramref name="transportDisposed"/>
+        /// a handler fault keeps its <see cref="HandlerCallbackException"/> type, which DispatchAsync unwraps
+        /// without reporting it to the handler again (#668). When <paramref name="transportDisposed"/>
         /// (the transport lifetime, linked into <paramref name="timeoutCts"/>, was cancelled by Dispose)
         /// and the caller did not cancel, a cancellation or I/O failure is a
         /// <see cref="UHttpErrorType.NetworkError"/>, never a timeout (#858).
@@ -749,8 +826,9 @@ namespace TurboHTTP.Transport
 
                     return mapped;
                 case HandlerCallbackException handlerFault:
-                    context.RecordEvent("RequestFailed");
-                    return handlerFault.InnerException ?? handlerFault;
+                    // Kept as is (#668): DispatchAsync rethrows the handler's own exception and records
+                    // RequestFailed once, without a second OnResponseError. Not a retryable marker.
+                    return handlerFault;
                 case OperationCanceledException _ when !timedOut && !callerCanceled:
                     // Neither the caller nor the deadline cancelled: a library-internal cancellation (a
                     // connection or stream torn down) is a network failure, never an
