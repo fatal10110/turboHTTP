@@ -159,8 +159,11 @@ namespace TurboHTTP.Tests.WebSocket
                         .ConfigureAwait(false);
                     await closeTask.ConfigureAwait(false);
 
+                    // The stalled reply is still aborted at the timeout (#1374), but the peer's Close was received:
+                    // RFC 6455 section 7.1.5 makes its 1000 the close code, not 1006, and no error is recorded (#1127).
                     Assert.AreEqual(WebSocketState.Closed, connection.State);
-                    Assert.AreEqual(WebSocketCloseCode.AbnormalClosure, connection.CloseStatus?.Code);
+                    Assert.AreEqual(WebSocketCloseCode.NormalClosure, connection.CloseStatus?.Code);
+                    Assert.IsNull(connection.TerminalError);
                 }
                 finally
                 {

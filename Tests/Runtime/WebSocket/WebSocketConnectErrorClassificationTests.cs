@@ -89,15 +89,17 @@ namespace TurboHTTP.Tests.WebSocket
             });
         }
 
+        // A non-ws scheme is now rejected before the connect starts (#1093, WebSocketLifecycleRaceTests); an
+        // argument a transport rejects later still maps to InvalidRequest (#1139).
         [Test]
-        public void Connect_NonWebSocketScheme_IsInvalidRequest_NotRetryable()
+        public void Connect_TransportRejectsArgument_IsInvalidRequest_NotRetryable()
         {
             AssertAsync.Run(async () =>
             {
-                using var transport = new RawSocketWebSocketTransport();
+                using var transport = new ArgumentRejectingTransport();
 
                 var error = await ConnectExpectingFailureAsync(
-                    new Uri("https://127.0.0.1:1/not-ws"), transport, CreateOptions(Guard)).ConfigureAwait(false);
+                    new Uri("ws://127.0.0.1:1/rejected"), transport, CreateOptions(Guard)).ConfigureAwait(false);
 
                 Assert.AreEqual(WebSocketError.InvalidRequest, error.Error, error.ToString());
                 Assert.AreEqual(UHttpErrorType.InvalidRequest, error.HttpError.Type);
@@ -287,6 +289,19 @@ namespace TurboHTTP.Tests.WebSocket
                         "OnError did not report the certificate failure.");
                 }
             });
+        }
+
+        private sealed class ArgumentRejectingTransport : IWebSocketTransport
+        {
+            public Task<System.IO.Stream> ConnectAsync(Uri uri, WebSocketConnectionOptions options, CancellationToken ct)
+            {
+                return Task.FromException<System.IO.Stream>(
+                    new ArgumentException("The transport rejects this URI.", nameof(uri)));
+            }
+
+            public void Dispose()
+            {
+            }
         }
 
         private static async Task<WebSocketException> ConnectExpectingFailureAsync(

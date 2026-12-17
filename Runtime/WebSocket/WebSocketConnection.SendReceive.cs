@@ -86,12 +86,13 @@ namespace TurboHTTP.WebSocket
             }
             catch (AsyncQueueCompletedException ex)
             {
+                var closeStatus = ReadCloseStatus();
                 throw new WebSocketException(
                     WebSocketError.ConnectionClosed,
                     "WebSocket connection is closed.",
                     ex,
-                    _hasCloseStatus ? _closeStatus.Code : (WebSocketCloseCode?)null,
-                    _hasCloseStatus ? _closeStatus.Reason : null);
+                    closeStatus?.Code,
+                    closeStatus?.Reason);
             }
         }
 
@@ -157,6 +158,10 @@ namespace TurboHTTP.WebSocket
                 _ = TryTransitionState(WebSocketState.Open, WebSocketState.Closing);
             }
 
+            // #1123: from here the receive loop stops waiting for room in a full receive queue, so it reaches the
+            // peer's Close instead of holding the closing handshake until CloseHandshakeTimeout.
+            _localCloseStarted.TrySetResult(true);
+
             // Zero means no limit, as on the reply and protocol-error paths (#1122): only ct bounds the close.
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             if (_options.CloseHandshakeTimeout > TimeSpan.Zero)
@@ -215,7 +220,7 @@ namespace TurboHTTP.WebSocket
 
             // The peer's Close arrived. The receive loop now waits, bounded by CloseHandshakeTimeout, for
             // the server to close TCP first (RFC 6455 section 7.1.1) and then finalizes.
-            var receiveLoopTask = _receiveLoopTask;
+            var receiveLoopTask = Volatile.Read(ref _receiveLoopTask);
             if (receiveLoopTask != null)
             {
                 try
@@ -229,9 +234,7 @@ namespace TurboHTTP.WebSocket
                 }
             }
 
-            var closeStatus = _hasCloseStatus
-                ? _closeStatus
-                : new WebSocketCloseStatus(code, reason ?? string.Empty);
+            var closeStatus = ReadCloseStatus() ?? new WebSocketCloseStatus(code, reason ?? string.Empty);
 
             FinalizeClose(closeStatus, null);
         }
@@ -359,10 +362,9 @@ namespace TurboHTTP.WebSocket
 
                         try
                         {
-                            if (!_receiveQueue.TryEnqueue(wsMessage))
+                            if (!_receiveQueue.TryEnqueue(wsMessage) &&
+                                await EnqueueWhileParkedAsync(wsMessage, ct).ConfigureAwait(false))
                             {
-                                await EnqueueWhileParkedAsync(wsMessage, ct).ConfigureAwait(false);
-
                                 // Restart the idle timer once a parked delivery completes, as before the reorder.
                                 TouchActivity(applicationMessage: true);
                             }
@@ -400,9 +402,7 @@ namespace TurboHTTP.WebSocket
                 if (closeFrameReceived)
                     await AwaitServerTransportCloseAsync(ct).ConfigureAwait(false);
 
-                var finalStatus = _hasCloseStatus
-                    ? _closeStatus
-                    : new WebSocketCloseStatus(WebSocketCloseCode.NormalClosure);
+                var finalStatus = ReadCloseStatus() ?? new WebSocketCloseStatus(WebSocketCloseCode.NormalClosure);
                 FinalizeClose(finalStatus, null);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -497,13 +497,15 @@ namespace TurboHTTP.WebSocket
                     Interlocked.Exchange(ref _pongWaiter, null)?.TrySetResult(pongTimestamp);
                     _metrics?.RecordPongReceived();
 
+                    // #1126: read once; FinalizeClose (an Abort on another thread) clears the field.
                     long lastPingTimestamp = Volatile.Read(ref _lastPingTimestamp);
-                    if (_healthMonitor != null &&
+                    var healthMonitor = Volatile.Read(ref _healthMonitor);
+                    if (healthMonitor != null &&
                         lastPingTimestamp > 0 &&
                         pongTimestamp >= lastPingTimestamp)
                     {
                         var rtt = ElapsedBetweenStopwatch(lastPingTimestamp, pongTimestamp);
-                        _healthMonitor.RecordRttSample(rtt, Metrics);
+                        healthMonitor.RecordRttSample(rtt, Metrics);
                     }
 
                     TryPublishMetricsUpdate();
@@ -514,9 +516,12 @@ namespace TurboHTTP.WebSocket
                 if (frame.Opcode == WebSocketOpcode.Close)
                 {
                     var remoteStatus = ParseCloseStatus(frame.Payload);
+
+                    // RFC 6455 section 7.1.5: the first valid Close received is the connection close code, also
+                    // when the reply below fails or times out (#1127). Published whole (#1126) before a waiting
+                    // CloseAsync is released, so it reads this status.
+                    Interlocked.CompareExchange(ref _receivedCloseStatus, new CloseStatusHolder(remoteStatus), null);
                     _remoteCloseTcs.TrySetResult(remoteStatus);
-                    _hasCloseStatus = true;
-                    _closeStatus = remoteStatus;
 
                     if (State == WebSocketState.Open)
                         _ = TryTransitionState(WebSocketState.Open, WebSocketState.Closing);
@@ -962,12 +967,13 @@ namespace TurboHTTP.WebSocket
 
         private WebSocketException CreateClosedException()
         {
+            var closeStatus = ReadCloseStatus();
             return new WebSocketException(
                 WebSocketError.ConnectionClosed,
                 "WebSocket connection is closed.",
                 null,
-                _hasCloseStatus ? _closeStatus.Code : (WebSocketCloseCode?)null,
-                _hasCloseStatus ? _closeStatus.Reason : null);
+                closeStatus?.Code,
+                closeStatus?.Reason);
         }
 
         /// <summary>One frame for <see cref="WriteFrameLockedAsync"/>; no per-frame closure allocation.</summary>
@@ -1026,18 +1032,53 @@ namespace TurboHTTP.WebSocket
         /// not read meanwhile (TCP backpressure), so the keep-alive loop must not treat the missing pong
         /// as a dead peer; it checks <c>_receiveParked</c> and <c>_receiveUnparkedTimestamp</c>.
         /// </summary>
-        private async ValueTask EnqueueWhileParkedAsync(WebSocketMessage message, CancellationToken ct)
+        /// <returns>
+        /// True when the message was enqueued. False when a local close started (#1123): the message was
+        /// disposed here, so the loop goes on to the peer's Close instead of waiting for a reader.
+        /// </returns>
+        private async ValueTask<bool> EnqueueWhileParkedAsync(WebSocketMessage message, CancellationToken ct)
         {
+            if (_localCloseStarted.Task.IsCompleted)
+            {
+                DiscardWhileClosing(message);
+                return false;
+            }
+
             Interlocked.Exchange(ref _receiveParked, 1);
             try
             {
-                await _receiveQueue.EnqueueAsync(message, ct).ConfigureAwait(false);
+                // Parked path only (the loop is blocked anyway): a local close that starts during the wait
+                // cancels it. The queue does not take a message whose wait was canceled.
+                using var parkCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var enqueue = _receiveQueue.EnqueueAsync(message, parkCts.Token).AsTask();
+                if (!enqueue.IsCompleted &&
+                    await Task.WhenAny(enqueue, _localCloseStarted.Task).ConfigureAwait(false) != enqueue)
+                {
+                    parkCts.Cancel();
+                }
+
+                try
+                {
+                    await enqueue.ConfigureAwait(false);
+                    return true;
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    DiscardWhileClosing(message);
+                    return false;
+                }
             }
             finally
             {
                 Interlocked.Exchange(ref _receiveUnparkedTimestamp, System.Diagnostics.Stopwatch.GetTimestamp());
                 Interlocked.Exchange(ref _receiveParked, 0);
             }
+        }
+
+        private void DiscardWhileClosing(WebSocketMessage message)
+        {
+            message.Dispose();
+            Interlocked.Increment(ref _closingDiscardedMessages);
         }
 
         private bool ReceiveLoopParkedSince(long timestamp)
