@@ -1208,7 +1208,10 @@ namespace TurboHTTP.Transport.Http2
 
                 int holdback = _remoteSettings.InitialWindowSize - _sendInitialWindowSize;
                 windowRaised = holdback < _initialWindowHoldback;
-                Volatile.Write(ref _initialWindowHoldback, holdback);
+                // Full fence, not a release store: it pairs with WaitForSendWindowAsync, which CASes the
+                // signal in and then reads the holdback, so WakeSendWindowWaiters below cannot read a stale
+                // null signal while that waiter still reads the old holdback (lost wake-up).
+                Interlocked.Exchange(ref _initialWindowHoldback, holdback);
             }
 
             if (windowRaised)
