@@ -155,12 +155,16 @@ namespace TurboHTTP.Transport.Tcp
     /// <summary>
     /// Wraps a PooledConnection + semaphore reference to guarantee the per-host semaphore
     /// permit is always released, regardless of success, failure, or keep-alive status.
+    /// A lease taken under a pool key override (a proxy leg) also holds a permit of the proxy
+    /// endpoint's cap, given back with the per-key permit (#851).
     /// A class (not struct) to avoid copy semantics issues with mutable IDisposable.
     /// </summary>
     public sealed class ConnectionLease : IDisposable
     {
         private readonly TcpConnectionPool _pool;
         private readonly SemaphoreSlim _semaphore;
+        // The proxy endpoint permit of a proxy leg (#851); null for a direct connection.
+        private readonly HostPermitSemaphore _endpointPermit;
         private readonly object _lock = new object();
         private bool _released;
         private bool _disposed;
@@ -170,9 +174,19 @@ namespace TurboHTTP.Transport.Tcp
         public PooledConnection Connection { get; }
 
         internal ConnectionLease(TcpConnectionPool pool, SemaphoreSlim semaphore, PooledConnection connection)
+            : this(pool, semaphore, endpointPermit: null, connection)
+        {
+        }
+
+        internal ConnectionLease(
+            TcpConnectionPool pool,
+            SemaphoreSlim semaphore,
+            HostPermitSemaphore endpointPermit,
+            PooledConnection connection)
         {
             _pool = pool;
             _semaphore = semaphore;
+            _endpointPermit = endpointPermit;
             Connection = connection;
         }
 
@@ -268,7 +282,8 @@ namespace TurboHTTP.Transport.Tcp
         }
 
         /// <summary>
-        /// Releases the semaphore permit exactly once, regardless of how many times called.
+        /// Releases the semaphore permit (and the proxy endpoint permit, if any) exactly once, regardless
+        /// of how many times called.
         /// </summary>
         private void ReleaseSemaphoreOnce()
         {
@@ -287,6 +302,10 @@ namespace TurboHTTP.Transport.Tcp
             catch (ObjectDisposedException)
             {
                 // The pool never disposes its semaphores (#858); kept for a caller-supplied semaphore.
+            }
+            finally
+            {
+                _endpointPermit?.ReleasePermit();
             }
         }
     }
@@ -363,18 +382,39 @@ namespace TurboHTTP.Transport.Tcp
     /// The per-host limit holds under eviction: only a per-host semaphore no request holds or waits on is
     /// evicted (<see cref="HostPermitSemaphore"/>, #856). The idle scavenger references the pool weakly and
     /// runs only while idle connections exist, so an undisposed, unreferenced pool is collectable (#849).
+    /// A connection acquired under a pool key override (a proxy connection or CONNECT tunnel) counts its
+    /// per-host permit under that key, so each origin behind a proxy has its own
+    /// <c>maxConnectionsPerHost</c>, and also takes a permit of the proxy endpoint's separate cap:
+    /// 32 connections per proxy endpoint (the browser convention), or <c>maxConnectionsPerHost</c> when
+    /// that is larger (#851).
     /// </summary>
     public sealed class TcpConnectionPool : IDisposable
     {
         private const int DefaultDnsTimeoutMs = 10000;
         private const int MaxSemaphoreEntries = 1000;
 
+        /// <summary>
+        /// Connections one proxy endpoint carries across all pool key overrides (tunnels to every origin),
+        /// unless <c>maxConnectionsPerHost</c> is larger (#851). Browsers cap a proxy at 32 sockets.
+        /// </summary>
+        internal const int DefaultMaxConnectionsPerProxy = 32;
+
         internal static string BuildConnectionKey(string host, int port, bool secure)
         {
             return $"{host}:{port}:{(secure ? "s" : string.Empty)}";
         }
 
+        /// <summary>
+        /// The permit key of a proxy endpoint's cap (#851): distinct from every per-host key, so a direct
+        /// connection to the proxy host never counts against it.
+        /// </summary>
+        internal static string BuildProxyEndpointPermitKey(string host, int port, bool secure)
+        {
+            return "proxy|" + BuildConnectionKey(host, port, secure);
+        }
+
         private readonly int _maxConnectionsPerHost;
+        private readonly int _maxConnectionsPerProxy;
         private readonly TimeSpan _connectionIdleTimeout;
         private readonly TlsBackend _tlsBackend;
         // Test seam: replaces TlsProviderSelector.GetProvider when set (internal ctor only).
@@ -448,12 +488,20 @@ namespace TurboHTTP.Transport.Tcp
         private int _permitWaiterCount;
 
         /// <summary>
-        /// Requests currently waiting for a per-host permit. Test seam (#1333): a request that found no free
-        /// permit is counted before its acquire call returns, so a test asserts the wait without a sleep.
+        /// Requests currently waiting for a per-host or proxy endpoint permit. Test seam (#1333): a request that
+        /// found no free permit is counted before its acquire call returns, so a test asserts the wait without
+        /// a sleep.
         /// </summary>
         internal int PermitWaiterCount => Volatile.Read(ref _permitWaiterCount);
 
-        /// <param name="maxConnectionsPerHost">Maximum concurrent connections per host (default 6, matches browser convention).</param>
+        /// <summary>The cap of one proxy endpoint across all pool key overrides (#851).</summary>
+        internal int MaxConnectionsPerProxy => _maxConnectionsPerProxy;
+
+        /// <param name="maxConnectionsPerHost">
+        /// Maximum concurrent connections per host (default 6, matches browser convention). Through a proxy
+        /// it applies per pool key (per origin for CONNECT tunnels), and the proxy endpoint has a separate
+        /// cap of 32 connections, or this value when it is larger (#851).
+        /// </param>
         /// <param name="connectionIdleTimeout">How long idle connections remain pooled (default 45 s on iOS/Android players, 2 minutes elsewhere).</param>
         /// <param name="tlsBackend">TLS backend selection strategy (default Auto).</param>
         /// <param name="dnsTimeout">Timeout for DNS lookups. Default 10 seconds.</param>
@@ -505,6 +553,7 @@ namespace TurboHTTP.Transport.Tcp
             }
 
             _maxConnectionsPerHost = maxConnectionsPerHost;
+            _maxConnectionsPerProxy = Math.Max(DefaultMaxConnectionsPerProxy, maxConnectionsPerHost);
             _connectionIdleTimeout = connectionIdleTimeout ?? PlatformConfig.RecommendedConnectionIdleTimeout;
             ReusedConnectionFirstByteTimeout = reusedConnectionFirstByteTimeout ?? PlatformConfig.DefaultReusedConnectionFirstByteTimeout;
             _tlsBackend = tlsBackend;
@@ -525,6 +574,21 @@ namespace TurboHTTP.Transport.Tcp
             _weakSelf = new WeakReference<TcpConnectionPool>(this);
 
             SaeaPlatformDetection.LogSelectedMode(_socketIoMode);
+        }
+
+        /// <summary>
+        /// Test-only constructor (#851): sets the proxy endpoint cap, which the public constructor derives
+        /// from <see cref="DefaultMaxConnectionsPerProxy"/>.
+        /// </summary>
+        internal TcpConnectionPool(
+            int maxConnectionsPerHost,
+            int maxConnectionsPerProxy,
+            TlsBackend tlsBackend = TlsBackend.Auto)
+            : this(maxConnectionsPerHost: maxConnectionsPerHost, tlsBackend: tlsBackend)
+        {
+            if (maxConnectionsPerProxy <= 0)
+                throw new ArgumentOutOfRangeException(nameof(maxConnectionsPerProxy), "Must be greater than 0");
+            _maxConnectionsPerProxy = maxConnectionsPerProxy;
         }
 
         /// <summary>
@@ -569,7 +633,10 @@ namespace TurboHTTP.Transport.Tcp
         /// As <see cref="GetConnectionAsync(string, int, bool, CancellationToken)"/>, with an explicit pool
         /// key: connections are pooled, and the per-host permit is counted, under
         /// <paramref name="poolKeyOverride"/> instead of the host and port. Used for proxy connections and CONNECT tunnels, which must not share idle connections with
-        /// direct connections to the same host. Dispose the lease to give the permit back.
+        /// direct connections to the same host. A lease taken with an override also holds a permit of the
+        /// endpoint's proxy cap (32, or <c>maxConnectionsPerHost</c> when larger), shared by every override
+        /// to the same <paramref name="host"/> and <paramref name="port"/> (#851). Dispose the lease to give
+        /// the permits back.
         /// </summary>
         /// <param name="host">Host to connect to (the proxy host for a proxy leg).</param>
         /// <param name="port">TCP port.</param>
@@ -640,16 +707,23 @@ namespace TurboHTTP.Transport.Tcp
             if (Volatile.Read(ref _disposed) != 0)
                 throw new ObjectDisposedException(nameof(TcpConnectionPool));
 
-            var semaphoreKey = BuildConnectionKey(host, port, secure);
-            var poolKey = string.IsNullOrEmpty(poolKeyOverride)
-                ? semaphoreKey
-                : poolKeyOverride;
+            // A proxy leg (pool key override) counts its per-host permit under its pool key, so each origin
+            // behind one proxy has its own limit (a CONNECT tunnel key is origin x proxy), and takes the
+            // proxy endpoint's separate, larger cap as a second permit (#851).
+            var hasOverride = !string.IsNullOrEmpty(poolKeyOverride);
+            var poolKey = hasOverride
+                ? poolKeyOverride
+                : BuildConnectionKey(host, port, secure);
+            var semaphoreKey = poolKey;
+            var endpointPermitKey = hasOverride
+                ? BuildProxyEndpointPermitKey(host, port, secure)
+                : null;
 
             EvictSemaphoresIfNeeded(semaphoreKey);
 
             // From here this request references the entry until it gives the permit back (lease) or its
             // wait fails: eviction cannot retire it meanwhile (#856).
-            var semaphore = AcquirePermitReference(semaphoreKey);
+            var semaphore = AcquirePermitReference(semaphoreKey, _maxConnectionsPerHost);
             PermitReferenceHook?.Invoke(semaphoreKey);
 
             if (ct.IsCancellationRequested)
@@ -661,11 +735,13 @@ namespace TurboHTTP.Transport.Tcp
             // A free permit is taken without blocking or allocating; ct was checked just above.
             if (semaphore.Wait(0, CancellationToken.None))
             {
-                return AcquireConnectionWithOwnedPermit(poolKey, host, port, secure, semaphore, skipIdle, ct);
+                return AcquireEndpointPermitThenConnection(
+                    poolKey, endpointPermitKey, host, port, secure, semaphore, skipIdle, ct);
             }
 
             return new ValueTask<ConnectionLease>(AcquireConnectionAfterWaitAsync(
                 poolKey,
+                endpointPermitKey,
                 host,
                 port,
                 secure,
@@ -677,6 +753,7 @@ namespace TurboHTTP.Transport.Tcp
 
         private async Task<ConnectionLease> AcquireConnectionAfterWaitAsync(
             string poolKey,
+            string endpointPermitKey,
             string host,
             int port,
             bool secure,
@@ -684,6 +761,41 @@ namespace TurboHTTP.Transport.Tcp
             bool skipIdle,
             Func<string, int, bool> skipAfterPermitWait,
             CancellationToken ct)
+        {
+            await WaitForPermitAsync(semaphore, ct).ConfigureAwait(false);
+
+            // The permit is owned from here: a skip returns it at once.
+            if (skipAfterPermitWait != null)
+            {
+                bool skip;
+                try
+                {
+                    skip = skipAfterPermitWait(host, port);
+                }
+                catch
+                {
+                    semaphore.ReleasePermit();
+                    throw;
+                }
+
+                if (skip)
+                {
+                    semaphore.ReleasePermit();
+                    return null;
+                }
+            }
+
+            return await AcquireEndpointPermitThenConnection(
+                    poolKey, endpointPermitKey, host, port, secure, semaphore, skipIdle, ct)
+                .ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Waits for a permit of <paramref name="semaphore"/>, whose reference the caller took. The waiter is
+        /// counted (<see cref="PermitWaiterCount"/>) before the first await. When the wait fails only the
+        /// reference goes back (#856); Dispose ends it with <see cref="ObjectDisposedException"/> (#858).
+        /// </summary>
+        private async Task WaitForPermitAsync(HostPermitSemaphore semaphore, CancellationToken ct)
         {
             // The pool lifetime is linked in: Dispose completes this wait with ObjectDisposedException
             // instead of leaving it on a semaphore nobody releases again (#858).
@@ -714,29 +826,88 @@ namespace TurboHTTP.Transport.Tcp
                 semaphore.RemoveReference();
                 throw;
             }
+        }
 
-            // The permit is owned from here: a skip returns it at once.
-            if (skipAfterPermitWait != null)
+        /// <summary>
+        /// Owns the per-key permit of <paramref name="semaphore"/>. A proxy leg
+        /// (<paramref name="endpointPermitKey"/> set) then takes the proxy endpoint permit (#851); always in
+        /// this order, so a holder of an endpoint permit never waits for another permit, and no wait cycle forms.
+        /// </summary>
+        private ValueTask<ConnectionLease> AcquireEndpointPermitThenConnection(
+            string poolKey,
+            string endpointPermitKey,
+            string host,
+            int port,
+            bool secure,
+            HostPermitSemaphore semaphore,
+            bool skipIdle,
+            CancellationToken ct)
+        {
+            if (endpointPermitKey == null)
+                return AcquireConnectionWithOwnedPermit(poolKey, host, port, secure, semaphore, null, skipIdle, ct);
+
+            HostPermitSemaphore endpointPermit;
+            try
             {
-                bool skip;
-                try
-                {
-                    skip = skipAfterPermitWait(host, port);
-                }
-                catch
-                {
-                    semaphore.ReleasePermit();
-                    throw;
-                }
-
-                if (skip)
-                {
-                    semaphore.ReleasePermit();
-                    return null;
-                }
+                endpointPermit = AcquirePermitReference(endpointPermitKey, _maxConnectionsPerProxy);
+            }
+            catch
+            {
+                semaphore.ReleasePermit();
+                throw;
             }
 
-            return await AcquireConnectionWithOwnedPermit(poolKey, host, port, secure, semaphore, skipIdle, ct).ConfigureAwait(false);
+            if (endpointPermit.Wait(0, CancellationToken.None))
+                return AcquireConnectionWithOwnedPermit(poolKey, host, port, secure, semaphore, endpointPermit, skipIdle, ct);
+
+            return new ValueTask<ConnectionLease>(AcquireConnectionAfterEndpointWaitAsync(
+                poolKey,
+                host,
+                port,
+                secure,
+                semaphore,
+                endpointPermit,
+                skipIdle,
+                ct));
+        }
+
+        private async Task<ConnectionLease> AcquireConnectionAfterEndpointWaitAsync(
+            string poolKey,
+            string host,
+            int port,
+            bool secure,
+            HostPermitSemaphore semaphore,
+            HostPermitSemaphore endpointPermit,
+            bool skipIdle,
+            CancellationToken ct)
+        {
+            try
+            {
+                await WaitForPermitAsync(endpointPermit, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                // The endpoint wait gave its reference back; the per-key permit is still owned.
+                semaphore.ReleasePermit();
+                throw;
+            }
+
+            return await AcquireConnectionWithOwnedPermit(
+                    poolKey, host, port, secure, semaphore, endpointPermit, skipIdle, ct)
+                .ConfigureAwait(false);
+        }
+
+        /// <summary>Returns the per-key permit and, for a proxy leg, the endpoint permit (#851).</summary>
+        private static void ReleasePermits(HostPermitSemaphore semaphore, HostPermitSemaphore endpointPermit)
+        {
+            try
+            {
+                semaphore.ReleasePermit();
+            }
+            finally
+            {
+                endpointPermit?.ReleasePermit();
+            }
         }
 
         private ValueTask<ConnectionLease> AcquireConnectionWithOwnedPermit(
@@ -745,10 +916,12 @@ namespace TurboHTTP.Transport.Tcp
             int port,
             bool secure,
             HostPermitSemaphore semaphore,
+            HostPermitSemaphore endpointPermit,
             bool skipIdle,
             CancellationToken ct)
         {
-            // From this point, the semaphore permit is owned. ALL paths must release it.
+            // From this point, the semaphore permit (and the endpoint permit, if any) is owned. ALL paths
+            // must release it.
             try
             {
                 if (Volatile.Read(ref _disposed) != 0)
@@ -772,7 +945,7 @@ namespace TurboHTTP.Transport.Tcp
 
                             candidate.IsReused = true;
                             candidate.LastUsed = DateTime.UtcNow;
-                            return new ValueTask<ConnectionLease>(TrackLease(semaphore, candidate));
+                            return new ValueTask<ConnectionLease>(TrackLease(semaphore, endpointPermit, candidate));
                         }
                         candidate.Dispose();
                     }
@@ -785,11 +958,12 @@ namespace TurboHTTP.Transport.Tcp
                     secure,
                     poolKey,
                     semaphore,
+                    endpointPermit,
                     ct));
             }
             catch
             {
-                semaphore.ReleasePermit();
+                ReleasePermits(semaphore, endpointPermit);
                 throw;
             }
         }
@@ -800,6 +974,7 @@ namespace TurboHTTP.Transport.Tcp
             bool secure,
             string poolKey,
             HostPermitSemaphore semaphore,
+            HostPermitSemaphore endpointPermit,
             CancellationToken ct)
         {
             try
@@ -818,11 +993,11 @@ namespace TurboHTTP.Transport.Tcp
                         connection.NegotiatedAlpnProtocol);
                 }
 
-                return TrackLease(semaphore, connection);
+                return TrackLease(semaphore, endpointPermit, connection);
             }
             catch
             {
-                semaphore.ReleasePermit();
+                ReleasePermits(semaphore, endpointPermit);
                 throw;
             }
         }
@@ -831,9 +1006,12 @@ namespace TurboHTTP.Transport.Tcp
         /// Wraps <paramref name="connection"/> in a lease Dispose can find. After Dispose the connection is
         /// closed and <see cref="ObjectDisposedException"/> thrown; the caller still owns the permit.
         /// </summary>
-        private ConnectionLease TrackLease(HostPermitSemaphore semaphore, PooledConnection connection)
+        private ConnectionLease TrackLease(
+            HostPermitSemaphore semaphore,
+            HostPermitSemaphore endpointPermit,
+            PooledConnection connection)
         {
-            var lease = new ConnectionLease(this, semaphore, connection);
+            var lease = new ConnectionLease(this, semaphore, endpointPermit, connection);
             lock (_leaseLock)
             {
                 if (Volatile.Read(ref _disposed) == 0)
@@ -942,11 +1120,11 @@ namespace TurboHTTP.Transport.Tcp
         /// Returns the key's permit semaphore with a reference taken on it (#856). An entry a racing eviction
         /// retired but did not yet unmap is unmapped here and a fresh one added.
         /// </summary>
-        private HostPermitSemaphore AcquirePermitReference(string key)
+        private HostPermitSemaphore AcquirePermitReference(string key, int maxCount)
         {
             while (true)
             {
-                var semaphore = _semaphores.GetOrAdd(key, (_, max) => new HostPermitSemaphore(max), _maxConnectionsPerHost);
+                var semaphore = _semaphores.GetOrAdd(key, (_, max) => new HostPermitSemaphore(max), maxCount);
                 if (semaphore.TryAddReference())
                     return semaphore;
 
