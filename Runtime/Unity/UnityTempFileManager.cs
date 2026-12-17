@@ -1,6 +1,7 @@
 #pragma warning disable UAL0010, UAL0013 // Unity 6.7 domain-reload analyzer (#1327)
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -87,6 +88,11 @@ namespace TurboHTTP.Unity
         private const string RootFolderName = "TurboHTTP";
         private const string AudioFolderName = "audio";
         private const string FilePrefix = "turbohttp-audio-";
+        private const string SessionPrefix = "session-";
+        private const string OwnerMarkerSuffix = ".owner";
+
+        // How long a session whose owner cannot be probed is kept (#1005).
+        internal static readonly TimeSpan UnknownOwnerMaxAge = TimeSpan.FromDays(1);
 
         private readonly object _gate = new object();
         private readonly HashSet<string> _activeFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -97,6 +103,11 @@ namespace TurboHTTP.Unity
 
         private bool _deleteWorkerRunning;
         private int _startupSweepCompleted;
+
+        // This session's subdirectory of the root (#1005); guarded by _gate. Its owner marker is
+        // written on the first reservation, before any file of the session exists.
+        private string _sessionName = NewSessionName();
+        private bool _sessionOwnerWritten;
 
         private long _created;
         private long _deleted;
@@ -116,6 +127,8 @@ namespace TurboHTTP.Unity
                 shared._deleteQueue.Clear();
                 shared._options = new UnityTempFileManagerOptions();
                 shared._deleteWorkerRunning = false;
+                shared._sessionName = NewSessionName();
+                shared._sessionOwnerWritten = false;
                 Interlocked.Exchange(ref shared._startupSweepCompleted, 0);
                 Interlocked.Exchange(ref shared._created, 0);
                 Interlocked.Exchange(ref shared._deleted, 0);
@@ -174,6 +187,11 @@ namespace TurboHTTP.Unity
             }
         }
 
+        /// <summary>
+        /// Removes temp files left by sessions whose owner process is gone (a crashed or killed
+        /// instance, or an earlier session of this process). Files of another running instance of the
+        /// same app, which shares the temp root, are kept. Runs once per session.
+        /// </summary>
         public void EnsureStartupSweep()
         {
             if (Interlocked.Exchange(ref _startupSweepCompleted, 1) != 0)
@@ -185,14 +203,19 @@ namespace TurboHTTP.Unity
 
             try
             {
-                var files = Directory.GetFiles(root, FilePrefix + "*", SearchOption.AllDirectories);
-                for (var i = 0; i < files.Length; i++)
+                string sessionName;
+                lock (_gate)
                 {
-                    if (TryDeleteNow(files[i]))
-                    {
-                        Interlocked.Increment(ref _startupSweepDeleted);
-                    }
+                    sessionName = _sessionName;
                 }
+
+                var current = ReadCurrentProcessOwner();
+                var nowUtc = DateTime.UtcNow;
+                var deleted = SweepStaleSessions(
+                    root,
+                    sessionName,
+                    ownerFile => IsSessionOwnerGone(ownerFile, current, ProbeOwnerProcess, nowUtc));
+                Interlocked.Add(ref _startupSweepDeleted, deleted);
             }
             catch (Exception ex)
             {
@@ -218,9 +241,12 @@ namespace TurboHTTP.Unity
                     return false;
                 }
 
+                var root = GetRootPath();
+                EnsureSessionOwnerLocked(root);
+
                 var token = Guid.NewGuid().ToString("N");
                 var shard = ComputeShard(token, _options.ShardCount);
-                var directory = Path.Combine(GetRootPath(), shard);
+                var directory = Path.Combine(root, _sessionName, shard);
                 path = Path.Combine(directory, FilePrefix + token + extension);
 
                 _activeFiles.Add(path);
@@ -403,6 +429,236 @@ namespace TurboHTTP.Unity
             }
         }
 
+        // Test seam: this session's directory name under the root.
+        internal string SessionName
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _sessionName;
+                }
+            }
+        }
+
+        private void EnsureSessionOwnerLocked(string root)
+        {
+            if (_sessionOwnerWritten)
+                return;
+
+            _sessionOwnerWritten = true;
+            try
+            {
+                Directory.CreateDirectory(root);
+                File.WriteAllText(OwnerMarkerPath(root, _sessionName), ReadCurrentProcessOwner().Format());
+            }
+            catch (Exception ex)
+            {
+                // The files still work; without a marker another instance's sweep treats them as stale.
+                Debug.LogWarning("[TurboHTTP] Temp-file session marker could not be written: " + ex.Message);
+            }
+        }
+
+        private static string NewSessionName()
+        {
+            return SessionPrefix + Guid.NewGuid().ToString("N");
+        }
+
+        private static string OwnerMarkerPath(string root, string sessionName)
+        {
+            return Path.Combine(root, sessionName + OwnerMarkerSuffix);
+        }
+
+        // Per-session layout (#1005): root/session-<id>.owner holds "<pid> <start ticks>" of the owning
+        // process and is written before root/session-<id>/ exists. A session whose owner is gone is
+        // deleted with its marker; a session directory without a marker is the leftover of an
+        // interrupted cleanup; files of the earlier layout (root/<shard>/) are deleted as before.
+        // Returns the number of temp files deleted.
+        internal static int SweepStaleSessions(string root, string ownSessionName, Func<string, bool> isOwnerGone)
+        {
+            if (!Directory.Exists(root))
+                return 0;
+
+            var deleted = 0;
+            var markers = Directory.GetFiles(root, SessionPrefix + "*" + OwnerMarkerSuffix, SearchOption.TopDirectoryOnly);
+            for (var i = 0; i < markers.Length; i++)
+            {
+                var name = Path.GetFileName(markers[i]);
+                if (!name.StartsWith(SessionPrefix, StringComparison.Ordinal) ||
+                    !name.EndsWith(OwnerMarkerSuffix, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var sessionName = name.Substring(0, name.Length - OwnerMarkerSuffix.Length);
+                if (string.Equals(sessionName, ownSessionName, StringComparison.Ordinal) ||
+                    !isOwnerGone(markers[i]))
+                {
+                    continue;
+                }
+
+                if (TryDeleteSessionDirectory(Path.Combine(root, sessionName), ref deleted))
+                    TryDeleteNow(markers[i]);
+            }
+
+            var directories = Directory.GetDirectories(root, "*", SearchOption.TopDirectoryOnly);
+            for (var i = 0; i < directories.Length; i++)
+            {
+                var name = Path.GetFileName(directories[i]);
+                if (name.StartsWith(SessionPrefix, StringComparison.Ordinal))
+                {
+                    if (!string.Equals(name, ownSessionName, StringComparison.Ordinal) &&
+                        !File.Exists(OwnerMarkerPath(root, name)))
+                    {
+                        TryDeleteSessionDirectory(directories[i], ref deleted);
+                    }
+
+                    continue;
+                }
+
+                var legacyFiles = Directory.GetFiles(directories[i], FilePrefix + "*", SearchOption.AllDirectories);
+                for (var j = 0; j < legacyFiles.Length; j++)
+                {
+                    if (TryDeleteNow(legacyFiles[j]))
+                        deleted++;
+                }
+            }
+
+            return deleted;
+        }
+
+        private static bool TryDeleteSessionDirectory(string directory, ref int deleted)
+        {
+            try
+            {
+                if (!Directory.Exists(directory))
+                    return true;
+
+                var files = Directory.GetFiles(directory, "*", SearchOption.AllDirectories);
+                for (var i = 0; i < files.Length; i++)
+                {
+                    if (TryDeleteNow(files[i]) &&
+                        Path.GetFileName(files[i]).StartsWith(FilePrefix, StringComparison.Ordinal))
+                    {
+                        deleted++;
+                    }
+                }
+
+                Directory.Delete(directory, true);
+                return true;
+            }
+            catch
+            {
+                // Kept with its marker; the next sweep retries.
+                return false;
+            }
+        }
+
+        // A marker that cannot be read or whose owner cannot be probed (no process API on the
+        // platform) counts as gone only once it is older than UnknownOwnerMaxAge.
+        internal static bool IsSessionOwnerGone(
+            string ownerMarkerPath,
+            TempSessionOwner currentProcess,
+            Func<TempSessionOwner, TempSessionOwnerState> probe,
+            DateTime nowUtc)
+        {
+            var state = TempSessionOwnerState.Unknown;
+            try
+            {
+                if (TempSessionOwner.TryParse(File.ReadAllText(ownerMarkerPath), out var owner))
+                {
+                    // Another session of this same process was abandoned by a static reset (Enter Play
+                    // Mode); the single-directory sweep before #1005 removed those files as well.
+                    state = owner.IsSameProcessAs(currentProcess) ? TempSessionOwnerState.Gone : probe(owner);
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+
+            if (state != TempSessionOwnerState.Unknown)
+                return state == TempSessionOwnerState.Gone;
+
+            try
+            {
+                return File.Exists(ownerMarkerPath) &&
+                       nowUtc - File.GetLastWriteTimeUtc(ownerMarkerPath) > UnknownOwnerMaxAge;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // Gone: no process has the PID, or the PID was reused by a process started at another time.
+        // Unknown: the platform cannot look processes up (e.g. a sandboxed mobile player).
+        internal static TempSessionOwnerState ProbeOwnerProcess(TempSessionOwner owner)
+        {
+            if (!owner.IsKnown)
+                return TempSessionOwnerState.Unknown;
+
+            System.Diagnostics.Process process;
+            try
+            {
+                process = System.Diagnostics.Process.GetProcessById(owner.ProcessId);
+            }
+            catch (ArgumentException)
+            {
+                return TempSessionOwnerState.Gone;
+            }
+            catch
+            {
+                return TempSessionOwnerState.Unknown;
+            }
+
+            using (process)
+            {
+                if (owner.StartTimeUtcTicks == 0)
+                    return TempSessionOwnerState.Alive;
+
+                try
+                {
+                    var started = process.StartTime.ToUniversalTime().Ticks;
+                    return TempSessionOwner.StartTimesMatch(started, owner.StartTimeUtcTicks)
+                        ? TempSessionOwnerState.Alive
+                        : TempSessionOwnerState.Gone;
+                }
+                catch
+                {
+                    // The PID is live but its start time is unreadable (access denied): keep its files.
+                    return TempSessionOwnerState.Alive;
+                }
+            }
+        }
+
+        internal static TempSessionOwner ReadCurrentProcessOwner()
+        {
+            try
+            {
+                using (var process = System.Diagnostics.Process.GetCurrentProcess())
+                {
+                    long started = 0;
+                    try
+                    {
+                        started = process.StartTime.ToUniversalTime().Ticks;
+                    }
+                    catch
+                    {
+                        // Recorded as unknown: liveness then rests on the PID alone.
+                    }
+
+                    return new TempSessionOwner(process.Id, started);
+                }
+            }
+            catch
+            {
+                return default;
+            }
+        }
+
         private static string ComputeShard(string token, int shardCount)
         {
             if (string.IsNullOrEmpty(token) || shardCount <= 1)
@@ -457,6 +713,73 @@ namespace TurboHTTP.Unity
 
             public string Path { get; }
             public int Attempt { get; }
+        }
+    }
+
+    internal enum TempSessionOwnerState
+    {
+        Alive,
+        Gone,
+        Unknown
+    }
+
+    /// <summary>
+    /// Process that owns a temp-file session directory (#1005). A zero process id means unknown.
+    /// </summary>
+    internal readonly struct TempSessionOwner
+    {
+        // Start times are derived from OS counters and may differ slightly between reads.
+        private static readonly long StartTimeToleranceTicks = TimeSpan.FromSeconds(2).Ticks;
+
+        public TempSessionOwner(int processId, long startTimeUtcTicks)
+        {
+            ProcessId = processId;
+            StartTimeUtcTicks = startTimeUtcTicks;
+        }
+
+        public int ProcessId { get; }
+
+        /// <summary>Process start time in UTC ticks; 0 when it could not be read.</summary>
+        public long StartTimeUtcTicks { get; }
+
+        public bool IsKnown => ProcessId > 0;
+
+        public bool IsSameProcessAs(TempSessionOwner other)
+        {
+            return IsKnown &&
+                   ProcessId == other.ProcessId &&
+                   StartTimeUtcTicks != 0 &&
+                   StartTimesMatch(StartTimeUtcTicks, other.StartTimeUtcTicks);
+        }
+
+        public string Format()
+        {
+            return ProcessId.ToString(CultureInfo.InvariantCulture) + " " +
+                   StartTimeUtcTicks.ToString(CultureInfo.InvariantCulture);
+        }
+
+        public static bool TryParse(string text, out TempSessionOwner owner)
+        {
+            owner = default;
+            if (string.IsNullOrWhiteSpace(text))
+                return false;
+
+            var parts = text.Trim().Split(' ');
+            if (parts.Length != 2 ||
+                !int.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out var processId) ||
+                !long.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var started) ||
+                processId <= 0)
+            {
+                return false;
+            }
+
+            owner = new TempSessionOwner(processId, started);
+            return true;
+        }
+
+        internal static bool StartTimesMatch(long a, long b)
+        {
+            return Math.Abs(a - b) <= StartTimeToleranceTicks;
         }
     }
 }
