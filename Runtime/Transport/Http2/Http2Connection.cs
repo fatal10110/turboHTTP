@@ -506,17 +506,23 @@ namespace TurboHTTP.Transport.Http2
                             requestBodyBytesSent = await SendDataAsync(streamId, request.Content, stream, ct)
                                 .ConfigureAwait(false);
                         }
-                        catch (OperationCanceledException) when (ct.IsCancellationRequested && stream.ResponseStarted)
+                        catch (OperationCanceledException) when (
+                            ct.IsCancellationRequested &&
+                            !callerToken.IsCancellationRequested &&
+                            stream.ResponseStarted)
                         {
-                            // The request token (deadline, caller or transport lifetime) fired after the
-                            // response started (#711). The response belongs to the handler now and the
-                            // cancellation callback faults its body with the cause (Http2Stream.Cancel), so
-                            // the upload only ends here: RST_STREAM(CANCEL) below, unless that callback
-                            // already reset the stream. The dispatch does not fail: OnResponseError is valid
-                            // only before the response starts. The same holds for a completed early response:
-                            // a complete response does not end the upload by itself (the server may stop it
-                            // with RST_STREAM(NO_ERROR), RFC 9113 Section 8.1), and the request token ending
-                            // it later is not an error of a response already delivered.
+                            // The request token (deadline or transport lifetime) fired after the response
+                            // started (#711): leaving with that cancellation would be mapped to Timeout or a
+                            // network error and reach OnResponseError after OnResponseStart. A caller
+                            // cancellation still leaves as OperationCanceledException (the transport reports
+                            // it as cancelled, without OnResponseError). The response belongs to the
+                            // handler now and the cancellation callback faults its body with the cause
+                            // (Http2Stream.Cancel), so the upload only ends here: RST_STREAM(CANCEL) below,
+                            // unless that callback already reset the stream. The dispatch does not fail:
+                            // OnResponseError is valid only before the response starts. The same holds for a
+                            // completed early response: a complete response does not end the upload by itself
+                            // (the server may stop it with RST_STREAM(NO_ERROR), RFC 9113 Section 8.1), and
+                            // the request token ending it later is not an error of a response delivered.
                             stream.AbortRequestBody();
                             uploadEndedByRequestToken = true;
                         }
