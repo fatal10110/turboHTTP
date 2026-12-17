@@ -49,7 +49,26 @@ namespace TurboHTTP.Transport.Tls
             set => Volatile.Write(ref _diagnosticLogger, value);
         }
 
-        private static void Log(string message) => DiagnosticLogger?.Invoke(message);
+        /// <summary>
+        /// Invokes <see cref="DiagnosticLogger"/>. Diagnostics never change control flow (#932): the
+        /// callers run inside the connection's handshake try/catch, where a throwing logger would
+        /// fail a successful handshake or replace the real TLS error, so its exceptions are dropped.
+        /// </summary>
+        private static void Log(string message)
+        {
+            var logger = DiagnosticLogger;
+            if (logger == null)
+                return;
+
+            try
+            {
+                logger(message);
+            }
+            catch (Exception ex) when (!(ex is OutOfMemoryException))
+            {
+                // Swallowed on purpose: a user logger must not affect the connection.
+            }
+        }
 
         /// <summary>
         /// Get the TLS provider for the specified backend strategy.
@@ -251,12 +270,16 @@ namespace TurboHTTP.Transport.Tls
         /// <summary>
         /// Mark SslStream as viable after a successful TLS handshake.
         /// Only transitions from unknown (0) to viable (1); does not overwrite a broken (2) state.
-        /// Logs at most once (on the first 0→1 transition).
+        /// Logs at most once (on the first 0→1 transition), after clearing the cached
+        /// <see cref="TlsPlatformCapabilities"/> summary so it reflects the new state (#930).
         /// </summary>
         internal static void MarkSslStreamViable()
         {
             if (Interlocked.CompareExchange(ref _sslStreamViabilityState, 1, 0) == 0)
+            {
+                TlsPlatformCapabilities.Invalidate();
                 Log("[TurboHTTP TLS] Provider selected: SslStream (first successful handshake).");
+            }
         }
 
         /// <summary>
@@ -264,22 +287,29 @@ namespace TurboHTTP.Transport.Tls
         /// Uses Exchange (not CompareExchange) so a failure always wins,
         /// even if a concurrent connection succeeded first.
         /// Logs once, on the first transition, with the failure type. The failure still
-        /// propagates to the caller: Auto mode never retries on another provider.
+        /// propagates to the caller: Auto mode never retries on another provider. A transition
+        /// clears the cached <see cref="TlsPlatformCapabilities"/> summary first (#930).
         /// </summary>
         internal static void MarkSslStreamBroken(Exception reason = null)
         {
             int prev = Interlocked.Exchange(ref _sslStreamViabilityState, 2);
-            if (prev != 2)
-                Log("[TurboHTTP TLS] SslStream: platform TLS failure (" +
-                    (reason != null ? UnwrapPlatformException(reason).GetType().Name : "unknown") +
-                    "); Auto mode does not switch providers, the error is reported to the caller.");
+            if (prev == 2)
+                return;
+
+            TlsPlatformCapabilities.Invalidate();
+            Log("[TurboHTTP TLS] SslStream: platform TLS failure (" +
+                (reason != null ? UnwrapPlatformException(reason).GetType().Name : "unknown") +
+                "); Auto mode does not switch providers, the error is reported to the caller.");
         }
 
         /// <summary>
         /// Reset probe state. Internal, for testing only.
         /// </summary>
-        internal static void ResetProbeState() =>
+        internal static void ResetProbeState()
+        {
             Interlocked.Exchange(ref _sslStreamViabilityState, 0);
+            TlsPlatformCapabilities.Invalidate();
+        }
 
         /// <summary>
         /// Returns true if the given exception indicates a platform-level TLS failure
