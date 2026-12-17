@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Threading;
+using TurboHTTP.Core;
 using TurboHTTP.Core.Internal;
 using TurboHTTP.Transport.Internal;
 
@@ -78,7 +79,20 @@ namespace TurboHTTP.Transport.Http2
         /// <summary>Maximum size of this encoder's dynamic table as last applied by <see cref="Encode"/>.</summary>
         internal int DynamicTableMaxSize => _dynamicTable.MaxSize;
 
-        public void Dispose() => _outputBuffer.Dispose();
+        // Set by Dispose, which the connection calls only while it holds _writeLock (#692), the lock that
+        // also serializes Encode; volatile so a later holder on another thread observes it.
+        private volatile bool _disposed;
+
+        /// <summary>
+        /// Returns the output buffer to the pool. The owning connection calls it only while it holds the
+        /// write lock that serializes <see cref="Encode"/>, so no block is being encoded or written; later
+        /// <see cref="Encode"/> calls fail without renting a new buffer. Idempotent.
+        /// </summary>
+        public void Dispose()
+        {
+            _disposed = true;
+            _outputBuffer.Dispose();
+        }
 
         /// <summary>
         /// Encode a list of headers into HPACK binary format.
@@ -91,8 +105,18 @@ namespace TurboHTTP.Transport.Http2
         /// write) before releasing the write lock that serialises <see cref="Encode"/> calls.
         /// Holding the slice across an <see cref="Encode"/> call will silently read garbage.
         /// </remarks>
+        /// <exception cref="UHttpException">The encoder was disposed with its connection
+        /// (<see cref="UHttpErrorType.NetworkError"/>); no buffer is rented.</exception>
         public ReadOnlyMemory<byte> Encode(IReadOnlyList<(string Name, string Value)> headers)
         {
+            // Reset after Dispose would rent a buffer that nothing returns (#692).
+            if (_disposed)
+            {
+                throw new UHttpException(new UHttpError(
+                    UHttpErrorType.NetworkError,
+                    "HTTP/2 connection is closed; the request headers were not sent"));
+            }
+
             // Reset position to 0 — reuse the backing buffer rather than rent a new one.
             _outputBuffer.Reset();
             var output = _outputBuffer;

@@ -43,7 +43,7 @@ namespace TurboHTTP.Transport.Http2
                     // Inbound frames are bounded by what WE advertised, and only once the peer has
                     // acknowledged it (_inboundMaxFrameSize, RFC 9113 Sections 4.2 and 6.5.3).
                     // _remoteSettings.MaxFrameSize is what the PEER is willing to receive.
-                    using (var frameLease = await _codec.ReadFrameLeaseAsync(_inboundMaxFrameSize, ct))
+                    using (var frameLease = await _codec.ReadFrameLeaseAsync(_inboundMaxFrameSize, ct).ConfigureAwait(false))
                     {
                         var frame = frameLease.Frame;
 
@@ -112,7 +112,7 @@ namespace TurboHTTP.Transport.Http2
                     hdex.Message);
                 try
                 {
-                    await SendGoAwayAsync(Http2ErrorCode.CompressionError);
+                    await SendGoAwayAsync(Http2ErrorCode.CompressionError).ConfigureAwait(false);
                 }
                 catch { /* best effort */ }
                 FailAllStreams(pex);
@@ -122,7 +122,7 @@ namespace TurboHTTP.Transport.Http2
                 // Send GOAWAY with the appropriate error code before failing streams
                 try
                 {
-                    await SendGoAwayAsync(pex.ErrorCode);
+                    await SendGoAwayAsync(pex.ErrorCode).ConfigureAwait(false);
                 }
                 catch { /* best effort */ }
                 FailAllStreams(pex);
@@ -281,7 +281,9 @@ namespace TurboHTTP.Transport.Http2
                     QueueConnectionWindowUpdateIfNeeded();
                     if (RemoveActiveStream(frame.StreamId, stream))
                     {
-                        stream.FaultResponseBody(new UHttpException(new UHttpError(UHttpErrorType.NetworkError,
+                        // A local limit, not a network failure: LimitExceeded is never retried (#1442),
+                        // as on HTTP/1.1 and for buffered bodies.
+                        stream.FaultResponseBody(new UHttpException(new UHttpError(UHttpErrorType.LimitExceeded,
                             $"Response body exceeds maximum size limit ({maxBodySize} bytes)")));
                         TrackRecentlyResetStream(frame.StreamId);
                         QueueRstStream(frame.StreamId, Http2ErrorCode.Cancel);
@@ -1083,13 +1085,22 @@ namespace TurboHTTP.Transport.Http2
                 {
                     _remoteSettings.Apply(id, value);
 
-                    // RFC 7541 Section 4.2: every HEADER_TABLE_SIZE value counts toward the smallest size
-                    // the encoder must signal before its next block. The encoder clamps it to its local cap
-                    // (the peer may advertise up to 2^31-1) and only records the change; it resizes its
-                    // table inside Encode, under _writeLock.
-                    if (id == Http2SettingId.HeaderTableSize)
-                        _hpackEncoder.SetMaxDynamicTableSize(_remoteSettings.HeaderTableSize);
+                    // RFC 9113 Section 6.5.3 (#704): a lower value applies to senders at once, a higher one
+                    // when its ACK is written (ApplyAcknowledgedSettingsLocked). RFC 7541 Section 4.2: every
+                    // lower HEADER_TABLE_SIZE value counts toward the smallest size the encoder must signal
+                    // before its next block. The encoder clamps it to its local cap (the peer may advertise
+                    // up to 2^31-1) and only records the change; it resizes its table inside Encode, under
+                    // _writeLock.
+                    if (id == Http2SettingId.HeaderTableSize &&
+                        _remoteSettings.HeaderTableSize < _sendHeaderTableSize)
+                    {
+                        _sendHeaderTableSize = _remoteSettings.HeaderTableSize;
+                        _hpackEncoder.SetMaxDynamicTableSize(_sendHeaderTableSize);
+                    }
                 }
+
+                if (_remoteSettings.MaxFrameSize < _sendMaxFrameSize)
+                    Volatile.Write(ref _sendMaxFrameSize, _remoteSettings.MaxFrameSize);
 
                 // A raised MAX_CONCURRENT_STREAMS admits queued requests; a lowered one only affects new
                 // streams (RFC 9113 Section 6.5.2: open streams above the limit are not closed).
@@ -1099,6 +1110,15 @@ namespace TurboHTTP.Transport.Http2
                 if (newInitialWindowSize != oldInitialWindowSize)
                 {
                     initialWindowDelta = newInitialWindowSize - oldInitialWindowSize;
+
+                    // The windows below follow the peer's value. A decrease applies to senders at once (the
+                    // holdback is kept until the ACK sets it exactly); an increase is held back until its ACK.
+                    // Published before any window grows: a sender reads the window, then the holdback.
+                    if (newInitialWindowSize < _sendInitialWindowSize)
+                        _sendInitialWindowSize = newInitialWindowSize;
+                    else if (initialWindowDelta > 0)
+                        Volatile.Write(ref _initialWindowHoldback, newInitialWindowSize - _sendInitialWindowSize);
+
                     foreach (var kvp in _activeStreams)
                     {
                         var stream = kvp.Value;
@@ -1121,13 +1141,91 @@ namespace TurboHTTP.Transport.Http2
                         }
                     }
                 }
+
+                _pendingSettingsAcks.Enqueue(new PendingSettingsAck(
+                    _remoteSettings.MaxFrameSize,
+                    _remoteSettings.InitialWindowSize,
+                    _remoteSettings.HeaderTableSize));
             }
 
-            if (initialWindowDelta > 0)
-                WakeSendWindowWaiters();
-
-            // RFC 9113 Section 6.5.3: acknowledged once applied. Queued, never awaited (#686).
+            // RFC 9113 Section 6.5.3: acknowledged once applied. Queued, never awaited (#686). Raised values
+            // reach senders when the ACK is written, which wakes the senders waiting for window.
             QueueControlFrame(new QueuedControlFrame(Http2FrameType.Settings, Http2FrameFlags.Ack, 0, 0, 0));
+        }
+
+        /// <summary>The peer's values after one SETTINGS frame whose ACK is queued (#704).</summary>
+        private readonly struct PendingSettingsAck
+        {
+            public readonly int MaxFrameSize;
+            public readonly int InitialWindowSize;
+            public readonly int HeaderTableSize;
+
+            public PendingSettingsAck(int maxFrameSize, int initialWindowSize, int headerTableSize)
+            {
+                MaxFrameSize = maxFrameSize;
+                InitialWindowSize = initialWindowSize;
+                HeaderTableSize = headerTableSize;
+            }
+        }
+
+        /// <summary>
+        /// Makes the values of the oldest unacknowledged peer SETTINGS frame usable by senders. Called by
+        /// the <see cref="_writeLock"/> holder right before it writes that frame's ACK, so a raised
+        /// MAX_FRAME_SIZE, INITIAL_WINDOW_SIZE or HEADER_TABLE_SIZE is used only by frames after the ACK
+        /// (RFC 9113 Section 6.5.3; RFC 7541 Section 4.2: the table size update follows the ACK). A later
+        /// frame still unacknowledged may have lowered a value again; that lower value stays in force.
+        /// </summary>
+        private void ApplyAcknowledgedSettingsLocked()
+        {
+            bool windowRaised;
+            lock (_streamCreateLock)
+            {
+                if (_pendingSettingsAcks.Count == 0)
+                    return;
+
+                var acked = _pendingSettingsAcks.Dequeue();
+                int maxFrameSize = acked.MaxFrameSize;
+                int initialWindowSize = acked.InitialWindowSize;
+                int headerTableSize = acked.HeaderTableSize;
+                foreach (var later in _pendingSettingsAcks)
+                {
+                    maxFrameSize = Math.Min(maxFrameSize, later.MaxFrameSize);
+                    initialWindowSize = Math.Min(initialWindowSize, later.InitialWindowSize);
+                    headerTableSize = Math.Min(headerTableSize, later.HeaderTableSize);
+                }
+
+                if (maxFrameSize > _sendMaxFrameSize)
+                    Volatile.Write(ref _sendMaxFrameSize, maxFrameSize);
+
+                if (headerTableSize > _sendHeaderTableSize)
+                {
+                    _sendHeaderTableSize = headerTableSize;
+                    _hpackEncoder.SetMaxDynamicTableSize(headerTableSize);
+                }
+
+                if (initialWindowSize > _sendInitialWindowSize)
+                    _sendInitialWindowSize = initialWindowSize;
+
+                int holdback = _remoteSettings.InitialWindowSize - _sendInitialWindowSize;
+                windowRaised = holdback < _initialWindowHoldback;
+                Volatile.Write(ref _initialWindowHoldback, holdback);
+            }
+
+            if (windowRaised)
+                WakeSendWindowWaiters();
+        }
+
+        /// <summary>
+        /// The part of <paramref name="stream"/>'s send window a sender may use now: the window minus the
+        /// INITIAL_WINDOW_SIZE increase still waiting for its ACK (#704). May be negative.
+        /// </summary>
+        private int SendableStreamWindow(Http2Stream stream)
+        {
+            // Window first, then holdback: the read loop publishes a larger holdback before it raises the
+            // windows, so a raised window is never read without it.
+            int window = stream.SendWindowSize;
+            int holdback = Volatile.Read(ref _initialWindowHoldback);
+            return holdback == 0 ? window : (int)Math.Max(int.MinValue, (long)window - holdback);
         }
 
         private void HandlePingFrame(Http2Frame frame)

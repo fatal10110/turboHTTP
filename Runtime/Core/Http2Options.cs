@@ -61,7 +61,8 @@ namespace TurboHTTP.Core
 
         /// <summary>
         /// Optional hard cap, in bytes, on every HTTP/2 response body, buffered or streamed. A response
-        /// that exceeds it is reset (RST_STREAM CANCEL) and its body faults with a network error.
+        /// that exceeds it is reset (RST_STREAM CANCEL) and its body faults with
+        /// <see cref="UHttpErrorType.LimitExceeded"/>, which is not retried.
         /// Defaults to 0 (no transport cap): streamed bodies never accumulate in memory, and buffered
         /// responses are capped by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>.
         /// </summary>

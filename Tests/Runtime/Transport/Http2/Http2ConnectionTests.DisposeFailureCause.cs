@@ -17,7 +17,9 @@ namespace TurboHTTP.Tests.Transport.Http2
         /// loop's pending read observes that cancellation on its own thread. The read loop used to fail
         /// the streams with the OperationCanceledException, so whenever it got there first (seen once in
         /// an Android emulator run) a stream active at dispose reported the cancellation instead of the
-        /// dispose. Holding Dispose's GOAWAY write until the read loop ended forces that interleaving.
+        /// dispose. Holding the call that starts Dispose's GOAWAY write until the read loop ended forces
+        /// that interleaving (a stream whose WriteAsync works synchronously; #693 made the write itself
+        /// asynchronous).
         /// </summary>
         [Test]
         public void Dispose_ReadLoopEndsBeforeStreamsFail_ActiveStreamReportsDispose()
@@ -40,7 +42,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await writeLock.WaitAsync(cts.Token);
                 writeLock.Release();
 
-                client.HoldNextSyncWriteUntil((Task)ReadPrivateConnectionField(conn, "_readLoopTask"));
+                client.HoldNextWriteCallUntil((Task)ReadPrivateConnectionField(conn, "_readLoopTask"));
                 conn.Dispose();
 
                 Assert.IsTrue(client.HeldWriteSawRelease, "Dispose's GOAWAY write was held until the read loop ended");
@@ -80,8 +82,8 @@ namespace TurboHTTP.Tests.Transport.Http2
         }
 
         /// <summary>
-        /// Passes everything through, except that it can hold the next synchronous write (only Dispose's
-        /// best-effort GOAWAY writes synchronously) until a task ended.
+        /// Passes everything through, except that it can hold the next write call, synchronous or the
+        /// start of an asynchronous one, on the calling thread until a task ended.
         /// </summary>
         private sealed class HoldSyncWriteStream : Stream
         {
@@ -99,7 +101,7 @@ namespace TurboHTTP.Tests.Transport.Http2
 
             internal bool HeldWriteSawRelease => Volatile.Read(ref _heldWriteSawRelease) != 0;
 
-            internal void HoldNextSyncWriteUntil(Task task) => Volatile.Write(ref _holdUntil, task);
+            internal void HoldNextWriteCallUntil(Task task) => Volatile.Write(ref _holdUntil, task);
 
             public override bool CanRead => _inner.CanRead;
             public override bool CanWrite => _inner.CanWrite;
@@ -119,14 +121,22 @@ namespace TurboHTTP.Tests.Transport.Http2
 
             public override void Write(byte[] buffer, int offset, int count)
             {
-                var hold = Interlocked.Exchange(ref _holdUntil, null);
-                if (hold != null && ((IAsyncResult)hold).AsyncWaitHandle.WaitOne(HoldBound))
-                    Volatile.Write(ref _heldWriteSawRelease, 1);
+                HoldIfRequested();
                 _inner.Write(buffer, offset, count);
             }
 
             public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
-                => _inner.WriteAsync(buffer, offset, count, cancellationToken);
+            {
+                HoldIfRequested();
+                return _inner.WriteAsync(buffer, offset, count, cancellationToken);
+            }
+
+            private void HoldIfRequested()
+            {
+                var hold = Interlocked.Exchange(ref _holdUntil, null);
+                if (hold != null && ((IAsyncResult)hold).AsyncWaitHandle.WaitOne(HoldBound))
+                    Volatile.Write(ref _heldWriteSawRelease, 1);
+            }
 
             public override void Flush() => _inner.Flush();
 

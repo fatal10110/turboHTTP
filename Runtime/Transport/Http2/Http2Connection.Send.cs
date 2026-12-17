@@ -24,7 +24,7 @@ namespace TurboHTTP.Transport.Http2
             ReadOnlyMemory<byte> headerBlock,
             bool endStream)
         {
-            int maxPayload = _remoteSettings.MaxFrameSize;
+            int maxPayload = Volatile.Read(ref _sendMaxFrameSize);
 
             if (headerBlock.Length <= maxPayload)
             {
@@ -200,7 +200,8 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// Releases <see cref="_writeLock"/>, first writing every queued control frame. Every async
+        /// Releases <see cref="_writeLock"/>, first writing every queued control frame (and releasing the
+        /// HPACK encoder when <see cref="FinalizeResourceDispose"/> asked for it, #692). Every async
         /// holder releases through here, so a frame queued while the lock was held is written by that
         /// holder. A frame queued between the holder's last check and its release is not lost: the
         /// queuer stores the count, then a full fence, then probes <c>Wait(0)</c>; the holder releases,
@@ -211,15 +212,36 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         private ValueTask ReleaseWriteLockAsync()
         {
-            if (Volatile.Read(ref _queuedControlFrameCount) == 0)
+            if (!HasWriteLockWorkPending())
             {
                 _writeLock.Release();
                 Interlocked.MemoryBarrier();
-                if (Volatile.Read(ref _queuedControlFrameCount) == 0 || !_writeLock.Wait(0))
+                if (!HasWriteLockWorkPending() || !_writeLock.Wait(0))
                     return default;
             }
 
             return new ValueTask(DrainControlFramesAndReleaseAsync());
+        }
+
+        /// <summary>
+        /// Work only a <see cref="_writeLock"/> holder may do: queued control frames, or the HPACK encoder
+        /// release that <see cref="FinalizeResourceDispose"/> requested while the lock was held (#692).
+        /// </summary>
+        private bool HasWriteLockWorkPending() =>
+            Volatile.Read(ref _queuedControlFrameCount) != 0 || Volatile.Read(ref _encoderReleaseState) == 1;
+
+        /// <summary>
+        /// Returns the HPACK encoder's buffer when its release was requested. The caller holds
+        /// <see cref="_writeLock"/>, which every <see cref="HpackEncoder.Encode"/> caller holds until the
+        /// encoded block is written, so the buffer has no other user. Runs once.
+        /// </summary>
+        private void ReleaseEncoderIfRequestedLocked()
+        {
+            if (Volatile.Read(ref _encoderReleaseState) != 1)
+                return;
+
+            _hpackEncoder.Dispose();
+            Volatile.Write(ref _encoderReleaseState, 2);
         }
 
         /// <summary>The caller holds <see cref="_writeLock"/>; this releases it. Never throws.</summary>
@@ -233,12 +255,13 @@ namespace TurboHTTP.Transport.Http2
                 }
                 finally
                 {
+                    ReleaseEncoderIfRequestedLocked();
                     _writeLock.Release();
                     // Full fence before the re-check below (see ReleaseWriteLockAsync).
                     Interlocked.MemoryBarrier();
                 }
             }
-            while (Volatile.Read(ref _queuedControlFrameCount) != 0 && _writeLock.Wait(0));
+            while (HasWriteLockWorkPending() && _writeLock.Wait(0));
         }
 
         /// <summary>
@@ -267,6 +290,10 @@ namespace TurboHTTP.Transport.Http2
                     DropQueuedControlFrames();
                     return;
                 }
+
+                // The peer's raised SETTINGS values become usable in this hold, right before their ACK (#704).
+                if (frame.Type == Http2FrameType.Settings && (frame.Flags & Http2FrameFlags.Ack) != 0)
+                    ApplyAcknowledgedSettingsLocked();
 
                 var payload = _controlFramePayload;
                 for (int i = 0; i < frame.PayloadLength; i++)
@@ -379,8 +406,8 @@ namespace TurboHTTP.Transport.Http2
 
                 int available = Math.Min(
                     Interlocked.CompareExchange(ref _connectionSendWindow, 0, 0),
-                    stream.SendWindowSize);
-                available = Math.Min(available, _remoteSettings.MaxFrameSize);
+                    SendableStreamWindow(stream));
+                available = Math.Min(available, Volatile.Read(ref _sendMaxFrameSize));
                 available = Math.Min(available, body.Length - offset);
 
                 if (available <= 0)
@@ -389,7 +416,7 @@ namespace TurboHTTP.Transport.Http2
                     continue;
                 }
 
-                await _writeLock.WaitAsync(ct);
+                await _writeLock.WaitAsync(ct).ConfigureAwait(false);
                 bool lockHeld = true;
                 int bytesSent = 0;
                 try
@@ -401,9 +428,9 @@ namespace TurboHTTP.Transport.Http2
                         break;
 
                     int connWindow = Interlocked.CompareExchange(ref _connectionSendWindow, 0, 0);
-                    int streamWindow = stream.SendWindowSize;
+                    int streamWindow = SendableStreamWindow(stream);
                     int actualAvailable = Math.Min(connWindow, streamWindow);
-                    actualAvailable = Math.Min(actualAvailable, _remoteSettings.MaxFrameSize);
+                    actualAvailable = Math.Min(actualAvailable, Volatile.Read(ref _sendMaxFrameSize));
                     actualAvailable = Math.Min(actualAvailable, body.Length - offset);
 
                     if (actualAvailable <= 0)
@@ -764,7 +791,7 @@ namespace TurboHTTP.Transport.Http2
             ct.ThrowIfCancellationRequested();
             ThrowIfConnectionClosedForSend();
             if (stream.IsRequestBodyAborted ||
-                Math.Min(Interlocked.CompareExchange(ref _connectionSendWindow, 0, 0), stream.SendWindowSize) > 0)
+                Math.Min(Interlocked.CompareExchange(ref _connectionSendWindow, 0, 0), SendableStreamWindow(stream)) > 0)
             {
                 return;
             }
