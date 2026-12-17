@@ -411,13 +411,38 @@ namespace TurboHTTP.Unity
         /// says, so it runs on a later dispatch. Lifecycle states never throw: after application quit,
         /// Play Mode exit or domain reload began the work is dropped, as the work still queued then is;
         /// other dispatch failures (queue full, dispatcher not initialized on a worker thread) and an
-        /// exception thrown by <paramref name="action"/> are logged.
+        /// exception thrown by <paramref name="action"/> are logged. In the Editor outside Play Mode nothing
+        /// drains the dispatcher's queue, so a main-thread call there runs the work on a later editor tick
+        /// (<c>EditorApplication.delayCall</c>) instead, still never inline.
         /// </remarks>
         /// <param name="action">Work to run on the main thread.</param>
         /// <exception cref="ArgumentNullException"><paramref name="action"/> is null.</exception>
         public static void Enqueue(Action action)
         {
             if (action == null) throw new ArgumentNullException(nameof(action));
+
+            Action logged = () =>
+            {
+                try
+                {
+                    action();
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogException(ex);
+                }
+            };
+
+#if UNITY_EDITOR
+            // Edit mode: the queue drains only from the Play Mode PlayerLoop hook and Update, so work queued
+            // here would wait unseen until the next reload cancels it. IsMainThread first: isPlaying is a
+            // main-thread API.
+            if (IsMainThread() && !Application.isPlaying)
+            {
+                DeferToEditorTick(logged);
+                return;
+            }
+#endif
 
             var failure = TryEnsureInitializedIfMainThread() ?? GetUnavailableException();
             if (failure != null)
@@ -428,20 +453,27 @@ namespace TurboHTTP.Unity
             }
 
             ObserveBackgroundTask(ExecuteQueuedAsync(
-                () =>
-                {
-                    try
-                    {
-                        action();
-                    }
-                    catch (Exception ex)
-                    {
-                        Debug.LogException(ex);
-                    }
-                },
+                logged,
                 CancellationToken.None,
                 MainThreadDispatcherWorkKind.User));
         }
+
+#if UNITY_EDITOR
+        // Test seam for edit-mode Enqueue: replaces EditorApplication.delayCall when set.
+        internal static Action<Action> EditModeDeferOverride;
+
+        private static void DeferToEditorTick(Action work)
+        {
+            var defer = Volatile.Read(ref EditModeDeferOverride);
+            if (defer != null)
+            {
+                defer(work);
+                return;
+            }
+
+            EditorApplication.delayCall += () => work();
+        }
+#endif
 
         /// <summary>
         /// Executes user-plane work on the main thread and returns a completion task.

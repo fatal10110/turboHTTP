@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
+using TurboHTTP.Tests.Transport;
 using TurboHTTP.Unity;
 using TurboHTTP.Unity.WebSocket;
 using UnityEngine;
@@ -32,6 +33,42 @@ namespace TurboHTTP.Tests.UnityModule
             yield return new WaitUntil(() => Volatile.Read(ref ran) != 0);
             Assert.AreEqual(1, Volatile.Read(ref ran));
         }
+
+#if UNITY_EDITOR
+        // Outside Play Mode nothing drains the queue, so main-thread Enqueue hands the work to a later
+        // editor tick (never inline), also after a Play session left the dispatcher in a terminal state.
+        [Test]
+        public void Enqueue_InEditMode_DefersToEditorTick()
+        {
+            if (Application.isPlaying)
+                TestRequirements.IgnoreEnvironment("The edit-mode Enqueue path runs only outside Play Mode.");
+
+            var deferred = new System.Collections.Generic.List<Action>();
+            MainThreadDispatcher.EditModeDeferOverride = deferred.Add;
+            try
+            {
+                var ran = 0;
+                MainThreadDispatcher.Enqueue(() => ran++);
+                Assert.AreEqual(0, ran, "Enqueue never runs the work inline");
+                Assert.AreEqual(1, deferred.Count, "the work went to the editor tick");
+
+                MainThreadDispatcher.BeginShutdown(
+                    "session test: simulated Play Mode exit",
+                    MainThreadDispatcherLifecycleState.Reloading);
+                MainThreadDispatcher.Enqueue(() => ran++);
+                Assert.AreEqual(2, deferred.Count, "a terminal Play-session state does not drop edit-mode work");
+
+                foreach (var work in deferred)
+                    work();
+                Assert.AreEqual(2, ran);
+            }
+            finally
+            {
+                MainThreadDispatcher.EditModeDeferOverride = null;
+                MainThreadDispatcher.ResetStaticState();
+            }
+        }
+#endif
 
         [UnityTest]
         public IEnumerator EnqueueAndExecuteAsync_AfterShutdown_DoNotThrow()
@@ -182,8 +219,7 @@ namespace TurboHTTP.Tests.UnityModule
         public void WebSocketQuittingHook_RegisteredAcrossSessions_SubscribesOnce()
         {
             var field = typeof(Application).GetField("quitting", BindingFlags.Static | BindingFlags.NonPublic);
-            if (field == null)
-                Assert.Ignore("Application.quitting has no backing field in this Unity version.");
+            Assert.IsNotNull(field, "Application.quitting is a field-like event with a private static backing field");
 
             UnityWebSocketClient.ResetStatics();
             UnityWebSocketClient.EnsureQuittingHook();
