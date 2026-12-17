@@ -111,9 +111,10 @@ namespace TurboHTTP.Tests.UnityModule
                     MainThreadDispatcherLifecycleState.Reloading);
 
                 Assert.AreEqual(MainThreadDispatcherLifecycleState.Reloading, MainThreadDispatcher.LifecycleState);
-                Assert.Throws<InvalidOperationException>(
-                    () => MainThreadDispatcher.ExecuteAsync(() => { Interlocked.Increment(ref ran); }),
-                    "new work is rejected while reloading");
+                // Rejected through the task, not by a synchronous throw (#968).
+                var rejected = MainThreadDispatcher.ExecuteAsync(() => { Interlocked.Increment(ref ran); });
+                Assert.IsTrue(rejected.IsFaulted, "new work is rejected while reloading: " + rejected.Status);
+                Assert.IsInstanceOf<InvalidOperationException>(rejected.Exception.GetBaseException());
 
                 var all = Task.WhenAll(queued).ContinueWith(_ => { }, TaskScheduler.Default);
                 yield return new WaitUntil(() => all.IsCompleted);

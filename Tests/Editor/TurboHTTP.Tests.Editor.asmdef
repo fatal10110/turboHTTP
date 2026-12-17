@@ -6,6 +6,7 @@
     "TurboHTTP.Editor",
     "TurboHTTP.Observability",
     "TurboHTTP.Testing",
+    "TurboHTTP.Unity",
     "UnityEngine.TestRunner",
     "UnityEditor.TestRunner"
   ],
