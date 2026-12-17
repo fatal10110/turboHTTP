@@ -481,7 +481,8 @@ namespace TurboHTTP.Cache
             string[] storageKeys,
             CancellationToken cancellationToken)
         {
-            // QueueMutationAsync starts mutations inline under _pendingMutationLock; leave it first.
+            // QueueMutationAsync starts mutations inline on the queuing thread, here the store that evicted the bucket;
+            // detach so that store does not run another key's removals.
             await new ThreadPoolHop();
 
             for (int i = 0; i < storageKeys.Length; i++)

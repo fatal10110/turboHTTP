@@ -21,6 +21,20 @@ namespace TurboHTTP.Tests.Cache
     {
         private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(5);
 
+        // Polls the interceptor's own work counters (no fixed sleep): both reach zero only after every queued storage
+        // mutation and background task has finished.
+        private static async Task WaitUntilDrainedAsync(CacheInterceptor middleware)
+        {
+            var deadline = DateTime.UtcNow + Timeout;
+            while (middleware.PendingMutationCount != 0 || middleware.BackgroundWorkCount != 0)
+            {
+                if (DateTime.UtcNow >= deadline)
+                    Assert.Fail("The interceptor's background work did not drain.");
+
+                await Task.Delay(10).ConfigureAwait(false);
+            }
+        }
+
         [Test]
         public void FailedLookup_IsMiss_AndRequestGoesToNetwork()
         {
@@ -218,7 +232,11 @@ namespace TurboHTTP.Tests.Cache
                 Assert.IsNotNull(cancellation, "Caller cancellation must propagate, not be logged as a storage fault.");
                 Assert.AreEqual(1, Volatile.Read(ref responseStarts));
                 Assert.AreEqual(1, body.AbortCount, "The undelivered response body must be aborted.");
-                Assert.AreEqual(1, storage.RemoveHookCalls, "Cancellation stops the remaining invalidation keys.");
+                // RFC 9111 section 4.4 (#463): the invalidation runs on the interceptor's background token, so the
+                // caller's cancellation does not stop the remaining keys. The caller resumes while the background removal
+                // may still be running, so wait for the interceptor's queued and background work to drain first.
+                await WaitUntilDrainedAsync(middleware);
+                Assert.AreEqual(2, storage.RemoveHookCalls, "Caller cancellation stopped the remaining invalidation keys (GET and HEAD).");
             }).GetAwaiter().GetResult();
         }
 

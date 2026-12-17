@@ -20,6 +20,11 @@ namespace TurboHTTP.Unity.Mobile
     /// over the oldest queued copy, the app sends it (for example with
     /// <see cref="UHttpClient.SendBufferedAsync(UHttpRequest, CancellationToken)"/>), calls
     /// <see cref="CompleteReplay"/> once the replay has a final outcome, and disposes the copy.</para>
+    /// <para>Only a request that is safe to send again is queued: an idempotent method (RFC 9110
+    /// section 9.2.2), or another method marked with
+    /// <see cref="BackgroundRequestBuilderExtensions.WithNonIdempotentBackgroundReplay"/>, with a body
+    /// that can be read twice. The expired original may have reached the server
+    /// (<see cref="BackgroundRequestBuilderExtensions.BackgroundReplayMayHaveReachedServer"/>).</para>
     /// <para>Every queued copy owns a detached copy of the request body. <see cref="Dispose"/>
     /// disposes the copies still queued. A client disposes this interceptor only when
     /// <see cref="UHttpClientOptions.DisposeInterceptors"/> is <see langword="true"/>; otherwise the
@@ -236,8 +241,25 @@ namespace TurboHTTP.Unity.Mobile
                     throw CreateExpiredNotQueuedException(ex);
                 }
 
+                // A body that cannot be copied leaves nothing to queue: the request is dropped, and the
+                // copy failure never replaces the expiry the caller is told about (#987).
+                UHttpRequest clone;
+                try
+                {
+                    clone = request.Clone();
+                }
+                catch (Exception cloneFailure)
+                {
+                    TurboDiagnostics.Log("[TurboHTTP] Background replay: copying an expired request failed", cloneFailure);
+                    Interlocked.Increment(ref _dropped);
+                    throw CreateExpiredNotQueuedException(ex);
+                }
+
+                // The original ran and was cancelled mid-flight; the transport does not report whether
+                // any request byte was written, so the server may have received it (#986).
+                clone.WithMetadata(BackgroundRequestBuilderExtensions.MayHaveReachedServerMetadataKey, true);
+
                 // The queue owns the clone once it is enqueued; a refused clone is disposed here.
-                var clone = request.Clone();
                 if (!_queue.TryEnqueue(clone))
                 {
                     clone.Dispose();
@@ -307,17 +329,21 @@ namespace TurboHTTP.Unity.Mobile
             }
         }
 
-        private bool IsReplayable(UHttpRequest request)
+        private static bool IsReplayable(UHttpRequest request)
         {
             if (request == null)
                 return false;
 
-            if (request.Method == HttpMethod.GET || request.Method == HttpMethod.HEAD)
-                return true;
+            // RFC 9110 section 9.2.2: a request cancelled in flight may already have been applied, so
+            // a non-idempotent one is replayed only when the caller said its replay is safe (#986).
+            if (!request.Method.IsIdempotent()
+                && !BackgroundRequestBuilderExtensions.IsNonIdempotentBackgroundReplayAllowed(request))
+            {
+                return false;
+            }
 
-            if (!_policy.RequireReplayableBodyForQueue)
-                return true;
-
+            // A non-replayable body cannot be copied into the queue, whatever
+            // BackgroundNetworkingPolicy.RequireReplayableBodyForQueue says (#987).
             return request.Content.Replayability != RequestBodyReplayability.NonReplayable;
         }
 
