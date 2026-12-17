@@ -76,9 +76,10 @@ namespace TurboHTTP.Tests.Files
         }
 
         [Test]
-        public void NonAsciiFilename_WithQuoteAndBackslash_IsQuotedStringEscaped()
+        public void NonAsciiFilename_WithQuoteAndBackslash_QuoteIsPercentEncodedBackslashUnchanged()
         {
-            AssertUtf8Filename("é\"x\\y.txt", "é\\\"x\\\\y.txt");
+            // #1033: WHATWG multipart/form-data encoding, as browsers send it.
+            AssertUtf8Filename("é\"x\\y.txt", "é%22x\\y.txt");
         }
 
         [Test]

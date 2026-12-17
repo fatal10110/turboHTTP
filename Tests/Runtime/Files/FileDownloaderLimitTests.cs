@@ -234,10 +234,16 @@ namespace TurboHTTP.Tests.Files
             return new FileDownloader(new UHttpClient(new UHttpClientOptions { Transport = transport }));
         }
 
-        private static void WritePartial(string destination, byte[] partial, string validator)
+        private static void WritePartial(
+            string destination,
+            byte[] partial,
+            string validator,
+            string url = "https://test.com/file.bin")
         {
             File.WriteAllBytes(destination + ".part", partial);
-            File.WriteAllText(destination + ".part.validator", validator);
+            File.WriteAllText(
+                destination + ".part.validator",
+                FileDownloader.CreateValidatorRecord(validator, url));
         }
 
         /// <summary>Records progress synchronously (Progress&lt;T&gt; would post to a context).</summary>
