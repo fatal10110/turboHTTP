@@ -252,7 +252,8 @@ namespace TurboHTTP.Tests.UnityModule
                 new TrackingBody(tracker, isClone: false),
                 ownsContent: true,
                 RequestTimeout,
-                metadata: null);
+                metadata: null)
+                .WithNonIdempotentBackgroundReplay(); // a POST is queued only on opt-in (#986)
         }
 
         private static Task<T> ExpireAsync<T>(BackgroundNetworkingInterceptor interceptor, UHttpRequest request)

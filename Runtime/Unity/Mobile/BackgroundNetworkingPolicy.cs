@@ -64,6 +64,13 @@ namespace TurboHTTP.Unity.Mobile
         public int MaxQueuedRequests { get; set; } = 256;
         public TimeSpan GracePeriodBeforeQueue { get; set; } = TimeSpan.FromSeconds(2);
         public bool QueueOnAppPause { get; set; } = true;
+
+        /// <summary>
+        /// Kept for compatibility; it has no effect. A request whose body cannot be read twice (a
+        /// non-seekable stream) is never queued, whatever this is set to, because the queue needs a
+        /// detached copy of the body: such a request is counted in
+        /// <see cref="BackgroundNetworkingInterceptor.Dropped"/> instead.
+        /// </summary>
         public bool RequireReplayableBodyForQueue { get; set; } = true;
 
         public BackgroundNetworkingPolicy Clone()
