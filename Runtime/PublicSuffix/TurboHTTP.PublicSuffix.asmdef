@@ -1,0 +1,14 @@
+{
+  "name": "TurboHTTP.PublicSuffix",
+  "rootNamespace": "TurboHTTP.PublicSuffix",
+  "references": ["TurboHTTP.Core", "TurboHTTP.Middleware"],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": false,
+  "defineConstraints": ["!TURBOHTTP_NO_PUBLIC_SUFFIX_LIST"],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

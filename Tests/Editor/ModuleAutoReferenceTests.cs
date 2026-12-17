@@ -87,6 +87,17 @@ namespace TurboHTTP.Tests.Editor
                 relativePath);
         }
 
+        [Test]
+        public void PublicSuffixList_IsOnByDefault_AndItsDefineLeavesItOut()
+        {
+            // Nothing references TurboHTTP.PublicSuffix (it registers itself with CookieJar), and
+            // TURBOHTTP_NO_PUBLIC_SUFFIX_LIST keeps the list out of the build entirely (#772).
+            var fields = Read("PublicSuffix/TurboHTTP.PublicSuffix.asmdef");
+            Assert.That(fields.autoReferenced, Is.False);
+            Assert.That(fields.defineConstraints, Is.EquivalentTo(new[] { "!TURBOHTTP_NO_PUBLIC_SUFFIX_LIST" }));
+            Assert.That(fields.references, Is.EquivalentTo(new[] { "TurboHTTP.Core", "TurboHTTP.Middleware" }));
+        }
+
         [TestCase("UniTask/TurboHTTP.UniTask.asmdef", new[] { "TurboHTTP.Core", "UniTask" })]
         [TestCase("UniTask.WebSocket/TurboHTTP.UniTask.WebSocket.asmdef",
             new[] { "TurboHTTP.Core", "TurboHTTP.WebSocket", "UniTask" })]

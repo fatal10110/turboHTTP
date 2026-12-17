@@ -2,8 +2,9 @@
 
 TurboHTTP itself is distributed under the MIT License (`LICENSE.md`).
 
-The package bundles one third-party component, Bouncy Castle for .NET (first section below); each
-section names the files it covers and reproduces the licence it is distributed under. The sections
+The package bundles two third-party components, Bouncy Castle for .NET and the Public Suffix List
+(the sections below); each section names the files it covers and reproduces the licence or licence
+notice it is distributed under. The sections
 under "Not bundled" list libraries that TurboHTTP can use when the application installs them. No
 source or binary of those libraries ships in this package, so no licence text of theirs is
 reproduced here; their licences apply to the application that installs them.
@@ -58,6 +59,24 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
 COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+## Public Suffix List
+
+Covers the rule data in `Runtime/PublicSuffix/PublicSuffixListData.cs` (assembly `TurboHTTP.PublicSuffix`):
+the ICANN and private sections of the Public Suffix List, https://publicsuffix.org/list/, VERSION
+`2026-12-16_07-47-58_UTC`, commit `19e7f321a5e762802c0604e4f0051acbebd04cbe` of
+https://github.com/publicsuffix/list. The rules are unmodified apart from removing comments and blank
+lines; they are stored deflate-compressed and base64-encoded. The Source Code Form is
+`public_suffix_list.dat` at that commit; `Tools~/publicsuffix/refresh_psl.py` regenerates the file
+from it. The list is distributed under the Mozilla Public License, version 2.0; the code that reads
+it (the rest of `Runtime/PublicSuffix/`) is TurboHTTP's own and MIT-licensed. Building with the
+`TURBOHTTP_NO_PUBLIC_SUFFIX_LIST` scripting define leaves the list out of the application.
+
+```text
+This Source Code Form is subject to the terms of the Mozilla Public
+License, v. 2.0. If a copy of the MPL was not distributed with this
+file, You can obtain one at https://mozilla.org/MPL/2.0/.
 ```
 
 # Not bundled
