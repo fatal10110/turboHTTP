@@ -438,6 +438,51 @@ namespace TurboHTTP.Unity
         }
 
         /// <summary>
+        /// Executes user-plane work on the main thread behind the user-plane work already queued, whatever
+        /// thread calls it.
+        /// </summary>
+        /// <remarks>
+        /// Unlike <see cref="ExecuteAsync(Action, CancellationToken)"/>, a main-thread caller does not run
+        /// <paramref name="action"/> inline when
+        /// <see cref="MainThreadDispatcherSettings.AllowInlineExecutionOnMainThread"/> is set: the work
+        /// always takes the user queue, so it runs after the items queued before it from any thread.
+        /// The user queue's capacity and backpressure policy apply as for queued
+        /// <see cref="ExecuteAsync(Action, CancellationToken)"/> work. The one exception is a main-thread
+        /// call while the dispatcher cannot drain its queue (not in Play Mode, or after application quit,
+        /// Play Mode exit or domain reload began): nothing queued can run before it then, so the work runs
+        /// inline, as <see cref="ExecuteAsync(Action, CancellationToken)"/> does in every lifecycle state.
+        /// </remarks>
+        /// <param name="action">Work to run on the main thread.</param>
+        /// <param name="cancellationToken">Cancels the work while it is still queued.</param>
+        /// <returns>A task that completes when <paramref name="action"/> has run, or faults with its exception.</returns>
+        public static Task ExecuteInOrderAsync(
+            Action action,
+            CancellationToken cancellationToken = default)
+        {
+            if (action == null) throw new ArgumentNullException(nameof(action));
+            if (cancellationToken.IsCancellationRequested)
+                return Task.FromCanceled(cancellationToken);
+
+            EnsureInitializedIfMainThread();
+
+            if (IsMainThread() && (State != MainThreadDispatcherLifecycleState.Ready || !Application.isPlaying))
+            {
+                try
+                {
+                    action();
+                    return Task.CompletedTask;
+                }
+                catch (Exception ex)
+                {
+                    return Task.FromException(ex);
+                }
+            }
+
+            RejectIfUnavailable();
+            return ExecuteQueuedAsync(action, cancellationToken, MainThreadDispatcherWorkKind.User);
+        }
+
+        /// <summary>
         /// Executes control-plane work on the main thread.
         /// Control-plane items are isolated from user queue backpressure.
         /// </summary>
