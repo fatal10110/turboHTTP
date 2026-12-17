@@ -55,6 +55,10 @@ namespace TurboHTTP.Transport.Http2
 
         private readonly Http2Connection _connection;
         private readonly Http2Stream _stream;
+        // The stream's id when this source was created. The stream object is pooled: once the body source
+        // released its lifetime it may be re-rented under another id, so consumers that can run after the
+        // release take a lease for this id instead of reading _stream.StreamId (#688).
+        private readonly int _streamId;
         private readonly SingleReaderChannel<Http2ResponseBodyChunk> _queue;
         private readonly object _cleanupGate = new object();
         private readonly object _currentChunkGate = new object();
@@ -109,6 +113,7 @@ namespace TurboHTTP.Transport.Http2
         {
             _connection = connection ?? throw new ArgumentNullException(nameof(connection));
             _stream = stream ?? throw new ArgumentNullException(nameof(stream));
+            _streamId = stream.StreamId;
             _length = length;
             _bufferCapacity = connection.PerStreamReceiveBufferBytes;
             _idleReadTimeoutMs = stream.IsStreamingResponseRequested ? connection.StreamingResponseIdleTimeoutMs : 0;
@@ -394,13 +399,13 @@ namespace TurboHTTP.Transport.Http2
             if (terminalState == TerminalStateFaulted)
                 return;
 
-            await BeginCleanup(sendRst: !_connection.IsStreamClosedForReceive(_stream.StreamId))
+            await BeginCleanup(sendRst: !_connection.IsStreamClosedForReceive(_streamId))
                 .ConfigureAwait(false);
         }
 
         public void Abort()
         {
-            BeginCleanup(sendRst: !_connection.IsStreamClosedForReceive(_stream.StreamId));
+            BeginCleanup(sendRst: !_connection.IsStreamClosedForReceive(_streamId));
         }
 
         public async ValueTask<HttpHeaders> GetTrailersAsync(CancellationToken ct)
@@ -431,7 +436,7 @@ namespace TurboHTTP.Transport.Http2
         public ValueTask DisposeAsync()
         {
             Volatile.Write(ref _callerDisposed, 1);
-            return new ValueTask(BeginCleanup(sendRst: !_connection.IsStreamClosedForReceive(_stream.StreamId)));
+            return new ValueTask(BeginCleanup(sendRst: !_connection.IsStreamClosedForReceive(_streamId)));
         }
 
         // Counts an empty DATA frame without END_STREAM (padded or not) as a tiny frame: it carries no
@@ -633,7 +638,7 @@ namespace TurboHTTP.Transport.Http2
                 _connection.OnResponseBytesConsumed(chunk.FlowControlledLength);
             }
 
-            await _connection.OnStreamChunkConsumedAsync(_stream, chunk.FlowControlledLength)
+            await _connection.OnStreamChunkConsumedAsync(_stream, _streamId, chunk.FlowControlledLength)
                 .ConfigureAwait(false);
         }
 

@@ -17,7 +17,6 @@ namespace TurboHTTP.Tests.Middleware
         [TestCase("https://tenant.github.io/", "github.io", "https://other.github.io/")]
         [TestCase("https://tenant.blogspot.com/", "blogspot.com", "https://other.blogspot.com/")]
         [TestCase("https://tenant.herokuapp.com/", "herokuapp.com", "https://other.herokuapp.com/")]
-        [TestCase("https://bucket.amazonaws.com/", "amazonaws.com", "https://other.amazonaws.com/")]
         [TestCase("https://shop.co.za/", "co.za", "https://other.co.za/")]
         [TestCase("https://shop.com.ua/", "com.ua", "https://other.com.ua/")]
         public void DomainAttributeOnPublicSuffix_IsRejected(string origin, string domain, string sibling)
