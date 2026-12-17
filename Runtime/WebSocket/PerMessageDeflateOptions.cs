@@ -5,6 +5,7 @@ namespace TurboHTTP.WebSocket
     /// <summary>
     /// Configuration for permessage-deflate RFC 7692 behavior.
     /// </summary>
+    /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
     public sealed class PerMessageDeflateOptions
     {
         /// <summary>

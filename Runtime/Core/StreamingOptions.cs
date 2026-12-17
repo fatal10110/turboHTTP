@@ -25,6 +25,7 @@ namespace TurboHTTP.Core
         private int _http2StallTimeoutSeconds = DefaultHttp2StallTimeoutSecondsValue;
         private int _expectContinueTimeoutMs = DefaultExpectContinueTimeoutMsValue;
         private long? _autoExpectContinueThresholdBytes;
+        private int _streamingResponseIdleTimeoutMs;
 
         /// <summary>Largest buffered request body sent together with its headers in one write. Default 32 KiB. Must be positive.</summary>
         public int SmallBufferedRequestThresholdBytes
@@ -106,6 +107,24 @@ namespace TurboHTTP.Core
                 nameof(AutoExpectContinueThresholdBytes));
         }
 
+        /// <summary>
+        /// Milliseconds one read of a streamed response body (<see cref="UHttpClient.SendStreamingAsync"/>)
+        /// may wait with no body byte arriving before the body fails with a <see cref="UHttpException"/>
+        /// of type <see cref="UHttpErrorType.Timeout"/>. The transport cancels the read and closes what
+        /// carried the body: the HTTP/1.1 connection, or the HTTP/2 stream (RST_STREAM CANCEL). The clock
+        /// runs only while a read waits, so time the consumer spends between reads does not count; use
+        /// <see cref="Http2StallTimeoutSeconds"/> for a consumer that stops reading. 0 (the default)
+        /// disables it: a stalled body read then waits until the caller's token, the peer or the
+        /// operating system ends it. Buffered responses are unaffected (the request timeout covers them).
+        /// Must be greater than or equal to 0.
+        /// </summary>
+        /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
+        public int StreamingResponseIdleTimeoutMs
+        {
+            get => _streamingResponseIdleTimeoutMs;
+            set => _streamingResponseIdleTimeoutMs = ValidateNonNegative(value, nameof(StreamingResponseIdleTimeoutMs));
+        }
+
         /// <summary>Returns a copy of these options.</summary>
         public StreamingOptions Clone()
         {
@@ -119,7 +138,8 @@ namespace TurboHTTP.Core
                 _maxConnectionBufferedBytes = _maxConnectionBufferedBytes,
                 _http2StallTimeoutSeconds = _http2StallTimeoutSeconds,
                 _expectContinueTimeoutMs = _expectContinueTimeoutMs,
-                _autoExpectContinueThresholdBytes = _autoExpectContinueThresholdBytes
+                _autoExpectContinueThresholdBytes = _autoExpectContinueThresholdBytes,
+                _streamingResponseIdleTimeoutMs = _streamingResponseIdleTimeoutMs
             };
         }
 
@@ -133,13 +153,22 @@ namespace TurboHTTP.Core
                    _maxConnectionBufferedBytes == DefaultMaxConnectionBufferedBytesValue &&
                    _http2StallTimeoutSeconds == DefaultHttp2StallTimeoutSecondsValue &&
                    _expectContinueTimeoutMs == DefaultExpectContinueTimeoutMsValue &&
-                   !_autoExpectContinueThresholdBytes.HasValue;
+                   !_autoExpectContinueThresholdBytes.HasValue &&
+                   _streamingResponseIdleTimeoutMs == 0;
         }
 
         private static int ValidatePositive(int value, string paramName)
         {
             if (value <= 0)
                 throw new ArgumentOutOfRangeException(paramName, "Must be greater than 0.");
+
+            return value;
+        }
+
+        private static int ValidateNonNegative(int value, string paramName)
+        {
+            if (value < 0)
+                throw new ArgumentOutOfRangeException(paramName, "Must be greater than or equal to 0.");
 
             return value;
         }

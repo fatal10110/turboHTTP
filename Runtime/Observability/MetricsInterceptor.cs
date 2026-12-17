@@ -16,6 +16,15 @@ namespace TurboHTTP.Observability
         private static readonly Func<int, long, long> IncrementStatusCodeCount = static (_, count) => count + 1;
 
         private readonly HttpMetrics _metrics = new HttpMetrics();
+
+        // Serializes the addition of new RequestsByHost keys and Reset's clear, so the number of keys
+        // never exceeds HttpMetrics.MaxTrackedHosts + 1 (#1054). Increments of an existing key stay
+        // lock-free (TryUpdate).
+        private readonly object _hostKeysLock = new object();
+
+        // Number of host keys (OtherHostsKey excluded) added since construction or the last Reset.
+        // Guarded by _hostKeysLock.
+        private int _trackedHostCount;
         private long _totalResponseTimeMs;
         private long _completedRequests;
 
@@ -32,7 +41,7 @@ namespace TurboHTTP.Observability
             return (request, handler, context, cancellationToken) =>
             {
                 Interlocked.Increment(ref _metrics.TotalRequests);
-                _metrics.RequestsByHost.AddOrUpdate(request.Uri.Host, 1, IncrementHostCount);
+                CountHost(request.Uri.Host);
 
                 return next(
                     request,
@@ -45,6 +54,33 @@ namespace TurboHTTP.Observability
                     context,
                     cancellationToken);
             };
+        }
+
+        private void CountHost(string host)
+        {
+            var hosts = _metrics.RequestsByHost;
+
+            // Fast path: the host is already a key. TryUpdate never adds a key, so it cannot grow the
+            // dictionary; a key removed concurrently (Reset) falls through to the locked path.
+            while (hosts.TryGetValue(host, out var current))
+            {
+                if (hosts.TryUpdate(host, current + 1, current))
+                    return;
+            }
+
+            lock (_hostKeysLock)
+            {
+                var key = host;
+                if (!hosts.ContainsKey(host))
+                {
+                    if (_trackedHostCount >= HttpMetrics.MaxTrackedHosts)
+                        key = HttpMetrics.OtherHostsKey;
+                    else
+                        _trackedHostCount++;
+                }
+
+                hosts.AddOrUpdate(key, 1, IncrementHostCount);
+            }
         }
 
         internal void RecordCompletion(TimeSpan elapsed)
@@ -68,7 +104,12 @@ namespace TurboHTTP.Observability
             _metrics.SetAverageResponseTimeMs(0);
             Interlocked.Exchange(ref _metrics.TotalBytesReceived, 0);
             Interlocked.Exchange(ref _metrics.TotalBytesSent, 0);
-            _metrics.RequestsByHost.Clear();
+            lock (_hostKeysLock)
+            {
+                _metrics.RequestsByHost.Clear();
+                _trackedHostCount = 0;
+            }
+
             _metrics.RequestsByStatusCode.Clear();
         }
     }
