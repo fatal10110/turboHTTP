@@ -38,7 +38,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await WriteDataFrameAsync(serverCodec, streamId, "This is much longer than ten bytes.", endStream: true, cts.Token);
 
                 var error = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await responseTask);
-                Assert.AreEqual(UHttpErrorType.NetworkError, error.HttpError.Type);
+                Assert.AreEqual(UHttpErrorType.LimitExceeded, error.HttpError.Type);
+                Assert.IsFalse(error.HttpError.IsRetryable(), "a local size limit is never retried (#1442)");
                 StringAssert.Contains("Response body exceeds maximum size limit", error.HttpError.Message);
 
                 // RFC 9113 Section 6.4: the client abandons the stream with RST_STREAM(CANCEL).
@@ -76,7 +77,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await WriteDataFrameAsync(serverCodec, streamId, "ghijkl", endStream: true, cts.Token);
 
                 var error = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await responseTask);
-                Assert.AreEqual(UHttpErrorType.NetworkError, error.HttpError.Type);
+                Assert.AreEqual(UHttpErrorType.LimitExceeded, error.HttpError.Type);
+                Assert.IsFalse(error.HttpError.IsRetryable(), "a local size limit is never retried (#1442)");
 
                 var reset = await ReadMatchingFrameAsync(serverCodec, f => f.Type == Http2FrameType.RstStream, 5000);
                 Assert.AreEqual(streamId, reset.StreamId);

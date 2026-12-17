@@ -639,8 +639,8 @@ namespace TurboHTTP.Transport.Http2
         /// <summary>
         /// Queues <see cref="Dispose"/> once for a connection that <see cref="FailAllStreams"/> failed
         /// (read-loop error or peer EOF, frame-write failure, PING timeout, send stall). It runs on the
-        /// thread pool, never inline: the callers are the read loop and frame writers, and Dispose writes
-        /// the GOAWAY synchronously and closes the transport stream (#694). Dispose itself calls
+        /// thread pool, never inline: the callers are the read loop and frame writers, and Dispose starts
+        /// the GOAWAY write and closes the transport stream (#694). Dispose itself calls
         /// FailAllStreams after setting <c>_disposed</c>, so it never queues itself.
         /// </summary>
         private void ScheduleDisposeAfterFailure()
@@ -669,7 +669,7 @@ namespace TurboHTTP.Transport.Http2
                 return;
 
             _cts.Cancel();
-            SendGoAwayOnDisposeBestEffort();
+            StartGoAwayOnDispose();
 
             FailAllStreams(new ObjectDisposedException(nameof(Http2Connection)));
 
@@ -739,8 +739,29 @@ namespace TurboHTTP.Transport.Http2
             // granted in turn and fails on the closed connection. No AvailableWaitHandle is ever
             // created, so the semaphore owns no unmanaged resource.
             DisposeStreamOnce();
-            // Return the HpackEncoder's reusable output buffer to ArrayPool.
-            _hpackEncoder?.Dispose();
+            ReleaseEncoder();
+        }
+
+        /// <summary>
+        /// Returns the HPACK encoder's output buffer to the pool under <see cref="_writeLock"/> (#692). A
+        /// request may still hold the lock between its accept check and the write of the block it encoded;
+        /// then that holder releases the encoder when it releases the lock (<see cref="ReleaseWriteLockAsync"/>),
+        /// and a later <see cref="HpackEncoder.Encode"/> fails without renting. The request is stored, then a
+        /// full fence, then the lock is probed; the holder releases, then a full fence, then re-reads the
+        /// request: at least one side sees the other (the handshake of the control-frame queue).
+        /// </summary>
+        private void ReleaseEncoder()
+        {
+            if (Interlocked.CompareExchange(ref _encoderReleaseState, 1, 0) != 0)
+                return;
+
+            Interlocked.MemoryBarrier();
+            if (!_writeLock.Wait(0))
+                return;
+
+            ReleaseEncoderIfRequestedLocked();
+            // The connection is cancelled: there is nothing left to drain, and the queue drops its frames.
+            _writeLock.Release();
         }
 
         private void DisposeStreamOnce()
@@ -749,52 +770,73 @@ namespace TurboHTTP.Transport.Http2
                 _stream?.Dispose();
         }
 
-        private void SendGoAwayOnDisposeBestEffort()
-        {
-            int lastStreamId = 0;
-            var goawayPayload = new byte[8];
-            goawayPayload[0] = (byte)((lastStreamId >> 24) & 0x7F);
-            goawayPayload[1] = (byte)((lastStreamId >> 16) & 0xFF);
-            goawayPayload[2] = (byte)((lastStreamId >> 8) & 0xFF);
-            goawayPayload[3] = (byte)(lastStreamId & 0xFF);
-            // Error code = NO_ERROR (0x0) — bytes 4-7 are already 0.
+        // GOAWAY(NO_ERROR, last stream 0) for Dispose: client streams only, push is disabled. Never written to.
+        private static readonly byte[] s_disposeGoAwayPayload = new byte[8];
+        private static readonly Action<Task, object> s_afterDisposeGoAway = AfterDisposeGoAway;
 
+        /// <summary>
+        /// Starts the best-effort GOAWAY of <see cref="Dispose"/> (RFC 9113 Section 6.8, a SHOULD) without
+        /// waiting for it (#693): a socket write may block on a full send buffer, and Dispose runs on the
+        /// caller's thread (the Unity main thread) or inline on the read loop. Written only when
+        /// <see cref="_writeLock"/> is free at once; the write owns the lock until it ends. Dispose closes
+        /// the stream right after, which ends a write still pending, so the write is bounded by that close.
+        /// Never throws.
+        /// </summary>
+        private void StartGoAwayOnDispose()
+        {
             try
             {
-                // Best-effort only: don't block dispose if another writer is in-flight.
                 if (!_writeLock.Wait(0))
                     return;
-
-                try
-                {
-                    // Use synchronous writes in Dispose to avoid async context deadlocks.
-                    var header = new byte[Http2Constants.FrameHeaderSize];
-                    header[0] = 0;
-                    header[1] = 0;
-                    header[2] = 8; // GOAWAY payload length
-                    header[3] = (byte)Http2FrameType.GoAway;
-                    header[4] = (byte)Http2FrameFlags.None;
-                    header[5] = 0; // stream id = 0
-                    header[6] = 0;
-                    header[7] = 0;
-                    header[8] = 0;
-
-                    _stream.Write(header, 0, header.Length);
-                    _stream.Write(goawayPayload, 0, goawayPayload.Length);
-                    _stream.Flush();
-                }
-                catch
-                {
-                    // Best effort only — Dispose must never block or throw.
-                }
-                finally
-                {
-                    _writeLock.Release();
-                }
             }
             catch
             {
-                // Best effort only — Dispose must never block or throw.
+                return;
+            }
+
+            Task write;
+            try
+            {
+                // Not _cts.Token: it is already cancelled. The stream close below bounds the write.
+                write = _codec.WriteFrameAsync(
+                    Http2FrameType.GoAway,
+                    Http2FrameFlags.None,
+                    0,
+                    s_disposeGoAwayPayload,
+                    CancellationToken.None);
+            }
+            catch
+            {
+                write = Task.CompletedTask;
+            }
+
+            if (write.IsCompleted)
+            {
+                AfterDisposeGoAway(write, this);
+                return;
+            }
+
+            write.ContinueWith(
+                s_afterDisposeGoAway,
+                this,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
+        private static void AfterDisposeGoAway(Task write, object state)
+        {
+            // Observed: a write ended by the stream close faults, and that is expected.
+            _ = write.Exception;
+            var connection = (Http2Connection)state;
+            connection.ReleaseEncoderIfRequestedLocked();
+            connection._writeLock.Release();
+            Interlocked.MemoryBarrier();
+            // The encoder release may have been requested while this write held the lock.
+            if (Volatile.Read(ref connection._encoderReleaseState) == 1 && connection._writeLock.Wait(0))
+            {
+                connection.ReleaseEncoderIfRequestedLocked();
+                connection._writeLock.Release();
             }
         }
     }

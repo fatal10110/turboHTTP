@@ -67,6 +67,26 @@ namespace TurboHTTP.Transport.Http2
         // ACKs our SETTINGS, then _localSettings.MaxFrameSize (Section 6.5.3: a value applies once
         // acknowledged). Written and read only by the read loop.
         private int _inboundMaxFrameSize = Http2Constants.DefaultMaxFrameSize;
+        // What senders may use of the peer's SETTINGS (RFC 9113 Section 6.5.3, #704). _remoteSettings holds
+        // the peer's latest values from the read loop; a decrease applies to senders at once, an increase
+        // only when the _writeLock holder writes the SETTINGS ACK that acknowledges it, so no frame built
+        // with a raised value precedes that ACK. Written under _streamCreateLock (the read loop applies
+        // decreases, the ACK writer increases); senders read them under _writeLock.
+        // MAX_FRAME_SIZE senders may use.
+        private int _sendMaxFrameSize = Http2Constants.DefaultMaxFrameSize;
+        // HEADER_TABLE_SIZE passed to the encoder (RFC 7541 Section 4.2).
+        private int _sendHeaderTableSize = Http2Constants.DefaultHeaderTableSize;
+        // INITIAL_WINDOW_SIZE senders may use.
+        private int _sendInitialWindowSize = Http2Constants.DefaultInitialWindowSize;
+        // Part of every stream send window not yet usable: the INITIAL_WINDOW_SIZE increase still waiting
+        // for its ACK. Stream windows follow the peer's latest value (so WINDOW_UPDATE overflow checks stay
+        // exact); senders subtract this (SendableStreamWindow). Never below _remoteSettings.InitialWindowSize
+        // minus _sendInitialWindowSize: set by the read loop before it raises the windows, kept when it lowers
+        // them, and set exactly by the ACK writer.
+        private int _initialWindowHoldback;
+        // One entry per SETTINGS frame whose ACK is queued, in queue order (guarded by _streamCreateLock):
+        // the peer's values after that frame. Bounded by MaxQueuedControlFrames.
+        private readonly Queue<PendingSettingsAck> _pendingSettingsAcks = new Queue<PendingSettingsAck>();
 
         // Flow control
         private int _connectionSendWindow = Http2Constants.DefaultInitialWindowSize;
@@ -95,6 +115,9 @@ namespace TurboHTTP.Transport.Http2
         private int _queuedControlFrameCount;
         // Payload bytes of the control frame being written; used only by the _writeLock holder.
         private readonly byte[] _controlFramePayload = new byte[8];
+        // HPACK encoder release (#692): 0 live, 1 requested by FinalizeResourceDispose, 2 released. The
+        // encoder is disposed only by a _writeLock holder, so no Encode or header write is using its buffer.
+        private int _encoderReleaseState;
 
         // Lifecycle
         private Task _readLoopTask;
@@ -269,7 +292,7 @@ namespace TurboHTTP.Transport.Http2
             _settingsAckSource.PrepareForUse();
 
             // 1. Write connection preface
-            await _codec.WritePrefaceAsync(ct);
+            await _codec.WritePrefaceAsync(ct).ConfigureAwait(false);
 
             // 2. Send initial SETTINGS frame
             byte[] settingsPayload = _localSettings.SerializeClientSettings();
@@ -280,7 +303,7 @@ namespace TurboHTTP.Transport.Http2
                 StreamId = 0,
                 Payload = settingsPayload,
                 Length = settingsPayload.Length
-            }, ct);
+            }, ct).ConfigureAwait(false);
 
             // 3. Start background read loop
             _readLoopTask = Task.Run(() => ReadLoopAsync(_cts.Token));
