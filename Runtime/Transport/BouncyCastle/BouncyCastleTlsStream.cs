@@ -31,12 +31,18 @@ namespace TurboHTTP.Transport.BouncyCastle
     /// leave in the order the engine produced them. Whoever holds it drains the engine's output
     /// queue, including records produced by the read path (alerts, key updates); see
     /// <see cref="FlushPendingOutputAsync"/>.</item>
-    /// <item>The read path has a single owner at a time (<c>_readInProgress</c>); it never takes
-    /// <c>_writeGate</c> while waiting, so a stalled write can never block a read.</item>
+    /// <item>The read path has a single owner at a time (<c>_readInProgress</c>); it never waits
+    /// for <c>_writeGate</c> or for a write, so a stalled write can never block a read (#913): it
+    /// starts the flush of the records it produced and, when that flush does not finish inline,
+    /// leaves it running as the gate holder (<c>_replyFlush</c>) and returns.</item>
     /// <item>Disposal never blocks on the inner stream (#910): close_notify is written
-    /// asynchronously by a task that holds <c>_writeGate</c>; when it does not finish inline it
-    /// owns the inner stream and disposes it (exactly once, <c>_innerDisposed</c>) when the write
-    /// ends or at <see cref="CloseNotifyDrainTimeout"/>.</item>
+    /// asynchronously by a task that holds <c>_writeGate</c> (a pending reader flush drains it
+    /// too and takes that task's place); when it does not finish inline it owns the inner stream
+    /// and disposes it (exactly once, <c>_innerDisposed</c>) when the write ends or at
+    /// <see cref="CloseNotifyDrainTimeout"/>.</item>
+    /// <item>A read pending when the stream is disposed locally fails with
+    /// <see cref="ObjectDisposedException"/> (#915): only the peer's close_notify ends the stream
+    /// with 0 (RFC 8446 section 6.1).</item>
     /// </list>
     /// </para>
     /// </remarks>
@@ -76,6 +82,11 @@ namespace TurboHTTP.Transport.BouncyCastle
 
         private int _readInProgress;
         private int _disposed;
+
+        // The flush the read path started last when it did not finish inline (#913). It holds
+        // _writeGate while it writes; Dispose hands the inner stream to it like to its own
+        // close_notify write. Written by the reader only, read by Dispose.
+        private Task _replyFlush;
 
         // The inner stream is disposed exactly once (DisposeInner), possibly after Dispose has
         // returned, by the close_notify hand-off that owns it then (#910).
@@ -202,6 +213,8 @@ namespace TurboHTTP.Transport.BouncyCastle
                         return plaintext;
 
                     int read = _inner.Read(_readBuffer, 0, _readBuffer.Length);
+                    // #915: disposal ends the inner read (often with 0); that is not the peer's end.
+                    ThrowIfDisposed();
                     try
                     {
                         ProcessCiphertext(read);
@@ -339,7 +352,10 @@ namespace TurboHTTP.Transport.BouncyCastle
         /// <summary>
         /// Queues close_notify and starts writing it when no write owns the record stream;
         /// otherwise (or when the engine refuses) returns null and the socket is closed as is.
-        /// The returned task holds <c>_writeGate</c> until the write ends.
+        /// The returned task holds <c>_writeGate</c> until the write ends. When the gate is held
+        /// by a flush the read path started (#913), that flush is returned instead: it re-checks
+        /// the queue after its write and drains close_notify too. Any other gate holder closes
+        /// the socket as is.
         /// </summary>
         private Task StartCloseNotify()
         {
@@ -350,12 +366,38 @@ namespace TurboHTTP.Transport.BouncyCastle
                     _protocol.Close();
                 }
 
-                if (!HasPendingOutput() || !_writeGate.Wait(0))
-                    return null;
             }
             catch
             {
                 // Best effort: the engine may already have failed.
+                return null;
+            }
+
+            // The gate comes first, the queue check second: a reply flush holds the gate while its
+            // records are in flight even when the queue is already empty (the peer's close_notify
+            // was answered and Close() queued nothing), and that write is handed off, not cut off.
+            if (!_writeGate.Wait(0))
+            {
+                // A reply flush holding the gate re-checks the queue after its write, so it
+                // also drains close_notify (#913). One that already released the gate is never
+                // relied on: the free gate was taken here instead.
+                Task replyFlush = Volatile.Read(ref _replyFlush);
+                return replyFlush != null && !replyFlush.IsCompleted ? replyFlush : null;
+            }
+
+            bool pending;
+            try
+            {
+                pending = HasPendingOutput();
+            }
+            catch
+            {
+                pending = false;
+            }
+
+            if (!pending)
+            {
+                _writeGate.Release();
                 return null;
             }
 
@@ -422,6 +464,8 @@ namespace TurboHTTP.Transport.BouncyCastle
 
                     int read = await _inner.ReadAsync(_readBuffer, 0, _readBuffer.Length, ct)
                         .ConfigureAwait(false);
+                    // #915: disposal ends the inner read (often with 0); that is not the peer's end.
+                    ThrowIfDisposed();
                     try
                     {
                         ProcessCiphertext(read);
@@ -433,18 +477,35 @@ namespace TurboHTTP.Transport.BouncyCastle
                         throw;
                     }
 
-                    try
+                    // #913: the reply (our close_notify, an alert, a key update) is started, not
+                    // awaited: its write is not cancelable (DrainOutputHoldingGateAsync), so
+                    // awaiting it would hold back decrypted data and ignore this read's token
+                    // while the socket is stalled.
+                    ValueTask flush = FlushPendingOutputAsync();
+                    if (flush.IsCompleted)
                     {
-                        await FlushPendingOutputAsync().ConfigureAwait(false);
+                        try
+                        {
+                            await flush.ConfigureAwait(false);
+                        }
+                        catch (Exception) when (HasDeliverableInput())
+                        {
+                            // #912: the records just processed left decrypted bytes or the peer's
+                            // close_notify (RFC 8446 section 6.1: a clean end of data), and the reply
+                            // this read sent on their behalf failed. That reply is best effort: the
+                            // loop delivers the data or end of stream, and the next write reports
+                            // the dead socket (_outputFailed). With nothing to deliver the failure
+                            // propagates as before.
+                        }
                     }
-                    catch (Exception) when (HasDeliverableInput())
+                    else
                     {
-                        // #912: the records just processed left decrypted bytes or the peer's
-                        // close_notify (RFC 8446 section 6.1: a clean end of data), and the reply
-                        // this read sent on their behalf (our own close_notify, an alert) failed.
-                        // That reply is best effort: the loop delivers the data or end of stream,
-                        // and the next write reports the dead socket (_outputFailed). With
-                        // nothing to deliver the failure propagates as before.
+                        // The flush holds _writeGate until its write ends, like a writer: later
+                        // records queue behind it under the backlog bound below, a failure sets
+                        // _outputFailed for the next write, and Dispose hands it the inner stream.
+                        Task pending = flush.AsTask();
+                        AbandonableTask.Observe(pending);
+                        Volatile.Write(ref _replyFlush, pending);
                     }
 
                     EnforceOutputBacklogLimit();
@@ -537,6 +598,9 @@ namespace TurboHTTP.Transport.BouncyCastle
                     if (_protocol.IsFailed)
                         throw new IOException("The TLS connection has failed.");
 
+                    // #915: Dispose closes the engine (StartCloseNotify) after setting _disposed;
+                    // a closed engine on a live stream can only be the peer's close_notify.
+                    ThrowIfDisposed();
                     read = 0;
                     return true;
                 }
