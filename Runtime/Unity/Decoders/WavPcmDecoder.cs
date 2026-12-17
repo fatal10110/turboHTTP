@@ -32,18 +32,29 @@ namespace TurboHTTP.Unity.Decoders
             return Task.CompletedTask;
         }
 
+        /// <summary>
+        /// Decodes the payload synchronously and reports the outcome through the returned task:
+        /// cancellation as a canceled task (never wrapped, so callers do not treat it as a decode
+        /// failure), a malformed payload as a faulted task. Never throws synchronously (#962).
+        /// </summary>
         public Task<DecodedAudio> DecodeAsync(ReadOnlyMemory<byte> encodedBytes, CancellationToken cancellationToken)
         {
-            cancellationToken.ThrowIfCancellationRequested();
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 return Task.FromResult(ParseWav(encodedBytes.Span, cancellationToken));
+            }
+            catch (OperationCanceledException ex)
+            {
+                return cancellationToken.IsCancellationRequested
+                    ? Task.FromCanceled<DecodedAudio>(cancellationToken)
+                    : Task.FromException<DecodedAudio>(ex);
             }
             catch (Exception ex)
             {
-                throw new InvalidOperationException(
+                return Task.FromException<DecodedAudio>(new InvalidOperationException(
                     "WAV decode failed at parse stage.",
-                    ex);
+                    ex));
             }
         }
 

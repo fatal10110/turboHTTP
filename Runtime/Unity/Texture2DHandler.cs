@@ -154,11 +154,26 @@ namespace TurboHTTP.Unity
         /// <summary>
         /// Downloads an image and decodes it into Texture2D.
         /// </summary>
-        public static async Task<Texture2D> GetTextureAsync(
+        public static Task<Texture2D> GetTextureAsync(
             this UHttpClient client,
             string url,
             TextureOptions options = null,
             CancellationToken cancellationToken = default)
+        {
+            return DownloadAndDecodeAsync(client, url, options, spriteCreation: null, cancellationToken);
+        }
+
+        /// <summary>
+        /// Downloads and decodes an image through the decode scheduler. With
+        /// <paramref name="spriteCreation"/>, the sprite is created inside the same scheduler slot,
+        /// after the texture, and stored in <see cref="SpriteCreation.Sprite"/> (#1422).
+        /// </summary>
+        private static async Task<Texture2D> DownloadAndDecodeAsync(
+            UHttpClient client,
+            string url,
+            TextureOptions options,
+            SpriteCreation spriteCreation,
+            CancellationToken cancellationToken)
         {
             if (client == null) throw new ArgumentNullException(nameof(client));
             if (string.IsNullOrWhiteSpace(url))
@@ -189,7 +204,9 @@ namespace TurboHTTP.Unity
 
             var scheduled = await TextureDecodeScheduler.Shared
                 .ScheduleAsync(
-                    token => DecodeScheduledAsync(response, decodeInput, token),
+                    token => spriteCreation == null
+                        ? DecodeScheduledAsync(response, decodeInput, token)
+                        : DecodeScheduledWithSpriteAsync(response, decodeInput, spriteCreation, token),
                     cancellationToken)
                 .ConfigureAwait(false);
 
@@ -228,6 +245,12 @@ namespace TurboHTTP.Unity
         /// <summary>
         /// Downloads an image and creates a sprite.
         /// </summary>
+        /// <remarks>
+        /// The sprite is created on the main thread inside the texture's decode scheduler slot, on the
+        /// dispatcher's control lane: a full user lane does not fail a download that already decoded,
+        /// and queued sprite creations stay within
+        /// <see cref="TextureDecodeSchedulerOptions.MaxConcurrentDecodes"/> (#1422).
+        /// </remarks>
         public static async Task<Sprite> GetSpriteAsync(
             this UHttpClient client,
             string url,
@@ -239,20 +262,19 @@ namespace TurboHTTP.Unity
             // Before the download: GetTextureAsync validates the options the same way (#993).
             ValidatePixelsPerUnit(pixelsPerUnit);
 
-            var texture = await client
-                .GetTextureAsync(url, options, cancellationToken)
+            var spriteCreation = new SpriteCreation(t => CreateSprite(t, pivot, pixelsPerUnit));
+            await DownloadAndDecodeAsync(client, url, options, spriteCreation, cancellationToken)
                 .ConfigureAwait(false);
 
-            return await CreateSpriteOwningTextureAsync(
-                texture,
-                t => CreateSprite(t, pivot, pixelsPerUnit),
-                cancellationToken).ConfigureAwait(false);
+            // Written by the scheduled decode before it completed the awaited task.
+            return spriteCreation.Sprite;
         }
 
         /// <summary>
         /// Creates a sprite over <paramref name="texture"/> on the main thread. The texture belongs to
         /// the sprite on success; on failure or cancellation nobody receives either object, so both
-        /// are destroyed (#94).
+        /// are destroyed (#94). Queued work goes on the control lane, so the caller must bound how
+        /// many are in flight: <see cref="GetSpriteAsync"/> calls it inside its decode scheduler slot (#1422).
         /// </summary>
         internal static async Task<Sprite> CreateSpriteOwningTextureAsync(
             Texture2D texture,
@@ -261,7 +283,7 @@ namespace TurboHTTP.Unity
         {
             try
             {
-                return await MainThreadDispatcher.ExecuteAsync(
+                return await MainThreadDispatcher.ExecuteFinalizationAsync(
                     () => createSprite(texture),
                     UnityObjects.Destroy,
                     cancellationToken).ConfigureAwait(false);
@@ -271,6 +293,28 @@ namespace TurboHTTP.Unity
                 await DestroyOnMainThreadAsync(texture).ConfigureAwait(false);
                 throw;
             }
+        }
+
+        /// <summary>
+        /// The scheduled work of <see cref="GetSpriteAsync"/>: decodes the texture, then creates the
+        /// sprite before the scheduler slot is released. On failure or cancellation of the sprite
+        /// creation, <see cref="CreateSpriteOwningTextureAsync"/> destroys the texture and rethrows.
+        /// </summary>
+        private static async Task<Texture2D> DecodeScheduledWithSpriteAsync(
+            UHttpResponse response,
+            DecodeInput decodeInput,
+            SpriteCreation spriteCreation,
+            CancellationToken cancellationToken)
+        {
+            var texture = await DecodeScheduledAsync(response, decodeInput, cancellationToken)
+                .ConfigureAwait(false);
+
+            spriteCreation.Sprite = await CreateSpriteOwningTextureAsync(
+                texture,
+                spriteCreation.Create,
+                cancellationToken).ConfigureAwait(false);
+
+            return texture;
         }
 
         private static Task<Texture2D> DecodeScheduledAsync(
@@ -430,7 +474,10 @@ namespace TurboHTTP.Unity
 
             try
             {
-                texture.LoadRawTextureData(decoded.Rgba32);
+                // Level 0 only: the decoder returns the base image, and Apply generates the other
+                // levels. LoadRawTextureData expects the whole mip chain, so with MipMaps it threw
+                // and every managed decode fell back to LoadImage (#996).
+                texture.SetPixelData(decoded.Rgba32, 0);
                 texture.Apply(
                     updateMipmaps: options.MipMaps,
                     makeNoLongerReadable: !options.Readable);
@@ -835,6 +882,23 @@ namespace TurboHTTP.Unity
                 // Dispatcher shutting down: the object goes with the player; keep the original error.
                 Debug.LogWarning("[TurboHTTP] Could not destroy an abandoned texture: " + ex.Message);
             }
+        }
+
+        /// <summary>
+        /// Sprite factory of one <see cref="GetSpriteAsync"/> call and the sprite it created. The
+        /// scheduled decode writes <see cref="Sprite"/> before it completes the scheduler task, and the
+        /// caller reads it after awaiting that task.
+        /// </summary>
+        private sealed class SpriteCreation
+        {
+            public SpriteCreation(Func<Texture2D, Sprite> create)
+            {
+                Create = create;
+            }
+
+            public Func<Texture2D, Sprite> Create { get; }
+
+            public Sprite Sprite { get; set; }
         }
 
         internal sealed class DecodeInput
