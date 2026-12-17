@@ -144,10 +144,16 @@ namespace TurboHTTP.Tests.WebSocket
                 var closed = new TaskCompletionSource<WebSocketCloseCode>(TaskCreationOptions.RunContinuationsAsynchronously);
                 client.OnClosed += (code, _) => closed.TrySetResult(code);
 
-                // A 60-day backoff exceeds Task.Delay's limit (int.MaxValue ms on Mono, uint.MaxValue - 1 ms on
-                // .NET 6+): the delay throws ArgumentOutOfRangeException inside the loop, an unexpected fault the
-                // loop does not handle itself.
-                var options = CreateOptions(maxRetries: 1, delay: TimeSpan.FromDays(60));
+                // The close-code predicate throws inside the loop's ShouldReconnect check: an unexpected fault the
+                // loop does not handle itself. (A delay above Task.Delay's limit no longer reaches the loop: the
+                // policy rejects it, #1142.)
+                var options = new WebSocketConnectionOptions().WithReconnection(new WebSocketReconnectPolicy(
+                    maxRetries: 1,
+                    initialDelay: TimeSpan.FromMilliseconds(1),
+                    maxDelay: TimeSpan.FromMilliseconds(1),
+                    backoffMultiplier: 1.0,
+                    jitterFactor: 0.0,
+                    reconnectOnCloseCode: _ => throw new InvalidOperationException("Injected reconnect-loop fault.")));
                 await client.ConnectAsync(TestUri, options, CancellationToken.None).ConfigureAwait(false);
 
                 var receive = client.ReceiveAsync(CancellationToken.None).AsTask();

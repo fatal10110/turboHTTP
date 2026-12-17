@@ -381,20 +381,41 @@ namespace TurboHTTP.WebSocket.Transport
             }
         }
 
-        private static async Task<IPAddress[]> ResolveDnsAsync(
+        /// <summary>
+        /// Resolves <paramref name="host"/> within <paramref name="timeoutMs"/>. The timeout runs on a token linked to
+        /// <paramref name="ct"/> that is cancelled as soon as the race ends, so a lookup that wins leaves no timer
+        /// behind (#1092). Test seam: <paramref name="delay"/> replaces <see cref="Task.Delay(int, CancellationToken)"/>
+        /// (null keeps it).
+        /// </summary>
+        internal static async Task<IPAddress[]> ResolveDnsAsync(
             string host,
             int timeoutMs,
             Func<string, Task<IPAddress[]>> resolver,
-            CancellationToken ct)
+            CancellationToken ct,
+            Func<int, CancellationToken, Task> delay = null)
         {
             // Localhost names are loopback without asking the resolver (RFC 6761 section 6.3, #322).
             if (LocalhostNames.IsLocalhostName(host))
                 return LocalhostNames.GetLoopbackAddresses();
 
             var dnsTask = resolver != null ? resolver(host) : Dns.GetHostAddressesAsync(host);
-            var timeoutTask = Task.Delay(timeoutMs, ct);
 
-            var completed = await Task.WhenAny(dnsTask, timeoutTask).ConfigureAwait(false);
+            Task completed;
+            Task timeoutTask;
+            using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                timeoutTask = delay != null ? delay(timeoutMs, timeoutCts.Token) : Task.Delay(timeoutMs, timeoutCts.Token);
+                try
+                {
+                    completed = await Task.WhenAny(dnsTask, timeoutTask).ConfigureAwait(false);
+                }
+                finally
+                {
+                    // Cancelling, not only disposing, stops the delay's timer.
+                    timeoutCts.Cancel();
+                }
+            }
+
             if (completed == timeoutTask)
             {
                 _ = dnsTask.ContinueWith(
