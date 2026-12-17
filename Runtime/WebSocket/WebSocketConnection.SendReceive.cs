@@ -378,13 +378,14 @@ namespace TurboHTTP.WebSocket
                         var enqueuedHook = MessageEnqueuedTestHook;
                         if (enqueuedHook != null)
                             await enqueuedHook().ConfigureAwait(false);
-
-                        TryPublishMetricsUpdate();
                     }
                     finally
                     {
                         assembledMessage.Dispose();
                     }
+
+                    // #1118: after the message's try block; WebSocketCallbacks isolates a throwing handler.
+                    TryPublishMetricsUpdate();
                 }
 
                 if (eofWithoutCloseFrame)
@@ -488,23 +489,30 @@ namespace TurboHTTP.WebSocket
                 {
                     long pongTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
                     Interlocked.Exchange(ref _lastPongTimestamp, pongTimestamp);
-                    if (frame.Payload.Length == 8)
+                    // RFC 6455 section 5.5.3: a Pong echoes its Ping's payload, here the 8-byte keep-alive counter.
+                    bool hasPongCounter = frame.Payload.Length == 8;
+                    long pongCounter = 0;
+                    if (hasPongCounter)
                     {
-                        ulong pongCounter = BinaryPrimitives.ReadUInt64BigEndian(frame.Payload.Span);
-                        Interlocked.Exchange(ref _lastPongCounter, unchecked((long)pongCounter));
+                        pongCounter = unchecked((long)BinaryPrimitives.ReadUInt64BigEndian(frame.Payload.Span));
+                        Interlocked.Exchange(ref _lastPongCounter, pongCounter);
                     }
 
                     Interlocked.Exchange(ref _pongWaiter, null)?.TrySetResult(pongTimestamp);
                     _metrics?.RecordPongReceived();
 
                     // #1126: read once; FinalizeClose (an Abort on another thread) clears the field.
-                    long lastPingTimestamp = Volatile.Read(ref _lastPingTimestamp);
+                    // #1130: an RTT sample only for the Pong that echoes the last Ping's counter, against that Ping's
+                    // timestamp; an unsolicited Pong or a stale echo is no measurement.
+                    var lastPing = Volatile.Read(ref _lastPing);
                     var healthMonitor = Volatile.Read(ref _healthMonitor);
                     if (healthMonitor != null &&
-                        lastPingTimestamp > 0 &&
-                        pongTimestamp >= lastPingTimestamp)
+                        hasPongCounter &&
+                        lastPing != null &&
+                        lastPing.Counter == pongCounter &&
+                        pongTimestamp >= lastPing.Timestamp)
                     {
-                        var rtt = ElapsedBetweenStopwatch(lastPingTimestamp, pongTimestamp);
+                        var rtt = ElapsedBetweenStopwatch(lastPing.Timestamp, pongTimestamp);
                         healthMonitor.RecordRttSample(rtt, Metrics);
                     }
 
@@ -783,6 +791,10 @@ namespace TurboHTTP.WebSocket
 
                 _messageLock.Release();
             }
+
+            // #1118: raised after the message lock is released and outside the send's failure handling, so a slow
+            // handler holds no other sender and a handler cannot turn a sent message into a failed send.
+            TryPublishMetricsUpdate();
         }
 
         /// <summary>
@@ -1180,7 +1192,12 @@ namespace TurboHTTP.WebSocket
                     long pingCounter = Interlocked.Increment(ref _pingCounter);
                     long pingTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
 
-                    bool pingWritten;
+                    // #1130: published before the write, so a Pong that arrives while the write (or anything
+                    // after it) is still running is matched to this Ping.
+                    var ping = new KeepAlivePing(pingCounter, pingTimestamp);
+                    Volatile.Write(ref _lastPing, ping);
+
+                    bool pingWritten = false;
                     byte[] pingPayload = ByteArrayPool.Rent(8);
                     try
                     {
@@ -1199,7 +1216,6 @@ namespace TurboHTTP.WebSocket
                             {
                                 _metrics?.RecordFrameSent(CalculateFrameWireLength(8, masked: true));
                                 _metrics?.RecordPingSent();
-                                TryPublishMetricsUpdate();
                             }
                         }
                         catch (Exception ex) when (
@@ -1214,12 +1230,17 @@ namespace TurboHTTP.WebSocket
                     {
                         // WriteKeepAlivePingAsync returns only once the write ended, so the payload is free.
                         ByteArrayPool.Return(pingPayload);
+
+                        // A Ping that was never written gets no Pong: withdraw it unless a newer one replaced it.
+                        if (!pingWritten)
+                            Interlocked.CompareExchange(ref _lastPing, null, ping);
                     }
 
                     if (!pingWritten)
                         break;
 
-                    Interlocked.Exchange(ref _lastPingTimestamp, pingTimestamp);
+                    // #1118: diagnostics are raised after the write's try blocks, never inside them.
+                    TryPublishMetricsUpdate();
 
                     bool gotPong = await WaitForPeerLivenessAsync(pingTimestamp, ct).ConfigureAwait(false);
                     if (!gotPong)

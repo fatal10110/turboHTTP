@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.WebSocket
@@ -57,26 +58,29 @@ namespace TurboHTTP.WebSocket
         {
             get
             {
-                var buffer = _buffer;
-                if (buffer == null || _length == 0)
+                var buffer = Volatile.Read(ref _buffer);
+                int length = Volatile.Read(ref _length);
+                if (buffer == null || length == 0)
                     return ReadOnlyMemory<byte>.Empty;
 
-                return new ReadOnlyMemory<byte>(buffer, 0, _length);
+                return new ReadOnlyMemory<byte>(buffer, 0, length);
             }
         }
 
         /// <summary>Payload length in bytes.</summary>
-        public int Length => _length;
+        public int Length => Volatile.Read(ref _length);
 
-        /// <summary>Returns a pooled payload buffer; the payload is empty afterwards. Safe to call more than once.</summary>
+        /// <summary>
+        /// Returns a pooled payload buffer; the payload is empty afterwards. Safe to call more than once and from
+        /// several threads at once: exactly one call claims the buffer and returns it to the pool (#1155).
+        /// </summary>
         public void Dispose()
         {
-            var buffer = _buffer;
+            var buffer = Interlocked.Exchange(ref _buffer, null);
             if (buffer == null)
                 return;
 
-            _buffer = null;
-            _length = 0;
+            Volatile.Write(ref _length, 0);
 
             if (_returnToPool)
                 ByteArrayPool.Return(buffer);

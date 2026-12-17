@@ -83,7 +83,9 @@ namespace TurboHTTP.WebSocket
             if (serializer == null)
                 throw new ArgumentNullException(nameof(serializer));
 
-            await foreach (var raw in client.ReceiveAllAsync(ct).WithCancellation(ct))
+            // The token goes in once (the [EnumeratorCancellation] ct already carries WithCancellation's token), and no
+            // continuation is posted to the caller's SynchronizationContext (#1115).
+            await foreach (var raw in client.ReceiveAllAsync(ct).ConfigureAwait(false))
             {
                 using (raw)
                 {
