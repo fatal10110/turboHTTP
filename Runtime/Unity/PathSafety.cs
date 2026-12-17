@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -30,9 +31,31 @@ namespace TurboHTTP.Unity
         public Func<ReadOnlyMemory<byte>, bool> IntegrityValidator { get; set; }
 
         /// <summary>
-        /// When true, fail instead of falling back to safe-copy replacement.
+        /// When true, fail instead of falling back to the non-atomic replacement when the platform's
+        /// atomic replace fails. The fallback never deletes the existing destination: it renames it to
+        /// a <c>&lt;name&gt;.bak-&lt;id&gt;</c> sibling, moves the new file into place and restores the
+        /// previous file if that move fails, so the previous content survives every failure (under the
+        /// backup name if the process dies between the two renames).
         /// </summary>
         public bool RequireAtomicReplace { get; set; }
+    }
+
+    /// <summary>
+    /// File operations used to promote a staged file; tests substitute failures (#992).
+    /// </summary>
+    internal class AtomicFileOps
+    {
+        internal static readonly AtomicFileOps Default = new AtomicFileOps();
+
+        internal virtual void Replace(string sourcePath, string destinationPath)
+        {
+            File.Replace(sourcePath, destinationPath, null);
+        }
+
+        internal virtual void Move(string sourcePath, string destinationPath)
+        {
+            File.Move(sourcePath, destinationPath);
+        }
     }
 
     /// <summary>
@@ -40,6 +63,16 @@ namespace TurboHTTP.Unity
     /// </summary>
     public static class PathSafety
     {
+        private const string TempMarker = ".tmp-";
+        private const string BackupMarker = ".bak-";
+        private const int GeneratedIdLength = 32;
+
+        // Temp and backup siblings staged by writes running in this process (full paths); the stale
+        // sibling sweep skips them. Guarded by InFlightGate.
+        private static readonly object InFlightGate = new object();
+        private static readonly HashSet<string> InFlightSiblings =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         /// <summary>
         /// Validates a Unity-relative output path before any root-path lookup occurs.
         /// </summary>
@@ -150,10 +183,28 @@ namespace TurboHTTP.Unity
         /// naming an existing directory throws <see cref="ArgumentException"/> before anything is
         /// written, since the temp sibling would otherwise be staged in that directory's parent.
         /// </summary>
-        public static async Task WriteAtomicAsync(
+        /// <remarks>
+        /// <see cref="UnityAtomicWriteOptions.ExpectedSha256Hex"/> and
+        /// <see cref="UnityAtomicWriteOptions.IntegrityValidator"/> run before anything is written, so a
+        /// rejected payload never reaches the disk. Stale <c>&lt;name&gt;.tmp-&lt;id&gt;</c> siblings
+        /// left by an earlier write that did not finish (a killed process) are removed first. The
+        /// replace is atomic where the platform's <see cref="File.Replace(string, string, string)"/>
+        /// succeeds; otherwise see <see cref="UnityAtomicWriteOptions.RequireAtomicReplace"/>.
+        /// </remarks>
+        public static Task WriteAtomicAsync(
             string finalPath,
             ReadOnlyMemory<byte> payload,
             UnityAtomicWriteOptions options,
+            CancellationToken cancellationToken)
+        {
+            return WriteAtomicAsync(finalPath, payload, options, AtomicFileOps.Default, cancellationToken);
+        }
+
+        internal static async Task WriteAtomicAsync(
+            string finalPath,
+            ReadOnlyMemory<byte> payload,
+            UnityAtomicWriteOptions options,
+            AtomicFileOps fileOps,
             CancellationToken cancellationToken)
         {
             if (string.IsNullOrWhiteSpace(finalPath))
@@ -161,16 +212,22 @@ namespace TurboHTTP.Unity
             EnsureFileTarget(finalPath);
 
             options ??= new UnityAtomicWriteOptions();
+            fileOps ??= AtomicFileOps.Default;
+
+            // Verify before the first byte is written (#992): rejected bytes never land on disk.
+            ValidateIntegrity(payload, options);
+
             EnsureDirectoryForFile(finalPath);
+            SweepStaleSiblings(finalPath, TempMarker);
 
             var tempPath = CreateTempSiblingPath(finalPath);
+            RegisterInFlight(tempPath);
             var promoted = false;
 
             try
             {
                 await WriteBytesAsync(tempPath, payload, cancellationToken).ConfigureAwait(false);
-                ValidateIntegrity(payload, options);
-                PromoteTempFile(tempPath, finalPath, options.RequireAtomicReplace);
+                PromoteTempFile(tempPath, finalPath, options.RequireAtomicReplace, fileOps);
                 promoted = true;
             }
             finally
@@ -179,7 +236,11 @@ namespace TurboHTTP.Unity
                 {
                     TryDeleteFile(tempPath);
                 }
+
+                UnregisterInFlight(tempPath);
             }
+
+            SweepStaleSiblings(finalPath, BackupMarker);
         }
 
         /// <summary>
@@ -199,13 +260,15 @@ namespace TurboHTTP.Unity
             Stream source,
             UnityAtomicWriteOptions options,
             long maxValidatorPayloadBytes,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            AtomicFileOps fileOps = null)
         {
             if (string.IsNullOrWhiteSpace(finalPath))
                 throw new ArgumentException("Path cannot be null or empty.", nameof(finalPath));
             if (source == null) throw new ArgumentNullException(nameof(source));
 
             options ??= new UnityAtomicWriteOptions();
+            fileOps ??= AtomicFileOps.Default;
 
             // Assert containment before any directory is created or byte is written (#991): the
             // destination and the temp sibling (and so the safe-copy staging sibling, which shares
@@ -214,6 +277,8 @@ namespace TurboHTTP.Unity
             var tempPath = CreateTempSiblingPath(finalPath);
             EnsureStagingWithinRoot(rootPath, finalPath, tempPath);
             EnsureDirectoryForFile(finalPath);
+            SweepStaleSiblings(finalPath, TempMarker);
+            RegisterInFlight(tempPath);
             var promoted = false;
             var expectedSha256 = options.ExpectedSha256Hex;
             var verifySha256 = !string.IsNullOrWhiteSpace(expectedSha256);
@@ -257,7 +322,7 @@ namespace TurboHTTP.Unity
                 }
 
                 cancellationToken.ThrowIfCancellationRequested();
-                PromoteTempFile(tempPath, finalPath, options.RequireAtomicReplace);
+                PromoteTempFile(tempPath, finalPath, options.RequireAtomicReplace, fileOps);
                 promoted = true;
             }
             finally
@@ -266,7 +331,11 @@ namespace TurboHTTP.Unity
                 {
                     TryDeleteFile(tempPath);
                 }
+
+                UnregisterInFlight(tempPath);
             }
+
+            SweepStaleSiblings(finalPath, BackupMarker);
         }
 
         /// <summary>
@@ -413,64 +482,176 @@ namespace TurboHTTP.Unity
         private static void PromoteTempFile(
             string tempPath,
             string finalPath,
-            bool requireAtomicReplace)
+            bool requireAtomicReplace,
+            AtomicFileOps fileOps)
         {
             try
             {
                 if (!File.Exists(finalPath))
                 {
-                    File.Move(tempPath, finalPath);
+                    fileOps.Move(tempPath, finalPath);
                     return;
                 }
 
-                File.Replace(tempPath, finalPath, null);
+                fileOps.Replace(tempPath, finalPath);
             }
             catch (Exception ex) when (!requireAtomicReplace)
             {
-                SafeCopyPromote(tempPath, finalPath, ex);
+                BackupPromote(tempPath, finalPath, ex, fileOps);
             }
         }
 
-        private static void SafeCopyPromote(string tempPath, string finalPath, Exception rootCause)
+        // Non-atomic fallback (#992): the destination is renamed aside, never deleted, until the new
+        // file is in place, and a failed move renames it back. A process killed between the two
+        // renames leaves the previous file whole under <name>.bak-<id>; only a later successful write
+        // of the same destination removes that backup.
+        private static void BackupPromote(
+            string tempPath,
+            string finalPath,
+            Exception rootCause,
+            AtomicFileOps fileOps)
         {
-            var stagedPath = CreateTempSiblingPath(finalPath);
+            string backupPath = null;
             try
             {
-                using (var source = new FileStream(tempPath, FileMode.Open, FileAccess.Read, FileShare.Read))
-                using (var destination = new FileStream(stagedPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                {
-                    source.CopyTo(destination);
-                    destination.Flush();
-                }
-
                 if (File.Exists(finalPath))
                 {
-                    File.Delete(finalPath);
+                    backupPath = CreateSiblingPath(finalPath, BackupMarker);
+                    RegisterInFlight(backupPath);
+                    fileOps.Move(finalPath, backupPath);
                 }
 
-                File.Move(stagedPath, finalPath);
-                File.Delete(tempPath);
+                try
+                {
+                    fileOps.Move(tempPath, finalPath);
+                }
+                catch
+                {
+                    if (backupPath != null)
+                        TryRestoreBackup(backupPath, finalPath, fileOps);
+                    throw;
+                }
 
-                Debug.LogWarning(
-                    "[TurboHTTP] Atomic replace fallback path used for '" +
-                    finalPath +
-                    "'. Cause: " +
-                    rootCause.Message);
+                if (backupPath != null)
+                    TryDeleteFile(backupPath);
+            }
+            finally
+            {
+                if (backupPath != null)
+                    UnregisterInFlight(backupPath);
+            }
+
+            Debug.LogWarning(
+                "[TurboHTTP] Atomic replace fallback path used for '" +
+                finalPath +
+                "'. Cause: " +
+                rootCause.Message);
+        }
+
+        private static void TryRestoreBackup(string backupPath, string finalPath, AtomicFileOps fileOps)
+        {
+            try
+            {
+                fileOps.Move(backupPath, finalPath);
             }
             catch
             {
-                TryDeleteFile(stagedPath);
-                TryDeleteFile(tempPath);
-                throw;
+                // The previous file stays whole under the backup name; the caller sees the move failure.
             }
         }
 
         private static string CreateTempSiblingPath(string path)
         {
+            return CreateSiblingPath(path, TempMarker);
+        }
+
+        private static string CreateSiblingPath(string path, string marker)
+        {
             var directory = Path.GetDirectoryName(path);
             var fileName = Path.GetFileName(path);
-            var tempName = fileName + ".tmp-" + Guid.NewGuid().ToString("N");
-            return Path.Combine(directory ?? string.Empty, tempName);
+            var siblingName = fileName + marker + Guid.NewGuid().ToString("N");
+            return Path.Combine(directory ?? string.Empty, siblingName);
+        }
+
+        // Removes <name><marker><32 hex> siblings of finalPath that an earlier write left behind when
+        // its process died before cleanup ran (#992). Siblings of a write still running in this process
+        // are kept. Best effort: a sibling that cannot be listed or deleted is retried on the next write.
+        private static void SweepStaleSiblings(string finalPath, string marker)
+        {
+            var fullPath = Path.GetFullPath(finalPath);
+            var directory = Path.GetDirectoryName(fullPath);
+            if (string.IsNullOrEmpty(directory))
+                return;
+
+            var prefix = Path.GetFileName(fullPath) + marker;
+            string[] candidates;
+            try
+            {
+                if (!Directory.Exists(directory))
+                    return;
+
+                candidates = Directory.GetFiles(directory, prefix + "*", SearchOption.TopDirectoryOnly);
+            }
+            catch
+            {
+                return;
+            }
+
+            for (var i = 0; i < candidates.Length; i++)
+            {
+                var candidate = Path.GetFullPath(candidates[i]);
+                if (!IsGeneratedSiblingName(Path.GetFileName(candidate), prefix) || IsInFlight(candidate))
+                    continue;
+
+                TryDeleteFile(candidate);
+            }
+        }
+
+        // The listing pattern can over-match (a file name may hold wildcard characters), so only
+        // names this class generates qualify: the exact prefix followed by a 32-digit lowercase hex id.
+        private static bool IsGeneratedSiblingName(string name, string prefix)
+        {
+            if (name == null ||
+                name.Length != prefix.Length + GeneratedIdLength ||
+                !name.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            for (var i = prefix.Length; i < name.Length; i++)
+            {
+                var c = name[i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+                    return false;
+            }
+
+            return true;
+        }
+
+        private static void RegisterInFlight(string path)
+        {
+            var key = Path.GetFullPath(path);
+            lock (InFlightGate)
+            {
+                InFlightSiblings.Add(key);
+            }
+        }
+
+        private static void UnregisterInFlight(string path)
+        {
+            var key = Path.GetFullPath(path);
+            lock (InFlightGate)
+            {
+                InFlightSiblings.Remove(key);
+            }
+        }
+
+        private static bool IsInFlight(string fullPath)
+        {
+            lock (InFlightGate)
+            {
+                return InFlightSiblings.Contains(fullPath);
+            }
         }
 
         private static void EnsureStagingWithinRoot(string rootPath, string finalPath, string tempPath)
