@@ -40,6 +40,10 @@ namespace TurboHTTP.Middleware
         private readonly CancellationToken _cancellationToken;
         private readonly TimeSpan _responseDiscardTimeout;
         private readonly TimeSpan _totalTimeoutBudget;
+
+        // The chain's site for cookies (RFC 6265bis section 5.2): the first request's URI. Every hop's
+        // RequestMetadataKeys.IsCrossSiteRequest is a site comparison against it (#801).
+        private readonly Uri _siteForCookies;
         private readonly HashSet<string> _visitedTargets = new HashSet<string>(StringComparer.Ordinal);
         private readonly List<string> _redirectChain = new List<string>();
         private readonly TaskCompletionSource<object> _completion =
@@ -74,7 +78,9 @@ namespace TurboHTTP.Middleware
                 throw new ArgumentOutOfRangeException(nameof(responseDiscardTimeout));
 
             _responseDiscardTimeout = responseDiscardTimeout;
+            // Timeout.InfiniteTimeSpan means no total budget (ApplyTotalRedirectTimeoutBudget, #1420).
             _totalTimeoutBudget = initialRequest.Timeout;
+            _siteForCookies = initialRequest.Uri;
             // Hops recorded in context state and timeline events never carry user-info or query values (#795).
             _redirectChain.Add(UrlRedaction.RedactUrl(initialRequest.Uri.AbsoluteUri));
 
@@ -217,7 +223,8 @@ namespace TurboHTTP.Middleware
                         targetUri,
                         (HttpStatusCode)statusCode,
                         crossOrigin,
-                        _options.CrossOriginStrippedHeaders);
+                        _options.CrossOriginStrippedHeaders,
+                        _siteForCookies);
 
                     if (_options.EnforceRedirectTotalTimeout)
                         newRequest = RedirectInterceptor.ApplyTotalRedirectTimeoutBudget(newRequest, context, _totalTimeoutBudget);

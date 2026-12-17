@@ -85,29 +85,17 @@ namespace TurboHTTP.Middleware
                 {
                     requestForNext = request.CopyWithSharedContent();
                     requestForNext.WithHeader("Accept-Encoding", "gzip, deflate");
-                    context.UpdateRequest(requestForNext);
                 }
 
-                try
-                {
-                    await next(
-                        requestForNext,
-                        new DecompressionHandler(handler, _maxDecompressedBodySizeBytes, cancellationToken),
-                        context,
-                        cancellationToken).ConfigureAwait(false);
-                }
-                catch (Exception)
-                {
-                    if (!ReferenceEquals(requestForNext, request))
-                        requestForNext.Dispose();
-
-                    throw;
-                }
-                finally
-                {
-                    if (!ReferenceEquals(requestForNext, request))
-                        context.UpdateRequest(request);
-                }
+                // Copy on the context while it is dispatched, caller's request restored after, copy
+                // disposed when next() fails (#758).
+                await RequestRewriteDispatch.DispatchAsync(
+                    next,
+                    request,
+                    requestForNext,
+                    new DecompressionHandler(handler, _maxDecompressedBodySizeBytes, cancellationToken),
+                    context,
+                    cancellationToken).ConfigureAwait(false);
             }
         }
     }

@@ -39,7 +39,15 @@ namespace TurboHTTP.Auth
     /// <c>RedirectInterceptor</c> and a redirect hop targets a different origin, no
     /// <c>Authorization</c> header is attached to that hop (RFC 9110 section 15.4), even when the
     /// other origin is allowed, so the interceptor order does not decide whether a token leaks.
-    /// Redirects back to the original origin carry the credential again.
+    /// </para>
+    /// <para>
+    /// Return hops (A to B to A) depend on the order (#738). Inside a <c>RedirectInterceptor</c> (the
+    /// canonical order: redirect outer, auth inner) the interceptor sees every hop and attaches the
+    /// credential again to a hop back to the original origin. Outside it, the interceptor sees only
+    /// the first request: the redirect interceptor removes <c>Authorization</c> on the hop to the
+    /// other origin and does not restore it, so a later hop back to the original origin carries no
+    /// credential. Neither order sends it to the other origin. Place the interceptor inside the
+    /// redirect interceptor when such chains must stay authenticated.
     /// </para>
     /// <para>
     /// Token provider waits (<see cref="IAuthTokenProvider.GetTokenAsync"/> and, for
@@ -196,7 +204,6 @@ namespace TurboHTTP.Auth
                 var replacement = await GetProviderTokenAsync(request, token, cancellationToken)
                     .ConfigureAwait(false);
                 detector.BeginFinalAttempt();
-                context.UpdateRequest(request);
                 await DispatchWithTokenAsync(next, request, replacement, detector, context, cancellationToken)
                     .ConfigureAwait(false);
             };
@@ -217,28 +224,23 @@ namespace TurboHTTP.Auth
                 if (token.Contains('\r') || token.Contains('\n'))
                     throw new ArgumentException("Auth token must not contain CR or LF characters");
 
+                var authorization = BuildAuthorizationValue(token);
                 requestForNext = request.CopyWithSharedContent();
-                requestForNext.WithHeader("Authorization", BuildAuthorizationValue(token));
-                context.UpdateRequest(requestForNext);
-            }
-
-            Task dispatchTask;
-            try
-            {
-                dispatchTask = next(requestForNext, handler, context, cancellationToken);
-            }
-            catch (Exception)
-            {
-                if (!ReferenceEquals(requestForNext, request))
+                try
                 {
-                    context.UpdateRequest(request);
-                    requestForNext.Dispose();
+                    requestForNext.WithHeader("Authorization", authorization);
                 }
-
-                throw;
+                catch
+                {
+                    requestForNext.Dispose();
+                    throw;
+                }
             }
 
-            await dispatchTask.ConfigureAwait(false);
+            // Copy on the context while it is dispatched, caller's request restored after (also
+            // before a 401 retry), copy disposed when next() fails (#758).
+            await RequestRewriteDispatch.DispatchAsync(next, request, requestForNext, handler, context, cancellationToken)
+                .ConfigureAwait(false);
         }
 
         /// <summary>

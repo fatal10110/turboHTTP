@@ -100,7 +100,7 @@ namespace TurboHTTP.Tests.Middleware
                 await pipeline.ExecuteAsync(request, context);
 
                 Assert.IsNull(request.Headers.Get("X-Added"));
-                Assert.AreEqual("value", context.Request.Headers.Get("X-Added"));
+                Assert.AreSame(request, context.Request, "the caller's request is back on the context after dispatch (#758)");
                 Assert.AreEqual("value", transport.LastRequest.Headers.Get("X-Added"));
             }).GetAwaiter().GetResult();
         }

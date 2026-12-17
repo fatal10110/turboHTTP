@@ -103,6 +103,33 @@ namespace TurboHTTP.Tests.Auth
             });
         }
 
+        [TestCase(Order.RedirectOuterAuthInner)]
+        [TestCase(Order.AuthOuterRedirectInner)]
+        public void ReturnHopToOriginalOrigin_TokenOnlyInCanonicalOrder(Order order)
+        {
+            // #738: A -> B -> A. Neither order sends the token to B. Only the canonical order (auth
+            // inside redirect) sees the return hop and attaches the token again; with auth outside,
+            // the redirect interceptor removed Authorization on the hop to B and the return hop
+            // carries none (documented in the AuthInterceptor remarks and InterceptorOrdering).
+            AssertAsync.Run(async () =>
+            {
+                var hops = await RunChainAsync(order, new Dictionary<string, string>
+                {
+                    ["https://origin.test/start"] = "https://other.test/bounce",
+                    ["https://other.test/bounce"] = "https://origin.test/final"
+                }, "https://origin.test/start");
+
+                Assert.AreEqual(3, hops.Count);
+                Assert.AreEqual("Bearer secret-token", hops[0].Authorization);
+                Assert.IsNull(hops[1].Authorization, "token leaked to a different origin");
+                Assert.AreEqual("https://origin.test/final", hops[2].Uri);
+                if (order == Order.RedirectOuterAuthInner)
+                    Assert.AreEqual("Bearer secret-token", hops[2].Authorization, "return hop to the token's origin");
+                else
+                    Assert.IsNull(hops[2].Authorization, "auth outside redirect does not see the return hop");
+            });
+        }
+
         [Test]
         public void SeparateRequests_EachBindToTheirOwnOrigin()
         {
