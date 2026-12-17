@@ -17,6 +17,7 @@
     "TurboHTTP.RateLimit",
     "TurboHTTP.JSON",
     "TurboHTTP.Middleware",
+    "TurboHTTP.PublicSuffix",
     "TurboHTTP.Complete",
     "UnityEngine.TestRunner",
     "UnityEditor.TestRunner"

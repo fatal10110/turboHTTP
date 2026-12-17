@@ -1,6 +1,7 @@
 #pragma warning disable UAL0010, UAL0013 // Unity 6.7 domain-reload analyzer (#1327)
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Text;
 using System.Threading;
 using TurboHTTP.Core;
@@ -23,8 +24,33 @@ namespace TurboHTTP.Middleware
     /// <summary>
     /// Thread-safe RFC 6265 style cookie jar with bounded in-memory storage.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Public suffixes (RFC 6265 section 5.3 step 5): a <c>Domain</c> attribute that names a public
+    /// suffix, such as <c>co.uk</c>, <c>s3.amazonaws.com</c> or <c>nsw.edu.au</c>, is rejected, so no
+    /// site can set a cookie for every site under that suffix; when the request host itself equals
+    /// the suffix the cookie is stored host-only instead. By default the jar decides with the Public
+    /// Suffix List (ICANN and private sections) that the <c>TurboHTTP.PublicSuffix</c> assembly
+    /// bundles. That assembly registers the list at startup and the list is decoded the first time a
+    /// jar needs it (the first stored cookie), so an application that never stores a cookie pays
+    /// nothing. Defining <c>TURBOHTTP_NO_PUBLIC_SUFFIX_LIST</c> (Player Settings &gt; Scripting
+    /// Define Symbols) leaves the assembly and its data out of the build; the jar then falls back to
+    /// a small built-in list of common suffixes. The constructor's <c>isPublicSuffix</c> predicate
+    /// replaces both.
+    /// </para>
+    /// <para>
+    /// Hosts and <c>Domain</c> attributes are compared in their A-label (punycode) form (RFC 6265
+    /// section 5.1.2), so a cookie set by <c>https://bücher.example</c> with
+    /// <c>Domain=xn--bcher-kva.example</c> is stored and sent back.
+    /// </para>
+    /// </remarks>
     public sealed class CookieJar : IDisposable
     {
+        // The Public Suffix List TurboHTTP.PublicSuffix registers at startup (#772); null when that
+        // assembly is not built (TURBOHTTP_NO_PUBLIC_SUFFIX_LIST). Written once per domain load,
+        // read by every jar: Volatile for the ARM64 / 32-bit IL2CPP memory model.
+        private static Func<string, bool> s_registeredPublicSuffixList;
+
         private static readonly HashSet<string> CommonSecondLevelPublicSuffixes = new HashSet<string>(StringComparer.Ordinal)
         {
             "ac",
@@ -40,8 +66,9 @@ namespace TurboHTTP.Middleware
             "mil"
         };
 
-        // Heuristic-only denylist for common multi-label public suffixes.
-        // This is not a complete PSL implementation; add/adjust entries as needed.
+        // Fallback denylist for common multi-label public suffixes, used only when no Public Suffix
+        // List is registered (TURBOHTTP_NO_PUBLIC_SUFFIX_LIST) and the jar has no predicate (#772).
+        // This is not a complete PSL implementation.
         private static readonly HashSet<string> KnownMultiLabelPublicSuffixes = new HashSet<string>(StringComparer.Ordinal)
         {
             "ac.jp",
@@ -133,6 +160,8 @@ namespace TurboHTTP.Middleware
         private readonly int _maxCookiesPerDomain;
         private readonly int _maxTotalCookies;
         private readonly Func<string, bool> _isPublicSuffix;
+        private readonly bool _useRegisteredPublicSuffixList;
+        private readonly Func<DateTime> _utcNow;
         private int _disposed;
 
         private sealed class CookieRecord
@@ -167,9 +196,11 @@ namespace TurboHTTP.Middleware
         /// </param>
         /// <param name="maxTotalCookies">Total cookie limit, enforced after the per-domain limit; least recently used cookies are evicted first.</param>
         /// <param name="isPublicSuffix">
-        /// Optional predicate that reports whether a lower-case domain (no leading dot) is a public
-        /// suffix, for example backed by the full Public Suffix List. It is consulted in addition to
-        /// the built-in list: a <c>Domain</c> attribute naming a public suffix is rejected unless it
+        /// Optional predicate that reports whether a lower-case domain in A-label form (no leading
+        /// dot, at least two labels) is a public suffix, for example backed by a fresher Public
+        /// Suffix List or by the application's own rules. When set it replaces the bundled Public
+        /// Suffix List and the built-in fallback list; a domain with a single label is a public
+        /// suffix either way. A <c>Domain</c> attribute naming a public suffix is rejected unless it
         /// equals the request host, in which case the cookie becomes host-only (RFC 6265 section 5.3
         /// step 5). It also drives the per-domain limit grouping (see
         /// <paramref name="maxCookiesPerDomain"/>): it is called for each tail of every stored cookie
@@ -177,6 +208,22 @@ namespace TurboHTTP.Middleware
         /// the jar's lock; it must be fast, thread-safe and must not call back into the jar.
         /// </param>
         public CookieJar(int maxCookiesPerDomain = 50, int maxTotalCookies = 3000, Func<string, bool> isPublicSuffix = null)
+            : this(maxCookiesPerDomain, maxTotalCookies, isPublicSuffix, useRegisteredPublicSuffixList: true, utcNow: null)
+        {
+        }
+
+        /// <summary>
+        /// Test seam: <paramref name="useRegisteredPublicSuffixList"/> <c>false</c> makes a jar
+        /// without a predicate use the built-in fallback list even when the Public Suffix List is
+        /// registered (#772); <paramref name="utcNow"/> is the clock used when a call passes no
+        /// <c>utcNowOverride</c> (null: <see cref="DateTime.UtcNow"/>, #768).
+        /// </summary>
+        internal CookieJar(
+            int maxCookiesPerDomain,
+            int maxTotalCookies,
+            Func<string, bool> isPublicSuffix,
+            bool useRegisteredPublicSuffixList,
+            Func<DateTime> utcNow)
         {
             if (maxCookiesPerDomain <= 0)
                 throw new ArgumentOutOfRangeException(nameof(maxCookiesPerDomain), maxCookiesPerDomain, "Must be > 0.");
@@ -186,6 +233,39 @@ namespace TurboHTTP.Middleware
             _maxCookiesPerDomain = maxCookiesPerDomain;
             _maxTotalCookies = maxTotalCookies;
             _isPublicSuffix = isPublicSuffix;
+            _useRegisteredPublicSuffixList = useRegisteredPublicSuffixList;
+            _utcNow = utcNow;
+        }
+
+        /// <summary>
+        /// Registers the Public Suffix List that jars without an <c>isPublicSuffix</c> predicate use
+        /// (#772). Called by <c>TurboHTTP.PublicSuffix</c> at startup, so this module never
+        /// references that assembly. Idempotent; the last registration wins.
+        /// </summary>
+        /// <param name="isPublicSuffix">
+        /// Reports whether a lower-case A-label domain with at least two labels is a public suffix;
+        /// called under a jar's lock, so it must be thread-safe and must not call back into a jar.
+        /// </param>
+        internal static void RegisterPublicSuffixList(Func<string, bool> isPublicSuffix)
+        {
+            if (isPublicSuffix == null)
+                throw new ArgumentNullException(nameof(isPublicSuffix));
+
+            Volatile.Write(ref s_registeredPublicSuffixList, isPublicSuffix);
+        }
+
+        /// <summary>Whether a Public Suffix List is registered (diagnostics and tests).</summary>
+        internal static bool IsPublicSuffixListRegistered => Volatile.Read(ref s_registeredPublicSuffixList) != null;
+
+        // The predicate the public-suffix checks use: the caller's, else the registered list, else
+        // null (the built-in fallback list, IsPublicSuffix). Resolved per call, so a jar created
+        // before the registration ran still picks the list up.
+        private Func<string, bool> ResolvePublicSuffixMatcher()
+        {
+            if (_isPublicSuffix != null)
+                return _isPublicSuffix;
+
+            return _useRegisteredPublicSuffixList ? Volatile.Read(ref s_registeredPublicSuffixList) : null;
         }
 
         /// <summary>Number of stored cookies. May include expired cookies that have not been swept yet. Thread-safe.</summary>
@@ -202,14 +282,14 @@ namespace TurboHTTP.Middleware
             }
         }
 
-        /// <summary>Number of stored cookies whose domain equals <paramref name="domain"/> (compared case-insensitively, leading dot ignored); 0 for a null or blank domain. Thread-safe.</summary>
+        /// <summary>Number of stored cookies whose domain equals <paramref name="domain"/> (compared case-insensitively in A-label form, leading dot ignored); 0 for a null or blank domain. Thread-safe.</summary>
         public int GetDomainCount(string domain)
         {
             ThrowIfDisposed();
             if (string.IsNullOrWhiteSpace(domain))
                 return 0;
 
-            var normalizedDomain = NormalizeDomain(domain);
+            var normalizedDomain = NormalizeLookupDomain(domain);
             lock (_lock)
             {
                 int count = 0;
@@ -231,7 +311,7 @@ namespace TurboHTTP.Middleware
         /// <param name="name">Cookie name, compared case-sensitively.</param>
         /// <param name="domain">
         /// Cookie domain: the request host for a host-only cookie, otherwise the <c>Domain</c>
-        /// attribute value. Compared case-insensitively; a leading dot is ignored.
+        /// attribute value. Compared case-insensitively in A-label form; a leading dot is ignored.
         /// </param>
         /// <param name="path">Cookie path; <c>null</c>, empty or a value not starting with <c>/</c> means <c>/</c>.</param>
         /// <returns><c>true</c> if a cookie was removed; otherwise <c>false</c>.</returns>
@@ -245,7 +325,7 @@ namespace TurboHTTP.Middleware
             if (domain == null)
                 throw new ArgumentNullException(nameof(domain));
 
-            var key = BuildCookieKey(name, NormalizeDomain(domain), NormalizePath(path));
+            var key = BuildCookieKey(name, NormalizeLookupDomain(domain), NormalizePath(path));
             lock (_lock)
             {
                 return _cookies.Remove(key);
@@ -281,7 +361,8 @@ namespace TurboHTTP.Middleware
             if (setCookieHeaders == null || setCookieHeaders.Count == 0)
                 return;
 
-            var nowUtc = EnsureUtcNow(utcNowOverride);
+            var nowUtc = ResolveUtcNow(utcNowOverride);
+            var isPublicSuffix = ResolvePublicSuffixMatcher();
             bool isSecureOrigin = string.Equals(requestUri.Scheme, "https", StringComparison.OrdinalIgnoreCase);
             bool isIpHost = requestUri.HostNameType == UriHostNameType.IPv4 ||
                             requestUri.HostNameType == UriHostNameType.IPv6;
@@ -300,7 +381,7 @@ namespace TurboHTTP.Middleware
                     if (string.IsNullOrWhiteSpace(line))
                         continue;
 
-                    if (!TryParseSetCookie(requestUri, line, nowUtc, _isPublicSuffix, out var cookie, out var shouldDelete))
+                    if (!TryParseSetCookie(requestUri, line, nowUtc, isPublicSuffix, out var cookie, out var shouldDelete))
                         continue;
 
                     // RFC 6265bis 5.7 ("leave secure cookies alone"): a non-secure origin can neither
@@ -318,7 +399,7 @@ namespace TurboHTTP.Middleware
                     limitGroups ??= new Dictionary<string, string>(StringComparer.Ordinal);
                     if (!limitGroups.TryGetValue(cookie.Domain, out var limitGroup))
                     {
-                        limitGroup = GetLimitGroup(cookie.Domain, isIpHost, _isPublicSuffix);
+                        limitGroup = GetLimitGroup(cookie.Domain, isIpHost, isPublicSuffix);
                         limitGroups[cookie.Domain] = limitGroup;
                     }
 
@@ -356,9 +437,13 @@ namespace TurboHTTP.Middleware
             if (requestUri == null)
                 throw new ArgumentNullException(nameof(requestUri));
 
-            var nowUtc = EnsureUtcNow(utcNowOverride);
+            var nowUtc = ResolveUtcNow(utcNowOverride);
             var nowTicks = nowUtc.Ticks;
-            var host = NormalizeDomain(requestUri.Host);
+            // RFC 6265 5.1.2: match on the canonical (A-label) host; a host with no A-label form
+            // cannot be requested at all, so it gets no cookies.
+            if (!TryGetCanonicalHost(requestUri, out var host))
+                return null;
+
             var path = string.IsNullOrEmpty(requestUri.AbsolutePath) ? "/" : requestUri.AbsolutePath;
             bool isHttps = string.Equals(requestUri.Scheme, "https", StringComparison.OrdinalIgnoreCase);
             bool sawExpired = false;
@@ -469,7 +554,10 @@ namespace TurboHTTP.Middleware
             if (ContainsNonLatin1Character(name) || ContainsNonLatin1Character(value))
                 return false;
 
-            var host = NormalizeDomain(requestUri.Host);
+            // RFC 6265 5.1.2: store under the canonical (A-label) host (#765).
+            if (!TryGetCanonicalHost(requestUri, out var host))
+                return false;
+
             bool isIpHost = requestUri.HostNameType == UriHostNameType.IPv4 ||
                             requestUri.HostNameType == UriHostNameType.IPv6;
             string domain = host;
@@ -568,6 +656,11 @@ namespace TurboHTTP.Middleware
                 // A trailing dot or an empty label ("com.", "a..com", ".") would slip past the
                 // public-suffix and single-label checks below; ignore the cookie (#771).
                 if (HasEmptyLabel(normalizedDomain))
+                    return false;
+
+                // RFC 6265 5.1.2: compare in A-label form like the host; a value with no A-label
+                // form cannot domain-match any host, so the cookie is ignored (#765).
+                if (!TryToALabels(normalizedDomain, out normalizedDomain) || HasEmptyLabel(normalizedDomain))
                     return false;
 
                 if (isIpHost)
@@ -704,8 +797,8 @@ namespace TurboHTTP.Middleware
         /// <summary>
         /// The group a cookie counts against for the per-domain limit: the registrable domain
         /// (public suffix plus one label) of <paramref name="domain"/>, found with the same
-        /// public-suffix predicate that scopes <c>Domain</c> attributes (the built-in heuristic
-        /// list plus the caller's predicate; no bundled Public Suffix List). An IP literal, or a
+        /// public-suffix check that scopes <c>Domain</c> attributes (<paramref name="isPublicSuffix"/>,
+        /// the jar's resolved predicate; null means the built-in fallback list). An IP literal, or a
         /// domain that is itself a public suffix (a host-only cookie on a single-label or suffix
         /// host), groups by the exact domain.
         /// </summary>
@@ -810,6 +903,81 @@ namespace TurboHTTP.Middleware
             return domain?.Trim().TrimStart('.').ToLowerInvariant() ?? string.Empty;
         }
 
+        // A caller-supplied domain (GetDomainCount, Remove) in the A-label form stored cookies use;
+        // a name without one is compared as given (it matches no stored cookie).
+        private static string NormalizeLookupDomain(string domain)
+        {
+            var normalized = NormalizeDomain(domain);
+            return TryToALabels(normalized, out var ascii) ? ascii : normalized;
+        }
+
+        /// <summary>
+        /// The request host in the canonical form cookies are stored and matched under (RFC 6265
+        /// section 5.1.2): lower case, an IDN as A-labels (<see cref="Uri.IdnHost"/>), an IP literal
+        /// as <see cref="Uri.Host"/>. False when the host has no A-label form.
+        /// </summary>
+        private static bool TryGetCanonicalHost(Uri requestUri, out string host)
+        {
+            if (requestUri.HostNameType == UriHostNameType.IPv6)
+            {
+                host = NormalizeDomain(requestUri.Host);
+                return true;
+            }
+
+            string idnHost;
+            try
+            {
+                idnHost = requestUri.IdnHost;
+            }
+            catch (UriFormatException)
+            {
+                // .NET and Unity Mono throw for a name IDNA disallows (WireHost.TryFromUri, #319).
+                host = null;
+                return false;
+            }
+
+            // Unity Mono can return the Unicode form; TryToALabels converts it (as WireHost does).
+            return TryToALabels(NormalizeDomain(idnHost), out host);
+        }
+
+        /// <summary>
+        /// <paramref name="domain"/> (already lower-case) with every Unicode label converted to its
+        /// A-label (RFC 5890 section 2.3.2.1); ASCII input is returned unchanged without allocating.
+        /// False when IDNA rejects the name.
+        /// </summary>
+        private static bool TryToALabels(string domain, out string ascii)
+        {
+            ascii = domain;
+            if (string.IsNullOrEmpty(domain))
+                return true;
+
+            bool isAscii = true;
+            for (int i = 0; i < domain.Length; i++)
+            {
+                if (domain[i] > 0x7F)
+                {
+                    isAscii = false;
+                    break;
+                }
+            }
+
+            if (isAscii)
+                return true;
+
+            try
+            {
+                // IdnMapping instances are not documented as thread-safe: one per conversion (rare:
+                // only Unicode names reach this line).
+                ascii = new IdnMapping().GetAscii(domain).ToLowerInvariant();
+                return true;
+            }
+            catch (ArgumentException)
+            {
+                ascii = null;
+                return false;
+            }
+        }
+
         private static string NormalizePath(string path)
         {
             if (string.IsNullOrEmpty(path))
@@ -863,12 +1031,14 @@ namespace TurboHTTP.Middleware
             return CookieSameSite.Unspecified;
         }
 
-        private static DateTime EnsureUtcNow(DateTime? utcNowOverride)
+        // The caller's override, else the jar's clock (the internal constructor's test seam, #768),
+        // else the current time; one value per public call.
+        private DateTime ResolveUtcNow(DateTime? utcNowOverride)
         {
-            if (!utcNowOverride.HasValue)
+            if (!utcNowOverride.HasValue && _utcNow == null)
                 return DateTime.UtcNow;
 
-            var value = utcNowOverride.Value;
+            var value = utcNowOverride ?? _utcNow();
             if (value.Kind == DateTimeKind.Utc)
                 return value;
 
@@ -894,12 +1064,22 @@ namespace TurboHTTP.Middleware
             return false;
         }
 
+        /// <summary>
+        /// RFC 6265 section 5.3 step 5: whether <paramref name="normalizedDomain"/> (lower case,
+        /// A-labels) is a public suffix. With <paramref name="isPublicSuffix"/> (the caller's
+        /// predicate or the registered Public Suffix List, #772) that predicate decides; a domain
+        /// with an empty or a single label is a public suffix either way (the list's implicit "*"
+        /// rule). Without it the built-in fallback list decides.
+        /// </summary>
         private static bool IsPublicSuffix(string normalizedDomain, Func<string, bool> isPublicSuffix)
         {
-            if (IsRejectedPublicSuffix(normalizedDomain))
+            if (isPublicSuffix == null)
+                return IsRejectedPublicSuffix(normalizedDomain);
+
+            if (HasEmptyLabel(normalizedDomain) || normalizedDomain.IndexOf('.') < 0)
                 return true;
 
-            return isPublicSuffix != null && isPublicSuffix(normalizedDomain);
+            return isPublicSuffix(normalizedDomain);
         }
 
         private static bool IsRejectedPublicSuffix(string normalizedDomain)
