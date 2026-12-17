@@ -3,6 +3,7 @@
 
 using System;
 using System.Buffers;
+using System.Threading;
 
 namespace TurboHTTP.Core.Internal
 {
@@ -80,28 +81,31 @@ namespace TurboHTTP.Core.Internal
         /// <returns><c>true</c> if detach succeeded; <c>false</c> if already disposed or detached.</returns>
         public bool TryDetach(out T[] array, out int length)
         {
-            if (_array == null)
+            // _length is fixed until the array is claimed, so read it first; the Interlocked claim makes
+            // a racing Dispose/AbandonToGc/TryDetach see null and leave the array alone (#532).
+            var claimedLength = _length;
+            var claimed = Interlocked.Exchange(ref _array, null);
+            if (claimed == null)
             {
                 array = null;
                 length = 0;
                 return false;
             }
 
-            array = _array;
-            length = _length;
-            _array = null;
             _length = 0;
+            array = claimed;
+            length = claimedLength;
             return true;
         }
 
         /// <summary>
         /// Returns the underlying array to <see cref="ArrayPool{T}.Shared"/>.
-        /// Safe to call multiple times (idempotent).
+        /// Safe to call multiple times, including concurrently: the array is claimed atomically and
+        /// returned exactly once (#532).
         /// </summary>
         public void Dispose()
         {
-            var array = _array;
-            _array = null;
+            var array = Interlocked.Exchange(ref _array, null);
             _length = 0;
 
             if (array == null || array.Length == 0)
@@ -120,8 +124,7 @@ namespace TurboHTTP.Core.Internal
         /// </remarks>
         public void AbandonToGc()
         {
-            var array = _array;
-            _array = null;
+            var array = Interlocked.Exchange(ref _array, null);
             _length = 0;
 
             if (array == null || array.Length == 0)
