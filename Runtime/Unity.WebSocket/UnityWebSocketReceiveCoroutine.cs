@@ -108,7 +108,14 @@ namespace TurboHTTP.Unity.WebSocket
                 {
                     var error = task.Exception?.GetBaseException() ?? task.Exception;
                     Finish();
-                    _onError?.Invoke(error);
+
+                    // Like CoroutineWrapper: without an error callback the failure is logged, so the
+                    // coroutine does not end without a trace (#951).
+                    if (_onError != null)
+                        _onError(error);
+                    else if (error != null)
+                        UnityEngine.Debug.LogException(error);
+
                     return false;
                 }
 

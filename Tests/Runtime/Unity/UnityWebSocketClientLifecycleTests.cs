@@ -167,7 +167,10 @@ namespace TurboHTTP.Tests.UnityModule
             yield return WaitFor(() => first.IsDisposed);
 
             var resume = _component.ConnectAsync();
-            yield return WaitFor(() => resume.IsCompleted);
+            // OnConnected is queued on the dispatcher even when the handshake completes on the main
+            // thread (#947), so it may arrive a frame after the connect task.
+            yield return WaitFor(() => resume.IsCompleted && _connected >= 1);
+            yield return null;
 
             Assert.IsTrue(resume.Status == TaskStatus.RanToCompletion, "The resume connect succeeds.");
             Assert.IsTrue(_component.IsConnected);

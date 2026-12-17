@@ -245,7 +245,8 @@ namespace TurboHTTP.Unity.WebSocket
         /// cancels the pending receive without a call to <c>Dispose</c>.
         /// </remarks>
         /// <param name="onMessage">Called on the main thread with a detached copy of each message.</param>
-        /// <param name="onError">Called on the main thread when the receive fails; the coroutine then ends.</param>
+        /// <param name="onError">Called on the main thread when the receive fails; the coroutine then ends.
+        /// Without it the failure is logged with <c>Debug.LogException</c>.</param>
         /// <param name="cancellationToken">Ends the coroutine and cancels the pending receive.</param>
         /// <param name="callbackOwner">Unity object whose destruction ends the coroutine.</param>
         /// <param name="cancelOnOwnerInactive">Also end the coroutine when the owner becomes inactive.</param>
@@ -536,12 +537,14 @@ namespace TurboHTTP.Unity.WebSocket
             DispatchCore(new DispatchItem(null, action, callbackName, onDropped: null, DispatchKind.Lifecycle));
         }
 
+        // Always queued, also when raised on the main thread (a close or disconnect raised by game code):
+        // running inline would overtake the callbacks a worker thread queued before it (#947).
         private static void DispatchCore(DispatchItem item)
         {
             Task dispatchTask;
             try
             {
-                dispatchTask = MainThreadDispatcher.ExecuteAsync(item.RunAction);
+                dispatchTask = MainThreadDispatcher.ExecuteInOrderAsync(item.RunAction);
             }
             catch (Exception ex)
             {

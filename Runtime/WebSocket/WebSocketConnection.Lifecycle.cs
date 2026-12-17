@@ -474,10 +474,9 @@ namespace TurboHTTP.WebSocket
             if (receiveLoopTask == null)
                 return;
 
-            var completed = await Task.WhenAny(receiveLoopTask, Task.Delay(TimeSpan.FromSeconds(1)))
-                .ConfigureAwait(false);
-
-            if (!ReferenceEquals(completed, receiveLoopTask))
+            // CompletesWithinAsync cancels its delay when the loop ends first: no timer outlives the wait (#1092).
+            if (!await CompletesWithinAsync(receiveLoopTask, TimeSpan.FromSeconds(1), CancellationToken.None)
+                    .ConfigureAwait(false))
                 return;
 
             try
