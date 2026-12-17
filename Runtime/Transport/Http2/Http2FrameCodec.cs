@@ -87,7 +87,7 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         public async Task<Http2Frame> ReadFrameAsync(int maxFrameSize, CancellationToken ct)
         {
-            using (var frameLease = await ReadFrameLeaseAsync(maxFrameSize, ct))
+            using (var frameLease = await ReadFrameLeaseAsync(maxFrameSize, ct).ConfigureAwait(false))
             {
                 var frame = frameLease.Frame;
                 if (frame.Length == 0)
@@ -114,7 +114,7 @@ namespace TurboHTTP.Transport.Http2
         public async Task<Http2FrameReadLease> ReadFrameLeaseAsync(int maxFrameSize, CancellationToken ct)
         {
             // Reuse pre-allocated header buffer (single-threaded read loop)
-            await ReadExactAsync(_readHeaderBuffer, Http2Constants.FrameHeaderSize, ct);
+            await ReadExactAsync(_readHeaderBuffer, Http2Constants.FrameHeaderSize, ct).ConfigureAwait(false);
 
             int length = (_readHeaderBuffer[0] << 16) | (_readHeaderBuffer[1] << 8) | _readHeaderBuffer[2];
             var type = (Http2FrameType)_readHeaderBuffer[3];
@@ -133,7 +133,7 @@ namespace TurboHTTP.Transport.Http2
                 try
                 {
                     rentedBuffer = ByteArrayPool.Rent(length);
-                    await ReadExactAsync(rentedBuffer, length, ct);
+                    await ReadExactAsync(rentedBuffer, length, ct).ConfigureAwait(false);
                     payload = rentedBuffer;
                 }
                 catch
@@ -248,8 +248,8 @@ namespace TurboHTTP.Transport.Http2
         public async Task WritePrefaceAsync(CancellationToken ct)
         {
             await _stream.WriteAsync(Http2Constants.ConnectionPreface, 0,
-                Http2Constants.ConnectionPreface.Length, ct);
-            await _stream.FlushAsync(ct);
+                Http2Constants.ConnectionPreface.Length, ct).ConfigureAwait(false);
+            await _stream.FlushAsync(ct).ConfigureAwait(false);
         }
 
         private async Task ReadExactAsync(byte[] buffer, int count, CancellationToken ct)
@@ -257,7 +257,7 @@ namespace TurboHTTP.Transport.Http2
             int offset = 0;
             while (offset < count)
             {
-                int read = await _stream.ReadAsync(buffer, offset, count - offset, ct);
+                int read = await _stream.ReadAsync(buffer, offset, count - offset, ct).ConfigureAwait(false);
                 if (read == 0)
                     throw new IOException("Unexpected end of HTTP/2 stream");
                 offset += read;

@@ -75,10 +75,16 @@ dotnet_diagnostic.CS1998.severity = warning
 # volatile passed by ref to Interlocked/Volatile is intended
 dotnet_diagnostic.CS0420.severity = none
 
+# Transport (#708, #721): library awaits never resume on the caller's SynchronizationContext (the
+# Unity main thread). Every await uses ConfigureAwait(false); a new site without it fails the build.
+[Runtime/Transport/**.cs]
+dotnet_diagnostic.CA2007.severity = warning
+
 # Vendored third-party code: never analyzed or formatted.
 [Runtime/Transport/BouncyCastle/Lib/**.cs]
 generated_code = true
 dotnet_analyzer_diagnostic.severity = none
+dotnet_diagnostic.CA2007.severity = none
 
 [Runtime/Unity/Decoders/**.cs]
 dotnet_diagnostic.RS0030.severity = none
