@@ -339,33 +339,47 @@ namespace TurboHTTP.Transport.Http2
         /// token: the bytes are already consumed, so a cancelled read must not drop the WINDOW_UPDATE
         /// while the credit stays applied (that would shrink the peer's window for good, RFC 9113
         /// Section 6.9.1). The frame is sent under the connection token only.
+        /// <paramref name="streamId"/> is the id the body source captured when it was created: the stream is
+        /// touched only under a lease for that id (#688), so a reader that resumes after the body source
+        /// was aborted and the stream went back to the pool (or was re-rented for another request) never
+        /// credits that stream or sends a WINDOW_UPDATE for it.
         /// </summary>
-        internal async ValueTask OnStreamChunkConsumedAsync(Http2Stream stream, int flowControlledLength)
+        internal async ValueTask OnStreamChunkConsumedAsync(Http2Stream stream, int streamId, int flowControlledLength)
         {
-            if (stream == null || flowControlledLength <= 0 || IsStreamClosedForReceive(stream.StreamId))
+            if (stream == null || flowControlledLength <= 0 || !stream.TryAcquireLease(streamId, this))
                 return;
 
-            // Credit the local receive window BEFORE the WINDOW_UPDATE is written (RFC 9113 Section 6.9).
-            // The read loop runs concurrently with this consumer: once the frame is on the wire the peer
-            // may send DATA using the new credit, and the read loop must already count it. Withdrawn
-            // again when the frame was not sent.
-            stream.AdjustRecvWindowSize(flowControlledLength);
-            bool sent;
             try
             {
-                sent = await SendWindowUpdateAsync(stream.StreamId, flowControlledLength).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                stream.AdjustRecvWindowSize(-flowControlledLength);
-                FailAllStreams(ex);
-                return;
-            }
+                if (IsStreamClosedForReceive(streamId))
+                    return;
 
-            if (!sent)
+                // Credit the local receive window BEFORE the WINDOW_UPDATE is written (RFC 9113 Section
+                // 6.9). The read loop runs concurrently with this consumer: once the frame is on the wire
+                // the peer may send DATA using the new credit, and the read loop must already count it.
+                // Withdrawn again when the frame was not sent.
+                stream.AdjustRecvWindowSize(flowControlledLength);
+                bool sent;
+                try
+                {
+                    sent = await SendWindowUpdateAsync(streamId, flowControlledLength).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    stream.AdjustRecvWindowSize(-flowControlledLength);
+                    FailAllStreams(ex);
+                    return;
+                }
+
+                if (!sent)
+                {
+                    // Connection is shutting down.
+                    stream.AdjustRecvWindowSize(-flowControlledLength);
+                }
+            }
+            finally
             {
-                // Connection is shutting down.
-                stream.AdjustRecvWindowSize(-flowControlledLength);
+                stream.ReleaseLease();
             }
         }
 
