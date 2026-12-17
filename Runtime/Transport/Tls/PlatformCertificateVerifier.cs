@@ -31,37 +31,64 @@ namespace TurboHTTP.Transport.Tls
         byte[][] chainDer, string host, DateTime verificationTimeUtc);
 
     /// <summary>
-    /// Bounds for <see cref="PlatformVerifierRunner"/>: how long a native call may take, and how
-    /// many timed-out calls may still be running before every new verification is rejected
-    /// without starting another thread.
+    /// Bounds for <see cref="PlatformVerifierRunner"/>: how long a native call may take, how many
+    /// verifier threads may run at once (in-flight and timed-out calls alike, #922), and how many
+    /// timed-out calls may still be running before every new verification is rejected without
+    /// starting another thread.
     /// </summary>
     internal sealed class PlatformVerifierLimits
     {
         /// <summary>
+        /// Verifier threads that may run at once in production. Larger than the abandoned bound so
+        /// a burst of concurrent handshakes waits for a slot instead of failing.
+        /// </summary>
+        internal const int DefaultMaxRunning = 16;
+
+        /// <summary>
         /// Production bounds: 10 s per call (under <c>TurboTlsClient.DefaultHandshakeTimeoutMillis</c>,
-        /// 30 s, which cannot interrupt a synchronous call, #142) and 4 abandoned calls.
+        /// 30 s, which cannot interrupt a synchronous call, #142), 4 abandoned calls and
+        /// <see cref="DefaultMaxRunning"/> running calls.
         /// </summary>
         internal static readonly PlatformVerifierLimits Default =
             new PlatformVerifierLimits(TimeSpan.FromSeconds(10), 4);
 
+        // Never disposed: no AvailableWaitHandle is taken, so it holds no kernel handle, and the
+        // production instance lives for the process.
+        private readonly SemaphoreSlim _running;
         private int _abandoned;
 
-        internal PlatformVerifierLimits(TimeSpan timeout, int maxAbandoned)
+        internal PlatformVerifierLimits(TimeSpan timeout, int maxAbandoned, int maxRunning = DefaultMaxRunning)
         {
             if (timeout <= TimeSpan.Zero)
                 throw new ArgumentOutOfRangeException(nameof(timeout));
             if (maxAbandoned < 1)
                 throw new ArgumentOutOfRangeException(nameof(maxAbandoned));
+            if (maxRunning < 1)
+                throw new ArgumentOutOfRangeException(nameof(maxRunning));
 
             Timeout = timeout;
             MaxAbandoned = maxAbandoned;
+            MaxRunning = maxRunning;
+            _running = new SemaphoreSlim(maxRunning, maxRunning);
         }
 
-        /// <summary>Longest a native call may run before the chain is rejected.</summary>
+        /// <summary>
+        /// Longest a native call may run before the chain is rejected, and longest a verification
+        /// waits for a free thread slot (<see cref="MaxRunning"/>).
+        /// </summary>
         internal TimeSpan Timeout { get; }
 
         /// <summary>Timed-out calls still running at which new verifications fail fast.</summary>
         internal int MaxAbandoned { get; }
+
+        /// <summary>
+        /// Verifier threads that may exist at once: a slot is taken before the thread starts and
+        /// released when the native call returns, so timed-out calls keep theirs until then.
+        /// </summary>
+        internal int MaxRunning { get; }
+
+        /// <summary>Verifier threads that hold a slot (in flight or abandoned, not yet returned).</summary>
+        internal int Running => MaxRunning - _running.CurrentCount;
 
         /// <summary>Timed-out calls that have not returned yet.</summary>
         internal int Abandoned => Volatile.Read(ref _abandoned);
@@ -69,6 +96,15 @@ namespace TurboHTTP.Transport.Tls
         internal void AddAbandoned() => Interlocked.Increment(ref _abandoned);
 
         internal void ReleaseAbandoned() => Interlocked.Decrement(ref _abandoned);
+
+        /// <summary>
+        /// Takes a running slot, waiting up to <see cref="Timeout"/> for one to free. The caller
+        /// already blocks synchronously (the handshake thread inside BouncyCastle, #142).
+        /// </summary>
+        internal bool TryEnterRunning() => _running.Wait(Timeout);
+
+        /// <summary>Returns a slot taken by <see cref="TryEnterRunning"/>; exactly once per slot.</summary>
+        internal void ExitRunning() => _running.Release();
     }
 
     /// <summary>
@@ -80,7 +116,11 @@ namespace TurboHTTP.Transport.Tls
     /// The handshake thread waits for the worker with <see cref="Thread.Join(TimeSpan)"/>; it is
     /// already synchronous inside BouncyCastle's input processing (#142), so no async work is
     /// blocked on. A worker that outlives the timeout is abandoned (its result is dropped) and
-    /// counted in <see cref="PlatformVerifierLimits.Abandoned"/> until it returns.
+    /// counted in <see cref="PlatformVerifierLimits.Abandoned"/> until it returns. Every worker,
+    /// abandoned or not, holds one of <see cref="PlatformVerifierLimits.MaxRunning"/> slots from
+    /// before its thread starts until the native call returns (#922), so the verifier thread count
+    /// is bounded by that limit; a verification that finds no free slot within the timeout is
+    /// rejected.
     /// </remarks>
     internal static class PlatformVerifierRunner
     {
@@ -114,18 +154,41 @@ namespace TurboHTTP.Transport.Tls
                 copy[i] = (byte[])der.Clone();
             }
 
-            var call = new Call(verifier, copy, host, verificationTimeUtc, limits);
-            var worker = new Thread(call.Execute) { IsBackground = true, Name = "TurboHTTP certificate verifier" };
+            // #922: the thread bound counts every call whose thread exists, not only timed-out ones,
+            // so concurrent handshakes cannot start verifier threads without limit.
+            if (!limits.TryEnterRunning())
+                return Fail(CertificateVerificationStatus.Invalid, "platform verifier busy");
+
+            // From here the slot belongs to the worker (Execute's finally returns it) once Start
+            // succeeds; until then this method returns it.
+            bool started = false;
             try
             {
-                worker.Start();
-            }
-            catch (Exception ex) when (!(ex is OutOfMemoryException))
-            {
-                return Fail(CertificateVerificationStatus.Invalid,
-                    "platform verifier could not start: " + ex.GetType().Name);
-            }
+                var call = new Call(verifier, copy, host, verificationTimeUtc, limits);
+                var worker = new Thread(call.Execute) { IsBackground = true, Name = "TurboHTTP certificate verifier" };
+                try
+                {
+                    worker.Start();
+                    started = true;
+                }
+                catch (Exception ex) when (!(ex is OutOfMemoryException))
+                {
+                    return Fail(CertificateVerificationStatus.Invalid,
+                        "platform verifier could not start: " + ex.GetType().Name);
+                }
 
+                return Await(call, worker, chainDer[0], limits);
+            }
+            finally
+            {
+                if (!started)
+                    limits.ExitRunning();
+            }
+        }
+
+        private static CertificateVerificationResult Await(
+            Call call, Thread worker, byte[] serverLeaf, PlatformVerifierLimits limits)
+        {
             // Join is a full synchronization point, so the worker's Result/Error writes are
             // visible. If the worker finishes between a timed-out Join and TryAbandon, the CAS
             // in TryAbandon fails and its Interlocked write in Execute orders the result.
@@ -141,7 +204,7 @@ namespace TurboHTTP.Transport.Tls
                     "platform verifier failed: " + call.Error.GetType().Name);
             }
 
-            return CheckResult(call.Result, chainDer[0]);
+            return CheckResult(call.Result, serverLeaf);
         }
 
         /// <summary>
@@ -240,6 +303,7 @@ namespace TurboHTTP.Transport.Tls
                 {
                     if (Interlocked.CompareExchange(ref _state, Completed, Running) == Abandoned)
                         _limits.ReleaseAbandoned();
+                    _limits.ExitRunning();
                 }
             }
 

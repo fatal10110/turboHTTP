@@ -85,7 +85,10 @@ namespace TurboHTTP.Transport.Tls
 
         /// <summary>
         /// Clears the cached capability snapshot; called when the BouncyCastle provider registers
-        /// after a summary was already taken, so the summary does not keep reporting it missing.
+        /// after a summary was already taken, so the summary does not keep reporting it missing,
+        /// and on each SslStream viability transition recorded by <see cref="TlsProviderSelector"/>
+        /// (#930), so <see cref="TlsPlatformCapabilitySummary.IsSystemTlsKnownBroken"/> and the
+        /// recommended backend follow failures recorded after the first summary.
         /// </summary>
         internal static void Invalidate()
         {
