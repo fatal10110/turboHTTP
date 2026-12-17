@@ -225,6 +225,34 @@ namespace TurboHTTP.Core
         }
 
         /// <summary>
+        /// Adds every field of <paramref name="headers"/> to this request without removing any header it
+        /// already has: each value is appended as <see cref="HttpHeaders.Add"/> does, so a name present on
+        /// both ends up with the existing values followed by the new ones. Use
+        /// <see cref="WithHeader"/> to replace a single-valued field such as <c>Content-Type</c>, and
+        /// <see cref="WithHeaders"/> to replace the whole set. Every field is validated before any is added,
+        /// so an invalid field throws and leaves the headers unchanged. Passing this request's own
+        /// <see cref="Headers"/> changes nothing. Note: Mutates the request in-place.
+        /// </summary>
+        /// <param name="headers">The fields to add; not modified.</param>
+        /// <returns>This request.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="headers"/> is null.</exception>
+        /// <exception cref="ArgumentException">A field name is not an RFC 9110 token, or a value is not a
+        /// valid field value (as for <see cref="WithHeader"/>).</exception>
+        /// <exception cref="ObjectDisposedException">The request was disposed.</exception>
+        public UHttpRequest AddHeaders(HttpHeaders headers)
+        {
+            ThrowIfDisposed();
+            if (headers == null)
+                throw new ArgumentNullException(nameof(headers));
+            if (ReferenceEquals(headers, _headers))
+                return this;
+
+            _headers.AddRequestFields(headers);
+            SyncManagedTrailerHeader();
+            return this;
+        }
+
+        /// <summary>
         /// Sets or replaces the request body using a byte array. Note: Mutates the request in-place.
         /// </summary>
         public UHttpRequest WithBody(byte[] body)

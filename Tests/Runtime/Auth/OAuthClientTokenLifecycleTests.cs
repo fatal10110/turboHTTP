@@ -66,7 +66,7 @@ namespace TurboHTTP.Tests.Auth
                 oauth.Dispose();
                 store.ReleaseRemove();
 
-                await TestHelpers.AssertThrowsAsync<InvalidOperationException>(() => refresh);
+                await TestHelpers.AssertThrowsAsync<OAuthException>(() => refresh);
                 Assert.IsNull(await store.Inner.GetAsync(Key, CancellationToken.None));
             });
         }

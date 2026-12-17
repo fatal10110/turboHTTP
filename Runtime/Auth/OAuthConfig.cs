@@ -20,7 +20,30 @@ namespace TurboHTTP.Auth
         public string[] Scopes { get; set; } = Array.Empty<string>();
         /// <summary> Gets or sets whether to use PKCE (Proof Key for Code Exchange). Default is true. </summary>
         public bool UsePkce { get; set; } = true;
-        /// <summary> Gets or sets whether to attempt discovering endpoints via OIDC discovery. </summary>
+        /// <summary>
+        /// Gets or sets whether the endpoints come from OpenID Connect discovery. Default is false.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// With <see cref="Issuer"/> set, <see cref="AuthorizationEndpoint"/> and
+        /// <see cref="TokenEndpoint"/> may be left <c>null</c>: <see cref="Validate"/> accepts them
+        /// missing, and the <see cref="OAuthClient"/> flows (authorization request, code exchange,
+        /// refresh) resolve the missing ones on first use from
+        /// <c>{Issuer}/.well-known/openid-configuration</c> (OpenID Connect Discovery 1.0 section 4,
+        /// the issuer's terminating <c>/</c> removed). The document must name exactly
+        /// <see cref="Issuer"/>; each <see cref="OAuthClient"/> keeps the validated document per issuer
+        /// for its lifetime. Endpoints set here are used as given. The config object is not changed.
+        /// </para>
+        /// <para>
+        /// Without <see cref="Issuer"/>, both endpoints are required and only
+        /// <see cref="OAuthClient.ResolveEndpointsAsync"/> performs discovery, from the URL passed to it
+        /// (it returns the config unchanged when this property is <c>false</c>).
+        /// </para>
+        /// <para>
+        /// <see cref="OAuthClient.BuildTokenStoreKey"/> uses <see cref="TokenEndpoint"/> as configured,
+        /// so a discovered endpoint does not change the default token-store key.
+        /// </para>
+        /// </remarks>
         public bool UseOidcDiscovery { get; set; }
         /// <summary> Gets or sets whether to allow non-HTTPS endpoints for development purposes. </summary>
         public bool AllowInsecureEndpointsForDevelopment { get; set; }
@@ -33,25 +56,51 @@ namespace TurboHTTP.Auth
         /// <see cref="OAuthClient.ResolveEndpointsAsync"/> sets it on the config it returns from the
         /// validated discovery document; when it is already set, the discovered issuer must equal it.
         /// <c>null</c> (the default) skips the issuer comparison, though the <c>iss</c> claim must
-        /// still be present.
+        /// still be present. With <see cref="UseOidcDiscovery"/> it is also the discovery origin and must
+        /// be an absolute <c>https</c> URL (loopback <c>http</c> allowed) without user information,
+        /// query or fragment.
         /// </summary>
         public string Issuer { get; set; }
 
-        /// <summary> Validates that the configuration is complete and correct. </summary>
+        /// <summary>
+        /// Validates that the configuration is complete and correct. The endpoints are required unless
+        /// <see cref="UseOidcDiscovery"/> is set together with <see cref="Issuer"/>, in which case a
+        /// missing endpoint is resolved by discovery and the issuer itself is validated.
+        /// </summary>
+        /// <exception cref="ArgumentException">A value is missing or invalid.</exception>
         public void Validate()
+        {
+            Validate(requireEndpoints: !CanDiscoverEndpoints);
+        }
+
+        // UseOidcDiscovery with an issuer to discover from (#742).
+        internal bool CanDiscoverEndpoints => UseOidcDiscovery && !string.IsNullOrWhiteSpace(Issuer);
+
+        // A flow must resolve at least one endpoint through discovery before it can run (#742).
+        internal bool NeedsDiscovery => CanDiscoverEndpoints && (AuthorizationEndpoint == null || TokenEndpoint == null);
+
+        internal void Validate(bool requireEndpoints)
         {
             if (string.IsNullOrWhiteSpace(ClientId))
                 throw new ArgumentException("OAuth ClientId is required.", nameof(ClientId));
 
-            if (AuthorizationEndpoint == null)
-                throw new ArgumentNullException(nameof(AuthorizationEndpoint));
-            if (TokenEndpoint == null)
-                throw new ArgumentNullException(nameof(TokenEndpoint));
+            if (requireEndpoints)
+            {
+                if (AuthorizationEndpoint == null)
+                    throw new ArgumentNullException(nameof(AuthorizationEndpoint));
+                if (TokenEndpoint == null)
+                    throw new ArgumentNullException(nameof(TokenEndpoint));
+            }
+
             if (RedirectUri == null)
                 throw new ArgumentNullException(nameof(RedirectUri));
 
-            ValidateHttpsEndpoint(AuthorizationEndpoint, nameof(AuthorizationEndpoint), AllowInsecureEndpointsForDevelopment);
-            ValidateHttpsEndpoint(TokenEndpoint, nameof(TokenEndpoint), AllowInsecureEndpointsForDevelopment);
+            if (AuthorizationEndpoint != null)
+                ValidateHttpsEndpoint(AuthorizationEndpoint, nameof(AuthorizationEndpoint), AllowInsecureEndpointsForDevelopment);
+            if (TokenEndpoint != null)
+                ValidateHttpsEndpoint(TokenEndpoint, nameof(TokenEndpoint), AllowInsecureEndpointsForDevelopment);
+            if (CanDiscoverEndpoints)
+                ValidateDiscoveryIssuer(Issuer);
 
             if (!RedirectUri.IsAbsoluteUri)
                 throw new ArgumentException("RedirectUri must be absolute.", nameof(RedirectUri));
@@ -59,6 +108,35 @@ namespace TurboHTTP.Auth
             if (!AllowEmptyScopes && (Scopes == null || Scopes.Length == 0))
                 throw new ArgumentException("At least one scope is required.", nameof(Scopes));
         }
+
+        // The discovery URL for Issuer (OpenID Connect Discovery 1.0 section 4.1): a terminating "/"
+        // is removed before the well-known suffix is appended. Call after Validate.
+        internal Uri BuildDiscoveryUri()
+        {
+            var issuer = Issuer;
+            if (issuer.EndsWith("/", StringComparison.Ordinal))
+                issuer = issuer.Substring(0, issuer.Length - 1);
+            return new Uri(issuer + "/.well-known/openid-configuration");
+        }
+
+        // The checks OAuthClient.DiscoverAsync applies to the discovery URL, made up front so a bad
+        // issuer fails in Validate instead of on the first flow. Messages do not echo the issuer.
+        private static void ValidateDiscoveryIssuer(string issuer)
+        {
+            if (!Uri.TryCreate(issuer, UriKind.Absolute, out var uri))
+                throw new ArgumentException("Issuer must be an absolute URL for OIDC discovery.", nameof(Issuer));
+            var isHttps = string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase);
+            var isLoopbackHttp = string.Equals(uri.Scheme, "http", StringComparison.OrdinalIgnoreCase) && IsLocalhostUri(uri);
+            if (!isHttps && !isLoopbackHttp)
+                throw new ArgumentException("Issuer must use HTTPS for OIDC discovery (except localhost).", nameof(Issuer));
+            if (!string.IsNullOrEmpty(uri.UserInfo) || issuer.IndexOfAny(QueryOrFragmentStart) >= 0)
+            {
+                throw new ArgumentException(
+                    "Issuer must not contain user information, a query or a fragment.", nameof(Issuer));
+            }
+        }
+
+        private static readonly char[] QueryOrFragmentStart = { '?', '#' };
 
         private static void ValidateHttpsEndpoint(Uri uri, string paramName, bool allowInsecure)
         {

@@ -79,6 +79,21 @@ namespace TurboHTTP.Core
         public HttpHeaders ResponseHeaders { get; }
 
         /// <summary>
+        /// A bounded, redacted text copy of the body of the non-2xx response that caused this error, or
+        /// null when the error carries none. Set by the TurboHTTP.JSON helpers (<c>GetJsonAsync</c>,
+        /// <c>PostJsonAsync</c>, <c>PutJsonAsync</c>, <c>PatchJsonAsync</c>, <c>DeleteJsonAsync</c>), which
+        /// dispose the response before they throw. Redaction is always on: the values of credential-bearing
+        /// JSON and form fields (for example <c>access_token</c>, <c>password</c>, <c>client_secret</c>)
+        /// become <c>[REDACTED]</c>, URL query values in text become <c>[REDACTED]</c>, and a body that
+        /// cannot be redacted safely (not UTF-8, a declared JSON or form body that does not parse, a
+        /// media type that is neither JSON, form nor text, or one too large to redact) is replaced by
+        /// <c>[REDACTED]</c> as a whole. The copy is cut to at most a few thousand characters (the cut
+        /// is marked with <c>...[truncated]</c>). It is diagnostic text, not the payload: read the
+        /// response yourself (<c>SendBufferedAsync</c>) when you need the exact body.
+        /// </summary>
+        public string ResponseBody { get; }
+
+        /// <summary>
         /// Initializes a new instance of the <see cref="UHttpError"/> class.
         /// </summary>
         public UHttpError(
@@ -107,6 +122,20 @@ namespace TurboHTTP.Core
             : this(type, message, innerException, statusCode)
         {
             ResponseHeaders = responseHeaders;
+        }
+
+        /// <summary>
+        /// An error carrying a response body copy (<see cref="ResponseBody"/>) the caller already bounded
+        /// and redacted.
+        /// </summary>
+        internal UHttpError(
+            UHttpErrorType type,
+            string message,
+            HttpStatusCode? statusCode,
+            string responseBody)
+            : this(type, message, null, statusCode)
+        {
+            ResponseBody = responseBody;
         }
 
         /// <summary>
@@ -167,10 +196,16 @@ namespace TurboHTTP.Core
             HttpError = error;
         }
 
-        /// <inheritdoc/>
+        /// <summary>
+        /// Returns the structured error line (<c>UHttpException: [Type] (HTTP n) Message</c>) followed
+        /// by <see cref="Exception.ToString"/>: the exception type and message, the inner exception
+        /// chain and the stack trace. The text holds the same <see cref="Exception.Message"/> as
+        /// before; inner exceptions are the ones exposed by <see cref="Exception.InnerException"/>
+        /// (callers pass already-redacted messages, see <see cref="UHttpError"/>).
+        /// </summary>
         public override string ToString()
         {
-            return $"UHttpException: {HttpError}";
+            return "UHttpException: " + HttpError + Environment.NewLine + base.ToString();
         }
     }
 }

@@ -53,6 +53,10 @@ namespace TurboHTTP.Transport.Http1
         private readonly object _tokenLock = new object();
         private readonly int _drainBufferBytes;
         private readonly int _bufferedDrainReuseThresholdBytes;
+        // StreamingOptions.StreamingResponseIdleTimeoutMs for a streamed body (0: off). Each read arms
+        // _idleReadTokenSource (linked to that read's token) for this long and disarms it when the read
+        // returns; a read the timer ended is a Timeout and closes the body (#1227).
+        private readonly int _idleReadTimeoutMs;
 
         private int _hasReadData;
         private int _readInFlight; // 1 while ReadAsync owns the reader (#639); Interlocked
@@ -60,6 +64,9 @@ namespace TurboHTTP.Transport.Http1
         private CancellationTokenSource _cachedReadTokenSource;
         private CancellationToken _cachedCallerToken;
         private bool _hasCachedCallerToken;
+        // Guarded by _tokenLock; disposed only under it, by Arm (replacing it) or a terminal transition.
+        private CancellationTokenSource _idleReadTokenSource;
+        private CancellationToken _idleReadParentToken;
 
         /// <summary>
         /// A body whose connection is <paramref name="lease"/>: returned to the pool after a complete
@@ -72,7 +79,8 @@ namespace TurboHTTP.Transport.Http1
             CancellationToken transportReadToken,
             TimeSpan requestTimeout,
             StreamingOptions streamingOptions = null,
-            CancellationToken transportLifetimeToken = default)
+            CancellationToken transportLifetimeToken = default,
+            int idleReadTimeoutMs = 0)
             : this(
                 head,
                 SettleLease,
@@ -80,7 +88,8 @@ namespace TurboHTTP.Transport.Http1
                 transportReadToken,
                 requestTimeout,
                 streamingOptions,
-                transportLifetimeToken)
+                transportLifetimeToken,
+                idleReadTimeoutMs)
         {
         }
 
@@ -89,6 +98,8 @@ namespace TurboHTTP.Transport.Http1
         /// most once with <paramref name="settleState"/>: <c>true</c> when the message completed on a
         /// keep-alive connection with no unread byte (reusable), <c>false</c> otherwise (close it).
         /// Null means the caller keeps the connection. Takes ownership of the head's reader.
+        /// <paramref name="idleReadTimeoutMs"/> above 0 bounds how long one read may wait for body bytes
+        /// (<see cref="StreamingOptions.StreamingResponseIdleTimeoutMs"/>, streamed bodies only).
         /// </summary>
         internal Http11ResponseBodySource(
             ParsedResponseHead head,
@@ -97,7 +108,8 @@ namespace TurboHTTP.Transport.Http1
             CancellationToken transportReadToken,
             TimeSpan requestTimeout,
             StreamingOptions streamingOptions = null,
-            CancellationToken transportLifetimeToken = default)
+            CancellationToken transportLifetimeToken = default,
+            int idleReadTimeoutMs = 0)
         {
             if (head == null)
                 throw new ArgumentNullException(nameof(head));
@@ -110,6 +122,7 @@ namespace TurboHTTP.Transport.Http1
             _transportReadToken = transportReadToken;
             _transportLifetimeToken = transportLifetimeToken;
             _requestTimeoutSeconds = requestTimeout.TotalSeconds;
+            _idleReadTimeoutMs = idleReadTimeoutMs > 0 ? idleReadTimeoutMs : 0;
             _drainBufferBytes = streamingOptions?.DefaultStreamingReceiveBufferBytes ?? DefaultDrainBufferBytes;
             _bufferedDrainReuseThresholdBytes = streamingOptions?.BufferedDrainReuseThresholdBytes ?? BufferedDrainReuseThresholdBytes;
             if (head.BodyKind == Http11ResponseBodyKind.Chunked)
@@ -180,6 +193,7 @@ namespace TurboHTTP.Transport.Http1
             if (Interlocked.CompareExchange(ref _readInFlight, 1, 0) != 0)
                 throw new InvalidOperationException("Another read of this HTTP/1.1 response body is already in progress.");
 
+            CancellationTokenSource idleSource = null;
             try
             {
                 try
@@ -187,8 +201,19 @@ namespace TurboHTTP.Transport.Http1
                     if (_bodyKind == Http11ResponseBodyKind.Empty)
                         return 0;
 
-                    var read = await _decoder.ReadAsync(destination, GetEffectiveReadToken(ct), ct)
+                    var readToken = GetEffectiveReadToken(ct);
+                    if (_idleReadTimeoutMs > 0)
+                    {
+                        idleSource = ArmIdleReadTimer(readToken);
+                        if (idleSource != null)
+                            readToken = idleSource.Token;
+                    }
+
+                    var read = await _decoder.ReadAsync(destination, readToken, ct)
                         .ConfigureAwait(false);
+                    if (idleSource != null)
+                        DisarmIdleReadTimer(idleSource);
+
                     if (_decoder.IsComplete)
                     {
                         TrySetTrailersResult(_decoder.Trailers);
@@ -203,7 +228,7 @@ namespace TurboHTTP.Transport.Http1
                     // deadline makes an I/O fault or a cancellation the caller did not request a
                     // timeout; an unmapped exception escapes unchanged. A read the token cancelled
                     // (the decoder's OperationCanceledException, #345) always closes the body here.
-                    Exception terminalException = MapReadFailure(ex, ct);
+                    Exception terminalException = MapReadFailure(ex, ct, idleSource);
                     if (terminalException == null)
                         throw;
 
@@ -425,6 +450,48 @@ namespace TurboHTTP.Transport.Http1
             }
         }
 
+        /// <summary>
+        /// Arms the idle-read timer for one read over <paramref name="readToken"/>: reuses the source
+        /// linked to the same token unless its timer already fired, else replaces it. Null once the body
+        /// reached a terminal state (the read then fails or returns on its own). Reads are serialized by
+        /// _readInFlight; _tokenLock orders this against a terminal transition's dispose.
+        /// </summary>
+        private CancellationTokenSource ArmIdleReadTimer(CancellationToken readToken)
+        {
+            lock (_tokenLock)
+            {
+                if (Volatile.Read(ref _terminalState) != 0)
+                    return null;
+
+                var source = _idleReadTokenSource;
+                if (source == null || source.IsCancellationRequested || _idleReadParentToken != readToken)
+                {
+                    source?.Dispose();
+                    source = readToken.CanBeCanceled
+                        ? CancellationTokenSource.CreateLinkedTokenSource(readToken)
+                        : new CancellationTokenSource();
+                    _idleReadTokenSource = source;
+                    _idleReadParentToken = readToken;
+                }
+
+                source.CancelAfter(_idleReadTimeoutMs);
+                return source;
+            }
+        }
+
+        /// <summary>
+        /// Stops the timer a completed read armed. A timer that fired after the bytes arrived leaves the
+        /// source cancelled; the next read replaces it instead of failing.
+        /// </summary>
+        private void DisarmIdleReadTimer(CancellationTokenSource source)
+        {
+            lock (_tokenLock)
+            {
+                if (ReferenceEquals(_idleReadTokenSource, source) && !source.IsCancellationRequested)
+                    source.CancelAfter(Timeout.Infinite);
+            }
+        }
+
         private void CompleteBody()
         {
             if (Interlocked.CompareExchange(ref _terminalState, 1, 0) != 0)
@@ -462,14 +529,19 @@ namespace TurboHTTP.Transport.Http1
         private void DisposeCachedReadTokenSource()
         {
             CancellationTokenSource toDispose;
+            CancellationTokenSource idleToDispose;
             lock (_tokenLock)
             {
                 toDispose = _cachedReadTokenSource;
                 _cachedReadTokenSource = null;
                 _cachedCallerToken = default;
                 _hasCachedCallerToken = false;
+                idleToDispose = _idleReadTokenSource;
+                _idleReadTokenSource = null;
+                _idleReadParentToken = default;
             }
 
+            idleToDispose?.Dispose();
             toDispose?.Dispose();
         }
 
@@ -477,17 +549,35 @@ namespace TurboHTTP.Transport.Http1
         /// Maps a body-read failure: a cancellation or I/O fault while the transport read deadline (and
         /// not <paramref name="ct"/>) is cancelled is a timeout, any other cancellation passes through, and
         /// the rest goes through <see cref="Http11Failure.TryMap"/>. Null means "not ours, rethrow".
+        /// A read the idle-read timer (<paramref name="idleSource"/>) ended, and nothing else did, is the
+        /// idle-read Timeout (#1227).
         /// </summary>
-        private Exception MapReadFailure(Exception ex, CancellationToken ct)
+        private Exception MapReadFailure(Exception ex, CancellationToken ct, CancellationTokenSource idleSource)
         {
             bool deadline = _transportReadToken.CanBeCanceled &&
                 _transportReadToken.IsCancellationRequested &&
                 !ct.IsCancellationRequested;
+            bool idle = !deadline &&
+                idleSource != null &&
+                idleSource.IsCancellationRequested &&
+                !ct.IsCancellationRequested;
+            if (idle && (ex is OperationCanceledException || ex is IOException ||
+                         ex is SocketException || ex is ObjectDisposedException))
+                return CreateIdleReadTimeoutException(ex);
             if (ex is OperationCanceledException)
                 return deadline ? CreateTimeoutException(ex) : ex;
             if (deadline && (ex is IOException || ex is SocketException))
                 return CreateTimeoutException(ex);
             return Http11Failure.TryMap(ex);
+        }
+
+        private UHttpException CreateIdleReadTimeoutException(Exception inner)
+        {
+            return new UHttpException(new UHttpError(
+                UHttpErrorType.Timeout,
+                $"Streamed response body read timed out: no data arrived for {_idleReadTimeoutMs} ms " +
+                "(StreamingOptions.StreamingResponseIdleTimeoutMs)",
+                inner));
         }
 
         private UHttpException CreateTimeoutException(Exception inner)

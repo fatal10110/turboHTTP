@@ -34,7 +34,6 @@ RS0030|Runtime/Transport/Tcp/PollSelectStream.cs|=> ReadAsync(buffer, offset, co
 RS0030|Runtime/Transport/Tcp/PollSelectStream.cs|=> WriteAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
 RS0030|Runtime/Transport/Tcp/SaeaStream.cs|=> ReadAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
 RS0030|Runtime/Transport/Tcp/SaeaStream.cs|=> WriteAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
-RS0030|Runtime/Transport/Tcp/TcpConnectionPool.cs|_scavengeTask?.Wait(TimeSpan.FromMilliseconds(250));
 # CoroutineOperation: Result of a task that already ran to completion (checked before the call).
 RS0030|Runtime/Unity/CoroutineOperation.cs|private static T CompletedResult(Task<T> task) => task.Result;
 RS0030|Runtime/Unity/CoroutineWrapper.cs|var genericMethod = getJsonMethod.MakeGenericMethod(typeof(T));

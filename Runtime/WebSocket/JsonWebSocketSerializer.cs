@@ -29,6 +29,7 @@ namespace TurboHTTP.WebSocket
     /// exception. A JSON <c>null</c> payload deserializes to <c>null</c>. The instance is stateless
     /// and may be shared between connections and threads.
     /// </para>
+    /// <para>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</para>
     /// </remarks>
     public sealed class JsonWebSocketSerializer<T> : IWebSocketMessageSerializer<T>
         where T : class
