@@ -148,11 +148,12 @@ namespace TurboHTTP.Samples.AdvancedFeatures
         void PrintMetrics()
         {
             Debug.Log("=== Metrics ===");
-            var m = _metrics.Metrics;
+            // Snapshot() reads every counter atomically, also on 32-bit IL2CPP players.
+            var m = _metrics.Metrics.Snapshot();
             Debug.Log($"Total Requests: {m.TotalRequests}");
             Debug.Log($"Successful: {m.SuccessfulRequests}");
             Debug.Log($"Failed: {m.FailedRequests}");
-            Debug.Log($"Average response time: {m.GetAverageResponseTimeMs():F0}ms");
+            Debug.Log($"Average response time: {m.AverageResponseTimeMs:F0}ms");
         }
 
         void OnDestroy()

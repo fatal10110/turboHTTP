@@ -25,11 +25,10 @@ namespace TurboHTTP.Observability
         // Number of host keys (OtherHostsKey excluded) added since construction or the last Reset.
         // Guarded by _hostKeysLock.
         private int _trackedHostCount;
-        private long _totalResponseTimeMs;
-        private long _completedRequests;
 
         /// <summary>
-        /// Access collected metrics. Read access is eventually consistent.
+        /// Access collected metrics. Read them through <see cref="HttpMetrics.Snapshot"/>, which reads every
+        /// 64-bit counter atomically.
         /// </summary>
         public HttpMetrics Metrics => _metrics;
 
@@ -85,10 +84,8 @@ namespace TurboHTTP.Observability
 
         internal void RecordCompletion(TimeSpan elapsed)
         {
-            var elapsedMs = (long)elapsed.TotalMilliseconds;
-            var totalResponseTime = Interlocked.Add(ref _totalResponseTimeMs, elapsedMs);
-            var completedCount = Interlocked.Increment(ref _completedRequests);
-            _metrics.SetAverageResponseTimeMs((double)totalResponseTime / completedCount);
+            // The average is computed on read from the sum and count (#1048), not stored by racing writers.
+            _metrics.RecordResponseTime((long)elapsed.TotalMilliseconds);
         }
 
         /// <summary>
@@ -99,9 +96,7 @@ namespace TurboHTTP.Observability
             Interlocked.Exchange(ref _metrics.TotalRequests, 0);
             Interlocked.Exchange(ref _metrics.SuccessfulRequests, 0);
             Interlocked.Exchange(ref _metrics.FailedRequests, 0);
-            Interlocked.Exchange(ref _totalResponseTimeMs, 0);
-            Interlocked.Exchange(ref _completedRequests, 0);
-            _metrics.SetAverageResponseTimeMs(0);
+            _metrics.ResetResponseTimes();
             Interlocked.Exchange(ref _metrics.TotalBytesReceived, 0);
             Interlocked.Exchange(ref _metrics.TotalBytesSent, 0);
             lock (_hostKeysLock)
