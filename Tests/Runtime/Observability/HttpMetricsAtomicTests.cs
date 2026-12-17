@@ -33,8 +33,8 @@ namespace TurboHTTP.Tests.Observability
                 {
                     // Worker w records (w + 1) * 10 ms each time, so every partial average differs from the
                     // final one and a stale stored average is visible.
-                    var elapsed = TimeSpan.FromMilliseconds((w + 1) * 10);
-                    expectedSum += (long)elapsed.TotalMilliseconds * CompletionsPerWorker;
+                    var elapsed = TimeSpan.FromMilliseconds(10.0 * (w + 1));
+                    expectedSum += (long)elapsed.TotalMilliseconds * (long)CompletionsPerWorker;
                     workers[w] = Task.Run(() =>
                     {
                         start.Wait();
