@@ -25,20 +25,26 @@ namespace TurboHTTP.Cache
         /// <summary> Gets or sets whether to revalidate stale entries. Default true. </summary>
         public bool EnableRevalidation { get; set; } = true;
         /// <summary>
-        /// Gets or sets whether a response without explicit freshness (<c>max-age</c>, <c>s-maxage</c>, <c>Expires</c>) is
-        /// not stored. Default true. While true it is checked first, so <see cref="EnableHeuristicFreshness"/> has no
-        /// effect: set this to false as well to store such responses. A response with <c>no-cache</c>/<c>must-revalidate</c>
-        /// and a validator is stored regardless and revalidated before every use.
+        /// Gets or sets whether a response without explicit freshness (<c>max-age</c>, <c>s-maxage</c>, <c>Expires</c>) and
+        /// without a heuristic lifetime (<see cref="EnableHeuristicFreshness"/>) is not stored. Default true. A response
+        /// with <c>no-cache</c>/<c>must-revalidate</c> and a validator is stored regardless and revalidated before every
+        /// use. With this false such a response is stored only if it has a validator (<c>ETag</c> or
+        /// <c>Last-Modified</c>), as already stale, and revalidated before every reuse.
         /// </summary>
         public bool DoNotCacheWithoutFreshness { get; set; } = true;
         /// <summary>
-        /// Gets or sets whether a response without explicit freshness is stored with <see cref="HeuristicFreshnessLifetime"/>
-        /// (RFC 9111 section 4.2.2). Default false. Only takes effect when <see cref="DoNotCacheWithoutFreshness"/> is false.
-        /// With both false the response is stored only if it has a validator (<c>ETag</c> or <c>Last-Modified</c>), as
-        /// already stale, and revalidated before every reuse.
+        /// Gets or sets whether a response without explicit freshness gets a heuristic freshness lifetime (RFC 9111
+        /// section 4.2.2). Default false. The heuristic applies only to a response with a <c>Last-Modified</c> and a
+        /// heuristically cacheable status code (200, 203, 204, 300, 301, 308, 404, 405, 410, 414, 501; RFC 9110 section
+        /// 15.1). Its lifetime is 10 % of the time between <c>Last-Modified</c> and <c>Date</c>, capped by
+        /// <see cref="HeuristicFreshnessLifetime"/>; such a response is stored whatever
+        /// <see cref="DoNotCacheWithoutFreshness"/> says.
         /// </summary>
         public bool EnableHeuristicFreshness { get; set; }
-        /// <summary> Gets or sets the fixed freshness lifetime applied when <see cref="EnableHeuristicFreshness"/> is used. Default one minute. </summary>
+        /// <summary>
+        /// Gets or sets the upper bound of the heuristic freshness lifetime applied when
+        /// <see cref="EnableHeuristicFreshness"/> is set. Default one minute.
+        /// </summary>
         public TimeSpan HeuristicFreshnessLifetime { get; set; } = TimeSpan.FromMinutes(1);
         /// <summary> Gets or sets whether private responses can be cached. Default true. </summary>
         public bool AllowPrivateResponses { get; set; } = true;
@@ -103,6 +109,18 @@ namespace TurboHTTP.Cache
     /// Stores, stale-while-revalidate revalidations and unsafe-method invalidations continue in the background after
     /// the response reaches the caller. <see cref="Dispose"/> cancels them; <see cref="DisposeAsync"/> also waits for
     /// them (bounded) before it completes.
+    /// </para>
+    /// <para>
+    /// Request <c>Cache-Control</c> directives (RFC 9111 section 5.2.1): <c>no-cache</c> (and <c>Pragma: no-cache</c>)
+    /// validates a stored response before use; <c>no-store</c> keeps the response out of storage; <c>max-age</c> and
+    /// <c>min-fresh</c> accept a stored response only while its age is at most max-age and it stays fresh for at least
+    /// min-fresh, otherwise it is validated (no stale-while-revalidate answer is given for them); <c>only-if-cached</c>
+    /// never contacts the network and answers a request without a usable stored response with <c>504 (Gateway
+    /// Timeout)</c>. <c>max-stale</c> is not supported: it never makes the cache serve a stale response.
+    /// </para>
+    /// <para>
+    /// A request whose <c>Host</c> header differs from the authority of its URI bypasses the cache: it is neither
+    /// answered from nor stored in it, because the cache key is built from the URI.
     /// </para>
     /// </remarks>
     public sealed partial class CacheInterceptor : IHttpInterceptor, IDisposable, IAsyncDisposable, IInterceptorRole
@@ -356,8 +374,14 @@ namespace TurboHTTP.Cache
             public readonly bool Public;
             public readonly bool MustRevalidate;
             public readonly TimeSpan? SharedMaxAge;
+            // A present s-maxage / max-age whose (first) value is not delta-seconds: the response is stale (#458).
+            public readonly bool SharedMaxAgeInvalid;
             public readonly TimeSpan? MaxAge;
+            public readonly bool MaxAgeInvalid;
             public readonly TimeSpan? StaleWhileRevalidate;
+            // Request-only directives (RFC 9111 sections 5.2.1.3 and 5.2.1.7, #474).
+            public readonly TimeSpan? MinFresh;
+            public readonly bool OnlyIfCached;
 
             public CacheControlDirectives(
                 bool noStore,
@@ -366,8 +390,12 @@ namespace TurboHTTP.Cache
                 bool @public,
                 bool mustRevalidate,
                 TimeSpan? sharedMaxAge,
+                bool sharedMaxAgeInvalid,
                 TimeSpan? maxAge,
-                TimeSpan? staleWhileRevalidate)
+                bool maxAgeInvalid,
+                TimeSpan? staleWhileRevalidate,
+                TimeSpan? minFresh,
+                bool onlyIfCached)
             {
                 NoStore = noStore;
                 NoCache = noCache;
@@ -375,8 +403,12 @@ namespace TurboHTTP.Cache
                 Public = @public;
                 MustRevalidate = mustRevalidate;
                 SharedMaxAge = sharedMaxAge;
+                SharedMaxAgeInvalid = sharedMaxAgeInvalid;
                 MaxAge = maxAge;
+                MaxAgeInvalid = maxAgeInvalid;
                 StaleWhileRevalidate = staleWhileRevalidate;
+                MinFresh = minFresh;
+                OnlyIfCached = onlyIfCached;
             }
         }
 
@@ -428,7 +460,12 @@ namespace TurboHTTP.Cache
 
                 // RFC 9111 section 3.3: this cache does not store partial content, so a Range/If-Range request
                 // is neither answered from a stored response nor allowed to store its (possibly 206) response.
-                if (!CanCacheMethod(request.Method) || !_policy.EnableCache || IsRangeRequest(request.Headers))
+                // RFC 9110 section 7.1: a caller Host that differs from the URI authority makes the target URI one the
+                // key does not describe, so such a request bypasses the cache (#467).
+                if (!CanCacheMethod(request.Method)
+                    || !_policy.EnableCache
+                    || IsRangeRequest(request.Headers)
+                    || HasForeignHostHeader(request))
                 {
                     await next(request, handler, context, cancellationToken).ConfigureAwait(false);
                     return;
@@ -436,6 +473,12 @@ namespace TurboHTTP.Cache
 
                 var requestCacheControl = ParseCacheControl(request.Headers.GetValues("Cache-Control"));
                 var forceRevalidation = requestCacheControl.NoCache || HasPragmaNoCache(request.Headers);
+                // RFC 9111 section 5.2.1.7: only-if-cached never contacts the network; a request without a usable
+                // stored response gets a 504 instead (#474).
+                var onlyIfCached = requestCacheControl.OnlyIfCached;
+                // RFC 9111 sections 5.2.1.1 and 5.2.1.3: max-age and min-fresh exclude stale responses, so the
+                // stale-while-revalidate answer is not taken for them (#474).
+                var requestLimitsFreshness = requestCacheControl.MaxAge.HasValue || requestCacheControl.MinFresh.HasValue;
                 var baseKey = BuildBaseKey(request.Method, request.Uri, ResolvePartitionToken(request));
                 var lookup = await TryLookupAsync(request, baseKey, cancellationToken).ConfigureAwait(false);
                 if (lookup.Entry != null)
@@ -443,7 +486,7 @@ namespace TurboHTTP.Cache
                     var nowUtc = _utcNow();
                     if (forceRevalidation)
                     {
-                        if (_policy.EnableRevalidation && lookup.Entry.CanRevalidate())
+                        if (!onlyIfCached && _policy.EnableRevalidation && lookup.Entry.CanRevalidate())
                         {
                             await RevalidateAsync(
                                 request,
@@ -458,7 +501,8 @@ namespace TurboHTTP.Cache
                     }
                     else
                     {
-                        if (lookup.Entry.IsFresh(nowUtc))
+                        var isFresh = lookup.Entry.IsFresh(nowUtc);
+                        if (isFresh && SatisfiesRequestFreshness(lookup.Entry, requestCacheControl, nowUtc))
                         {
                             context.RecordEvent("CacheHit", new Dictionary<string, object>
                             {
@@ -468,7 +512,10 @@ namespace TurboHTTP.Cache
                             return;
                         }
 
-                        if (_policy.EnableRevalidation && lookup.Entry.IsStaleWhileRevalidate(nowUtc))
+                        if (!onlyIfCached
+                            && !requestLimitsFreshness
+                            && _policy.EnableRevalidation
+                            && lookup.Entry.IsStaleWhileRevalidate(nowUtc))
                         {
                             context.RecordEvent("CacheHit", new Dictionary<string, object>
                             {
@@ -497,7 +544,7 @@ namespace TurboHTTP.Cache
                             return;
                         }
 
-                        if (_policy.EnableRevalidation && lookup.Entry.CanRevalidate())
+                        if (!onlyIfCached && _policy.EnableRevalidation && lookup.Entry.CanRevalidate())
                         {
                             await RevalidateAsync(
                                 request,
@@ -510,8 +557,13 @@ namespace TurboHTTP.Cache
                             return;
                         }
 
-                        await RemoveUnusableEntryBestEffortAsync(baseKey, lookup, cancellationToken)
-                            .ConfigureAwait(false);
+                        // A fresh entry this request's max-age/min-fresh excludes stays for other requests, and
+                        // only-if-cached leaves storage alone; the network response replaces the entry anyway.
+                        if (!isFresh && !onlyIfCached)
+                        {
+                            await RemoveUnusableEntryBestEffortAsync(baseKey, lookup, cancellationToken)
+                                .ConfigureAwait(false);
+                        }
                     }
                 }
 
@@ -519,6 +571,12 @@ namespace TurboHTTP.Cache
                 {
                     { "key", BuildEventKey(baseKey) }
                 });
+
+                if (onlyIfCached)
+                {
+                    await ServeGatewayTimeoutAsync(handler, request, context).ConfigureAwait(false);
+                    return;
+                }
 
                 await next(
                     request,
@@ -803,14 +861,16 @@ namespace TurboHTTP.Cache
             if (signatures.Length == 0)
                 signatures = new[] { string.Empty };
 
+            // RFC 9111 section 4.1: when several stored responses match, the most recent one is used (#479).
+            CacheLookupResult selected = default;
             for (int i = 0; ; i++)
             {
                 if (i == signatures.Length)
                 {
                     // No synced bucket (e.g. after a restart): the persisted variant record names the Vary
                     // signatures the index cannot know (#470). Read only after the indexed keys missed.
-                    if (!consultRecord)
-                        return default;
+                    if (selected.Entry != null || !consultRecord)
+                        return selected;
 
                     consultRecord = false;
                     signatures = await ReadRecordedSignaturesAsync(baseKey, signatures, cancellationToken)
@@ -832,7 +892,8 @@ namespace TurboHTTP.Cache
                 catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
                 {
                     // RFC 9111 section 3: a cache may always decline to use a stored response, so a storage
-                    // fault is a miss and the request goes to the network (#462).
+                    // fault is a miss and the request goes to the network (#462). An entry found under another
+                    // signature is not used either: the unreadable one may be the more recent response.
                     TurboDiagnostics.Log("[TurboHTTP][Cache] Lookup failed; treating as a miss", ex);
                     return default;
                 }
@@ -843,8 +904,25 @@ namespace TurboHTTP.Cache
                     continue;
                 }
 
-                return new CacheLookupResult(entry, storageKey, signature);
+                if (selected.Entry == null || IsMoreRecent(entry, selected.Entry))
+                    selected = new CacheLookupResult(entry, storageKey, signature);
             }
+        }
+
+        // RFC 9111 section 4.1: "most recent" as determined by the Date header field; the receive time breaks a tie
+        // (Date has one-second resolution) and stands in for a Date that does not parse.
+        private static bool IsMoreRecent(CacheEntry candidate, CacheEntry current)
+        {
+            var candidateDate = TryParseHttpDate(candidate.Headers?.Get("Date"), out var parsedCandidate)
+                ? parsedCandidate
+                : candidate.CachedAtUtc;
+            var currentDate = TryParseHttpDate(current.Headers?.Get("Date"), out var parsedCurrent)
+                ? parsedCurrent
+                : current.CachedAtUtc;
+            if (candidateDate != currentDate)
+                return candidateDate > currentDate;
+
+            return candidate.CachedAtUtc > current.CachedAtUtc;
         }
 
         private PreparedCacheEntry PrepareEntryForStorage(UHttpRequest request, UHttpResponse response, string baseKey)
@@ -880,8 +958,9 @@ namespace TurboHTTP.Cache
             // the headers the cache looked up with, or null when they are the same request.
             requestHeaders = requestHeaders ?? new HttpHeaders();
 
+            // RFC 9110 section 7.6.1, RFC 9111 section 3.1: Cache-Control, Set-Cookie, Vary and Pragma are evaluated on
+            // the fields as received; a field the Connection header names is dropped only from the stored copy (#481).
             var responseHeadersForStorage = responseHeaders?.Clone() ?? new HttpHeaders();
-            StripHopByHopHeaders(responseHeadersForStorage);
 
             var responseCacheControl = ParseCacheControl(responseHeadersForStorage.GetValues("Cache-Control"));
             if (!PassesStorageRules(requestHeaders, responseHeadersForStorage, responseCacheControl))
@@ -898,6 +977,9 @@ namespace TurboHTTP.Cache
                     return default;
             }
 
+            var pragmaNoCache = HasPragmaNoCache(responseHeadersForStorage);
+            StripHopByHopHeaders(responseHeadersForStorage);
+
             // response_time (RFC 9111 section 4.2.3): when the response arrived, not when this background store runs.
             var nowUtc = responseTimeUtc ?? _utcNow();
             EnsureDateHeader(responseHeadersForStorage, nowUtc);
@@ -906,14 +988,21 @@ namespace TurboHTTP.Cache
             var expiresAtUtc = ResolveExpiry(nowUtc, responseCacheControl, responseHeadersForStorage, isSharedCache: false);
             var eTag = responseHeadersForStorage.Get("ETag");
             var lastModified = responseHeadersForStorage.Get("Last-Modified");
-            var pragmaNoCache = HasPragmaNoCache(responseHeadersForStorage);
             // no-cache validates before every reuse (RFC 9111 section 5.2.2.4); must-revalidate only forbids stale reuse
             // (section 5.2.2.2), so a fresh must-revalidate response is a HIT.
             var alwaysValidate = responseCacheControl.NoCache || pragmaNoCache;
             var noStaleReuse = responseCacheControl.MustRevalidate;
 
             if (!expiresAtUtc.HasValue
-                && !TryResolveMissingFreshness(nowUtc, alwaysValidate, noStaleReuse, eTag, lastModified, out expiresAtUtc))
+                && !TryResolveMissingFreshness(
+                    nowUtc,
+                    statusCode,
+                    responseHeadersForStorage,
+                    alwaysValidate,
+                    noStaleReuse,
+                    eTag,
+                    lastModified,
+                    out expiresAtUtc))
             {
                 return default;
             }
@@ -978,17 +1067,19 @@ namespace TurboHTTP.Cache
         }
 
         // A response without explicit freshness (no max-age/s-maxage/Expires). Returns false when it must not be stored.
+        // - heuristic freshness on, a heuristically cacheable status and a Last-Modified: the heuristic lifetime of
+        //   RFC 9111 section 4.2.2, whatever DoNotCacheWithoutFreshness says (#484).
         // - no-cache with a validator: stored without an expiry; AlwaysValidate makes every use revalidate.
-        // - must-revalidate with a validator: stored even under DoNotCacheWithoutFreshness, with a zero lifetime (or the
-        //   heuristic one once DoNotCacheWithoutFreshness is off); never a null expiry: must-revalidate alone allows
-        //   fresh HITs, so null would be a HIT forever.
+        // - must-revalidate with a validator: stored even under DoNotCacheWithoutFreshness, with a zero lifetime; never a
+        //   null expiry: must-revalidate alone allows fresh HITs, so null would be a HIT forever.
         // - DoNotCacheWithoutFreshness: not stored.
-        // - heuristic freshness on: the configured lifetime (RFC 9111 section 4.2.2).
         // - otherwise the freshness lifetime is zero (RFC 9111 section 4.2: no explicit or heuristic lifetime means stale),
         //   exactly like max-age=0: stored only with a validator and revalidated before every reuse. A null expiry would
         //   mean "never expires" (CacheEntry.IsExpired) and serve the response as a HIT forever.
         private bool TryResolveMissingFreshness(
             DateTime nowUtc,
+            HttpStatusCode statusCode,
+            HttpHeaders headers,
             bool alwaysValidate,
             bool noStaleReuse,
             string eTag,
@@ -996,18 +1087,17 @@ namespace TurboHTTP.Cache
             out DateTime? expiresAtUtc)
         {
             expiresAtUtc = null;
+            if (_policy.EnableHeuristicFreshness && TryGetHeuristicLifetime(statusCode, headers, out var heuristicLifetime))
+            {
+                // Like an explicit lifetime, counted from the corrected initial age (RFC 9111 section 4.2.3).
+                expiresAtUtc = AddClamped(nowUtc, heuristicLifetime - TimeSpan.FromSeconds(ParseAgeSeconds(headers)));
+                return true;
+            }
+
             var hasValidator = !string.IsNullOrEmpty(eTag) || !string.IsNullOrEmpty(lastModified);
             var revalidateOnEveryUse = alwaysValidate && hasValidator;
             if (!(hasValidator && (alwaysValidate || noStaleReuse)) && _policy.DoNotCacheWithoutFreshness)
                 return false;
-
-            // Heuristics apply only once DoNotCacheWithoutFreshness is off (documented on the policy). Under it, a
-            // must-revalidate response stored through the validator bypass gets a zero lifetime below, not a fresh HIT.
-            if (_policy.EnableHeuristicFreshness && !_policy.DoNotCacheWithoutFreshness)
-            {
-                expiresAtUtc = AddClamped(nowUtc, _policy.HeuristicFreshnessLifetime);
-                return true;
-            }
 
             if (revalidateOnEveryUse)
                 return true;
@@ -1017,6 +1107,30 @@ namespace TurboHTTP.Cache
                 return false;
 
             expiresAtUtc = nowUtc;
+            return true;
+        }
+
+        // RFC 9111 section 4.2.2: a heuristic applies only to a status code defined as heuristically cacheable (RFC 9110
+        // section 15.1; 206 is never stored here) and is a fraction of the time since Last-Modified: 10 % of
+        // Date - Last-Modified, capped by HeuristicFreshnessLifetime. A Last-Modified at or after Date gives zero (stale).
+        // Without a valid Last-Modified there is no heuristic. headers carry a Date (EnsureDateHeader ran).
+        private bool TryGetHeuristicLifetime(HttpStatusCode statusCode, HttpHeaders headers, out TimeSpan lifetime)
+        {
+            lifetime = TimeSpan.Zero;
+            if (!IsHeuristicallyCacheable(statusCode)
+                || !TryParseHttpDate(headers.Get("Last-Modified"), out var lastModifiedUtc)
+                || !TryParseHttpDate(headers.Get("Date"), out var dateUtc))
+            {
+                return false;
+            }
+
+            if (dateUtc > lastModifiedUtc)
+                lifetime = TimeSpan.FromTicks((dateUtc - lastModifiedUtc).Ticks / 10);
+
+            var cap = CacheDeltaSeconds.ClampLifetime(_policy.HeuristicFreshnessLifetime);
+            if (lifetime > cap)
+                lifetime = cap;
+
             return true;
         }
 
@@ -1058,8 +1172,7 @@ namespace TurboHTTP.Cache
                     mergedHeaders.Add(name, values[j]);
             }
 
-            StripHopByHopHeaders(mergedHeaders);
-
+            // The fields as merged are evaluated before the 304's Connection-named fields leave the stored copy (#481).
             if (!TryResolveVary(mergedHeaders, out var varyHeaders, out var varyIsWildcard))
                 return default;
             if (varyIsWildcard)
@@ -1071,24 +1184,35 @@ namespace TurboHTTP.Cache
                     return default;
             }
 
-            // response_time of the 304; the 304's own Age is corrected by its revalidation request's response_delay.
-            var nowUtc = responseTimeUtc;
-            EnsureDateHeader(mergedHeaders, nowUtc);
-            ApplyResponseDelay(mergedHeaders, requestTimeUtc, nowUtc);
             var cacheControl = ParseCacheControl(mergedHeaders.GetValues("Cache-Control"));
             // A 304 can make the stored response unstorable (no-store, private) or arrive for a request that forbids
             // storing (no-store, Authorization): the same rules as a full response (#487).
             if (!PassesStorageRules(storageRequestHeaders ?? request.Headers, mergedHeaders, cacheControl))
                 return default;
 
+            var pragmaNoCache = HasPragmaNoCache(mergedHeaders);
+            StripHopByHopHeaders(mergedHeaders);
+
+            // response_time of the 304; the 304's own Age is corrected by its revalidation request's response_delay.
+            var nowUtc = responseTimeUtc;
+            EnsureDateHeader(mergedHeaders, nowUtc);
+            ApplyResponseDelay(mergedHeaders, requestTimeUtc, nowUtc);
             var expiresAtUtc = ResolveExpiry(nowUtc, cacheControl, mergedHeaders, isSharedCache: false);
             var eTag = mergedHeaders.Get("ETag");
             var lastModified = mergedHeaders.Get("Last-Modified");
-            var alwaysValidate = cacheControl.NoCache || HasPragmaNoCache(mergedHeaders);
+            var alwaysValidate = cacheControl.NoCache || pragmaNoCache;
             var noStaleReuse = cacheControl.MustRevalidate;
 
             if (!expiresAtUtc.HasValue
-                && !TryResolveMissingFreshness(nowUtc, alwaysValidate, noStaleReuse, eTag, lastModified, out expiresAtUtc))
+                && !TryResolveMissingFreshness(
+                    nowUtc,
+                    existing.StatusCode,
+                    mergedHeaders,
+                    alwaysValidate,
+                    noStaleReuse,
+                    eTag,
+                    lastModified,
+                    out expiresAtUtc))
             {
                 return default;
             }
@@ -1147,6 +1271,72 @@ namespace TurboHTTP.Cache
                 headers,
                 new BufferedResponseBodySource(entry.Body, entry.Trailers),
                 context).ConfigureAwait(false);
+        }
+
+        // RFC 9111 section 5.2.1.7: only-if-cached without a usable stored response is answered with 504 (Gateway
+        // Timeout), a normal response (CLAUDE.md section 3), with the handler lifecycle of a network response.
+        private static async Task ServeGatewayTimeoutAsync(IHttpHandler handler, UHttpRequest request, RequestContext context)
+        {
+            var headers = new HttpHeaders();
+            headers.Set("Content-Length", "0");
+            headers.Set("X-Cache", "MISS");
+            handler.OnRequestStart(request, context);
+            await handler.OnResponseStartAsync(
+                (int)HttpStatusCode.GatewayTimeout,
+                headers,
+                new BufferedResponseBodySource(ReadOnlyMemory<byte>.Empty),
+                context).ConfigureAwait(false);
+        }
+
+        // RFC 9111 sections 5.2.1.1 and 5.2.1.3 (#474): a fresh entry still answers only a request whose max-age admits
+        // its current age and whose min-fresh its remaining freshness. The age is the exact one (the corrected initial
+        // age plus the resident time, not rounded down), so max-age=0, the reload idiom, validates any entry that has
+        // aged at all.
+        private static bool SatisfiesRequestFreshness(
+            CacheEntry entry,
+            in CacheControlDirectives requestCacheControl,
+            DateTime nowUtc)
+        {
+            if (requestCacheControl.MaxAge.HasValue)
+            {
+                var residentTime = nowUtc > entry.CachedAtUtc ? nowUtc - entry.CachedAtUtc : TimeSpan.Zero;
+                var age = TimeSpan.FromSeconds(ParseAgeSeconds(entry.Headers)) + residentTime;
+                if (age > requestCacheControl.MaxAge.Value)
+                    return false;
+            }
+
+            // An entry without an expiry never expires, so it satisfies any min-fresh.
+            if (requestCacheControl.MinFresh.HasValue
+                && entry.ExpiresAtUtc.HasValue
+                && entry.ExpiresAtUtc.Value - nowUtc < requestCacheControl.MinFresh.Value)
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        // RFC 9110 section 7.1: Host carries the authority of the target URI. One the caller set to anything other than
+        // the request URI's authority (or several Host lines) names a target the cache key does not hold (#467).
+        private static bool HasForeignHostHeader(UHttpRequest request)
+        {
+            var values = request.Headers.GetValues("Host");
+            if (values.Count == 0)
+                return false;
+
+            if (values.Count > 1 || request.Uri == null || !request.Uri.IsAbsoluteUri)
+                return true;
+
+            var host = values[0]?.Trim();
+            if (string.IsNullOrEmpty(host))
+                return true;
+
+            var uri = request.Uri;
+            return !string.Equals(host, uri.Authority, StringComparison.OrdinalIgnoreCase)
+                   && !string.Equals(
+                       host,
+                       uri.Host + ":" + uri.Port.ToString(CultureInfo.InvariantCulture),
+                       StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool ShouldConsiderForStorage(HttpMethod requestMethod, HttpStatusCode responseStatusCode)
@@ -1500,11 +1690,45 @@ namespace TurboHTTP.Cache
             if (evictedVariant != null)
                 await RemoveEvictedVariantAsync(evictedVariant).ConfigureAwait(false);
 
+            var supersededRemoved = await RemoveSupersededVariantsAsync(baseKey, prepared.Signature).ConfigureAwait(false);
+
             // Rewritten on every Vary store, not only when the list changes, so an LRU store keeps the record at
             // least as recent as the variant it lists. A re-created bucket (#1387) replaces the record too: the
             // variants the old record lists are queued for removal.
-            if (recordSynced && (prepared.Signature.Length != 0 || evictedVariant != null || recreated))
+            if (recordSynced && (prepared.Signature.Length != 0 || evictedVariant != null || recreated || supersededRemoved))
                 await WriteVariantRecordAsync(baseKey).ConfigureAwait(false);
+        }
+
+        // RFC 9111 section 4.1 (#479): a response stored with one Vary signature supersedes the stored responses of
+        // every other signature for its target (the origin changed what it varies on). Runs inside the base key's
+        // mutation. Each entry leaves storage before the index, so a failed removal keeps it tracked (and reachable
+        // by unsafe-method invalidation); the lookup then still prefers the most recent response. Like the variant
+        // record write, only interceptor disposal cancels it, so a caller's cancellation after SetAsync never leaves
+        // the record behind the index.
+        private async Task<bool> RemoveSupersededVariantsAsync(string baseKey, string signature)
+        {
+            var superseded = GetOtherSignatureStorageKeys(baseKey, signature);
+            if (superseded == null)
+                return false;
+
+            var removed = false;
+            for (int i = 0; i < superseded.Length; i++)
+            {
+                try
+                {
+                    await _policy.Storage.RemoveAsync(superseded[i], _backgroundWorkToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!IsCallerCancellation(ex, _backgroundWorkToken))
+                {
+                    TurboDiagnostics.Log("[TurboHTTP][Cache] Removal of a superseded variant failed", ex);
+                    continue;
+                }
+
+                UnregisterStoredVariant(baseKey, superseded[i]);
+                removed = true;
+            }
+
+            return removed;
         }
 
         // The evicted variant has already left the index. A skipped storage removal would leave it
