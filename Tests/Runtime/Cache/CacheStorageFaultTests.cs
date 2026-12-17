@@ -218,7 +218,9 @@ namespace TurboHTTP.Tests.Cache
                 Assert.IsNotNull(cancellation, "Caller cancellation must propagate, not be logged as a storage fault.");
                 Assert.AreEqual(1, Volatile.Read(ref responseStarts));
                 Assert.AreEqual(1, body.AbortCount, "The undelivered response body must be aborted.");
-                Assert.AreEqual(1, storage.RemoveHookCalls, "Cancellation stops the remaining invalidation keys.");
+                // RFC 9111 section 4.4 (#463): the invalidation runs on the interceptor's background token, so the
+                // caller's cancellation does not stop the remaining keys (GET and HEAD base keys at least).
+                Assert.GreaterOrEqual(storage.RemoveHookCalls, 2, "Caller cancellation stopped the remaining invalidation keys.");
             }).GetAwaiter().GetResult();
         }
 

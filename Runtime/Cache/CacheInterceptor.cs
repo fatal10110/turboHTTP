@@ -93,7 +93,19 @@ namespace TurboHTTP.Cache
     /// <summary>
     /// RFC-aware cache interceptor with conditional revalidation support.
     /// </summary>
-    public sealed partial class CacheInterceptor : IHttpInterceptor, IDisposable, IInterceptorRole
+    /// <remarks>
+    /// <para>
+    /// Storage writes and removals of one cache key run one at a time, in order; the interceptor never calls
+    /// <see cref="ICacheStorage"/> while it holds one of its own locks, so a slow or blocking storage call delays only
+    /// the requests of its own key.
+    /// </para>
+    /// <para>
+    /// Stores, stale-while-revalidate revalidations and unsafe-method invalidations continue in the background after
+    /// the response reaches the caller. <see cref="Dispose"/> cancels them; <see cref="DisposeAsync"/> also waits for
+    /// them (bounded) before it completes.
+    /// </para>
+    /// </remarks>
+    public sealed partial class CacheInterceptor : IHttpInterceptor, IDisposable, IAsyncDisposable, IInterceptorRole
     {
         // Pipeline ordering role, checked by UHttpClient (#55).
         InterceptorRole IInterceptorRole.Role => InterceptorRole.Cache;
@@ -160,6 +172,8 @@ namespace TurboHTTP.Cache
         private readonly LinkedList<string> _variantLru = new LinkedList<string>();
         private int _variantIndexCapacity;
         private int _maxVariantsPerBaseKey = DefaultMaxVariantsPerBaseKey;
+        // Guards _pendingMutations only. A mutation is queued under it and started after it is released (#493): no
+        // interceptor lock is held across an ICacheStorage call.
         private readonly object _pendingMutationLock = new object();
         // Base keys with a stale-while-revalidate background revalidation in flight (#475), guarded by
         // _backgroundRevalidationLock. Bounded by _maxBackgroundRevalidations; each key is released by its task's finally.
@@ -170,6 +184,24 @@ namespace TurboHTTP.Cache
         private readonly CancellationTokenSource _backgroundWorkCancellation = new CancellationTokenSource();
         // Captured once: CancellationTokenSource.Token throws after Dispose, the captured token does not.
         private readonly CancellationToken _backgroundWorkToken;
+        // Background tasks not yet completed (stores, revalidations, eviction removals, invalidations; #490), guarded by
+        // _backgroundWorkLock. _backgroundWorkDrained is created by dispose and completed when the count reaches zero.
+        private readonly object _backgroundWorkLock = new object();
+        private int _backgroundWorkCount;
+        private TaskCompletionSource<object> _backgroundWorkDrained;
+        // Completed by the dispose that won _disposed, once owned storage is released.
+        private readonly TaskCompletionSource<object> _disposeCompletion =
+            new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Ticks; Interlocked (a 64-bit field on 32-bit IL2CPP). Replaced only by tests.
+        private long _disposeDrainTimeoutTicks = DefaultDisposeDrainTimeout.Ticks;
+        // RFC 9111 section 4.4 (#491): when each base key was last invalidated by an unsafe method, guarded by
+        // _invalidationLock. A store whose request started before that time is dropped. Bounded by
+        // MaxTrackedInvalidations: when full it is cleared and _invalidationFloorUtc (the latest invalidation it held)
+        // applies to every base key instead.
+        private readonly object _invalidationLock = new object();
+        private readonly Dictionary<string, DateTime> _invalidatedAtUtc = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+        private DateTime _invalidationFloorUtc = DateTime.MinValue;
+        private DateTime _latestInvalidationUtc = DateTime.MinValue;
         private Func<IStreamingCacheAccumulator> _streamingAccumulatorFactory =
             static () => new SegmentedBufferStreamingCacheAccumulator();
         // Clock for freshness and age (lookup, store, 304 merge, served Age). Replaced only by tests.
@@ -252,25 +284,41 @@ namespace TurboHTTP.Cache
             }
         }
 
-        private sealed class PreparedEntryState
-        {
-            public readonly PreparedCacheEntry Prepared;
-
-            public PreparedEntryState(PreparedCacheEntry prepared)
-            {
-                Prepared = prepared;
-            }
-        }
-
         private sealed class ReplacementState
         {
             public readonly PreparedCacheEntry Prepared;
             public readonly string ExistingStorageKey;
+            public readonly CacheEntry ExistingEntry;
 
-            public ReplacementState(PreparedCacheEntry prepared, string existingStorageKey)
+            public ReplacementState(PreparedCacheEntry prepared, string existingStorageKey, CacheEntry existingEntry)
             {
                 Prepared = prepared;
                 ExistingStorageKey = existingStorageKey;
+                ExistingEntry = existingEntry;
+            }
+        }
+
+        private sealed class RemovalState
+        {
+            public readonly string StorageKey;
+            public readonly CacheEntry ExpectedEntry;
+
+            public RemovalState(string storageKey, CacheEntry expectedEntry)
+            {
+                StorageKey = storageKey;
+                ExpectedEntry = expectedEntry;
+            }
+        }
+
+        private sealed class BackgroundWorkState
+        {
+            public readonly CacheInterceptor Owner;
+            public readonly string Operation;
+
+            public BackgroundWorkState(CacheInterceptor owner, string operation)
+            {
+                Owner = owner;
+                Operation = operation;
             }
         }
 
@@ -336,17 +384,15 @@ namespace TurboHTTP.Cache
         /// Initializes a new instance of the <see cref="CacheInterceptor"/> with an optional policy.
         /// </summary>
         public CacheInterceptor(CachePolicy policy = null)
+            : this(policy ?? new CachePolicy(), ownsStorage: policy == null)
         {
-            if (policy == null)
-            {
-                _policy = new CachePolicy();
-                _ownsStorage = true;
-            }
-            else
-            {
-                _policy = policy;
-                _ownsStorage = false;
-            }
+        }
+
+        // ownsStorage: the interceptor disposes the storage. Only the public constructor's default policy and tests set it.
+        internal CacheInterceptor(CachePolicy policy, bool ownsStorage)
+        {
+            _policy = policy ?? throw new ArgumentNullException(nameof(policy));
+            _ownsStorage = ownsStorage;
 
             if (_policy.Storage == null)
                 throw new ArgumentNullException(nameof(policy), "CachePolicy.Storage cannot be null.");
@@ -428,12 +474,26 @@ namespace TurboHTTP.Cache
                             {
                                 { "key", BuildEventKey(baseKey) }
                             });
-                            await ServeCachedEntryAsync(handler, lookup.Entry, request, context, "STALE").ConfigureAwait(false);
-
                             // One background revalidation per base key and at most _maxBackgroundRevalidations in total
                             // (#475); a stale hit that finds its key in flight or the bound reached is served STALE only.
-                            if (TryBeginBackgroundRevalidation(baseKey))
-                                StartBackgroundRevalidation(request, next, baseKey, lookup);
+                            // The request is cloned before the response starts: the caller may dispose it from then on
+                            // (#476). The clone and the slot are released here if serving fails.
+                            var revalidationRequest = TryBeginBackgroundRevalidation(baseKey)
+                                ? CloneForBackgroundRevalidation(request, baseKey)
+                                : null;
+                            try
+                            {
+                                await ServeCachedEntryAsync(handler, lookup.Entry, request, context, "STALE").ConfigureAwait(false);
+                            }
+                            catch
+                            {
+                                if (revalidationRequest != null)
+                                    AbandonBackgroundRevalidation(revalidationRequest, baseKey);
+                                throw;
+                            }
+
+                            if (revalidationRequest != null)
+                                StartBackgroundRevalidation(revalidationRequest, next, baseKey, lookup);
                             return;
                         }
 
@@ -450,7 +510,7 @@ namespace TurboHTTP.Cache
                             return;
                         }
 
-                        await RemoveUnusableEntryBestEffortAsync(baseKey, lookup.StorageKey, cancellationToken)
+                        await RemoveUnusableEntryBestEffortAsync(baseKey, lookup, cancellationToken)
                             .ConfigureAwait(false);
                     }
                 }
@@ -533,7 +593,7 @@ namespace TurboHTTP.Cache
             // queued removal runs before the replacement's store (both keyed by baseKey).
             try
             {
-                await RemoveStoredEntryAsync(baseKey, lookup.StorageKey, cancellationToken).ConfigureAwait(false);
+                await RemoveStoredEntryAsync(baseKey, lookup.StorageKey, lookup.Entry, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
             {
@@ -547,25 +607,41 @@ namespace TurboHTTP.Cache
                 cancellationToken).ConfigureAwait(false);
         }
 
-        // Called with the base key's background slot held (TryBeginBackgroundRevalidation); the slot passes to the
-        // background task, which releases it in its finally, or is released here when the task cannot start.
-        private void StartBackgroundRevalidation(
-            UHttpRequest request,
-            DispatchFunc next,
-            string baseKey,
-            CacheLookupResult lookup)
+        // Called with the base key's background slot held (TryBeginBackgroundRevalidation); the slot is released here
+        // when the clone fails.
+        private UHttpRequest CloneForBackgroundRevalidation(UHttpRequest request, string baseKey)
         {
-            UHttpRequest revalidationRequest;
             try
             {
-                revalidationRequest = request.Clone();
+                return request.Clone();
             }
             catch
             {
                 EndBackgroundRevalidation(baseKey);
                 throw;
             }
+        }
 
+        private void AbandonBackgroundRevalidation(UHttpRequest revalidationRequest, string baseKey)
+        {
+            try
+            {
+                revalidationRequest.Dispose();
+            }
+            finally
+            {
+                EndBackgroundRevalidation(baseKey);
+            }
+        }
+
+        // Takes over the clone and the base key's background slot: RunBackgroundRevalidationAsync disposes the one and
+        // releases the other in its finally, on every path.
+        private void StartBackgroundRevalidation(
+            UHttpRequest revalidationRequest,
+            DispatchFunc next,
+            string baseKey,
+            CacheLookupResult lookup)
+        {
             QueueBackgroundWork(
                 RunBackgroundRevalidationAsync(
                     revalidationRequest,
@@ -648,26 +724,70 @@ namespace TurboHTTP.Cache
             }
         }
 
-        // Invalidates the requester's partition and, when that is not the shared one, the shared partition too (#466).
-        private async Task InvalidateUriAsync(Uri uri, string partitionToken, CancellationToken cancellationToken)
+        // Queues the invalidation of uri in the requester's partition and, when that is not the shared one, in the
+        // shared partition too (#466). The removals run on the background token (#463): the non-error response has
+        // arrived, so RFC 9111 section 4.4 requires them whatever the caller does next; only dispose cancels them.
+        // Each base key also records the invalidation time, which drops the store of a GET that started before it (#491).
+        private void QueueUriInvalidation(Uri uri, string partitionToken, DateTime invalidatedAtUtc, List<Task> invalidations)
         {
-            await InvalidateUriInPartitionAsync(uri, partitionToken, cancellationToken).ConfigureAwait(false);
+            QueueUriInvalidationInPartition(uri, partitionToken, invalidatedAtUtc, invalidations);
             if (partitionToken != null)
-                await InvalidateUriInPartitionAsync(uri, null, cancellationToken).ConfigureAwait(false);
+                QueueUriInvalidationInPartition(uri, null, invalidatedAtUtc, invalidations);
         }
 
-        private async Task InvalidateUriInPartitionAsync(Uri uri, string partitionToken, CancellationToken cancellationToken)
+        private void QueueUriInvalidationInPartition(
+            Uri uri,
+            string partitionToken,
+            DateTime invalidatedAtUtc,
+            List<Task> invalidations)
         {
-            var getBase = BuildBaseKey(HttpMethod.GET, uri, partitionToken);
-            var headBase = BuildBaseKey(HttpMethod.HEAD, uri, partitionToken);
-            await QueueMutationAndWaitAsync(
-                getBase,
-                static (owner, baseKey, token, state) => owner.InvalidateBaseKeyCoreAsync(baseKey, token),
-                cancellationToken).ConfigureAwait(false);
-            await QueueMutationAndWaitAsync(
-                headBase,
-                static (owner, baseKey, token, state) => owner.InvalidateBaseKeyCoreAsync(baseKey, token),
-                cancellationToken).ConfigureAwait(false);
+            QueueBaseKeyInvalidation(BuildBaseKey(HttpMethod.GET, uri, partitionToken), invalidatedAtUtc, invalidations);
+            QueueBaseKeyInvalidation(BuildBaseKey(HttpMethod.HEAD, uri, partitionToken), invalidatedAtUtc, invalidations);
+        }
+
+        private void QueueBaseKeyInvalidation(string baseKey, DateTime invalidatedAtUtc, List<Task> invalidations)
+        {
+            RecordInvalidation(baseKey, invalidatedAtUtc);
+            var invalidation = QueueMutationAsync(
+                baseKey,
+                static (owner, key, token, state) => owner.InvalidateBaseKeyCoreAsync(key, token),
+                _backgroundWorkToken);
+            // Owned by the background tracker too, so dispose waits for it after the caller stops waiting. Its
+            // faults reach the caller, which logs them; the tracker does not log them again.
+            QueueBackgroundWork(invalidation, null);
+            invalidations.Add(invalidation);
+        }
+
+        private void RecordInvalidation(string baseKey, DateTime invalidatedAtUtc)
+        {
+            lock (_invalidationLock)
+            {
+                if (_invalidatedAtUtc.Count >= MaxTrackedInvalidations && !_invalidatedAtUtc.ContainsKey(baseKey))
+                {
+                    // Bounded: the floor stands in for every cleared key. It can only drop more stores, never keep
+                    // one that precedes an invalidation.
+                    _invalidationFloorUtc = _latestInvalidationUtc;
+                    _invalidatedAtUtc.Clear();
+                }
+
+                if (!_invalidatedAtUtc.TryGetValue(baseKey, out var previous) || previous < invalidatedAtUtc)
+                    _invalidatedAtUtc[baseKey] = invalidatedAtUtc;
+                if (_latestInvalidationUtc < invalidatedAtUtc)
+                    _latestInvalidationUtc = invalidatedAtUtc;
+            }
+        }
+
+        // RFC 9111 section 4.4 (#491): a response to a request that started before the last invalidation of its base key
+        // may predate the unsafe change, so storing it would bring the invalidated representation back.
+        private bool PrecedesInvalidation(string baseKey, DateTime requestTimeUtc)
+        {
+            lock (_invalidationLock)
+            {
+                if (requestTimeUtc < _invalidationFloorUtc)
+                    return true;
+
+                return _invalidatedAtUtc.TryGetValue(baseKey, out var invalidatedAtUtc) && requestTimeUtc < invalidatedAtUtc;
+            }
         }
 
         private async Task<CacheLookupResult> TryLookupAsync(
@@ -1071,13 +1191,47 @@ namespace TurboHTTP.Cache
         }
 
         /// <summary>
-        /// Cancels background revalidation work and disposes the storage when this interceptor created it.
-        /// A storage supplied through <see cref="CachePolicy.Storage"/> is owned by the caller.
+        /// Cancels background work (stores, stale-while-revalidate revalidations, invalidations) and returns without
+        /// waiting for it. A storage this interceptor created is disposed once that work has finished, or after
+        /// 5 seconds if it has not; use <see cref="DisposeAsync"/> to wait for that.
+        /// A storage supplied through <see cref="CachePolicy.Storage"/> is owned by the caller and is not disposed.
         /// </summary>
         public void Dispose()
         {
-            if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0)
+            if (!TryBeginDispose())
                 return;
+
+            // Owned by _disposeCompletion: CompleteDisposeAsync catches and logs its own faults.
+            _ = CompleteDisposeAsync();
+        }
+
+        /// <summary>
+        /// Cancels background work (stores, stale-while-revalidate revalidations, invalidations) and completes once
+        /// that work has finished, or after 5 seconds if it has not, and a storage this
+        /// interceptor created has been disposed. A storage supplied through <see cref="CachePolicy.Storage"/> is
+        /// owned by the caller: dispose it after this completes so no background store reaches a disposed storage.
+        /// Calling it again, or after <see cref="Dispose"/>, returns the same completion.
+        /// </summary>
+        /// <returns>A task that completes when the interceptor has finished disposing.</returns>
+        public ValueTask DisposeAsync()
+        {
+            if (TryBeginDispose())
+                return new ValueTask(CompleteDisposeAsync());
+
+            return new ValueTask(_disposeCompletion.Task);
+        }
+
+        // The longest time dispose waits for background work before it disposes a storage this interceptor created. The
+        // work is cancelled first, so it normally finishes well before.
+        internal static readonly TimeSpan DefaultDisposeDrainTimeout = TimeSpan.FromSeconds(5);
+
+        // Bound of _invalidatedAtUtc (#491).
+        internal const int MaxTrackedInvalidations = 1024;
+
+        private bool TryBeginDispose()
+        {
+            if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0)
+                return false;
 
             try
             {
@@ -1089,8 +1243,56 @@ namespace TurboHTTP.Cache
                 _backgroundWorkCancellation.Dispose();
             }
 
-            if (_ownsStorage && _policy.Storage is IDisposable disposableStorage)
-                disposableStorage.Dispose();
+            return true;
+        }
+
+        // #490: owned storage is disposed only after the background work drained or the bound elapsed, so a store
+        // in flight never reaches a disposed storage. Never throws; completes _disposeCompletion on every path.
+        private async Task CompleteDisposeAsync()
+        {
+            try
+            {
+                var drained = BeginBackgroundWorkDrain();
+                if (!drained.IsCompleted)
+                {
+                    using (var delayCancellation = new CancellationTokenSource())
+                    {
+                        var bound = Task.Delay(
+                            TimeSpan.FromTicks(Interlocked.Read(ref _disposeDrainTimeoutTicks)),
+                            delayCancellation.Token);
+                        var first = await Task.WhenAny(drained, bound).ConfigureAwait(false);
+                        delayCancellation.Cancel();
+                        if (!ReferenceEquals(first, drained))
+                            TurboDiagnostics.Log("[TurboHTTP][Cache] Background work did not finish before dispose");
+                    }
+                }
+
+                if (_ownsStorage && _policy.Storage is IDisposable disposableStorage)
+                    disposableStorage.Dispose();
+            }
+            catch (Exception ex)
+            {
+                TurboDiagnostics.Log("[TurboHTTP][Cache] Dispose failed", ex);
+            }
+            finally
+            {
+                _disposeCompletion.TrySetResult(null);
+            }
+        }
+
+        private Task BeginBackgroundWorkDrain()
+        {
+            TaskCompletionSource<object> drained;
+            lock (_backgroundWorkLock)
+            {
+                drained = _backgroundWorkDrained ??=
+                    new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+                if (_backgroundWorkCount != 0)
+                    return drained.Task;
+            }
+
+            drained.TrySetResult(null);
+            return drained.Task;
         }
 
         private void ThrowIfDisposed()
@@ -1161,16 +1363,20 @@ namespace TurboHTTP.Cache
             HttpHeaders lookupRequestHeaders,
             CancellationToken cancellationToken)
         {
-            // Detach from the response completion callback (and from _pendingMutationLock, which
-            // QueueMutationAsync holds while it starts this mutation inline) onto the thread pool
-            // before snapshotting the body. Task.Yield would resume on the caller's
-            // SynchronizationContext, and a foreground lookup of this key waits on this task (#245).
+            // Detach from the response completion callback (QueueMutationAsync starts this mutation
+            // inline on the caller's thread) onto the thread pool before snapshotting the body.
+            // Task.Yield would resume on the caller's SynchronizationContext, and a foreground lookup
+            // of this key waits on this task (#245).
             await new ThreadPoolHop();
 
             try
             {
                 // Checked inside the try so the pooled body is returned on cancel-before-start too.
                 if (cancellationToken.IsCancellationRequested)
+                    return;
+
+                // Runs after every invalidation of this key queued before it (#491).
+                if (requestTimeUtc.HasValue && PrecedesInvalidation(baseKey, requestTimeUtc.Value))
                     return;
 
                 var statusCodeForStorage = (HttpStatusCode)statusCode;
@@ -1225,26 +1431,14 @@ namespace TurboHTTP.Cache
             }
         }
 
-        private Task StorePreparedEntryQueuedAsync(
-            string baseKey,
-            PreparedCacheEntry prepared,
-            CancellationToken cancellationToken)
-        {
-            return QueueMutationAndWaitAsync(
-                baseKey,
-                static (owner, key, token, state) =>
-                {
-                    var queuedState = (PreparedEntryState)state;
-                    return owner.StorePreparedEntryCoreAsync(key, queuedState.Prepared, token);
-                },
-                cancellationToken,
-                new PreparedEntryState(prepared));
-        }
-
+        // RFC 9111 section 4.3.4: the 304 freshens the stored response it validated, and only that one (#477). The
+        // merge is skipped when the entry under existingStorageKey is no longer the looked-up one (replaced by a newer
+        // response, invalidated or removed meanwhile): a late 304 never overwrites a newer stored entry.
         private Task ReplaceStoredEntryAsync(
             string baseKey,
             PreparedCacheEntry prepared,
             string existingStorageKey,
+            CacheEntry existingEntry,
             CancellationToken cancellationToken)
         {
             return QueueMutationAndWaitAsync(
@@ -1252,27 +1446,38 @@ namespace TurboHTTP.Cache
                 static (owner, key, token, state) =>
                 {
                     var replacementState = (ReplacementState)state;
-                    return owner.ReplaceStoredEntryCoreAsync(
+                    return owner.ReplaceStoredEntryIfCurrentCoreAsync(
                         key,
                         replacementState.Prepared,
                         replacementState.ExistingStorageKey,
+                        replacementState.ExistingEntry,
                         token);
                 },
                 cancellationToken,
-                new ReplacementState(prepared, existingStorageKey));
+                new ReplacementState(prepared, existingStorageKey, existingEntry));
         }
 
+        // Every removal of a looked-up entry runs through the base key's mutation queue and only while the stored
+        // entry is still the looked-up one (#477): a newer entry stored since the lookup is kept.
         private Task RemoveStoredEntryAsync(
             string baseKey,
             string storageKey,
+            CacheEntry expectedEntry,
             CancellationToken cancellationToken)
         {
             return QueueMutationAndWaitAsync(
                 baseKey,
                 static (owner, key, token, state) =>
-                    owner.RemoveStoredEntryCoreAsync(key, (string)state, token),
+                {
+                    var removalState = (RemovalState)state;
+                    return owner.RemoveStoredEntryIfCurrentCoreAsync(
+                        key,
+                        removalState.StorageKey,
+                        removalState.ExpectedEntry,
+                        token);
+                },
                 cancellationToken,
-                storageKey);
+                new RemovalState(storageKey, expectedEntry));
         }
 
         private async Task StorePreparedEntryCoreAsync(
@@ -1309,16 +1514,48 @@ namespace TurboHTTP.Cache
             return _policy.Storage.RemoveAsync(evictedVariant, _backgroundWorkToken);
         }
 
-        private async Task ReplaceStoredEntryCoreAsync(
+        private async Task ReplaceStoredEntryIfCurrentCoreAsync(
             string baseKey,
             PreparedCacheEntry prepared,
             string existingStorageKey,
+            CacheEntry existingEntry,
             CancellationToken cancellationToken)
         {
+            var current = await _policy.Storage.GetAsync(existingStorageKey, cancellationToken).ConfigureAwait(false);
+            if (!IsSameStoredEntry(current, existingEntry))
+                return;
+
             await StorePreparedEntryCoreAsync(baseKey, prepared, cancellationToken).ConfigureAwait(false);
 
             if (!string.Equals(existingStorageKey, prepared.Entry.Key, StringComparison.Ordinal))
                 await RemoveStoredEntryCoreAsync(baseKey, existingStorageKey, cancellationToken).ConfigureAwait(false);
+        }
+
+        private async Task RemoveStoredEntryIfCurrentCoreAsync(
+            string baseKey,
+            string storageKey,
+            CacheEntry expectedEntry,
+            CancellationToken cancellationToken)
+        {
+            // A missing entry is still unregistered (and its record updated); only a different entry is kept.
+            var current = await _policy.Storage.GetAsync(storageKey, cancellationToken).ConfigureAwait(false);
+            if (current != null && !IsSameStoredEntry(current, expectedEntry))
+                return;
+
+            await RemoveStoredEntryCoreAsync(baseKey, storageKey, cancellationToken).ConfigureAwait(false);
+        }
+
+        // Storages may return copies (ICacheStorage ownership rule), so identity is by value: a later store of the same
+        // key gets a new CachedAtUtc, and the validators and body length catch a store within the same clock tick.
+        private static bool IsSameStoredEntry(CacheEntry current, CacheEntry expected)
+        {
+            return current != null
+                   && expected != null
+                   && current.CachedAtUtc == expected.CachedAtUtc
+                   && current.ExpiresAtUtc == expected.ExpiresAtUtc
+                   && string.Equals(current.ETag, expected.ETag, StringComparison.Ordinal)
+                   && string.Equals(current.LastModified, expected.LastModified, StringComparison.Ordinal)
+                   && current.Body.Length == expected.Body.Length;
         }
 
         private async Task RemoveStoredEntryCoreAsync(
@@ -1343,22 +1580,20 @@ namespace TurboHTTP.Cache
         // A stale entry that cannot be revalidated is dropped before the request goes to the network. Storage is
         // best-effort on the foreground path (#462): a failed removal is logged and the entry stays indexed, so
         // unsafe-method invalidation still reaches it and the network response's store replaces it.
+        // Queued like every other removal and skipped when a newer entry replaced the looked-up one (#477).
         private async Task RemoveUnusableEntryBestEffortAsync(
             string baseKey,
-            string storageKey,
+            CacheLookupResult lookup,
             CancellationToken cancellationToken)
         {
             try
             {
-                await _policy.Storage.RemoveAsync(storageKey, cancellationToken).ConfigureAwait(false);
+                await RemoveStoredEntryAsync(baseKey, lookup.StorageKey, lookup.Entry, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
             {
                 TurboDiagnostics.Log("[TurboHTTP][Cache] Removal of an unusable entry failed", ex);
-                return;
             }
-
-            UnregisterStoredVariant(baseKey, storageKey);
         }
 
         private async Task InvalidateBaseKeyCoreAsync(string baseKey, CancellationToken cancellationToken)
@@ -1432,13 +1667,19 @@ namespace TurboHTTP.Cache
             if (mutation == null)
                 throw new ArgumentNullException(nameof(mutation));
 
+            // #493: the slot is reserved under the lock, but the mutation (and so any ICacheStorage call) starts only
+            // once the lock is released: RunQueuedMutationAsync first awaits startGate, which is completed below. The
+            // gate's continuation runs inline, so the mutation still starts on this thread, just outside the lock.
+            var startGate = new TaskCompletionSource<object>();
             Task queuedTask;
             lock (_pendingMutationLock)
             {
                 _pendingMutations.TryGetValue(baseKey, out var previousTask);
-                queuedTask = RunQueuedMutationAsync(baseKey, previousTask, mutation, state, cancellationToken);
+                queuedTask = RunQueuedMutationAsync(baseKey, startGate.Task, previousTask, mutation, state, cancellationToken);
                 _pendingMutations[baseKey] = queuedTask;
             }
+
+            startGate.SetResult(null);
 
             _ = queuedTask.ContinueWith(
                 static (task, mutationState) =>
@@ -1465,9 +1706,17 @@ namespace TurboHTTP.Cache
             if (pendingTask == null)
                 return;
 
-            if (pendingTask.IsCompleted || !cancellationToken.CanBeCanceled)
+            await WaitForCompletionAsync(pendingTask, cancellationToken).ConfigureAwait(false);
+            await AwaitIgnoringFaultAsync(pendingTask).ConfigureAwait(false);
+        }
+
+        // Completes when task completes (whatever its outcome, which the caller observes) or throws when
+        // cancellationToken is cancelled first; task itself keeps running.
+        private static async Task WaitForCompletionAsync(Task task, CancellationToken cancellationToken)
+        {
+            if (task.IsCompleted || !cancellationToken.CanBeCanceled)
             {
-                await AwaitIgnoringFaultAsync(pendingTask).ConfigureAwait(false);
+                await AwaitIgnoringFaultAsync(task).ConfigureAwait(false);
                 return;
             }
 
@@ -1477,12 +1726,10 @@ namespace TurboHTTP.Cache
                        static state => ((TaskCompletionSource<object>)state).TrySetCanceled(),
                        cancellationTask))
             {
-                var completedTask = await Task.WhenAny(pendingTask, cancellationTask.Task).ConfigureAwait(false);
-                if (!ReferenceEquals(completedTask, pendingTask))
+                var completedTask = await Task.WhenAny(task, cancellationTask.Task).ConfigureAwait(false);
+                if (!ReferenceEquals(completedTask, task))
                     await cancellationTask.Task.ConfigureAwait(false);
             }
-
-            await AwaitIgnoringFaultAsync(pendingTask).ConfigureAwait(false);
         }
 
         private static async Task AwaitIgnoringFaultAsync(Task task)
@@ -1500,11 +1747,15 @@ namespace TurboHTTP.Cache
 
         private async Task RunQueuedMutationAsync(
             string baseKey,
+            Task startGate,
             Task previousTask,
             Func<CacheInterceptor, string, CancellationToken, object, Task> mutation,
             object state,
             CancellationToken cancellationToken)
         {
+            // Returns to QueueMutationAsync (still under _pendingMutationLock) here; resumes after the lock is released.
+            await startGate.ConfigureAwait(false);
+
             if (previousTask != null)
             {
                 try
@@ -1539,19 +1790,57 @@ namespace TurboHTTP.Cache
             }
         }
 
-        private static void QueueBackgroundWork(Task task, string operation)
+        // Takes ownership of a background task (#490): it is counted until it completes, dispose waits for the count to
+        // reach zero before it disposes owned storage, and its fault is logged under operation (null: the foreground
+        // caller observes and logs it).
+        private void QueueBackgroundWork(Task task, string operation)
         {
+            if (task.IsCompleted)
+            {
+                LogBackgroundFault(task, operation);
+                return;
+            }
+
+            lock (_backgroundWorkLock)
+            {
+                _backgroundWorkCount++;
+            }
+
             _ = task.ContinueWith(
                 static (t, state) =>
                 {
-                    var ex = t.Exception?.GetBaseException();
-                    if (ex != null)
-                        TurboDiagnostics.Log("[TurboHTTP][Cache] Background " + state + " failed", ex);
+                    var workState = (BackgroundWorkState)state;
+                    workState.Owner.EndBackgroundWork(t, workState.Operation);
                 },
-                operation,
+                new BackgroundWorkState(this, operation),
                 CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously | TaskContinuationOptions.OnlyOnFaulted,
+                TaskContinuationOptions.ExecuteSynchronously,
                 TaskScheduler.Default);
+        }
+
+        private void EndBackgroundWork(Task task, string operation)
+        {
+            LogBackgroundFault(task, operation);
+
+            TaskCompletionSource<object> drained = null;
+            lock (_backgroundWorkLock)
+            {
+                _backgroundWorkCount--;
+                if (_backgroundWorkCount == 0)
+                    drained = _backgroundWorkDrained;
+            }
+
+            drained?.TrySetResult(null);
+        }
+
+        private static void LogBackgroundFault(Task task, string operation)
+        {
+            if (operation == null || !task.IsFaulted)
+                return;
+
+            var ex = task.Exception?.GetBaseException();
+            if (ex != null)
+                TurboDiagnostics.Log("[TurboHTTP][Cache] Background " + operation + " failed", ex);
         }
 
         internal long MaxCacheableResponseBodyBytes => _policy.MaxCacheableResponseBodyBytes;
@@ -1593,6 +1882,32 @@ namespace TurboHTTP.Cache
                 }
             }
         }
+
+        internal int BackgroundWorkCount
+        {
+            get
+            {
+                lock (_backgroundWorkLock)
+                {
+                    return _backgroundWorkCount;
+                }
+            }
+        }
+
+        /// <summary>Test seam: how long dispose waits for background work before it disposes owned storage.</summary>
+        internal TimeSpan DisposeDrainTimeout
+        {
+            get => TimeSpan.FromTicks(Interlocked.Read(ref _disposeDrainTimeoutTicks));
+            set => Interlocked.Exchange(ref _disposeDrainTimeoutTicks, value.Ticks);
+        }
+
+        /// <summary>Test seam (#493): true when the calling thread holds one of the interceptor's locks.</summary>
+        internal bool IsHoldingInterceptorLock =>
+            Monitor.IsEntered(_pendingMutationLock)
+            || Monitor.IsEntered(_indexLock)
+            || Monitor.IsEntered(_backgroundRevalidationLock)
+            || Monitor.IsEntered(_backgroundWorkLock)
+            || Monitor.IsEntered(_invalidationLock);
 
         internal int PendingMutationCount
         {

@@ -17,14 +17,27 @@ namespace TurboHTTP.Cache
             CancellationToken cancellationToken)
         {
             var invalidationTargets = CollectInvalidationTargets(requestUri, responseHeaders ?? HttpHeaders.Empty);
+
+            // RFC 9111 section 4.4: the non-error response is in hand, so every invalidation is queued now on the
+            // background token (#463) and runs even if the caller cancels; cancellationToken only stops this request
+            // waiting for it. Later lookups and stores of each key still queue behind its invalidation.
+            var invalidatedAtUtc = GetUtcNow();
+            var invalidations = new List<Task>(invalidationTargets.Count * 4);
             for (int i = 0; i < invalidationTargets.Count; i++)
-                await InvalidateUriAsync(invalidationTargets[i], partitionToken, cancellationToken).ConfigureAwait(false);
+                QueueUriInvalidation(invalidationTargets[i], partitionToken, invalidatedAtUtc, invalidations);
+
+            var allInvalidations = Task.WhenAll(invalidations);
+            await WaitForCompletionAsync(allInvalidations, cancellationToken).ConfigureAwait(false);
+            await allInvalidations.ConfigureAwait(false);
 
             context.RecordEvent("CacheInvalidated", new Dictionary<string, object>
             {
                 { "uri", UrlRedaction.RedactUrl(NormalizeUri(requestUri)) },
                 { "count", invalidationTargets.Count }
             });
+
+            // The invalidation is done either way; a caller that cancelled meanwhile still gets its cancellation (#462).
+            cancellationToken.ThrowIfCancellationRequested();
         }
 
         private async ValueTask CompleteNotModifiedRevalidationAsync(
@@ -66,10 +79,9 @@ namespace TurboHTTP.Cache
             {
                 try
                 {
-                    if (!string.Equals(lookup.StorageKey, merged.Entry.Key, StringComparison.Ordinal))
-                        await ReplaceStoredEntryAsync(baseKey, merged, lookup.StorageKey, cancellationToken).ConfigureAwait(false);
-                    else
-                        await StorePreparedEntryQueuedAsync(baseKey, merged, cancellationToken).ConfigureAwait(false);
+                    // Skipped when the stored entry is no longer the validated one (#477).
+                    await ReplaceStoredEntryAsync(baseKey, merged, lookup.StorageKey, lookup.Entry, cancellationToken)
+                        .ConfigureAwait(false);
                 }
                 catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
                 {
@@ -82,7 +94,7 @@ namespace TurboHTTP.Cache
 
             try
             {
-                await RemoveStoredEntryAsync(baseKey, lookup.StorageKey, cancellationToken).ConfigureAwait(false);
+                await RemoveStoredEntryAsync(baseKey, lookup.StorageKey, lookup.Entry, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
             {
@@ -127,7 +139,7 @@ namespace TurboHTTP.Cache
                 // RFC 9111 section 4.3.3: the new response is authoritative and the stored one is no longer
                 // valid. The replacement (when storable) is stored by CacheStoringHandler after its body
                 // completes; storage is keyed by baseKey, so the queued removal runs before that store.
-                await RemoveStoredEntryAsync(baseKey, lookup.StorageKey, cancellationToken).ConfigureAwait(false);
+                await RemoveStoredEntryAsync(baseKey, lookup.StorageKey, lookup.Entry, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
