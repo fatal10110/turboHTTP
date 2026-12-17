@@ -53,6 +53,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 while (now > (seen = Volatile.Read(ref peak)) &&
                        Interlocked.CompareExchange(ref peak, now, seen) != seen)
                 {
+                    // Retry the compare-and-swap until peak holds the maximum seen so far.
                 }
 
                 release.Wait();
@@ -84,8 +85,6 @@ namespace TurboHTTP.Tests.Transport.Tls
                     timedOut++;
             }
 
-            Assert.AreEqual(maxRunning, Volatile.Read(ref invocations), "Only MaxRunning verifier threads may start.");
-            Assert.LessOrEqual(Volatile.Read(ref peak), maxRunning);
             Assert.AreEqual(maxRunning, timedOut);
             Assert.AreEqual(callers - maxRunning, busy);
             Assert.AreEqual(maxRunning, limits.Running, "Abandoned calls keep their slot until they return.");
@@ -93,6 +92,11 @@ namespace TurboHTTP.Tests.Transport.Tls
             release.Set();
             Assert.IsTrue(SpinWait.SpinUntil(() => limits.Running == 0 && limits.Abandoned == 0, 10000),
                 "Returning bridges must give their slots back.");
+
+            // Running == 0 means every started call ran its bridge and its finally, so the
+            // counts no longer depend on when the worker threads were scheduled.
+            Assert.AreEqual(maxRunning, Volatile.Read(ref invocations), "Only MaxRunning verifier threads may start.");
+            Assert.LessOrEqual(Volatile.Read(ref peak), maxRunning);
 
             var after = ServerCertificateVerifier.Verify(new[] { Leaf }, Host, Now,
                 (chain, host, time) => new CertificateVerificationResult(
