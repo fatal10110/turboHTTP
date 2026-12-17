@@ -38,6 +38,13 @@ M:System.Reflection.Assembly.LoadModule(System.String,System.Byte[],System.Byte[
 M:System.Reflection.Assembly.ReflectionOnlyLoad(System.String);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
 M:System.Reflection.Assembly.ReflectionOnlyLoad(System.Byte[]);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
 M:System.Reflection.Assembly.ReflectionOnlyLoadFrom(System.String);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.AppDomain.Load(System.String);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.AppDomain.Load(System.Reflection.AssemblyName);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.AppDomain.Load(System.Byte[]);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.AppDomain.Load(System.Byte[],System.Byte[]);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.Reflection.Assembly.GetType(System.String);By-name type lookup: High stripping removes the type, AOT may lack its code (#186); use typeof or a registry
+M:System.Reflection.Assembly.GetType(System.String,System.Boolean);By-name type lookup: High stripping removes the type, AOT may lack its code (#186); use typeof or a registry
+M:System.Reflection.Assembly.GetType(System.String,System.Boolean,System.Boolean);By-name type lookup: High stripping removes the type, AOT may lack its code (#186); use typeof or a registry
 M:System.Reflection.Assembly.GetTypes;Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
 M:System.Reflection.Assembly.GetExportedTypes;Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
 

@@ -7,8 +7,8 @@ analyzer to BannedSymbols.txt) and checks that every banned call raises RS0030, 
 (awaiting, object.GetType, Array.CreateInstance, new T()) do not, and that shadow_build.py would report each
 hit as a new warning (it is not in analyzer-baseline.txt), which fails check.sh. RS0030 matches exact
 documentation ids, so each overload has its own line: before #876 only Activator.CreateInstance(Type) was
-banned and the other Activator, Type.GetType, Assembly.Load*/GetTypes and UnityWebRequest lines compiled
-without a warning.
+banned and the other Activator, Type.GetType, Assembly.Load*/GetType/GetTypes, AppDomain.Load and
+UnityWebRequest lines compiled without a warning.
 
 Needs the .NET SDK (dotnet on PATH); no Unity DLLs (a stub stands in for UnityWebRequest). Builds in
 .build/banned-symbols-selftest.
@@ -97,6 +97,13 @@ namespace TurboHTTP.BannedSymbolsSelfTest
             Assembly.UnsafeLoadFrom("a.dll"); // banned
             asm.LoadModule("m", raw); // banned
             asm.LoadModule("m", raw, raw); // banned
+            AppDomain.CurrentDomain.Load("A"); // banned
+            AppDomain.CurrentDomain.Load(n); // banned
+            AppDomain.CurrentDomain.Load(raw); // banned
+            AppDomain.CurrentDomain.Load(raw, raw); // banned
+            asm.GetType("A"); // banned
+            asm.GetType("A", true); // banned
+            asm.GetType("A", true, true); // banned
             asm.GetTypes(); // banned
             asm.GetExportedTypes(); // banned
         }
