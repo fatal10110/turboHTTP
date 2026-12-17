@@ -20,7 +20,7 @@ namespace TurboHTTP.WebSocket
         /// <summary>Unlimited retries with the default backoff.</summary>
         public static readonly WebSocketReconnectPolicy Infinite = new WebSocketReconnectPolicy(maxRetries: -1);
 
-        /// <summary>Creates a policy. <paramref name="maxRetries"/> -1 retries forever and 0 disables reconnection; the delays default to 1 s and 30 s; <paramref name="reconnectOnCloseCode"/> decides which close codes reconnect (default: 1001, 1006, 1011, 1012 and 1013).</summary>
+        /// <summary>Creates a policy. <paramref name="maxRetries"/> -1 retries forever and 0 disables reconnection; the delays default to 1 s and 30 s, and <paramref name="maxDelay"/> is at most <see cref="int.MaxValue"/> milliseconds (about 24.8 days); <paramref name="reconnectOnCloseCode"/> decides which close codes reconnect (default: 1001, 1006, 1011, 1012 and 1013).</summary>
         public WebSocketReconnectPolicy(
             int maxRetries = 5,
             TimeSpan? initialDelay = null,
@@ -41,6 +41,14 @@ namespace TurboHTTP.WebSocket
                 throw new ArgumentOutOfRangeException(nameof(maxDelay), "Max delay must be greater than zero.");
             if (resolvedMaxDelay < resolvedInitialDelay)
                 throw new ArgumentOutOfRangeException(nameof(maxDelay), "Max delay must be >= initial delay.");
+            // #1142: every delay is at most MaxDelay and runs through Task.Delay, which rejects more than
+            // int.MaxValue milliseconds on Mono and IL2CPP.
+            if (resolvedMaxDelay > WebSocketConnectionOptions.MaxTimerDelay)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(maxDelay),
+                    "Max delay must be <= int.MaxValue milliseconds (about 24.8 days).");
+            }
             if (backoffMultiplier < 1.0)
                 throw new ArgumentOutOfRangeException(nameof(backoffMultiplier), "Backoff multiplier must be >= 1.0.");
             if (jitterFactor < 0.0 || jitterFactor > 1.0)

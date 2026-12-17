@@ -61,11 +61,15 @@ namespace TurboHTTP.WebSocket
         /// connection without waiting further. <see cref="TimeSpan.Zero"/> means no limit on every one
         /// of these paths: only the caller's cancellation token, <c>Abort</c> or disposal ends them.
         /// <c>DisposeAsync</c> bounds its whole close by this value, or by the 5 s default when it is zero, so
-        /// disposal never waits on a silent peer indefinitely.
+        /// disposal never waits on a silent peer indefinitely. At most <see cref="int.MaxValue"/> milliseconds
+        /// (about 24.8 days); <see cref="Validate"/> rejects a larger value.
         /// </summary>
         public TimeSpan CloseHandshakeTimeout { get; set; } = WebSocketConstants.DefaultCloseHandshakeTimeout;
 
-        /// <summary> Timeout for the initial HTTP upgrade handshake. </summary>
+        /// <summary>
+        /// Timeout for the initial HTTP upgrade handshake: greater than zero and at most <see cref="int.MaxValue"/>
+        /// milliseconds (about 24.8 days).
+        /// </summary>
         public TimeSpan HandshakeTimeout { get; set; } = WebSocketConstants.DefaultHandshakeTimeout;
 
         /// <summary>
@@ -77,7 +81,10 @@ namespace TurboHTTP.WebSocket
         /// </summary>
         public int MaxHandshakeHeaderBytes { get; set; } = WebSocketHandshakeValidator.DefaultMaxResponseHeaderBytes;
 
-        /// <summary> Interval for sending automated keep-alive pings. </summary>
+        /// <summary>
+        /// Interval for sending automated keep-alive pings (zero disables them). At most <see cref="int.MaxValue"/>
+        /// milliseconds (about 24.8 days).
+        /// </summary>
         public TimeSpan PingInterval { get; set; } = WebSocketConstants.DefaultPingInterval;
 
         /// <summary>
@@ -88,6 +95,7 @@ namespace TurboHTTP.WebSocket
         /// and the reply after it is sent. Any bytes received from the peer during a window extend the wait by
         /// another window, since a Pong cannot overtake a frame in transit; a silent window gets a short grace
         /// re-check (at most one second, never longer than this timeout) before the peer is declared dead.
+        /// At most <see cref="int.MaxValue"/> milliseconds (about 24.8 days).
         /// </summary>
         public TimeSpan PongTimeout { get; set; } = WebSocketConstants.DefaultPongTimeout;
 
@@ -125,7 +133,8 @@ namespace TurboHTTP.WebSocket
         public int DnsTimeoutMs { get; set; } = 10000;
 
         /// <summary>
-        /// Optional socket connect timeout. Use <see cref="Timeout.InfiniteTimeSpan"/> to disable.
+        /// Optional socket connect timeout. Use <see cref="Timeout.InfiniteTimeSpan"/> to disable; any other value
+        /// is at most <see cref="int.MaxValue"/> milliseconds (about 24.8 days).
         /// </summary>
         public TimeSpan ConnectTimeout { get; set; } = Timeout.InfiniteTimeSpan;
 
@@ -288,6 +297,23 @@ namespace TurboHTTP.WebSocket
             };
         }
 
+        /// <summary>
+        /// Largest delay a timer accepts (#1142): <c>CancellationTokenSource.CancelAfter</c>, its constructor and
+        /// <c>Task.Delay</c> throw <see cref="ArgumentOutOfRangeException"/> above <see cref="int.MaxValue"/>
+        /// milliseconds (about 24.8 days) on Mono and IL2CPP.
+        /// </summary>
+        internal static readonly TimeSpan MaxTimerDelay = TimeSpan.FromTicks(int.MaxValue * TimeSpan.TicksPerMillisecond);
+
+        private static void ThrowIfAboveTimerLimit(TimeSpan value, string name, string hint)
+        {
+            if (value > MaxTimerDelay)
+            {
+                throw new ArgumentOutOfRangeException(
+                    name,
+                    "Must be <= int.MaxValue milliseconds (about 24.8 days)." + hint);
+            }
+        }
+
         /// <summary>Throws <see cref="ArgumentException"/> (or <see cref="ArgumentOutOfRangeException"/>) when a setting is out of range or unsupported.</summary>
         public void Validate()
         {
@@ -307,15 +333,19 @@ namespace TurboHTTP.WebSocket
                 throw new ArgumentOutOfRangeException(nameof(DnsTimeoutMs), "Must be > 0.");
             if (CloseHandshakeTimeout < TimeSpan.Zero)
                 throw new ArgumentOutOfRangeException(nameof(CloseHandshakeTimeout), "Must be >= 0.");
+            ThrowIfAboveTimerLimit(CloseHandshakeTimeout, nameof(CloseHandshakeTimeout), " Use TimeSpan.Zero for no limit.");
             if (HandshakeTimeout <= TimeSpan.Zero)
                 throw new ArgumentOutOfRangeException(nameof(HandshakeTimeout), "Must be > 0.");
+            ThrowIfAboveTimerLimit(HandshakeTimeout, nameof(HandshakeTimeout), string.Empty);
             if (MaxHandshakeHeaderBytes < WebSocketHandshakeValidator.MinResponseHeaderBytes
                 || MaxHandshakeHeaderBytes > WebSocketHandshakeValidator.MaxResponseHeaderBytesLimit)
                 throw new ArgumentOutOfRangeException(nameof(MaxHandshakeHeaderBytes), "Must be between 1024 and 1048576.");
             if (PingInterval < TimeSpan.Zero)
                 throw new ArgumentOutOfRangeException(nameof(PingInterval), "Must be >= 0.");
+            ThrowIfAboveTimerLimit(PingInterval, nameof(PingInterval), " Use TimeSpan.Zero to disable keep-alive pings.");
             if (PongTimeout < TimeSpan.Zero)
                 throw new ArgumentOutOfRangeException(nameof(PongTimeout), "Must be >= 0.");
+            ThrowIfAboveTimerLimit(PongTimeout, nameof(PongTimeout), " Use TimeSpan.Zero to disable pong checking.");
             if (MetricsUpdateMessageInterval < 0)
                 throw new ArgumentOutOfRangeException(nameof(MetricsUpdateMessageInterval), "Must be >= 0.");
             if (MetricsUpdateInterval < TimeSpan.Zero)
@@ -325,6 +355,7 @@ namespace TurboHTTP.WebSocket
 
             if (ConnectTimeout != Timeout.InfiniteTimeSpan && ConnectTimeout < TimeSpan.Zero)
                 throw new ArgumentOutOfRangeException(nameof(ConnectTimeout), "Must be >= 0 or Timeout.InfiniteTimeSpan.");
+            ThrowIfAboveTimerLimit(ConnectTimeout, nameof(ConnectTimeout), " Use Timeout.InfiniteTimeSpan for no limit.");
 
             if (FragmentationThreshold > MaxFrameSize)
                 throw new ArgumentException("FragmentationThreshold must be <= MaxFrameSize.");

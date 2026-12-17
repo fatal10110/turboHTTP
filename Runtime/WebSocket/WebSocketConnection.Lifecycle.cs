@@ -12,6 +12,9 @@ namespace TurboHTTP.WebSocket
         public void Abort()
         {
             AbortCore(validateDisposed: true);
+
+            // #1117: an aborted connection's backlog is never read; its pooled buffers go back now.
+            DrainReceiveQueue();
         }
 
         public void Dispose()
@@ -23,6 +26,22 @@ namespace TurboHTTP.WebSocket
             // and then fail with WebSocketException, not ObjectDisposed/SemaphoreFull (#84). SemaphoreSlim
             // holds no unmanaged resource unless AvailableWaitHandle is used, which it never is here.
             AbortCore(validateDisposed: false);
+            DrainReceiveQueue();
+        }
+
+        /// <summary>
+        /// Completes the receive queue and disposes every message still in it, returning their pooled
+        /// buffers (#1117). Called by <see cref="Abort"/>, <see cref="Dispose"/>, <see cref="DisposeAsync"/>
+        /// and the owning client once nothing will read the queue again; a normal close keeps the backlog
+        /// readable ahead of the closed error (#217). A message a concurrent ReceiveAsync already dequeued
+        /// belongs to that caller; anything the receive loop offers afterwards finds the queue completed and
+        /// is disposed there.
+        /// </summary>
+        internal void DrainReceiveQueue()
+        {
+            WebSocketReceiveFrontEnd.CompleteAndDrain(
+                Volatile.Read(ref _receiveQueue),
+                Volatile.Read(ref _terminalError));
         }
 
         /// <summary>
@@ -62,6 +81,10 @@ namespace TurboHTTP.WebSocket
             catch
             {
                 AbortCore(validateDisposed: false);
+            }
+            finally
+            {
+                DrainReceiveQueue();
             }
         }
 
@@ -120,18 +143,36 @@ namespace TurboHTTP.WebSocket
             if (Interlocked.CompareExchange(ref _finalized, 1, 0) != 0)
                 return;
 
-            _hasCloseStatus = true;
-            _closeStatus = status;
+            // RFC 6455 section 7.1.5 (#1127): once a valid Close frame was received its status is the connection
+            // close code, whatever ends the connection afterwards (a failed or timed-out reply, a reset before the
+            // server's FIN, an abort). The peer closed cleanly, so none of those is a connection failure: no
+            // terminal error and no Error event.
+            var received = Volatile.Read(ref _receivedCloseStatus);
+            if (received != null)
+            {
+                status = received.Value;
+                terminalError = null;
+            }
+
+            // #1126: one immutable holder, published whole; FinalizeClose runs once (_finalized).
+            Volatile.Write(ref _closeStatus, new CloseStatusHolder(status));
 
             if (terminalError != null)
-                _terminalError = terminalError;
+                Volatile.Write(ref _terminalError, terminalError);
 
             // #1116: Error and StateChanged(Closed) are raised once the teardown below is done, so a
             // throwing (or re-entrant) handler cannot leave the connection half finalized.
             _remoteCloseTcs.TrySetResult(status);
 
-            CancelAndDisposeAfterTaskCompletion(ref _keepAliveCts, _keepAliveTask);
-            CancelAndDisposeAfterTaskCompletion(ref _lifecycleCts, _receiveLoopTask);
+            // #1138: each source is taken before its owner task is read. ConnectAsync publishes the timer task
+            // before the timer source, so a source taken here comes with its task; one published after this
+            // ran is released by ConnectAsync's finalization re-check.
+            CancelAndDisposeAfterTaskCompletion(
+                Interlocked.Exchange(ref _keepAliveCts, null),
+                Volatile.Read(ref _keepAliveTask));
+            CancelAndDisposeAfterTaskCompletion(
+                Interlocked.Exchange(ref _lifecycleCts, null),
+                Volatile.Read(ref _receiveLoopTask));
             Interlocked.Exchange(ref _pongWaiter, null)?.TrySetCanceled();
 
             _receiveQueue?.Complete(terminalError);
@@ -186,11 +227,9 @@ namespace TurboHTTP.WebSocket
             SafeDispose(Interlocked.Exchange(ref _stream, null));
             ReleaseResources();
 
-            if (_healthMonitor != null)
-            {
-                _healthMonitor.OnQualityChanged -= HandleHealthQualityChanged;
-                _healthMonitor = null;
-            }
+            var healthMonitor = Interlocked.Exchange(ref _healthMonitor, null);
+            if (healthMonitor != null)
+                healthMonitor.OnQualityChanged -= HandleHealthQualityChanged;
 
             if (terminalError != null)
                 WebSocketCallbacks.Invoke(Error, this, terminalError, "[TurboHTTP] A WebSocket Error handler threw.");
@@ -246,7 +285,11 @@ namespace TurboHTTP.WebSocket
             ref CancellationTokenSource ctsField,
             Task ownerTask)
         {
-            var cts = Interlocked.Exchange(ref ctsField, null);
+            CancelAndDisposeAfterTaskCompletion(Interlocked.Exchange(ref ctsField, null), ownerTask);
+        }
+
+        private static void CancelAndDisposeAfterTaskCompletion(CancellationTokenSource cts, Task ownerTask)
+        {
             if (cts == null)
                 return;
 
@@ -298,7 +341,7 @@ namespace TurboHTTP.WebSocket
             }
 
             var snapshot = metrics.GetSnapshot();
-            _healthMonitor?.RecordMetricsSnapshot(snapshot);
+            Volatile.Read(ref _healthMonitor)?.RecordMetricsSnapshot(snapshot);
 
             WebSocketCallbacks.Invoke(MetricsUpdated, this, snapshot, "[TurboHTTP] A WebSocket MetricsUpdated handler threw.");
         }
@@ -427,14 +470,13 @@ namespace TurboHTTP.WebSocket
 
         private async Task ObserveReceiveLoopTerminationAsync()
         {
-            var receiveLoopTask = _receiveLoopTask;
+            var receiveLoopTask = Volatile.Read(ref _receiveLoopTask);
             if (receiveLoopTask == null)
                 return;
 
-            var completed = await Task.WhenAny(receiveLoopTask, Task.Delay(TimeSpan.FromSeconds(1)))
-                .ConfigureAwait(false);
-
-            if (!ReferenceEquals(completed, receiveLoopTask))
+            // CompletesWithinAsync cancels its delay when the loop ends first: no timer outlives the wait (#1092).
+            if (!await CompletesWithinAsync(receiveLoopTask, TimeSpan.FromSeconds(1), CancellationToken.None)
+                    .ConfigureAwait(false))
                 return;
 
             try
