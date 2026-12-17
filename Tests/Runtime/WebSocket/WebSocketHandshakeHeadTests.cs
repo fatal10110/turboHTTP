@@ -15,9 +15,8 @@ namespace TurboHTTP.Tests.WebSocket
     /// #1153: the opening-handshake response head is read and parsed by the reader the HTTP/1.1
     /// transport shares (Core.Internal), so it rejects the heads Http11ResponseParser rejects (RFC 9112
     /// Sections 2.3, 4, 5.1; RFC 9110 Section 5), and its size cap is
-    /// <see cref="WebSocketConnectionOptions.MaxHandshakeHeaderBytes"/>. One known divergence: obs-fold
-    /// (RFC 9112 Section 5.2) is unfolded by Http11ResponseParser (#651) but still rejected by the
-    /// handshake until #1430.
+    /// <see cref="WebSocketConnectionOptions.MaxHandshakeHeaderBytes"/>. Both unfold obs-fold
+    /// (RFC 9112 Section 5.2: #651 for the parser, #1430 for the handshake).
     /// </summary>
     [TestFixture]
     public sealed class WebSocketHandshakeHeadTests
@@ -38,6 +37,10 @@ namespace TurboHTTP.Tests.WebSocket
             new object[] { "HTTP/2.0 status line", "HTTP/2.0 101 Switching Protocols", null, null },
             new object[] { "lowercase version", "http/1.1 101 Switching Protocols", null, null },
             new object[] { "two-digit status", "HTTP/1.1 10 Switching Protocols", null, null },
+            // RFC 9112 Section 2.2: a whitespace-led line right after the status line folds nothing.
+            new object[] { "whitespace-led first field line", "HTTP/1.1 101 Switching Protocols\r\n X-Info: a", null, null },
+            // The joined value is checked as a whole (RFC 9110 Section 5.5).
+            new object[] { "control char in a folded value", "HTTP/1.1 101 Switching Protocols", null, "X-Info: a\r\n b\u0001c" },
         };
 
         [TestCaseSource(nameof(MalformedHeads))]
@@ -62,11 +65,12 @@ namespace TurboHTTP.Tests.WebSocket
             });
         }
 
-        // obs-fold continuation lines: the HTTP/1.1 parser replaces each fold with SP (RFC 9112 Section 5.2,
-        // #651); the handshake head stays strict until #1430.
+        // obs-fold continuation lines: both the handshake (#1430) and the HTTP/1.1 parser (#651) replace
+        // each fold with SP (RFC 9112 Section 5.2); a continuation never becomes a field of its own.
         [TestCase("obs-fold", "X-Info: a\r\n folded: b", "a folded: b")]
         [TestCase("tab-led line", "X-Info: a\r\n\tfolded: b", "a folded: b")]
-        public void ValidateAsync_ObsFold_RejectedWhileHttp11ParserUnfolds(string fault, string extraLines, string unfolded)
+        [TestCase("several folds", "X-Info:\r\n a \r\n \t \r\n\tb", "a b")]
+        public void ValidateAsync_ObsFold_UnfoldedLikeTheHttp11Parser(string fault, string extraLines, string unfolded)
         {
             AssertAsync.Run(async () =>
             {
@@ -74,8 +78,10 @@ namespace TurboHTTP.Tests.WebSocket
                 var head = BuildHead(request.ClientKey, "HTTP/1.1 101 Switching Protocols", null, extraLines);
 
                 var result = await ValidateAsync(request, head).ConfigureAwait(false);
-                Assert.IsFalse(result.Success, fault + ": the handshake accepted an obs-fold head.");
-                Assert.IsFalse(result.ErrorMessage.Contains("folded"), fault + ": the error echoed the header line.");
+                Assert.IsTrue(result.Success, fault + ": " + result.ErrorMessage);
+                Assert.AreEqual(unfolded, result.ResponseHeaders.Get("X-Info"), fault + ": the handshake did not unfold.");
+                Assert.AreEqual(1, result.ResponseHeaders.GetValues("X-Info").Count);
+                Assert.IsNull(result.ResponseHeaders.Get("folded"), fault + ": a continuation became a field.");
 
                 using var stream = new MemoryStream(Latin1(head));
                 using var parsed = await Http11ResponseParser.ParseHeadAsync(stream, HttpMethod.GET, CancellationToken.None)
