@@ -27,9 +27,18 @@ namespace TurboHTTP.JSON.Lite
     /// .NET Core returns infinity). Values below the smallest subnormal round to zero.</para>
     /// <para>Number error messages never embed more than 32 characters of the token, so a hostile
     /// document cannot inflate exception messages or logs.</para>
+    /// <para>Nesting is limited to 64 levels and the number of values (objects, arrays, strings,
+    /// numbers, literals; object keys are not counted) to <see cref="MaxNodes"/>, default
+    /// <see cref="DefaultMaxNodes"/>, so a small document cannot allocate an unbounded number of
+    /// containers (RFC 8259 section 9 lets parsers limit size and nesting).</para>
     /// </remarks>
     public sealed class JsonReader
     {
+        /// <summary>
+        /// Default for <see cref="MaxNodes"/>: 1,000,000 values per document.
+        /// </summary>
+        public const int DefaultMaxNodes = 1_000_000;
+
         private const int MaxDepth = 64;
 
         // Upper bound on the characters of a number token quoted in an error message (#1041).
@@ -39,14 +48,43 @@ namespace TurboHTTP.JSON.Lite
         private readonly StringBuilder _stringBuffer;
         private int _position;
         private int _depth;
+        private int _nodeCount;
 
+        /// <summary>
+        /// Creates a reader for <paramref name="json"/> with the <see cref="DefaultMaxNodes"/> budget.
+        /// </summary>
+        /// <exception cref="ArgumentNullException"><paramref name="json"/> is null.</exception>
         public JsonReader(string json)
+            : this(json, DefaultMaxNodes)
+        {
+        }
+
+        /// <summary>
+        /// Creates a reader for <paramref name="json"/> that accepts at most
+        /// <paramref name="maxNodes"/> values.
+        /// </summary>
+        /// <param name="json">The JSON text.</param>
+        /// <param name="maxNodes">Largest number of values (containers and scalars) the document may hold.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="json"/> is null.</exception>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxNodes"/> is not positive.</exception>
+        public JsonReader(string json, int maxNodes)
         {
             _json = json ?? throw new ArgumentNullException(nameof(json));
+            if (maxNodes <= 0)
+                throw new ArgumentOutOfRangeException(nameof(maxNodes), maxNodes, "Must be positive.");
+            MaxNodes = maxNodes;
             _stringBuffer = new StringBuilder(256);
             _position = 0;
             _depth = 0;
+            _nodeCount = 0;
         }
+
+        /// <summary>
+        /// Largest number of values (objects, arrays, strings, numbers, <c>true</c>/<c>false</c>/<c>null</c>;
+        /// object keys are not counted) one document may contain. One more throws
+        /// <see cref="JsonParseException"/>. Default <see cref="DefaultMaxNodes"/>.
+        /// </summary>
+        public int MaxNodes { get; }
 
         /// <summary>
         /// Parse the JSON string and return the root value.
@@ -55,7 +93,7 @@ namespace TurboHTTP.JSON.Lite
         /// Parsed value: null, bool, long/ulong/double, string,
         /// List&lt;object&gt;, or Dictionary&lt;string, object&gt;
         /// </returns>
-        /// <exception cref="JsonParseException">Invalid JSON syntax or nesting too deep</exception>
+        /// <exception cref="JsonParseException">Invalid JSON syntax, nesting too deep, or more than <see cref="MaxNodes"/> values</exception>
         public object Parse()
         {
             // RFC 8259 section 8.1: a parser MAY ignore a leading byte-order mark.
@@ -78,6 +116,10 @@ namespace TurboHTTP.JSON.Lite
 
             if (_position >= _json.Length)
                 throw new JsonParseException("Unexpected end of JSON");
+
+            // Every value counts once, containers included, before it is read or allocated (#1038).
+            if (++_nodeCount > MaxNodes)
+                throw new JsonParseException($"Maximum node count ({MaxNodes}) exceeded at position {_position}");
 
             char c = _json[_position];
 

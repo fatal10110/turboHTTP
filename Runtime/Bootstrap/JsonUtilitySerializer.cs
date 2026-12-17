@@ -29,7 +29,8 @@ namespace TurboHTTP.JSON
     /// fields, polymorphic fields and anonymous types are not serialized by <see cref="JsonUtility"/>.
     /// Anonymous types and types without a serializable field (for example DTOs with only
     /// auto-properties) throw <see cref="JsonSerializationException"/> in both directions instead of
-    /// producing <c>{}</c> or an all-defaults instance; properties of a type that also has
+    /// producing <c>{}</c> or an all-defaults instance (with a <see cref="NotSupportedException"/> as
+    /// <see cref="Exception.InnerException"/>, like every unsupported target type); properties of a type that also has
     /// serializable fields are skipped without an error.
     /// For those, use <c>Dictionary&lt;string, object&gt;</c> or register a full serializer (for
     /// example a Newtonsoft adapter) with <see cref="JsonSerializer.SetDefault"/>.
@@ -188,7 +189,7 @@ namespace TurboHTTP.JSON
 
             if (IsAnonymousType(type))
             {
-                throw new JsonSerializationException(
+                throw UnsupportedType(
                     $"Anonymous type '{type.Name}' is not supported by JsonUtility. Use a [Serializable] class "
                     + "with public fields, a Dictionary<string, object>, or register a serializer with "
                     + "JsonSerializer.SetDefault.");
@@ -250,7 +251,7 @@ namespace TurboHTTP.JSON
 
             if (typeof(IEnumerable).IsAssignableFrom(type) || type.IsInterface || type.IsAbstract)
             {
-                throw new JsonSerializationException(
+                throw UnsupportedType(
                     $"Type '{type.Name}' is not supported by JsonUtilitySerializer. Use T[] for a top-level "
                     + "JSON array, a [Serializable] wrapper class, Dictionary<string, object>, or register a "
                     + "serializer with JsonSerializer.SetDefault.");
@@ -343,10 +344,21 @@ namespace TurboHTTP.JSON
             if (FieldCheckCache.GetOrAdd(type, HasSerializableFieldsFactory))
                 return;
 
-            throw new JsonSerializationException(
+            throw UnsupportedType(
                 $"Type '{type.Name}' has no field JsonUtility can serialize (properties are not serialized). "
                 + "Use public fields (or [SerializeField] private fields), a Dictionary<string, object>, or "
                 + "register a serializer with JsonSerializer.SetDefault.");
+        }
+
+        /// <summary>
+        /// A target type this serializer can never handle, whatever the JSON: a
+        /// <see cref="JsonSerializationException"/> (the <see cref="IJsonSerializer"/> contract) whose
+        /// <see cref="Exception.InnerException"/> is a <see cref="NotSupportedException"/>, so callers can
+        /// tell a configuration error from bad or mismatched data (#1072).
+        /// </summary>
+        private static JsonSerializationException UnsupportedType(string message)
+        {
+            return new JsonSerializationException(message, new NotSupportedException(message));
         }
 
         private static readonly ConcurrentDictionary<Type, bool> FieldCheckCache =
