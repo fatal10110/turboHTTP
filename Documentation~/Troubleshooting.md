@@ -26,7 +26,7 @@ Common issues and solutions for TurboHTTP.
 3.  **Cert Validity:** Verify the server certificate is valid and not expired.
 4.  **Intermediates:** Ensure the server sends the full certificate chain.
 5.  **iOS/Android:** Check if the OS trusts the specific CA signing the cert.
-6.  **Handshake timeout:** the whole handshake is bounded at 30 seconds, with either backend and also inside CONNECT tunnels. A timeout is a retryable `IOException` with an inner `TimeoutException`.
+6.  **Handshake timeout:** the whole handshake is bounded at 30 seconds, with either backend and also inside CONNECT tunnels. A timeout is a retryable `UHttpException` of type `NetworkError` whose inner exception is the `IOException` wrapping a `TimeoutException`.
 7.  **ALPN:** a server that selects a protocol the client did not offer fails the handshake (`TlsHandshakeException`, category Negotiation); names other than `h2` and `http/1.1` are offered as given.
 8.  **BouncyCastle on Linux:** it is unavailable there (`TlsProviderSelector.IsBouncyCastleAvailable()` is `false`); selecting it fails before connecting with a non-retryable `InvalidRequest`. Use `Auto` or `SslStream`.
 

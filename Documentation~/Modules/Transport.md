@@ -36,7 +36,7 @@ How a TLS failure reaches the caller:
 *   Only a certificate verdict (the chain or host name was rejected, or the server rejected the client certificate) is `UHttpErrorType.CertificateError`.
 *   A backend the build lacks, or BouncyCastle on Linux, is a non-retryable `InvalidRequest` raised before any connection is made.
 *   Negotiation and platform failures (no common protocol version at TLS 1.2 or newer, cipher suite or application protocol, or a malformed handshake; or a runtime that cannot run the handshake) are a non-retryable `Unknown` with the provider's message; the inner exception is a `TlsHandshakeException` with a `Category`.
-*   The `SslStream` backend bounds the whole handshake at 30 seconds, as the BouncyCastle backend does, also inside CONNECT tunnels. A timeout is a retryable `IOException` with an inner `TimeoutException`.
+*   The `SslStream` backend bounds the whole handshake at 30 seconds, as the BouncyCastle backend does, also inside CONNECT tunnels. A timeout reaches the caller as a retryable `UHttpException` of type `NetworkError` whose inner exception is the `IOException` wrapping a `TimeoutException`.
 *   ALPN names other than `h2` and `http/1.1` are offered as given by both backends. A server that selects a protocol the client did not offer fails the handshake with a `TlsHandshakeException` of category Negotiation.
 
 For `wss://` connections the same failures map to `WebSocketError` values, see [WebSocket](WebSocket.md#tls-failures).
@@ -72,7 +72,7 @@ options.Http2.EnableHttp2ThroughConnectTunnels = true;   // default false: HTTP/
 
 ## HTTP/2
 
-HTTP/2 over TLS is selected only through ALPN (RFC 9113 section 3.2), and Unity's `SslStream` cannot send or report ALPN. It therefore needs the BouncyCastle backend: add `TURBOHTTP_BOUNCYCASTLE` to Player Settings > Scripting Define Symbols and set `UHttpClientOptions.TlsBackend = TlsBackend.BouncyCastle`. With `Auto` or `SslStream` every HTTPS connection uses HTTP/1.1, and on Linux there is no HTTP/2 at all because `BouncyCastle` rejects every certificate there (see "TLS backends"). Check `(HttpTransportFactory.Capabilities & TransportCapabilities.Http2) != 0` at run time. When active, concurrent requests to the same origin share a TCP connection. Tune it with `UHttpClientOptions.Http2`, and the connection pool with `UHttpClientOptions.ConnectionPool`:
+HTTP/2 over TLS is selected only through ALPN (RFC 9113 section 3.2), and Unity's `SslStream` cannot send or report ALPN. It therefore needs the BouncyCastle backend: add `TURBOHTTP_BOUNCYCASTLE` to Player Settings > Scripting Define Symbols and set `UHttpClientOptions.TlsBackend = TlsBackend.BouncyCastle`. With `Auto` or `SslStream` every HTTPS connection uses HTTP/1.1, and on Linux there is no HTTP/2 at all because `BouncyCastle` is unavailable there (see "TLS backends"). Check `(HttpTransportFactory.Capabilities & TransportCapabilities.Http2) != 0` at run time. When active, concurrent requests to the same origin share a TCP connection. Tune it with `UHttpClientOptions.Http2`, and the connection pool with `UHttpClientOptions.ConnectionPool`:
 
 <!-- snippet: with UHttpClientOptions options = new UHttpClientOptions(); -->
 ```csharp

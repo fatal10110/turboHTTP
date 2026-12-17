@@ -287,7 +287,7 @@ The client disposes these interceptors only when `DisposeInterceptors` is `true`
 | Value | Meaning |
 | :--- | :--- |
 | `NetworkError` | Connection failed (DNS, refused, reset) or a bounded size was exceeded on the wire (the HTTP/2 `Http2.MaxResponseBodySize` cap reports it too) |
-| `Timeout` | A timeout expired: the request timeout, a handshake or connect timeout, or `StreamingResponseIdleTimeoutMs` on a streamed body |
+| `Timeout` | A timeout expired: the request timeout, `ConnectTimeout` (including DNS), the WebSocket handshake timeout, or `StreamingResponseIdleTimeoutMs` on a streamed body. The 30-second TLS handshake bound is a retryable `NetworkError`, not `Timeout` |
 | `HttpError` | HTTP error status (4xx, 5xx), raised by `EnsureSuccessStatusCode()`, and a failed proxy CONNECT (see below) |
 | `LimitExceeded` | Not retryable. A size limit configured on the client was exceeded: a buffered response over `MaxBufferedResponseBodySize` fails with it (it was `NetworkError` before). Raise the limit or use `SendStreamingAsync` |
 | `CertificateError` | TLS certificate rejection only (the platform or the certificate verifier rejected the server's chain or name, or the server rejected the client certificate). Other TLS handshake failures are a non-retryable `Unknown` whose `Message` carries the provider detail (the inner exception is a `TlsHandshakeException` with a `Category`); a TLS backend missing from the build is `InvalidRequest` |
