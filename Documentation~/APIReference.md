@@ -91,6 +91,10 @@ A mutable request bound to the client that created it. It is single-use: sending
 
 `ToString()` prints `METHOD scheme://host[:port]/path` without user information, query or fragment, so a request can be logged.
 
+Request trailers (`WithRequestTrailers`): a prohibited trailer name (the framing, routing, authentication and representation fields that `TrailerFieldValidator` lists, RFC 9110 section 6.5.1) is left out of the `Trailer` header on HTTP/1.1 and HTTP/2, and the `TransportRequestTrailerOmitted` timeline event lists the names. A trailer provider that throws fails the request with `UHttpErrorType.InvalidRequest`, and the request is not retried. A request whose URI path or query contains a raw space, control or non-ASCII character fails with `InvalidRequest`; percent-encode it.
+
+HTTP/1.1 uploads: when the server answers a request with an error response (status 300 or more) before the upload has finished, the client stops sending a streamed body on a cleartext connection and returns that response. The connection is not reused.
+
 Extension methods from the modules add `WithJsonBody(...)` (JSON), `WithBearerToken(token)` (Auth), `WithFileBody(...)` (Files) and `WithBackgroundReplayKey(...)` (Unity, `TurboHTTP.Unity.Mobile`).
 
 `WithBackgroundReplayKey(key)` sets the replay key that background networking uses to deduplicate a request it queued. Without it the key is `sha256:` plus the hex SHA-256 of the method and the URL, and never contains the URL. A key you set is persisted by deferred background work (on Android as WorkManager input data and as the unique work name) and exposed on `BackgroundRequestQueuedException.ReplayDedupeKey` and `BackgroundRequestQueuedEventArgs.ReplayDedupeKey`, so do not put secrets, tokens, user data or URLs in it (see PlatformNotes, "Replaying queued requests").
@@ -118,10 +122,12 @@ A buffered response. It is `IDisposable`: dispose it when you are done with the 
 | Method | Description |
 | :--- | :--- |
 | `GetBodyAsString()` / `GetBodyAsString(Encoding)` | Get the body as a string. The parameterless overload **always decodes UTF-8** and ignores the `charset` of the content type; both overloads return `null` for an empty body |
-| `GetContentEncoding()` | The `Encoding` named by the `charset` parameter of `Content-Type` (UTF-8 if absent or unknown); use it as `response.GetBodyAsString(response.GetContentEncoding())` for non-UTF-8 bodies |
+| `GetContentEncoding()` | The `Encoding` named by the `charset` parameter of `Content-Type` (UTF-8 if absent or unknown); use it as `response.GetBodyAsString(response.GetContentEncoding())` for non-UTF-8 bodies. The parameter name is case-insensitive, a quoted value works, the first `charset` parameter wins, and look-alikes such as `x-charset` or `charset=` inside another parameter's quoted value are ignored |
 | `EnsureSuccessStatusCode()` | Throw `UHttpException` if the status is not 2xx |
 | `AsJson<T>()` | Deserialize the body as JSON (`TurboHTTP.JSON`) |
 | `AsTexture2D()` | Decode the body as a texture (`TurboHTTP.Unity`) |
+
+**Reading header fields.** `HttpHeaders` offers two readers. `Get(name)` and the indexer return the value of the **first** field line, so use them for singleton fields such as `Content-Type`, `Content-Length`, `Location` or `ETag`: a later field line with the same name is ignored. `GetCombined(name)` is for list-based fields such as `Cache-Control`, `Vary`, `Content-Encoding` or `Accept`: it joins every field line, in the order received, with `", "` (RFC 9110 section 5.3) and returns `null` when the field is absent. It throws `ArgumentException` for `Set-Cookie`, whose field lines cannot be combined because a cookie value or an `Expires` attribute may contain a comma: read it with `GetValues("Set-Cookie")`.
 
 ### UHttpStreamingResponse
 
@@ -146,8 +152,8 @@ Configuration options for `UHttpClient`.
 | `DefaultTimeout` | `TimeSpan` | Default timeout (default: 30s), with the same range as `WithTimeout` (positive up to `Int32.MaxValue` ms, or `Timeout.InfiniteTimeSpan`; otherwise `ArgumentOutOfRangeException`). For streaming responses it ends when the response headers arrive; body reads are bounded only by `Streaming.StreamingResponseIdleTimeoutMs` (off by default) or your token |
 | `DefaultHeaders` | `HttpHeaders` | Headers applied to every request. Validated like `WithHeader`: an invalid name or value makes `CreateRequest` throw `ArgumentException` |
 | `Transport` | `IHttpTransport` | Transport to use instead of the shared default: a `RawSocketTransport` or a `TurboHTTP.Testing` transport (`MockTransport`, `MockHttpServer.CreateTransport()`, `RecordReplayTransport`). Third-party `IHttpTransport` implementations are not supported in 1.0 ([Supported transports](Modules/Transport.md#supported-transports)) |
-| `DisposeTransport` | `bool` | Dispose the `Transport` you set together with the client |
-| `DisposeInterceptors` | `bool` | Dispose the `IDisposable` interceptors in `Interceptors` together with the client (default `false`: the creator owns them, and `Clone()` shares them between clients) |
+| `DisposeTransport` | `bool` | Dispose the `Transport` you set together with the client, also when the `UHttpClient` constructor throws (see below) |
+| `DisposeInterceptors` | `bool` | Dispose the `IDisposable` interceptors in `Interceptors` together with the client (default `false`: the creator owns them, and `Clone()` shares them between clients), also when the `UHttpClient` constructor throws (see below) |
 | `Interceptors` | `List<IHttpInterceptor>` | Interceptor pipeline, outermost first; see [Interceptors](Modules/Interceptors.md) for the required order |
 | `FollowRedirects` / `MaxRedirects` | `bool` / `int` | Redirect policy (default `true` / `10`); applied only when a `RedirectInterceptor` is configured. Left unset, the interceptor's constructor defaults apply instead |
 | `MaxBufferedResponseBodySize` | `long` | Cap for buffered bodies (default 100 MB; `0` = unlimited) |
@@ -158,6 +164,8 @@ Configuration options for `UHttpClient`.
 | `AllowCleartext` | `bool` | Allow `http://` and `http://` proxies (default `false` on iOS/Android players) |
 | `Streaming` | `StreamingOptions` | Streaming response settings, including `StreamingResponseIdleTimeoutMs` (a per-read idle bound for streamed bodies, off by default; see [Core](Modules/Core.md)) |
 | `PluginShutdownTimeout` | `TimeSpan` | How long plugin shutdown callbacks may take: positive up to `Int32.MaxValue` ms, or `Timeout.InfiniteTimeSpan`; the `UHttpClient` constructor throws `ArgumentOutOfRangeException` otherwise |
+
+**A failed construction hands the components over.** If `new UHttpClient(options)` throws (an invalid option, a rejected interceptor order, ...), it disposes `options.Transport` when `DisposeTransport` is set and the `IDisposable` entries of `options.Interceptors` when `DisposeInterceptors` is set, as a client that was created would have. Do not reuse them after a failed construction. Without those flags nothing is disposed and the components stay yours.
 
 Background networking and adaptive timeouts are not options properties: they live in the
 `TurboHTTP.Unity` module (`TurboHTTP.Unity.Mobile` namespace) and are added with
@@ -214,6 +222,16 @@ Every JSON helper (`AsJson<T>`, `TryAsJson`, `WithJsonBody`, `GetJsonAsync`/`Pos
   `double`. A number whose magnitude exceeds `double.MaxValue` (for example `1e400`) fails with a
   `JsonParseException`, which `LiteJsonSerializer` wraps as `JsonSerializationException`; underflow
   rounds to 0. Number error messages quote at most 32 characters of the token.
+  A fractional number for an integer target (`int`, `long`, `byte`, ...) throws
+  `JsonSerializationException` instead of being truncated; `2.0` and `1e2` are integral and accepted.
+  An enum round-trips as its numeric value (names are not parsed), a `char` as a one-character
+  string, and a `Uri` is written as its `OriginalString` and read from an absolute URI string.
+  A document may hold at most `LiteJsonSerializer.MaxNodes` values (default
+  `LiteJsonSerializer.DefaultMaxNodes`, 1,000,000; containers and scalars count, keys do not), and
+  more fail with `JsonSerializationException` while parsing. Raise or lower it, and the input-size cap,
+  with `new LiteJsonSerializer(maxInputBytes, maxNodes)` registered through `JsonSerializer.SetDefault`;
+  `new JsonReader(json, maxNodes)` covers direct reader use. `JsonUtilitySerializer` throws
+  `JsonSerializationException` for a type it does not support, with a `NotSupportedException` as inner exception.
 - **Without TurboHTTP.Complete** (or after `JsonSerializer.ResetToDefault()`) the default is
   `LiteJsonSerializer`, which has no engine dependency and reads only `object`, `Dictionary<string, object>`,
   `List<object>` and primitives; call `JsonModuleRegistration.EnsureRegistered()` and set a serializer for
@@ -286,13 +304,13 @@ The client disposes these interceptors only when `DisposeInterceptors` is `true`
 
 | Value | Meaning |
 | :--- | :--- |
-| `NetworkError` | Connection failed (DNS, refused, reset) or a bounded size was exceeded on the wire (the HTTP/2 `Http2.MaxResponseBodySize` cap reports it too) |
-| `Timeout` | A timeout expired: the request timeout, `ConnectTimeout` (including DNS), the WebSocket handshake timeout, or `StreamingResponseIdleTimeoutMs` on a streamed body. The 30-second TLS handshake bound is a retryable `NetworkError`, not `Timeout` |
+| `NetworkError` | Connection failed (DNS, refused, reset), a bounded size was exceeded on the wire, or a `gzip`/`deflate` body is truncated or corrupt (retryable; it was `Unknown` before) |
+| `Timeout` | A timeout expired: the request timeout, `ConnectTimeout` (including DNS), the WebSocket handshake timeout, `StreamingResponseIdleTimeoutMs` on a streamed body, or a `ConcurrencyLimiter.MaxWait` permit wait. The 30-second TLS handshake bound is a retryable `NetworkError`, not `Timeout` |
 | `HttpError` | HTTP error status (4xx, 5xx), raised by `EnsureSuccessStatusCode()`, and a failed proxy CONNECT (see below) |
-| `LimitExceeded` | Not retryable. A size limit configured on the client was exceeded: a buffered response over `MaxBufferedResponseBodySize` fails with it (it was `NetworkError` before). Raise the limit or use `SendStreamingAsync` |
+| `LimitExceeded` | Not retryable. A size limit configured on the client was exceeded: a buffered response over `MaxBufferedResponseBodySize` and a body over the HTTP/2 `Http2.MaxResponseBodySize` cap fail with it (both were `NetworkError` before), and so does a decompressed body over the decompression limit (or a bound derived from it; it was `Unknown` before). A `ConcurrencyLimiter` whose `MaxQueueLength` waiters are already queued fails the next call with it too. Raise the limit or use `SendStreamingAsync` |
 | `CertificateError` | TLS certificate rejection only (the platform or the certificate verifier rejected the server's chain or name, or the server rejected the client certificate). Other TLS handshake failures are a non-retryable `Unknown` whose `Message` carries the provider detail (the inner exception is a `TlsHandshakeException` with a `Category`); a TLS backend missing from the build is `InvalidRequest` |
 | `Cancelled` | Not retryable. Raised only when background networking's expiry (not your token) ended a request that was not queued; the inner exception is the `OperationCanceledException`. Cancelling through your `CancellationToken` throws `OperationCanceledException` |
-| `InvalidRequest` | Bad request configuration (for example a refused cleartext request). On HTTP/2 as on HTTP/1.1, a request body source that fails to open or read, or that ends before its declared `Content-Length`, is `InvalidRequest`: it is not retryable and the source's exception is the cause |
+| `InvalidRequest` | Bad request configuration (for example a refused cleartext request, a URI path or query with a raw space, control or non-ASCII character, or a request-trailer provider that throws). On HTTP/2 as on HTTP/1.1, a request body source that fails to open or read, or that ends before its declared `Content-Length`, is `InvalidRequest`: it is not retryable and the source's exception is the cause |
 | `Unknown` | Unexpected error |
 
 Disposing the transport (or a client that owns it) while a response is in flight is `NetworkError`, never `Timeout`; `Timeout` is raised only when a timeout expired.
@@ -342,6 +360,13 @@ DownloadResult result = await downloader.DownloadFileAsync(url, savePath, downlo
 
 Downloads are written to `savePath + ".part"` and moved to `savePath` only after the body completed and the checksum (if any) matched; an existing file at `savePath` is replaced atomically and is never touched by a failed download. With `EnableResume`, the response's strong validator (strong `ETag`, or a `Last-Modified` at least one second older than `Date`) is stored in `savePath + ".part.validator"`, and the next call resumes with `Range`, `If-Range` and `Accept-Encoding: identity`. A changed resource (200), a 416, or a 206 whose `Content-Range` does not continue the partial restarts from scratch; 4xx/5xx responses throw and leave the partial and the destination untouched. `DownloadOptions.MaxBytes` (`long`, default `0` = unlimited) is the largest file the download may produce, a resumed partial included. A negative value throws `ArgumentOutOfRangeException`. A response whose `Content-Length` (added to the resumed partial) or `Content-Range` complete length is larger is refused before anything is written, and a body that grows past the limit while streaming is stopped before the extra bytes reach the disk. Either way the `.part` file and its validator are deleted (also with `EnableResume`) and a `UHttpException` with `UHttpErrorType.NetworkError` is thrown. Set it whenever the URL or the server is not fully trusted. Setting `ExpectedSha256` turns verification on by itself; a mismatch deletes the partial and throws `ChecksumMismatchException` (a `UHttpException`), leaving `savePath` untouched. `ExpectedMd5` is a legacy option for existing manifests that only publish MD5; prefer SHA-256. The obsolete `VerifyChecksum` flag is no longer needed, and setting it without an expected hash throws `ArgumentException`.
 
+Resume rules, in addition to the above:
+
+*   With `EnableResume` the request asks for `Accept-Encoding: identity`. A content-coded body that the server sends anyway is saved as sent, and `DecompressionInterceptor` does not decode resumable downloads.
+*   A partial resumes only when the URL string is the same as the one that started it. Rotating signed URLs (a new signature or expiry each time) restart from scratch; see #1498.
+*   A `206` must repeat the stored `ETag` or `Last-Modified`, otherwise the download restarts. A resumed transfer that fails (other than by cancellation or timeout) also restarts the next time, and sidecar files written by older versions are not resumed.
+*   `FileDownloader.BasePath` confines writes to a directory: a path that escapes it, lexically or through a symbolic link, junction or other reparse point below the base, is rejected. The base directory itself may be a link. On iOS paths are compared case-sensitively.
+
 ### Multipart Uploads
 
 <!-- snippet: with UHttpClient client = null; -->
@@ -358,6 +383,8 @@ using var response = await request.SendBufferedAsync();
 ```
 
 `ApplyTo` throws `ArgumentNullException` for a null request and `ObjectDisposedException` for a disposed one.
+
+`AddField`, `AddFile` and `AddFileFromDisk` throw `ArgumentException` for a field name or filename with a control character (U+0000 to U+001F or U+007F); before, only CR and LF were rejected. A `"` in a name or filename is sent as `%22` (the encoding browsers use, RFC 7578 section 4.2) and a backslash is sent unchanged; before, they were sent as `\"` and `\\`. A fixed boundary that contains one of `( ) , / : = ?` is sent as a quoted string in the `Content-Type` header, because those characters are `tspecials` that a bare parameter value may not contain (RFC 2046 section 5.1.1, RFC 2045 section 5.1).
 
 `MultipartFormDataBuilder()` picks a random boundary and is the constructor to use in production. `MultipartFormDataBuilder(string boundary)` takes a fixed boundary (1-70 RFC 2046 characters) for tests and reproducible output; because a fixed boundary can be known in advance, `Build`, `WriteTo`, `BuildAsOwner` and `ApplyTo` throw `InvalidOperationException` when `--` plus that boundary appears at the start of a line in a field value or file content. The `contentType` argument of `AddFile` and `AddFileFromDisk` must be an RFC 9110 media type (for example `image/png` or `text/plain; charset=utf-8`), otherwise `ArgumentException`; `null` means `application/octet-stream`.
 
@@ -381,6 +408,13 @@ initialization failure) when the plugin declares `PluginCapabilities.None` or on
 | `HandleErrors` | Interceptors may translate or suppress errors from later stages. |
 | `Diagnostics` | Call `PluginContext.LogDiagnostic` (does not allow registering interceptors by itself). |
 | `AllowRedispatch` | Interceptors may dispatch the request again (retry, fallback). |
+
+Registration and lifecycle:
+
+*   `RegisterPluginAsync` may also be called from a plugin's `InitializeAsync`. A registration cancelled through its token throws `OperationCanceledException`.
+*   Concurrent registrations initialize in parallel, and their interceptors are added in the order the registrations complete, not the order they started.
+*   `UnregisterPluginAsync` for a plugin whose registration is still initializing throws `PluginException`: await the registration first.
+*   `PluginContext.RegisterInterceptor` works only while `InitializeAsync` runs and throws `InvalidOperationException` afterwards.
 
 The client checks what an interceptor forwards against what it received. The `TurboHTTP.Observability`
 interceptors (`LoggingInterceptor`, `MetricsInterceptor`, `MonitorInterceptor`) only observe, so `ObserveRequests` is

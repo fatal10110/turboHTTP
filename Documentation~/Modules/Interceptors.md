@@ -79,6 +79,9 @@ registers interceptors (`PluginException`):
 `RedirectInterceptor` and `AuthInterceptor`, `RedirectInterceptor` and `DefaultHeadersInterceptor`, and
 `RedirectInterceptor` and `CookieInterceptor`, work in either order: the token and the credential default
 headers stay bound to their origin and each hop's cookies are stored for that hop's host.
+A hop back to the original origin (A to B to A) carries the `AuthInterceptor` token again, in either order,
+and the other origin never gets it. An `Authorization` header that the caller set on the request is not
+restored after a hop to another origin stripped it.
 `RedirectInterceptor` dispatches each hop only after the previous one has finished, so a
 `ConcurrencyInterceptor` inside it releases the hop's permit before the next hop asks for one.
 
@@ -140,7 +143,9 @@ using var request = client.Get("https://api.example.com/items")
 
 A redirect that changes the method to GET (301 or 302 after a POST, and 303) drops the request body together with `Expect` and the content headers (`Content-*`, `Digest`, `Last-Modified`). The loop check keys on URL and method, so a URL that is revisited with a different method is not a redirect loop.
 
-For `SameSite` cookies, a redirect hop to another origin is cross-site, and so is every later hop of the same chain, even one that returns to the first origin: `Strict` cookies are never sent on those hops and `Lax` cookies only on safe methods. A request you mark with `RequestMetadataKeys.IsCrossSiteRequest = true` stays cross-site through its same-origin redirects as well.
+For `SameSite` cookies, a redirect hop is judged against the first request of the chain: it is cross-site when its scheme or its registrable domain differs (`https://app.example.com` to `https://cdn.example.com` is same-site, to `https://other.test` is not). Once a hop is cross-site, so is every later hop of the same chain, even one that returns to the first site: `Strict` cookies are never sent on those hops and `Lax` cookies only on safe methods. A request you mark with `RequestMetadataKeys.IsCrossSiteRequest = true` stays cross-site through its same-origin redirects as well.
+
+The request timeout covers the whole redirect chain by default (`defaultEnforceRedirectTotalTimeout`). A request with `Timeout.InfiniteTimeSpan` has no total budget: each hop keeps its infinite timeout.
 
 <!-- snippet: with UHttpClientOptions options = new UHttpClientOptions(); -->
 ```csharp
@@ -151,7 +156,7 @@ options.Interceptors.Add(new RedirectInterceptor(defaultMaxRedirects: 5));
 
 ## RetryInterceptor
 
-Retries failed requests with exponential backoff. It retries responses whose status is in `RetryPolicy.RetryableStatusCodes` (default 500, 502, 503 and 504; 501, 505 and 511 are not retried) and network/transport failures, waiting before each retry. A buffered response over `MaxBufferedResponseBodySize` is `UHttpErrorType.LimitExceeded` and is never retried.
+Retries failed requests with exponential backoff. It retries responses whose status is in `RetryPolicy.RetryableStatusCodes` (default 500, 502, 503 and 504; 501, 505 and 511 are not retried) and network/transport failures, waiting before each retry. A buffered response over `MaxBufferedResponseBodySize`, and a body over the HTTP/2 `Http2.MaxResponseBodySize` cap, is `UHttpErrorType.LimitExceeded` and is never retried. A truncated or corrupt `gzip`/`deflate` body is a retryable `NetworkError`; a decompressed size over the limit is `LimitExceeded` and is not retried.
 
 <!-- snippet: with UHttpClientOptions options = new UHttpClientOptions(); -->
 ```csharp
@@ -172,7 +177,7 @@ options.Interceptors.Add(new RetryInterceptor(new RetryPolicy
 *   **`MaxRetries`**: retry attempts *after* the initial request. Default `3` (four attempts in total). `0` disables retries.
 *   **`InitialDelay`**: the delay before the first retry. Default 1 second.
 *   **`BackoffMultiplier`**: multiplier applied to the delay after each attempt. Default `2.0`.
-*   **`MaxDelay`**: upper limit for the delay between retries. Default 30 seconds.
+*   **`MaxDelay`**: upper limit for the delay between retries. Default 30 seconds. A value above `int.MaxValue` milliseconds (about 24.8 days, the longest delay `Task.Delay` accepts on Mono and IL2CPP) is clamped to that limit, and the property returns the limit.
 *   **`OnlyRetryIdempotent`**: if `true`, POST and PATCH are never retried, which avoids duplicate side effects. Default `true`.
 *   **`UseJitter`**: randomizes each delay. Default `true`.
 *   **`RetryableStatusCodes`**: the response statuses that are retried. Default 500, 502, 503 and 504.
@@ -180,6 +185,10 @@ options.Interceptors.Add(new RetryInterceptor(new RetryPolicy
 *Request-level timeouts apply to each attempt independently, not as a total budget.*
 
 **`Retry-After`:** a retryable 5xx response with a `Retry-After` header (delta-seconds or HTTP-date) raises the next delay to the server's value, but never above `MaxDelay`. When `Retry-After` is greater than `MaxDelay` (including a value past `int.MaxValue` seconds), the interceptor does not wait and does not retry: it returns that response (status, headers including `Retry-After`, and body) to the caller immediately and records a `RetryAfterExceedsMaxDelay` timeline event. A hostile or misconfigured server therefore cannot park a call for longer than `MaxDelay` per retry; raise `MaxDelay` if you want to honor longer server-requested pauses automatically.
+
+An HTTP-date `Retry-After` is measured against the `Date` header of the same response, so a skewed local clock does not change the wait (RFC 9110 section 10.2.3). The local clock is used only when the response has no valid `Date`.
+
+The body of a response that is about to be retried is not read to its end: the transport drains at most 64 KiB to keep the connection reusable and otherwise closes the HTTP/1.1 connection or resets the HTTP/2 stream.
 
 ## CacheInterceptor
 
@@ -193,7 +202,7 @@ options.Interceptors.Add(new CacheInterceptor(new CachePolicy
 {
     EnableRevalidation = true,           // conditional GET (If-None-Match / If-Modified-Since) when stale
     DoNotCacheWithoutFreshness = true,   // only cache responses that carry explicit freshness (max-age, Expires)
-    EnableHeuristicFreshness = false,
+    EnableHeuristicFreshness = false,    // opt in to a heuristic lifetime (10% of Date - Last-Modified)
     AllowPrivateResponses = true,
     Storage = new MemoryCacheStorage(maxEntries: 200)
 }));
@@ -201,8 +210,8 @@ options.Interceptors.Add(new CacheInterceptor(new CachePolicy
 
 *   **`EnableCache`**: master switch. Default `true`.
 *   **`EnableRevalidation`**: revalidate expired entries with `If-None-Match` or `If-Modified-Since`. Default `true`.
-*   **`DoNotCacheWithoutFreshness`**: responses without explicit freshness information (`max-age`, `s-maxage` or `Expires`) are not stored. Default `true`. When `false` and heuristic freshness is off, such a response has a freshness lifetime of zero, as with `max-age=0`: it is stored only if it carries a validator (`ETag` or `Last-Modified`) and is revalidated before every reuse, never served as a `HIT`.
-*   **`EnableHeuristicFreshness`** / **`HeuristicFreshnessLifetime`**: opt in to a heuristic lifetime for responses without explicit freshness (default off, one minute).
+*   **`DoNotCacheWithoutFreshness`**: responses with neither explicit freshness (`max-age`, `s-maxage` or `Expires`) nor a heuristic lifetime are not stored. Default `true`. When `false` and the response gets no heuristic lifetime, it has a freshness lifetime of zero, as with `max-age=0`: it is stored only if it carries a validator (`ETag` or `Last-Modified`) and is revalidated before every reuse, never served as a `HIT`.
+*   **`EnableHeuristicFreshness`** (default off) works on its own: a response without explicit freshness, with a `Last-Modified` and a heuristically cacheable status (200, 203, 204, 300, 301, 308, 404, 405, 410, 414, 501) is fresh for 10% of the time between `Last-Modified` and `Date` (RFC 9111 section 4.2.2), and is stored whatever `DoNotCacheWithoutFreshness` says. **`HeuristicFreshnessLifetime`** (default one minute) is the upper bound of that lifetime, not a fixed value; before, it was the lifetime itself.
 *   **`AllowCacheForAuthorizedRequests`**, **`AllowSetCookieResponses`**, **`AllowVaryCookie`**, **`AllowVaryAuthorization`**: all default `false`; per-user responses are not stored unless you opt in.
 *   **`InvalidateOnUnsafeMethods`**: a successful POST, PUT, PATCH or DELETE invalidates the cached entry for its URL. Default `true`.
 *   **`Storage`**: an `ICacheStorage`; defaults to an in-memory `MemoryCacheStorage` (100 entries, 10 MB).
@@ -223,6 +232,12 @@ options.Interceptors.Add(new CacheInterceptor(new CachePolicy
 **Storage keys are hashes.** The `Vary` request-header values and the partition id reach storage keys, `CacheEntry.Key` and `CacheEntry.VaryKey` only as truncated SHA-256 hashes, never as raw values. A custom `ICacheStorage` that uses keys as file names or database keys can rely on them being short and free of header or user data; it must still treat them as opaque.
 
 **Upgrading.** A persistent `ICacheStorage` written by an earlier version may still hold entries keyed by raw `Vary` values. They are no longer looked up (so they are never served), but they stay subject to invalidation and eviction until then. Call `ICacheStorage.ClearAsync` once after upgrading to purge them right away.
+
+**Request directives.** The request's `Cache-Control` is honored (RFC 9111 section 5.2.1): `no-cache` (and `Pragma: no-cache`) validates a stored response before use, `no-store` keeps the response out of the cache, `max-age` and `min-fresh` accept a stored response only while its age and remaining freshness fit (otherwise it is validated), and `only-if-cached` never contacts the network and answers a request without a usable stored response with `504`. `max-stale` is not supported: it never makes the cache serve a stale response. A request whose `Host` header differs from its URI authority bypasses the cache: it is neither answered from nor stored in it.
+
+**Disposal.** `CacheInterceptor` implements `IDisposable` and `IAsyncDisposable`. Stores, stale-while-revalidate revalidations and invalidations continue in the background after the response reaches the caller. `Dispose()` cancels them and disposes a storage the interceptor created itself once they have drained (at most 5 seconds). `await DisposeAsync()` waits for that drain. A storage you pass in through `CachePolicy.Storage` stays yours: dispose it after `DisposeAsync` has completed, so no background store reaches a disposed storage.
+
+**Custom storage.** The interceptor never calls an `ICacheStorage` while it holds one of its own locks. Writes and removals of one cache key run one at a time, in order, so a slow or blocking storage call delays only the requests of its own key.
 
 There is no default TTL: an entry lives exactly as long as the response's own freshness allows. Lifetimes (`max-age`, `s-maxage`, `stale-while-revalidate`, `Age`) larger than 2147483648 seconds (about 68 years) are treated as 2147483648 seconds (RFC 9111 section 1.2.2).
 
@@ -265,11 +280,14 @@ var metrics = new MetricsInterceptor();
 options.Interceptors.Insert(0, metrics);
 
 // later
-Debug.Log($"{metrics.Metrics.TotalRequests} requests, " +
-          $"{metrics.Metrics.FailedRequests} failed, " +
-          $"{metrics.Metrics.GetAverageResponseTimeMs():F0} ms average");
+var snapshot = metrics.Metrics.Snapshot();
+Debug.Log($"{snapshot.TotalRequests} requests, " +
+          $"{snapshot.FailedRequests} failed, " +
+          $"{snapshot.AverageResponseTimeMs:F0} ms average");
 metrics.Reset();
 ```
+
+Read the counters through `metrics.Metrics.Snapshot()`, not the `HttpMetrics` fields: the counters are 64-bit values, and the snapshot reads them atomically, also on 32-bit IL2CPP where a plain read can tear.
 
 `HttpMetrics.RequestsByHost` tracks at most 100 hosts by name (`HttpMetrics.MaxTrackedHosts`); requests to later hosts are counted under the key `"(other)"` (`HttpMetrics.OtherHostsKey`), so the dictionary stays bounded however many hosts are requested. `Reset()` clears both.
 
@@ -286,11 +304,27 @@ using TurboHTTP.RateLimit;
 options.Interceptors.Add(new ConcurrencyInterceptor(maxConnectionsPerHost: 6, maxTotalConnections: 64));
 ```
 
+The request `Timeout` does not cover the wait for a permit: it starts in the transport, after the permit, and by default the wait is unbounded. To bound it, build a `ConcurrencyLimiter` with a queue length and a longest wait and pass it to the interceptor. A call that would wait while `MaxQueueLength` calls already wait (across all hosts) fails with `UHttpErrorType.LimitExceeded`, and a wait that reaches `MaxWait` fails with `UHttpErrorType.Timeout`. With `MaxWait` set, the interceptor also ends the wait at the request's own `Timeout` when that is shorter. Pass `0` as `maxQueueLength` for an unbounded queue, and `Timeout.InfiniteTimeSpan` as `maxWait` for no time bound.
+
+<!-- snippet: with UHttpClientOptions options = new UHttpClientOptions(); -->
+```csharp
+using TurboHTTP.RateLimit;
+
+var limiter = new ConcurrencyLimiter(
+    maxConnectionsPerHost: 6,
+    maxTotalConnections: 64,
+    maxQueueLength: 200,
+    maxWait: TimeSpan.FromSeconds(20));
+options.Interceptors.Add(new ConcurrencyInterceptor(limiter));
+```
+
+`ConcurrencyLimiter.Release` without a held permit does nothing. `RequestQueue<T>` hands out items that were queued before a graceful `Shutdown`, and an `Enqueue` that races a `Shutdown` throws.
+
 ## Redirect-adjacent interceptors
 
-*   **`CookieInterceptor`** keeps a `CookieJar` (RFC 6265): `options.Interceptors.Add(new CookieInterceptor());` The jar is exposed as `Jar`. `new CookieJar(maxCookiesPerDomain: 50, maxTotalCookies: 3000, isPublicSuffix: null)` bounds it: `maxCookiesPerDomain` counts per registrable domain (public suffix plus one label), so `a.example.com`, `b.example.com` and `example.com` share one budget, while IP hosts count per exact address. It is enforced before `maxTotalCookies` (RFC 6265 section 5.3), evicting that domain's least recently used cookies, so one site cannot evict the cookies of other sites. A custom `isPublicSuffix` predicate, for example one backed by the full Public Suffix List, also controls this grouping. Attributes follow RFC 6265 section 5.2: an empty or bare `Domain` makes the cookie host-only, the last `Domain`, `Path`, valid `Expires` and valid `Max-Age` win, and `Max-Age` must match `-?DIGIT+` (`+5` is ignored). A refreshed cookie keeps its position in the `Cookie` header. `CookieJar.Dispose` is safe while requests run: a response that arrives afterwards is delivered and its cookies are dropped.
-*   **`DecompressionInterceptor`** decodes `gzip` and `deflate` bodies with a bound on the decompressed size (default 32 MB), which also caps the compressed input. The codings of every `Content-Encoding` field line are combined in order; a response naming any other coding (such as `br`) is passed through undecoded. At most 3 stacked codings are decoded (`identity` does not count): a longer chain fails with a `UHttpException` before decoding starts, and the inner layers of a stacked chain may produce at most 3 times the size bound in total.
-*   **`DefaultHeadersInterceptor`** adds headers to every request, optionally overriding the ones already set. `Authorization`, `Proxy-Authorization` and `Cookie` defaults are added only for the origin of the request's first hop, never to a redirect hop for another origin.
+*   **`CookieInterceptor`** keeps a `CookieJar` (RFC 6265): `options.Interceptors.Add(new CookieInterceptor());` The jar is exposed as `Jar`. `new CookieJar(maxCookiesPerDomain: 50, maxTotalCookies: 3000, isPublicSuffix: null)` bounds it: `maxCookiesPerDomain` counts per registrable domain (public suffix plus one label), so `a.example.com`, `b.example.com` and `example.com` share one budget, while IP hosts count per exact address. It is enforced before `maxTotalCookies` (RFC 6265 section 5.3), evicting that domain's least recently used cookies, so one site cannot evict the cookies of other sites. By default the jar decides what a public suffix is with the bundled Public Suffix List (ICANN and private sections, `TurboHTTP.PublicSuffix` module, about 45 KB compressed, decoded when the first cookie is stored): a `Domain` attribute naming a public suffix, such as `co.uk`, `s3.amazonaws.com` or `nsw.edu.au`, is rejected, or stored host-only when it equals the request host. The list also drives the per-domain grouping above. Define `TURBOHTTP_NO_PUBLIC_SUFFIX_LIST` (Player Settings > Scripting Define Symbols) to leave the list out of the build; the jar then uses a small built-in list of common suffixes. An `isPublicSuffix` predicate passed to `new CookieJar(...)` replaces both lists (it is no longer checked in addition to them): it receives a lower-case domain in A-label form. Hosts and `Domain` attributes are compared in their A-label (punycode) form, so a cookie set by `https://bücher.example` with `Domain=xn--bcher-kva.example` is stored and sent back; `GetDomainCount` and `Remove` accept either spelling. Attributes follow RFC 6265 section 5.2: an empty or bare `Domain` makes the cookie host-only, the last `Domain`, `Path`, valid `Expires` and valid `Max-Age` win, and `Max-Age` must match `-?DIGIT+` (`+5` is ignored). A refreshed cookie keeps its position in the `Cookie` header. `CookieJar.Dispose` is safe while requests run: a response that arrives afterwards is delivered and its cookies are dropped.
+*   **`DecompressionInterceptor`** decodes `gzip` and `deflate` bodies with a bound on the decompressed size (default 32 MB), which also caps the compressed input. A truncated or corrupt body, including a raw-DEFLATE body cut before its final block, fails with `UHttpErrorType.NetworkError` (retryable); exceeding the size limit, or a bound derived from it, fails with `LimitExceeded` (not retryable). Both were `Unknown` before. An empty `gzip` or `deflate` body of unknown length decodes as an empty body, and up to 64 KiB after the last `gzip` member is ignored. It does not decode a download that `FileDownloader` resumes (see [APIReference](../APIReference.md#file-downloads)). The codings of every `Content-Encoding` field line are combined in order; a response naming any other coding (such as `br`) is passed through undecoded. At most 3 stacked codings are decoded (`identity` does not count): a longer chain fails with a `UHttpException` before decoding starts, and the inner layers of a stacked chain may produce at most 3 times the size bound in total.
+*   **`DefaultHeadersInterceptor`** adds headers to every request, optionally overriding the ones already set. It copies the headers when it is created: changing the collection afterwards has no effect, so create a new interceptor to change the defaults. `Authorization`, `Proxy-Authorization` and `Cookie` defaults are added only for the origin of the request's first hop, never to a redirect hop for another origin.
 
 ## Adaptive and background networking
 

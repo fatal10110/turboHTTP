@@ -58,7 +58,7 @@ server.AssertReceived("/login", 1);
 
 `Json(...)` serializes with the registered JSON serializer: anonymous types are not supported, so use a `Dictionary<string, object>` or a `[Serializable]` class with public fields (see [JSON serializers](../APIReference.md#json-serializers)).
 
-Further route options: `Times(n)`, `Priority(n)`, `WithHeader`, `WithQuery`, `WithBody`, `WithJsonBody<T>` predicates, `RespondSequence(...)` for a scripted series of responses, and `Delay(...)` on the response builder. `GetHistory()` lists the requests that arrived.
+Further route options: `Times(n)`, `Priority(n)`, `WithHeader`, `WithQuery`, `WithBody`, `WithJsonBody<T>` predicates (only malformed or mismatched JSON counts as "no match": a missing JSON module, a `T` the serializer does not support or a predicate that throws fails the request instead of silently not matching), `RespondSequence(...)` for a scripted series of responses, and `Delay(...)` on the response builder. `GetHistory()` lists the requests that arrived.
 
 A route is published when `Respond` or `RespondSequence` is called; a `When(...)` without one matches nothing. Body predicates (`WithBody`, `WithJsonBody`), handlers (`MockRequestContext.Body`) and the history see stream, factory and one-shot bodies up to `MaxRequestBodyBytes` (default 1 MiB), and `MockRequestContext.IsBodyTruncated` reports a longer body. A one-shot stream body is consumed by the server's read.
 

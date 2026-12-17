@@ -15,6 +15,7 @@ Common issues and solutions for TurboHTTP.
 4.  **Mobile:** Mobile networks can be high latency; default timeout increases on mobile (45s), but you may need more.
 5.  **Stalled streamed body:** the request timeout ends when the response headers arrive. Set `UHttpClientOptions.Streaming.StreamingResponseIdleTimeoutMs` to fail a streamed body whose read waits too long (`Timeout`; off by default).
 6.  **Timeout values:** a timeout must be positive up to `Int32.MaxValue` ms, or `Timeout.InfiniteTimeSpan`; zero or a larger value throws `ArgumentOutOfRangeException`.
+7.  **Waiting for a permit:** the request timeout starts in the transport, so it does not cover the wait for a `ConcurrencyInterceptor` permit, and by default that wait has no bound. A request that never starts is queued behind busy hosts: raise the limits, or build a `ConcurrencyLimiter` with `maxQueueLength` and `maxWait` so waiting fails with `LimitExceeded` or `Timeout` ([Interceptors](Modules/Interceptors.md#concurrencyinterceptor)).
 
 ### SSL/TLS Handshake Failures
 
@@ -40,13 +41,31 @@ See [Transport](Modules/Transport.md#tls-failures) for how each TLS failure maps
 
 **Solutions:** read `UHttpError.ResponseHeaders` (a redacted copy of the proxy's reply headers, for example `Retry-After`), check the proxy credentials and `NO_PROXY`/`BypassList`, and see [Transport](Modules/Transport.md#proxies).
 
+**Many requests through a proxy wait:** `ConnectionPool.MaxConnectionsPerHost` applies per origin through a proxy (per CONNECT tunnel), and one proxy endpoint carries at most 32 tunnel connections, or `MaxConnectionsPerHost` when that is larger. Forwarded `http://` requests share the proxy's per-host limit. Raise `MaxConnectionsPerHost` if the proxy allows more.
+
 ### Response body too large (LimitExceeded)
 
 **Symptom:** `UHttpException` with `UHttpErrorType.LimitExceeded`.
 
-**Cause:** a buffered response is larger than `UHttpClientOptions.MaxBufferedResponseBodySize` (it was `NetworkError` before). It is not retryable: the same request would exceed the limit again.
+**Cause:** a buffered response is larger than `UHttpClientOptions.MaxBufferedResponseBodySize`, a body is larger than the HTTP/2 `Http2.MaxResponseBodySize` cap, a decompressed body is larger than the decompression limit, or a `ConcurrencyLimiter` queue (`MaxQueueLength`) is full (the first two were `NetworkError` before, the decompression case `Unknown`). It is not retryable: the same request would exceed the limit again.
 
 **Solutions:** raise the limit or read the body with `SendStreamingAsync`.
+
+### Compressed response fails
+
+**Symptom:** a request with `DecompressionInterceptor` fails with `UHttpErrorType.NetworkError` or `LimitExceeded`.
+
+**Cause:** `NetworkError` (retryable) means the `gzip` or `deflate` body is truncated or corrupt, including a raw-DEFLATE body cut before its final block. `LimitExceeded` (not retryable) means the decoded size passed the decompression limit (default 32 MB) or a bound derived from it. Both were `Unknown` before.
+
+**Solutions:** check the server or proxy for a cut-off body; raise the limit only for a trusted server. An empty `gzip` or `deflate` body of unknown length decodes as empty, and up to 64 KiB after the last `gzip` member is ignored.
+
+### A cookie is not stored
+
+**Symptom:** a `Set-Cookie` with a `Domain` attribute does not reach the next request.
+
+**Cause:** `CookieInterceptor` rejects a `Domain` that names a public suffix (RFC 6265 section 5.3), using the bundled Public Suffix List: `s3.amazonaws.com` and `nsw.edu.au` are rejected, `amazonaws.com` is accepted. When the request host equals the suffix, the cookie is stored host-only. With the define `TURBOHTTP_NO_PUBLIC_SUFFIX_LIST` the jar uses a smaller built-in list, and a predicate passed to `new CookieJar(...)` replaces both lists.
+
+**Solutions:** drop the `Domain` attribute (a host-only cookie) or use the registrable domain; see [Interceptors](Modules/Interceptors.md#redirect-adjacent-interceptors).
 
 ### ArgumentException when setting a request header
 
@@ -134,7 +153,7 @@ public static class Api
 
 ### HTTP Monitor Window
 If the HTTP Monitor (Window > TurboHTTP > HTTP Monitor) is empty:
-1.  Ensure **Enable HTTP Monitor** is checked in Preferences -> TurboHTTP.
+1.  Ensure **Enable HTTP Monitor** is checked in Preferences -> TurboHTTP. Changing it applies to existing Play Mode clients at once.
 2.  Create your `UHttpClient` in `Awake` or `Start`, not in a field initializer or constructor of a `MonoBehaviour`. The client decides whether to install the monitor interceptor when it is constructed, and it can only do that while `Application.isPlaying` is true. A client built outside play mode (edit-mode scripts, editor tools or windows, edit-mode tests) is never monitored for the same reason. Unity can construct a component outside play mode and during deserialization, so a client built there is created without the monitor interceptor and the requests you watch are sent by a different, unmonitored client.
 
 ### Logging

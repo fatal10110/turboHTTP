@@ -185,7 +185,7 @@ With the Android Player Settings define `TURBOHTTP_BACKGROUND_NETWORKING`, the b
 merged only then). `options.UseBackgroundNetworking()` then holds an in-process guard per request.
 When the app has been paused for `AndroidBackgroundWorkConfig.BackgroundBudgetMilliseconds`
 (default 5000; Android has no `backgroundTimeRemaining`, so the budget is yours to choose) the
-scopes expire: in-flight requests are cancelled, a replayable one (GET/HEAD, or a replayable body)
+scopes expire: in-flight requests are cancelled, a request that is safe to replay (an idempotent method, or one marked with `request.WithNonIdempotentBackgroundReplay()`, with a replayable body)
 is queued (see [Replaying queued requests](#replaying-queued-requests)) and handed to WorkManager,
 and a non-replayable one fails with a `UHttpException` of type
 `Cancelled` (the cancellation is its inner exception), not an `OperationCanceledException`.
@@ -209,6 +209,8 @@ disposed, not when the request is dequeued. The WorkManager behaviour needs devi
 2. Call `options.UseBackgroundNetworking()` on the client options.
 
 #### Replaying queued requests
+Only requests that are safe to send again are queued: an idempotent method (GET, HEAD, PUT, DELETE, OPTIONS) whose body can be read twice. The expired original may already have reached the server, so a POST or PATCH is queued only when you mark it with `request.WithNonIdempotentBackgroundReplay()` and the server side is safe for a repeat (for example an idempotency key). A request dequeued for replay reports `request.BackgroundReplayMayHaveReachedServer()`, which is always `true` today. A request with a stream body is never queued and is counted in `BackgroundNetworkingInterceptor.Dropped`; `BackgroundNetworkingPolicy.RequireReplayableBodyForQueue` has no effect.
+
 TurboHTTP does not replay the queue by itself. When a request expires and is queued it fails with
 `BackgroundRequestQueuedException`, and the interceptor raises `RequestQueued` (on a thread-pool
 thread, so do not touch Unity objects in the handler). Drain the queue when the app is back in the
@@ -284,6 +286,12 @@ Ensure the internet permission is in `AndroidManifest.xml`:
 ```xml
 <uses-permission android:name="android.permission.INTERNET" />
 ```
+
+## Cookie Public Suffix List
+
+`CookieInterceptor` decides which `Domain` attributes are public suffixes (`co.uk`, `s3.amazonaws.com`) with the Public Suffix List (ICANN and private sections) that the `TurboHTTP.PublicSuffix` assembly bundles. It registers itself at startup and adds about 45 KB (compressed) to a build; the list is decoded when the first cookie is stored, so an app that never stores a cookie pays nothing. The list is MPL-2.0 (see `Third-Party Notices.md`).
+
+To leave the list and its data out of the build, add the scripting define `TURBOHTTP_NO_PUBLIC_SUFFIX_LIST` to Player Settings > Other Settings > Scripting Define Symbols. The cookie jar then falls back to a small built-in list of common suffixes, which is less complete than the full list. A predicate passed to `new CookieJar(isPublicSuffix: ...)` replaces both lists. The list is refreshed by the maintainers with `Tools~/publicsuffix/refresh_psl.py` (a development tool, not part of a build); see [Interceptors](Modules/Interceptors.md#redirect-adjacent-interceptors).
 
 ## IL2CPP & Code Stripping
 
