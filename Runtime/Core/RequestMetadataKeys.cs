@@ -50,6 +50,13 @@ namespace TurboHTTP.Core
         /// <see cref="CleartextTrafficPolicy.DefaultAllowCleartext"/>.
         /// </summary>
         public const string AllowCleartext = "turbohttp.transport.allow_cleartext";
+        /// <summary>
+        /// <see cref="bool"/>: <c>true</c> makes the decompression interceptor leave the request and its
+        /// response alone (no <c>Accept-Encoding</c> added, a content-coded body forwarded undecoded with its
+        /// headers). The file downloader sets it on resumable downloads, whose byte offsets must refer to the
+        /// representation's wire bytes (RFC 9110 section 14.2, #1026).
+        /// </summary>
+        internal const string DisableTransparentDecompression = "turbohttp.decompression.disabled";
         /// <summary><see cref="string"/>: deduplication key for a request replayed after the app returns from the background (mobile background networking).</summary>
         public const string BackgroundReplayDedupeKey = "turbohttp.background.replay_dedupe_key";
     }

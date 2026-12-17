@@ -54,7 +54,9 @@ namespace TurboHTTP.Tests.Files
                 Assert.AreEqual(HttpStatusCode.ServiceUnavailable, ex.HttpError.StatusCode);
                 Assert.AreEqual("bytes=5-", transport.LastRequest.Headers.Get("Range"));
                 Assert.AreEqual(partial, File.ReadAllBytes(dest + ".part"));
-                Assert.AreEqual("\"v1\"", File.ReadAllText(dest + ".part.validator"));
+                Assert.AreEqual(
+                    FileDownloader.CreateValidatorRecord("\"v1\"", "https://test.com/file.bin"),
+                    File.ReadAllText(dest + ".part.validator"));
                 Assert.IsFalse(File.Exists(dest));
                 await Task.CompletedTask;
             });
@@ -258,7 +260,9 @@ namespace TurboHTTP.Tests.Files
 
                 Assert.IsFalse(File.Exists(dest));
                 Assert.AreEqual("abc", File.ReadAllText(dest + ".part"));
-                Assert.AreEqual("\"abc\"", File.ReadAllText(dest + ".part.validator"));
+                Assert.AreEqual(
+                    FileDownloader.CreateValidatorRecord("\"abc\"", "https://test.com/file.bin"),
+                    File.ReadAllText(dest + ".part.validator"));
                 await Task.CompletedTask;
             });
         }
@@ -512,10 +516,16 @@ namespace TurboHTTP.Tests.Files
             return new FileDownloader(new UHttpClient(new UHttpClientOptions { Transport = transport }));
         }
 
-        private static void WritePartial(string destination, byte[] partial, string validator)
+        private static void WritePartial(
+            string destination,
+            byte[] partial,
+            string validator,
+            string url = "https://test.com/file.bin")
         {
             File.WriteAllBytes(destination + ".part", partial);
-            File.WriteAllText(destination + ".part.validator", validator);
+            File.WriteAllText(
+                destination + ".part.validator",
+                FileDownloader.CreateValidatorRecord(validator, url));
         }
 
         private static string Sha256Hex(byte[] data)

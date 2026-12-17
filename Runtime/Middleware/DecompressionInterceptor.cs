@@ -63,11 +63,20 @@ namespace TurboHTTP.Middleware
 
             return (request, handler, context, cancellationToken) =>
             {
-                if (!_automaticDecompression)
+                if (!_automaticDecompression || IsDecompressionDisabled(request))
                     return next(request, handler, context, cancellationToken);
 
                 return InvokeAsync(request, handler, context, cancellationToken);
             };
+
+            // A request that opted out (the file downloader's resumable downloads, #1026) keeps the
+            // representation's wire bytes: a byte offset into a decoded body names no wire byte.
+            static bool IsDecompressionDisabled(UHttpRequest request)
+            {
+                return request.Metadata.TryGetValue(RequestMetadataKeys.DisableTransparentDecompression, out var value) &&
+                       value is bool disabled &&
+                       disabled;
+            }
 
             async Task InvokeAsync(
                 UHttpRequest request,
