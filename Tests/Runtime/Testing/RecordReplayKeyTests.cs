@@ -136,7 +136,10 @@ namespace TurboHTTP.Tests.Testing
             });
 
             Record(request);
-            Assert.AreEqual(1, Volatile.Read(ref opened), "the recorder hashes the body once before the send");
+            // One session is the recorder's hash before the send; the other is the inner MockTransport, which
+            // reads the factory body through its own fresh session to capture it (#1241).
+            Assert.AreEqual(2, Volatile.Read(ref opened),
+                "the recorder hashes the body in one session and the inner transport reads a fresh one");
 
             using var replay = ReplayTransport();
             var hit = Dispatch(replay, StreamUpload(new MemoryStream(payload)));
