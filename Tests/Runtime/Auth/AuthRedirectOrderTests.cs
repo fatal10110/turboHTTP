@@ -103,6 +103,71 @@ namespace TurboHTTP.Tests.Auth
             });
         }
 
+        [TestCase(Order.RedirectOuterAuthInner)]
+        [TestCase(Order.AuthOuterRedirectInner)]
+        public void ReturnHopToOriginalOrigin_TokenInBothOrders(Order order)
+        {
+            // #738: A -> B -> A. Neither order sends the token to B; both attach it again on the hop
+            // back to the token's origin. Inside redirect, auth sees every hop; outside it, auth
+            // observes the hops and restores the value it attached after the hop to B stripped it.
+            AssertAsync.Run(async () =>
+            {
+                var hops = await RunChainAsync(order, new Dictionary<string, string>
+                {
+                    ["https://origin.test/start"] = "https://other.test/bounce",
+                    ["https://other.test/bounce"] = "https://origin.test/final"
+                }, "https://origin.test/start");
+
+                Assert.AreEqual(3, hops.Count);
+                Assert.AreEqual("Bearer secret-token", hops[0].Authorization);
+                Assert.IsNull(hops[1].Authorization, "token leaked to a different origin");
+                Assert.AreEqual("https://origin.test/final", hops[2].Uri);
+                Assert.AreEqual("Bearer secret-token", hops[2].Authorization, "return hop to the token's origin");
+            });
+        }
+
+        [Test]
+        public void AuthOuter_ReturnHopThenOtherOrigin_TokenOnlyOnTokenOrigin()
+        {
+            // #738: A -> B -> A -> C with auth outside redirect. The restored token reaches A again
+            // and is stripped again on the hop to C.
+            AssertAsync.Run(async () =>
+            {
+                var hops = await RunChainAsync(Order.AuthOuterRedirectInner, new Dictionary<string, string>
+                {
+                    ["https://origin.test/start"] = "https://other.test/bounce",
+                    ["https://other.test/bounce"] = "https://origin.test/back",
+                    ["https://origin.test/back"] = "https://third.test/end"
+                }, "https://origin.test/start");
+
+                Assert.AreEqual(4, hops.Count);
+                Assert.AreEqual("Bearer secret-token", hops[0].Authorization);
+                Assert.IsNull(hops[1].Authorization, "token leaked to other.test");
+                Assert.AreEqual("Bearer secret-token", hops[2].Authorization, "return hop to the token's origin");
+                Assert.IsNull(hops[3].Authorization, "token leaked to third.test");
+            });
+        }
+
+        [Test]
+        public void AuthOuter_CallerAuthorization_NotRestoredOnReturnHop()
+        {
+            // #738: the interceptor restores only the value it attached. A caller-set credential is
+            // stripped on the cross-origin hop and stays off the return hop (no token is fetched).
+            AssertAsync.Run(async () =>
+            {
+                var hops = await RunChainAsync(Order.AuthOuterRedirectInner, new Dictionary<string, string>
+                {
+                    ["https://origin.test/start"] = "https://other.test/bounce",
+                    ["https://other.test/bounce"] = "https://origin.test/final"
+                }, "https://origin.test/start", callerAuthorization: "Basic caller");
+
+                Assert.AreEqual(3, hops.Count);
+                Assert.AreEqual("Basic caller", hops[0].Authorization);
+                Assert.IsNull(hops[1].Authorization);
+                Assert.IsNull(hops[2].Authorization);
+            });
+        }
+
         [Test]
         public void SeparateRequests_EachBindToTheirOwnOrigin()
         {
@@ -134,7 +199,8 @@ namespace TurboHTTP.Tests.Auth
         private static async Task<List<Hop>> RunChainAsync(
             Order order,
             Dictionary<string, string> redirects,
-            string startUri)
+            string startUri,
+            string callerAuthorization = null)
         {
             var hops = new List<Hop>();
             var transport = new MockTransport((req, ctx, ct) =>
@@ -165,6 +231,8 @@ namespace TurboHTTP.Tests.Auth
 
             var pipeline = new TestInterceptorPipeline(interceptors, transport);
             var request = new UHttpRequest(HttpMethod.GET, new Uri(startUri));
+            if (callerAuthorization != null)
+                request.WithHeader("Authorization", callerAuthorization);
             var response = await pipeline.ExecuteAsync(request, new RequestContext(request));
             Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
             return hops;

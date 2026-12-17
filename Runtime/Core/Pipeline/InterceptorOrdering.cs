@@ -83,7 +83,9 @@ namespace TurboHTTP.Core
     /// delay (up to <c>RetryPolicy.MaxDelay</c>), starving other requests.</item>
     /// </list>
     /// Redirect and Auth, and Redirect and Cookie, are safe in either order: the token is bound to
-    /// its origin (#56) and each hop's cookies are stored for that hop's host (#58).
+    /// its origin (#56) and each hop's cookies are stored for that hop's host (#58). In both orders a
+    /// hop back to the original origin (A to B to A) carries the token again and B never gets it: an
+    /// outer Auth observes the redirect hops (<see cref="IRedirectHopRequestObserver"/>, #738).
     /// </remarks>
     internal static class InterceptorOrdering
     {

@@ -24,6 +24,8 @@ namespace TurboHTTP.Middleware
     /// treated like the built-in three. A <see cref="RedirectInterceptor"/> created with extra
     /// origin-bound headers lists them on every hop it builds, so naming them there is enough in
     /// either interceptor order.
+    /// The default headers are copied when the interceptor is created, so the interceptor is
+    /// immutable and safe to share between concurrent requests.
     /// </remarks>
     public sealed class DefaultHeadersInterceptor : IHttpInterceptor
     {
@@ -34,11 +36,14 @@ namespace TurboHTTP.Middleware
         private readonly string _originStateKey;
 
         /// <summary>Creates the interceptor.</summary>
-        /// <param name="defaultHeaders">Headers to add to every request; <c>null</c> adds none. The instance is not copied, so it should not be changed once requests are in flight.</param>
+        /// <param name="defaultHeaders">Headers to add to every request; <c>null</c> adds none. The headers are copied here: changing <paramref name="defaultHeaders"/> afterwards (from any thread) does not affect this interceptor or a request in flight. Create a new interceptor to change the defaults.</param>
         /// <param name="overrideExisting">Whether a default replaces a header the request already has; by default the request's own value wins.</param>
         public DefaultHeadersInterceptor(HttpHeaders defaultHeaders, bool overrideExisting = false)
         {
-            _defaultHeaders = defaultHeaders ?? new HttpHeaders();
+            // Snapshot (#786): HttpHeaders is not thread-safe, and every dispatch enumerates these
+            // headers, so a caller changing its instance later must not race those reads. The copy is
+            // never written after this line; concurrent reads of it are safe.
+            _defaultHeaders = defaultHeaders?.Clone() ?? new HttpHeaders();
             _overrideExisting = overrideExisting;
             _originStateKey = "TurboHTTP.Middleware.DefaultHeadersInterceptor.Origin." +
                               Interlocked.Increment(ref s_nextInstanceId).ToString(CultureInfo.InvariantCulture);
@@ -54,53 +59,47 @@ namespace TurboHTTP.Middleware
             return async (request, handler, context, cancellationToken) =>
             {
                 var requestForNext = request;
-
-                if (_defaultHeaders.Count > 0)
-                {
-                    var boundOrigin = IsBoundOrigin(request, context);
-                    foreach (var name in _defaultHeaders.Names)
-                    {
-                        if (!boundOrigin &&
-                            (IsCredentialHeader(name) ||
-                             RedirectInterceptor.IsListedCrossOriginStrippedHeader(request.Metadata, name)))
-                            continue;
-
-                        if (!_overrideExisting && request.Headers.Contains(name))
-                            continue;
-
-                        var values = _defaultHeaders.GetValues(name);
-                        if (values.Count == 0)
-                            continue;
-
-                        if (ReferenceEquals(requestForNext, request))
-                        {
-                            requestForNext = request.CopyWithSharedContent();
-                            context.UpdateRequest(requestForNext);
-                        }
-
-                        requestForNext.Headers.Set(name, values[0]);
-                        for (int i = 1; i < values.Count; i++)
-                            requestForNext.Headers.Add(name, values[i]);
-                    }
-                }
-
-                Task dispatchTask;
                 try
                 {
-                    dispatchTask = next(requestForNext, handler, context, cancellationToken);
-                }
-                catch (Exception)
-                {
-                    if (!ReferenceEquals(requestForNext, request))
+                    if (_defaultHeaders.Count > 0)
                     {
-                        context.UpdateRequest(request);
-                        requestForNext.Dispose();
+                        var boundOrigin = IsBoundOrigin(request, context);
+                        foreach (var name in _defaultHeaders.Names)
+                        {
+                            if (!boundOrigin &&
+                                (IsCredentialHeader(name) ||
+                                 RedirectInterceptor.IsListedCrossOriginStrippedHeader(request.Metadata, name)))
+                                continue;
+
+                            if (!_overrideExisting && request.Headers.Contains(name))
+                                continue;
+
+                            var values = _defaultHeaders.GetValues(name);
+                            if (values.Count == 0)
+                                continue;
+
+                            if (ReferenceEquals(requestForNext, request))
+                                requestForNext = request.CopyWithSharedContent();
+
+                            requestForNext.Headers.Set(name, values[0]);
+                            for (int i = 1; i < values.Count; i++)
+                                requestForNext.Headers.Add(name, values[i]);
+                        }
                     }
+                }
+                catch
+                {
+                    // The copy never reached next(): it is still ours.
+                    if (!ReferenceEquals(requestForNext, request))
+                        requestForNext.Dispose();
 
                     throw;
                 }
 
-                await dispatchTask.ConfigureAwait(false);
+                // Copy on the context while it is dispatched, caller's request restored after, copy
+                // disposed when next() fails (#758).
+                await RequestRewriteDispatch.DispatchAsync(next, request, requestForNext, handler, context, cancellationToken)
+                    .ConfigureAwait(false);
             };
         }
 

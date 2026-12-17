@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Net;
+using System.Threading;
 using TurboHTTP.Core;
 using TurboHTTP.Core.Internal;
 
@@ -118,6 +119,12 @@ namespace TurboHTTP.Middleware
                 finally
                 {
                     RedirectHandler.ExitRedirectScope(context);
+
+                    // Each hop is on the context while it is dispatched (inner interceptors and
+                    // handlers see the hop); once the chain ends, on every path, the context holds
+                    // the request this interceptor received again (#758). The hop URIs stay in the
+                    // "RedirectChain" context state.
+                    context.UpdateRequest(request);
                 }
             };
         }
@@ -251,7 +258,8 @@ namespace TurboHTTP.Middleware
             Uri targetUri,
             HttpStatusCode statusCode,
             bool crossOrigin,
-            IReadOnlyList<string> crossOriginStrippedHeaders = null)
+            IReadOnlyList<string> crossOriginStrippedHeaders = null,
+            Uri siteForCookies = null)
         {
             var followUp = ResolveFollowUpBehavior(source.Method, statusCode);
             var headers = source.Headers.Clone();
@@ -276,9 +284,15 @@ namespace TurboHTTP.Middleware
 
             var metadata = CloneMetadata(source.Metadata);
 
-            // Sticky: once a hop of the chain (or the caller) made the request cross-site, every later
-            // hop stays cross-site, same-origin hops included (RFC 6265bis section 5.2, #802).
-            metadata[RequestMetadataKeys.IsCrossSiteRequest] = crossOrigin || IsCrossSite(source.Metadata);
+            // RFC 6265bis section 5.2: a hop is cross-site when its target is not same-site (scheme
+            // and registrable domain) with the chain's site for cookies, the first request of the
+            // chain (#801). Without one, the origin comparison is the stricter stand-in. Sticky: once
+            // a hop of the chain (or the caller) made the request cross-site, every later hop stays
+            // cross-site, same-site hops included (#802).
+            var crossSite = siteForCookies != null
+                ? !CookieJar.IsSameSite(siteForCookies, targetUri)
+                : crossOrigin;
+            metadata[RequestMetadataKeys.IsCrossSiteRequest] = crossSite || IsCrossSite(source.Metadata);
 
             // Inner interceptors (DefaultHeadersInterceptor) see every name this chain treats as
             // origin-bound, including the ones configured on this interceptor (#1166).
@@ -302,6 +316,11 @@ namespace TurboHTTP.Middleware
             RequestContext context,
             TimeSpan totalTimeoutBudget)
         {
+            // An infinite request timeout has no total budget (#1420): the hop keeps its own
+            // (infinite) timeout instead of failing on a negative "remaining" budget.
+            if (totalTimeoutBudget == Timeout.InfiniteTimeSpan)
+                return request;
+
             var elapsed = context.Elapsed;
             var remaining = totalTimeoutBudget - elapsed;
             if (remaining <= TimeSpan.Zero)
@@ -311,7 +330,7 @@ namespace TurboHTTP.Middleware
                     $"Redirect chain exceeded total timeout budget ({totalTimeoutBudget.TotalSeconds:F0}s).");
             }
 
-            if (remaining >= request.Timeout)
+            if (request.Timeout != Timeout.InfiniteTimeSpan && remaining >= request.Timeout)
                 return request;
 
             request.SetTimeoutInternal(remaining);

@@ -12,26 +12,20 @@ namespace TurboHTTP.Middleware
     /// Notified of every redirect response a <see cref="RedirectHandler"/> consumes (the 3xx
     /// response never reaches the handlers above it). Interceptors that sit outside the redirect
     /// interceptor register through <see cref="RedirectHandler.AddResponseObserver"/> before it
-    /// runs, so they still see each hop (e.g. Set-Cookie on a 302, RFC 6265 section 5.3).
+    /// runs, so they still see each hop (e.g. Set-Cookie on a 302, RFC 6265 section 5.3). The hop
+    /// request callback (<see cref="IRedirectHopRequestObserver.OnRedirectRequest"/>) lives in Core
+    /// so modules that do not reference Middleware (Auth, #738) can observe hops too.
     /// </summary>
-    internal interface IRedirectResponseObserver
+    internal interface IRedirectResponseObserver : IRedirectHopRequestObserver
     {
         /// <param name="hopRequestUri">Request-uri of the hop that produced the response.</param>
         void OnRedirectResponse(Uri hopRequestUri, HttpHeaders headers, RequestContext context);
-
-        /// <summary>
-        /// Called with each derived hop request before it is dispatched, after the redirect
-        /// interceptor has applied its cross-origin header stripping. The observer may adjust the
-        /// request's headers (e.g. compute the Cookie header for the hop's request-uri, RFC 6265
-        /// section 5.4).
-        /// </summary>
-        void OnRedirectRequest(UHttpRequest hopRequest, RequestContext context);
     }
 
     internal sealed class RedirectHandler : IHttpHandler
     {
-        internal const string ResponseObserversStateKey = "TurboHTTP.Middleware.RedirectResponseObservers";
-        internal const string ActiveScopeDepthStateKey = "TurboHTTP.Middleware.RedirectActiveDepth";
+        internal const string ResponseObserversStateKey = RedirectHopObservers.ObserversStateKey;
+        internal const string ActiveScopeDepthStateKey = RedirectHopObservers.ActiveScopeDepthStateKey;
 
         private readonly IHttpHandler _inner;
         private readonly DispatchFunc _dispatch;
@@ -40,12 +34,18 @@ namespace TurboHTTP.Middleware
         private readonly CancellationToken _cancellationToken;
         private readonly TimeSpan _responseDiscardTimeout;
         private readonly TimeSpan _totalTimeoutBudget;
+
+        // The chain's site for cookies (RFC 6265bis section 5.2): the first request's URI. Every hop's
+        // RequestMetadataKeys.IsCrossSiteRequest is a site comparison against it (#801).
+        private readonly Uri _siteForCookies;
         private readonly HashSet<string> _visitedTargets = new HashSet<string>(StringComparer.Ordinal);
         private readonly List<string> _redirectChain = new List<string>();
         private readonly TaskCompletionSource<object> _completion =
             new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        private readonly IRedirectResponseObserver[] _responseObservers;
+        // Hop observers registered outside this redirect interceptor; those that are also
+        // IRedirectResponseObserver get the hop responses too.
+        private readonly IRedirectHopRequestObserver[] _responseObservers;
         private UHttpRequest _currentRequest;
 
         // Next hop recorded by OnResponseStartAsync, dispatched by RunPendingHopsAsync. Written in
@@ -74,13 +74,15 @@ namespace TurboHTTP.Middleware
                 throw new ArgumentOutOfRangeException(nameof(responseDiscardTimeout));
 
             _responseDiscardTimeout = responseDiscardTimeout;
+            // Timeout.InfiniteTimeSpan means no total budget (ApplyTotalRedirectTimeoutBudget, #1420).
             _totalTimeoutBudget = initialRequest.Timeout;
+            _siteForCookies = initialRequest.Uri;
             // Hops recorded in context state and timeline events never carry user-info or query values (#795).
             _redirectChain.Add(UrlRedaction.RedactUrl(initialRequest.Uri.AbsoluteUri));
 
             // Snapshot: only observers registered by interceptors outside this redirect interceptor
             // (they ran first). Interceptors inside it see every hop response themselves.
-            _responseObservers = context.GetState<IRedirectResponseObserver[]>(ResponseObserversStateKey);
+            _responseObservers = RedirectHopObservers.Snapshot(context);
         }
 
         /// <summary>
@@ -92,26 +94,7 @@ namespace TurboHTTP.Middleware
         /// </summary>
         internal static void AddResponseObserver(RequestContext context, IRedirectResponseObserver observer)
         {
-            if (context.GetState(ActiveScopeDepthStateKey, 0) > 0)
-                return;
-
-            var existing = context.GetState<IRedirectResponseObserver[]>(ResponseObserversStateKey);
-            if (existing == null)
-            {
-                context.SetState(ResponseObserversStateKey, new[] { observer });
-                return;
-            }
-
-            for (int i = 0; i < existing.Length; i++)
-            {
-                if (ReferenceEquals(existing[i], observer))
-                    return;
-            }
-
-            var updated = new IRedirectResponseObserver[existing.Length + 1];
-            Array.Copy(existing, updated, existing.Length);
-            updated[existing.Length] = observer;
-            context.SetState(ResponseObserversStateKey, updated);
+            RedirectHopObservers.Add(context, observer);
         }
 
         /// <summary>Marks a redirect interceptor as running on <paramref name="context"/>.</summary>
@@ -217,7 +200,8 @@ namespace TurboHTTP.Middleware
                         targetUri,
                         (HttpStatusCode)statusCode,
                         crossOrigin,
-                        _options.CrossOriginStrippedHeaders);
+                        _options.CrossOriginStrippedHeaders,
+                        _siteForCookies);
 
                     if (_options.EnforceRedirectTotalTimeout)
                         newRequest = RedirectInterceptor.ApplyTotalRedirectTimeoutBudget(newRequest, context, _totalTimeoutBudget);
@@ -315,7 +299,10 @@ namespace TurboHTTP.Middleware
                 return;
 
             for (int i = 0; i < observers.Length; i++)
-                observers[i].OnRedirectResponse(_currentRequest.Uri, headers, context);
+            {
+                if (observers[i] is IRedirectResponseObserver responseObserver)
+                    responseObserver.OnRedirectResponse(_currentRequest.Uri, headers, context);
+            }
         }
 
         private void NotifyRequestObservers(UHttpRequest hopRequest, RequestContext context)

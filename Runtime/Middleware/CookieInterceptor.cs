@@ -68,20 +68,6 @@ namespace TurboHTTP.Middleware
             {
                 ThrowIfDisposed();
 
-                var requestForNext = request;
-                if (IsHttpUri(request.Uri))
-                {
-                    var jarCookieHeader = _jar.GetCookieHeader(request.Uri, request.Method, IsCrossSite(request));
-                    if (!string.IsNullOrEmpty(jarCookieHeader))
-                    {
-                        requestForNext = request.CopyWithSharedContent();
-                        var existingCookieHeader = request.Headers.Get("Cookie");
-                        requestForNext.WithHeader("Cookie", MergeCookieHeaders(existingCookieHeader, jarCookieHeader));
-                        context.UpdateRequest(requestForNext);
-                        context.RecordEvent("CookieAttached");
-                    }
-                }
-
                 // Redirect interceptors that run after this one (inner) consume 3xx responses; let
                 // them hand those hop responses back so their Set-Cookie is stored per hop, and
                 // their hop requests so each gets its own Cookie header.
@@ -89,27 +75,37 @@ namespace TurboHTTP.Middleware
                     context.SetState(_callerCookieStateKey, request.Headers.Get("Cookie"));
                 RedirectHandler.AddResponseObserver(context, this);
 
-                Task dispatchTask;
-                try
+                var requestForNext = request;
+                if (IsHttpUri(request.Uri))
                 {
-                    dispatchTask = next(
-                        requestForNext,
-                        new CookieHandler(handler, _jar, requestForNext.Uri),
-                        context,
-                        cancellationToken);
-                }
-                catch
-                {
-                    if (!ReferenceEquals(requestForNext, request))
+                    var jarCookieHeader = _jar.GetCookieHeader(request.Uri, request.Method, IsCrossSite(request));
+                    if (!string.IsNullOrEmpty(jarCookieHeader))
                     {
-                        context.UpdateRequest(request);
-                        requestForNext.Dispose();
-                    }
+                        var merged = MergeCookieHeaders(request.Headers.Get("Cookie"), jarCookieHeader);
+                        requestForNext = request.CopyWithSharedContent();
+                        try
+                        {
+                            requestForNext.WithHeader("Cookie", merged);
+                        }
+                        catch
+                        {
+                            requestForNext.Dispose();
+                            throw;
+                        }
 
-                    throw;
+                        context.RecordEvent("CookieAttached");
+                    }
                 }
 
-                await dispatchTask.ConfigureAwait(false);
+                // Copy on the context while it is dispatched, caller's request restored after, copy
+                // disposed when next() fails (#758).
+                await RequestRewriteDispatch.DispatchAsync(
+                    next,
+                    request,
+                    requestForNext,
+                    new CookieHandler(handler, _jar, requestForNext.Uri),
+                    context,
+                    cancellationToken).ConfigureAwait(false);
             };
         }
 
@@ -225,7 +221,7 @@ namespace TurboHTTP.Middleware
             }
         }
 
-        void IRedirectResponseObserver.OnRedirectRequest(UHttpRequest hopRequest, RequestContext context)
+        void IRedirectHopRequestObserver.OnRedirectRequest(UHttpRequest hopRequest, RequestContext context)
         {
             if (Volatile.Read(ref _disposed) != 0 || hopRequest == null)
                 return;
