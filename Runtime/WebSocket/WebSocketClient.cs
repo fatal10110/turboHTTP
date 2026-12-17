@@ -175,8 +175,9 @@ namespace TurboHTTP.WebSocket
         {
             ThrowIfDisposed();
 
-            if (uri == null)
-                throw new ArgumentNullException(nameof(uri));
+            // #1093: a non-absolute or non-ws/wss URI fails here, before the previous connection is released,
+            // any state change or any event.
+            WebSocketConnection.ValidateConnectUri(uri);
 
             options = options?.Clone() ?? new WebSocketConnectionOptions();
             options.Validate();
@@ -399,6 +400,12 @@ namespace TurboHTTP.WebSocket
             await connection.CloseAsync(code, reason, ct).ConfigureAwait(false);
 
             await StopListenerAsync().ConfigureAwait(false);
+
+            // #1117: the stopped listener never forwards what is left in the connection's hand-off queue, so its
+            // pooled buffers go back now. A pass-through client (#1099) leaves the queue to its reader.
+            if (!_passThrough)
+                connection.DrainReceiveQueue();
+
             RaiseClosedFromConnection(connection, closedEventGate);
         }
 

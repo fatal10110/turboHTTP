@@ -67,9 +67,24 @@ namespace TurboHTTP.WebSocket
         private int _receiveLoopTracked;
         private Task _keepAliveTask;
 
+        // #1126: written by the receive loop and FinalizeClose on any thread and read from user threads, so
+        // every access goes through Volatile/Interlocked. The close status is published as one immutable
+        // holder (a struct of two fields plus a flag could be read torn). _receivedCloseStatus is the first
+        // valid Close frame the peer sent, set once by the receive loop: it is the connection close code
+        // (RFC 6455 section 7.1.5, #1127). _closeStatus is the final status FinalizeClose publishes.
         private Exception _terminalError;
-        private WebSocketCloseStatus _closeStatus;
-        private bool _hasCloseStatus;
+        private CloseStatusHolder _closeStatus;
+        private CloseStatusHolder _receivedCloseStatus;
+
+        // #1123: completed once a local close (CloseAsync, DisposeAsync) starts. From then on the receive
+        // loop no longer waits for room in the receive queue: a data message that does not fit is discarded
+        // so the loop reaches the peer's Close. Never reset; continuations run asynchronously.
+        private readonly TaskCompletionSource<bool> _localCloseStarted =
+            new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // Data messages discarded because the receive queue was full after a local close started (#1123).
+        // Interlocked owned; diagnostics and tests only.
+        private long _closingDiscardedMessages;
 
         private string _subProtocol;
         private IReadOnlyList<string> _negotiatedExtensions = Array.Empty<string>();
@@ -138,7 +153,7 @@ namespace TurboHTTP.WebSocket
             }
         }
 
-        public Exception TerminalError => _terminalError;
+        public Exception TerminalError => Volatile.Read(ref _terminalError);
 
         /// <summary>
         /// Number of keep-alive iterations that skipped a ping or forgave a pong timeout because the read
@@ -186,7 +201,53 @@ namespace TurboHTTP.WebSocket
 
         internal long ReceiveQueueBytes => _receiveQueue?.QueuedBytes ?? 0;
 
-        public WebSocketCloseStatus? CloseStatus => _hasCloseStatus ? _closeStatus : (WebSocketCloseStatus?)null;
+        public WebSocketCloseStatus? CloseStatus => ReadCloseStatus();
+
+        /// <summary>Data messages dropped on a full receive queue after a local close started (#1123).</summary>
+        internal long ClosingDiscardedMessages => Interlocked.Read(ref _closingDiscardedMessages);
+
+        /// <summary>True while a keep-alive/idle timer source is published and not yet released (#1138).</summary>
+        internal bool KeepAliveSourceHeld => Volatile.Read(ref _keepAliveCts) != null;
+
+        /// <summary>
+        /// The final close status once FinalizeClose ran, else the status of the peer's Close frame if one was
+        /// received, else null. Each holder is published whole, so code and reason always belong together (#1126).
+        /// </summary>
+        private WebSocketCloseStatus? ReadCloseStatus()
+        {
+            var holder = Volatile.Read(ref _closeStatus) ?? Volatile.Read(ref _receivedCloseStatus);
+            return holder?.Value;
+        }
+
+        /// <summary>
+        /// Throws <see cref="ArgumentException"/> unless <paramref name="uri"/> is an absolute ws or wss URI
+        /// (RFC 6455 section 3). The public connect entry points call it before any state change or event
+        /// (#1093); the transport and the handshake keep their own checks.
+        /// </summary>
+        internal static void ValidateConnectUri(Uri uri)
+        {
+            if (uri == null)
+                throw new ArgumentNullException(nameof(uri));
+
+            if (!uri.IsAbsoluteUri)
+                throw new ArgumentException("WebSocket URI must be absolute.", nameof(uri));
+
+            if (!string.Equals(uri.Scheme, "ws", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(uri.Scheme, "wss", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ArgumentException("WebSocket URI scheme must be 'ws' or 'wss'.", nameof(uri));
+            }
+        }
+
+        private sealed class CloseStatusHolder
+        {
+            public CloseStatusHolder(WebSocketCloseStatus value)
+            {
+                Value = value;
+            }
+
+            public WebSocketCloseStatus Value { get; }
+        }
 
         /// <summary>
         /// Maps a connect failure that is neither a handshake rejection, an abort nor the handshake timer
@@ -225,7 +286,8 @@ namespace TurboHTTP.WebSocket
 
         public WebSocketMetrics Metrics => _metrics?.GetSnapshot() ?? default;
 
-        public WebSocketHealthSnapshot Health => _healthMonitor?.GetSnapshot() ?? WebSocketHealthSnapshot.Unknown;
+        public WebSocketHealthSnapshot Health =>
+            Volatile.Read(ref _healthMonitor)?.GetSnapshot() ?? WebSocketHealthSnapshot.Unknown;
 
         public async Task ConnectAsync(
             Uri uri,
@@ -235,8 +297,8 @@ namespace TurboHTTP.WebSocket
         {
             ThrowIfDisposed();
 
-            if (uri == null)
-                throw new ArgumentNullException(nameof(uri));
+            // #1093: a non-absolute or non-ws/wss URI is a caller error, rejected before the Connecting transition.
+            ValidateConnectUri(uri);
             if (transport == null)
                 throw new ArgumentNullException(nameof(transport));
 
@@ -364,11 +426,12 @@ namespace TurboHTTP.WebSocket
                 configuredExtensions = null;
                 _allowedRsvMask = extensionNegotiationResult.AllowedRsvMask;
                 _metrics = new WebSocketMetricsCollector();
-                _healthMonitor = options.EnableHealthMonitoring
-                    ? new WebSocketHealthMonitor()
-                    : null;
-                if (_healthMonitor != null)
-                    _healthMonitor.OnQualityChanged += HandleHealthQualityChanged;
+                if (options.EnableHealthMonitoring)
+                {
+                    var healthMonitor = new WebSocketHealthMonitor();
+                    healthMonitor.OnQualityChanged += HandleHealthQualityChanged;
+                    Volatile.Write(ref _healthMonitor, healthMonitor);
+                }
                 _connectedAtUtc = DateTimeOffset.UtcNow;
                 _frameReader = new WebSocketFrameReader(
                     options.MaxFrameSize,
@@ -393,22 +456,31 @@ namespace TurboHTTP.WebSocket
                 // (and disposed the stream): report it instead of starting the loops on it (#1135).
                 lifecycleToken.ThrowIfCancellationRequested();
 
-                // The captured token: an abort from here on clears _lifecycleCts.
-                _receiveLoopTask = ReceiveLoopAsync(lifecycleToken);
+                // The captured token: an abort from here on clears _lifecycleCts. The loop can run to its end
+                // synchronously (a Close frame and EOF right behind the 101), finalizing before it returns.
+                Volatile.Write(ref _receiveLoopTask, ReceiveLoopAsync(lifecycleToken));
 
                 // The idle timer runs on its own, so IdleTimeout holds with PingInterval zero (#1137). Both
                 // timer loops share _keepAliveCts; FinalizeClose cancels it and disposes it once both ended.
                 bool keepAlive = _options.PingInterval > TimeSpan.Zero;
                 bool idleTimeout = _options.IdleTimeout > TimeSpan.Zero;
-                if (keepAlive || idleTimeout)
+                // #1138: no timers for a connection the loop already finalized. Otherwise the source is built and
+                // used through a local (FinalizeClose may clear the field at any time), the task is published
+                // before the source, and finalization is re-checked after publishing: a close that ran in
+                // between (FinalizeClose found no source) leaves no undisposed source behind.
+                if ((keepAlive || idleTimeout) && Volatile.Read(ref _finalized) == 0)
                 {
-                    _keepAliveCts = CancellationTokenSource.CreateLinkedTokenSource(lifecycleToken);
-                    var timerToken = _keepAliveCts.Token;
+                    var keepAliveCts = CancellationTokenSource.CreateLinkedTokenSource(lifecycleToken);
+                    var timerToken = keepAliveCts.Token;
                     var keepAliveTask = keepAlive ? RunKeepAliveLoopAsync(timerToken) : null;
                     var idleTask = idleTimeout ? RunIdleTimeoutLoopAsync(timerToken) : null;
-                    _keepAliveTask = keepAliveTask == null ? idleTask
+                    var timersTask = keepAliveTask == null ? idleTask
                         : idleTask == null ? keepAliveTask
                         : Task.WhenAll(keepAliveTask, idleTask);
+                    Volatile.Write(ref _keepAliveTask, timersTask);
+                    Interlocked.Exchange(ref _keepAliveCts, keepAliveCts);
+                    if (Volatile.Read(ref _finalized) != 0)
+                        CancelAndDisposeAfterTaskCompletion(ref _keepAliveCts, timersTask);
                 }
             }
             catch (Exception ex) when (ct.IsCancellationRequested &&

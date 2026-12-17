@@ -171,8 +171,8 @@ namespace TurboHTTP.WebSocket
         {
             ThrowIfDisposed();
 
-            if (uri == null)
-                throw new ArgumentNullException(nameof(uri));
+            // #1093: rejected before any state change, event or reconnect attempt.
+            WebSocketConnection.ValidateConnectUri(uri);
 
             options = options?.Clone() ?? new WebSocketConnectionOptions();
             options.Validate();
