@@ -36,17 +36,29 @@ namespace TurboHTTP.JSON
         // Typed pair: user payloads follow JsonSerializer.Default (SetDefault is honored).
         // Document-model pair: always LiteJson, so internal tree walkers (record/replay, OAuth token
         // responses) get Dictionary<string, object> / List<object> whatever the default is (#1034).
-        private sealed class JsonSerializerBridge : IJsonBridge, IJsonDomBridge
+        private sealed class JsonSerializerBridge : IJsonBridge, IJsonDomBridge, IJsonErrorClassifier
         {
+            // The IJsonSerializer contract reports bad or mismatched data as JsonSerializationException.
+            // An unsupported target type is a configuration error, not a data error (#1072): LiteJson throws
+            // NotSupportedException, JsonUtilitySerializer a JsonSerializationException wrapping one.
+            public bool IsDataError(Exception exception) =>
+                exception is JsonSerializationException && !(exception.InnerException is NotSupportedException);
+
             public string Serialize(object value, Type type) => JsonSerializer.Serialize(value, type);
 
             public object Deserialize(string json, Type type) => JsonSerializer.Deserialize(json, type);
 
             public object ParseDom(string json, int maxInputBytes)
             {
-                var parser = maxInputBytes <= LiteJsonSerializer.DefaultMaxInputBytes
+                // Input the caller already holds (a recording file, a recorded body) loads whole (#1084).
+                // Every value takes at least one byte, so a node budget of maxInputBytes never rejects
+                // such input while still bounding it (#1038); at or below the default budget the
+                // shared instance already allows that many.
+                var parser = maxInputBytes <= LiteJsonSerializer.DefaultMaxNodes
                     ? LiteJsonSerializer.Instance
-                    : new LiteJsonSerializer(maxInputBytes);
+                    : new LiteJsonSerializer(
+                        Math.Max(maxInputBytes, LiteJsonSerializer.DefaultMaxInputBytes),
+                        maxInputBytes);
                 return parser.Deserialize(json, typeof(object));
             }
 

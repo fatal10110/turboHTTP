@@ -18,7 +18,9 @@ namespace TurboHTTP.Core
         /// <param name="json">JSON text.</param>
         /// <param name="maxInputBytes">
         /// Largest accepted input in UTF-8 bytes. Values at or below LiteJson's default (16 MiB) use that
-        /// default; a larger value raises the cap for this call only.
+        /// default; a larger value raises the cap for this call only. A positive value also lets the
+        /// document hold that many values when it exceeds LiteJson's default node budget, so input
+        /// of that size always parses whole.
         /// </param>
         object ParseDom(string json, int maxInputBytes);
 
