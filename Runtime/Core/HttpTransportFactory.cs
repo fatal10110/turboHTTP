@@ -22,6 +22,9 @@ namespace TurboHTTP.Core
     /// they replace it (#528), so its pooled sockets and HTTP/2 read loops do not leak. Requests still in
     /// flight on it fail, so register before sending requests. A transport passed to
     /// <see cref="SetForTesting"/> stays owned by the caller and is never disposed by the factory.
+    /// A <c>Register</c> factory that returns the instance the previous factory created gets a disposed
+    /// transport (the new factory runs lazily, after the replaced default was disposed): return a new
+    /// instance, or pin an existing one with <see cref="SetForTesting"/>.
     /// </para>
     /// </remarks>
     public static class HttpTransportFactory
@@ -356,8 +359,10 @@ namespace TurboHTTP.Core
         /// <summary>
         /// Set a transport directly for testing (bypasses factory). The registered factories stay in
         /// place for <see cref="CreateWithBackend"/> and <see cref="CreateWithOptions(TlsBackend, ConnectionPoolOptions, Http2Options)"/>.
-        /// A default the registered factory already created is disposed; <paramref name="transport"/>
-        /// stays owned by the caller (the factory never disposes it).
+        /// A default the registered factory already created is disposed, unless it is
+        /// <paramref name="transport"/> itself (<c>SetForTesting(HttpTransportFactory.Default)</c> pins
+        /// the live default and hands it to the caller); <paramref name="transport"/> stays owned by the
+        /// caller (the factory never disposes it).
         /// </summary>
         public static void SetForTesting(IHttpTransport transport)
         {
@@ -366,6 +371,9 @@ namespace TurboHTTP.Core
             lock (_lock)
             {
                 replaced = DetachFactoryCreatedLocked();
+                // Pinning the live default (SetForTesting(Default)) hands it to the caller: not disposed.
+                if (ReferenceEquals(replaced, transport))
+                    replaced = null;
                 _slot = new DefaultSlot(transport);
             }
 

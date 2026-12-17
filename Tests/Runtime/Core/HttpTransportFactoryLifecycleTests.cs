@@ -98,6 +98,23 @@ namespace TurboHTTP.Tests.Core
         }
 
         [Test]
+        public void SetForTesting_TheCreatedDefault_PinsItWithoutDisposing()
+        {
+            var created = new DisposeCountingTransport();
+            HttpTransportFactory.Register(() => created);
+            var live = HttpTransportFactory.Default;
+            Assert.That(live, Is.SameAs(created), "precondition");
+
+            HttpTransportFactory.SetForTesting(live);
+
+            Assert.That(created.DisposeCount, Is.Zero, "the pinned default passes to the caller, not disposed");
+            Assert.That(HttpTransportFactory.Default, Is.SameAs(created));
+
+            HttpTransportFactory.Reset();
+            Assert.That(created.DisposeCount, Is.Zero, "a SetForTesting transport stays owned by its caller");
+        }
+
+        [Test]
         public void Reset_DisposesTheCreatedDefault()
         {
             var created = RegisterAndCreate();
