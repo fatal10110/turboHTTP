@@ -195,7 +195,7 @@ namespace TurboHTTP.Unity
             return new MainThreadDispatcherMetrics(
                 lifecycleState: State,
                 mainThreadManagedId: Volatile.Read(ref _mainThreadManagedId),
-                hasUnitySynchronizationContext: _unitySynchronizationContext != null,
+                hasUnitySynchronizationContext: Volatile.Read(ref _unitySynchronizationContext) != null,
                 executedUserItems: Interlocked.Read(ref _executedUserItems),
                 executedControlItems: Interlocked.Read(ref _executedControlItems),
                 dispatchExceptions: Interlocked.Read(ref _dispatchExceptions),
@@ -234,7 +234,12 @@ namespace TurboHTTP.Unity
 
             Volatile.Write(ref _state, (int)MainThreadDispatcherLifecycleState.Uninitialized);
             Volatile.Write(ref _mainThreadManagedId, 0);
-            _unitySynchronizationContext = null;
+            Volatile.Write(ref _unitySynchronizationContext, null);
+
+            // SubsystemRegistration runs on the Unity main thread (#970), as do the tests that drive this.
+            if (!Thread.CurrentThread.IsThreadPoolThread)
+                CaptureMainThreadIdentity();
+
             _instance = null;
             _lastDispatchFrame = -1;
             Volatile.Write(ref _lastPlayerLoopFrame, -1);
@@ -250,6 +255,15 @@ namespace TurboHTTP.Unity
 
             WorkQueue.FailAll(new OperationCanceledException(
                 "MainThreadDispatcher static state reset during domain reload."));
+
+            // Configure settings belong to the Play session that set them: with Enter Play Mode without a
+            // domain reload the next session starts from the defaults, like the other Unity options (#964).
+            lock (LifecycleLock)
+            {
+                _settings = new MainThreadDispatcherSettings();
+                WorkQueue.Reconfigure(_settings);
+            }
+
             WorkQueue.Reset();
 
             Application.quitting -= HandleApplicationQuitting;
@@ -272,7 +286,7 @@ namespace TurboHTTP.Unity
             if (!Application.isPlaying)
                 return;
 
-            CaptureMainThreadIdentity(requireUnitySynchronizationContext: true);
+            CaptureMainThreadIdentity();
             EnsureInstanceReady();
         }
 
@@ -280,6 +294,10 @@ namespace TurboHTTP.Unity
         [InitializeOnLoadMethod]
         private static void RegisterEditorReloadHooks()
         {
+            // InitializeOnLoad runs on the editor main thread, so EditMode code has a main thread
+            // before any Play session (#970).
+            CaptureMainThreadIdentity();
+
             if (Interlocked.Exchange(ref _editorHooksRegistered, 1) != 0)
                 return;
 
@@ -300,7 +318,7 @@ namespace TurboHTTP.Unity
             }
 
             _instance = this;
-            CaptureMainThreadIdentity(requireUnitySynchronizationContext: true);
+            CaptureMainThreadIdentity();
 
             DontDestroyOnLoad(gameObject);
 
@@ -387,26 +405,54 @@ namespace TurboHTTP.Unity
         /// <summary>
         /// Enqueues fire-and-forget work on the main thread.
         /// </summary>
+        /// <remarks>
+        /// The work always takes the user queue and never runs inline, also when called from the main
+        /// thread and whatever <see cref="MainThreadDispatcherSettings.AllowInlineExecutionOnMainThread"/>
+        /// says, so it runs on a later dispatch. Lifecycle states never throw: after application quit,
+        /// Play Mode exit or domain reload began the work is dropped, as the work still queued then is;
+        /// other dispatch failures (queue full, dispatcher not initialized on a worker thread) and an
+        /// exception thrown by <paramref name="action"/> are logged.
+        /// </remarks>
+        /// <param name="action">Work to run on the main thread.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="action"/> is null.</exception>
         public static void Enqueue(Action action)
         {
             if (action == null) throw new ArgumentNullException(nameof(action));
 
-            ObserveBackgroundTask(ExecuteAsync(() =>
+            var failure = TryEnsureInitializedIfMainThread() ?? GetUnavailableException();
+            if (failure != null)
             {
-                try
+                if (!IsTerminal(State))
+                    Debug.LogException(failure);
+                return;
+            }
+
+            ObserveBackgroundTask(ExecuteQueuedAsync(
+                () =>
                 {
-                    action();
-                }
-                catch (Exception ex)
-                {
-                    Debug.LogException(ex);
-                }
-            }));
+                    try
+                    {
+                        action();
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.LogException(ex);
+                    }
+                },
+                CancellationToken.None,
+                MainThreadDispatcherWorkKind.User));
         }
 
         /// <summary>
         /// Executes user-plane work on the main thread and returns a completion task.
         /// </summary>
+        /// <remarks>
+        /// Throws only for argument errors. Every other failure, including a lifecycle state that rejects
+        /// work (not initialized on a worker thread, application quit, Play Mode exit, domain reload), a
+        /// full queue and an exception thrown by <paramref name="action"/>, faults the returned task. The
+        /// same holds for every <c>Execute*Async</c> method (#968).
+        /// </remarks>
+        /// <exception cref="ArgumentNullException"><paramref name="action"/> is null.</exception>
         public static Task ExecuteAsync(
             Action action,
             CancellationToken cancellationToken = default)
@@ -415,7 +461,9 @@ namespace TurboHTTP.Unity
             if (cancellationToken.IsCancellationRequested)
                 return Task.FromCanceled(cancellationToken);
 
-            EnsureInitializedIfMainThread();
+            var initFailure = TryEnsureInitializedIfMainThread();
+            if (initFailure != null)
+                return Task.FromException(initFailure);
 
             // Inline main-thread work touches neither the queue nor the instance, so it runs in every
             // lifecycle state; only queued work is rejected after quit or reload (#967).
@@ -433,7 +481,10 @@ namespace TurboHTTP.Unity
                 }
             }
 
-            RejectIfUnavailable();
+            var unavailable = GetUnavailableException();
+            if (unavailable != null)
+                return Task.FromException(unavailable);
+
             return ExecuteQueuedAsync(action, cancellationToken, MainThreadDispatcherWorkKind.User);
         }
 
@@ -463,7 +514,9 @@ namespace TurboHTTP.Unity
             if (cancellationToken.IsCancellationRequested)
                 return Task.FromCanceled(cancellationToken);
 
-            EnsureInitializedIfMainThread();
+            var initFailure = TryEnsureInitializedIfMainThread();
+            if (initFailure != null)
+                return Task.FromException(initFailure);
 
             if (IsMainThread() && (State != MainThreadDispatcherLifecycleState.Ready || !Application.isPlaying))
             {
@@ -478,7 +531,10 @@ namespace TurboHTTP.Unity
                 }
             }
 
-            RejectIfUnavailable();
+            var unavailable = GetUnavailableException();
+            if (unavailable != null)
+                return Task.FromException(unavailable);
+
             return ExecuteQueuedAsync(action, cancellationToken, MainThreadDispatcherWorkKind.User);
         }
 
@@ -494,7 +550,9 @@ namespace TurboHTTP.Unity
             if (cancellationToken.IsCancellationRequested)
                 return Task.FromCanceled(cancellationToken);
 
-            EnsureInitializedIfMainThread();
+            var initFailure = TryEnsureInitializedIfMainThread();
+            if (initFailure != null)
+                return Task.FromException(initFailure);
 
             if (IsMainThread())
             {
@@ -509,7 +567,10 @@ namespace TurboHTTP.Unity
                 }
             }
 
-            RejectIfUnavailable();
+            var unavailable = GetUnavailableException();
+            if (unavailable != null)
+                return Task.FromException(unavailable);
+
             return ExecuteQueuedAsync(action, cancellationToken, MainThreadDispatcherWorkKind.Control);
         }
 
@@ -537,7 +598,9 @@ namespace TurboHTTP.Unity
             if (cancellationToken.IsCancellationRequested)
                 return Task.FromCanceled<T>(cancellationToken);
 
-            EnsureInitializedIfMainThread();
+            var initFailure = TryEnsureInitializedIfMainThread();
+            if (initFailure != null)
+                return Task.FromException<T>(initFailure);
 
             var settings = GetSettings();
             if (settings.AllowInlineExecutionOnMainThread && IsMainThread())
@@ -552,7 +615,10 @@ namespace TurboHTTP.Unity
                 }
             }
 
-            RejectIfUnavailable();
+            var unavailable = GetUnavailableException();
+            if (unavailable != null)
+                return Task.FromException<T>(unavailable);
+
             return ExecuteQueuedAsync(func, releaseAbandoned, cancellationToken, MainThreadDispatcherWorkKind.User);
         }
 
@@ -572,7 +638,9 @@ namespace TurboHTTP.Unity
             if (cancellationToken.IsCancellationRequested)
                 return Task.FromCanceled<T>(cancellationToken);
 
-            EnsureInitializedIfMainThread();
+            var initFailure = TryEnsureInitializedIfMainThread();
+            if (initFailure != null)
+                return Task.FromException<T>(initFailure);
 
             var settings = GetSettings();
             if (settings.AllowInlineExecutionOnMainThread && IsMainThread())
@@ -587,7 +655,10 @@ namespace TurboHTTP.Unity
                 }
             }
 
-            RejectIfUnavailable();
+            var unavailable = GetUnavailableException();
+            if (unavailable != null)
+                return Task.FromException<T>(unavailable);
+
             return ExecuteQueuedAsync(func, releaseAbandoned, cancellationToken, MainThreadDispatcherWorkKind.Control);
         }
 
@@ -834,7 +905,6 @@ namespace TurboHTTP.Unity
 
                 RejectIfUnavailable();
 
-                CaptureMainThreadIdentity(requireUnitySynchronizationContext: true);
                 if (!IsMainThread())
                 {
                     throw new InvalidOperationException(
@@ -868,8 +938,6 @@ namespace TurboHTTP.Unity
             if (State != MainThreadDispatcherLifecycleState.Uninitialized)
                 return;
 
-            CaptureMainThreadIdentity(requireUnitySynchronizationContext: false);
-
             if (IsMainThread())
             {
                 EnsureInstanceReady();
@@ -881,44 +949,35 @@ namespace TurboHTTP.Unity
                 "Access MainThreadDispatcher.Instance on the Unity main thread during startup first.");
         }
 
-        private static void CaptureMainThreadIdentity(bool requireUnitySynchronizationContext)
+        // Runs Execute*Async's lazy initialization and returns its failure instead of throwing it, so
+        // lifecycle failures reach the caller through the returned task (#968).
+        private static Exception TryEnsureInitializedIfMainThread()
         {
-            if (Volatile.Read(ref _mainThreadManagedId) > 0 && _unitySynchronizationContext != null)
-                return;
-
-            if (Thread.CurrentThread.IsThreadPoolThread)
+            try
             {
-                if (requireUnitySynchronizationContext)
-                {
-                    throw new InvalidOperationException(
-                        "MainThreadDispatcher main thread has not been initialized. " +
-                        "Initialize it from Unity's main thread first by touching " +
-                        "MainThreadDispatcher.Instance during startup.");
-                }
-
-                return;
+                EnsureInitializedIfMainThread();
+                return null;
             }
+            catch (Exception ex)
+            {
+                return ex;
+            }
+        }
+
+        /// <summary>
+        /// Records the calling thread as the Unity main thread. Call only from Unity callbacks that run on
+        /// the main thread (SubsystemRegistration, BeforeSceneLoad, Awake, InitializeOnLoad): the thread
+        /// is known there, so it is recorded whatever <see cref="SynchronizationContext.Current"/> is (a
+        /// game or plugin may have replaced Unity's). The context is kept for diagnostics only (#970).
+        /// </summary>
+        private static void CaptureMainThreadIdentity()
+        {
+            Volatile.Write(ref _mainThreadManagedId, Thread.CurrentThread.ManagedThreadId);
 
             var currentContext = SynchronizationContext.Current;
-            var hasUnityContext = IsUnitySynchronizationContext(currentContext);
-
-            if (requireUnitySynchronizationContext && !hasUnityContext)
-            {
-                throw new InvalidOperationException(
-                    "MainThreadDispatcher failed initialization because UnitySynchronizationContext " +
-                    "was not available on startup. Ensure dispatcher bootstrap runs on Unity's " +
-                    "main thread before scheduling work.");
-            }
-
-            if (!hasUnityContext)
-                return;
-
-            _unitySynchronizationContext = currentContext;
-
-            Interlocked.CompareExchange(
-                ref _mainThreadManagedId,
-                Thread.CurrentThread.ManagedThreadId,
-                0);
+            Volatile.Write(
+                ref _unitySynchronizationContext,
+                IsUnitySynchronizationContext(currentContext) ? currentContext : null);
         }
 
         private static bool IsUnitySynchronizationContext(SynchronizationContext context)
@@ -956,12 +1015,25 @@ namespace TurboHTTP.Unity
 
         private static void RejectIfUnavailable()
         {
+            var unavailable = GetUnavailableException();
+            if (unavailable != null)
+                throw unavailable;
+        }
+
+        // The rejection for queued work after application quit, Play Mode exit or domain reload began;
+        // null while the dispatcher can take work.
+        private static Exception GetUnavailableException()
+        {
             var current = State;
-            if (current == MainThreadDispatcherLifecycleState.Disposing ||
-                current == MainThreadDispatcherLifecycleState.Reloading)
-            {
-                throw new InvalidOperationException(CreateUnavailableMessage(current));
-            }
+            return IsTerminal(current)
+                ? new InvalidOperationException(CreateUnavailableMessage(current))
+                : null;
+        }
+
+        private static bool IsTerminal(MainThreadDispatcherLifecycleState state)
+        {
+            return state == MainThreadDispatcherLifecycleState.Disposing ||
+                   state == MainThreadDispatcherLifecycleState.Reloading;
         }
 
         private static string CreateUnavailableMessage(MainThreadDispatcherLifecycleState state)
@@ -1119,7 +1191,7 @@ namespace TurboHTTP.Unity
             if (State != MainThreadDispatcherLifecycleState.Uninitialized)
                 return;
 
-            if (Volatile.Read(ref _mainThreadManagedId) <= 0 || _unitySynchronizationContext == null)
+            if (Volatile.Read(ref _mainThreadManagedId) <= 0)
                 return;
 
             if (!IsMainThread() || !Application.isPlaying)

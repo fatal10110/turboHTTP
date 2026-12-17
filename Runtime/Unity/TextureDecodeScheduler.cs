@@ -90,6 +90,10 @@ namespace TurboHTTP.Unity
         private TextureDecodeSchedulerOptions _options = new TextureDecodeSchedulerOptions();
         private int _activeWorkers;
 
+        // Bumped by ResetStaticState under _gate. A decode started before a reset (Enter Play Mode
+        // without a domain reload) releases no slot of the new session's count when it ends (#1329).
+        private int _epoch;
+
         private long _scheduled;
         private long _completed;
         private long _dropped;
@@ -100,8 +104,9 @@ namespace TurboHTTP.Unity
         [ThreadStatic]
         private static TextureDecodeScheduler t_pumping;
 
+        // Internal for tests (#1329).
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
-        private static void ResetStaticState()
+        internal static void ResetStaticState()
         {
             var shared = Shared;
             Application.lowMemory -= shared.OnLowMemory;
@@ -118,6 +123,7 @@ namespace TurboHTTP.Unity
 
                 shared._options = new TextureDecodeSchedulerOptions();
                 shared._activeWorkers = 0;
+                shared._epoch++;
                 shared._scheduled = 0;
                 shared._completed = 0;
                 shared._dropped = 0;
@@ -232,6 +238,7 @@ namespace TurboHTTP.Unity
                 while (true)
                 {
                     PendingDecode item;
+                    int epoch;
                     lock (_gate)
                     {
                         if (_activeWorkers >= _options.MaxConcurrentDecodes || _pending.Count == 0)
@@ -239,10 +246,11 @@ namespace TurboHTTP.Unity
 
                         item = _pending.Dequeue();
                         _activeWorkers++;
+                        epoch = _epoch;
                     }
 
                     // Owned by its own finally, which releases the worker slot on every path.
-                    _ = RunDecodeAsync(item);
+                    _ = RunDecodeAsync(item, epoch);
                 }
             }
             finally
@@ -254,7 +262,7 @@ namespace TurboHTTP.Unity
         /// <summary>Whether the calling thread holds the scheduler lock. Internal for tests (#1001).</summary>
         internal bool IsGateHeldByCurrentThread => Monitor.IsEntered(_gate);
 
-        private async Task RunDecodeAsync(PendingDecode item)
+        private async Task RunDecodeAsync(PendingDecode item, int epoch)
         {
             try
             {
@@ -293,8 +301,12 @@ namespace TurboHTTP.Unity
 
                 lock (_gate)
                 {
-                    _completed++;
-                    _activeWorkers = Math.Max(0, _activeWorkers - 1);
+                    // A reset since this decode started zeroed the count it took its slot from.
+                    if (epoch == _epoch)
+                    {
+                        _completed++;
+                        _activeWorkers = Math.Max(0, _activeWorkers - 1);
+                    }
                 }
 
                 PumpWorkers();
