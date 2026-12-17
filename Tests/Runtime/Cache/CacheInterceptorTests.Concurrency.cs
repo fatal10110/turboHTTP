@@ -71,6 +71,43 @@ namespace TurboHTTP.Tests.Cache
         }
 
         [Test]
+        public void Concurrency_GetStartedInSameClockTickAsInvalidation_DoesNotStoreResponse()
+        {
+            Task.Run(async () =>
+            {
+                var storage = new ConcurrencyProbeStorage();
+                var clock = new ConcurrencyClock(ConcurrencyEpoch);
+                var middleware = new CacheInterceptor(new CachePolicy { Storage = storage }) { UtcNowProvider = clock.Now };
+                var getStarted = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releaseGet = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var transport = new MockTransport(Handler(async (req, ctx, ct) =>
+                {
+                    if (req.Method == HttpMethod.POST)
+                        return ConcurrencyResponse(req, HttpStatusCode.OK, "posted", "no-store");
+
+                    getStarted.TrySetResult(null);
+                    await releaseGet.Task.ConfigureAwait(false);
+                    return ConcurrencyResponse(req, HttpStatusCode.OK, "old", "max-age=60");
+                }));
+                var pipeline = new TestInterceptorPipeline(new[] { middleware }, transport);
+
+                // The clock does not advance: the GET and the invalidation share one tick, so their order is unknown.
+                var inFlightGet = SendConcurrencyRequestAsync(pipeline, HttpMethod.GET, "/same-tick");
+                await WithConcurrencyTimeout(getStarted.Task, "The GET never reached the transport.");
+                await SendConcurrencyRequestAsync(pipeline, HttpMethod.POST, "/same-tick");
+
+                releaseGet.TrySetResult(null);
+                await WithConcurrencyTimeout(inFlightGet, "The GET did not complete.");
+                await DrainConcurrencyAsync(middleware);
+                Assert.IsNull(
+                    await storage.FindAsync("GET " + ConcurrencyOrigin + "/same-tick"),
+                    "A GET stamped in the same clock tick as the invalidation stored its response (RFC 9111 section 4.4).");
+                await middleware.DisposeAsync();
+                storage.Dispose();
+            }).GetAwaiter().GetResult();
+        }
+
+        [Test]
         public void Concurrency_CallerCancelledAfterUnsafeResponseStatus_StillInvalidates()
         {
             Task.Run(async () =>

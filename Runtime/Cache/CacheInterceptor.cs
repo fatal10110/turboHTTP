@@ -778,15 +778,17 @@ namespace TurboHTTP.Cache
         }
 
         // RFC 9111 section 4.4 (#491): a response to a request that started before the last invalidation of its base key
-        // may predate the unsafe change, so storing it would bring the invalidated representation back.
+        // may predate the unsafe change, so storing it would bring the invalidated representation back. A request stamped
+        // in the same clock tick as the invalidation has an unknown order, so it is treated as preceding it (<=): the
+        // conservative choice only skips a store, it never keeps an invalidated representation.
         private bool PrecedesInvalidation(string baseKey, DateTime requestTimeUtc)
         {
             lock (_invalidationLock)
             {
-                if (requestTimeUtc < _invalidationFloorUtc)
+                if (_invalidationFloorUtc != DateTime.MinValue && requestTimeUtc <= _invalidationFloorUtc)
                     return true;
 
-                return _invalidatedAtUtc.TryGetValue(baseKey, out var invalidatedAtUtc) && requestTimeUtc < invalidatedAtUtc;
+                return _invalidatedAtUtc.TryGetValue(baseKey, out var invalidatedAtUtc) && requestTimeUtc <= invalidatedAtUtc;
             }
         }
 
