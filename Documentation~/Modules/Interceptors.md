@@ -138,6 +138,8 @@ using var request = client.Get("https://api.example.com/items")
     .WithMetadata(RequestMetadataKeys.CrossOriginStrippedHeaders, new[] { "X-Api-Key" });
 ```
 
+A redirect that changes the method to GET (301 or 302 after a POST, and 303) drops the request body together with `Expect` and the content headers (`Content-*`, `Digest`, `Last-Modified`). The loop check keys on URL and method, so a URL that is revisited with a different method is not a redirect loop.
+
 For `SameSite` cookies, a redirect hop to another origin is cross-site, and so is every later hop of the same chain, even one that returns to the first origin: `Strict` cookies are never sent on those hops and `Lax` cookies only on safe methods. A request you mark with `RequestMetadataKeys.IsCrossSiteRequest = true` stays cross-site through its same-origin redirects as well.
 
 <!-- snippet: with UHttpClientOptions options = new UHttpClientOptions(); -->
@@ -149,7 +151,7 @@ options.Interceptors.Add(new RedirectInterceptor(defaultMaxRedirects: 5));
 
 ## RetryInterceptor
 
-Retries failed requests with exponential backoff. It retries 5xx responses and network/transport failures, waiting before each retry.
+Retries failed requests with exponential backoff. It retries responses whose status is in `RetryPolicy.RetryableStatusCodes` (default 500, 502, 503 and 504; 501, 505 and 511 are not retried) and network/transport failures, waiting before each retry. A buffered response over `MaxBufferedResponseBodySize` is `UHttpErrorType.LimitExceeded` and is never retried.
 
 <!-- snippet: with UHttpClientOptions options = new UHttpClientOptions(); -->
 ```csharp
@@ -173,10 +175,11 @@ options.Interceptors.Add(new RetryInterceptor(new RetryPolicy
 *   **`MaxDelay`**: upper limit for the delay between retries. Default 30 seconds.
 *   **`OnlyRetryIdempotent`**: if `true`, POST and PATCH are never retried, which avoids duplicate side effects. Default `true`.
 *   **`UseJitter`**: randomizes each delay. Default `true`.
+*   **`RetryableStatusCodes`**: the response statuses that are retried. Default 500, 502, 503 and 504.
 
 *Request-level timeouts apply to each attempt independently, not as a total budget.*
 
-**`Retry-After`:** a retryable 5xx response with a `Retry-After` header (delta-seconds or HTTP-date) raises the next delay to the server's value, but never above `MaxDelay`. When `Retry-After` is greater than `MaxDelay`, the interceptor does not wait and does not retry: it returns that response (status, headers including `Retry-After`, and body) to the caller immediately and records a `RetryAfterExceedsMaxDelay` timeline event. A hostile or misconfigured server therefore cannot park a call for longer than `MaxDelay` per retry; raise `MaxDelay` if you want to honor longer server-requested pauses automatically.
+**`Retry-After`:** a retryable 5xx response with a `Retry-After` header (delta-seconds or HTTP-date) raises the next delay to the server's value, but never above `MaxDelay`. When `Retry-After` is greater than `MaxDelay` (including a value past `int.MaxValue` seconds), the interceptor does not wait and does not retry: it returns that response (status, headers including `Retry-After`, and body) to the caller immediately and records a `RetryAfterExceedsMaxDelay` timeline event. A hostile or misconfigured server therefore cannot park a call for longer than `MaxDelay` per retry; raise `MaxDelay` if you want to honor longer server-requested pauses automatically.
 
 ## CacheInterceptor
 
@@ -244,7 +247,13 @@ options.Interceptors.Insert(0, new LoggingInterceptor(
 
 **Redaction defaults.** `RedactionPolicy.Default` (used by `LoggingInterceptor`, `MonitorInterceptor`, the HTTP Monitor and its exports) treats a header as sensitive when its name is on the default list or contains `auth`, `token`, `secret`, `session`, `signature` or `password`, or ends in `-key`, case-insensitively. So `X-Access-Token`, `Ocp-Apim-Subscription-Key` and `PRIVATE-TOKEN` are redacted without being listed. The pattern also matches some harmless names (`X-Session-Id`, `Idempotency-Key`); `RedactionPolicy.WithoutSensitiveHeaders(name)` opts a name out, and `WithSensitiveHeaders(name)` opts it back in. A policy built from an explicit header list keeps exact-name matching, and `RedactionPolicy.None` redacts nothing. In redacted URLs the fragment is dropped (it is never sent and may carry `#access_token=`), and a query component without a key (`?secretvalue`) is shown as `[REDACTED]`.
 
-`LogLevel` is `None`, `Minimal` (URL and status), `Standard` (adds elapsed time, the default) or `Detailed` (headers and body when enabled).
+`LogLevel` is `None`, `Minimal`, `Standard` (the default) or `Detailed`:
+
+| Level | Writes |
+| :--- | :--- |
+| `Minimal` | The request line, the response line `<- METHOD url -> status`, and error lines without the elapsed time. |
+| `Standard` | Adds the completion line `<= METHOD url completed in Nms (B bytes)` and the elapsed time on error lines. |
+| `Detailed` | Adds headers and the body preview when enabled. The status code is not printed twice. |
 
 `MetricsInterceptor` aggregates counters in `HttpMetrics`:
 
@@ -261,6 +270,8 @@ Debug.Log($"{metrics.Metrics.TotalRequests} requests, " +
           $"{metrics.Metrics.GetAverageResponseTimeMs():F0} ms average");
 metrics.Reset();
 ```
+
+`HttpMetrics.RequestsByHost` tracks at most 100 hosts by name (`HttpMetrics.MaxTrackedHosts`); requests to later hosts are counted under the key `"(other)"` (`HttpMetrics.OtherHostsKey`), so the dictionary stays bounded however many hosts are requested. `Reset()` clears both.
 
 `MonitorInterceptor` feeds the Editor HTTP Monitor window.
 

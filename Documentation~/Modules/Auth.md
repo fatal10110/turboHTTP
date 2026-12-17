@@ -88,7 +88,7 @@ options.Interceptors.Add(new AuthInterceptor(new StaticTokenProvider("your-api-k
 
 ### OAuthTokenProvider
 
-`OAuthTokenProvider` returns the stored access token and refreshes it through `OAuthClient` when it is about to expire. The application obtains the first token itself (authorization code with PKCE, which opens a browser or a system web view), stores it in an `ITokenStore`, and hands the store key to the provider.
+`OAuthTokenProvider` returns the stored access token and refreshes it through `OAuthClient` when it is about to expire. The application obtains the first token itself (authorization code with PKCE, which opens a browser or a system web view), stores it in an `ITokenStore` (`OAuthCodeExchangeRequest.TokenStoreKey` makes `ExchangeCodeAsync` do that), and hands the store key to the provider. A token that has expired and cannot be refreshed (no refresh token, or the refresh fails) yields `null` from `GetTokenAsync` and `GetValidTokenAsync`, so the request is sent without an `Authorization` header instead of with the dead token.
 
 ```csharp
 using System;
@@ -127,15 +127,16 @@ public static class OAuthSetup
         // Reject a redirect whose state does not match the request (RFC 6749 section 10.12).
         OAuthClient.ValidateState(pending.State, returnedState);
 
-        OAuthToken token = await OAuth.ExchangeCodeAsync(new OAuthCodeExchangeRequest
+        // TokenStoreKey makes ExchangeCodeAsync store the token, so OAuthTokenProvider finds it.
+        string key = OAuthClient.BuildTokenStoreKey(Config, "api");
+        await OAuth.ExchangeCodeAsync(new OAuthCodeExchangeRequest
         {
             Config = Config,
             AuthorizationCode = returnedCode,
             CodeVerifier = pending.CodeVerifier, // proves this client started the flow (RFC 7636)
-            Nonce = pending.Nonce                // null unless the scopes contain "openid"; see below
+            Nonce = pending.Nonce,               // null unless the scopes contain "openid"; see below
+            TokenStoreKey = key
         }, ct);
-        string key = OAuthClient.BuildTokenStoreKey(Config, "api");
-        await Store.SetAsync(key, token, ct);
 
         // The provider refreshes the token from the store when it expires.
         var provider = new OAuthTokenProvider(OAuth, key, new OAuthRefreshRequest { Config = Config, TokenStoreKey = key });
@@ -144,7 +145,7 @@ public static class OAuthSetup
 }
 ```
 
-Set `OAuthConfig.UseOidcDiscovery` to resolve the endpoints from the issuer's discovery document. Endpoints must use HTTPS; `AllowInsecureEndpointsForDevelopment` relaxes that for local test servers only.
+Set `OAuthConfig.UseOidcDiscovery` together with `OAuthConfig.Issuer` and you may leave `AuthorizationEndpoint` and `TokenEndpoint` empty: the `OAuthClient` flows fetch `{Issuer}/.well-known/openid-configuration` on first use (once per issuer per client), require its `issuer` to equal `Issuer` exactly, and fill in the missing endpoints (endpoints you set are kept). Without `Issuer`, set the endpoints yourself or call `ResolveEndpointsAsync` with the discovery URL (it does nothing unless `UseOidcDiscovery` is set). Endpoints must use HTTPS; `AllowInsecureEndpointsForDevelopment` relaxes that for local test servers only.
 
 <!-- snippet: with OAuthClient oauth = null; OAuthConfig config = new OAuthConfig(); CancellationToken ct = default; -->
 ```csharp
@@ -162,7 +163,26 @@ Discovery and ID token checks:
 *   The `issuer` in the discovery document must be an absolute `https` URL identical to the issuer the discovery URL implies (RFC 8414 section 3.3), otherwise `ResolveEndpointsAsync` throws `InvalidOperationException`. If you set `OAuthConfig.Issuer` yourself, the discovered issuer must equal it.
 *   `ResolveEndpointsAsync` returns a copy of the config whose `OAuthConfig.Issuer` is the discovered issuer. Use that copy for `CreateAuthorizationRequestAsync` and `ExchangeCodeAsync`.
 *   When the token response carries an ID token, `ExchangeCodeAsync` checks its `iss` (against `OAuthConfig.Issuer`), `aud`/`azp` (your `ClientId`), `exp` and, when you pass `OAuthCodeExchangeRequest.Nonce`, `nonce` claims (OpenID Connect Core 1.0 section 3.1.3.7). **The signature is not verified**: TurboHTTP does not fetch the provider's keys, so do not treat the ID token as proof of identity without verifying it yourself. A nonce is generated only when the scopes contain `openid`; pass `pending.Nonce` as shown above, or the nonce check is skipped.
+*   A refreshed ID token is checked like the first one and must keep the `iss`, `sub` and `aud` of the stored ID token (OpenID Connect Core 1.0 section 12.2); a present `auth_time` or `nonce` must be unchanged and `iat` must not be older. A rejected one fails the refresh with `OAuthException` and leaves the stored token unchanged. A refresh response without an `id_token` keeps the stored one.
 *   The discovery request and the token endpoint requests never follow redirects; a redirect answer fails the call.
+
+### Errors
+
+Token-endpoint failures throw `OAuthException` (a `UHttpException`). `Error`, `ErrorDescription` and `ErrorUri` come from the RFC 6749 section 5.2 error response, and `ReauthorizationRequired` is `true` for `invalid_grant` (the stored token is removed) or a missing refresh token: start a new authorization then. Token-response and ID-token validation failures are also `OAuthException` (they were `InvalidOperationException` before, so a `catch (InvalidOperationException)` for them must change). Discovery-document failures stay `InvalidOperationException`.
+
+<!-- snippet: with OAuthClient oauth = null; OAuthRefreshRequest refresh = null; CancellationToken ct = default; -->
+```csharp
+using TurboHTTP.Auth;
+
+try
+{
+    await oauth.RefreshTokenAsync(refresh, ct);
+}
+catch (OAuthException ex) when (ex.ReauthorizationRequired)
+{
+    // The refresh token is no longer usable: send the user through the authorization flow again.
+}
+```
 
 ### Rejected tokens and refresh
 
@@ -187,4 +207,5 @@ The provider must implement `IAuthTokenInvalidator` (`Task<string> InvalidateTok
 ## Token stores
 
 *   `InMemoryTokenStore`: keeps tokens for the lifetime of the process.
+*   Sign-out: call `oauth.TokenStore.RemoveAsync(key, ct)` to forget a token. Disposing an `OAuthClient` that was created without a token store clears the default in-memory store it created.
 *   Your own `ITokenStore` (`GetAsync`, `SetAsync`, `RemoveAsync`): persist tokens somewhere safe, for example the iOS Keychain or the Android Keystore. TurboHTTP does not ship a persistent store.

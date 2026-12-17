@@ -27,6 +27,8 @@ Texture2D tex = await client.GetTextureAsync("https://example.com/image.png");
 Sprite sprite = await client.GetSpriteAsync("https://example.com/image.png");
 ```
 
+`GetTextureAsync` and `GetSpriteAsync` reject invalid `TextureOptions` and a `pixelsPerUnit` that is zero, negative or NaN with `ArgumentOutOfRangeException` before any request is sent. Creating the `Texture2D` or the `AudioClip` on the main thread is not subject to the main-thread user-lane backpressure policy (it runs on the dispatcher's control lane, bounded by the decode scheduler and the audio decode limiter), so a full user queue does not drop a finished download.
+
 `TextureOptions` bounds the work so a hostile image cannot exhaust memory: `MaxSourceBytes` (alias `MaxBodyBytes`) defaults to 64 MiB and `MaxPixels` to 4096 x 4096. The pixel limit is checked against the PNG or JPEG header before decoding; while it is set, an image whose header dimensions cannot be read is rejected with `InvalidOperationException`. That includes formats other than PNG and JPEG handled by a custom `IImageDecoder` registered through `DecoderRegistry.RegisterImageDecoder`: such a decoder needs `MaxPixels = null` (keep `MaxSourceBytes` set, and bound the decoded size inside the decoder). Set either limit to `null` to remove it. Concurrent decodes are bounded by `TextureDecodeScheduler`. To decode a response you already have, use `response.AsTexture2D()`, and `texture.AsSprite()` for a sprite.
 
 ### Audio clips

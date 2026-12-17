@@ -8,7 +8,7 @@ TurboHTTP is designed to run reliably across major Unity platforms, supporting b
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Windows** | Mono / IL2CPP | ✅ Supported | With `TlsBackend.BouncyCastle` | `SslStream` uses the runtime TLS stack (UnityTls) with a TLS 1.2 floor enforced by TurboHTTP; it negotiated TLS 1.2 where recorded (macOS, Android), and Windows is not recorded yet. See "Negotiated TLS versions" below. | Windows Mono player run done (#404); IL2CPP player rows pending (#1225) |
 | **macOS** | Mono / IL2CPP | ✅ Supported | With `TlsBackend.BouncyCastle` (SecTrust verifier validated in the Editor and in Mono and IL2CPP players on Apple Silicon, #286) | As Windows. | Editor, Mono and IL2CPP players run on an M2 Mac (#286); x86_64 not run |
-| **Linux** | Mono / IL2CPP | ⚠️ Partly validated | Unavailable (BouncyCastle rejects every certificate on Linux) | Only a Mono standalone player under WSL2 (Ubuntu) was run, with `SslStream`; that Unity runtime crashed in its Boehm GC in 10 of 140 launches before any test ran (a runtime issue, #423). No IL2CPP Linux run, no native Ubuntu or other-distribution run. | Open: #436 |
+| **Linux** | Mono / IL2CPP | ⚠️ Partly validated | Unavailable (`TlsProviderSelector.IsBouncyCastleAvailable()` is false: BouncyCastle has no platform verifier on Linux, and selecting it fails before connecting) | Only a Mono standalone player under WSL2 (Ubuntu) was run, with `SslStream`; that Unity runtime crashed in its Boehm GC in 10 of 140 launches before any test ran (a runtime issue, #423). No IL2CPP Linux run, no native Ubuntu or other-distribution run. | Open: #436 |
 | **iOS** | IL2CPP | ✅ Supported | With `TlsBackend.BouncyCastle` (validated on one device: HTTP/2 via ALPN, public chains) | Requires AOT-safe configuration. IPv6-only (NAT64) networks are **not verified** in v1.0 (see "IPv6 and NAT64" below). Only current iOS was validated; older iOS versions are **not verified** (see "iOS versions" below). | Run on one iPhone (iOS 27, Stripping Low and High, network changes, suspend/resume; #99). NAT64: #1283. Older iOS: #1302 |
 | **Android** | IL2CPP | ✅ Supported | With `TlsBackend.BouncyCastle` (not device-validated) | ARM64 only: ARMv7 (32-bit) is not supported in v1.0 (see "Android (IL2CPP)" below). Restrictions on cleartext apply. | Open: #99 |
 | **WebGL** | IL2CPP | ❌ Unsupported in v1.0 | n/a | Browsers provide no raw sockets. A WebGL player build fails at build time with an explanatory error instead of failing every request at runtime. A multi-target project that keeps TurboHTTP out of its WebGL code path can opt out by adding the scripting define `TURBOHTTP_ALLOW_WEBGL_BUILD` to the WebGL Player Settings (Other Settings > Scripting Define Symbols); that build compiles without TurboHTTP.Transport, TurboHTTP.WebSocket.Transport and TurboHTTP.Complete, so no default transport is registered and creating a `UHttpClient` without its own transport throws `InvalidOperationException`. Support is planned for a later release. | n/a |
@@ -25,7 +25,7 @@ TurboHTTP automatically allows the runtime platform to determine optimal default
 | **Pooled connection idle timeout** (`ConnectionPoolOptions.ConnectionIdleTimeout`) | 120 seconds | 45 seconds (needs device validation, #99) |
 | **Reused-connection first-byte timeout** (`ConnectionPoolOptions.ReusedConnectionFirstByteTimeout`) | 10 seconds | 10 seconds |
 | **TCP keepalive** (`SO_KEEPALIVE`) | on, OS probe timing (Unity's .NET profile exposes no timing options) | on, OS probe timing (needs device validation, #99) |
-| **TLS Provider** | SslStream (an explicit `TlsBackend.BouncyCastle` verifies chains with crypt32 on Windows and SecTrust on macOS; unsupported on Linux, where it rejects every certificate) | SslStream (Auto never falls back to BouncyCastle; define `TURBOHTTP_BOUNCYCASTLE` and select `TlsBackend.BouncyCastle` explicitly to use it; on devices it verifies chains with SecTrust / the Android trust manager; device validation pending) |
+| **TLS Provider** | SslStream (an explicit `TlsBackend.BouncyCastle` verifies chains with crypt32 on Windows and SecTrust on macOS; unsupported on Linux, where selecting it fails before connecting with a non-retryable `InvalidRequest`) | SslStream (Auto never falls back to BouncyCastle; define `TURBOHTTP_BOUNCYCASTLE` and select `TlsBackend.BouncyCastle` explicitly to use it; on devices it verifies chains with SecTrust / the Android trust manager; device validation pending) |
 
 ### Overriding Defaults
 
@@ -79,7 +79,7 @@ ALPN and no HTTP/2 capability for it (`(HttpTransportFactory.Capabilities & Tran
 
 To use HTTP/2, add `TURBOHTTP_BOUNCYCASTLE` to Player Settings > Scripting Define Symbols and set
 `UHttpClientOptions.TlsBackend = TlsBackend.BouncyCastle`; see [Transport](Modules/Transport.md) for its
-certificate validation per platform.
+certificate validation per platform. BouncyCastle is unavailable on Linux (`PlatformConfig.SupportsHttp2` does not count it there), so Linux builds use HTTP/1.1.
 
 ## Known limitation: TLS server name for IP-address hosts
 

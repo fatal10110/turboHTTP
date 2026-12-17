@@ -41,7 +41,9 @@ What the connection inherits from `UHttpClientOptions`, and nothing else:
   handshake headers (`Host`, `Connection`, `Upgrade`, `Sec-WebSocket-*`) are never copied.
 - `Proxy`: the proxy is chosen for the WebSocket URL as for an HTTP request to the same host and port
   (`wss` as `https`), so `BypassList` (all its rule forms) and, unless
-  `UseEnvironmentVariables = false`, `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` apply. The proxy
+  `UseEnvironmentVariables = false`, `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` apply. In `NO_PROXY` (not in
+  `BypassList`) a lone `*` bypasses the proxy for every host and a bare domain (`example.com`) also
+  matches its subdomains; the variables are read once per `UHttpClient`. The proxy
   credentials are sent only when `AllowPlaintextProxyAuth` is `true` (the leg to an `http://` proxy
   is cleartext). A proxy variable that names a non-`http://` proxy fails with `UHttpException`. A
   `user:password@` part in `HTTP_PROXY`/`HTTPS_PROXY` becomes the proxy credentials only when
@@ -173,6 +175,11 @@ pull API (`ReceiveAsync` / `ReceiveAllAsync`), or both:
   `ReceiveQueueMaxBytes`; older unread messages are discarded. Each handler gets its own copy of the
   message.
 
+With `OnMessage` handlers subscribed, `OnClosed` follows the `OnMessage` of every message received before
+the peer's Close frame, so a handler never sees a message after the close (RFC 6455 section 7.1.4). A pull
+consumer is not cut off by `OnClosed`: `ReceiveAsync` can still read the messages that were queued before
+the connection closed, as described under "Receiving".
+
 Keep-alive (`PingInterval`, default 25 s; `PongTimeout`, default 10 s) treats any bytes arriving from the
 server as a sign of life, so a large message on a slow link does not end the connection while it is still
 arriving. A ping that cannot be sent within `PongTimeout` because the server stopped reading ends the
@@ -189,7 +196,7 @@ Close cannot be written within `CloseHandshakeTimeout`, the connection is aborte
 
 ### Closing and disposing
 
-`CloseAsync` sends a Close frame and waits for the peer's Close for at most `CloseHandshakeTimeout`. The time bound also holds when the peer stops reading: if the Close frame cannot be written because the TCP send window is full, the client closes the TCP connection when the budget ends (RFC 6455 section 7.1.1), and the connection ends `Closed` with `WebSocketCloseCode.AbnormalClosure` instead of hanging. A `CloseAsync` ended by your own cancellation token aborts the connection the same way and throws `OperationCanceledException`. `DisposeAsync` first tries a graceful close, but gives it a 1 second budget; it never throws and returns within about that budget even when the peer has stopped reading. The same budget applies to the Close frame the client sends in reply when the peer closes first.
+`CloseAsync` sends a Close frame and waits for the peer's Close for at most `CloseHandshakeTimeout`. The time bound also holds when the peer stops reading: if the Close frame cannot be written because the TCP send window is full, the client closes the TCP connection when the budget ends (RFC 6455 section 7.1.1), and the connection ends `Closed` with `WebSocketCloseCode.AbnormalClosure` instead of hanging. A `CloseAsync` ended by your own cancellation token aborts the connection the same way and throws `OperationCanceledException`. `DisposeAsync` first tries a graceful close with the same budget, `CloseHandshakeTimeout`, or 5 seconds when it is zero; it never throws and returns within about that budget even when the peer has stopped reading. The same budget applies to the Close frame the client sends in reply when the peer closes first. `CloseHandshakeTimeout = TimeSpan.Zero` means no limit: only your cancellation token, `Abort` or disposal ends a close. A server that closes the TCP connection after your Close frame without sending its own Close frame is reported as `WebSocketCloseCode.AbnormalClosure` (1006).
 
 ### Message size limits
 
@@ -243,7 +250,13 @@ While a reconnect is in progress `State` is `Connecting` and `ConnectAsync` thro
 once the retries are exhausted (or the loop fails), after the loop has stopped, so an `OnClosed` handler may
 call `ConnectAsync`.
 
-`WebSocketReconnectPolicy.Default`, `.Infinite` and `.None` are ready-made policies.
+`WebSocketReconnectPolicy.Default`, `.Infinite` and `.None` are ready-made policies. Unless you pass your
+own `reconnectOnCloseCode` predicate to the policy constructor, a closed connection reconnects on close
+codes 1001, 1006, 1011, 1012 and 1013.
+
+`ResilientWebSocketClient.CloseAsync` throws for an invalid close code without closing the connection. A
+close that fails for another reason aborts the connection and raises `OnClosed` (1006) before the exception
+is rethrown.
 
 A failed connect reports its cause in `WebSocketException.Error` and in `HttpError.Type`, as HTTP requests
 do: `Timeout` (the handshake or connect timeout expired; `UHttpErrorType.Timeout`), `CertificateError`
@@ -251,13 +264,16 @@ do: `Timeout` (the handshake or connect timeout expired; `UHttpErrorType.Timeout
 `InvalidRequest` (for example a URI that is not `ws://`/`wss://`), and `HandshakeFailed` with the server's
 status in `HandshakeStatusCode` and `HttpError.StatusCode`. `IsRetryable()` follows the HTTP error model.
 The resilient client stops reconnecting on failures that repeat on every attempt: a rejected certificate,
-an invalid request, a cleartext refusal, a 407 from the proxy and a 4xx handshake rejection other than 408
-and 429. Protocol violations from the server keep their specific error (`InvalidFrame`, `ReservedOpcode`,
+an invalid request, a cleartext refusal, a 407 from the proxy, a 3xx handshake answer (redirects are not
+followed; the target is in `WebSocketException.HandshakeLocation`) and a 4xx handshake rejection other than
+408 and 429. TLS failures that repeat the same way are not retried either: a missing TLS backend
+(`InvalidRequest`) and TLS negotiation or platform failures (`HandshakeFailed`, see "TLS failures" below).
+Protocol violations from the server keep their specific error (`InvalidFrame`, `ReservedOpcode`,
 `MaskedServerFrame`, `InvalidUtf8`, ...).
 
 ## Proxies, TLS and limits
 
-`WebSocketConnectionOptions.ProxySettings` (a `WebSocketProxySettings`) routes the connection through an HTTP CONNECT proxy. `WebSocketProxySettings.FromProxySettings(settings)` builds it from the `ProxySettings` an HTTP client uses (address, credentials, `BypassList`, `AllowPlaintextProxyAuth`); it does not read `HTTP_PROXY`/`NO_PROXY`, so pass `ProxyEnvironmentResolver.Resolve(target, settings)` to apply them. Its `BypassList` follows the HTTP rules (`ProxyBypassMatcher`): exact names, `.domain`, `*.domain`, CIDR, IPv6 with or without brackets, and an optional `:port`. `TlsBackend` selects the TLS provider with the same rules as HTTP (see [Transport](Transport.md)); left at `Auto`, the backend passed to the `RawSocketWebSocketTransport` constructor applies; `MaxMessageSize`, `MaxFrameSize` and the receive-queue bounds cap what a peer can make the client buffer.
+`WebSocketConnectionOptions.ProxySettings` (a `WebSocketProxySettings`) routes the connection through an HTTP CONNECT proxy. `WebSocketProxySettings.FromProxySettings(settings)` builds it from the `ProxySettings` an HTTP client uses (address, credentials, `BypassList`, `AllowPlaintextProxyAuth`); it does not read `HTTP_PROXY`/`NO_PROXY`, so pass `ProxyEnvironmentResolver.Resolve(target, settings)` to apply them (in `NO_PROXY`, unlike in `BypassList`, a lone `*` bypasses every host and a bare domain also matches its subdomains). `ProxyCredentials` rejects a user name containing `:` and any control character in the user name or password with `ArgumentException`, because Basic authentication joins them with `:` (RFC 7617 section 2). Its `BypassList` follows the HTTP rules (`ProxyBypassMatcher`): exact names, `.domain`, `*.domain`, CIDR, IPv6 with or without brackets, and an optional `:port`. `TlsBackend` selects the TLS provider with the same rules as HTTP (see [Transport](Transport.md)); left at `Auto`, the backend passed to the `RawSocketWebSocketTransport` constructor applies; `MaxMessageSize`, `MaxFrameSize` and the receive-queue bounds cap what a peer can make the client buffer.
 
 ### Custom TLS provider
 
@@ -269,6 +285,15 @@ and 429. Protocol violations from the server keep their specific error (`Invalid
 *   keep the handshake bounded and honor the cancellation token passed to it (`HandshakeTimeout`) even when the peer stalls.
 
 A provider that accepts every certificate, for example one written for local testing, leaves the connection unauthenticated. Leave `TlsProvider` as `null` and choose a built-in provider with `TlsBackend` unless you need a TLS implementation of your own: the built-in providers can only be selected, not relaxed, and this option is not a way to add trust exceptions or certificate pinning (#117). The HTTP client (`UHttpClientOptions`) has no custom TLS provider option.
+
+### TLS failures
+
+For `wss://` the failure types follow the HTTP client: only a certificate verdict is
+`WebSocketError.CertificateError`. TLS negotiation and platform failures are
+`WebSocketError.HandshakeFailed` without a status code. A TLS backend the build lacks, or
+`TlsBackend.BouncyCastle` on Linux (where BouncyCastle is unavailable), fails with
+`WebSocketError.InvalidRequest` before the client connects. `ResilientWebSocketClient` does not reconnect
+on any of these. See [Transport](Transport.md#tls-failures) and PlatformNotes.
 
 ### Custom upgrade-request headers
 
@@ -285,8 +310,16 @@ servers or gateways that send large headers, such as several big `Set-Cookie` fi
 
 ## Extensions & Compression
 
+The Phase 18a features are **experimental**: extensions and permessage-deflate (`WithCompression`),
+`ReceiveAllAsync`, metrics (`WebSocketMetrics`), health monitoring (`WebSocketHealthMonitor`), HTTP CONNECT
+proxy tunneling (`WebSocketProxySettings`) and the typed serializers (`IWebSocketMessageSerializer<T>`,
+`JsonWebSocketSerializer<T>`). Their XML docs say so. They have passed Editor (Mono) validation only and are
+not yet device-verified on IL2CPP (#104, #99).
+
 Per-Message Deflate (`permessage-deflate`, RFC 7692) is opt-in and **experimental**: its verification
 gates are still open (issue #104), so treat it as unvalidated for production traffic until they close.
+Compression is verified only in the Editor on Mono, where the managed `SyncFlushDeflater` compresses
+outgoing messages (#295); it is not yet device-verified on IL2CPP.
 
 ```csharp
 using TurboHTTP.WebSocket;
@@ -297,7 +330,9 @@ var strict = new WebSocketConnectionOptions().WithRequiredCompression();   // cl
 
 Inbound messages are decompressed up to the `MaxMessageSize` in effect when the connection opens, so it
 may be set before or after `WithCompression`. An extension you construct yourself
-(`new PerMessageDeflateExtension(options, maxMessageSize)`) keeps the limit you pass.
+(`new PerMessageDeflateExtension(options, maxMessageSize)`) keeps the limit you pass. A compressed
+message that cannot be decompressed fails the connection with close code 1007
+(`WebSocketError.DecompressionFailed`).
 
 The client offers `server_no_context_takeover` and requires it in the server's response, because
 incoming messages are inflated without keeping context between messages. It never offers

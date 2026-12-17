@@ -13,6 +13,8 @@ Common issues and solutions for TurboHTTP.
 2.  **Network Check:** Verify device connectivity.
 3.  **DNS Issues:** If DNS is slow, raise `UHttpClientOptions.ConnectionPool.DnsTimeoutMs` (and `ConnectTimeout`).
 4.  **Mobile:** Mobile networks can be high latency; default timeout increases on mobile (45s), but you may need more.
+5.  **Stalled streamed body:** the request timeout ends when the response headers arrive. Set `UHttpClientOptions.Streaming.StreamingResponseIdleTimeoutMs` to fail a streamed body whose read waits too long (`Timeout`; off by default).
+6.  **Timeout values:** a timeout must be positive up to `Int32.MaxValue` ms, or `Timeout.InfiniteTimeSpan`; zero or a larger value throws `ArgumentOutOfRangeException`.
 
 ### SSL/TLS Handshake Failures
 
@@ -24,6 +26,27 @@ Common issues and solutions for TurboHTTP.
 3.  **Cert Validity:** Verify the server certificate is valid and not expired.
 4.  **Intermediates:** Ensure the server sends the full certificate chain.
 5.  **iOS/Android:** Check if the OS trusts the specific CA signing the cert.
+6.  **Handshake timeout:** the whole handshake is bounded at 30 seconds, with either backend and also inside CONNECT tunnels. A timeout is a retryable `IOException` with an inner `TimeoutException`.
+7.  **ALPN:** a server that selects a protocol the client did not offer fails the handshake (`TlsHandshakeException`, category Negotiation); names other than `h2` and `http/1.1` are offered as given.
+8.  **BouncyCastle on Linux:** it is unavailable there (`TlsProviderSelector.IsBouncyCastleAvailable()` is `false`); selecting it fails before connecting with a non-retryable `InvalidRequest`. Use `Auto` or `SslStream`.
+
+See [Transport](Modules/Transport.md#tls-failures) for how each TLS failure maps to an error type, and [WebSocket](Modules/WebSocket.md#tls-failures) for `wss://`.
+
+### Proxy CONNECT fails
+
+**Symptom:** a request through an HTTP proxy fails with `HttpError` and the proxy's `StatusCode` (for example 403 or 502), or with `InvalidRequest` and `StatusCode` 407.
+
+**Cause:** a failed CONNECT is an error, not a response (it was `NetworkError` before). 407 is `InvalidRequest` when the client cannot answer the challenge: no credentials, no `Basic` offer, or `AllowPlaintextProxyAuth` is off. Any other non-2xx is `HttpError`: a 4xx is not retryable, a 5xx is.
+
+**Solutions:** read `UHttpError.ResponseHeaders` (a redacted copy of the proxy's reply headers, for example `Retry-After`), check the proxy credentials and `NO_PROXY`/`BypassList`, and see [Transport](Modules/Transport.md#proxies).
+
+### Response body too large (LimitExceeded)
+
+**Symptom:** `UHttpException` with `UHttpErrorType.LimitExceeded`.
+
+**Cause:** a buffered response is larger than `UHttpClientOptions.MaxBufferedResponseBodySize` (it was `NetworkError` before). It is not retryable: the same request would exceed the limit again.
+
+**Solutions:** raise the limit or read the body with `SendStreamingAsync`.
 
 ### ArgumentException when setting a request header
 
