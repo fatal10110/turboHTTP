@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Threading;
 using NUnit.Framework;
 using TurboHTTP.Unity;
@@ -15,6 +16,7 @@ namespace TurboHTTP.Tests.UnityModule
     /// without an exception log per drop, and lifecycle callbacks are never dropped.
     /// Events are emitted from the main thread with inline execution off, so every enqueue happens before the
     /// dispatcher drains anything: the saturation is deterministic.
+    /// #947: callbacks raised on the main thread are queued like worker-thread ones, never run inline.
     /// </summary>
     public class UnityWebSocketBridgeDispatchTests
     {
@@ -226,6 +228,96 @@ namespace TurboHTTP.Tests.UnityModule
             Assert.AreEqual(
                 MainThreadDispatchRejectionReason.QueueFull,
                 ((MainThreadDispatchRejectedException)rejection).Reason);
+        }
+
+        // #947: a callback raised on the main thread waits behind the callbacks a worker thread queued
+        // before it, so main-thread and worker-thread raises deliver in the same order.
+        [UnityTest]
+        public IEnumerator LifecycleRaisedOnMainThread_IsDeliveredAfterMessagesQueuedFromWorker()
+        {
+            return DeliversInRaiseOrder(lifecycleOnMainThread: true);
+        }
+
+        [UnityTest]
+        public IEnumerator LifecycleRaisedOnWorker_IsDeliveredAfterMessagesQueuedFromWorker()
+        {
+            return DeliversInRaiseOrder(lifecycleOnMainThread: false);
+        }
+
+        private static IEnumerator DeliversInRaiseOrder(bool lifecycleOnMainThread)
+        {
+            _ = MainThreadDispatcher.Instance;
+            var defaults = MainThreadDispatcher.GetSettings();
+            var inlineAllowed = defaults.Clone();
+            inlineAllowed.AllowInlineExecutionOnMainThread = true;
+            MainThreadDispatcher.Configure(inlineAllowed);
+
+            var fake = new ScriptedWebSocketClient();
+            var bridge = new UnityWebSocketBridge(fake);
+            try
+            {
+                // Mutated only by the callbacks, which run on the main thread.
+                var delivered = new List<string>();
+                bridge.OnMessage += m =>
+                {
+                    delivered.Add(m.Text);
+                    m.Dispose();
+                };
+                bridge.OnError += e => delivered.Add("error");
+                bridge.OnClosed += (code, reason) => delivered.Add("closed:" + (int)code);
+
+                // Queued by a worker; no frame passes until the assertions below, so nothing drains.
+                RunOnWorker(() =>
+                {
+                    for (int i = 0; i < 3; i++)
+                        fake.EmitMessage("m" + i);
+                });
+
+                Action raiseLifecycle = () =>
+                {
+                    fake.EmitError("boom");
+                    fake.EmitClosed(WebSocketCloseCode.NormalClosure, "bye");
+                    UnityWebSocketBridge.DispatchLifecycle(() => delivered.Add("disconnected"), "OnDisconnected");
+                };
+
+                if (lifecycleOnMainThread)
+                    raiseLifecycle();
+                else
+                    RunOnWorker(raiseLifecycle);
+
+                Assert.AreEqual(0, delivered.Count, "No callback runs inline; all wait for the dispatcher drain.");
+
+                var expected = new[] { "m0", "m1", "m2", "error", "closed:1000", "disconnected" };
+                for (int frame = 0; frame < MaxFrames && delivered.Count < expected.Length; frame++)
+                    yield return null;
+
+                CollectionAssert.AreEqual(expected, delivered, "Lifecycle callbacks follow the messages queued before them.");
+            }
+            finally
+            {
+                MainThreadDispatcher.Configure(defaults);
+                bridge.Dispose();
+            }
+        }
+
+        private static void RunOnWorker(Action action)
+        {
+            Exception failure = null;
+            var worker = new Thread(() =>
+            {
+                try
+                {
+                    action();
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
+            });
+            worker.Start();
+            worker.Join();
+            if (failure != null)
+                Assert.Fail("Raising on the worker thread failed: " + failure);
         }
 
         private static MainThreadDispatcherSettings Saturating(MainThreadBackpressurePolicy policy, int capacity)
