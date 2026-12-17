@@ -24,7 +24,7 @@ Snippets assume the usual Unity script header (`using System; using System.Threa
 
 *   [Core](Modules/Core.md)
 *   [Transport (TLS, proxies, HTTP/2)](Modules/Transport.md)
-*   [WebSocket](Modules/WebSocket.md)
+*   [WebSocket](Modules/WebSocket.md) (the Phase 18a features are experimental: extensions and permessage-deflate, `ReceiveAllAsync`, metrics, health monitoring, HTTP CONNECT proxy tunneling and the typed serializers; not yet device-verified on IL2CPP, #104)
 *   [Unity Integration](Modules/Unity.md)
 *   [UniTask Support](Modules/UniTask.md)
 *   [Authentication](Modules/Auth.md)
@@ -79,11 +79,12 @@ A mutable request bound to the client that created it. It is single-use: sending
 | :--- | :--- | :--- |
 | `WithHeader(name, value)` | Set a header. Throws `ArgumentException` for a name that is not an RFC 9110 token, or a value with control characters (HTAB is allowed), DEL, characters above U+00FF, or leading or trailing whitespace; `WithHeaders`, the constructor, `Headers.Set`/`Add`/indexer and `UHttpClientOptions.DefaultHeaders` apply the same rule | `.WithHeader("Accept", "application/json")` |
 | `WithHeaders(headers)` | **Replaces all headers** on the request with `headers`, including those that came from `DefaultHeaders`; to add or change one header and keep the rest, use `WithHeader` | `.WithHeaders(myHeaders)` |
+| `AddHeaders(headers)` | **Adds** every field of `headers` and keeps the headers the request already has (a name present on both ends up with the existing values followed by the new ones); every field is validated first, so an invalid field leaves the headers unchanged | `.AddHeaders(extraHeaders)` |
 | `WithBody(byte[])` / `WithBody(ReadOnlyMemory<byte>)` / `WithBody(string)` | Set a buffered body | `.WithBody("plain text")` |
-| `WithLeasedBody(owner, length)`, `WithBodyFactory(...)` | Pooled or re-creatable bodies | |
+| `WithStreamBody(stream, ...)`, `WithLeasedBody(owner, length)`, `WithBodyFactory(...)` | Streamed, pooled or re-creatable bodies. Dispose the request (or the body) to close the stream or release the memory owner: a dropped request is not released by a finalizer, and development builds log "`<Type>` was not disposed" | |
 | `WithRequestTrailers(...)` | Send request trailers | |
 | `WithExpectContinue(...)` | Send `Expect: 100-continue` | |
-| `WithTimeout(timespan)` | Timeout for this request. For `SendStreamingAsync` it ends when the response headers arrive; body reads are not bounded (cancel through the token, see [Streaming](Modules/Core.md)) | `.WithTimeout(TimeSpan.FromSeconds(30))` |
+| `WithTimeout(timespan)` | Timeout for this request: positive and at most `Int32.MaxValue` milliseconds, or `Timeout.InfiniteTimeSpan`; zero, other negative and larger values throw `ArgumentOutOfRangeException`. For `SendStreamingAsync` it ends when the response headers arrive; body reads are bounded only by `StreamingOptions.StreamingResponseIdleTimeoutMs` (off by default) or your token, see [Streaming](Modules/Core.md) | `.WithTimeout(TimeSpan.FromSeconds(30))` |
 | `WithMetadata(key, value)` | Attach data for interceptors | `.WithMetadata("tag", "login")` |
 | `SendBufferedAsync(ct)` | Send; buffer the body (`ValueTask<UHttpResponse>`) | `await request.SendBufferedAsync()` |
 | `SendStreamingAsync(ct)` | Send; stream the body (`ValueTask<UHttpStreamingResponse>`) | `await request.SendStreamingAsync()` |
@@ -141,8 +142,8 @@ Configuration options for `UHttpClient`.
 
 | Property | Type | Description |
 | :--- | :--- | :--- |
-| `BaseUrl` | `string` | Prefix that relative request URLs are appended to (leading slashes stripped): `https://host/api/v1` + `/users` gives `https://host/api/v1/users` |
-| `DefaultTimeout` | `TimeSpan` | Default timeout (default: 30s). For streaming responses it ends when the response headers arrive; body reads are not bounded |
+| `BaseUrl` | `string` | Prefix that relative request URLs are appended to (leading slashes stripped): `https://host/api/v1` + `/users` gives `https://host/api/v1/users`. Must be an absolute `http://` or `https://` URI with a host; the `UHttpClient` constructor throws `ArgumentException` otherwise |
+| `DefaultTimeout` | `TimeSpan` | Default timeout (default: 30s), with the same range as `WithTimeout` (positive up to `Int32.MaxValue` ms, or `Timeout.InfiniteTimeSpan`; otherwise `ArgumentOutOfRangeException`). For streaming responses it ends when the response headers arrive; body reads are bounded only by `Streaming.StreamingResponseIdleTimeoutMs` (off by default) or your token |
 | `DefaultHeaders` | `HttpHeaders` | Headers applied to every request. Validated like `WithHeader`: an invalid name or value makes `CreateRequest` throw `ArgumentException` |
 | `Transport` | `IHttpTransport` | Transport to use instead of the shared default: a `RawSocketTransport` or a `TurboHTTP.Testing` transport (`MockTransport`, `MockHttpServer.CreateTransport()`, `RecordReplayTransport`). Third-party `IHttpTransport` implementations are not supported in 1.0 ([Supported transports](Modules/Transport.md#supported-transports)) |
 | `DisposeTransport` | `bool` | Dispose the `Transport` you set together with the client |
@@ -152,11 +153,11 @@ Configuration options for `UHttpClient`.
 | `MaxBufferedResponseBodySize` | `long` | Cap for buffered bodies (default 100 MB; `0` = unlimited) |
 | `Http2` | `Http2Options` | HTTP/2 specific settings |
 | `ConnectionPool` | `ConnectionPoolOptions` | Connection pool configuration |
-| `Proxy` | `ProxySettings` | HTTP proxy configuration; environment variables are used when unset |
+| `Proxy` | `ProxySettings` | HTTP proxy configuration; environment variables are used when unset (read once per client). The `UHttpClient` constructor validates it; an `Address` with `user:password@` is rejected |
 | `TlsBackend` | `TlsBackend` | `Auto` (default, SslStream), `SslStream` or `BouncyCastle` (opt-in, needed for HTTP/2 on Unity); see [Transport](Modules/Transport.md) |
 | `AllowCleartext` | `bool` | Allow `http://` and `http://` proxies (default `false` on iOS/Android players) |
-| `Streaming` | `StreamingOptions` | Streaming response settings |
-| `PluginShutdownTimeout` | `TimeSpan` | How long plugin shutdown callbacks may take |
+| `Streaming` | `StreamingOptions` | Streaming response settings, including `StreamingResponseIdleTimeoutMs` (a per-read idle bound for streamed bodies, off by default; see [Core](Modules/Core.md)) |
+| `PluginShutdownTimeout` | `TimeSpan` | How long plugin shutdown callbacks may take: positive up to `Int32.MaxValue` ms, or `Timeout.InfiniteTimeSpan`; the `UHttpClient` constructor throws `ArgumentOutOfRangeException` otherwise |
 
 Background networking and adaptive timeouts are not options properties: they live in the
 `TurboHTTP.Unity` module (`TurboHTTP.Unity.Mobile` namespace) and are added with
@@ -190,7 +191,9 @@ MyDto updated = await client.PutJsonAsync<MyDto, MyDto>(url, data);
 using var response2 = await client.Post(url).WithJsonBody(data).SendBufferedAsync();
 ```
 
-`GetJsonAsync`, `PostJsonAsync`, `PutJsonAsync`, `PatchJsonAsync` and `DeleteJsonAsync` call `EnsureSuccessStatusCode()`: on a non-2xx status they throw `UHttpException` with `UHttpErrorType.HttpError`, and the error response body is not available from the exception. To read the body of an error response, use `SendBufferedAsync()`, check `IsSuccessStatusCode`, then `TryAsJson` or `GetBodyAsString()`.
+`GetJsonAsync`, `PostJsonAsync`, `PutJsonAsync`, `PatchJsonAsync` and `DeleteJsonAsync` call `EnsureSuccessStatusCode()`: on a non-2xx status they throw `UHttpException` with `UHttpErrorType.HttpError`. The exception carries a diagnostic copy of the error response body in `UHttpError.ResponseBody`: bounded to a few thousand characters (the cut is marked `...[truncated]`) and redacted, so the values of credential-bearing JSON and form fields and URL query values become `[REDACTED]`, and a body that cannot be redacted safely (not UTF-8, a JSON or form body that does not parse, another media type, or one too large to redact) is replaced by `[REDACTED]` as a whole. It is not the payload: to read the exact body of an error response, use `SendBufferedAsync()`, check `IsSuccessStatusCode`, then `TryAsJson` or `GetBodyAsString()`.
+
+`WithJsonBody(...)` throws `ArgumentNullException` for a null request and `ObjectDisposedException` for a disposed one, before it serializes anything.
 
 ### JSON serializers
 
@@ -206,6 +209,11 @@ Every JSON helper (`AsJson<T>`, `TryAsJson`, `WithJsonBody`, `GetJsonAsync`/`Pos
   `object`, `Dictionary<string, object>`, `List<object>` and primitives are handled by the built-in
   `LiteJsonSerializer`; a top-level JSON array reads into `T[]` (`GetJsonAsync<Post[]>`), while a
   top-level `List<T>` or `Dictionary<string, T>` of a custom type is not supported: use `T[]` or a wrapper class.
+  `LiteJsonSerializer` maps a JSON integer to `long`, then to `ulong` above `long.MaxValue`, and to
+  `double` outside the 64-bit range, so integer precision is lost above 2^53 once a number reads as
+  `double`. A number whose magnitude exceeds `double.MaxValue` (for example `1e400`) fails with a
+  `JsonParseException`, which `LiteJsonSerializer` wraps as `JsonSerializationException`; underflow
+  rounds to 0. Number error messages quote at most 32 characters of the token.
 - **Without TurboHTTP.Complete** (or after `JsonSerializer.ResetToDefault()`) the default is
   `LiteJsonSerializer`, which has no engine dependency and reads only `object`, `Dictionary<string, object>`,
   `List<object>` and primitives; call `JsonModuleRegistration.EnsureRegistered()` and set a serializer for
@@ -278,15 +286,20 @@ The client disposes these interceptors only when `DisposeInterceptors` is `true`
 
 | Value | Meaning |
 | :--- | :--- |
-| `NetworkError` | Connection failed (DNS, refused, reset) or a bounded size was exceeded |
-| `Timeout` | Request timeout |
-| `HttpError` | HTTP error status (4xx, 5xx), raised by `EnsureSuccessStatusCode()` |
+| `NetworkError` | Connection failed (DNS, refused, reset) or a bounded size was exceeded on the wire (the HTTP/2 `Http2.MaxResponseBodySize` cap reports it too) |
+| `Timeout` | A timeout expired: the request timeout, `ConnectTimeout` (including DNS), the WebSocket handshake timeout, or `StreamingResponseIdleTimeoutMs` on a streamed body. The 30-second TLS handshake bound is a retryable `NetworkError`, not `Timeout` |
+| `HttpError` | HTTP error status (4xx, 5xx), raised by `EnsureSuccessStatusCode()`, and a failed proxy CONNECT (see below) |
+| `LimitExceeded` | Not retryable. A size limit configured on the client was exceeded: a buffered response over `MaxBufferedResponseBodySize` fails with it (it was `NetworkError` before). Raise the limit or use `SendStreamingAsync` |
 | `CertificateError` | TLS certificate rejection only (the platform or the certificate verifier rejected the server's chain or name, or the server rejected the client certificate). Other TLS handshake failures are a non-retryable `Unknown` whose `Message` carries the provider detail (the inner exception is a `TlsHandshakeException` with a `Category`); a TLS backend missing from the build is `InvalidRequest` |
 | `Cancelled` | Not retryable. Raised only when background networking's expiry (not your token) ended a request that was not queued; the inner exception is the `OperationCanceledException`. Cancelling through your `CancellationToken` throws `OperationCanceledException` |
 | `InvalidRequest` | Bad request configuration (for example a refused cleartext request). On HTTP/2 as on HTTP/1.1, a request body source that fails to open or read, or that ends before its declared `Content-Length`, is `InvalidRequest`: it is not retryable and the source's exception is the cause |
 | `Unknown` | Unexpected error |
 
 Disposing the transport (or a client that owns it) while a response is in flight is `NetworkError`, never `Timeout`; `Timeout` is raised only when a timeout expired.
+
+A failed proxy CONNECT is an error, not a response. A 407 the client cannot answer is `InvalidRequest` with `StatusCode` 407; any other non-2xx reply is `HttpError` with the proxy's `StatusCode` (a 4xx is not retryable, a 5xx is retryable); before, these were `NetworkError`. `UHttpError.ResponseHeaders` holds a copy of the proxy's reply headers (for example `Retry-After`) with credential-bearing values replaced by `[REDACTED]`. The client accepts up to 10 interim 1xx responses before the CONNECT reply.
+
+`UHttpException.ToString()` prints the structured `[Type] (HTTP n) Message` line, then the inner exception and the stack trace.
 
 ### Catching exceptions
 
@@ -343,6 +356,8 @@ using var request = client.Post("https://api.example.com/upload");
 multipart.ApplyTo(request);
 using var response = await request.SendBufferedAsync();
 ```
+
+`ApplyTo` throws `ArgumentNullException` for a null request and `ObjectDisposedException` for a disposed one.
 
 `MultipartFormDataBuilder()` picks a random boundary and is the constructor to use in production. `MultipartFormDataBuilder(string boundary)` takes a fixed boundary (1-70 RFC 2046 characters) for tests and reproducible output; because a fixed boundary can be known in advance, `Build`, `WriteTo`, `BuildAsOwner` and `ApplyTo` throw `InvalidOperationException` when `--` plus that boundary appears at the start of a line in a field value or file content. The `contentType` argument of `AddFile` and `AddFileFromDisk` must be an RFC 9110 media type (for example `image/png` or `text/plain; charset=utf-8`), otherwise `ArgumentException`; `null` means `application/octet-stream`.
 

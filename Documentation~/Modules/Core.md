@@ -75,13 +75,15 @@ So a value taken from user input or a server cannot add a second header or reque
 
 `UHttpRequest.ToString()` prints `METHOD scheme://host[:port]/path` only: the user information, query and fragment are left out, so a request is safe to log. A relative URL without a `BaseUrl` fails with an `InvalidOperationException` that does not echo the URL.
 
+`WithHeader` sets one field, replacing its values. `AddHeaders(headers)` adds every field of a collection and keeps the headers the request already has (a name on both sides ends up with the existing values followed by the new ones). `WithHeaders(headers)` replaces the whole set, including the fields that came from `DefaultHeaders`.
+
 ### Request-level proxy
 
 `UHttpClientOptions.Proxy` and the environment variables choose the proxy for the client ([Transport](Transport.md#proxies)). `request.WithProxy(...)` overrides it for one request. `RequestMetadataKeys.ProxySettings` in the request metadata is only that request-level override: it holds an opaque, read-only value, and the client's own resolved proxy is not stored there, so an interceptor cannot read proxy credentials from metadata and a missing key means the client's proxy policy applies.
 
 ### Request bodies
 
-`WithBody` takes `byte[]`, `ReadOnlyMemory<byte>` or `string` (UTF-8). `WithJsonBody` (JSON module) and `WithFileBody` (Files module) are extension methods. For large uploads, `WithStreamBody` streams from a `Stream`, and `WithLeasedBody` / `WithBodyFactory` hand the request pooled or re-creatable bodies; a body that can be re-created lets retries and redirects replay it.
+`WithBody` takes `byte[]`, `ReadOnlyMemory<byte>` or `string` (UTF-8). `WithJsonBody` (JSON module) and `WithFileBody` (Files module) are extension methods. For large uploads, `WithStreamBody` streams from a `Stream`, and `WithLeasedBody` / `WithBodyFactory` hand the request pooled or re-creatable bodies; a body that can be re-created lets retries and redirects replay it. Dispose the request (or the body) to close the stream or release the memory owner: a request that is dropped without being sent or disposed is no longer released by a finalizer, and development builds log "`<Type>` was not disposed".
 
 <!-- snippet: with UHttpClient client = null; byte[] myByteArray = new byte[0]; -->
 ```csharp
@@ -124,7 +126,7 @@ while ((read = await streaming.Body.ReadAsync(buffer, 0, buffer.Length, ct)) > 0
 HttpHeaders trailers = await streaming.GetTrailersAsync(ct); // available after the body reached its end
 ```
 
-The request timeout does not cover the body: for `SendStreamingAsync` it ends when the response headers arrive, and a stalled body read waits until the OS drops the connection unless you cancel it. Bound the transfer with a token, for example an overall limit:
+The request timeout does not cover the body: for `SendStreamingAsync` it ends when the response headers arrive. By default a stalled body read then waits until the peer or the OS drops the connection unless you cancel it. Set `UHttpClientOptions.Streaming.StreamingResponseIdleTimeoutMs` (off by default, `0`) to bound each read of a streamed body: a read that waits that many milliseconds with no body byte arriving fails the body with `UHttpException` (`UHttpErrorType.Timeout`), and the transport closes the HTTP/1.1 connection or resets the HTTP/2 stream. The clock runs only while a read waits, so time you spend between reads does not count; for a consumer that stops reading, use `Streaming.Http2StallTimeoutSeconds`. Buffered responses are unaffected. Bound the whole transfer with a token, for example an overall limit:
 
 <!-- snippet: with UHttpClient client = null; CancellationToken ct = default; -->
 ```csharp
@@ -138,13 +140,13 @@ while (await bounded.Body.ReadAsync(chunk, 0, chunk.Length, cts.Token) > 0)
 }
 ```
 
-For an idle-read timeout, keep a second `CancellationTokenSource` linked to the overall one and call `CancelAfter` on it before each read; re-arming the overall source itself would replace the overall limit.
+To bound idle reads yourself instead of using the option, keep a second `CancellationTokenSource` linked to the overall one and call `CancelAfter` on it before each read; re-arming the overall source itself would replace the overall limit.
 
 Body ownership in short: whoever holds a `UHttpResponse` or `UHttpStreamingResponse` disposes it exactly once; extension methods such as `AsJson<T>()` read from the response and leave the disposal to you.
 
 ## Errors
 
-Network and protocol failures (DNS, connection refused, TLS, timeout, malformed response) throw `UHttpException` carrying a `UHttpError` with a `UHttpErrorType`. HTTP 4xx and 5xx responses are *normal* responses with a body: check `StatusCode` or `IsSuccessStatusCode`, or call `EnsureSuccessStatusCode()`, which throws a `UHttpException` of type `HttpError`. Cancelling through the token you pass to `SendBufferedAsync(ct)` throws `OperationCanceledException`.
+Network and protocol failures (DNS, connection refused, TLS, timeout, malformed response) throw `UHttpException` carrying a `UHttpError` with a `UHttpErrorType`. HTTP 4xx and 5xx responses are *normal* responses with a body: check `StatusCode` or `IsSuccessStatusCode`, or call `EnsureSuccessStatusCode()`, which throws a `UHttpException` of type `HttpError`. Cancelling through the token you pass to `SendBufferedAsync(ct)` throws `OperationCanceledException`. A buffered response larger than `MaxBufferedResponseBodySize` fails with `UHttpErrorType.LimitExceeded` (not retryable; it was `NetworkError` before). A failed proxy CONNECT is an error too, not a response (see [Transport](Transport.md#proxies)). The `GetJsonAsync`/`PostJsonAsync`/... helpers (JSON module) throw `HttpError` for a non-2xx status with a bounded, redacted copy of the response body in `UHttpError.ResponseBody` (use `SendBufferedAsync` for the exact body). `UHttpException.ToString()` prints the structured `[Type] (HTTP n) Message` line, then the inner exception and the stack trace.
 
 <!-- snippet: with UHttpClient client = null; -->
 ```csharp
@@ -159,4 +161,4 @@ catch (UHttpException ex)
 }
 ```
 
-Timeouts are enforced by the transport: `WithTimeout` (or `DefaultTimeout`) covers each buffered request (for a streaming response it ends when the headers arrive, see Streaming), and an expired request throws `UHttpException` with `UHttpErrorType.Timeout`.
+Timeouts are enforced by the transport: `WithTimeout` (or `DefaultTimeout`) covers each buffered request (for a streaming response it ends when the headers arrive, see Streaming), and an expired request throws `UHttpException` with `UHttpErrorType.Timeout`. A request timeout must be positive and at most `Int32.MaxValue` milliseconds, or `Timeout.InfiniteTimeSpan`: `WithTimeout`, the `UHttpRequest` constructor and `UHttpClientOptions.DefaultTimeout` throw `ArgumentOutOfRangeException` for zero or a larger value. The `UHttpClient` constructor validates `BaseUrl` (an absolute `http://` or `https://` URI with a host), `Proxy` and `PluginShutdownTimeout`.

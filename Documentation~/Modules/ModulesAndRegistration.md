@@ -45,9 +45,9 @@ The managed decoder adapters behind the last three defines are stubs today: with
 | `IHttpPlugin`, `PluginCapabilities` | `UHttpClient.RegisterPluginAsync`, `GetRegisteredPlugins`. Capabilities (flags): `ObserveRequests`, `ReadOnlyMonitoring`, `MutateRequests`, `MutateResponses`, `HandleErrors`, `Diagnostics`, `AllowRedispatch`. Lifecycle (`PluginLifecycleState`): `Created`, `Initializing`, `Initialized`, `Faulted`, `ShuttingDown`, `Disposed`. `UHttpClientOptions.PluginShutdownTimeout` bounds shutdown. |
 | `ConnectionPoolOptions` (`options.ConnectionPool`) | `MaxConnectionsPerHost`, `ConnectionIdleTimeout`, `DnsTimeoutMs`, `ConnectTimeout`, `ReusedConnectionFirstByteTimeout`, `HappyEyeballs`, `SocketIoMode`. |
 | `SocketIoMode` | `NetworkStream` (default, most compatible), `Saea` (lower allocation socket I/O), `PollSelect`. |
-| `HappyEyeballsOptions` (`ConnectionPool.HappyEyeballs`) | `Enable`, `PreferIpv6`, `FamilyStaggerDelay`, `AttemptSpacingDelay`, `MaxConcurrentAttempts`. |
-| `StreamingOptions` (`options.Streaming`) | `SmallBufferedRequestThresholdBytes`, `DefaultStreamingSendBufferBytes`, `DefaultStreamingReceiveBufferBytes`, `DefaultHttp2PerStreamReceiveBufferBytes`, `MaxConnectionBufferedBytes`, `Http2StallTimeoutSeconds`, `ExpectContinueTimeoutMs`, `AutoExpectContinueThresholdBytes`. |
-| `Http2Options` (`options.Http2`) | `MaxConcurrentStreams`, `MaxResponseBodySize`, `InitialWindowSize`, `MaxFrameSize`, `MaxHeaderListSize`, `MaxDecodedHeaderBytes`, `PingInterval`, `PingTimeout`, `EnableHttp2ThroughConnectTunnels`, `MaxConnectionsPerOrigin`, `ReuseProbeIdleThreshold`, `EnablePush`. |
+| `HappyEyeballsOptions` (`ConnectionPool.HappyEyeballs`) | `Enable`, `PreferIpv6`, `FamilyStaggerDelay`, `AttemptSpacingDelay`, `MaxConcurrentAttempts`. A `FamilyStaggerDelay` or `AttemptSpacingDelay` below 10 ms is applied as 10 ms (RFC 8305 recommends 100 ms to 2 s). |
+| `StreamingOptions` (`options.Streaming`) | `SmallBufferedRequestThresholdBytes`, `DefaultStreamingSendBufferBytes`, `DefaultStreamingReceiveBufferBytes`, `DefaultHttp2PerStreamReceiveBufferBytes`, `MaxConnectionBufferedBytes`, `Http2StallTimeoutSeconds`, `StreamingResponseIdleTimeoutMs` (per-read idle bound for streamed bodies, off by default), `ExpectContinueTimeoutMs`, `AutoExpectContinueThresholdBytes`. |
+| `Http2Options` (`options.Http2`) | `MaxConcurrentStreams`, `MaxResponseBodySize`, `InitialWindowSize`, `MaxFrameSize`, `MaxHeaderListSize`, `MaxDecodedHeaderBytes`, `PingInterval`, `PingTimeout`, `EnableHttp2ThroughConnectTunnels`, `MaxConnectionsPerOrigin`, `ReuseProbeIdleThreshold`, `EnablePush` (default `false`). `InitialWindowSize` must be at least 1; see [Transport](Transport.md#http2) for the header-block limits. |
 | `ProxyRequestBuilderExtensions` | `request.WithProxy(ProxySettings)` overrides the client proxy for one request; `request.WithoutProxy()` sends it directly. |
 | `UHttpRequest` | `WithRequestTrailers(declaredNames, provider)` sends request trailers (sent chunked on HTTP/1.1); `WithExpectContinue(bool)` sends `Expect: 100-continue`. Responses expose `UHttpResponse.Trailers`. |
 
@@ -68,7 +68,7 @@ options.ConnectionPool.HappyEyeballs.PreferIpv6 = false;
 | `JsonWebSocketSerializer<T>` | An `IWebSocketMessageSerializer<T>` over the JSON module; `T` is a `[Serializable]` class with public fields unless you register another serializer. |
 | `UnityWebSocketClient` | A `MonoBehaviour` with `Connect`/`ConnectAsync`, `Disconnect`/`DisconnectAsync`, `Send`/`SendAsync`, `IsConnected`, `ConnectionState`, `AllowCleartext` and UnityEvents (`OnConnectedEvent`, `OnMessageReceivedEvent`, `OnBinaryReceivedEvent`, `OnDisconnectedEvent`, `OnErrorEvent`). |
 
-See [WebSocket](WebSocket.md) for usage.
+The Phase 18a features in this table (`Metrics`, `WebSocketHealthMonitor`, `JsonWebSocketSerializer<T>`) are experimental, like extensions and permessage-deflate (`WithCompression`), `ReceiveAllAsync` and HTTP CONNECT proxy tunneling (`WebSocketProxySettings`): they are verified in the Editor on Mono only, not yet on IL2CPP devices (#104, #99). See [WebSocket](WebSocket.md) for usage.
 
 ### Unity and observability
 
@@ -105,10 +105,12 @@ Every request has a `RequestContext.Timeline` (a list of `TimelineEvent`: `Name`
 | --- | --- |
 | Client | `RequestStart`, `RequestComplete`, `RequestFailed`, `RequestCancelled` |
 | Transport | `TransportStart`, `TransportConnecting`, `TransportSending`, `TransportReceiving`, `TransportComplete`; HTTP/2 and proxy paths also `TransportH2Reuse`, `TransportH2AwaitDial`, `TransportH2Init`, `TransportH2RequestSent`, `TransportProxyConnecting`, `TransportProxyH2Reuse`, `TransportProxyH2AwaitDial`, `TransportProxyAuthRetry`, `TransportRetryStale`, `TransportH2DialFallback`, `TransportH2ExtraDialFallback`, `TransportExpectContinueBodySendFailed`, `TransportExpectationFailedRetry`, `TransportProxyConnect`, `TransportProxyConnectTunnelEstablished`, `TransportProxyConnectAuthReconnect`, `TransportProxyAuthChallenge`, `TransportProxyH1Dispatch`, `TransportProxyH2Init` |
-| Cache | `CacheHit`, `CacheMiss`, `CacheRevalidate`, `CacheRevalidateModified`, `CacheRevalidateNotModified`, `CacheInvalidated` |
+| Cache | `CacheHit`, `CacheMiss`, `CacheRevalidate`, `CacheRevalidateModified`, `CacheRevalidateNotModified`, `CacheRevalidateKept`, `CacheRevalidateValidatorMismatch`, `CacheInvalidated` |
 | Redirects and cookies | `CookieAttached`, `CookieStored`, `Redirect` |
 | Retry | `RetryAttempt`, `RetryScheduled`, `RetryAfterExceedsMaxDelay` |
 | Rate limit | `ConcurrencyAcquire`, `ConcurrencyAcquired`, `ConcurrencyReleased` |
 | Unity mobile | `adaptive.applied`; with background networking `mobile.bg.acquire.start`, `mobile.bg.acquire.success`, `mobile.bg.expired`, `mobile.bg.deferred.enqueued`, `mobile.bg.release` |
+
+`CacheRevalidateKept`: the answer to a validation request was outside 2xx, 404 and 410, so it is forwarded to the caller and the stored entry is kept. `CacheRevalidateValidatorMismatch`: a 304 whose `ETag` does not match the stored entry drops the entry and refetches unconditionally.
 
 There are no separate DNS, TLS handshake or time-to-first-byte events. `UHttpResponse.ElapsedTime` is the only total duration it exposes.
