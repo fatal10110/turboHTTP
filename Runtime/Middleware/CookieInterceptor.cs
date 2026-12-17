@@ -221,7 +221,7 @@ namespace TurboHTTP.Middleware
             }
         }
 
-        void IRedirectResponseObserver.OnRedirectRequest(UHttpRequest hopRequest, RequestContext context)
+        void IRedirectHopRequestObserver.OnRedirectRequest(UHttpRequest hopRequest, RequestContext context)
         {
             if (Volatile.Read(ref _disposed) != 0 || hopRequest == null)
                 return;
