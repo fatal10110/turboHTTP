@@ -185,7 +185,7 @@ With the Android Player Settings define `TURBOHTTP_BACKGROUND_NETWORKING`, the b
 merged only then). `options.UseBackgroundNetworking()` then holds an in-process guard per request.
 When the app has been paused for `AndroidBackgroundWorkConfig.BackgroundBudgetMilliseconds`
 (default 5000; Android has no `backgroundTimeRemaining`, so the budget is yours to choose) the
-scopes expire: in-flight requests are cancelled, a request that is safe to replay (an idempotent method with a replayable body, see [Replaying queued requests](#replaying-queued-requests))
+scopes expire: in-flight requests are cancelled, a request that is safe to replay (an idempotent method, or one marked with `request.WithNonIdempotentBackgroundReplay()`, with a replayable body)
 is queued (see [Replaying queued requests](#replaying-queued-requests)) and handed to WorkManager,
 and a non-replayable one fails with a `UHttpException` of type
 `Cancelled` (the cancellation is its inner exception), not an `OperationCanceledException`.
