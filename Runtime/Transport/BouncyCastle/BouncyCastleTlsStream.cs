@@ -366,21 +366,38 @@ namespace TurboHTTP.Transport.BouncyCastle
                     _protocol.Close();
                 }
 
-                if (!HasPendingOutput())
-                    return null;
-
-                if (!_writeGate.Wait(0))
-                {
-                    // A reply flush holding the gate re-checks the queue after its write, so it
-                    // also drains close_notify (#913). One that already released the gate is never
-                    // relied on: the free gate was taken here instead.
-                    Task replyFlush = Volatile.Read(ref _replyFlush);
-                    return replyFlush != null && !replyFlush.IsCompleted ? replyFlush : null;
-                }
             }
             catch
             {
                 // Best effort: the engine may already have failed.
+                return null;
+            }
+
+            // The gate comes first, the queue check second: a reply flush holds the gate while its
+            // records are in flight even when the queue is already empty (the peer's close_notify
+            // was answered and Close() queued nothing), and that write is handed off, not cut off.
+            if (!_writeGate.Wait(0))
+            {
+                // A reply flush holding the gate re-checks the queue after its write, so it
+                // also drains close_notify (#913). One that already released the gate is never
+                // relied on: the free gate was taken here instead.
+                Task replyFlush = Volatile.Read(ref _replyFlush);
+                return replyFlush != null && !replyFlush.IsCompleted ? replyFlush : null;
+            }
+
+            bool pending;
+            try
+            {
+                pending = HasPendingOutput();
+            }
+            catch
+            {
+                pending = false;
+            }
+
+            if (!pending)
+            {
+                _writeGate.Release();
                 return null;
             }
 

@@ -93,6 +93,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 // The reply flush still holds the record stream: disposal hands it the inner stream,
                 // which is disposed (failing the write) at the close_notify bound, exactly once.
                 secure.Dispose();
+                Assert.IsFalse(inner.IsDisposed, "Dispose must hand the in-flight close_notify reply off, not cut it off.");
                 await AwaitBounded(inner.Disposed, "Dispose must end the stalled reply write by disposing the inner stream.");
                 secure.Dispose();
                 Assert.AreEqual(1, inner.DisposeCalls, "The inner stream must be disposed exactly once.");
