@@ -655,6 +655,18 @@ namespace TurboHTTP.Testing
                         : Array.Empty<byte>()));
             }
 
+            /// <summary>
+            /// Matches when the buffered request body deserializes to <typeparamref name="T"/> through the
+            /// registered JSON module and <paramref name="predicate"/> returns true. An empty body, malformed
+            /// JSON or a value that does not fit <typeparamref name="T"/> (a data-level
+            /// <c>JsonSerializationException</c>) is "no match".
+            /// </summary>
+            /// <remarks>
+            /// Configuration errors are not swallowed: a missing JSON module
+            /// (<see cref="InvalidOperationException"/>), a <typeparamref name="T"/> the serializer cannot
+            /// produce (<see cref="NotSupportedException"/>) and exceptions thrown by
+            /// <paramref name="predicate"/> propagate out of <see cref="MockHttpServer.DispatchAsync"/>.
+            /// </remarks>
             public MockRouteBuilder WithJsonBody<T>(Func<T, bool> predicate)
             {
                 if (predicate == null) throw new ArgumentNullException(nameof(predicate));
@@ -667,17 +679,25 @@ namespace TurboHTTP.Testing
                     if (body.IsEmpty)
                         return false;
 
+                    // #1072: only a data-level failure (malformed JSON, a value that does not fit T) means
+                    // "no match". A missing JSON bridge, an unsupported T and predicate exceptions are test
+                    // configuration errors and propagate out of DispatchAsync to the test.
+                    var bridge = ProjectJsonBridge.GetRequired("MockHttpServer.WithJsonBody(...)");
+                    object raw;
                     try
                     {
-                        var value = (T)DeserializeViaProjectJson(
-                            Encoding.UTF8.GetString(body.Span),
-                            typeof(T));
-                        return predicate(value);
+                        raw = bridge.Deserialize(Encoding.UTF8.GetString(body.Span), typeof(T));
                     }
-                    catch
+                    catch (Exception ex) when (bridge is IJsonErrorClassifier classifier && classifier.IsDataError(ex))
                     {
                         return false;
                     }
+
+                    // JSON null for a non-nullable value type does not fit T either.
+                    if (raw == null && default(T) != null)
+                        return false;
+
+                    return predicate((T)raw);
                 });
             }
 
@@ -760,14 +780,6 @@ namespace TurboHTTP.Testing
                 }
 
                 return null;
-            }
-
-            private static object DeserializeViaProjectJson(string json, Type payloadType)
-            {
-                return ProjectJsonBridge.Deserialize(
-                    json,
-                    payloadType,
-                    requiredBy: "MockHttpServer.WithJsonBody(...)");
             }
         }
     }

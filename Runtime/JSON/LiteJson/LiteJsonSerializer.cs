@@ -14,7 +14,7 @@ namespace TurboHTTP.JSON.Lite
     /// </summary>
     /// <remarks>
     /// <para>
-    /// <b>Limitations:</b> This serializer works with primitives, strings, <see cref="DateTime"/>,
+    /// <b>Limitations:</b> This serializer works with primitives, strings, enums, <see cref="DateTime"/>,
     /// <see cref="DateTimeOffset"/>, <see cref="Guid"/>, <see cref="Uri"/>, dictionaries and lists.
     /// It does not map custom types (POCOs, typed collections such as <c>List&lt;int&gt;</c>): asking
     /// for one throws <see cref="NotSupportedException"/> in both directions. Convert to/from
@@ -26,10 +26,20 @@ namespace TurboHTTP.JSON.Lite
     /// <para>
     /// <b>Input:</b> strict RFC 8259 (see <see cref="JsonReader"/>); one leading UTF-8 byte-order mark
     /// is ignored; input larger than <see cref="MaxInputBytes"/> (default
-    /// <see cref="DefaultMaxInputBytes"/>, 16 MiB) is rejected before it is decoded or parsed.
+    /// <see cref="DefaultMaxInputBytes"/>, 16 MiB) is rejected before it is decoded or parsed, and a
+    /// document with more than <see cref="MaxNodes"/> values (default <see cref="DefaultMaxNodes"/>)
+    /// is rejected while it is parsed.
     /// Timestamps keep their kind: <c>"...Z"</c> deserializes to a <see cref="DateTime"/> with
     /// <see cref="DateTimeKind.Utc"/>. Integers are exact across the whole
-    /// <see cref="long"/>/<see cref="ulong"/> range.
+    /// <see cref="long"/>/<see cref="ulong"/> range; an integer target (<c>int</c>, <c>long</c>,
+    /// <c>byte</c>, ...) accepts a number only when its value is integral (<c>2</c>, <c>2.0</c>,
+    /// <c>2e0</c>) and in range, never truncating a fraction.
+    /// </para>
+    /// <para>
+    /// <b>Round trip:</b> an enum is written as its underlying number and read from a JSON number (any
+    /// value of its underlying type, names are not parsed); a <see cref="char"/> is written as and read
+    /// from a one-character string; a <see cref="Uri"/> is written as its
+    /// <see cref="Uri.OriginalString"/> and read from an absolute URI string.
     /// </para>
     /// </remarks>
     public sealed class LiteJsonSerializer : IJsonSerializer
@@ -39,23 +49,30 @@ namespace TurboHTTP.JSON.Lite
         /// </summary>
         public const int DefaultMaxInputBytes = 16 * 1024 * 1024;
 
+        /// <summary>
+        /// Default for <see cref="MaxNodes"/>: 1,000,000 values per document
+        /// (<see cref="JsonReader.DefaultMaxNodes"/>).
+        /// </summary>
+        public const int DefaultMaxNodes = JsonReader.DefaultMaxNodes;
+
         private const string UnsupportedTypeAdvice =
             "LiteJsonSerializer maps JSON only to object, Dictionary<string, object>, List<object>, " +
-            "strings, numbers, bool, DateTime, DateTimeOffset, Guid and Uri (no reflection, IL2CPP-safe). " +
+            "strings, numbers, bool, char, enums, DateTime, DateTimeOffset, Guid and Uri (no reflection, IL2CPP-safe). " +
             "For custom types use TurboHTTP.Complete (it installs the JsonUtility-backed JsonUtilitySerializer " +
             "for [Serializable] types), register a System.Text.Json or Newtonsoft adapter with " +
             "JsonSerializer.SetDefault, or convert to/from Dictionary<string, object>.";
 
         /// <summary>
-        /// Singleton instance for convenience, with <see cref="DefaultMaxInputBytes"/>.
+        /// Singleton instance for convenience, with <see cref="DefaultMaxInputBytes"/> and <see cref="DefaultMaxNodes"/>.
         /// </summary>
         public static readonly LiteJsonSerializer Instance = new LiteJsonSerializer();
 
         /// <summary>
-        /// Creates a serializer that accepts at most <see cref="DefaultMaxInputBytes"/> of input.
+        /// Creates a serializer that accepts at most <see cref="DefaultMaxInputBytes"/> of input and
+        /// <see cref="DefaultMaxNodes"/> values.
         /// </summary>
         public LiteJsonSerializer()
-            : this(DefaultMaxInputBytes)
+            : this(DefaultMaxInputBytes, DefaultMaxNodes)
         {
         }
 
@@ -66,10 +83,25 @@ namespace TurboHTTP.JSON.Lite
         /// <param name="maxInputBytes">Largest accepted JSON input in UTF-8 bytes (BOM included).</param>
         /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxInputBytes"/> is not positive.</exception>
         public LiteJsonSerializer(int maxInputBytes)
+            : this(maxInputBytes, DefaultMaxNodes)
+        {
+        }
+
+        /// <summary>
+        /// Creates a serializer with an input-size cap and a node budget. Register it with
+        /// <see cref="JsonSerializer.SetDefault"/> to change the limits used by <c>AsJson</c>.
+        /// </summary>
+        /// <param name="maxInputBytes">Largest accepted JSON input in UTF-8 bytes (BOM included).</param>
+        /// <param name="maxNodes">Largest number of values (containers and scalars) one document may hold.</param>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxInputBytes"/> or <paramref name="maxNodes"/> is not positive.</exception>
+        public LiteJsonSerializer(int maxInputBytes, int maxNodes)
         {
             if (maxInputBytes <= 0)
                 throw new ArgumentOutOfRangeException(nameof(maxInputBytes), maxInputBytes, "Must be positive.");
+            if (maxNodes <= 0)
+                throw new ArgumentOutOfRangeException(nameof(maxNodes), maxNodes, "Must be positive.");
             MaxInputBytes = maxInputBytes;
+            MaxNodes = maxNodes;
         }
 
         /// <summary>
@@ -78,6 +110,14 @@ namespace TurboHTTP.JSON.Lite
         /// <see cref="DefaultMaxInputBytes"/> (16 MiB). Immutable after construction.
         /// </summary>
         public int MaxInputBytes { get; }
+
+        /// <summary>
+        /// Largest number of values (objects, arrays, strings, numbers, <c>true</c>/<c>false</c>/<c>null</c>;
+        /// object keys are not counted) one deserialized document may hold. A document with more throws
+        /// <see cref="JsonSerializationException"/> while it is parsed, so the reader never builds more
+        /// than this many nodes. Default <see cref="DefaultMaxNodes"/>. Immutable after construction.
+        /// </summary>
+        public int MaxNodes { get; }
 
         /// <summary>
         /// Serialize an object to JSON.
@@ -127,7 +167,7 @@ namespace TurboHTTP.JSON.Lite
         /// </para>
         /// </remarks>
         /// <exception cref="NotSupportedException"><typeparamref name="T"/> is a custom (POCO) or typed collection type.</exception>
-        /// <exception cref="JsonSerializationException">Invalid JSON, input over <see cref="MaxInputBytes"/>, or a type mismatch.</exception>
+        /// <exception cref="JsonSerializationException">Invalid JSON, input over <see cref="MaxInputBytes"/>, more than <see cref="MaxNodes"/> values, or a type mismatch.</exception>
         public T Deserialize<T>(string json)
         {
             var result = Deserialize(json, typeof(T));
@@ -138,7 +178,7 @@ namespace TurboHTTP.JSON.Lite
         /// Deserialize JSON to object (non-generic).
         /// </summary>
         /// <exception cref="NotSupportedException"><paramref name="type"/> is a custom (POCO) or typed collection type.</exception>
-        /// <exception cref="JsonSerializationException">Invalid JSON, input over <see cref="MaxInputBytes"/>, or a type mismatch.</exception>
+        /// <exception cref="JsonSerializationException">Invalid JSON, input over <see cref="MaxInputBytes"/>, more than <see cref="MaxNodes"/> values, or a type mismatch.</exception>
         public object Deserialize(string json, Type type)
         {
             EnsureSupportedTarget(type);
@@ -162,7 +202,7 @@ namespace TurboHTTP.JSON.Lite
         {
             try
             {
-                var reader = new JsonReader(json);
+                var reader = new JsonReader(json, MaxNodes);
                 var result = reader.Parse();
 
                 // If target type is object, return directly
@@ -250,7 +290,7 @@ namespace TurboHTTP.JSON.Lite
         /// flattened into a temporary string before parsing (LiteJson requires contiguous input).
         /// </summary>
         /// <exception cref="NotSupportedException"><typeparamref name="T"/> is a custom (POCO) or typed collection type.</exception>
-        /// <exception cref="JsonSerializationException">Invalid JSON, input over <see cref="MaxInputBytes"/>, or a type mismatch.</exception>
+        /// <exception cref="JsonSerializationException">Invalid JSON, input over <see cref="MaxInputBytes"/>, more than <see cref="MaxNodes"/> values, or a type mismatch.</exception>
         public T Deserialize<T>(ReadOnlySequence<byte> input)
         {
             EnsureSupportedTarget(typeof(T));
@@ -443,6 +483,15 @@ namespace TurboHTTP.JSON.Lite
 
         private object ConvertDouble(double d, Type targetType)
         {
+            // A fraction never truncates into an integer target (#1045): 1.9 is not 1. Integral values
+            // written with a fraction or exponent (2.0, 1e2) are the same number (RFC 8259 section 6).
+            if (IsIntegerType(targetType) && Math.Truncate(d) != d)
+            {
+                throw new JsonSerializationException(
+                    $"Value {d.ToString("R", CultureInfo.InvariantCulture)} is not an integer and cannot be " +
+                    $"converted to '{targetType.Name}' without losing its fraction.");
+            }
+
             try
             {
                 checked
@@ -469,6 +518,36 @@ namespace TurboHTTP.JSON.Lite
             return null;
         }
 
+        private static bool IsIntegerType(Type type)
+        {
+            return type == typeof(int) || type == typeof(long) || type == typeof(byte) || type == typeof(sbyte)
+                || type == typeof(short) || type == typeof(ushort) || type == typeof(uint) || type == typeof(ulong);
+        }
+
+        // An enum is read from a JSON number, the form JsonWriter writes: the value is converted to the
+        // underlying type with the same range and integral checks as a plain integer target, then boxed
+        // as the enum. Values without a named member are kept (C# enums allow them).
+        private object ConvertEnum(object value, Type enumType)
+        {
+            var underlying = Enum.GetUnderlyingType(enumType);
+            object number = value switch
+            {
+                long l => ConvertInt64(l, underlying),
+                ulong ul => ConvertUInt64(ul, underlying),
+                double d => ConvertDouble(d, underlying),
+                _ => null
+            };
+
+            if (number == null)
+            {
+                throw new JsonSerializationException(
+                    $"Cannot convert '{value.GetType().Name}' to enum '{enumType.Name}': " +
+                    "LiteJsonSerializer reads enums from their numeric value.");
+            }
+
+            return Enum.ToObject(enumType, number);
+        }
+
         private object ConvertPrimitive(object value, Type targetType)
         {
             // Null handling
@@ -487,6 +566,9 @@ namespace TurboHTTP.JSON.Lite
             // Direct type match
             if (targetType.IsAssignableFrom(value.GetType()))
                 return value;
+
+            if (targetType.IsEnum)
+                return ConvertEnum(value, targetType);
 
             if (value is long l)
             {
@@ -520,6 +602,13 @@ namespace TurboHTTP.JSON.Lite
                     return Guid.Parse(s);
                 if (targetType == typeof(Uri))
                     return new Uri(s);
+                if (targetType == typeof(char))
+                {
+                    if (s.Length == 1)
+                        return s[0];
+                    throw new JsonSerializationException(
+                        $"Cannot convert a string of {s.Length} characters to 'Char': expected exactly one.");
+                }
             }
 
             throw new JsonSerializationException(
