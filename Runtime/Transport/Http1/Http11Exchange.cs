@@ -29,22 +29,29 @@ namespace TurboHTTP.Transport.Http1
         /// read is pending), called with <paramref name="connectionState"/>; null disposes the stream.
         /// </param>
         /// <param name="connectionState">State passed to <paramref name="abortConnection"/>.</param>
+        /// <param name="earlyResponseSocket">
+        /// The connection's socket when the stream carries plaintext over it, else null: the one-shot body
+        /// writer checks it for an early final non-2xx response between chunks (RFC 9112 Section 9.5, #1164).
+        /// </param>
         internal Http11ExchangeOptions(
             StreamingOptions streamingOptions,
             TimeSpan firstByteTimeout = default,
             Action<object> abortConnection = null,
-            object connectionState = null)
+            object connectionState = null,
+            Socket earlyResponseSocket = null)
         {
             StreamingOptions = streamingOptions ?? throw new ArgumentNullException(nameof(streamingOptions));
             FirstByteTimeout = firstByteTimeout;
             AbortConnection = abortConnection;
             ConnectionState = connectionState;
+            EarlyResponseSocket = earlyResponseSocket;
         }
 
         internal StreamingOptions StreamingOptions { get; }
         internal TimeSpan FirstByteTimeout { get; }
         internal Action<object> AbortConnection { get; }
         internal object ConnectionState { get; }
+        internal Socket EarlyResponseSocket { get; }
 
         internal bool IsFirstByteWatchdogArmed =>
             FirstByteTimeout > TimeSpan.Zero && FirstByteTimeout != Timeout.InfiniteTimeSpan;
@@ -117,7 +124,8 @@ namespace TurboHTTP.Transport.Http1
                             stream,
                             ct,
                             requestWriteState,
-                            options.StreamingOptions)
+                            options.StreamingOptions,
+                            options.EarlyResponseSocket)
                         .ConfigureAwait(false);
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested
@@ -145,6 +153,14 @@ namespace TurboHTTP.Transport.Http1
 
                     head = await Http11ResponseParser.ParseHeadAsync(reader, request.Method, ct, context)
                         .ConfigureAwait(false);
+
+                    // The body writer stopped for this final response (RFC 9112 Section 9.5, #1164): the
+                    // request on the wire is incomplete, so the connection closes after the response.
+                    if (requestWriteState != null && requestWriteState.StoppedForEarlyResponse)
+                    {
+                        context?.RecordEvent("TransportEarlyResponse");
+                        head.KeepAlive = false;
+                    }
                 }
 
                 readerOwned = false; // the head owns the reader now

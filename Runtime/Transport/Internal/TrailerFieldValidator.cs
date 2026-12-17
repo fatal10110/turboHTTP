@@ -58,5 +58,24 @@ namespace TurboHTTP.Transport.Internal
         {
             return ProhibitedRequestTrailers.Contains(name);
         }
+
+        /// <summary>
+        /// The declared request trailer names that are prohibited (and so neither announced in the
+        /// Trailer header field nor sent), comma-joined, or null when there is none (#635).
+        /// </summary>
+        internal static string GetProhibitedRequestTrailers(IReadOnlyList<string> declaredNames)
+        {
+            if (declaredNames == null)
+                return null;
+
+            string omitted = null;
+            for (int i = 0; i < declaredNames.Count; i++)
+            {
+                if (IsProhibitedRequestTrailer(declaredNames[i]))
+                    omitted = omitted == null ? declaredNames[i] : omitted + ", " + declaredNames[i];
+            }
+
+            return omitted;
+        }
     }
 }

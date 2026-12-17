@@ -767,27 +767,41 @@ namespace TurboHTTP.Transport.Http2
             if (headers == null || declaredTrailerNames == null || declaredTrailerNames.Count == 0)
                 return;
 
-            headers.Add(("trailer", BuildDeclaredTrailerHeaderValue(declaredTrailerNames)));
+            // A prohibited name is never sent as a trailer, so it is not announced either (RFC 9110
+            // Section 6.6.2, #635); with nothing left, no trailer field at all.
+            var value = BuildDeclaredTrailerHeaderValue(declaredTrailerNames);
+            if (value != null)
+                headers.Add(("trailer", value));
         }
 
+        /// <summary>
+        /// The declared trailer names the request may send (prohibited ones left out), comma-joined, or
+        /// null when none remains.
+        /// </summary>
         private static string BuildDeclaredTrailerHeaderValue(IReadOnlyList<string> declaredTrailerNames)
         {
-            if (declaredTrailerNames == null || declaredTrailerNames.Count == 0)
-                return string.Empty;
-
-            if (declaredTrailerNames.Count == 1)
-                return declaredTrailerNames[0];
-
-            var builder = new System.Text.StringBuilder();
+            string single = null;
+            System.Text.StringBuilder builder = null;
             for (int i = 0; i < declaredTrailerNames.Count; i++)
             {
-                if (i > 0)
-                    builder.Append(", ");
+                var name = declaredTrailerNames[i];
+                if (TrailerFieldValidator.IsProhibitedRequestTrailer(name))
+                    continue;
 
-                builder.Append(declaredTrailerNames[i]);
+                if (single == null)
+                {
+                    single = name;
+                    continue;
+                }
+
+                if (builder == null)
+                    builder = new System.Text.StringBuilder(single);
+
+                builder.Append(", ");
+                builder.Append(name);
             }
 
-            return builder.ToString();
+            return builder != null ? builder.ToString() : single;
         }
     }
 }

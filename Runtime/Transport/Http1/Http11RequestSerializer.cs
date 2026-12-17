@@ -4,6 +4,7 @@ using System.Buffers.Text;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
@@ -18,6 +19,7 @@ namespace TurboHTTP.Transport.Http1
         private int _messageWritten;
         private long _bodyBytesWritten;
         private int _bodySourceFailed;
+        private int _stoppedForEarlyResponse;
 
         internal bool HasCommittedBodyBytes => Volatile.Read(ref _bodyWriteStarted) != 0;
         internal long BodyBytesWritten => Interlocked.Read(ref _bodyBytesWritten);
@@ -40,9 +42,21 @@ namespace TurboHTTP.Transport.Http1
         /// </summary>
         internal bool BodySourceFailed => Volatile.Read(ref _bodySourceFailed) != 0;
 
+        /// <summary>
+        /// True once the one-shot body writer saw a final non-2xx response head arrive while it was
+        /// still sending the body, and stopped (RFC 9112 Section 9.5, #1164). The request message is
+        /// incomplete on the wire, so the connection cannot be reused after the response.
+        /// </summary>
+        internal bool StoppedForEarlyResponse => Volatile.Read(ref _stoppedForEarlyResponse) != 0;
+
         internal void MarkBodySourceFailed()
         {
             Interlocked.Exchange(ref _bodySourceFailed, 1);
+        }
+
+        internal void MarkStoppedForEarlyResponse()
+        {
+            Interlocked.Exchange(ref _stoppedForEarlyResponse, 1);
         }
 
         internal void MarkMessageWritten()
@@ -76,12 +90,25 @@ namespace TurboHTTP.Transport.Http1
         /// <summary>
         /// Serialize the request to the given stream in HTTP/1.1 wire format.
         /// </summary>
+        /// <param name="request">The request to write.</param>
+        /// <param name="stream">The connection stream.</param>
+        /// <param name="ct">Cancels the write.</param>
+        /// <param name="writeState">Records how far the message got (stale-retry and failure decisions); may be null.</param>
+        /// <param name="streamingOptions">Body buffer sizes; null uses the defaults.</param>
+        /// <param name="earlyResponseSocket">
+        /// The connection's socket when <paramref name="stream"/> carries plaintext over it (null for TLS or
+        /// an unknown stream). Between streamed body chunks the writer checks it for a final non-2xx response
+        /// that arrived early and then stops sending the body (RFC 9112 Section 9.5, #1164); the stop is
+        /// reported through <see cref="Http11RequestWriteState.StoppedForEarlyResponse"/>, so it needs a
+        /// <paramref name="writeState"/>.
+        /// </param>
         public static async Task SerializeAsync(
             UHttpRequest request,
             Stream stream,
             CancellationToken ct,
             Http11RequestWriteState writeState = null,
-            StreamingOptions streamingOptions = null)
+            StreamingOptions streamingOptions = null,
+            Socket earlyResponseSocket = null)
         {
             if (request == null) throw new ArgumentNullException(nameof(request));
             if (stream == null) throw new ArgumentNullException(nameof(stream));
@@ -137,11 +164,14 @@ namespace TurboHTTP.Transport.Http1
                         stream,
                         writeState,
                         streamingSendBufferBytes,
+                        writeState != null ? earlyResponseSocket : null,
                         ct)
                     .ConfigureAwait(false);
             }
 
-            writeState?.MarkMessageWritten();
+            // A body stopped for an early final response is not a complete message (#1164).
+            if (writeState != null && !writeState.StoppedForEarlyResponse)
+                writeState.MarkMessageWritten();
             await Http11RequestWriteRace.FlushAsync(stream, ct).ConfigureAwait(false);
         }
 
@@ -202,6 +232,7 @@ namespace TurboHTTP.Transport.Http1
                     stream,
                     writeState,
                     streamingOptions.DefaultStreamingSendBufferBytes,
+                    earlyResponseSocket: null,
                     ct)
                 .ConfigureAwait(false);
         }
@@ -259,6 +290,7 @@ namespace TurboHTTP.Transport.Http1
             Stream stream,
             Http11RequestWriteState writeState,
             int streamingSendBufferBytes,
+            Socket earlyResponseSocket,
             CancellationToken ct)
         {
             if (bodyWriteMode.Kind == RequestBodyWriteKind.None)
@@ -293,6 +325,7 @@ namespace TurboHTTP.Transport.Http1
                         stream,
                         writeState,
                         streamingSendBufferBytes,
+                        earlyResponseSocket,
                         ct)
                     .ConfigureAwait(false);
                 return;
@@ -304,6 +337,7 @@ namespace TurboHTTP.Transport.Http1
                     stream,
                     writeState,
                     streamingSendBufferBytes,
+                    earlyResponseSocket,
                     ct)
                 .ConfigureAwait(false);
         }
@@ -314,10 +348,13 @@ namespace TurboHTTP.Transport.Http1
             RequestBodyWriteMode bodyWriteMode,
             bool hasRequestTrailers)
         {
-            // 1. Request line: METHOD /path HTTP/1.1\r\n
+            // 1. Request line: METHOD /path HTTP/1.1\r\n. The target is checked before anything is
+            // written (RFC 9112 Section 3.2, #636).
+            var requestTarget = GetRequestTarget(request);
+            ValidateRequestTarget(requestTarget);
             headerWriter.Append(request.Method.ToUpperString());
             headerWriter.Append(' ');
-            headerWriter.Append(GetRequestTarget(request));
+            headerWriter.Append(requestTarget);
             headerWriter.Append(" HTTP/1.1\r\n");
 
             // 2. Host header, exactly one and first (RFC 9112 Section 3.2; #628).
@@ -398,6 +435,7 @@ namespace TurboHTTP.Transport.Http1
             Stream stream,
             Http11RequestWriteState writeState,
             int streamingSendBufferBytes,
+            Socket earlyResponseSocket,
             CancellationToken ct)
         {
             var buffer = ByteArrayPool.Rent(streamingSendBufferBytes);
@@ -407,6 +445,9 @@ namespace TurboHTTP.Transport.Http1
                 long remaining = knownLength;
                 while (remaining > 0)
                 {
+                    if (StopForEarlyResponse(earlyResponseSocket, writeState))
+                        return;
+
                     int bytesToRead = remaining > buffer.Length
                         ? buffer.Length
                         : (int)remaining;
@@ -456,6 +497,7 @@ namespace TurboHTTP.Transport.Http1
             Stream stream,
             Http11RequestWriteState writeState,
             int streamingSendBufferBytes,
+            Socket earlyResponseSocket,
             CancellationToken ct)
         {
             var bodyBuffer = ByteArrayPool.Rent(streamingSendBufferBytes);
@@ -465,6 +507,11 @@ namespace TurboHTTP.Transport.Http1
             {
                 while (true)
                 {
+                    // Stopping here leaves out the last chunk and the trailers: the message is
+                    // incomplete and the connection is closed after the response (#1164).
+                    if (StopForEarlyResponse(earlyResponseSocket, writeState))
+                        return;
+
                     int bytesRead;
                     try
                     {
@@ -504,7 +551,7 @@ namespace TurboHTTP.Transport.Http1
 
                 using var trailerWriter = new PooledHeaderWriter();
                 trailerWriter.Append("0\r\n");
-                AppendRequestTrailers(trailerWriter, content.TrailerProvider);
+                AppendRequestTrailers(trailerWriter, content.TrailerProvider, writeState);
                 trailerWriter.Append("\r\n");
                 await trailerWriter.WriteToAsync(stream, ct).ConfigureAwait(false);
             }
@@ -515,6 +562,67 @@ namespace TurboHTTP.Transport.Http1
                 Http11RequestWriteRace.ReleaseBuffer(headerBuffer, pendingWrite);
             }
         }
+
+        // "HTTP/1.1 413": the status line prefix that carries the status code (RFC 9112 Section 4).
+        private const int EarlyStatusLineBytes = 12;
+
+        private static bool StopForEarlyResponse(Socket earlyResponseSocket, Http11RequestWriteState writeState)
+        {
+            if (earlyResponseSocket == null || !HasEarlyFinalNonSuccessResponse(earlyResponseSocket))
+                return false;
+
+            writeState.MarkStoppedForEarlyResponse();
+            return true;
+        }
+
+        /// <summary>
+        /// True when the peer already sent the start of a final non-2xx response while the request body
+        /// is still being written (RFC 9112 Section 9.5, #1164). The socket must carry plaintext and have
+        /// no read pending. Without received bytes this is one <see cref="Socket.Available"/> query and
+        /// allocates nothing; otherwise the status line prefix is peeked, so the response parser still
+        /// reads it. An interim 1xx (or a 2xx) does not stop the upload; a 1xx still unread hides any
+        /// final response behind it from this check.
+        /// </summary>
+        internal static bool HasEarlyFinalNonSuccessResponse(Socket socket)
+        {
+            try
+            {
+                if (socket.Available < EarlyStatusLineBytes)
+                    return false;
+
+                Span<byte> statusLine = stackalloc byte[EarlyStatusLineBytes];
+                int peeked = socket.Receive(statusLine, SocketFlags.Peek);
+                return IsFinalNonSuccessStatusLine(statusLine.Slice(0, peeked));
+            }
+            catch (SocketException)
+            {
+                return false;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+        }
+
+        /// <summary>True for an <c>HTTP/1.x NNN</c> prefix with a status code of 300 or above.</summary>
+        internal static bool IsFinalNonSuccessStatusLine(ReadOnlySpan<byte> statusLine)
+        {
+            if (statusLine.Length < EarlyStatusLineBytes)
+                return false;
+
+            if (statusLine[0] != (byte)'H' || statusLine[1] != (byte)'T' || statusLine[2] != (byte)'T' ||
+                statusLine[3] != (byte)'P' || statusLine[4] != (byte)'/' || statusLine[5] != (byte)'1' ||
+                statusLine[6] != (byte)'.' || !IsAsciiDigit(statusLine[7]) || statusLine[8] != (byte)' ' ||
+                !IsAsciiDigit(statusLine[9]) || !IsAsciiDigit(statusLine[10]) || !IsAsciiDigit(statusLine[11]))
+            {
+                return false;
+            }
+
+            int status = (statusLine[9] - '0') * 100 + (statusLine[10] - '0') * 10 + (statusLine[11] - '0');
+            return status >= 300;
+        }
+
+        private static bool IsAsciiDigit(byte value) => value >= (byte)'0' && value <= (byte)'9';
 
         private static int FormatChunkHeader(int chunkSize, byte[] destination)
         {
@@ -535,26 +643,45 @@ namespace TurboHTTP.Transport.Http1
             if (declaredTrailerNames == null || declaredTrailerNames.Count == 0)
                 return;
 
-            headerWriter.Append("Trailer: ");
+            // A prohibited name is never sent as a trailer, so it is not announced either (RFC 9110
+            // Section 6.6.2, #635). The transport records the omission as a context event.
+            bool started = false;
             for (int i = 0; i < declaredTrailerNames.Count; i++)
             {
-                if (i > 0)
-                    headerWriter.Append(", ");
+                var name = declaredTrailerNames[i];
+                if (TrailerFieldValidator.IsProhibitedRequestTrailer(name))
+                    continue;
 
-                headerWriter.Append(declaredTrailerNames[i]);
+                headerWriter.Append(started ? ", " : "Trailer: ");
+                headerWriter.Append(name);
+                started = true;
             }
 
-            headerWriter.Append("\r\n");
+            if (started)
+                headerWriter.Append("\r\n");
         }
 
         private static void AppendRequestTrailers(
             PooledHeaderWriter headerWriter,
-            Func<HttpHeaders> trailerProvider)
+            Func<HttpHeaders> trailerProvider,
+            Http11RequestWriteState writeState)
         {
             if (trailerProvider == null)
                 return;
 
-            var trailers = trailerProvider();
+            HttpHeaders trailers;
+            try
+            {
+                trailers = trailerProvider();
+            }
+            catch (Exception ex)
+            {
+                // The provider is the caller's code, like the body source: its fault is the request's,
+                // InvalidRequest and never replayed (#1397). The terminal chunk was not written.
+                writeState?.MarkBodySourceFailed();
+                throw Http11RequestException.FromTrailerProvider(ex);
+            }
+
             if (trailers == null || trailers.Count == 0)
                 return;
 
@@ -646,6 +773,25 @@ namespace TurboHTTP.Transport.Http1
                 request.Metadata.TryGetValue(RequestMetadataKeys.ProxyAbsoluteForm, out var absoluteFormObj) &&
                 absoluteFormObj is bool useAbsoluteForm &&
                 useAbsoluteForm;
+        }
+
+        /// <summary>
+        /// Rejects a request-target with a character outside visible ASCII (0x21-0x7E): whitespace,
+        /// controls, DEL or non-ASCII would split or smuggle the request line (RFC 9112 Sections 3 and
+        /// 3.2, #636). A well-formed URI target is already percent-encoded, so it passes unchanged.
+        /// </summary>
+        internal static void ValidateRequestTarget(string requestTarget)
+        {
+            for (int i = 0; i < requestTarget.Length; i++)
+            {
+                char c = requestTarget[i];
+                if (c < '\u0021' || c > '\u007E')
+                {
+                    throw new HttpFieldValidationException(
+                        "The request-target contains a character outside visible ASCII at index " +
+                        i.ToString(CultureInfo.InvariantCulture) + " (RFC 9112 Section 3.2).");
+                }
+            }
         }
 
         private static string GetRequestTarget(UHttpRequest request)
