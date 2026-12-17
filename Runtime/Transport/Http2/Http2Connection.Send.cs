@@ -709,7 +709,18 @@ namespace TurboHTTP.Transport.Http2
             if (trailerProvider == null || stream.IsRequestBodyAborted)
                 return null;
 
-            var trailers = trailerProvider();
+            HttpHeaders trailers;
+            try
+            {
+                trailers = trailerProvider();
+            }
+            catch (Exception ex)
+            {
+                // The caller's code, like the body source: InvalidRequest, never replayed, whatever the
+                // connection did meanwhile (ClassifyDispatchFailure keeps Http11RequestException; #1397).
+                throw Http11RequestException.FromTrailerProvider(ex);
+            }
+
             if (trailers == null || trailers.Count == 0)
                 return null;
 

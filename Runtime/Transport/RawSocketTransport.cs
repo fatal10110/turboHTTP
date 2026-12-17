@@ -476,6 +476,7 @@ namespace TurboHTTP.Transport
 
             // 3. Record transport start
             context.RecordEvent("TransportStart");
+            RecordOmittedRequestTrailers(request, context);
 
             // 4. Dispatch. An HTTP/2 failure marked retryable (stream refused or above a GOAWAY
             // last-stream-id, or the connection failed before the response started) is replayed on a
@@ -1554,6 +1555,25 @@ namespace TurboHTTP.Transport
         }
 
         /// <summary>
+        /// Both protocols leave prohibited names out of the Trailer header field, as they never send
+        /// such a trailer (RFC 9110 Section 6.5.1, #635); the omission is recorded, with the names.
+        /// </summary>
+        internal static void RecordOmittedRequestTrailers(UHttpRequest request, RequestContext context)
+        {
+            var content = request.Content;
+            if (content == null || content.TrailerProvider == null)
+                return;
+
+            var omitted = TrailerFieldValidator.GetProhibitedRequestTrailers(content.DeclaredTrailerNames);
+            if (omitted == null)
+                return;
+
+            context.RecordEvent(
+                "TransportRequestTrailerOmitted",
+                new Dictionary<string, object> { ["names"] = omitted });
+        }
+
+        /// <summary>
         /// One HTTP/1.1 exchange on <paramref name="lease"/> (<see cref="Http11Exchange"/>): a per-response
         /// reader over the connection, the transport's streaming options, the first-byte watchdog of a
         /// reused connection, and <see cref="AbortLeaseConnection"/> to end a read the exchange abandons.
@@ -1567,11 +1587,15 @@ namespace TurboHTTP.Transport
             TimeSpan firstByteTimeout = default)
         {
             var stream = lease.Connection.Stream;
+            // Plaintext on the socket (not TLS): the body writer can see an early final response there
+            // (#1164). Ciphertext would never match the status line check, so a wrong guess only disables it.
+            var earlyResponseSocket = lease.Connection.IsSecure ? null : lease.Connection.Socket;
             return Http11Exchange.SendAsync(
                 stream,
                 new Http11ResponseParser.BufferedStreamReader(stream),
                 request,
-                new Http11ExchangeOptions(_streamingOptions, firstByteTimeout, AbortLeaseConnection, lease),
+                new Http11ExchangeOptions(
+                    _streamingOptions, firstByteTimeout, AbortLeaseConnection, lease, earlyResponseSocket),
                 context,
                 requestWriteState,
                 ct);
