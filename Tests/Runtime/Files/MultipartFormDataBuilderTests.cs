@@ -226,7 +226,7 @@ namespace TurboHTTP.Tests.Files
         }
 
         [Test]
-        public void AddFile_NameContainingQuote_IsEscaped()
+        public void AddFile_NameContainingQuote_IsPercentEncoded()
         {
             var builder = new MultipartFormDataBuilder("qtest");
             builder.AddFile("f", "file\"name.txt", new byte[] { 1 });
@@ -234,8 +234,8 @@ namespace TurboHTTP.Tests.Files
             var body = builder.Build();
             var text = Encoding.UTF8.GetString(body);
 
-            // Quote must be escaped in the output
-            Assert.That(text, Does.Contain("filename=\"file\\\"name.txt\""));
+            // #1033: the quote is sent as %22 (WHATWG multipart/form-data encoding).
+            Assert.That(text, Does.Contain("filename=\"file%22name.txt\""));
         }
 
         // --- Boundary validation ---

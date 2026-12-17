@@ -10,12 +10,17 @@ namespace TurboHTTP.Files
 {
     /// <summary>
     /// Fluent builder for multipart/form-data request bodies (file uploads).
-    /// <para><b>Non-ASCII filenames:</b> the file name is sent as UTF-8 inside the quoted
-    /// <c>filename="..."</c> parameter (backslash and double quote escaped), as RFC 7578
-    /// sections 4.2 and 5.1.1 and browsers do. No <c>filename*</c> parameter is sent: RFC 7578
-    /// section 4.2 says the RFC 5987/8187 encoding MUST NOT be used in multipart/form-data.
-    /// CR and LF are rejected in every name, and a part content type must be an RFC 9110
-    /// media-type with no control characters.</para>
+    /// <para><b>Names and filenames:</b> both are sent as UTF-8 inside the quoted
+    /// <c>name="..."</c> and <c>filename="..."</c> parameters (RFC 7578 sections 4.2 and 5.1.1).
+    /// A double quote is percent-encoded as <c>%22</c> and a backslash is sent unchanged, as the
+    /// WHATWG multipart/form-data encoding that browsers use does; no other character is escaped.
+    /// No <c>filename*</c> parameter is sent: RFC 7578 section 4.2 says the RFC 5987/8187
+    /// encoding MUST NOT be used in multipart/form-data. Control characters (U+0000 to U+001F,
+    /// CR and LF included, and U+007F) are rejected in every name and filename, and a part
+    /// content type must be an RFC 9110 media-type with no control characters.</para>
+    /// <para><b>Boundary:</b> a boundary containing RFC 2046 bchars outside the RFC 9110 token
+    /// set (<c>( ) , / : = ?</c>) is sent as a quoted-string in the <c>Content-Type</c>
+    /// <c>boundary</c> parameter (RFC 2046 section 5.1.1, RFC 2045 section 5.1).</para>
     /// </summary>
     public class MultipartFormDataBuilder
     {
@@ -40,7 +45,9 @@ namespace TurboHTTP.Files
         /// Create a builder with a specific boundary. Intended for tests and reproducible output;
         /// production code should use the parameterless constructor, whose random boundary cannot
         /// be predicted by whoever supplies the part contents.
-        /// Boundary must be 1-70 characters and contain only RFC 2046 bchars.
+        /// Boundary must be 1-70 characters and contain only RFC 2046 bchars. A boundary with a
+        /// character outside the RFC 9110 token set (<c>( ) , / : = ?</c>) is quoted by
+        /// <see cref="GetContentType"/>.
         /// <para>Because a fixed boundary can be known in advance, <see cref="Build"/>,
         /// <see cref="WriteTo"/>, <see cref="BuildAsOwner"/> and <see cref="ApplyTo"/> throw
         /// <see cref="InvalidOperationException"/> when <c>--</c> followed by this boundary
@@ -73,11 +80,12 @@ namespace TurboHTTP.Files
         /// <summary>
         /// Add a text field.
         /// </summary>
-        /// <exception cref="ArgumentException">Name contains CR or LF characters.</exception>
+        /// <exception cref="ArgumentException">Name contains a control character (U+0000 to U+001F,
+        /// including CR and LF, or U+007F).</exception>
         public MultipartFormDataBuilder AddField(string name, string value)
         {
             if (name == null) throw new ArgumentNullException(nameof(name));
-            ValidateNoCrLf(name, nameof(name));
+            ValidateNoControlChars(name, nameof(name));
             _parts.Add(new TextPart(name, value ?? string.Empty));
             return this;
         }
@@ -90,7 +98,8 @@ namespace TurboHTTP.Files
         /// <param name="data">File content.</param>
         /// <param name="contentType">Part media type, for example <c>image/png</c> or
         /// <c>text/plain; charset=utf-8</c>. <c>null</c> means <c>application/octet-stream</c>.</param>
-        /// <exception cref="ArgumentException">Name or filename contains CR or LF characters, or
+        /// <exception cref="ArgumentException">Name or filename contains a control character
+        /// (U+0000 to U+001F, including CR and LF, or U+007F), or
         /// <paramref name="contentType"/> is not an RFC 9110 media-type (for example it contains CR,
         /// LF or another control character).</exception>
         public MultipartFormDataBuilder AddFile(
@@ -100,8 +109,8 @@ namespace TurboHTTP.Files
             if (name == null) throw new ArgumentNullException(nameof(name));
             if (filename == null) throw new ArgumentNullException(nameof(filename));
             if (data == null) throw new ArgumentNullException(nameof(data));
-            ValidateNoCrLf(name, nameof(name));
-            ValidateNoCrLf(filename, nameof(filename));
+            ValidateNoControlChars(name, nameof(name));
+            ValidateNoControlChars(filename, nameof(filename));
             contentType ??= ContentTypes.OctetStream;
             ValidateMediaType(contentType, nameof(contentType));
             _parts.Add(new FilePart(name, filename, data, contentType));
@@ -118,7 +127,8 @@ namespace TurboHTTP.Files
         /// <param name="filePath">Path of the file to read; its file name is sent as <c>filename</c>.</param>
         /// <param name="contentType">Part media type, for example <c>image/png</c>.
         /// <c>null</c> means <c>application/octet-stream</c>.</param>
-        /// <exception cref="ArgumentException">Name or file name contains CR or LF characters, or
+        /// <exception cref="ArgumentException">Name or file name contains a control character
+        /// (U+0000 to U+001F, including CR and LF, or U+007F), or
         /// <paramref name="contentType"/> is not an RFC 9110 media-type (for example it contains CR,
         /// LF or another control character).</exception>
         public MultipartFormDataBuilder AddFileFromDisk(
@@ -201,12 +211,19 @@ namespace TurboHTTP.Files
 
         /// <summary>
         /// Get the Content-Type header value including boundary parameter.
+        /// <para>The boundary is sent as a token when every character is an RFC 9110 tchar (the
+        /// random default boundary always is) and as a quoted-string otherwise, for example
+        /// <c>multipart/form-data; boundary="a=b:c/d"</c> (RFC 2046 section 5.1.1).</para>
         /// </summary>
         public string GetContentType()
         {
-            // Unquoted boundary maximizes compatibility with older proxies/servers.
-            // Boundary chars are already validated to RFC 2046 bchars.
-            return $"multipart/form-data; boundary={_boundary}";
+            // A token boundary stays unquoted for older proxies and servers. RFC 2046 bchars outside
+            // the token set ( ) , / : = ? are tspecials, so such a boundary must be a quoted-string
+            // (RFC 2046 section 5.1.1, RFC 2045 section 5.1). bchars contain neither '"' nor '\',
+            // so the quoted form needs no quoted-pair.
+            return IsToken(_boundary)
+                ? $"multipart/form-data; boundary={_boundary}"
+                : $"multipart/form-data; boundary=\"{_boundary}\"";
         }
 
         /// <summary>
@@ -240,22 +257,42 @@ namespace TurboHTTP.Files
         }
 
         /// <summary>
-        /// Escape a string for use inside a quoted-string in Content-Disposition.
-        /// Escapes backslash and double-quote per RFC 2616 Section 2.2.
+        /// Encode a name or filename for the inside of a quoted Content-Disposition parameter the
+        /// way the WHATWG multipart/form-data encoding (what browsers send, RFC 7578 section 4.2)
+        /// does: <c>"</c> becomes <c>%22</c> and a backslash is sent unchanged, because many
+        /// server parsers do not unescape a quoted-pair. CR and LF, which WHATWG encodes as
+        /// <c>%0D</c> and <c>%0A</c>, never get here: <see cref="ValidateNoControlChars"/>
+        /// rejects them.
         /// </summary>
-        private static string EscapeQuotedString(string value)
+        private static string EncodeQuotedParameterValue(string value)
         {
-            return value.Replace("\\", "\\\\").Replace("\"", "\\\"");
+            return value.IndexOf('"') < 0 ? value : value.Replace("\"", "%22");
         }
 
         /// <summary>
-        /// Validate that a value does not contain CR or LF (header injection prevention).
+        /// Reject control characters (U+0000 to U+001F, CR and LF included, and U+007F) in a name or
+        /// filename: CR and LF would end the part header line, and NUL or another control character
+        /// can truncate or alter the value in server parsers.
         /// </summary>
-        private static void ValidateNoCrLf(string value, string paramName)
+        private static void ValidateNoControlChars(string value, string paramName)
         {
-            if (value.IndexOf('\r') >= 0 || value.IndexOf('\n') >= 0)
-                throw new ArgumentException(
-                    "Value must not contain CR or LF characters.", paramName);
+            foreach (var c in value)
+            {
+                if (c < ' ' || c == '\u007F')
+                    throw new ArgumentException(
+                        "Value must not contain control characters (U+0000 to U+001F or U+007F).", paramName);
+            }
+        }
+
+        private static bool IsToken(string s)
+        {
+            if (s.Length == 0) return false;
+            foreach (var c in s)
+            {
+                if (!IsTChar(c)) return false;
+            }
+
+            return true;
         }
 
         /// <summary>
@@ -493,7 +530,7 @@ namespace TurboHTTP.Files
             public void WriteTo(Stream stream)
             {
                 var header = Encoding.UTF8.GetBytes(
-                    $"Content-Disposition: form-data; name=\"{EscapeQuotedString(_name)}\"\r\n\r\n");
+                    $"Content-Disposition: form-data; name=\"{EncodeQuotedParameterValue(_name)}\"\r\n\r\n");
                 stream.Write(header, 0, header.Length);
 
                 var value = Encoding.UTF8.GetBytes(_value + "\r\n");
@@ -521,7 +558,7 @@ namespace TurboHTTP.Files
             public void WriteTo(Stream stream)
             {
                 var header = Encoding.UTF8.GetBytes(
-                    $"Content-Disposition: form-data; name=\"{EscapeQuotedString(_name)}\"; filename=\"{EscapeQuotedString(_filename)}\"\r\n" +
+                    $"Content-Disposition: form-data; name=\"{EncodeQuotedParameterValue(_name)}\"; filename=\"{EncodeQuotedParameterValue(_filename)}\"\r\n" +
                     $"Content-Type: {_contentType}\r\n\r\n");
                 stream.Write(header, 0, header.Length);
                 stream.Write(_data, 0, _data.Length);

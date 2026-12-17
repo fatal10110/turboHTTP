@@ -12,7 +12,9 @@ namespace TurboHTTP.Tests.Files
     /// <summary>
     /// A caller-supplied boundary must not occur as a delimiter in a part body (RFC 2046 section
     /// 5.1.1, #1029), and a part Content-Type must be a media-type without control characters
-    /// (RFC 7578 section 4.4, RFC 9110 section 8.3.1, #1030).
+    /// (RFC 7578 section 4.4, RFC 9110 section 8.3.1, #1030). A boundary with tspecials is a
+    /// quoted-string in Content-Type (RFC 2046 section 5.1.1, #1031). Names and filenames carry a
+    /// quote as %22, a backslash unchanged, and no control characters (RFC 7578 section 4.2, #1033).
     /// </summary>
     public class MultipartFormDataBuilderSafetyTests
     {
@@ -235,6 +237,118 @@ namespace TurboHTTP.Tests.Files
             {
                 File.Delete(path);
             }
+        }
+
+        // --- #1031: boundary with tspecials is a quoted-string in Content-Type ---
+
+        [TestCase("a=b:c/d")]
+        [TestCase("(x)")]
+        [TestCase("a,b?c")]
+        public void GetContentType_BoundaryWithTSpecials_IsQuotedString(string boundary)
+        {
+            var builder = new MultipartFormDataBuilder(boundary);
+
+            Assert.AreEqual("multipart/form-data; boundary=\"" + boundary + "\"", builder.GetContentType());
+        }
+
+        [TestCase("myboundary123")]
+        [TestCase("a'b+c_d-e.f")]
+        public void GetContentType_TokenBoundary_StaysUnquoted(string boundary)
+        {
+            var builder = new MultipartFormDataBuilder(boundary);
+
+            Assert.AreEqual("multipart/form-data; boundary=" + boundary, builder.GetContentType());
+        }
+
+        [Test]
+        public void GetContentType_DefaultBoundary_StaysUnquoted()
+        {
+            var builder = new MultipartFormDataBuilder();
+
+            Assert.AreEqual("multipart/form-data; boundary=" + builder.Boundary, builder.GetContentType());
+        }
+
+        [Test]
+        public void ApplyTo_BoundaryWithTSpecials_SetsQuotedContentTypeAndRawDelimiters()
+        {
+            var builder = new MultipartFormDataBuilder("a=b:c/d");
+            builder.AddField("k", "v");
+            using var request = new UHttpRequest(HttpMethod.POST, new Uri("http://localhost/upload"));
+
+            builder.ApplyTo(request);
+
+            Assert.AreEqual("multipart/form-data; boundary=\"a=b:c/d\"", request.Headers.Get("Content-Type"));
+            Assert.IsTrue(request.TryGetBufferedContent(out var body));
+            var text = Encoding.UTF8.GetString(body.ToArray());
+            // The delimiter lines carry the boundary itself, never the quotes.
+            StringAssert.StartsWith("--a=b:c/d\r\n", text);
+            StringAssert.EndsWith("\r\n--a=b:c/d--\r\n", text);
+        }
+
+        // --- #1033: name/filename encoding and control characters ---
+
+        [Test]
+        public void AddFile_FilenameWithQuotesAndBackslash_QuoteIsPercentEncodedBackslashUnchanged()
+        {
+            var builder = new MultipartFormDataBuilder("bnd");
+            builder.AddFile("up\"load\\x", "report \"final\" C:\\dir\\a.txt", new byte[] { 1 });
+
+            var text = Encoding.UTF8.GetString(builder.Build());
+
+            StringAssert.Contains(
+                "Content-Disposition: form-data; name=\"up%22load\\x\"; filename=\"report %22final%22 C:\\dir\\a.txt\"\r\n",
+                text);
+        }
+
+        [Test]
+        public void AddField_NameWithQuote_IsPercentEncoded()
+        {
+            var builder = new MultipartFormDataBuilder("bnd");
+            builder.AddField("a\"b\\c", "v");
+
+            var text = Encoding.UTF8.GetString(builder.Build());
+
+            StringAssert.Contains("Content-Disposition: form-data; name=\"a%22b\\c\"\r\n", text);
+        }
+
+        [TestCase('\u0000')]
+        [TestCase('\u0001')]
+        [TestCase('\t')]
+        [TestCase('\r')]
+        [TestCase('\n')]
+        [TestCase('\u001F')]
+        [TestCase('\u007F')]
+        public void NameOrFilenameWithControlChar_Throws(char control)
+        {
+            var builder = new MultipartFormDataBuilder("bnd");
+            var bad = "a" + control + ".php";
+
+            Assert.AreEqual("name", Assert.Throws<ArgumentException>(() => builder.AddField(bad, "v")).ParamName);
+            Assert.AreEqual("name", Assert.Throws<ArgumentException>(
+                () => builder.AddFile(bad, "f.txt", new byte[] { 1 })).ParamName);
+            Assert.AreEqual("filename", Assert.Throws<ArgumentException>(
+                () => builder.AddFile("f", bad, new byte[] { 1 })).ParamName);
+        }
+
+        [Test]
+        public void AddFile_FilenameWithQuoteBackslashAndNul_IsRejected()
+        {
+            var builder = new MultipartFormDataBuilder("bnd");
+
+            Assert.Throws<ArgumentException>(
+                () => builder.AddFile("f", "re\"port\\a.php\0.png", new byte[] { 1 }));
+            Assert.AreEqual("--bnd--\r\n", Encoding.UTF8.GetString(builder.Build()), "the rejected part is not added");
+        }
+
+        [Test]
+        public void Names_WithSpaceTildeAndNonAscii_AreAccepted()
+        {
+            // The lowest and highest printable ASCII and non-ASCII (C1 range excluded from the check) pass.
+            var builder = new MultipartFormDataBuilder("bnd");
+            builder.AddField(" ~", "v");
+            builder.AddFile("f", "caf\u00E9 \u0080.txt", new byte[] { 1 });
+
+            Assert.DoesNotThrow(() => builder.Build());
         }
 
         private sealed class CountingBufferWriter : IBufferWriter<byte>
