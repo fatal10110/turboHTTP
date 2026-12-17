@@ -215,9 +215,11 @@ namespace TurboHTTP.Tests.WebSocket
 
                 var enumerator1 = client.ReceiveAllAsync(CancellationToken.None).GetAsyncEnumerator();
 
+                // Exclusivity is taken when an enumeration starts, not when the sequence is created (#1111).
+                var second = client.ReceiveAllAsync(CancellationToken.None);
                 Assert.Throws<InvalidOperationException>(() =>
                 {
-                    _ = client.ReceiveAllAsync(CancellationToken.None);
+                    _ = second.GetAsyncEnumerator();
                 });
 
                 AssertAsync.ThrowsAsync<InvalidOperationException>(async () =>

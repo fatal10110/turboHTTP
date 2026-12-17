@@ -68,7 +68,7 @@ namespace TurboHTTP.WebSocket
                 if (IsCompressionRsvBitSet(rsvBits))
                     _metrics?.RecordCompression(payload.Length, transformedPayload.Length);
 
-                TryPublishMetricsUpdate();
+                // The MetricsUpdated raise follows in SendMessageAsync, after the message lock is released (#1118).
             }
             finally
             {

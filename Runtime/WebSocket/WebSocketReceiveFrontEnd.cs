@@ -138,24 +138,29 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <summary>
-        /// The <c>ReceiveAllAsync</c> sequence. Its exclusivity flag is taken here and released when the enumerator
-        /// is disposed. The owner validates its state first.
+        /// The <c>ReceiveAllAsync</c> sequence. Its exclusivity flag is taken when an enumeration starts
+        /// (<c>GetAsyncEnumerator</c>) and released when that enumerator is disposed, so a sequence that is never
+        /// enumerated does not block <c>ReceiveAsync</c> (#1111). The owner validates its state first.
         /// </summary>
         public IAsyncEnumerable<WebSocketMessage> ReceiveAll(CancellationToken ct)
         {
+            return new WebSocketAsyncEnumerable(
+                token => ReceiveCoreAsync(token, fromAsyncEnumerable: true),
+                AcquireReceiveAll,
+                () => Interlocked.Exchange(ref _receiveAllInProgress, 0),
+                ct);
+        }
+
+        private void AcquireReceiveAll()
+        {
             if (Interlocked.CompareExchange(ref _receiveAllInProgress, 1, 0) != 0)
-                throw new InvalidOperationException("Concurrent ReceiveAllAsync calls are not supported.");
+                throw new InvalidOperationException("Concurrent ReceiveAllAsync enumerations are not supported.");
 
             if (Volatile.Read(ref _receiveInProgress) != 0)
             {
                 Interlocked.Exchange(ref _receiveAllInProgress, 0);
                 throw new InvalidOperationException("ReceiveAllAsync cannot start while ReceiveAsync is in progress.");
             }
-
-            return new WebSocketAsyncEnumerable(
-                token => ReceiveCoreAsync(token, fromAsyncEnumerable: true),
-                () => Interlocked.Exchange(ref _receiveAllInProgress, 0),
-                ct);
         }
 
         private async ValueTask<WebSocketMessage> ReceiveCoreAsync(CancellationToken ct, bool fromAsyncEnumerable)
