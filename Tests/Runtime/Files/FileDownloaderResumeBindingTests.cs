@@ -145,8 +145,21 @@ namespace TurboHTTP.Tests.Files
         [Test]
         public void ValidatorSidecarNameOverFileNameLimit_DownloadCompletes()
         {
+            AssertLongSidecarNameDownloadCompletes(useBasePath: false);
+        }
+
+        [Test]
+        public void ValidatorSidecarNameOverFileNameLimit_WithBasePath_DownloadCompletes()
+        {
+            // The BasePath link check probes the sidecar path before any request; an
+            // unaddressable sidecar must not abort the download there either.
+            AssertLongSidecarNameDownloadCompletes(useBasePath: true);
+        }
+
+        private void AssertLongSidecarNameDownloadCompletes(bool useBasePath)
+        {
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-                Assert.Ignore("Uses the 255-byte file name limit of Linux, macOS, iOS and Android volumes.");
+                TestRequirements.IgnoreEnvironment("Uses the 255-byte file name limit of Linux, macOS, iOS and Android volumes.");
 
             AssertAsync.Run(async () =>
             {
@@ -156,8 +169,11 @@ namespace TurboHTTP.Tests.Files
                 var headers = new HttpHeaders();
                 headers.Set("ETag", "\"v1\"");
                 var transport = new MockTransport(HttpStatusCode.OK, headers, new byte[] { 7, 8 });
+                var downloader = CreateDownloader(transport);
+                if (useBasePath)
+                    downloader.BasePath = _tempDir;
 
-                await CreateDownloader(transport).DownloadFileAsync(Url, dest);
+                await downloader.DownloadFileAsync(Url, dest);
 
                 Assert.AreEqual(new byte[] { 7, 8 }, File.ReadAllBytes(dest));
                 Assert.IsFalse(File.Exists(dest + ".part"));
@@ -378,7 +394,7 @@ namespace TurboHTTP.Tests.Files
         private static void CreateSymlinkOrIgnore(string target, string link)
         {
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-                Assert.Ignore("Creating a symbolic link needs Developer Mode or elevation on Windows.");
+                TestRequirements.IgnoreEnvironment("Creating a symbolic link needs Developer Mode or elevation on Windows.");
 
             Process process;
             try
@@ -392,7 +408,7 @@ namespace TurboHTTP.Tests.Files
             }
             catch (Exception ex)
             {
-                Assert.Ignore("ln is not available: " + ex.Message);
+                TestRequirements.IgnoreEnvironment("ln is not available: " + ex.Message);
                 return;
             }
 

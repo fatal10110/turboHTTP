@@ -911,6 +911,12 @@ namespace TurboHTTP.Files
             {
                 return false;
             }
+            catch (PathTooLongException)
+            {
+                // An unaddressable path cannot exist, so it is not a link; the write paths
+                // handle the long name (the validator sidecar write is best-effort, #1021).
+                return false;
+            }
         }
 
         private static ArgumentException EscapesBasePath(string canonicalBase, string destinationPath)
