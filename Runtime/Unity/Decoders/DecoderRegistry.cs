@@ -73,8 +73,9 @@ namespace TurboHTTP.Unity.Decoders
         private static bool _bootstrapped;
         private static bool _registrationSealed;
 
+        /// <summary>Clears registrations and the bootstrap/seal flags. Internal for tests.</summary>
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
-        private static void ResetStaticState()
+        internal static void ResetStaticState()
         {
             lock (Gate)
             {
@@ -92,13 +93,31 @@ namespace TurboHTTP.Unity.Decoders
         /// <remarks>
         /// Call this early at app startup if you need to register custom decoders.
         /// Once initialized, registration is sealed for deterministic runtime behavior.
+        /// The registry also bootstraps itself (without a callback) on the first decoder
+        /// resolution or warmup, so a callback has to run before any managed decode.
+        /// After bootstrap, a call without <paramref name="configure"/> is a no-op, and a call
+        /// with one throws <see cref="InvalidOperationException"/> instead of silently dropping
+        /// its registrations (#959).
         /// </remarks>
+        /// <param name="configure">Optional callback that adds custom decoders to the defaults.</param>
+        /// <exception cref="InvalidOperationException">
+        /// <paramref name="configure"/> is not <c>null</c> and the registry is already bootstrapped.
+        /// </exception>
         public static void Initialize(Action<DecoderRegistryBuilder> configure = null)
         {
             lock (Gate)
             {
                 if (_bootstrapped)
+                {
+                    if (configure != null)
+                    {
+                        throw new InvalidOperationException(
+                            "DecoderRegistry is already initialized; the configure callback was not applied. " +
+                            "Call DecoderRegistry.Initialize(builder => ...) once at startup, before any managed decode.");
+                    }
+
                     return;
+                }
 
                 var builder = new DecoderRegistryBuilder();
                 AddDefaultDecoders_NoLock(builder);
