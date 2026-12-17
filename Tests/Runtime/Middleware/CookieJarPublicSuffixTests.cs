@@ -2,7 +2,9 @@ using System;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Middleware;
+#if !TURBOHTTP_NO_PUBLIC_SUFFIX_LIST
 using TurboHTTP.PublicSuffix;
+#endif
 
 namespace TurboHTTP.Tests.Middleware
 {
@@ -11,12 +13,15 @@ namespace TurboHTTP.Tests.Middleware
     /// section 5.3 step 5), falls back to its built-in list without it, and a caller's predicate
     /// replaces both. #765: hosts and <c>Domain</c> attributes are compared as A-labels (5.1.2).
     /// #768: the clock a store uses is the clock its limit pass uses.
+    /// The cases that need the bundled list compile only when TurboHTTP.PublicSuffix does (it is
+    /// excluded by the <c>TURBOHTTP_NO_PUBLIC_SUFFIX_LIST</c> opt-out); the rest run in both modes.
     /// </summary>
     [TestFixture]
     public class CookieJarPublicSuffixTests
     {
         private static readonly DateTime T0 = new DateTime(2020, 6, 1, 12, 0, 0, DateTimeKind.Utc);
 
+#if !TURBOHTTP_NO_PUBLIC_SUFFIX_LIST
         [SetUp]
         public void RegisterTheBundledList()
         {
@@ -62,6 +67,7 @@ namespace TurboHTTP.Tests.Middleware
             Assert.AreEqual(1, jar.Count);
             Assert.AreEqual("sid=1", Header(jar, sibling));
         }
+#endif
 
         [Test]
         public void Predicate_ReplacesTheBundledList()
@@ -92,6 +98,7 @@ namespace TurboHTTP.Tests.Middleware
             Assert.AreEqual("sid=3", Header(jar, "https://other.s3.amazonaws.com/"));
         }
 
+#if !TURBOHTTP_NO_PUBLIC_SUFFIX_LIST
         [Test]
         public void BundledData_DecodesToEveryRule()
         {
@@ -117,6 +124,7 @@ namespace TurboHTTP.Tests.Middleware
             Assert.AreEqual(5, list.RuleCount);
             Assert.AreEqual(expected, list.IsPublicSuffix(domain), domain);
         }
+#endif
 
         // ---- #765: A-labels ----
 
@@ -154,6 +162,7 @@ namespace TurboHTTP.Tests.Middleware
             Assert.AreEqual(1, jar.GetDomainCount("xn--bcher-kva.example"));
         }
 
+#if !TURBOHTTP_NO_PUBLIC_SUFFIX_LIST
         [Test]
         public void UnicodeDomainAttributeNamingAListedSuffix_IsRejected()
         {
@@ -162,6 +171,7 @@ namespace TurboHTTP.Tests.Middleware
 
             Assert.AreEqual(0, jar.Count);
         }
+#endif
 
         // ---- #768: one clock per store ----
 
