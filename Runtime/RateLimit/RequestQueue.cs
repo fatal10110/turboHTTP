@@ -29,9 +29,20 @@ namespace TurboHTTP.RateLimit
         private readonly ConcurrentQueue<T>[] _queues;
         private readonly SemaphoreSlim _itemAvailable;
         private readonly CancellationTokenSource _shutdownCts;
+
+        // Serializes the shutdown check with the enqueue (#511): Enqueue's check, push and _count
+        // increment, Shutdown's flag write, and every _count decrement with its drained check run under
+        // it. Once _shutdown is set under the gate no item can be added, so "shut down and _count == 0"
+        // observed under the gate is final and _shutdownCts is only cancelled with nothing left behind.
+        private readonly object _gate = new object();
         private int _count;
         private int _disposed;
         private int _shutdown;
+        private int _forceShutdown;
+
+        // Test hook (#511): runs in Enqueue between the unlocked fast-path shutdown check and the
+        // authoritative check under _gate, i.e. in the window where Shutdown used to strand an item.
+        internal Action AfterEnqueueShutdownCheckForTest;
 
         /// <summary>
         /// Approximate number of items currently in the queue across all priority levels.
@@ -71,8 +82,20 @@ namespace TurboHTTP.RateLimit
             if (Volatile.Read(ref _shutdown) != 0)
                 throw new InvalidOperationException("Cannot enqueue items after shutdown.");
 
-            _queues[(int)priority].Enqueue(item);
-            Interlocked.Increment(ref _count);
+            AfterEnqueueShutdownCheckForTest?.Invoke();
+
+            lock (_gate)
+            {
+                // Authoritative check: Shutdown may have run since the fast-path check above.
+                if (Volatile.Read(ref _shutdown) != 0)
+                    throw new InvalidOperationException("Cannot enqueue items after shutdown.");
+
+                _queues[(int)priority].Enqueue(item);
+                Interlocked.Increment(ref _count);
+            }
+
+            // Outside the gate: the item is counted, so a graceful shutdown cannot cancel the waiters
+            // before this signal is consumed.
             _itemAvailable.Release();
         }
 
@@ -89,23 +112,41 @@ namespace TurboHTTP.RateLimit
 
             while (true)
             {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                // Items still queued are handed out before the shutdown token is honoured (#511); only
+                // ForceShutdown and Dispose end the wait with items left.
+                if (Volatile.Read(ref _forceShutdown) != 0)
+                    throw new OperationCanceledException("Queue has been shut down.");
+
+                if (TryDequeueCore(out T item))
+                    return item;
+
                 if (Volatile.Read(ref _shutdown) != 0 && Volatile.Read(ref _count) == 0)
                     throw new OperationCanceledException("Queue has been shut down.");
 
                 using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
                     cancellationToken, _shutdownCts.Token);
-                await _itemAvailable.WaitAsync(linkedCts.Token).ConfigureAwait(false);
-
-                // Drain in priority order
-                for (int i = 0; i < _queues.Length; i++)
+                try
                 {
-                    if (_queues[i].TryDequeue(out T item))
-                    {
-                        Interlocked.Decrement(ref _count);
-                        CancelShutdownWaitersIfDrained();
-                        return item;
-                    }
+                    await _itemAvailable.WaitAsync(linkedCts.Token).ConfigureAwait(false);
                 }
+                catch (OperationCanceledException)
+                {
+                    // One clause (#320). A graceful shutdown cancels only once drained; still take an
+                    // item that is signalled, so the shutdown token never strands one.
+                    if (cancellationToken.IsCancellationRequested ||
+                        Volatile.Read(ref _forceShutdown) != 0 ||
+                        !TryDequeueCore(out item))
+                    {
+                        throw;
+                    }
+
+                    return item;
+                }
+
+                if (TryTakeSignalledItem(out item))
+                    return item;
 
                 // Extremely rare contention path: a signal was consumed but no item
                 // was observed. Retry instead of faulting the consumer.
@@ -120,20 +161,19 @@ namespace TurboHTTP.RateLimit
         public bool TryDequeue(out T item)
         {
             ThrowIfDisposed();
+            return TryDequeueCore(out item);
+        }
+
+        // Takes an item only when a signal is available without waiting.
+        private bool TryDequeueCore(out T item)
+        {
             item = default;
 
             if (!_itemAvailable.Wait(0))
                 return false;
 
-            for (int i = 0; i < _queues.Length; i++)
-            {
-                if (_queues[i].TryDequeue(out item))
-                {
-                    Interlocked.Decrement(ref _count);
-                    CancelShutdownWaitersIfDrained();
-                    return true;
-                }
-            }
+            if (TryTakeSignalledItem(out item))
+                return true;
 
             // Rare contention path: a permit was consumed but no item was observed.
             // Restore the semaphore signal to avoid permanently drifting counts.
@@ -149,6 +189,30 @@ namespace TurboHTTP.RateLimit
             return false;
         }
 
+        // Called after consuming one _itemAvailable signal.
+        private bool TryTakeSignalledItem(out T item)
+        {
+            for (int i = 0; i < _queues.Length; i++)
+            {
+                if (_queues[i].TryDequeue(out item))
+                {
+                    bool drained;
+                    lock (_gate)
+                    {
+                        Interlocked.Decrement(ref _count);
+                        drained = Volatile.Read(ref _shutdown) != 0 && Volatile.Read(ref _count) == 0;
+                    }
+
+                    if (drained)
+                        CancelShutdownWaiters();
+                    return true;
+                }
+            }
+
+            item = default;
+            return false;
+        }
+
         /// <summary>
         /// Initiate graceful shutdown. No new items can be enqueued.
         /// Pending <see cref="DequeueAsync"/> calls will throw <see cref="OperationCanceledException"/>
@@ -156,8 +220,15 @@ namespace TurboHTTP.RateLimit
         /// </summary>
         public void Shutdown()
         {
-            Interlocked.Exchange(ref _shutdown, 1);
-            CancelShutdownWaitersIfDrained();
+            bool drained;
+            lock (_gate)
+            {
+                Interlocked.Exchange(ref _shutdown, 1);
+                drained = Volatile.Read(ref _count) == 0;
+            }
+
+            if (drained)
+                CancelShutdownWaiters();
         }
 
         /// <summary>
@@ -167,15 +238,13 @@ namespace TurboHTTP.RateLimit
         /// </summary>
         public void ForceShutdown()
         {
-            Interlocked.Exchange(ref _shutdown, 1);
-            try
+            lock (_gate)
             {
-                _shutdownCts.Cancel();
+                Interlocked.Exchange(ref _forceShutdown, 1);
+                Interlocked.Exchange(ref _shutdown, 1);
             }
-            catch (ObjectDisposedException)
-            {
-                // Ignore races with disposal.
-            }
+
+            CancelShutdownWaiters();
         }
 
         /// <summary>
@@ -186,7 +255,12 @@ namespace TurboHTTP.RateLimit
             if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0)
                 return;
 
-            Interlocked.Exchange(ref _shutdown, 1);
+            lock (_gate)
+            {
+                Interlocked.Exchange(ref _forceShutdown, 1);
+                Interlocked.Exchange(ref _shutdown, 1);
+            }
+
             try
             {
                 _shutdownCts.Cancel();
@@ -199,11 +273,9 @@ namespace TurboHTTP.RateLimit
             _shutdownCts.Dispose();
         }
 
-        private void CancelShutdownWaitersIfDrained()
+        // Cancelled outside _gate: cancellation callbacks never run under the lock.
+        private void CancelShutdownWaiters()
         {
-            if (Volatile.Read(ref _shutdown) == 0 || Volatile.Read(ref _count) != 0)
-                return;
-
             try
             {
                 _shutdownCts.Cancel();

@@ -13,6 +13,13 @@ namespace TurboHTTP.RateLimit
     /// the headers arrive, so reading a streamed body is not counted against these limits. The
     /// connection pool (<c>ConnectionPoolOptions.MaxConnectionsPerHost</c>) still bounds the
     /// sockets a streamed body keeps busy.</para>
+    /// <para><b>Permit wait:</b> the request <see cref="UHttpRequest.Timeout"/> starts in the transport,
+    /// after the permit, so by default it does not cover the time a request waits for a permit, and that
+    /// wait is unbounded. With a limiter built with a <see cref="ConcurrencyLimiter.MaxWait"/>, a request
+    /// waits at most that long and at most its own <see cref="UHttpRequest.Timeout"/>, then fails with a
+    /// <see cref="UHttpException"/> of type <see cref="UHttpErrorType.Timeout"/>; with a
+    /// <see cref="ConcurrencyLimiter.MaxQueueLength"/>, a request that would wait while the queue is full
+    /// fails at once with <see cref="UHttpErrorType.LimitExceeded"/> (#506).</para>
     /// </summary>
     public sealed class ConcurrencyInterceptor : IHttpInterceptor, IDisposable, IInterceptorRole
     {
@@ -63,7 +70,9 @@ namespace TurboHTTP.RateLimit
                 var host = ExtractHost(request.Uri);
                 context.RecordEvent("ConcurrencyAcquire");
 
-                await _limiter.AcquireAsync(host, cancellationToken).ConfigureAwait(false);
+                // The lease returns exactly the permit this request took, once (#509).
+                var lease = await _limiter.AcquireLeaseAsync(host, request.Timeout, cancellationToken)
+                    .ConfigureAwait(false);
                 try
                 {
                     context.RecordEvent("ConcurrencyAcquired");
@@ -71,7 +80,7 @@ namespace TurboHTTP.RateLimit
                 }
                 finally
                 {
-                    _limiter.Release(host);
+                    lease.Dispose();
                     context.RecordEvent("ConcurrencyReleased");
                 }
             };
