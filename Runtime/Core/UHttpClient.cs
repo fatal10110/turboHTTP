@@ -1104,17 +1104,9 @@ namespace TurboHTTP.Core
             if (interceptors == null)
                 return;
 
-            bool isPlaying;
-            try
-            {
-                isPlaying = ReadApplicationIsPlaying();
-            }
-            catch
-            {
-                return;
-            }
-
-            if (!isPlaying)
+            // A plain volatile read, valid on any thread (#566): a client built in Task.Run or after
+            // ConfigureAwait(false) is monitored like one built on the main thread.
+            if (!EditorPlayModeActive)
                 return;
 
             // Observability registers the monitor through EditorMonitorHook (no reflection, #186);
@@ -1122,11 +1114,35 @@ namespace TurboHTTP.Core
             EditorMonitorHook.TryAppend(interceptors);
         }
 
-        // Its own non-inlined method: outside a Unity runtime (the Tools~ harnesses on plain .NET link the
-        // editor build) binding the engine call fails when this method is compiled, which the caller's
-        // catch only sees when the call sits in a separate method.
-        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-        private static bool ReadApplicationIsPlaying() => UnityEngine.Application.isPlaying;
+        // Editor Play Mode state for the monitor auto-wiring (#566). Application.isPlaying is a main-thread
+        // engine API and a client may be built on any thread, so the state is captured on the main thread:
+        // set when Play Mode is entered (SubsystemRegistration runs on the main thread, only on entering Play
+        // Mode), cleared when it is exited (Application.quitting; a domain reload also resets it).
+        private static int _editorPlayMode;
+
+        /// <summary>
+        /// Whether the Editor is in Play Mode, as captured on the main thread. Read from any thread; set by
+        /// the Play Mode hooks below (and by tests).
+        /// </summary>
+        internal static bool EditorPlayModeActive
+        {
+            get => Volatile.Read(ref _editorPlayMode) != 0;
+            set => Volatile.Write(ref _editorPlayMode, value ? 1 : 0);
+        }
+
+        [UnityEngine.RuntimeInitializeOnLoadMethod(UnityEngine.RuntimeInitializeLoadType.SubsystemRegistration)]
+        private static void OnEditorPlayModeEntered()
+        {
+            EditorPlayModeActive = true;
+            UnityEngine.Application.quitting -= OnEditorPlayModeExited;
+            UnityEngine.Application.quitting += OnEditorPlayModeExited;
+        }
+
+        private static void OnEditorPlayModeExited()
+        {
+            UnityEngine.Application.quitting -= OnEditorPlayModeExited;
+            EditorPlayModeActive = false;
+        }
 #endif
     }
 }

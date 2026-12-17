@@ -11,9 +11,11 @@ namespace TurboHTTP.Observability
     /// </summary>
     /// <remarks>
     /// Runs automatically on entering Play Mode (<c>RuntimeInitializeOnLoadMethod</c>). Without this
-    /// module the client appends no monitor. The interceptor is appended only while
-    /// <see cref="MonitorInterceptor.CaptureEnabled"/> is set and the client has none configured;
-    /// per request it captures only while <see cref="MonitorInterceptor.IsCapturing"/>.
+    /// module the client appends no monitor. The interceptor is appended to every client built in Play Mode
+    /// that has none configured, whatever <see cref="MonitorInterceptor.CaptureEnabled"/> is at
+    /// construction, so enabling the monitor during play applies to existing clients (#1061). Per request it
+    /// captures only while <see cref="MonitorInterceptor.IsCapturing"/>; otherwise it adds no work beyond
+    /// that check.
     /// </remarks>
     public static class ObservabilityModuleRegistration
     {
@@ -29,9 +31,8 @@ namespace TurboHTTP.Observability
 
         internal static IHttpInterceptor CreateMonitorInterceptor(IReadOnlyList<IHttpInterceptor> configured)
         {
-            if (!MonitorInterceptor.CaptureEnabled)
-                return null;
-
+            // No CaptureEnabled check here (#1061): it is read per request (MonitorInterceptor.IsCapturing),
+            // so a client built while the monitor is off is captured once it is turned on.
             if (configured != null)
             {
                 for (int i = 0; i < configured.Count; i++)
