@@ -18,6 +18,7 @@ namespace TurboHTTP.Retry
 
         private readonly Action<string> _log;
         private readonly RetryPolicy _policy;
+        private readonly Func<DateTimeOffset> _utcNow;
 
         /// <summary>
         /// Creates a retry interceptor.
@@ -25,9 +26,17 @@ namespace TurboHTTP.Retry
         /// <param name="policy">The retry policy; null uses <see cref="RetryPolicy.Default"/>. The policy is copied.</param>
         /// <param name="log">Receives one-line retry diagnostics (attempt number, delay); null disables logging.</param>
         public RetryInterceptor(RetryPolicy policy = null, Action<string> log = null)
+            : this(policy, log, null)
+        {
+        }
+
+        // utcNow is the local clock for an HTTP-date Retry-After on a response without a valid Date
+        // header (#516); null uses DateTimeOffset.UtcNow. Tests inject a skewed clock.
+        internal RetryInterceptor(RetryPolicy policy, Action<string> log, Func<DateTimeOffset> utcNow)
         {
             _policy = policy != null ? new RetryPolicy(policy) : RetryPolicy.Default;
             _log = log ?? (_ => { });
+            _utcNow = utcNow;
         }
 
         /// <summary>
@@ -55,7 +64,8 @@ namespace TurboHTTP.Retry
                     handler,
                     cancellationToken,
                     ResponseDiscardTimeout,
-                    _policy);
+                    _policy,
+                    _utcNow);
                 var terminalObserver = new RetryTerminalObserverHandler(handler, _policy);
 
                 while (true)
