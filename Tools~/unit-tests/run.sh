@@ -42,7 +42,15 @@ fi
 csproj="Tools~/unit-tests/TurboHTTP.UnitTests.csproj"
 results="$PWD/.build/unit/results"
 rm -rf "$results"
-dotnet build "$csproj" -c Release -nologo -v m -clp:NoSummary
+# The harness finds UnityEngine.dll where the shadow build does (#1425): UNITY_DLLS, else the Managed folder next to
+# UNITY_PATH (shadow_build.unity_dlls). Without either, the csproj default (.tools/unity-managed/<version>/) applies.
+unity_managed=()
+if [ -n "${UNITY_DLLS:-}${UNITY_PATH:-}" ]; then
+  dlls="$(python3 -c 'import sys; sys.path.insert(0, "Tools~/ci"); import shadow_build; print(shadow_build.unity_dlls())')"
+  unity_managed=("-p:UnityManaged=${dlls%/}/")
+fi
+# ${a[@]+...}: an empty array under set -u is an error in bash 3.2 (macOS).
+dotnet build "$csproj" -c Release -nologo -v m -clp:NoSummary ${unity_managed[@]+"${unity_managed[@]}"}
 # --blame-hang-timeout turns a hung test into a failure with a dump instead of a job timeout.
 dotnet test "$csproj" -c Release --no-build -nologo --filter "$filter" \
   --blame-hang-timeout 5m --logger "trx;LogFileName=unit.trx" --logger "console;verbosity=minimal" \

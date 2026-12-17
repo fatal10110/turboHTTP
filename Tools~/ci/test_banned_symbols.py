@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Regression test for the sync-over-async ban (#181).
+"""Regression test for the banned-API list (Tools~/ci/BannedSymbols.txt): sync-over-async (#181) and the
+IL2CPP/AOT-unsafe reflection and UnityWebRequest bans (#876).
 
 Compiles one scratch file under the shadow-build settings (Shadow.props, which wires the banned-API
-analyzer to BannedSymbols.txt) and checks that every way of blocking on a Task or ValueTask raises
-RS0030, that awaiting does not, and that shadow_build.py would report each hit as a new warning (it is
-not in analyzer-baseline.txt), which fails check.sh. Before ValueTaskAwaiter(`1).GetResult were
-banned, the two ValueTask lines compiled without a warning and this test failed.
+analyzer to BannedSymbols.txt) and checks that every banned call raises RS0030, that the allowed lines
+(awaiting, object.GetType, Array.CreateInstance, new T()) do not, and that shadow_build.py would report each
+hit as a new warning (it is not in analyzer-baseline.txt), which fails check.sh. RS0030 matches exact
+documentation ids, so each overload has its own line: before #876 only Activator.CreateInstance(Type) was
+banned and the other Activator, Type.GetType, Assembly.Load*/GetType/GetTypes, AppDomain.Load and
+UnityWebRequest lines compiled without a warning.
 
-Needs the .NET SDK (dotnet on PATH); no Unity DLLs. Builds in .build/banned-symbols-selftest.
+Needs the .NET SDK (dotnet on PATH); no Unity DLLs (a stub stands in for UnityWebRequest). Builds in
+.build/banned-symbols-selftest.
 """
 import collections
 import os
@@ -23,7 +27,11 @@ import shadow_build  # noqa: E402
 WORK = os.path.join(shadow_build.ROOT, ".build", "banned-symbols-selftest")
 
 # Each statement line ends with "// banned" (must raise RS0030) or "// allowed" (must not).
-SCRATCH = """using System.Threading.Tasks;
+SCRATCH = """using System;
+using System.Configuration.Assemblies;
+using System.Globalization;
+using System.Reflection;
+using System.Threading.Tasks;
 
 namespace TurboHTTP.BannedSymbolsSelfTest
 {
@@ -41,6 +49,79 @@ namespace TurboHTTP.BannedSymbolsSelfTest
             await new ValueTask().ConfigureAwait(false); // allowed
             return await new ValueTask<int>(1).ConfigureAwait(false); // allowed
         }
+
+        // IL2CPP/AOT-unsafe reflection (#876): every overload, since RS0030 matches exact documentation ids.
+        internal static void Activators(Type t, Binder b, CultureInfo c, object[] a)
+        {
+            Activator.CreateInstance(t); // banned
+            Activator.CreateInstance(t, true); // banned
+            Activator.CreateInstance(t, a); // banned
+            Activator.CreateInstance(t, a, a); // banned
+            Activator.CreateInstance(t, BindingFlags.Public, b, a, c); // banned
+            Activator.CreateInstance(t, BindingFlags.Public, b, a, c, a); // banned
+            Activator.CreateInstance<Scratch2>(); // banned
+            Array.CreateInstance(t, 1); // allowed
+        }
+
+        // A new() constraint lowers to Activator.CreateInstance<T> in IL, but RS0030 sees a type-parameter object
+        // creation, not the call, so the generic ban covers explicit calls only.
+        internal static T Constrained<T>() where T : new() => new T(); // allowed
+
+        internal static void TypeLookups(Func<AssemblyName, Assembly> r, Func<Assembly, string, bool, Type> f, object o)
+        {
+            Type.GetType("A"); // banned
+            Type.GetType("A", true); // banned
+            Type.GetType("A", true, true); // banned
+            Type.GetType("A", r, f); // banned
+            Type.GetType("A", r, f, true); // banned
+            Type.GetType("A", r, f, true, true); // banned
+            o.GetType(); // allowed
+            typeof(Scratch).Assembly.GetName(); // allowed
+        }
+
+        internal static void Assemblies(Assembly asm, AssemblyName n, byte[] raw)
+        {
+            Assembly.Load("A"); // banned
+            Assembly.Load(n); // banned
+            Assembly.Load(raw); // banned
+            Assembly.Load(raw, raw); // banned
+            Assembly.LoadFrom("a.dll"); // banned
+            Assembly.LoadFrom("a.dll", raw, AssemblyHashAlgorithm.SHA1); // banned
+            Assembly.LoadFile("a.dll"); // banned
+#pragma warning disable CS0618 // obsolete; banned all the same
+            Assembly.LoadWithPartialName("A"); // banned
+            Assembly.ReflectionOnlyLoad("A"); // banned
+            Assembly.ReflectionOnlyLoad(raw); // banned
+            Assembly.ReflectionOnlyLoadFrom("a.dll"); // banned
+#pragma warning restore CS0618
+            Assembly.UnsafeLoadFrom("a.dll"); // banned
+            asm.LoadModule("m", raw); // banned
+            asm.LoadModule("m", raw, raw); // banned
+            AppDomain.CurrentDomain.Load("A"); // banned
+            AppDomain.CurrentDomain.Load(n); // banned
+            AppDomain.CurrentDomain.Load(raw); // banned
+            AppDomain.CurrentDomain.Load(raw, raw); // banned
+            asm.GetType("A"); // banned
+            asm.GetType("A", true); // banned
+            asm.GetType("A", true, true); // banned
+            asm.GetTypes(); // banned
+            asm.GetExportedTypes(); // banned
+        }
+
+        // The UnityWebRequest ban (CLAUDE.md section 3) matches by documentation id, so a stub with the real full
+        // name stands in for UnityEngine.UnityWebRequestModule.dll (the shadow build flags AudioClipHandler with it).
+        internal static void Unity() => new UnityEngine.Networking.UnityWebRequest(); // banned
+    }
+
+    internal sealed class Scratch2
+    {
+    }
+}
+
+namespace UnityEngine.Networking
+{
+    public class UnityWebRequest
+    {
     }
 }
 """
@@ -103,6 +184,8 @@ class SyncOverAsyncBanTests(unittest.TestCase):
             base = collections.Counter(l.rstrip("\n") for l in f if l.strip() and not l.startswith("#"))
         new = found - base
         self.assertEqual(sum(new.values()), len(marked_lines("banned")))
+        lines = SCRATCH.splitlines()
+        self.assertEqual({k.split("|", 2)[2] for k in new}, {lines[i - 1].strip() for i in marked_lines("banned")})
 
 
 if __name__ == "__main__":

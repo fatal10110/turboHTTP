@@ -8,7 +8,45 @@ M:System.Linq.Expressions.LambdaExpression.Compile;Expression compilation is int
 M:System.Linq.Expressions.Expression`1.Compile;Expression compilation is interpreted/unsupported under IL2CPP; use delegates
 M:System.Reflection.MethodInfo.MakeGenericMethod(System.Type[]);AOT may lack the instantiation; register a closed delegate instead
 M:System.Type.MakeGenericType(System.Type[]);AOT may lack the instantiation
+# RS0030 matches exact documentation ids, so every overload is listed (#876; ids from the netstandard2.1 reference
+# assemblies the shadow build compiles against). RS0030 does not flag new T() (a new() constraint):
+# the analyzer sees a type-parameter object creation, not the call.
 M:System.Activator.CreateInstance(System.Type);Stripped/AOT-unsafe; use factories or [Preserve]
+M:System.Activator.CreateInstance(System.Type,System.Boolean);Stripped/AOT-unsafe; use factories or [Preserve]
+M:System.Activator.CreateInstance(System.Type,System.Object[]);Stripped/AOT-unsafe; use factories or [Preserve]
+M:System.Activator.CreateInstance(System.Type,System.Object[],System.Object[]);Stripped/AOT-unsafe; use factories or [Preserve]
+M:System.Activator.CreateInstance(System.Type,System.Reflection.BindingFlags,System.Reflection.Binder,System.Object[],System.Globalization.CultureInfo);Stripped/AOT-unsafe; use factories or [Preserve]
+M:System.Activator.CreateInstance(System.Type,System.Reflection.BindingFlags,System.Reflection.Binder,System.Object[],System.Globalization.CultureInfo,System.Object[]);Stripped/AOT-unsafe; use factories or [Preserve]
+M:System.Activator.CreateInstance``1;Stripped/AOT-unsafe; use factories or [Preserve]
+M:System.Type.GetType(System.String);By-name type lookup: High stripping removes the type, AOT may lack its code (#186); use typeof or a registry
+M:System.Type.GetType(System.String,System.Boolean);By-name type lookup: High stripping removes the type, AOT may lack its code (#186); use typeof or a registry
+M:System.Type.GetType(System.String,System.Boolean,System.Boolean);By-name type lookup: High stripping removes the type, AOT may lack its code (#186); use typeof or a registry
+M:System.Type.GetType(System.String,System.Func{System.Reflection.AssemblyName,System.Reflection.Assembly},System.Func{System.Reflection.Assembly,System.String,System.Boolean,System.Type});By-name type lookup: High stripping removes the type, AOT may lack its code (#186); use typeof or a registry
+M:System.Type.GetType(System.String,System.Func{System.Reflection.AssemblyName,System.Reflection.Assembly},System.Func{System.Reflection.Assembly,System.String,System.Boolean,System.Type},System.Boolean);By-name type lookup: High stripping removes the type, AOT may lack its code (#186); use typeof or a registry
+M:System.Type.GetType(System.String,System.Func{System.Reflection.AssemblyName,System.Reflection.Assembly},System.Func{System.Reflection.Assembly,System.String,System.Boolean,System.Type},System.Boolean,System.Boolean);By-name type lookup: High stripping removes the type, AOT may lack its code (#186); use typeof or a registry
+M:System.Reflection.Assembly.Load(System.String);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.Reflection.Assembly.Load(System.Reflection.AssemblyName);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.Reflection.Assembly.Load(System.Byte[]);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.Reflection.Assembly.Load(System.Byte[],System.Byte[]);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.Reflection.Assembly.LoadFrom(System.String);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.Reflection.Assembly.LoadFrom(System.String,System.Byte[],System.Configuration.Assemblies.AssemblyHashAlgorithm);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.Reflection.Assembly.LoadFile(System.String);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.Reflection.Assembly.LoadWithPartialName(System.String);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.Reflection.Assembly.UnsafeLoadFrom(System.String);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.Reflection.Assembly.LoadModule(System.String,System.Byte[]);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.Reflection.Assembly.LoadModule(System.String,System.Byte[],System.Byte[]);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.Reflection.Assembly.ReflectionOnlyLoad(System.String);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.Reflection.Assembly.ReflectionOnlyLoad(System.Byte[]);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.Reflection.Assembly.ReflectionOnlyLoadFrom(System.String);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.AppDomain.Load(System.String);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.AppDomain.Load(System.Reflection.AssemblyName);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.AppDomain.Load(System.Byte[]);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.AppDomain.Load(System.Byte[],System.Byte[]);Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.Reflection.Assembly.GetType(System.String);By-name type lookup: High stripping removes the type, AOT may lack its code (#186); use typeof or a registry
+M:System.Reflection.Assembly.GetType(System.String,System.Boolean);By-name type lookup: High stripping removes the type, AOT may lack its code (#186); use typeof or a registry
+M:System.Reflection.Assembly.GetType(System.String,System.Boolean,System.Boolean);By-name type lookup: High stripping removes the type, AOT may lack its code (#186); use typeof or a registry
+M:System.Reflection.Assembly.GetTypes;Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
+M:System.Reflection.Assembly.GetExportedTypes;Loading or enumerating assemblies at runtime is unavailable or stripped under IL2CPP/AOT
 
 # Sync-over-async: deadlocks Unity's main thread and blocks pooled threads.
 M:System.Threading.Tasks.Task.Wait;Blocks the caller; await instead
@@ -32,3 +70,4 @@ P:System.Net.ServicePointManager.SecurityProtocol;Global TLS override
 T:System.Net.Http.HttpClient;TurboHTTP uses its own transport
 T:System.Net.WebClient;TurboHTTP uses its own transport
 T:System.Net.HttpWebRequest;TurboHTTP uses its own transport
+T:UnityEngine.Networking.UnityWebRequest;The transport never uses UnityWebRequest (CLAUDE.md section 3); AudioClipHandler's file:// decode is the one baselined use

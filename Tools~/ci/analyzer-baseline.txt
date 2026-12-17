@@ -34,6 +34,13 @@ RS0030|Runtime/Transport/Tcp/PollSelectStream.cs|=> ReadAsync(buffer, offset, co
 RS0030|Runtime/Transport/Tcp/PollSelectStream.cs|=> WriteAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
 RS0030|Runtime/Transport/Tcp/SaeaStream.cs|=> ReadAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
 RS0030|Runtime/Transport/Tcp/SaeaStream.cs|=> WriteAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
+# AudioClipHandler (#876): the one allowed UnityWebRequest use. It decodes an already downloaded body from a local
+# file:// temp file (AudioClipHandler.cs, new Uri(lease.Path)) with UnityWebRequestMultimedia; no HTTP request goes through it.
+RS0030|Runtime/Unity/AudioClipHandler.cs|if (request.downloadHandler is DownloadHandlerAudioClip downloadHandler)
+RS0030|Runtime/Unity/AudioClipHandler.cs|if (request.result != UnityWebRequest.Result.Success)
+RS0030|Runtime/Unity/AudioClipHandler.cs|request.Abort();
+RS0030|Runtime/Unity/AudioClipHandler.cs|request.error));
+RS0030|Runtime/Unity/AudioClipHandler.cs|var operation = request.SendWebRequest();
 # CoroutineOperation: Result of a task that already ran to completion (checked before the call).
 RS0030|Runtime/Unity/CoroutineOperation.cs|private static T CompletedResult(Task<T> task) => task.Result;
 RS0030|Runtime/Unity/CoroutineWrapper.cs|var genericMethod = getJsonMethod.MakeGenericMethod(typeof(T));
