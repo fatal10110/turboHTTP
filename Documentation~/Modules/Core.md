@@ -30,6 +30,8 @@ Dispose the `UHttpClient` when you are done. It releases what the client owns: i
 myClient.Dispose();
 ```
 
+If the `UHttpClient` constructor throws (an invalid option, a rejected interceptor order), it disposes `options.Transport` when `DisposeTransport` is set and `options.Interceptors` when `DisposeInterceptors` is set. Do not reuse them after a failed construction; without those flags they stay yours.
+
 `Dispose` may run while `RegisterPluginAsync` or `UnregisterPluginAsync` is in progress: those calls then
 end with `ObjectDisposedException` (or the plugin's own failure), and a plugin that finishes initializing
 after `Dispose` is shut down instead of registered.
@@ -73,6 +75,8 @@ Header fields are validated when you set them, against RFC 9110 sections 5.1 and
 
 So a value taken from user input or a server cannot add a second header or request line. The exception message gives the character code and position, never the value. A value that is rejected is never sent; the transport checks the fields once more before writing them.
 
+Read a header with `Get(name)` (the first field line, for singleton fields) or `GetCombined(name)` (every field line joined with `", "`, for list fields such as `Cache-Control`; `Set-Cookie` throws, read it with `GetValues`); see [API Reference](../APIReference.md#uhttpresponse).
+
 `UHttpRequest.ToString()` prints `METHOD scheme://host[:port]/path` only: the user information, query and fragment are left out, so a request is safe to log. A relative URL without a `BaseUrl` fails with an `InvalidOperationException` that does not echo the URL.
 
 `WithHeader` sets one field, replacing its values. `AddHeaders(headers)` adds every field of a collection and keeps the headers the request already has (a name on both sides ends up with the existing values followed by the new ones). `WithHeaders(headers)` replaces the whole set, including the fields that came from `DefaultHeaders`.
@@ -80,6 +84,8 @@ So a value taken from user input or a server cannot add a second header or reque
 ### Request-level proxy
 
 `UHttpClientOptions.Proxy` and the environment variables choose the proxy for the client ([Transport](Transport.md#proxies)). `request.WithProxy(...)` overrides it for one request. `RequestMetadataKeys.ProxySettings` in the request metadata is only that request-level override: it holds an opaque, read-only value, and the client's own resolved proxy is not stored there, so an interceptor cannot read proxy credentials from metadata and a missing key means the client's proxy policy applies.
+
+Connection limits apply per origin through a proxy: `ConnectionPool.MaxConnectionsPerHost` counts the connections of each CONNECT tunnel key, one proxy endpoint carries at most 32 tunnel connections (or `MaxConnectionsPerHost` when larger), and forwarded `http://` requests share the proxy's per-host limit ([Transport](Transport.md#proxies)).
 
 ### Request bodies
 
@@ -161,4 +167,4 @@ catch (UHttpException ex)
 }
 ```
 
-Timeouts are enforced by the transport: `WithTimeout` (or `DefaultTimeout`) covers each buffered request (for a streaming response it ends when the headers arrive, see Streaming), and an expired request throws `UHttpException` with `UHttpErrorType.Timeout`. A request timeout must be positive and at most `Int32.MaxValue` milliseconds, or `Timeout.InfiniteTimeSpan`: `WithTimeout`, the `UHttpRequest` constructor and `UHttpClientOptions.DefaultTimeout` throw `ArgumentOutOfRangeException` for zero or a larger value. The `UHttpClient` constructor validates `BaseUrl` (an absolute `http://` or `https://` URI with a host), `Proxy` and `PluginShutdownTimeout`.
+Timeouts are enforced by the transport: `WithTimeout` (or `DefaultTimeout`) covers each buffered request (for a streaming response it ends when the headers arrive, see Streaming), and an expired request throws `UHttpException` with `UHttpErrorType.Timeout`. A request timeout must be positive and at most `Int32.MaxValue` milliseconds, or `Timeout.InfiniteTimeSpan`: `WithTimeout`, the `UHttpRequest` constructor and `UHttpClientOptions.DefaultTimeout` throw `ArgumentOutOfRangeException` for zero or a larger value. The `UHttpClient` constructor validates `BaseUrl` (an absolute `http://` or `https://` URI with a host), `Proxy` and `PluginShutdownTimeout`. The request timeout starts in the transport, so it does not cover the wait for a `ConcurrencyInterceptor` permit ([Interceptors](Interceptors.md#concurrencyinterceptor)).

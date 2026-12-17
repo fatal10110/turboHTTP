@@ -28,11 +28,12 @@ If a request fails with "No transport factory configured", the transport registr
 | `TURBOHTTP_USE_SYSTEM_TEXT_JSON` | Adds the `WithJsonBody<T>(value, System.Text.Json.JsonSerializerOptions)` overload (the project must provide `System.Text.Json`). |
 | `TURBOHTTP_POOL_DIAGNOSTICS` | Adds allocation stack traces and double-return detection to `PooledBuffer<T>` (already on in `DEBUG` builds). |
 | `TURBOHTTP_VERBOSE_DIAGNOSTICS` | Logs the selected socket I/O mode to the diagnostic sink (success-path information, compiled out by default). |
+| `TURBOHTTP_NO_PUBLIC_SUFFIX_LIST` | Leaves the bundled Public Suffix List (`TurboHTTP.PublicSuffix`, about 45 KB compressed) out of the build; the cookie jar then uses a small built-in list of common suffixes (see [Interceptors](Interceptors.md#redirect-adjacent-interceptors)). |
 | `TURBOHTTP_STBIMAGESHARP` | Enables the StbImageSharp image decoder adapter. |
 | `TURBOHTTP_NVORBIS` | Enables the NVorbis audio decoder adapter. |
 | `TURBOHTTP_NLAYER` | Enables the NLayer (MP3) audio decoder adapter. |
 
-The managed decoder adapters behind the last three defines are stubs today: without a working provider `CanDecode` is false, and the Unity built-in decode path is used on the main thread (tracked in #158). To decode a format yourself, register an `IImageDecoder` or `IAudioDecoder` at startup, before the first decode (`DecoderRegistry.Initialize(b => b.AddImageDecoder(...))`, or `RegisterImageDecoder` / `RegisterAudioDecoder`); registration throws once the registry is sealed by the first decode. Off-main-thread texture decoding also needs `TextureOptions.EnableThreadedDecode = true`.
+The managed decoder adapters behind the last three defines are stubs today: without a working provider `CanDecode` is false, and the Unity built-in decode path is used on the main thread (tracked in #158). To decode a format yourself, register an `IImageDecoder` or `IAudioDecoder` at startup, before the first decode (`DecoderRegistry.Initialize(b => b.AddImageDecoder(...))`, or `RegisterImageDecoder` / `RegisterAudioDecoder`); registration throws once the registry is sealed by the first decode, and `DecoderRegistry.Initialize` throws `InvalidOperationException` once the registry has bootstrapped, including the lazy bootstrap on the first managed decode or warmup: call it once at startup. Off-main-thread texture decoding also needs `TextureOptions.EnableThreadedDecode = true`.
 
 ## Reference tables
 
@@ -40,16 +41,16 @@ The managed decoder adapters behind the last three defines are stubs today: with
 
 | Type | Members worth knowing |
 | --- | --- |
-| `HttpTransportFactory` | `Register`, `RegisterCapabilities`, `Capabilities` (`TransportCapabilities`: `None`, `Http2`), `Default`, `CreateWithBackend`, `CreateWithOptions`. The registered factories must produce TurboHTTP's own transports (1.0 supports no third-party transports). |
+| `HttpTransportFactory` | `Register`, `RegisterCapabilities`, `Capabilities` (`TransportCapabilities`: `None`, `Http2`), `Default`, `CreateWithBackend`, `CreateWithOptions`. The registered factories must produce TurboHTTP's own transports (1.0 supports no third-party transports). `Register`, `SetForTesting` and `Reset` dispose a default that the previous factory already created, so register before you send requests. A transport you pin with `SetForTesting` stays yours and is never disposed by the factory. A failed default creation is retried on the next `Default` read. `CreateWithOptions` throws `ArgumentNullException` for null options when `RawSocketTransport` is registered. |
 | `IHttpHandler`, `IResponseBodySource` | The callback and the pull-based body contracts that TurboHTTP's transports and interceptors implement (third-party transports are not supported in 1.0, see [Supported transports](Transport.md#supported-transports)); `IResponseBodySource.GetTrailersAsync` returns response trailers. |
-| `IHttpPlugin`, `PluginCapabilities` | `UHttpClient.RegisterPluginAsync`, `GetRegisteredPlugins`. Capabilities (flags): `ObserveRequests`, `ReadOnlyMonitoring`, `MutateRequests`, `MutateResponses`, `HandleErrors`, `Diagnostics`, `AllowRedispatch`. Lifecycle (`PluginLifecycleState`): `Created`, `Initializing`, `Initialized`, `Faulted`, `ShuttingDown`, `Disposed`. `UHttpClientOptions.PluginShutdownTimeout` bounds shutdown. |
+| `IHttpPlugin`, `PluginCapabilities` | `UHttpClient.RegisterPluginAsync`, `GetRegisteredPlugins`. Capabilities (flags): `ObserveRequests`, `ReadOnlyMonitoring`, `MutateRequests`, `MutateResponses`, `HandleErrors`, `Diagnostics`, `AllowRedispatch`. Lifecycle (`PluginLifecycleState`): `Created`, `Initializing`, `Initialized`, `Faulted`, `ShuttingDown`, `Disposed`. `PluginContext.RegisterInterceptor` works only during `InitializeAsync` and throws `InvalidOperationException` afterwards (see [API Reference](../APIReference.md#plugins)). `UHttpClientOptions.PluginShutdownTimeout` bounds shutdown. |
 | `ConnectionPoolOptions` (`options.ConnectionPool`) | `MaxConnectionsPerHost`, `ConnectionIdleTimeout`, `DnsTimeoutMs`, `ConnectTimeout`, `ReusedConnectionFirstByteTimeout`, `HappyEyeballs`, `SocketIoMode`. |
 | `SocketIoMode` | `NetworkStream` (default, most compatible), `Saea` (lower allocation socket I/O), `PollSelect`. |
 | `HappyEyeballsOptions` (`ConnectionPool.HappyEyeballs`) | `Enable`, `PreferIpv6`, `FamilyStaggerDelay`, `AttemptSpacingDelay`, `MaxConcurrentAttempts`. A `FamilyStaggerDelay` or `AttemptSpacingDelay` below 10 ms is applied as 10 ms (RFC 8305 recommends 100 ms to 2 s). |
 | `StreamingOptions` (`options.Streaming`) | `SmallBufferedRequestThresholdBytes`, `DefaultStreamingSendBufferBytes`, `DefaultStreamingReceiveBufferBytes`, `DefaultHttp2PerStreamReceiveBufferBytes`, `MaxConnectionBufferedBytes`, `Http2StallTimeoutSeconds`, `StreamingResponseIdleTimeoutMs` (per-read idle bound for streamed bodies, off by default), `ExpectContinueTimeoutMs`, `AutoExpectContinueThresholdBytes`. |
 | `Http2Options` (`options.Http2`) | `MaxConcurrentStreams`, `MaxResponseBodySize`, `InitialWindowSize`, `MaxFrameSize`, `MaxHeaderListSize`, `MaxDecodedHeaderBytes`, `PingInterval`, `PingTimeout`, `EnableHttp2ThroughConnectTunnels`, `MaxConnectionsPerOrigin`, `ReuseProbeIdleThreshold`, `EnablePush` (default `false`). `InitialWindowSize` must be at least 1; see [Transport](Transport.md#http2) for the header-block limits. |
 | `ProxyRequestBuilderExtensions` | `request.WithProxy(ProxySettings)` overrides the client proxy for one request; `request.WithoutProxy()` sends it directly. |
-| `UHttpRequest` | `WithRequestTrailers(declaredNames, provider)` sends request trailers (sent chunked on HTTP/1.1); `WithExpectContinue(bool)` sends `Expect: 100-continue`. Responses expose `UHttpResponse.Trailers`. |
+| `UHttpRequest` | `WithRequestTrailers(declaredNames, provider)` sends request trailers (sent chunked on HTTP/1.1); `WithExpectContinue(bool)` sends `Expect: 100-continue`; the automatic `Expect: 100-continue` that the transport adds for large bodies (`AutoExpectContinueThresholdBytes`) is not on `context.Request`, so an interceptor does not see it. Responses expose `UHttpResponse.Trailers`. |
 
 <!-- snippet: with UHttpClientOptions options = new UHttpClientOptions(); -->
 ```csharp
@@ -62,7 +63,7 @@ options.ConnectionPool.HappyEyeballs.PreferIpv6 = false;
 
 | Type | Members worth knowing |
 | --- | --- |
-| `WebSocketConnectionOptions` | `SubProtocols`, `CustomHeaders`, `PingInterval` (default 25 s), `IdleTimeout` (zero disables), `MetricsUpdateMessageInterval`, `MetricsUpdateInterval`. |
+| `WebSocketConnectionOptions` | `SubProtocols`, `CustomHeaders`, `PingInterval` (default 25 s), `IdleTimeout` (zero disables), `MetricsUpdateMessageInterval`, `MetricsUpdateInterval`. `CloseHandshakeTimeout`, `HandshakeTimeout`, `PingInterval`, `PongTimeout` and `ConnectTimeout` accept at most `int.MaxValue` milliseconds (about 24.8 days), as does the `maxDelay` of `WebSocketReconnectPolicy`. |
 | `WebSocketClient`, `ResilientWebSocketClient` | `SubProtocol` (negotiated), `Metrics` (`WebSocketMetrics`), `OnMetricsUpdated`. |
 | `WebSocketHealthMonitor` | `OnQualityChanged` (`ConnectionQuality`), `GetSnapshot()` (`WebSocketHealthSnapshot`). |
 | `JsonWebSocketSerializer<T>` | An `IWebSocketMessageSerializer<T>` over the JSON module; `T` is a `[Serializable]` class with public fields unless you register another serializer. |
@@ -79,13 +80,13 @@ The Phase 18a features in this table (`Metrics`, `WebSocketHealthMonitor`, `Json
 
 ## HTTP Monitor
 
-The Editor-only monitor shows requests sent by clients created in Play Mode. Open it from **Window > TurboHTTP > HTTP Monitor**. It needs no scripting define. Create your `UHttpClient` in `Awake` or `Start` (see [Troubleshooting](../Troubleshooting.md)).
+The Editor-only monitor shows requests sent by clients created in Play Mode, including clients built on a thread-pool thread. Open it from **Window > TurboHTTP > HTTP Monitor**. It needs no scripting define. Create your `UHttpClient` in `Awake` or `Start` (see [Troubleshooting](../Troubleshooting.md)).
 
 Settings live under **Edit > Preferences > TurboHTTP**:
 
 | Setting | Meaning |
 | --- | --- |
-| Enable HTTP Monitor | Installs the monitor interceptor on new clients. |
+| Enable HTTP Monitor | Turns capture on or off. Every client built in Play Mode carries the monitor interceptor, which checks this setting per request, so changing it applies to existing clients at once. |
 | History Capacity | Number of requests kept. |
 | Max Capture Size (MB) | Per-body capture cap. |
 | Binary Preview (KB) | Size of the preview shown for binary bodies. |
@@ -104,7 +105,7 @@ Every request has a `RequestContext.Timeline` (a list of `TimelineEvent`: `Name`
 | Source | Events |
 | --- | --- |
 | Client | `RequestStart`, `RequestComplete`, `RequestFailed`, `RequestCancelled` |
-| Transport | `TransportStart`, `TransportConnecting`, `TransportSending`, `TransportReceiving`, `TransportComplete`; HTTP/2 and proxy paths also `TransportH2Reuse`, `TransportH2AwaitDial`, `TransportH2Init`, `TransportH2RequestSent`, `TransportProxyConnecting`, `TransportProxyH2Reuse`, `TransportProxyH2AwaitDial`, `TransportProxyAuthRetry`, `TransportRetryStale`, `TransportH2DialFallback`, `TransportH2ExtraDialFallback`, `TransportExpectContinueBodySendFailed`, `TransportExpectationFailedRetry`, `TransportProxyConnect`, `TransportProxyConnectTunnelEstablished`, `TransportProxyConnectAuthReconnect`, `TransportProxyAuthChallenge`, `TransportProxyH1Dispatch`, `TransportProxyH2Init` |
+| Transport | `TransportStart`, `TransportConnecting`, `TransportSending`, `TransportReceiving`, `TransportComplete`; HTTP/2 and proxy paths also `TransportH2Reuse`, `TransportH2AwaitDial`, `TransportH2Init`, `TransportH2RequestSent`, `TransportProxyConnecting`, `TransportProxyH2Reuse`, `TransportProxyH2AwaitDial`, `TransportProxyAuthRetry`, `TransportRetryStale`, `TransportH2DialFallback`, `TransportH2ExtraDialFallback`, `TransportExpectContinueBodySendFailed`, `TransportRequestTrailerOmitted` (request trailer names left out of the `Trailer` header), `TransportExpectationFailedRetry`, `TransportProxyConnect`, `TransportProxyConnectTunnelEstablished`, `TransportProxyConnectAuthReconnect`, `TransportProxyAuthChallenge`, `TransportProxyH1Dispatch`, `TransportProxyH2Init` |
 | Cache | `CacheHit`, `CacheMiss`, `CacheRevalidate`, `CacheRevalidateModified`, `CacheRevalidateNotModified`, `CacheRevalidateKept`, `CacheRevalidateValidatorMismatch`, `CacheInvalidated` |
 | Redirects and cookies | `CookieAttached`, `CookieStored`, `Redirect` |
 | Retry | `RetryAttempt`, `RetryScheduled`, `RetryAfterExceedsMaxDelay` |

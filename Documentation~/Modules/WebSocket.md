@@ -21,6 +21,8 @@ await ws.CloseAsync(WebSocketCloseCode.NormalClosure, "bye", ct);
 ws.Dispose();
 ```
 
+`ConnectAsync` throws `ArgumentException` for a relative URI or one whose scheme is not `ws` or `wss`. That is an argument error: it raises neither `OnError` nor `OnClosed`.
+
 The `TurboHTTP.Unity.WebSocket` module adds `client.WebSocket(url)` on `UHttpClient`, which connects a client that raises its events on the Unity main thread and inherits these settings of the HTTP client:
 
 <!-- snippet: with UHttpClient httpClient = null; -->
@@ -81,7 +83,7 @@ fails, the created client is disposed before the exception reaches you.
 
 ### Main-thread delivery under load
 
-`UnityWebSocketBridge` (and so `UnityWebSocketClient`) posts each event to `MainThreadDispatcher`.
+`UnityWebSocketBridge` (and so `UnityWebSocketClient`) posts each event to `MainThreadDispatcher`. A callback that is raised on the main thread is queued too, not run inline: it is delivered at the next dispatcher drain, in the order the events were raised.
 When its user queue is full (`MainThreadDispatcherSettings.UserQueueCapacity`, policy
 `BackpressurePolicy`), message, metrics, quality and reconnect callbacks are dropped: a dropped
 message is disposed, `OnMessageDropped` is raised on the thread that saw the drop, and at most one
@@ -99,7 +101,7 @@ cancels it. No UnityEvent is raised after the component is destroyed.
 
 `ReceiveAsCoroutine` returns a `UnityWebSocketReceiveCoroutine`. Unity does not dispose a coroutine
 it stops, so call `Dispose()` on the handle when you `StopCoroutine` it; destroying the callback owner
-or canceling the token ends it without that call.
+or canceling the token ends it without that call. Without an `onError` callback, a failure of the receive loop is logged with `Debug.LogException`.
 
 ### Cleartext (`ws://`)
 
@@ -129,7 +131,7 @@ await ws.SendAsync(new ReadOnlyMemory<byte>(data, 0, 2));
 
 ### Receiving
 
-Pull messages with `ReceiveAsync` (one message) or `ReceiveAllAsync` (an async stream). A `WebSocketMessage` holds a leased payload buffer and is `IDisposable`: dispose it once you have consumed it.
+Pull messages with `ReceiveAsync` (one message) or `ReceiveAllAsync` (an async stream). A `WebSocketMessage` holds a leased payload buffer and is `IDisposable`: dispose it once you have consumed it. `ReceiveAllAsync` holds the receive side of the client from the start of an enumeration until the enumerator is disposed (the `await foreach` ends); creating the sequence takes nothing.
 
 <!-- snippet: with IWebSocketClient ws = null; CancellationToken ct = default; -->
 ```csharp
@@ -187,7 +189,7 @@ connection with `WebSocketError.PongTimeout`, and the send that was stuck fails.
 again after a short grace period (at most one second) before the connection is closed, and
 in Unity players app resume is reported to every connection (`WebSocketClient`,
 `ResilientWebSocketClient` and `UnityWebSocketClient` alike), so time spent suspended does not count against
-the timeout.
+the timeout. The round-trip time in `WebSocketMetrics` is measured only from Pongs that echo the keep-alive Ping the client sent. The metrics update that a send triggers is raised after the send lock has been released.
 
 `IdleTimeout` (default zero: disabled) closes a connection that sent and received no application message
 for that long, whatever `PingInterval` is; pings and pongs do not count as activity. The client sends a
@@ -196,7 +198,9 @@ Close cannot be written within `CloseHandshakeTimeout`, the connection is aborte
 
 ### Closing and disposing
 
-`CloseAsync` sends a Close frame and waits for the peer's Close for at most `CloseHandshakeTimeout`. The time bound also holds when the peer stops reading: if the Close frame cannot be written because the TCP send window is full, the client closes the TCP connection when the budget ends (RFC 6455 section 7.1.1), and the connection ends `Closed` with `WebSocketCloseCode.AbnormalClosure` instead of hanging. A `CloseAsync` ended by your own cancellation token aborts the connection the same way and throws `OperationCanceledException`. `DisposeAsync` first tries a graceful close with the same budget, `CloseHandshakeTimeout`, or 5 seconds when it is zero; it never throws and returns within about that budget even when the peer has stopped reading. The same budget applies to the Close frame the client sends in reply when the peer closes first. `CloseHandshakeTimeout = TimeSpan.Zero` means no limit: only your cancellation token, `Abort` or disposal ends a close. A server that closes the TCP connection after your Close frame without sending its own Close frame is reported as `WebSocketCloseCode.AbnormalClosure` (1006).
+`CloseAsync` sends a Close frame and waits for the peer's Close for at most `CloseHandshakeTimeout`. The time bound also holds when the peer stops reading: if the Close frame cannot be written because the TCP send window is full, the client closes the TCP connection when the budget ends (RFC 6455 section 7.1.1), and the connection ends `Closed` with `WebSocketCloseCode.AbnormalClosure` instead of hanging. A `CloseAsync` ended by your own cancellation token aborts the connection the same way and throws `OperationCanceledException`. `DisposeAsync` first tries a graceful close with the same budget, `CloseHandshakeTimeout`, or 5 seconds when it is zero; it never throws and returns within about that budget even when the peer has stopped reading. The same budget applies to the Close frame the client sends in reply when the peer closes first. `CloseHandshakeTimeout = TimeSpan.Zero` means no limit: only your cancellation token, `Abort` or disposal ends a close. A server that closes the TCP connection after your Close frame without sending its own Close frame is reported as `WebSocketCloseCode.AbnormalClosure` (1006). Once the server's Close frame has been received, its code is the close code even if your reply cannot be written, and that is not an `OnError`. After `CloseAsync` has started, a message that arrives and does not fit the receive queue is dropped; messages already queued stay readable.
+
+`CloseHandshakeTimeout`, `HandshakeTimeout`, `PingInterval`, `PongTimeout` and `ConnectTimeout`, and the `maxDelay` of `WebSocketReconnectPolicy`, accept at most `int.MaxValue` milliseconds (about 24.8 days); `Validate` (and the policy constructor) reject a larger value. `TimeSpan.Zero` is the spelling for "no limit" where a limit can be switched off (`CloseHandshakeTimeout`; zero turns `PingInterval` off), and `Timeout.InfiniteTimeSpan` switches `ConnectTimeout` off.
 
 ### Message size limits
 
@@ -261,7 +265,7 @@ is rethrown.
 A failed connect reports its cause in `WebSocketException.Error` and in `HttpError.Type`, as HTTP requests
 do: `Timeout` (the handshake or connect timeout expired; `UHttpErrorType.Timeout`), `CertificateError`
 (the server certificate was rejected; `UHttpErrorType.CertificateError`), `DnsResolutionFailed`,
-`InvalidRequest` (for example a URI that is not `ws://`/`wss://`), and `HandshakeFailed` with the server's
+`InvalidRequest` (for example an invalid custom header or a missing TLS backend), and `HandshakeFailed` with the server's
 status in `HandshakeStatusCode` and `HttpError.StatusCode`. `IsRetryable()` follows the HTTP error model.
 The resilient client stops reconnecting on failures that repeat on every attempt: a rejected certificate,
 an invalid request, a cleartext refusal, a 407 from the proxy, a 3xx handshake answer (redirects are not
@@ -302,8 +306,8 @@ on any of these. See [Transport](Transport.md#tls-failures) and PlatformNotes.
 ### Handshake response limits
 
 The HTTP upgrade response is read with the same field rules as HTTP/1.1 responses: a malformed status
-line, obs-fold, whitespace before a header colon, a header name that is not a token, or a control
-character in a value fails the handshake with `WebSocketError.HandshakeFailed`. Each response line may
+line, a header line that starts with whitespace right after the status line, whitespace before a header colon, a header name that is not a token, or a control
+character in a value fails the handshake with `WebSocketError.HandshakeFailed`. A folded header line (obs-fold) later in the head is unfolded, with one space per fold (RFC 9112 section 5.2), and is not a failure. Each response line may
 be up to 8192 bytes, and the whole response head (status line, headers and the blank line) up to
 `WebSocketConnectionOptions.MaxHandshakeHeaderBytes` (default 8192, range 1024 to 1048576). Raise it for
 servers or gateways that send large headers, such as several big `Set-Cookie` fields.
