@@ -57,7 +57,6 @@ namespace TurboHTTP.Unity.Mobile
                 {
                     requestForNext = request.CopyWithSharedContent();
                     requestForNext.SetTimeoutInternal(adaptedTimeout);
-                    context.UpdateRequest(requestForNext);
                 }
             }
 
@@ -66,27 +65,17 @@ namespace TurboHTTP.Unity.Mobile
             context.SetState("adaptive.sample_count", snapshot.SampleCount);
             context.RecordEvent("adaptive.applied");
 
-            Task dispatchTask;
-            try
-            {
-                dispatchTask = next(
-                    requestForNext,
-                    new AdaptiveHandler(handler, _detector, requestForNext.Content.Length ?? 0, context.Elapsed),
-                    context,
-                    cancellationToken);
-            }
-            catch
-            {
-                if (!ReferenceEquals(requestForNext, request))
-                {
-                    context.UpdateRequest(request);
-                    requestForNext.Dispose();
-                }
+            var adaptiveHandler = new AdaptiveHandler(handler, _detector, requestForNext.Content.Length ?? 0, context.Elapsed);
 
-                throw;
-            }
-
-            await dispatchTask.ConfigureAwait(false);
+            // Copy on the context while it is dispatched, caller's request restored after on every
+            // path, copy disposed when next() fails synchronously, faults or is cancelled (#758, #980).
+            await RequestRewriteDispatch.DispatchAsync(
+                next,
+                request,
+                requestForNext,
+                adaptiveHandler,
+                context,
+                cancellationToken).ConfigureAwait(false);
         }
 
         /// <summary>
