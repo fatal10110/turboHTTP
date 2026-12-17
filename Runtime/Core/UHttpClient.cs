@@ -357,10 +357,10 @@ namespace TurboHTTP.Core
         /// its own <see cref="IHttpPlugin.InitializeAsync"/> without deadlocking, and registrations of
         /// different plugins initialize concurrently. Each plugin's interceptors are added to the pipeline
         /// when its initialization completes, in completion order. A plugin whose initialization is in
-        /// progress is not yet registered: <see cref="GetRegisteredPlugins"/> omits it and
-        /// <see cref="UnregisterPluginAsync"/> does not find it, but registering a second plugin with the
-        /// same name fails. The <see cref="PluginContext"/> is sealed when initialization completes, fails
-        /// or is cancelled (#543).
+        /// progress is not yet registered: <see cref="GetRegisteredPlugins"/> omits it,
+        /// <see cref="UnregisterPluginAsync"/> of its name throws <see cref="PluginException"/>, and
+        /// registering a second plugin with the same name fails. The <see cref="PluginContext"/> is sealed
+        /// when initialization completes, fails or is cancelled (#543).
         /// </remarks>
         /// <exception cref="ArgumentNullException"><paramref name="plugin"/> is null.</exception>
         /// <exception cref="ObjectDisposedException">The client is disposed, or was disposed before the
@@ -523,9 +523,18 @@ namespace TurboHTTP.Core
         /// </summary>
         /// <remarks>
         /// Holds the plugin lifecycle gate until the plugin's <see cref="IHttpPlugin.ShutdownAsync"/> ends, so a
-        /// <see cref="RegisterPluginAsync"/> started meanwhile waits for it. A plugin whose initialization is
-        /// still in progress is not registered yet; unregistering its name does nothing.
+        /// <see cref="RegisterPluginAsync"/> started meanwhile waits for it. A name that is not registered is
+        /// ignored. A plugin whose <see cref="RegisterPluginAsync"/> is still initializing it is not registered
+        /// yet and cannot be unregistered: the call throws instead of reporting success for a plugin that is
+        /// added when its initialization completes; await the registration first.
         /// </remarks>
+        /// <exception cref="ArgumentException"><paramref name="pluginName"/> is null or whitespace.</exception>
+        /// <exception cref="ObjectDisposedException">The client is disposed.</exception>
+        /// <exception cref="OperationCanceledException"><paramref name="ct"/> was cancelled while waiting for
+        /// the plugin lifecycle gate.</exception>
+        /// <exception cref="PluginException">A registration of <paramref name="pluginName"/> is still
+        /// initializing the plugin; or the plugin's shutdown failed or timed out (the plugin is removed from
+        /// the pipeline either way).</exception>
         public async Task UnregisterPluginAsync(string pluginName, CancellationToken ct = default)
         {
             if (string.IsNullOrWhiteSpace(pluginName))
@@ -546,7 +555,19 @@ namespace TurboHTTP.Core
                 {
                     registration = FindPluginByName_NoLock(pluginName);
                     if (registration == null)
+                    {
+                        // Initializing, not registered: a silent return would let the registration commit the
+                        // plugin after this call reported success.
+                        if (IsPendingPluginName_NoLock(pluginName))
+                        {
+                            throw new PluginException(
+                                pluginName,
+                                "unregister",
+                                $"Plugin '{pluginName}' is still initializing; await its registration before unregistering it.");
+                        }
+
                         return;
+                    }
 
                     registration.State = PluginLifecycleState.ShuttingDown;
                     _plugins.Remove(registration);

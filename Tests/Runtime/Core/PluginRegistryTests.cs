@@ -344,6 +344,32 @@ namespace TurboHTTP.Tests.Core
             }).GetAwaiter().GetResult();
         }
 
+        [Test]
+        public void Unregister_WhileRegistrationInitializes_Throws_AndRegistrationStillCompletes()
+        {
+            Task.Run(async () =>
+            {
+                using var client = CreateClient();
+                var slow = new ControlledPlugin("slow");
+                var register = client.RegisterPluginAsync(slow);
+                await TestHelpers.AssertCompletesWithinAsync(slow.InitializeEntered.Task, Bound, "InitializeAsync not entered");
+
+                // Not a silent success: the plugin is committed when its initialization completes.
+                var ex = await TestHelpers.AssertThrowsAsync<PluginException>(() => client.UnregisterPluginAsync("SLOW"));
+                Assert.AreEqual("unregister", ex.Phase);
+                Assert.AreEqual("SLOW", ex.PluginName);
+
+                slow.ReleaseInitialize();
+                await TestHelpers.AssertCompletesWithinAsync(register, Bound, "registration did not end");
+                Assert.AreEqual(1, client.GetRegisteredPlugins().Count);
+
+                // Once registered it unregisters normally; an unknown name is still ignored.
+                await client.UnregisterPluginAsync("slow");
+                await client.UnregisterPluginAsync("slow");
+                Assert.AreEqual(0, client.GetRegisteredPlugins().Count);
+            }).GetAwaiter().GetResult();
+        }
+
         // ---- #543: the context is sealed once InitializeAsync ends ----
 
         [Test]
