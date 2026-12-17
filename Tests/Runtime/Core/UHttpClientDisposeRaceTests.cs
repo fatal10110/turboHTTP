@@ -107,23 +107,54 @@ namespace TurboHTTP.Tests.Core
                 for (int i = 0; i < Iterations; i++)
                 {
                     var client = CreateClient();
+                    var unregistering = new GatedPlugin("unregistering-" + i, gateShutdown: true);
+                    unregistering.ReleaseInitialize();
+                    await client.RegisterPluginAsync(unregistering);
+                    var unregister = Task.Run(() => client.UnregisterPluginAsync(unregistering.Name));
+                    await TestHelpers.AssertCompletesWithinAsync(unregistering.ShutdownEntered.Task, Timeout, "ShutdownAsync not entered");
+
+                    // Queued behind the lifecycle gate the unregistration holds while the plugin shuts down
+                    // (since #559 a registration no longer holds it during InitializeAsync).
+                    var second = new GatedPlugin("second-" + i);
+                    var secondRegister = client.RegisterPluginAsync(second);
+
+                    client.Dispose();
+                    second.ReleaseInitialize();
+                    unregistering.ReleaseShutdown();
+
+                    Assert.IsNull(await CaptureAsync(unregister), "iteration " + i);
+                    var secondError = await CaptureAsync(secondRegister);
+                    Assert.IsInstanceOf<ObjectDisposedException>(secondError, "iteration " + i);
+                    Assert.AreEqual(0, second.InitializeCount, "a call queued before Dispose must not initialize");
+                    Assert.AreEqual(0, client.GetRegisteredPlugins().Count, "iteration " + i);
+                }
+            });
+        }
+
+        [Test]
+        public void DisposeWhileTwoRegistrationsInitialize_BothFailWithObjectDisposedAndAreShutDown()
+        {
+            AssertAsync.Run(async () =>
+            {
+                for (int i = 0; i < Iterations; i++)
+                {
+                    var client = CreateClient();
                     var first = new GatedPlugin("first-" + i);
                     var second = new GatedPlugin("second-" + i);
                     var firstRegister = Task.Run(() => client.RegisterPluginAsync(first));
-                    await TestHelpers.AssertCompletesWithinAsync(first.InitializeEntered.Task, Timeout, "InitializeAsync not entered");
-
-                    // Queued behind the lifecycle gate the first registration holds.
-                    var secondRegister = client.RegisterPluginAsync(second);
+                    var secondRegister = Task.Run(() => client.RegisterPluginAsync(second));
+                    // Both initialize at once: the gate is not held during InitializeAsync (#559).
+                    await TestHelpers.AssertCompletesWithinAsync(first.InitializeEntered.Task, Timeout, "first InitializeAsync not entered");
+                    await TestHelpers.AssertCompletesWithinAsync(second.InitializeEntered.Task, Timeout, "second InitializeAsync not entered");
 
                     client.Dispose();
                     first.ReleaseInitialize();
                     second.ReleaseInitialize();
 
-                    var firstError = await CaptureAsync(firstRegister);
-                    var secondError = await CaptureAsync(secondRegister);
-                    Assert.IsInstanceOf<ObjectDisposedException>(firstError, "iteration " + i);
-                    Assert.IsInstanceOf<ObjectDisposedException>(secondError, "iteration " + i);
-                    Assert.AreEqual(0, second.InitializeCount, "a call queued before Dispose must not initialize");
+                    Assert.IsInstanceOf<ObjectDisposedException>(await CaptureAsync(firstRegister), "iteration " + i);
+                    Assert.IsInstanceOf<ObjectDisposedException>(await CaptureAsync(secondRegister), "iteration " + i);
+                    Assert.AreEqual(1, first.ShutdownCount, "iteration " + i);
+                    Assert.AreEqual(1, second.ShutdownCount, "iteration " + i);
                     Assert.AreEqual(0, client.GetRegisteredPlugins().Count, "iteration " + i);
                 }
             });

@@ -186,6 +186,10 @@ namespace TurboHTTP.Core
         /// the transport on <see cref="UHttpClient.Dispose()"/>. Has no effect
         /// when using the factory-provided default transport (singleton, never
         /// disposed by clients).
+        /// Ownership transfers when the <see cref="UHttpClient"/> constructor is entered: if the
+        /// constructor throws (a rejected configuration included), it disposes the transport before the
+        /// exception propagates, so do not reuse that transport after a failed construction. When false,
+        /// the transport is never disposed by the client, whether construction succeeds or fails.
         /// </summary>
         public bool DisposeTransport { get; set; }
 
@@ -197,6 +201,10 @@ namespace TurboHTTP.Core
         /// cookie or concurrency interceptor; set this only when the client is their sole user.
         /// Interceptors contributed by plugins belong to the plugin and are never disposed through
         /// this option.
+        /// Ownership transfers when the <see cref="UHttpClient"/> constructor is entered: if the
+        /// constructor throws (a rejected configuration included), it disposes these interceptors, last
+        /// to first, before the exception propagates. When false they are never disposed by the client,
+        /// whether construction succeeds or fails.
         /// </summary>
         public bool DisposeInterceptors { get; set; }
 

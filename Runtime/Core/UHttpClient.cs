@@ -39,7 +39,8 @@ namespace TurboHTTP.Core
         // Written only under _pluginLock; read lock-free (volatile) by the send paths.
         private volatile DispatchFunc _pipeline;
 
-        // Serializes RegisterPluginAsync/UnregisterPluginAsync. Never disposed: it has no wait handle
+        // Serializes UnregisterPluginAsync and the name reservation of RegisterPluginAsync; it is not held
+        // while a plugin initializes (#559). Never disposed: it has no wait handle
         // (AvailableWaitHandle is not used), and disposing it under waiters made their Release throw
         // ObjectDisposedException over the real result (#178).
         private readonly SemaphoreSlim _pluginLifecycleGate = new SemaphoreSlim(1, 1);
@@ -47,6 +48,9 @@ namespace TurboHTTP.Core
         // _disposed, so a registration that re-checks _disposed under it cannot resurrect either.
         private readonly object _pluginLock = new object();
         private readonly List<PluginRegistration> _plugins = new List<PluginRegistration>();
+        // Names reserved by registrations whose InitializeAsync runs outside the lifecycle gate (#559), so a
+        // concurrent registration of the same name is rejected. Guarded by _pluginLock.
+        private readonly List<string> _pendingPluginNames = new List<string>();
 
         // 0 = live, 1 = disposed. Set once by Interlocked.CompareExchange; read with Volatile.Read.
         private int _disposed;
@@ -132,88 +136,117 @@ namespace TurboHTTP.Core
         /// <summary>
         /// Initializes a new instance of the <see cref="UHttpClient"/> class with the specified options.
         /// </summary>
+        /// <remarks>
+        /// Ownership of a transport handed over with <see cref="UHttpClientOptions.DisposeTransport"/> and of
+        /// interceptors handed over with <see cref="UHttpClientOptions.DisposeInterceptors"/> transfers when the
+        /// constructor is entered: if it throws (a rejected configuration included), it disposes them before
+        /// the exception propagates. Without those flags they stay with the caller, untouched.
+        /// </remarks>
         public UHttpClient(UHttpClientOptions options = null)
         {
-            _options = options?.Clone() ?? new UHttpClientOptions();
-
-            if (_options.Http2 == null)
-                _options.Http2 = new Http2Options();
-
-            if (_options.Streaming == null)
-                _options.Streaming = new StreamingOptions();
-
-            // #557: the whole snapshot is validated once, before any transport is created. Values the
-            // setters already guard (DefaultTimeout, Http2, ConnectionPool, Streaming) are not re-checked.
-            if (!TryParseBaseUrl(_options.BaseUrl, out _baseUri))
-            {
-                // The value is not echoed: a BaseUrl may carry user info or tokens.
-                throw new ArgumentException(
-                    "UHttpClientOptions.BaseUrl must be an absolute URI with an http or https scheme and a host.",
-                    nameof(options));
-            }
-
-            _options.Proxy?.Validate();
-            if (!IsValidPluginShutdownTimeout(_options.PluginShutdownTimeout))
-            {
-                throw new ArgumentOutOfRangeException(
-                    nameof(options),
-                    "UHttpClientOptions.PluginShutdownTimeout must be positive and at most Int32.MaxValue " +
-                    "milliseconds, or Timeout.InfiniteTimeSpan.");
-            }
-
-            // Validated before any transport is created, so a rejected configuration leaks nothing (#55).
-            _baseInterceptors = BuildInterceptors(_options);
-            var orderViolation = InterceptorOrdering.FindViolation(_baseInterceptors);
-            if (orderViolation != null)
-                throw new ArgumentException(orderViolation, nameof(options));
-
-            // #558: compose once against a probe so a null entry or a Wrap that throws or returns null
-            // fails here, before a transport (and its idle scavenger) exists. Wrap is already called
-            // again on every plugin change (RebuildPipelineSnapshot_NoLock), so a second call is allowed.
-            _ = new InterceptorPipeline(_baseInterceptors, CompositionProbeTransport.Instance);
-
-            WarnIfRedirectsAreNotFollowed(_options, _baseInterceptors);
-            _ownsInterceptors = _options.DisposeInterceptors;
-
-            if (_options.Transport != null)
-            {
-                _transport = _options.Transport;
-                _ownsTransport = _options.DisposeTransport;
-            }
-            else if (_options.TlsBackend != TlsBackend.Auto ||
-                     !_options.ConnectionPool.IsDefault() ||
-                     !_options.Http2.IsDefault() ||
-                     !_options.Streaming.IsDefault())
-            {
-                _transport = HttpTransportFactory.CreateWithOptions(
-                    _options.TlsBackend,
-                    _options.ConnectionPool,
-                    _options.Http2,
-                    _options.Streaming);
-                _ownsTransport = true;
-            }
-            else
-            {
-                // Read once so a build without a registered transport still fails here; requests then
-                // resolve the current default per dispatch (#1328).
-                _ = HttpTransportFactory.Default;
-                _transport = new SharedDefaultTransport();
-                _ownsTransport = false;
-                _usesSharedDefault = true;
-            }
-
             try
             {
+                _options = options?.Clone() ?? new UHttpClientOptions();
+
+                if (_options.Http2 == null)
+                    _options.Http2 = new Http2Options();
+
+                if (_options.Streaming == null)
+                    _options.Streaming = new StreamingOptions();
+
+                // #557: the whole snapshot is validated once, before any transport is created. Values the
+                // setters already guard (DefaultTimeout, Http2, ConnectionPool, Streaming) are not re-checked.
+                if (!TryParseBaseUrl(_options.BaseUrl, out _baseUri))
+                {
+                    // The value is not echoed: a BaseUrl may carry user info or tokens.
+                    throw new ArgumentException(
+                        "UHttpClientOptions.BaseUrl must be an absolute URI with an http or https scheme and a host.",
+                        nameof(options));
+                }
+
+                _options.Proxy?.Validate();
+                if (!IsValidPluginShutdownTimeout(_options.PluginShutdownTimeout))
+                {
+                    throw new ArgumentOutOfRangeException(
+                        nameof(options),
+                        "UHttpClientOptions.PluginShutdownTimeout must be positive and at most Int32.MaxValue " +
+                        "milliseconds, or Timeout.InfiniteTimeSpan.");
+                }
+
+                // Validated before any transport is created, so a rejected configuration leaks nothing (#55).
+                _baseInterceptors = BuildInterceptors(_options);
+                var orderViolation = InterceptorOrdering.FindViolation(_baseInterceptors);
+                if (orderViolation != null)
+                    throw new ArgumentException(orderViolation, nameof(options));
+
+                // #558: compose once against a probe so a null entry or a Wrap that throws or returns null
+                // fails here, before a transport (and its idle scavenger) exists. Wrap is already called
+                // again on every plugin change (RebuildPipelineSnapshot_NoLock), so a second call is allowed.
+                _ = new InterceptorPipeline(_baseInterceptors, CompositionProbeTransport.Instance);
+
+                WarnIfRedirectsAreNotFollowed(_options, _baseInterceptors);
+                _ownsInterceptors = _options.DisposeInterceptors;
+
+                if (_options.Transport != null)
+                {
+                    _transport = _options.Transport;
+                    _ownsTransport = _options.DisposeTransport;
+                }
+                else if (_options.TlsBackend != TlsBackend.Auto ||
+                         !_options.ConnectionPool.IsDefault() ||
+                         !_options.Http2.IsDefault() ||
+                         !_options.Streaming.IsDefault())
+                {
+                    _transport = HttpTransportFactory.CreateWithOptions(
+                        _options.TlsBackend,
+                        _options.ConnectionPool,
+                        _options.Http2,
+                        _options.Streaming);
+                    _ownsTransport = true;
+                }
+                else
+                {
+                    // Read once so a build without a registered transport still fails here; requests then
+                    // resolve the current default per dispatch (#1328).
+                    _ = HttpTransportFactory.Default;
+                    _transport = new SharedDefaultTransport();
+                    _ownsTransport = false;
+                    _usesSharedDefault = true;
+                }
+
                 _pipeline = new InterceptorPipeline(_baseInterceptors, _transport).Pipeline;
             }
             catch
             {
-                // #558: no client exists to dispose a transport it owns, so release it here (an owned
-                // transport runs an idle scavenger). A caller's transport with DisposeTransport=false
-                // and the shared default are never owned and stay untouched.
+                // #1415, #558: no client exists to dispose what it was handed, so release it here (an owned
+                // transport runs an idle scavenger).
+                ReleaseHandedOverComponentsOnConstructorFailure(options);
+                throw;
+            }
+        }
+
+        // #1415: ownership of a transport given with DisposeTransport and of interceptors given with
+        // DisposeInterceptors transfers on constructor entry, so every constructor exception disposes them.
+        // Reads the snapshot when Clone succeeded, else the caller's options (Clone itself may have thrown).
+        // A caller's transport without DisposeTransport and the shared default are never owned and stay untouched.
+        private void ReleaseHandedOverComponentsOnConstructorFailure(UHttpClientOptions callerOptions)
+        {
+            var options = _options ?? callerOptions;
+            if (options == null)
+                return;
+
+            if (options.DisposeInterceptors)
+                DisposeInterceptorsQuietly(options.Interceptors);
+
+            if (_transport != null)
+            {
+                // Adopted or factory-created: _ownsTransport already says whether the client owns it.
                 if (_ownsTransport)
                     DisposeTransportQuietly();
-                throw;
+            }
+            else if (options.Transport != null && options.DisposeTransport)
+            {
+                DisposeComponent(options.Transport, "Transport");
             }
         }
 
@@ -316,6 +349,28 @@ namespace TurboHTTP.Core
         /// <summary>
         /// Registers a plugin and initializes it asynchronously.
         /// </summary>
+        /// <remarks>
+        /// Registration reserves the plugin name under the plugin lifecycle gate, then releases the gate
+        /// before <see cref="IHttpPlugin.InitializeAsync"/> runs (#559). It waits only for an
+        /// <see cref="UnregisterPluginAsync"/> whose plugin shutdown is still in progress; it never waits
+        /// for another plugin's initialization, so a plugin may register (or unregister) other plugins from
+        /// its own <see cref="IHttpPlugin.InitializeAsync"/> without deadlocking, and registrations of
+        /// different plugins initialize concurrently. Each plugin's interceptors are added to the pipeline
+        /// when its initialization completes, in completion order. A plugin whose initialization is in
+        /// progress is not yet registered: <see cref="GetRegisteredPlugins"/> omits it and
+        /// <see cref="UnregisterPluginAsync"/> does not find it, but registering a second plugin with the
+        /// same name fails. The <see cref="PluginContext"/> is sealed when initialization completes, fails
+        /// or is cancelled (#543).
+        /// </remarks>
+        /// <exception cref="ArgumentNullException"><paramref name="plugin"/> is null.</exception>
+        /// <exception cref="ObjectDisposedException">The client is disposed, or was disposed before the
+        /// initialized plugin could be added (the plugin is then shut down).</exception>
+        /// <exception cref="OperationCanceledException"><paramref name="ct"/> was cancelled before or during
+        /// initialization; the plugin is not registered.</exception>
+        /// <exception cref="PluginException">A plugin with the same name is registered or being registered;
+        /// initialization failed for a reason other than the cancellation of <paramref name="ct"/>; or the
+        /// contributed interceptors violate the interceptor order or cannot be composed (the plugin is then
+        /// shut down).</exception>
         public async Task RegisterPluginAsync(IHttpPlugin plugin, CancellationToken ct = default)
         {
             if (plugin == null)
@@ -324,110 +379,153 @@ namespace TurboHTTP.Core
             ThrowIfDisposed();
             ct.ThrowIfCancellationRequested();
 
-            var enteredLifecycleGate = false;
+            var pluginName = string.IsNullOrWhiteSpace(plugin.Name) ? plugin.GetType().FullName : plugin.Name;
+
+            // The gate is held only to reserve the name, so a registration waits for an in-progress
+            // UnregisterPluginAsync shutdown (the same instance is never initialized while it shuts down)
+            // but never for another plugin's InitializeAsync (#559).
+            await _pluginLifecycleGate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                await _pluginLifecycleGate.WaitAsync(ct).ConfigureAwait(false);
-                enteredLifecycleGate = true;
-                ThrowIfDisposed();
-
-                var pluginName = string.IsNullOrWhiteSpace(plugin.Name) ? plugin.GetType().FullName : plugin.Name;
-                if (FindPluginByName_NoLock(pluginName) != null)
-                {
-                    throw new PluginException(
-                        pluginName,
-                        "register",
-                        $"Plugin '{pluginName}' is already registered.");
-                }
-
-                var contributedInterceptors = new List<IHttpInterceptor>();
-                var context = new PluginContext(
-                    _options.Clone(),
-                    pluginName,
-                    plugin.Capabilities,
-                    interceptor => contributedInterceptors.Add(interceptor),
-                    message => TurboDiagnostics.Log("[TurboHTTP][Plugin:" + pluginName + "] " + message));
-
-                PluginRegistration registration;
-                try
-                {
-                    await plugin.InitializeAsync(context, ct).ConfigureAwait(false);
-                    registration = new PluginRegistration(
-                        plugin,
-                        contributedInterceptors,
-                        PluginLifecycleState.Initialized);
-                }
-                catch (Exception ex)
-                {
-                    throw new PluginException(
-                        pluginName,
-                        "initialize",
-                        $"Plugin '{pluginName}' failed during initialization.",
-                        ex);
-                }
-
-                string orderViolation = null;
-                Exception compositionError = null;
                 lock (_pluginLock)
                 {
-                    // Re-checked under the lock Dispose clears _plugins under: a plugin added here is
-                    // either seen (and shut down) by Dispose, or not added at all (#178).
-                    if (Volatile.Read(ref _disposed) == 0)
+                    ThrowIfDisposed();
+                    if (FindPluginByName_NoLock(pluginName) != null || IsPendingPluginName_NoLock(pluginName))
                     {
-                        var combined = BuildCombinedInterceptors_NoLock(registration);
-                        orderViolation = InterceptorOrdering.FindViolation(combined);
-                        if (orderViolation == null)
-                        {
-                            // Composed before the plugin is added, so a contributed interceptor whose
-                            // Wrap throws or returns null leaves the registered set and _pipeline as they
-                            // were; a null _pipeline only ever means disposed (#561, #558).
-                            DispatchFunc pipeline = null;
-                            try
-                            {
-                                pipeline = new InterceptorPipeline(combined, _transport).Pipeline;
-                            }
-                            catch (Exception ex)
-                            {
-                                compositionError = ex;
-                            }
-
-                            if (compositionError == null)
-                            {
-                                _plugins.Add(registration);
-                                _pipeline = pipeline;
-                                return;
-                            }
-                        }
+                        throw new PluginException(
+                            pluginName,
+                            "register",
+                            $"Plugin '{pluginName}' is already registered.");
                     }
+
+                    _pendingPluginNames.Add(pluginName);
                 }
-
-                // Initialized but not registered: shut it down here, nobody else owns it.
-                await ShutdownUnregisteredPluginAsync(registration).ConfigureAwait(false);
-
-                if (orderViolation != null)
-                    throw new PluginException(pluginName, "register", orderViolation);
-
-                if (compositionError != null)
-                {
-                    throw new PluginException(
-                        pluginName,
-                        "register",
-                        $"Plugin '{pluginName}' contributed an interceptor that could not be composed.",
-                        compositionError);
-                }
-
-                throw new ObjectDisposedException(nameof(UHttpClient));
             }
             finally
             {
-                if (enteredLifecycleGate)
-                    _pluginLifecycleGate.Release();
+                _pluginLifecycleGate.Release();
             }
+
+            try
+            {
+                await InitializeAndAddPluginAsync(plugin, pluginName, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                lock (_pluginLock)
+                {
+                    _pendingPluginNames.Remove(pluginName);
+                }
+            }
+        }
+
+        private async Task InitializeAndAddPluginAsync(IHttpPlugin plugin, string pluginName, CancellationToken ct)
+        {
+            var context = new PluginContext(
+                _options.Clone(),
+                pluginName,
+                plugin.Capabilities,
+                message => TurboDiagnostics.Log("[TurboHTTP][Plugin:" + pluginName + "] " + message));
+
+            IReadOnlyList<IHttpInterceptor> contributions;
+            try
+            {
+                await plugin.InitializeAsync(context, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // The caller's own cancellation keeps the library's cancellation contract (#559). One catch
+                // clause, not a `when` filter: IL2CPP lets a later clause catch a filtered rethrow (#320).
+                if (ex is OperationCanceledException && ct.IsCancellationRequested)
+                    throw;
+
+                throw new PluginException(
+                    pluginName,
+                    "initialize",
+                    $"Plugin '{pluginName}' failed during initialization.",
+                    ex);
+            }
+            finally
+            {
+                // Sealed on every path, so a plugin that kept the context cannot add an interceptor the
+                // registration never sees (#543). The registration holds this immutable copy.
+                contributions = context.Seal();
+            }
+
+            var registration = new PluginRegistration(plugin, contributions, PluginLifecycleState.Initialized);
+
+            string orderViolation = null;
+            Exception compositionError = null;
+            lock (_pluginLock)
+            {
+                // Re-checked under the lock Dispose clears _plugins under: a plugin added here is
+                // either seen (and shut down) by Dispose, or not added at all (#178).
+                if (Volatile.Read(ref _disposed) == 0)
+                {
+                    var combined = BuildCombinedInterceptors_NoLock(registration);
+                    orderViolation = InterceptorOrdering.FindViolation(combined);
+                    if (orderViolation == null)
+                    {
+                        // Composed before the plugin is added, so a contributed interceptor whose
+                        // Wrap throws or returns null leaves the registered set and _pipeline as they
+                        // were; a null _pipeline only ever means disposed (#561, #558).
+                        DispatchFunc pipeline = null;
+                        try
+                        {
+                            pipeline = new InterceptorPipeline(combined, _transport).Pipeline;
+                        }
+                        catch (Exception ex)
+                        {
+                            compositionError = ex;
+                        }
+
+                        if (compositionError == null)
+                        {
+                            _plugins.Add(registration);
+                            _pipeline = pipeline;
+                            return;
+                        }
+                    }
+                }
+            }
+
+            // Initialized but not registered: shut it down here, nobody else owns it.
+            await ShutdownUnregisteredPluginAsync(registration).ConfigureAwait(false);
+
+            if (orderViolation != null)
+                throw new PluginException(pluginName, "register", orderViolation);
+
+            if (compositionError != null)
+            {
+                throw new PluginException(
+                    pluginName,
+                    "register",
+                    $"Plugin '{pluginName}' contributed an interceptor that could not be composed.",
+                    compositionError);
+            }
+
+            throw new ObjectDisposedException(nameof(UHttpClient));
+        }
+
+        private bool IsPendingPluginName_NoLock(string pluginName)
+        {
+            for (int i = 0; i < _pendingPluginNames.Count; i++)
+            {
+                if (string.Equals(_pendingPluginNames[i], pluginName, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            return false;
         }
 
         /// <summary>
         /// Unregisters a plugin by name and shuts it down asynchronously.
         /// </summary>
+        /// <remarks>
+        /// Holds the plugin lifecycle gate until the plugin's <see cref="IHttpPlugin.ShutdownAsync"/> ends, so a
+        /// <see cref="RegisterPluginAsync"/> started meanwhile waits for it. A plugin whose initialization is
+        /// still in progress is not registered yet; unregistering its name does nothing.
+        /// </remarks>
         public async Task UnregisterPluginAsync(string pluginName, CancellationToken ct = default)
         {
             if (string.IsNullOrWhiteSpace(pluginName))
@@ -1061,12 +1159,18 @@ namespace TurboHTTP.Core
 
         private void DisposeConfiguredInterceptors()
         {
-            if (_options.Interceptors != null)
+            DisposeInterceptorsQuietly(_options.Interceptors);
+        }
+
+        // Last to first; a null or non-IDisposable entry is skipped, a failing Dispose is logged.
+        private static void DisposeInterceptorsQuietly(IList<IHttpInterceptor> interceptors)
+        {
+            if (interceptors == null)
+                return;
+
+            for (int i = interceptors.Count - 1; i >= 0; i--)
             {
-                for (int i = _options.Interceptors.Count - 1; i >= 0; i--)
-                {
-                    DisposeComponent(_options.Interceptors[i], "Interceptor");
-                }
+                DisposeComponent(interceptors[i], "Interceptor");
             }
         }
 

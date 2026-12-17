@@ -8,27 +8,31 @@ namespace TurboHTTP.Core
 {
     /// <summary>
     /// Capability-scoped context provided during plugin initialization.
+    /// The context is sealed when <see cref="IHttpPlugin.InitializeAsync"/> completes, fails or is
+    /// cancelled; <see cref="RegisterInterceptor"/> then throws <see cref="InvalidOperationException"/>.
     /// </summary>
     public sealed class PluginContext
     {
         private readonly string _pluginName;
         private readonly PluginCapabilities _capabilities;
-        private readonly Action<IHttpInterceptor> _registerInterceptor;
         private readonly Action<string> _diagnostics;
+        // Guards _registeredInterceptors and every write of _sealed (#543): a plugin may call
+        // RegisterInterceptor from any thread, racing Seal.
+        private readonly object _sync = new object();
         private readonly List<IHttpInterceptor> _registeredInterceptors = new List<IHttpInterceptor>();
         private readonly UHttpClientOptions _optionsSnapshot;
+        // Written under _sync; read lock-free with Volatile for the fast rejection of a late call.
+        private bool _sealed;
 
         internal PluginContext(
             UHttpClientOptions optionsSnapshot,
             string pluginName,
             PluginCapabilities capabilities,
-            Action<IHttpInterceptor> registerInterceptor,
             Action<string> diagnostics)
         {
             _optionsSnapshot = optionsSnapshot?.Clone() ?? throw new ArgumentNullException(nameof(optionsSnapshot));
             _pluginName = pluginName ?? string.Empty;
             _capabilities = capabilities;
-            _registerInterceptor = registerInterceptor ?? throw new ArgumentNullException(nameof(registerInterceptor));
             _diagnostics = diagnostics;
         }
 
@@ -41,13 +45,30 @@ namespace TurboHTTP.Core
         /// <summary>The capabilities this plugin was granted.</summary>
         public PluginCapabilities Capabilities => _capabilities;
 
-        internal IReadOnlyList<IHttpInterceptor> RegisteredInterceptors => _registeredInterceptors;
+        /// <summary>
+        /// Seals the context (#543) and returns an immutable copy of the contributed interceptors, in
+        /// registration order. Called once by the client when InitializeAsync completes, fails or is cancelled.
+        /// </summary>
+        internal IReadOnlyList<IHttpInterceptor> Seal()
+        {
+            lock (_sync)
+            {
+                Volatile.Write(ref _sealed, true);
+                return _registeredInterceptors.Count == 0
+                    ? Array.Empty<IHttpInterceptor>()
+                    : _registeredInterceptors.ToArray();
+            }
+        }
 
-        /// <summary>Adds an interceptor to the client pipeline. When the plugin does not hold every mutation capability the interceptor is wrapped so it cannot change what it is not allowed to change. Call during initialization only.</summary>
+        /// <summary>Adds an interceptor to the client pipeline. When the plugin does not hold every mutation capability the interceptor is wrapped so it cannot change what it is not allowed to change. Call during initialization only: the context is sealed once <see cref="IHttpPlugin.InitializeAsync"/> completes, fails or is cancelled.</summary>
+        /// <exception cref="InvalidOperationException">The context is sealed: <see cref="IHttpPlugin.InitializeAsync"/> has already completed, failed or been cancelled. Checked first, so a late call fails this way whatever its argument.</exception>
         /// <exception cref="ArgumentNullException"><paramref name="interceptor"/> is null.</exception>
         /// <exception cref="PluginException">The plugin holds no interceptor capability.</exception>
         public void RegisterInterceptor(IHttpInterceptor interceptor)
         {
+            if (Volatile.Read(ref _sealed))
+                throw CreateSealedException();
+
             if (interceptor == null)
                 throw new ArgumentNullException(nameof(interceptor));
 
@@ -65,22 +86,31 @@ namespace TurboHTTP.Core
                     "Plugin does not have interceptor capabilities.");
             }
 
-            if (canMutateRequest && canMutateResponse && canHandleErrors && canRedispatch)
-            {
-                _registerInterceptor(interceptor);
-                _registeredInterceptors.Add(interceptor);
-                return;
-            }
+            var contribution = canMutateRequest && canMutateResponse && canHandleErrors && canRedispatch
+                ? interceptor
+                : new CapabilityEnforcedInterceptor(
+                    _pluginName,
+                    interceptor,
+                    _capabilities,
+                    canMutateRequest,
+                    canMutateResponse,
+                    canHandleErrors);
 
-            var guarded = new CapabilityEnforcedInterceptor(
-                _pluginName,
-                interceptor,
-                _capabilities,
-                canMutateRequest,
-                canMutateResponse,
-                canHandleErrors);
-            _registerInterceptor(guarded);
-            _registeredInterceptors.Add(guarded);
+            lock (_sync)
+            {
+                // Re-checked under the lock Seal takes: a call racing Seal is either in the sealed copy or rejected.
+                if (_sealed)
+                    throw CreateSealedException();
+
+                _registeredInterceptors.Add(contribution);
+            }
+        }
+
+        private InvalidOperationException CreateSealedException()
+        {
+            return new InvalidOperationException(
+                "Plugin '" + _pluginName + "' called RegisterInterceptor after InitializeAsync finished; " +
+                "interceptors can only be registered during initialization.");
         }
 
         /// <summary>Writes a diagnostics message attributed to this plugin.</summary>

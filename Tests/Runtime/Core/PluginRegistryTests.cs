@@ -242,6 +242,152 @@ namespace TurboHTTP.Tests.Core
             }).GetAwaiter().GetResult();
         }
 
+        // ---- #559: the lifecycle gate is not held during InitializeAsync; caller cancellation passes through ----
+
+        private static readonly TimeSpan Bound = TimeSpan.FromSeconds(10);
+
+        [Test]
+        public void Register_CallerCancelsDuringInitialize_ThrowsOperationCanceled_AndDoesNotRegister()
+        {
+            Task.Run(async () =>
+            {
+                using var client = CreateClient();
+                using var cts = new CancellationTokenSource();
+                var plugin = new ControlledPlugin("cancelled") { WaitForCancellation = true };
+
+                var register = client.RegisterPluginAsync(plugin, cts.Token);
+                await TestHelpers.AssertCompletesWithinAsync(plugin.InitializeEntered.Task, Bound, "InitializeAsync not entered");
+                cts.Cancel();
+
+                // Before #559 the caller's own cancellation surfaced as PluginException("initialize").
+                await TestHelpers.AssertThrowsAsync<OperationCanceledException>(
+                    () => TestHelpers.AssertCompletesWithinAsync(register, Bound, "registration did not end"));
+                Assert.AreEqual(0, client.GetRegisteredPlugins().Count);
+                Assert.Throws<InvalidOperationException>(
+                    () => plugin.Context.RegisterInterceptor(new RecordingInterceptor("late")),
+                    "a cancelled initialization seals the context (#543)");
+            }).GetAwaiter().GetResult();
+        }
+
+        [Test]
+        public void Register_PluginOwnCancellation_WithoutCallerCancellation_IsStillPluginException()
+        {
+            Task.Run(async () =>
+            {
+                using var client = CreateClient();
+                var plugin = new ControlledPlugin("own-cancel") { ThrowOwnCancellation = true };
+                plugin.ReleaseInitialize();
+
+                var error = await TestHelpers.AssertThrowsAsync<PluginException>(
+                    () => client.RegisterPluginAsync(plugin));
+
+                Assert.IsInstanceOf<OperationCanceledException>(error.InnerException);
+            }).GetAwaiter().GetResult();
+        }
+
+        [Test]
+        public void Register_FromOwnInitialize_IsSupported_AndDoesNotDeadlock()
+        {
+            Task.Run(async () =>
+            {
+                var recorder = new List<string>();
+                using var client = CreateClient();
+                var dependency = new InterceptorPlugin("dependency", new RecordingInterceptor("Dependency", recorder));
+                var composite = new ControlledPlugin("composite", new RecordingInterceptor("Composite", recorder))
+                {
+                    OnInitialize = ct => client.RegisterPluginAsync(dependency, ct)
+                };
+                composite.ReleaseInitialize();
+
+                // Before #559 the nested call waited forever on the gate its caller held.
+                await TestHelpers.AssertCompletesWithinAsync(
+                    client.RegisterPluginAsync(composite),
+                    Bound,
+                    "a registration from InitializeAsync deadlocked");
+
+                var plugins = client.GetRegisteredPlugins();
+                Assert.AreEqual(2, plugins.Count);
+                Assert.AreEqual("dependency", plugins[0].Name, "the dependency completes its registration first");
+                Assert.AreEqual("composite", plugins[1].Name);
+
+                await client.Get("https://example.test/nested").SendBufferedAsync();
+                Assert.AreEqual(
+                    new[] { "Dependency:req", "Composite:req", "Composite:res", "Dependency:res" },
+                    recorder.ToArray());
+            }).GetAwaiter().GetResult();
+        }
+
+        [Test]
+        public void Register_WhileAnotherPluginInitializes_IsNotBlocked_AndSameNameIsRejected()
+        {
+            Task.Run(async () =>
+            {
+                using var client = CreateClient();
+                var slow = new ControlledPlugin("slow");
+                var slowRegister = client.RegisterPluginAsync(slow);
+                await TestHelpers.AssertCompletesWithinAsync(slow.InitializeEntered.Task, Bound, "InitializeAsync not entered");
+
+                var other = new InterceptorPlugin("other", new RecordingInterceptor("Other"));
+                await TestHelpers.AssertCompletesWithinAsync(
+                    client.RegisterPluginAsync(other),
+                    Bound,
+                    "a registration waited for another plugin's InitializeAsync");
+
+                var duplicate = new ControlledPlugin("SLOW");
+                duplicate.ReleaseInitialize();
+                await TestHelpers.AssertThrowsAsync<PluginException>(() => client.RegisterPluginAsync(duplicate));
+                Assert.AreEqual(0, duplicate.InitializeCount, "a name being registered is reserved");
+
+                slow.ReleaseInitialize();
+                await TestHelpers.AssertCompletesWithinAsync(slowRegister, Bound, "registration did not end");
+                Assert.AreEqual(2, client.GetRegisteredPlugins().Count);
+            }).GetAwaiter().GetResult();
+        }
+
+        // ---- #543: the context is sealed once InitializeAsync ends ----
+
+        [Test]
+        public void LateRegisterInterceptor_Throws_AndInstallsNoInterceptor()
+        {
+            Task.Run(async () =>
+            {
+                var recorder = new List<string>();
+                using var client = CreateClient();
+                var keeper = new ControlledPlugin("keeper", new RecordingInterceptor("Keeper", recorder));
+                keeper.ReleaseInitialize();
+                await client.RegisterPluginAsync(keeper);
+
+                Assert.Throws<InvalidOperationException>(
+                    () => keeper.Context.RegisterInterceptor(new RecordingInterceptor("Late", recorder)));
+                Assert.Throws<InvalidOperationException>(
+                    () => keeper.Context.RegisterInterceptor(null),
+                    "a sealed context rejects a late call before validating its argument");
+
+                // A rebuild of the pipeline (another plugin registers and unregisters) must not pick it up either.
+                await client.RegisterPluginAsync(new InterceptorPlugin("other", new RecordingInterceptor("Other")));
+                await client.UnregisterPluginAsync("other");
+                await client.Get("https://example.test/late").SendBufferedAsync();
+
+                Assert.AreEqual(new[] { "Keeper:req", "Keeper:res" }, recorder.ToArray());
+            }).GetAwaiter().GetResult();
+        }
+
+        [Test]
+        public void FailedInitialize_SealsTheContext()
+        {
+            Task.Run(async () =>
+            {
+                using var client = CreateClient();
+                var plugin = new ControlledPlugin("failing") { FailInitialize = true };
+                plugin.ReleaseInitialize();
+
+                await TestHelpers.AssertThrowsAsync<PluginException>(() => client.RegisterPluginAsync(plugin));
+
+                Assert.Throws<InvalidOperationException>(
+                    () => plugin.Context.RegisterInterceptor(new RecordingInterceptor("late")));
+            }).GetAwaiter().GetResult();
+        }
+
         private static UHttpClient CreateClient(List<string> recorder = null)
         {
             var transport = new MockTransport((request, context, ct) =>
@@ -284,6 +430,64 @@ namespace TurboHTTP.Tests.Core
             {
                 context.RegisterInterceptor(_interceptor);
                 return default;
+            }
+
+            public ValueTask ShutdownAsync(CancellationToken cancellationToken)
+            {
+                return default;
+            }
+        }
+
+        // Keeps its context; InitializeAsync registers the optional interceptor, runs OnInitialize, then waits
+        // for ReleaseInitialize (or for the token when WaitForCancellation is set).
+        private sealed class ControlledPlugin : IHttpPlugin
+        {
+            private readonly IHttpInterceptor _interceptor;
+            private readonly TaskCompletionSource<bool> _release =
+                new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            private int _initializeCount;
+
+            public ControlledPlugin(string name, IHttpInterceptor interceptor = null)
+            {
+                Name = name;
+                _interceptor = interceptor;
+            }
+
+            public string Name { get; }
+            public string Version => "1.0.0";
+            public PluginCapabilities Capabilities =>
+                PluginCapabilities.MutateRequests | PluginCapabilities.MutateResponses;
+
+            public Func<CancellationToken, Task> OnInitialize { get; set; }
+            public bool WaitForCancellation { get; set; }
+            public bool ThrowOwnCancellation { get; set; }
+            public bool FailInitialize { get; set; }
+            public TaskCompletionSource<bool> InitializeEntered { get; } =
+                new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            public int InitializeCount => Volatile.Read(ref _initializeCount);
+            public PluginContext Context { get; private set; }
+
+            public void ReleaseInitialize() => _release.TrySetResult(true);
+
+            public async ValueTask InitializeAsync(PluginContext context, CancellationToken cancellationToken)
+            {
+                Interlocked.Increment(ref _initializeCount);
+                Context = context;
+                if (_interceptor != null)
+                    context.RegisterInterceptor(_interceptor);
+                if (OnInitialize != null)
+                    await OnInitialize(cancellationToken).ConfigureAwait(false);
+
+                InitializeEntered.TrySetResult(true);
+                if (WaitForCancellation)
+                    await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+                else
+                    await _release.Task.ConfigureAwait(false);
+
+                if (ThrowOwnCancellation)
+                    throw new OperationCanceledException("The plugin's own operation was cancelled.");
+                if (FailInitialize)
+                    throw new InvalidOperationException("Simulated initialization failure.");
             }
 
             public ValueTask ShutdownAsync(CancellationToken cancellationToken)
