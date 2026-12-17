@@ -26,6 +26,7 @@ namespace TurboHTTP.Testing
         private readonly Queue<MockHistoryEntry> _history = new Queue<MockHistoryEntry>();
         private readonly int _historyCapacity;
         private long _nextRouteOrder;
+        private int _maxRequestBodyBytes = MockTransport.DefaultMaxCapturedBodyBytes;
 
         public MockHttpServer(int historyCapacity = 256)
         {
@@ -36,30 +37,69 @@ namespace TurboHTTP.Testing
         }
 
         /// <summary>
-        /// Registers a new mock route for the given HTTP method and path pattern.
+        /// Most bytes of a stream, factory or file request body the server reads before matching (#1241).
+        /// Body predicates, handlers (<see cref="MockRequestContext.Body"/>) and the history see at most this
+        /// many bytes; <see cref="MockRequestContext.IsBodyTruncated"/> reports a longer body. A one-shot
+        /// (non-seekable) stream body is consumed by this read, as a real server would consume it. Buffered
+        /// bodies are seen whole. Default <see cref="MockTransport.DefaultMaxCapturedBodyBytes"/>.
+        /// </summary>
+        /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
+        public int MaxRequestBodyBytes
+        {
+            get => Volatile.Read(ref _maxRequestBodyBytes);
+            set
+            {
+                if (value < 0)
+                    throw new ArgumentOutOfRangeException(nameof(value), "Max request body bytes must be >= 0.");
+                Volatile.Write(ref _maxRequestBodyBytes, value);
+            }
+        }
+
+        /// <summary>
+        /// Starts a mock route for the given HTTP method and path pattern. The route is published (seen by
+        /// requests) only when the builder's <c>Respond</c> or <c>RespondSequence</c> is called, with the
+        /// conditions configured so far; a later builder call republishes it atomically (#1070).
+        /// A builder is not thread-safe: configure it from one thread.
         /// </summary>
         public MockRouteBuilder When(HttpMethod method, string pathPattern)
         {
             if (string.IsNullOrWhiteSpace(pathPattern))
                 throw new ArgumentException("Path pattern is required.", nameof(pathPattern));
 
-            var route = new MockRoute
-            {
-                Method = method,
-                PathPattern = pathPattern,
-                Handler = _ => new ValueTask<MockResponse>(new MockResponse()),
-                Priority = 0,
-                RemainingInvocations = null,
-                RouteId = "route-" + Guid.NewGuid().ToString("N")
-            };
+            return new MockRouteBuilder(this, method, pathPattern, "route-" + Guid.NewGuid().ToString("N"));
+        }
 
+        /// <summary>
+        /// Publishes <paramref name="next"/>: adds it, or replaces <paramref name="previous"/> (the instance the
+        /// same builder published before) in place, keeping its registration order and, unless
+        /// <paramref name="resetInvocations"/>, its remaining invocations. A route removed or cleared since is
+        /// not brought back. Returns the published instance.
+        /// </summary>
+        private MockRoute PublishRoute(MockRoute previous, MockRoute next, bool resetInvocations)
+        {
             lock (_lock)
             {
-                route.RegistrationOrder = _nextRouteOrder++;
-                _routes.Add(route);
-            }
+                if (previous == null)
+                {
+                    next.RegistrationOrder = _nextRouteOrder++;
+                    next.IsPublished = true;
+                    _routes.Add(next);
+                    return next;
+                }
 
-            return new MockRouteBuilder(route);
+                if (!previous.IsPublished)
+                    return previous;
+
+                var index = _routes.IndexOf(previous);
+                next.RegistrationOrder = previous.RegistrationOrder;
+                if (!resetInvocations)
+                    next.RemainingInvocations = previous.RemainingInvocations;
+
+                previous.IsPublished = false;
+                next.IsPublished = true;
+                _routes[index] = next;
+                return next;
+            }
         }
 
         /// <summary>
@@ -76,6 +116,7 @@ namespace TurboHTTP.Testing
                 {
                     if (string.Equals(_routes[i].RouteId, routeId, StringComparison.OrdinalIgnoreCase))
                     {
+                        _routes[i].IsPublished = false;
                         _routes.RemoveAt(i);
                         return true;
                     }
@@ -92,6 +133,8 @@ namespace TurboHTTP.Testing
         {
             lock (_lock)
             {
+                for (int i = 0; i < _routes.Count; i++)
+                    _routes[i].IsPublished = false;
                 _routes.Clear();
             }
         }
@@ -137,8 +180,20 @@ namespace TurboHTTP.Testing
             cancellationToken.ThrowIfCancellationRequested();
 
             var started = Stopwatch.StartNew();
-            var route = TryMatchRoute(request, context, cancellationToken);
+
+            // #1241: a stream, factory or file body is read (bounded) before matching, so body predicates,
+            // handlers and the history see its bytes. MockTransport shares a complete capture through the
+            // context, so a body is not read twice.
+            var body = await ReadRequestBodyAsync(request, context, cancellationToken);
+            var mockContext = new MockRequestContext(
+                request,
+                context,
+                cancellationToken,
+                body.Bytes,
+                body.State == MockBodyCapture.Truncated);
+            var route = TryMatchRoute(request, mockContext);
             var matchedRouteId = route?.RouteId;
+            var historyBody = body.Bytes ?? Array.Empty<byte>();
 
             try
             {
@@ -154,7 +209,6 @@ namespace TurboHTTP.Testing
                 }
                 else
                 {
-                    var mockContext = new MockRequestContext(request, context, cancellationToken);
                     responseModel = await route.Handler(mockContext);
                     if (responseModel == null)
                         responseModel = new MockResponse();
@@ -171,19 +225,19 @@ namespace TurboHTTP.Testing
                     request: request);
 
                 started.Stop();
-                RecordHistory(request, matchedRouteId, (int)response.StatusCode, started.Elapsed);
+                RecordHistory(request, historyBody, matchedRouteId, (int)response.StatusCode, started.Elapsed);
                 return response;
             }
             catch (OperationCanceledException)
             {
                 started.Stop();
-                RecordHistory(request, matchedRouteId, 499, started.Elapsed);
+                RecordHistory(request, historyBody, matchedRouteId, 499, started.Elapsed);
                 throw;
             }
             catch (Exception ex)
             {
                 started.Stop();
-                RecordHistory(request, matchedRouteId, 500, started.Elapsed);
+                RecordHistory(request, historyBody, matchedRouteId, 500, started.Elapsed);
 
                 return new UHttpResponse(
                     statusCode: HttpStatusCode.InternalServerError,
@@ -261,65 +315,122 @@ namespace TurboHTTP.Testing
             }
         }
 
-        private MockRoute TryMatchRoute(
+        private async ValueTask<MockCapturedBody> ReadRequestBodyAsync(
             UHttpRequest request,
             RequestContext context,
             CancellationToken cancellationToken)
         {
-            MockRoute best = null;
-            int bestPriority = int.MinValue;
-            long bestOrder = long.MaxValue;
+            var maxBytes = MaxRequestBodyBytes;
+            var shared = context.GetState<MockCapturedBody>(MockRequestBodyReader.ContextStateKey);
+            if (shared != null &&
+                ReferenceEquals(shared.Request, request) &&
+                shared.Bytes != null)
+            {
+                // The transport's capture has its own cap: reuse it within this server's cap, cut it to a
+                // prefix when it is longer, and read again only when it stopped short of this cap.
+                if (shared.Bytes.Length > maxBytes ||
+                    (shared.Bytes.Length == maxBytes && shared.State == MockBodyCapture.Truncated))
+                {
+                    var prefix = new byte[maxBytes];
+                    Buffer.BlockCopy(shared.Bytes, 0, prefix, 0, maxBytes);
+                    return new MockCapturedBody(request, prefix, MockBodyCapture.Truncated);
+                }
 
-            var evalContext = new MockRequestContext(request, context, cancellationToken);
+                if (shared.State == MockBodyCapture.Complete)
+                    return shared;
+            }
 
+            return await MockRequestBodyReader.ReadAsync(
+                request,
+                maxBytes,
+                readOneShot: true,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Picks the best route for <paramref name="evalContext"/>. Candidates are snapshotted under the lock,
+        /// user matchers run outside it (#1070), and the winner is re-checked (still published, invocations
+        /// left) and its invocation counted under the lock.
+        /// </summary>
+        private MockRoute TryMatchRoute(UHttpRequest request, MockRequestContext evalContext)
+        {
+            List<MockRoute> candidates = null;
             lock (_lock)
             {
                 for (int i = 0; i < _routes.Count; i++)
                 {
                     var route = _routes[i];
-                    if (route == null)
+                    if (route == null || route.Method != request.Method)
                         continue;
-                    if (route.Method != request.Method)
-                        continue;
-                    if (!PathMatches(route.PathPattern, request.Uri.AbsolutePath))
-                        continue;
-
                     if (route.RemainingInvocations.HasValue && route.RemainingInvocations.Value <= 0)
                         continue;
 
-                    var matched = true;
-                    for (int matcherIndex = 0; matcherIndex < route.Matchers.Count; matcherIndex++)
-                    {
-                        if (!route.Matchers[matcherIndex](evalContext))
-                        {
-                            matched = false;
-                            break;
-                        }
-                    }
+                    candidates ??= new List<MockRoute>();
+                    candidates.Add(route);
+                }
+            }
 
-                    if (!matched)
+            if (candidates == null)
+                return null;
+
+            var path = request.Uri.AbsolutePath;
+            List<MockRoute> matched = null;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                var route = candidates[i];
+                if (!PathMatches(route.PathPattern, path))
+                    continue;
+
+                var matchers = route.Matchers;
+                var isMatch = true;
+                for (int matcherIndex = 0; matcherIndex < matchers.Length; matcherIndex++)
+                {
+                    if (!matchers[matcherIndex](evalContext))
+                    {
+                        isMatch = false;
+                        break;
+                    }
+                }
+
+                if (!isMatch)
+                    continue;
+
+                matched ??= new List<MockRoute>();
+                matched.Add(route);
+            }
+
+            if (matched == null)
+                return null;
+
+            lock (_lock)
+            {
+                MockRoute best = null;
+                for (int i = 0; i < matched.Count; i++)
+                {
+                    var route = matched[i];
+                    if (!route.IsPublished)
+                        continue;
+                    if (route.RemainingInvocations.HasValue && route.RemainingInvocations.Value <= 0)
                         continue;
 
-                    if (route.Priority > bestPriority ||
-                        (route.Priority == bestPriority && route.RegistrationOrder < bestOrder))
+                    if (best == null ||
+                        route.Priority > best.Priority ||
+                        (route.Priority == best.Priority && route.RegistrationOrder < best.RegistrationOrder))
                     {
                         best = route;
-                        bestPriority = route.Priority;
-                        bestOrder = route.RegistrationOrder;
                     }
                 }
 
                 if (best != null && best.RemainingInvocations.HasValue)
-                {
                     best.RemainingInvocations = best.RemainingInvocations.Value - 1;
-                }
-            }
 
-            return best;
+                return best;
+            }
         }
 
         private void RecordHistory(
             UHttpRequest request,
+            byte[] requestBody,
             string routeId,
             int responseStatusCode,
             TimeSpan duration)
@@ -330,9 +441,7 @@ namespace TurboHTTP.Testing
                 Method = request.Method,
                 Path = request.Uri.AbsolutePath,
                 RequestHeaders = request.Headers.Clone(),
-                RequestBody = request.TryGetBufferedContent(out var requestBody) && !requestBody.IsEmpty
-                    ? requestBody.ToArray()
-                    : Array.Empty<byte>(),
+                RequestBody = requestBody,
                 RouteId = routeId,
                 ResponseStatusCode = responseStatusCode,
                 Duration = duration
@@ -436,28 +545,78 @@ namespace TurboHTTP.Testing
                 key => new Regex(key, RegexOptions.CultureInvariant));
         }
 
+        /// <summary>
+        /// Configures a route started by <see cref="When"/>. The route is published when
+        /// <c>Respond</c> or <c>RespondSequence</c> is called; each later call republishes an immutable copy
+        /// atomically. Not thread-safe: configure a builder from one thread.
+        /// </summary>
         public sealed class MockRouteBuilder
         {
-            private readonly MockRoute _route;
+            private readonly MockHttpServer _server;
+            private readonly HttpMethod _method;
+            private readonly string _pathPattern;
+            private readonly string _routeId;
+            private readonly List<Func<MockRequestContext, bool>> _matchers = new List<Func<MockRequestContext, bool>>();
+            private int _priority;
+            private int? _times;
+            private Func<MockRequestContext, ValueTask<MockResponse>> _handler;
+            private MockRoute _published;
 
-            internal MockRouteBuilder(MockRoute route)
+            internal MockRouteBuilder(MockHttpServer server, HttpMethod method, string pathPattern, string routeId)
             {
-                _route = route ?? throw new ArgumentNullException(nameof(route));
+                _server = server ?? throw new ArgumentNullException(nameof(server));
+                _method = method;
+                _pathPattern = pathPattern;
+                _routeId = routeId;
             }
 
-            public string RouteId => _route.RouteId;
+            public string RouteId => _routeId;
 
             public MockRouteBuilder Priority(int value)
             {
-                _route.Priority = value;
-                return this;
+                _priority = value;
+                return Republish(resetInvocations: false);
             }
 
             public MockRouteBuilder Times(int count)
             {
                 if (count <= 0)
                     throw new ArgumentOutOfRangeException(nameof(count), "Times must be > 0.");
-                _route.RemainingInvocations = count;
+                _times = count;
+                return Republish(resetInvocations: true);
+            }
+
+            private MockRouteBuilder AddMatcher(Func<MockRequestContext, bool> matcher)
+            {
+                _matchers.Add(matcher);
+                return Republish(resetInvocations: false);
+            }
+
+            private MockRouteBuilder Publish(Func<MockRequestContext, ValueTask<MockResponse>> handler)
+            {
+                _handler = handler;
+                return Republish(resetInvocations: false);
+            }
+
+            // Before the first Respond the configuration is only staged; afterwards every change swaps in a
+            // new immutable route (matchers copied to an array) under the server lock (#1070).
+            private MockRouteBuilder Republish(bool resetInvocations)
+            {
+                if (_handler == null)
+                    return this;
+
+                var next = new MockRoute
+                {
+                    Method = _method,
+                    PathPattern = _pathPattern,
+                    Handler = _handler,
+                    Priority = _priority,
+                    RemainingInvocations = _times,
+                    RouteId = _routeId,
+                    Matchers = _matchers.ToArray()
+                };
+
+                _published = _server.PublishRoute(_published, next, resetInvocations);
                 return this;
             }
 
@@ -467,12 +626,11 @@ namespace TurboHTTP.Testing
                     throw new ArgumentException("Header name is required.", nameof(name));
                 if (predicate == null) throw new ArgumentNullException(nameof(predicate));
 
-                _route.Matchers.Add(ctx =>
+                return AddMatcher(ctx =>
                 {
                     var value = ctx.Headers.Get(name);
                     return value != null && predicate(value);
                 });
-                return this;
             }
 
             public MockRouteBuilder WithQuery(string name, Func<string, bool> predicate)
@@ -481,29 +639,27 @@ namespace TurboHTTP.Testing
                     throw new ArgumentException("Query name is required.", nameof(name));
                 if (predicate == null) throw new ArgumentNullException(nameof(predicate));
 
-                _route.Matchers.Add(ctx =>
+                return AddMatcher(ctx =>
                 {
                     var value = GetQueryParameter(ctx.Query, name);
                     return value != null && predicate(value);
                 });
-                return this;
             }
 
             public MockRouteBuilder WithBody(Func<byte[], bool> predicate)
             {
                 if (predicate == null) throw new ArgumentNullException(nameof(predicate));
-                _route.Matchers.Add(ctx =>
+                return AddMatcher(ctx =>
                     predicate(ctx.TryGetBufferedBody(out var body) && !body.IsEmpty
                         ? body.ToArray()
                         : Array.Empty<byte>()));
-                return this;
             }
 
             public MockRouteBuilder WithJsonBody<T>(Func<T, bool> predicate)
             {
                 if (predicate == null) throw new ArgumentNullException(nameof(predicate));
 
-                _route.Matchers.Add(ctx =>
+                return AddMatcher(ctx =>
                 {
                     if (!ctx.TryGetBufferedBody(out var body))
                         return false;
@@ -523,26 +679,22 @@ namespace TurboHTTP.Testing
                         return false;
                     }
                 });
-
-                return this;
             }
 
             public MockRouteBuilder Respond(Func<MockResponseBuilder, MockResponseBuilder> configure)
             {
                 if (configure == null) throw new ArgumentNullException(nameof(configure));
-                _route.Handler = _ =>
+                return Publish(_ =>
                 {
                     var builder = configure(new MockResponseBuilder());
                     var response = (builder ?? new MockResponseBuilder()).Build();
                     return new ValueTask<MockResponse>(response);
-                };
-                return this;
+                });
             }
 
             public MockRouteBuilder Respond(Func<MockRequestContext, ValueTask<MockResponse>> handler)
             {
-                _route.Handler = handler ?? throw new ArgumentNullException(nameof(handler));
-                return this;
+                return Publish(handler ?? throw new ArgumentNullException(nameof(handler)));
             }
 
             public MockRouteBuilder RespondSequence(params Func<MockResponseBuilder, MockResponseBuilder>[] sequence)
@@ -560,7 +712,7 @@ namespace TurboHTTP.Testing
                 }
 
                 var gate = new object();
-                _route.Handler = _ =>
+                return Publish(_ =>
                 {
                     lock (gate)
                     {
@@ -582,9 +734,7 @@ namespace TurboHTTP.Testing
                             Delay = next.Delay
                         });
                     }
-                };
-
-                return this;
+                });
             }
 
             private static string GetQueryParameter(string query, string name)
