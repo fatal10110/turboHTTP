@@ -98,7 +98,9 @@ namespace TurboHTTP.WebSocket
         private long _lastActivityUtcTicks;
         private long _lastApplicationMessageStopwatchTimestamp;
         private long _lastPongTimestamp;
-        private long _lastPingTimestamp;
+        // The last keep-alive Ping (counter and send timestamp), published before its write so a Pong that
+        // arrives at once is matched (#1130). Written by the keep-alive loop, read by the receive loop; Volatile.
+        private KeepAlivePing _lastPing;
         private long _pingCounter;
         private long _lastPongCounter;
 
@@ -608,5 +610,18 @@ namespace TurboHTTP.WebSocket
                 closeReason: effectiveMessage);
         }
 
+        /// <summary>One keep-alive Ping: the counter it carries and its Stopwatch send timestamp (#1130).</summary>
+        private sealed class KeepAlivePing
+        {
+            public KeepAlivePing(long counter, long timestamp)
+            {
+                Counter = counter;
+                Timestamp = timestamp;
+            }
+
+            public long Counter { get; }
+
+            public long Timestamp { get; }
+        }
     }
 }
