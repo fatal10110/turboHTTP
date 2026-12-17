@@ -140,6 +140,47 @@ namespace TurboHTTP.Tests.Transport.Http1
             });
         }
 
+        [Test]
+        public void Dispose_DuringPendingRacedHeadRead_AbandonsTheBufferAtOnce()
+        {
+            AssertAsync.Run(async () =>
+            {
+                // A head-phase read raced against its token (#293) that the platform never ends: Dispose
+                // must leave the buffer to the GC right away, not wait for the token or the socket
+                // (ActiveCount is the soak harness's leak oracle).
+                var stream = new NeverEndingStream();
+                long activeBefore = ByteArrayPool.GetDiagnostics().ActiveCount;
+                var reader = new Http11ResponseParser.BufferedStreamReader(stream);
+                using (var cts = new CancellationTokenSource())
+                {
+                    var lineTask = reader.ReadLineAsync(cts.Token, 8192);
+                    Assert.IsTrue(stream.ReadStarted, "the head read must be pending in the stream");
+                    Assert.IsFalse(lineTask.IsCompleted);
+
+                    var before = ByteArrayPool.GetDiagnostics();
+                    reader.Dispose();
+                    var after = ByteArrayPool.GetDiagnostics();
+
+                    Assert.AreEqual(1, after.AbandonCount - before.AbandonCount,
+                        "a pending raced head read keeps the buffer: it goes to the GC");
+                    Assert.AreEqual(0, after.ReturnCount - before.ReturnCount);
+                    Assert.AreEqual(activeBefore, after.ActiveCount,
+                        "Dispose released the reader's buffer at once");
+
+                    cts.Cancel();
+                    Assert.IsInstanceOf<OperationCanceledException>(await CaptureAsync(() => lineTask));
+
+                    var end = ByteArrayPool.GetDiagnostics();
+                    Assert.AreEqual(after.ReturnCount, end.ReturnCount, "the read's exit releases nothing again");
+                    Assert.AreEqual(after.AbandonCount, end.AbandonCount);
+                    Assert.AreEqual(activeBefore, end.ActiveCount);
+                }
+
+                // The abandoned socket read ends later; its end disposes the stream.
+                stream.Complete();
+            });
+        }
+
         private static async Task<Exception> CaptureAsync(Func<Task> operation)
         {
             try
@@ -152,6 +193,44 @@ namespace TurboHTTP.Tests.Transport.Http1
             }
 
             return null;
+        }
+
+        // Its read stays pending until Complete, like a socket read the platform never ends (#293).
+        private sealed class NeverEndingStream : Stream
+        {
+            private readonly TaskCompletionSource<int> _read =
+                new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public bool ReadStarted { get; private set; }
+
+            public void Complete() => _read.TrySetResult(0);
+
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => throw new NotSupportedException();
+
+            public override long Position
+            {
+                get => throw new NotSupportedException();
+                set => throw new NotSupportedException();
+            }
+
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            {
+                ReadStarted = true;
+                return _read.Task;
+            }
+
+            public override void Flush()
+            {
+            }
+
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         }
 
         // Returns its two chunks from two reads (synchronously), running a callback before the second.

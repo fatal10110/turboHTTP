@@ -1206,10 +1206,20 @@ namespace TurboHTTP.Transport.Http1
 
                 bool abandon = TryAbandonBodyReadOnDispose();
 
+                // A head read raced against its token (#293) and still pending may never end on Mono
+                // or IL2CPP: its buffer goes to the GC now (as before #1176) rather than waiting for
+                // the token or the socket. Decided once here: a race read that completes after this
+                // check must not turn the release into a pool return while its method still copies.
+                var raceRead = Volatile.Read(ref _raceRead);
+                if (raceRead != null && !raceRead.IsCompleted)
+                    abandon = true;
+
                 // A buffer that goes to the GC is safe at once even while a method still reads it;
                 // a pool return waits for the last running method (ExitOperation).
-                if (abandon || Volatile.Read(ref _activeOperations) == 0)
-                    ReleaseBuffers(abandon);
+                if (abandon)
+                    ReleaseBuffers(abandon: true);
+                else if (Volatile.Read(ref _activeOperations) == 0)
+                    ReleaseBuffers(abandon: false);
             }
 
             // Runs once, from Dispose or from the exit of the last operation that was running when
@@ -1588,7 +1598,8 @@ namespace TurboHTTP.Transport.Http1
                     // the token fired and the transport disposed the connection, so the token wins
                     // the race and the read is abandoned. The abandoned read keeps the buffer
                     // (Dispose leaves it to the GC) and its end disposes the stream.
-                    _raceRead = pending;
+                    // Published before the await so a concurrent Dispose sees it (Volatile: ARM64).
+                    Volatile.Write(ref _raceRead, pending);
                     read = await AbandonableTask.WaitAsync(pending, ct, _stream).ConfigureAwait(false);
                     _raceRead = null;
                 }
