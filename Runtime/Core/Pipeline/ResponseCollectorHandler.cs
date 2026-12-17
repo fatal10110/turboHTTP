@@ -75,15 +75,17 @@ namespace TurboHTTP.Core
             if (!TryClaimCompletion(out var stagedResponse))
                 return;
 
-            stagedResponse?.Dispose();
+            Exception failure = responseError;
             if (Internal.CancellationClassification.TryGetCallerCancellation(
                     responseError, _cancellationToken, out var canceled))
             {
-                _tcs.TrySetException(canceled);
-                return;
+                failure = canceled;
             }
 
-            _tcs.TrySetException(responseError);
+            // Resolve before disposing the staged response: its Dispose runs the body owner and the
+            // request-release callbacks (user code), and a throw there must not leave the task pending (#537).
+            _tcs.TrySetException(failure);
+            stagedResponse?.Dispose();
         }
 
         /// <summary>
@@ -97,25 +99,23 @@ namespace TurboHTTP.Core
             if (!TryClaimCompletion(out var stagedResponse))
                 return;
 
+            // Resolve before disposing the staged response, so a throwing Dispose cannot leave the task
+            // pending (#537).
+            _tcs.TrySetException(ClassifyFailure(ex));
             stagedResponse?.Dispose();
+        }
 
+        private Exception ClassifyFailure(Exception ex)
+        {
             if (ex is OperationCanceledException operationCanceledException)
-            {
-                _tcs.TrySetException(operationCanceledException);
-                return;
-            }
+                return operationCanceledException;
 
             if (Internal.CancellationClassification.TryGetCallerCancellation(ex, _cancellationToken, out var canceled))
-            {
-                _tcs.TrySetException(canceled);
-                return;
-            }
+                return canceled;
 
-            var dispatchError = ex is UHttpException uHttpException
+            return ex is UHttpException uHttpException
                 ? uHttpException
                 : new UHttpException(new UHttpError(UHttpErrorType.Unknown, ex?.Message ?? "Dispatch failed.", ex));
-
-            _tcs.TrySetException(dispatchError);
         }
 
         /// <summary>
@@ -126,8 +126,10 @@ namespace TurboHTTP.Core
             if (!TryClaimCompletion(out var stagedResponse))
                 return;
 
-            stagedResponse?.Dispose();
+            // Resolve before disposing the staged response, so a throwing Dispose cannot leave the task
+            // pending (#537).
             _tcs.TrySetCanceled();
+            stagedResponse?.Dispose();
         }
 
         internal void EnsureCompleted()

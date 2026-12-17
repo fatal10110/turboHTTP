@@ -17,4 +17,18 @@ namespace TurboHTTP.Core
         /// </summary>
         object Deserialize(string json, Type type);
     }
+
+    /// <summary>
+    /// Optional companion of <see cref="IJsonBridge"/> that tells a data-level failure of
+    /// <see cref="IJsonBridge.Deserialize"/> (malformed JSON, a value that does not fit the target type)
+    /// apart from a configuration error (unsupported target type, a serializer bug). Core-only modules
+    /// cannot name the JSON module's exception type. A separate interface so an
+    /// <see cref="IJsonBridge"/> without it keeps compiling; without it every failure counts as a
+    /// configuration error.
+    /// </summary>
+    internal interface IJsonErrorClassifier
+    {
+        /// <summary>True when <paramref name="exception"/> reports bad or mismatched JSON data.</summary>
+        bool IsDataError(Exception exception);
+    }
 }

@@ -119,6 +119,12 @@ namespace TurboHTTP.JSON.Lite
                     WriteString(g.ToString());
                     break;
 
+                // OriginalString, not AbsoluteUri: it exists for relative URIs too and keeps the text the
+                // caller built; LiteJsonSerializer reads an absolute one back with new Uri(s) (#1045).
+                case Uri u:
+                    WriteString(u.OriginalString);
+                    break;
+
                 case Enum e:
                     WriteEnum(e);
                     break;
