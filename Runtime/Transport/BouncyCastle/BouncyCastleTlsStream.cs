@@ -352,10 +352,10 @@ namespace TurboHTTP.Transport.BouncyCastle
         /// <summary>
         /// Queues close_notify and starts writing it when no write owns the record stream;
         /// otherwise (or when the engine refuses) returns null and the socket is closed as is.
-        /// The returned task holds <c>_writeGate</c> until the write ends. A flush the read path
-        /// started and that is still writing is returned instead (#913): it drains the queue,
-        /// close_notify included, before it ends, unless a writer took the gate meanwhile (then
-        /// the socket closes as is when it ends, as for any writer holding the gate).
+        /// The returned task holds <c>_writeGate</c> until the write ends. When the gate is held
+        /// by a flush the read path started (#913), that flush is returned instead: it re-checks
+        /// the queue after its write and drains close_notify too. Any other gate holder closes
+        /// the socket as is.
         /// </summary>
         private Task StartCloseNotify()
         {
@@ -366,12 +366,17 @@ namespace TurboHTTP.Transport.BouncyCastle
                     _protocol.Close();
                 }
 
-                Task replyFlush = Volatile.Read(ref _replyFlush);
-                if (replyFlush != null && !replyFlush.IsCompleted)
-                    return replyFlush;
-
-                if (!HasPendingOutput() || !_writeGate.Wait(0))
+                if (!HasPendingOutput())
                     return null;
+
+                if (!_writeGate.Wait(0))
+                {
+                    // A reply flush holding the gate re-checks the queue after its write, so it
+                    // also drains close_notify (#913). One that already released the gate is never
+                    // relied on: the free gate was taken here instead.
+                    Task replyFlush = Volatile.Read(ref _replyFlush);
+                    return replyFlush != null && !replyFlush.IsCompleted ? replyFlush : null;
+                }
             }
             catch
             {

@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Net.Security;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -125,6 +126,32 @@ namespace TurboHTTP.Tests.Transport.Tls
             });
         }
 
+        [Test]
+        public void Dispose_WritesCloseNotify_WhenAnUnfinishedReplyFlushNoLongerHoldsTheGate()
+        {
+            RunWithServer(BouncyCastleLoopbackServer.DrainUntilClosed, async (provider, port) =>
+            {
+                var (secure, inner) = await HandshakeAsync(provider, port);
+
+                // The state a reply flush is in after its last queue check and before its task
+                // completes: still running, gate released, close_notify not queued when it looked.
+                // The test assembly does not reference the BouncyCastle assembly, hence reflection.
+                var replyFlush = secure.GetType().GetField("_replyFlush", BindingFlags.Instance | BindingFlags.NonPublic);
+                Assert.IsNotNull(replyFlush, "BouncyCastleTlsStream._replyFlush not found.");
+                var unfinished = new TaskCompletionSource<bool>();
+                replyFlush.SetValue(secure, unfinished.Task);
+
+                int writesBefore = inner.WriteCalls;
+                secure.Dispose();
+
+                // Disposal must take the free gate and write close_notify itself (RFC 8446 section
+                // 6.1); relying on the unfinished flush would close the socket without it.
+                Assert.Greater(inner.WriteCalls, writesBefore, "Dispose must write close_notify through the free gate.");
+                await AwaitBounded(inner.Disposed, "The inner stream must be disposed once close_notify is written.");
+                unfinished.TrySetResult(true);
+            });
+        }
+
         private static void SendPayloadThenCloseNotify(Stream stream)
         {
             stream.Write(Payload, 0, Payload.Length);
@@ -222,6 +249,7 @@ namespace TurboHTTP.Tests.Transport.Tls
             private int _readsArmed;
             private int _writesArmed;
             private int _disposeCalls;
+            private int _writeCalls;
 
             public ControlledStream(Stream inner)
             {
@@ -233,6 +261,7 @@ namespace TurboHTTP.Tests.Transport.Tls
             public Task Disposed => _disposed.Task;
             public bool IsDisposed => _disposed.Task.IsCompleted;
             public int DisposeCalls => Volatile.Read(ref _disposeCalls);
+            public int WriteCalls => Volatile.Read(ref _writeCalls);
 
             public void ArmReadEndsAtDispose() => Volatile.Write(ref _readsArmed, 1);
 
@@ -271,6 +300,7 @@ namespace TurboHTTP.Tests.Transport.Tls
 
             public override void Write(byte[] buffer, int offset, int count)
             {
+                Interlocked.Increment(ref _writeCalls);
                 if (Volatile.Read(ref _writesArmed) != 0)
                     throw new InvalidOperationException("The test only stalls asynchronous writes.");
                 _inner.Write(buffer, offset, count);
@@ -278,6 +308,7 @@ namespace TurboHTTP.Tests.Transport.Tls
 
             public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
             {
+                Interlocked.Increment(ref _writeCalls);
                 if (Volatile.Read(ref _writesArmed) == 0)
                     return _inner.WriteAsync(buffer, offset, count, cancellationToken);
 
