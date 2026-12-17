@@ -15,13 +15,19 @@ namespace TurboHTTP.Unity
         /// Downloads content into Application.persistentDataPath using a validated relative path.
         /// </summary>
         /// <remarks>
-        /// The body is streamed to a temporary sibling file and promoted atomically, so it is not limited
-        /// by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 or integrity mismatch
+        /// The body is streamed to a temporary sibling file and then promoted (an atomic replace where the
+        /// platform supports one, see <see cref="UnityAtomicWriteOptions.RequireAtomicReplace"/>), so it is
+        /// not limited by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 or integrity mismatch
         /// throws <see cref="UHttpException"/> (<see cref="UHttpErrorType.Unknown"/>) and leaves the
         /// destination untouched. There is no resume; an interrupted download starts over.
         /// The client's request timeout covers only the time until the response headers arrive; the
         /// body is not bounded by it, so bound a long or possibly stalled body with
         /// <paramref name="cancellationToken"/>.
+        /// The Unity data directory is read on the main thread at startup (BeforeSceneLoad), so the
+        /// helper may be called from any thread. Called off the main thread before that (or in Edit Mode
+        /// before any main-thread call), it fails through the returned task with
+        /// <see cref="InvalidOperationException"/>. An invalid <paramref name="relativePath"/> throws
+        /// <see cref="ArgumentException"/> synchronously.
         /// </remarks>
         public static Task<string> DownloadToPersistentDataAsync(
             this UHttpClient client,
@@ -33,7 +39,7 @@ namespace TurboHTTP.Unity
             return DownloadToUnityPathAsync(
                 client,
                 url,
-                Application.persistentDataPath,
+                UnityDataRoot.PersistentData,
                 relativePath,
                 writeOptions: null,
                 cancellationToken);
@@ -43,13 +49,19 @@ namespace TurboHTTP.Unity
         /// Downloads content into Application.persistentDataPath using optional atomic-write options.
         /// </summary>
         /// <remarks>
-        /// The body is streamed to a temporary sibling file and promoted atomically, so it is not limited
-        /// by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 or integrity mismatch
+        /// The body is streamed to a temporary sibling file and then promoted (an atomic replace where the
+        /// platform supports one, see <see cref="UnityAtomicWriteOptions.RequireAtomicReplace"/>), so it is
+        /// not limited by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 or integrity mismatch
         /// throws <see cref="UHttpException"/> (<see cref="UHttpErrorType.Unknown"/>) and leaves the
         /// destination untouched. There is no resume; an interrupted download starts over.
         /// The client's request timeout covers only the time until the response headers arrive; the
         /// body is not bounded by it, so bound a long or possibly stalled body with
         /// <paramref name="cancellationToken"/>.
+        /// The Unity data directory is read on the main thread at startup (BeforeSceneLoad), so the
+        /// helper may be called from any thread. Called off the main thread before that (or in Edit Mode
+        /// before any main-thread call), it fails through the returned task with
+        /// <see cref="InvalidOperationException"/>. An invalid <paramref name="relativePath"/> throws
+        /// <see cref="ArgumentException"/> synchronously.
         /// </remarks>
         public static Task<string> DownloadToPersistentDataAsync(
             this UHttpClient client,
@@ -62,7 +74,7 @@ namespace TurboHTTP.Unity
             return DownloadToUnityPathAsync(
                 client,
                 url,
-                Application.persistentDataPath,
+                UnityDataRoot.PersistentData,
                 relativePath,
                 writeOptions,
                 cancellationToken);
@@ -72,13 +84,19 @@ namespace TurboHTTP.Unity
         /// Downloads content into Application.temporaryCachePath using a validated relative path.
         /// </summary>
         /// <remarks>
-        /// The body is streamed to a temporary sibling file and promoted atomically, so it is not limited
-        /// by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 or integrity mismatch
+        /// The body is streamed to a temporary sibling file and then promoted (an atomic replace where the
+        /// platform supports one, see <see cref="UnityAtomicWriteOptions.RequireAtomicReplace"/>), so it is
+        /// not limited by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 or integrity mismatch
         /// throws <see cref="UHttpException"/> (<see cref="UHttpErrorType.Unknown"/>) and leaves the
         /// destination untouched. There is no resume; an interrupted download starts over.
         /// The client's request timeout covers only the time until the response headers arrive; the
         /// body is not bounded by it, so bound a long or possibly stalled body with
         /// <paramref name="cancellationToken"/>.
+        /// The Unity data directory is read on the main thread at startup (BeforeSceneLoad), so the
+        /// helper may be called from any thread. Called off the main thread before that (or in Edit Mode
+        /// before any main-thread call), it fails through the returned task with
+        /// <see cref="InvalidOperationException"/>. An invalid <paramref name="relativePath"/> throws
+        /// <see cref="ArgumentException"/> synchronously.
         /// </remarks>
         public static Task<string> DownloadToTempCacheAsync(
             this UHttpClient client,
@@ -90,7 +108,7 @@ namespace TurboHTTP.Unity
             return DownloadToUnityPathAsync(
                 client,
                 url,
-                Application.temporaryCachePath,
+                UnityDataRoot.TemporaryCache,
                 relativePath,
                 writeOptions: null,
                 cancellationToken);
@@ -100,13 +118,19 @@ namespace TurboHTTP.Unity
         /// Downloads content into Application.temporaryCachePath using optional atomic-write options.
         /// </summary>
         /// <remarks>
-        /// The body is streamed to a temporary sibling file and promoted atomically, so it is not limited
-        /// by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 or integrity mismatch
+        /// The body is streamed to a temporary sibling file and then promoted (an atomic replace where the
+        /// platform supports one, see <see cref="UnityAtomicWriteOptions.RequireAtomicReplace"/>), so it is
+        /// not limited by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 or integrity mismatch
         /// throws <see cref="UHttpException"/> (<see cref="UHttpErrorType.Unknown"/>) and leaves the
         /// destination untouched. There is no resume; an interrupted download starts over.
         /// The client's request timeout covers only the time until the response headers arrive; the
         /// body is not bounded by it, so bound a long or possibly stalled body with
         /// <paramref name="cancellationToken"/>.
+        /// The Unity data directory is read on the main thread at startup (BeforeSceneLoad), so the
+        /// helper may be called from any thread. Called off the main thread before that (or in Edit Mode
+        /// before any main-thread call), it fails through the returned task with
+        /// <see cref="InvalidOperationException"/>. An invalid <paramref name="relativePath"/> throws
+        /// <see cref="ArgumentException"/> synchronously.
         /// </remarks>
         public static Task<string> DownloadToTempCacheAsync(
             this UHttpClient client,
@@ -119,7 +143,7 @@ namespace TurboHTTP.Unity
             return DownloadToUnityPathAsync(
                 client,
                 url,
-                Application.temporaryCachePath,
+                UnityDataRoot.TemporaryCache,
                 relativePath,
                 writeOptions,
                 cancellationToken);
@@ -141,7 +165,7 @@ namespace TurboHTTP.Unity
         private static async Task<string> DownloadToUnityPathAsync(
             UHttpClient client,
             string url,
-            string rootPath,
+            UnityDataRoot root,
             string relativePath,
             UnityAtomicWriteOptions writeOptions,
             CancellationToken cancellationToken)
@@ -151,6 +175,9 @@ namespace TurboHTTP.Unity
                 throw new ArgumentException("URL cannot be null or empty.", nameof(url));
             if (string.IsNullOrWhiteSpace(relativePath))
                 throw new ArgumentException("Path cannot be null or empty.", nameof(relativePath));
+
+            // Resolved inside the task (#1002): a failure here faults the returned task.
+            var rootPath = ResolveDataRoot(root);
             if (string.IsNullOrWhiteSpace(rootPath))
                 throw new InvalidOperationException("Unity data path is unavailable.");
 
@@ -175,6 +202,69 @@ namespace TurboHTTP.Unity
                 .ConfigureAwait(false);
 
             return resolvedPath;
+        }
+
+        private enum UnityDataRoot
+        {
+            PersistentData,
+            TemporaryCache
+        }
+
+        // Application.persistentDataPath and temporaryCachePath are main-thread only (#1002); the
+        // helpers may run on any thread, so both are read once on the main thread at startup.
+        // Volatile: written on the main thread, read on any thread (ARM64 / IL2CPP memory model).
+        private static string s_persistentDataPath;
+        private static string s_temporaryCachePath;
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
+        private static void CacheDataPaths()
+        {
+            Volatile.Write(ref s_persistentDataPath, Application.persistentDataPath);
+            Volatile.Write(ref s_temporaryCachePath, Application.temporaryCachePath);
+        }
+
+        // Test seams: the cached roots (null = not cached yet).
+        internal static string CachedPersistentDataPath
+        {
+            get => Volatile.Read(ref s_persistentDataPath);
+            set => Volatile.Write(ref s_persistentDataPath, value);
+        }
+
+        internal static string CachedTemporaryCachePath
+        {
+            get => Volatile.Read(ref s_temporaryCachePath);
+            set => Volatile.Write(ref s_temporaryCachePath, value);
+        }
+
+        // Before the startup cache (Edit Mode, or a call ahead of BeforeSceneLoad) the root is read
+        // lazily on the main thread; off it, nothing is read and the caller gets a clear error.
+        private static string ResolveDataRoot(UnityDataRoot root)
+        {
+            var persistent = root == UnityDataRoot.PersistentData;
+            var cached = persistent ? CachedPersistentDataPath : CachedTemporaryCachePath;
+            if (cached != null)
+                return cached;
+
+            if (!MainThreadDispatcher.IsMainThread())
+            {
+                throw new InvalidOperationException(
+                    "The Unity " + (persistent ? "persistentDataPath" : "temporaryCachePath") +
+                    " is not cached yet and can only be read on the Unity main thread. It is cached at " +
+                    "startup (BeforeSceneLoad); call this helper from the main thread before then.");
+            }
+
+            if (persistent)
+            {
+                cached = Application.persistentDataPath;
+                CachedPersistentDataPath = cached;
+            }
+            else
+            {
+                cached = Application.temporaryCachePath;
+                CachedTemporaryCachePath = cached;
+            }
+
+            return cached;
         }
 
         private static string BuildDefaultUserAgent()
