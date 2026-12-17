@@ -467,6 +467,26 @@ namespace TurboHTTP.Transport.Http2
                 long? remaining = session.ContentLength;
                 if (remaining.HasValue)
                 {
+                    if (remaining.Value == 0)
+                    {
+                        // An empty known-length body still ends the stream (RFC 9113 Section 8.1): HEADERS
+                        // went out without END_STREAM because trailers were configured, so the trailers
+                        // (or, when the provider returns none, an empty DATA frame) carry END_STREAM, as for
+                        // an empty buffered body. Without it the dispatch resets the stream with CANCEL.
+                        var emptyBodyTrailers = CollectRequestTrailers(trailerProvider, stream);
+                        if (emptyBodyTrailers != null)
+                        {
+                            await SendTrailingHeadersAsync(streamId, emptyBodyTrailers, stream, ct)
+                                .ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            await SendEmptyEndStreamDataFrameAsync(streamId, stream, ct).ConfigureAwait(false);
+                        }
+
+                        return 0;
+                    }
+
                     while (remaining.Value > 0)
                     {
                         if (stream.IsRequestBodyAborted)

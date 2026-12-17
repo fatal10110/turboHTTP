@@ -1296,20 +1296,29 @@ namespace TurboHTTP.Transport.Http2
 
         private void HandlePriorityFrame(Http2Frame frame)
         {
-            // RFC 7540 Section 6.3: PRIORITY frames are exactly 5 bytes and never stream 0.
+            // RFC 9113 Section 6.3: PRIORITY on stream 0 is a connection error of type PROTOCOL_ERROR.
             if (frame.StreamId == 0)
                 throw new Http2ProtocolException(Http2ErrorCode.ProtocolError,
                     "PRIORITY frame on stream 0");
 
-            if (frame.Length != 5)
-                throw new Http2ProtocolException(Http2ErrorCode.FrameSizeError,
-                    "PRIORITY frame payload must be 5 bytes");
+            // The priority scheme is deprecated (Section 5.3.2) and the frame never changes stream state, so
+            // its fields (dependency, weight) are ignored: a self-dependency is not an error.
+            if (frame.Length == 5)
+                return;
 
-            int dependencyStreamId = ((frame.Payload[0] & 0x7F) << 24) | (frame.Payload[1] << 16) |
-                                     (frame.Payload[2] << 8) | frame.Payload[3];
-            if (dependencyStreamId == frame.StreamId)
-                throw new Http2ProtocolException(Http2ErrorCode.ProtocolError,
-                    "PRIORITY frame cannot depend on itself");
+            // A length other than 5 is a stream error of type FRAME_SIZE_ERROR (Section 6.3): only that
+            // stream ends, every other stream continues (Section 5.4.2). The frame is valid in any stream
+            // state, but RST_STREAM is not: never on an idle stream (Section 6.4), and not again on a
+            // stream that is already closed (Sections 5.1, 5.4.2), so a frame for a stream that is not
+            // active is dropped.
+            if (!TryRemoveActiveStream(frame.StreamId, out var erroredStream))
+                return;
+
+            FailStreamUnderLease(frame.StreamId, erroredStream, new Http2ProtocolException(
+                Http2ErrorCode.FrameSizeError,
+                $"PRIORITY frame payload must be 5 bytes on stream {frame.StreamId}"));
+            TrackRecentlyResetStream(frame.StreamId);
+            QueueRstStream(frame.StreamId, Http2ErrorCode.FrameSizeError);
         }
 
         private void HandleRstStreamFrame(Http2Frame frame)
