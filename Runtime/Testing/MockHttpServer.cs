@@ -664,7 +664,8 @@ namespace TurboHTTP.Testing
             /// <remarks>
             /// Configuration errors are not swallowed: a missing JSON module
             /// (<see cref="InvalidOperationException"/>), a <typeparamref name="T"/> the serializer cannot
-            /// produce (<see cref="NotSupportedException"/>) and exceptions thrown by
+            /// produce (<see cref="NotSupportedException"/>, or a <c>JsonSerializationException</c> wrapping
+            /// one, as <c>JsonUtilitySerializer</c> throws) and exceptions thrown by
             /// <paramref name="predicate"/> propagate out of <see cref="MockHttpServer.DispatchAsync"/>.
             /// </remarks>
             public MockRouteBuilder WithJsonBody<T>(Func<T, bool> predicate)

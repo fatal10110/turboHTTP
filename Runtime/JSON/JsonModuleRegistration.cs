@@ -38,9 +38,11 @@ namespace TurboHTTP.JSON
         // responses) get Dictionary<string, object> / List<object> whatever the default is (#1034).
         private sealed class JsonSerializerBridge : IJsonBridge, IJsonDomBridge, IJsonErrorClassifier
         {
-            // The IJsonSerializer contract reports bad or mismatched data as JsonSerializationException;
-            // NotSupportedException (unsupported target type) and anything else are not data errors (#1072).
-            public bool IsDataError(Exception exception) => exception is JsonSerializationException;
+            // The IJsonSerializer contract reports bad or mismatched data as JsonSerializationException.
+            // An unsupported target type is a configuration error, not a data error (#1072): LiteJson throws
+            // NotSupportedException, JsonUtilitySerializer a JsonSerializationException wrapping one.
+            public bool IsDataError(Exception exception) =>
+                exception is JsonSerializationException && !(exception.InnerException is NotSupportedException);
 
             public string Serialize(object value, Type type) => JsonSerializer.Serialize(value, type);
 
