@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using NUnit.Framework;
+using TurboHTTP.Tests.Transport;
 using TurboHTTP.Unity;
 
 namespace TurboHTTP.Tests.UnityModule
@@ -68,7 +69,7 @@ namespace TurboHTTP.Tests.UnityModule
         {
             var current = UnityTempFileManager.ReadCurrentProcessOwner();
             if (!current.IsKnown)
-                Assert.Ignore("the process API is unavailable on this player");
+                TestRequirements.IgnoreEnvironment("the process API is unavailable on this player");
 
             Assert.AreEqual(TempSessionOwnerState.Alive, UnityTempFileManager.ProbeOwnerProcess(current));
 
