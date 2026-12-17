@@ -201,9 +201,9 @@ namespace TurboHTTP.Transport.Http1
             CancellationToken readToken,
             CancellationToken callerToken)
         {
-            HttpHeaders trailers = null;
-            int totalTrailerBytes = 0;
-            int trailerLineCount = 0;
+            // Same section rules as the buffered parser: caps (#647), obs-fold unfolding (#1430) and
+            // ResponseFieldValidator verdicts (a malformed line throws, a prohibited trailer is dropped).
+            var section = default(Http11ResponseParser.ResponseTrailerSection);
             while (true)
             {
                 var line = await AwaitReaderOperationAsync(
@@ -218,24 +218,10 @@ namespace TurboHTTP.Transport.Http1
                 }
 
                 if (line.Length == 0)
-                    break;
+                    return section.Complete();
 
-                // Same accounting as the header section (#647): bytes plus CRLF, and a line count.
-                totalTrailerBytes += line.Length + 2;
-                if (totalTrailerBytes > Http11ResponseParser.MaxTotalTrailerBytes)
-                    throw Http11ResponseException.Malformed("Response trailers exceed maximum size");
-                if (++trailerLineCount > Http11ResponseParser.MaxHeaderFieldCount)
-                    throw Http11ResponseException.Malformed("Response trailer field count exceeds maximum");
-
-                trailers ??= new HttpHeaders();
-                // Same rule as the buffered parser (ResponseFieldValidator): a malformed line throws,
-                // a well-formed prohibited trailer is dropped.
-                Http11ResponseParser.AddResponseTrailer(trailers, line);
+                section.AddLine(line);
             }
-
-            return trailers == null || trailers.Count == 0
-                ? HttpHeaders.Empty
-                : trailers;
         }
 
         private ValueTask<int> ReadFromReaderAsync(

@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.IO;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -37,6 +38,11 @@ namespace TurboHTTP.Core.Internal
     /// <c>Http11ResponseParser</c>; the whole head is capped by the caller's limit.</item>
     /// <item>Bytes are decoded as Latin-1, so obs-text reaches the field-value check intact
     /// (RFC 9110 Section 5.5).</item>
+    /// <item>An obs-fold continuation line is joined to the previous field with SP before the
+    /// value is checked, as <c>Http11ResponseParser</c> does (RFC 9112 Section 5.2, #1430); a
+    /// whitespace-led line directly after the status line is invalid (Section 2.2).
+    /// <see cref="TryParseHeaderField"/> alone still rejects any whitespace-led line, for callers
+    /// that parse one line at a time.</item>
     /// <item>Error messages never echo a field line or value.</item>
     /// </list>
     /// </summary>
@@ -178,6 +184,14 @@ namespace TurboHTTP.Core.Internal
 
                 var text = new ReadOnlySpan<char>(chars, 0, head.Length);
                 bool statusLineParsed = false;
+
+                // RFC 9112 Section 5.2 (#1430): the field being read stays pending until the next
+                // field line or the end of the head, so an obs-fold continuation joins its value (one
+                // SP per fold, the line's OWS dropped) and never becomes a field of its own. Its bytes
+                // were already charged to the caller's head cap by ReadAsync.
+                string pendingName = null;
+                string pendingValue = null;
+                StringBuilder foldedValue = null;
                 while (true)
                 {
                     int lf = text.IndexOf('\n');
@@ -215,18 +229,72 @@ namespace TurboHTTP.Core.Internal
                     }
 
                     if (line.Length == 0)
-                        return true;
+                        return pendingName == null || TryAddField(headers, pendingName, pendingValue, foldedValue, out error);
 
-                    if (!TryParseHeaderField(line, out var name, out var value, out error))
+                    if (HttpFieldSyntax.IsOws(line[0]))
+                    {
+                        // RFC 9112 Section 2.2: whitespace between the status line and the first
+                        // field line is invalid; it is not a fold of anything.
+                        if (pendingName == null)
+                        {
+                            error = "Whitespace-led line before the first response header field";
+                            return false;
+                        }
+
+                        if (foldedValue == null)
+                            foldedValue = new StringBuilder(pendingValue);
+
+                        var continuation = HttpFieldSyntax.TrimOws(line);
+                        if (continuation.Length != 0)
+                        {
+                            if (foldedValue.Length != 0)
+                                foldedValue.Append(' ');
+                            foldedValue.Append(continuation);
+                        }
+
+                        continue;
+                    }
+
+                    if (pendingName != null)
+                    {
+                        if (!TryAddField(headers, pendingName, pendingValue, foldedValue, out error))
+                            return false;
+                        foldedValue = null;
+                    }
+
+                    if (!TryParseHeaderField(line, out pendingName, out pendingValue, out error))
                         return false;
-
-                    headers.Add(name, value);
                 }
             }
             finally
             {
                 ArrayPool<char>.Shared.Return(chars);
             }
+        }
+
+        // Adds one parsed field. A value joined from obs-fold lines (foldedValue non-null) is checked
+        // again as a whole: the continuation text was never checked (RFC 9112 Section 5.2).
+        private static bool TryAddField(
+            HttpHeaders headers,
+            string name,
+            string value,
+            StringBuilder foldedValue,
+            out string error)
+        {
+            error = null;
+            if (foldedValue != null)
+            {
+                value = foldedValue.ToString();
+                var reason = HttpFieldSyntax.GetFieldValueRejectReason(name, value);
+                if (reason != null)
+                {
+                    error = "Response header " + reason;
+                    return false;
+                }
+            }
+
+            headers.Add(name, value);
+            return true;
         }
 
         /// <summary>

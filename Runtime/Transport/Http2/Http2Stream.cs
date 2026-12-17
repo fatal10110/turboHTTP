@@ -837,8 +837,12 @@ namespace TurboHTTP.Transport.Http2
                 return;
             }
 
-            // IsResponseCompleted just turned true: an uploader blocked on the send window stops now
-            // (RFC 9113 Section 8.1: e.g. an early 413 while the request body is still flowing).
+            // Wake an uploader blocked on the send window so it re-checks IsRequestBodyAborted: a response
+            // body the reader abandoned publishes no wake-up of its own and completes the stream here. A
+            // completed response alone does not stop the upload (IsRequestBodyAborted ignores completion;
+            // RFC 9113 Section 8.1 leaves that to the server's RST_STREAM(NO_ERROR)), so such a waiter just
+            // waits again until the request token ends the upload without an error for the delivered
+            // response (#711, Http2Connection.DispatchAsync).
             _connection?.WakeSendWindowWaiters();
 
             try

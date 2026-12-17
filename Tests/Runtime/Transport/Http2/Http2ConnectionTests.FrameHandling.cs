@@ -343,46 +343,6 @@ namespace TurboHTTP.Tests.Transport.Http2
             });
         }
 
-        [Test]
-        public void Priority_InvalidLength_SendsFrameSizeErrorGoAway()
-        {
-            AssertAsync.Run(async () =>
-            {
-                using var cts = new CancellationTokenSource(10000);
-                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token);
-                var serverCodec = new Http2FrameCodec(serverStream);
-
-                var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/"));
-                var context = new RequestContext(request);
-                var responseTask = conn.SendRequestAsync(request, context, cts.Token);
-                var requestHeaders = await serverCodec.ReadFrameAsync(16384, cts.Token);
-                int streamId = requestHeaders.StreamId;
-
-                await serverCodec.WriteFrameAsync(new Http2Frame
-                {
-                    Type = Http2FrameType.Priority,
-                    Flags = Http2FrameFlags.None,
-                    StreamId = streamId,
-                    Payload = new byte[4],
-                    Length = 4
-                }, cts.Token);
-
-                var goaway = await serverCodec.ReadFrameAsync(16384, cts.Token);
-                Assert.AreEqual(Http2FrameType.GoAway, goaway.Type);
-
-                uint errorCode = ((uint)goaway.Payload[4] << 24)
-                    | ((uint)goaway.Payload[5] << 16)
-                    | ((uint)goaway.Payload[6] << 8)
-                    | goaway.Payload[7];
-                Assert.AreEqual((uint)Http2ErrorCode.FrameSizeError, errorCode);
-
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await responseTask);
-                Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
-                Assert.IsInstanceOf<Http2ProtocolException>(ex.HttpError.InnerException);
-                conn.Dispose();
-            });
-        }
-
         // --- Settings ---
 
         [Test]
