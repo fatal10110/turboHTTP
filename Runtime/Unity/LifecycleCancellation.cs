@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Threading;
+using System.Threading.Tasks;
 using UnityEngine;
 
 namespace TurboHTTP.Unity
@@ -112,17 +113,41 @@ namespace TurboHTTP.Unity
         private static LifecycleCancellationDriver _driver;
         private static int _driverEnsureQueued;
 
+        // Session reset (SubsystemRegistration; with Enter Play Mode without a domain reload the statics
+        // survive the previous session). Every binding still tracked belongs to the Play session that
+        // ended: Unity destroyed its owners and its driver no longer polls, so each one is cancelled
+        // (OwnerDestroyed) instead of dropped uncancelled, and that session's driver object is destroyed
+        // (#963). Internal for tests.
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
-        private static void ResetStaticState()
+        internal static void ResetStaticState()
         {
+            LifecycleCancellationBinding[] stale;
             lock (Gate)
             {
+                stale = ActiveBindings.ToArray();
                 ActiveBindings.Clear();
                 PendingCancellations.Clear();
             }
 
+            var driver = _driver;
             _driver = null;
             Interlocked.Exchange(ref _driverEnsureQueued, 0);
+
+            if (driver != null)
+                UnityEngine.Object.DestroyImmediate(driver.gameObject);
+
+            for (var i = 0; i < stale.Length; i++)
+            {
+                try
+                {
+                    stale[i].Cancel(LifecycleCancellationReason.OwnerDestroyed);
+                }
+                catch (Exception ex)
+                {
+                    // A cancellation callback threw; the remaining bindings are still cancelled.
+                    Debug.LogException(ex);
+                }
+            }
         }
 
         public static LifecycleCancellationBinding Bind(
@@ -136,8 +161,16 @@ namespace TurboHTTP.Unity
                 externalToken,
                 RemoveBinding);
 
+            if (ReferenceEquals(owner, null))
+            {
+                return binding;
+            }
+
+            // A destroyed owner compares equal to null: it is not "no owner", its lifetime already
+            // ended, so the binding is cancelled at once instead of left untracked (#957).
             if (owner == null)
             {
+                binding.Cancel(LifecycleCancellationReason.OwnerDestroyed);
                 return binding;
             }
 
@@ -213,18 +246,45 @@ namespace TurboHTTP.Unity
             if (Interlocked.CompareExchange(ref _driverEnsureQueued, 1, 0) != 0)
                 return;
 
+            // ExecuteAsync reports every dispatch failure through its task (#968); a failed dispatch
+            // clears the flag so a later Bind queues the driver creation again.
+            var queued = MainThreadDispatcher.ExecuteAsync(EnsureDriverFromQueue);
+            if (queued.IsCompleted)
+            {
+                ClearDriverEnsureOnFailure(queued);
+                return;
+            }
+
+            _ = queued.ContinueWith(
+                ClearDriverEnsureOnFailureAction,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
+        private static readonly Action<Task> ClearDriverEnsureOnFailureAction = ClearDriverEnsureOnFailure;
+
+        private static void EnsureDriverFromQueue()
+        {
+            Interlocked.Exchange(ref _driverEnsureQueued, 0);
             try
             {
-                MainThreadDispatcher.Enqueue(() =>
-                {
-                    Interlocked.Exchange(ref _driverEnsureQueued, 0);
-                    EnsureDriver();
-                });
+                EnsureDriver();
             }
-            catch
+            catch (Exception ex)
             {
-                Interlocked.Exchange(ref _driverEnsureQueued, 0);
+                Debug.LogException(ex);
             }
+        }
+
+        private static void ClearDriverEnsureOnFailure(Task queued)
+        {
+            if (queued.Status == TaskStatus.RanToCompletion)
+                return;
+
+            // Observe the fault (not initialized yet, quit, reload, queue full) so it is not unobserved.
+            _ = queued.Exception;
+            Interlocked.Exchange(ref _driverEnsureQueued, 0);
         }
 
         private static void EnsureDriver()
@@ -233,7 +293,9 @@ namespace TurboHTTP.Unity
                 return;
 
             var go = new GameObject("[TurboHTTP LifecycleCancellation]");
-            go.hideFlags = HideFlags.HideAndDontSave;
+            // HideInHierarchy, not HideAndDontSave: DontSave objects outlive Play Mode exit in the Editor,
+            // so the driver would survive into edit mode and the next session (#963).
+            go.hideFlags = HideFlags.HideInHierarchy;
             UnityEngine.Object.DontDestroyOnLoad(go);
             _driver = go.AddComponent<LifecycleCancellationDriver>();
         }

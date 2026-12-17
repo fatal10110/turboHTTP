@@ -131,7 +131,9 @@ namespace TurboHTTP.Unity
             if (lifecycleBinding != null && lifecycleBinding.IsCancellationRequested)
                 return false;
 
-            return callbackOwner == null || callbackOwner;
+            // A Unity object compares equal to null once destroyed, so only a null reference means
+            // "no owner"; a destroyed owner suppresses the callbacks (#957).
+            return ReferenceEquals(callbackOwner, null) || callbackOwner;
         }
 
         internal static void InvokeErrorIfEligible(

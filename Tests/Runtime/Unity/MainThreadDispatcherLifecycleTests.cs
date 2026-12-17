@@ -145,8 +145,10 @@ namespace TurboHTTP.Tests.UnityModule
                 var settings = defaults.Clone();
                 settings.AllowInlineExecutionOnMainThread = false;
                 MainThreadDispatcher.Configure(settings);
-                Assert.Throws<InvalidOperationException>(
-                    () => MainThreadDispatcher.ExecuteAsync(() => { ran++; }));
+                // Rejected through the task, not by a synchronous throw (#968).
+                var rejected = MainThreadDispatcher.ExecuteAsync(() => { ran++; });
+                Assert.IsTrue(rejected.IsFaulted, rejected.Status.ToString());
+                Assert.IsInstanceOf<InvalidOperationException>(rejected.Exception.GetBaseException());
                 Assert.AreEqual(MainThreadDispatcherLifecycleState.Reloading, MainThreadDispatcher.LifecycleState,
                     "inline execution does not leave the terminal state");
                 Assert.AreEqual(3, ran);
