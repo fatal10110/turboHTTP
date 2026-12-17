@@ -16,11 +16,14 @@ namespace TurboHTTP.Middleware
     /// <item><c>deflate</c>: the zlib format (RFC 1950) when the first two bytes are a valid zlib header, with the
     /// Adler-32 trailer checked; otherwise raw DEFLATE (RFC 1951), which some servers send and browsers accept.</item>
     /// </list>
-    /// The layer reads its input to the end: after the last gzip member or the zlib trailer only end of input is
-    /// accepted, after raw DEFLATE at most <see cref="MaxBytesAfterRawEnd"/> bytes are skipped. So a decoder
-    /// stacked on another layer always drives the layer below to its own end and checks. A truncated or corrupt
-    /// body fails with <see cref="InvalidDataException"/> instead of reading as a clean end of stream; disposing
-    /// before the end skips the checks by design (early dispose is not a completed body).
+    /// The layer reads its input to the end: after the zlib trailer only end of input is accepted; after raw
+    /// DEFLATE, and after the last gzip member of the layer that reads the wire bytes (#789), at most
+    /// <see cref="MaxBytesAfterRawEnd"/> bytes are skipped. After the last gzip member of an inner layer only end
+    /// of input is accepted, so a decoder stacked on another layer always drives the layer below to its own end
+    /// and checks. Input that ends before the first byte of a gzip header or of deflate data is an empty body
+    /// (#789). A truncated or corrupt body, raw DEFLATE that ends before its final block included (#790), fails
+    /// with <see cref="InvalidDataException"/> instead of reading as a clean end of stream; disposing before the
+    /// end skips the checks by design (early dispose is not a completed body).
     /// </summary>
     /// <remarks>
     /// <para>
@@ -104,6 +107,10 @@ namespace TurboHTTP.Middleware
         private DeflateStream _inflater;
         private bool _inflaterStarved;
 
+        // Set once the first member's (or the deflate data's) inflater was created; before that, input that ends
+        // without a single byte is an empty body (#789).
+        private bool _bodyStarted;
+
         // Set by the feeder when the inflater asked for input while _in was empty and the source has more.
         private bool _inflaterNeedsInput;
 
@@ -155,8 +162,9 @@ namespace TurboHTTP.Middleware
         /// an unbounded standalone layer.
         /// </param>
         /// <param name="sourceIsWire">
-        /// True when <paramref name="source"/> carries the compressed wire bytes (charged as compressed input),
-        /// false when it is the layer below (charged as intermediate output).
+        /// True when <paramref name="source"/> carries the compressed wire bytes (charged as compressed input), false
+        /// when it is the layer below (charged as intermediate output). Only the wire layer skips a bounded number of
+        /// bytes after its last gzip member (#789); an inner layer accepts only end of input there.
         /// </param>
         internal InflateLayerStream(
             Stream source,
@@ -350,8 +358,37 @@ namespace TurboHTTP.Middleware
             if (_inflaterNeedsInput)
                 return NeedsInput;
 
+            if (_format == Format.RawDeflate && _inflaterStarved && !InflaterFinishedAfterStarving(buffer, out read))
+                return read;
+
             EndBody();
             return 0;
+        }
+
+        /// <summary>
+        /// Raw DEFLATE has no trailer, so a body cut before its final block would end like a complete one (#790):
+        /// the inflater asked for input after the source ended (<see cref="_inflaterStarved"/>). A finished
+        /// inflater never asks for input again, but Unity's class library inflater may ask once more at the very
+        /// end of a complete stream (it calls its feeder whenever its input is empty, before it decodes the
+        /// end-of-block code it already holds). So the inflater runs once more: asking for input again means it has
+        /// not seen the final block. Returns true when the DEFLATE data ended; false with the decoded byte count in
+        /// <paramref name="read"/> when the extra run still produced output.
+        /// </summary>
+        /// <exception cref="InvalidDataException">The DEFLATE data ended before its final block.</exception>
+        private bool InflaterFinishedAfterStarving(Span<byte> buffer, out int read)
+        {
+            _inflaterStarved = false;
+            read = CurrentInflater().Read(buffer);
+            if (read > 0)
+            {
+                Observe(buffer.Slice(0, read));
+                return false;
+            }
+
+            if (_inflaterStarved)
+                throw new InvalidDataException("DEFLATE payload is truncated.");
+
+            return true;
         }
 
         /// <summary>
@@ -380,6 +417,13 @@ namespace TurboHTTP.Middleware
             var available = _inEnd - _inPos;
             if (available < 2 && !_sourceEnded)
                 return false;
+
+            if (available == 0)
+            {
+                // #789: the input ended before any byte of the coding: an empty body, as for gzip.
+                Finish();
+                return true;
+            }
 
             // RFC 1950 section 2.2: CM = 8, CINFO <= 7, (CMF * 256 + FLG) is a multiple of 31. Anything else is
             // taken as raw DEFLATE (RFC 9110 section 8.4.1.2 names zlib; raw DEFLATE is a common server error).
@@ -412,6 +456,15 @@ namespace TurboHTTP.Middleware
                 switch (_headerStep)
                 {
                     case HeaderStep.Fixed:
+                        if (available == 0 && _sourceEnded && !_bodyStarted)
+                        {
+                            // #789: the input ended before the first header byte (an empty body of unknown
+                            // length, sent with Content-Encoding: gzip): an empty body, not a truncated member.
+                            // A later member starts only after its ID1 ID2 were seen, so this is the first one.
+                            Finish();
+                            return true;
+                        }
+
                         if (available < GzipFixedHeaderBytes)
                             return NeedHeaderBytes();
                         if (_in[_inPos] != GzipId1 || _in[_inPos + 1] != GzipId2)
@@ -512,6 +565,7 @@ namespace TurboHTTP.Middleware
             _windowStart = _inPos;
             _handEnd = _inPos;
             _inflaterStarved = false;
+            _bodyStarted = true;
             _crc32 = uint.MaxValue;
             _memberBytes = 0;
             _adlerA = 1;
@@ -556,6 +610,7 @@ namespace TurboHTTP.Middleware
 
             var expectedCrc32 = _crc32 ^ uint.MaxValue;
             var expectedSize = unchecked((uint)_memberBytes);
+            var trailingCandidate = -1;
             for (var position = _windowStart; position <= _handEnd; position++)
             {
                 if (_inEnd - position < GzipTrailerBytes)
@@ -585,6 +640,22 @@ namespace TurboHTTP.Middleware
                     _phase = Phase.GzipHeader;
                     return true;
                 }
+
+                if (trailingCandidate < 0 && (after >= 2 || (after > 0 && _sourceEnded)))
+                    trailingCandidate = position;
+            }
+
+            if (_sourceIsWire && trailingCandidate >= 0)
+            {
+                // #789: bytes after the last member of the coding on the wire that do not start another member are
+                // skipped up to MaxBytesAfterRawEnd, like after raw DEFLATE; the CRC32 and ISIZE matched. Only when
+                // no candidate is followed by end of input or a next member: an empty member's all-zero trailer
+                // also matches one byte early (the last DEFLATE byte is zero). An inner layer reads the output of
+                // the layer below, which has no such padding, so it still accepts only end of input there.
+                _inPos = trailingCandidate + GzipTrailerBytes;
+                _rawTrailingBytes = 0;
+                _phase = Phase.RawDrain;
+                return true;
             }
 
             throw new InvalidDataException(
