@@ -76,7 +76,7 @@ exceptions, or Unity engine types in Transport/JSON/WebSocket cores, is a `[bloc
 
 ## 4. Review the diff
 
-Work each pass against the code; write out the concrete byte sequence, interleaving or call order
+Work each pass against the code; trace the concrete byte sequence, interleaving or call order
 before concluding either way. "Looks intentional" is not a clearance.
 
 - **Protocol** — open the RFC section yourself. Connection vs stream error, which frames/headers

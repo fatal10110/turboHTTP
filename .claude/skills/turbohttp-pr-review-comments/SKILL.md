@@ -44,6 +44,10 @@ gh api graphql --paginate -F n=<N> -f query='
   > <scratchpad>/pr<N>-reviews.json
 ```
 
+Where GraphQL is refused, use REST: `gh api repos/fatal10110/turboHTTP/pulls/<N>` for the head,
+`gh api repos/fatal10110/turboHTTP/pulls/<N>/ccr/review_threads` for the threads and
+`gh api 'repos/fatal10110/turboHTTP/pulls/<N>/reviews?per_page=100'` for the review bodies.
+
 Only unresolved threads on the current head are work items (re-locate `isOutdated` ones before
 dismissing them). Every non-empty review body with actionable content is also a work item.
 
@@ -98,7 +102,8 @@ milestone (see turbohttp-issue "Follow-up issues"). Link back to the thread.
 ### 4b. Reply on every thread, then resolve
 
 - Fixed: reply with what changed and the commit SHA, then resolve
-  (`gh api graphql -f query='mutation { resolveReviewThread(input:{threadId:"<id>"}) { thread { isResolved } } }'`).
+  (`gh api graphql -f query='mutation { resolveReviewThread(input:{threadId:"<id>"}) { thread { isResolved } } }'`, or
+  `gh api -X POST repos/fatal10110/turboHTTP/pulls/<N>/ccr/comments/<id>/resolve` where GraphQL is refused).
 - Out-of-scope or latent: reply with evidence and the issue number, then resolve.
 - Invalid: reply with the specific evidence (file:line, RFC section, the later commit), then resolve.
   Never resolve without a reply.
