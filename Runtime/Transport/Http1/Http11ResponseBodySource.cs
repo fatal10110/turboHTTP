@@ -57,6 +57,9 @@ namespace TurboHTTP.Transport.Http1
         // _idleReadTokenSource (linked to that read's token) for this long and disarms it when the read
         // returns; a read the timer ended is a Timeout and closes the body (#1227).
         private readonly int _idleReadTimeoutMs;
+        // The lease's socket, for the chunked dispose drain's Socket.Available probe (#641); null when
+        // the connection is settled through a callback.
+        private readonly Socket _socket;
 
         private int _hasReadData;
         private int _readInFlight; // 1 while ReadAsync owns the reader (#639); Interlocked
@@ -91,6 +94,7 @@ namespace TurboHTTP.Transport.Http1
                 transportLifetimeToken,
                 idleReadTimeoutMs)
         {
+            _socket = lease.Connection?.Socket;
         }
 
         /// <summary>
@@ -308,13 +312,19 @@ namespace TurboHTTP.Transport.Http1
                 return;
             }
 
+            // A chunked body has no known remainder: only what is already available is drained, and the
+            // body closes as soon as a read would wait for the peer (#641). An idle SSE or long-poll body
+            // must not hold its connection permit, or the caller, for the 2 s drain timeout.
+            if (_bodyKind == Http11ResponseBodyKind.Chunked)
+            {
+                await DisposeChunkedAsync().ConfigureAwait(false);
+                return;
+            }
+
             CancellationTokenSource timeoutCts = null;
             try
             {
-                timeoutCts = _transportReadToken.CanBeCanceled
-                    ? CancellationTokenSource.CreateLinkedTokenSource(_transportReadToken)
-                    : new CancellationTokenSource();
-                timeoutCts.CancelAfter(DrainTimeout);
+                timeoutCts = CreateDrainTimeoutSource();
 
                 var drained = await DrainWithinBudgetAsync(timeoutCts.Token).ConfigureAwait(false);
                 if (!drained)
@@ -358,7 +368,8 @@ namespace TurboHTTP.Transport.Http1
 
                 case Http11ResponseBodyKind.Chunked:
                     // Unread decoded length is not known up front for chunked bodies. Opt into
-                    // the drain attempt here and let DrainWithinBudgetAsync enforce the 64 KB cap.
+                    // the drain attempt here; DisposeChunkedAsync drains only bytes already
+                    // available, within the 64 KB wire budget (#641).
                     return true;
 
                 default:
@@ -401,6 +412,126 @@ namespace TurboHTTP.Transport.Http1
             {
                 ByteArrayPool.Return(buffer);
             }
+        }
+
+        /// <summary>
+        /// Dispose of a chunked body (#641): drains only data already available and stops as soon as a
+        /// read would wait for the peer, within the wire budget. A read is awaited only when it completed
+        /// at once (the reader's buffered bytes, or a stream that returned synchronously) or when the
+        /// socket already holds bytes for it (Socket.Available): those need no peer, and the 2 s drain
+        /// timeout bounds a TLS record whose rest has not arrived. A complete message settled the
+        /// connection reusable; otherwise the body is closed. A read that would wait is left pending:
+        /// <see cref="CloseBody"/> disposes the reader, which fails it at once (#656), and the drain
+        /// buffer belongs to that read until it ends (a read that won the race against the dispose may
+        /// still copy into it). The body is closed before the timeout source is disposed.
+        /// </summary>
+        private async ValueTask DisposeChunkedAsync()
+        {
+            var buffer = ByteArrayPool.Rent(Math.Min(_drainBufferBytes, _bufferedDrainReuseThresholdBytes));
+            long remainingBudget = _bufferedDrainReuseThresholdBytes;
+            bool bufferOwnedByRead = false;
+            CancellationTokenSource timeoutCts = null;
+            try
+            {
+                while (Volatile.Read(ref _terminalState) == 0)
+                {
+                    var maxDecodedRead = GetMaxDrainReadBytes(remainingBudget);
+                    if (maxDecodedRead <= 0)
+                        break;
+
+                    // Probed before the read starts, so a read that may be awaited carries the timeout.
+                    var readToken = CancellationToken.None;
+                    bool socketHasBytes = HasSocketBytesAvailable();
+                    if (socketHasBytes)
+                    {
+                        timeoutCts ??= CreateDrainTimeoutSource();
+                        readToken = timeoutCts.Token;
+                    }
+
+                    var toRead = (int)Math.Min(buffer.Length, maxDecodedRead);
+                    var pending = ReadAsync(buffer.AsMemory(0, toRead), readToken);
+                    if (!pending.IsCompleted && !socketHasBytes)
+                    {
+                        bufferOwnedByRead = true;
+                        ReturnBufferWhenReadEnds(pending, buffer);
+                        break;
+                    }
+
+                    var read = await pending.ConfigureAwait(false);
+                    if (read == 0)
+                        break;
+
+                    remainingBudget -= GetDrainBudgetCharge(read);
+                }
+
+                if (Volatile.Read(ref _terminalState) != 1)
+                    CloseUndrainedBody();
+            }
+            catch
+            {
+                CloseUndrainedBody();
+            }
+            finally
+            {
+                timeoutCts?.Dispose();
+                if (!bufferOwnedByRead)
+                    ByteArrayPool.Return(buffer);
+            }
+        }
+
+        private void CloseUndrainedBody()
+        {
+            TrySetTrailersException(CreateDisposedTrailersException());
+            CloseBody();
+        }
+
+        /// <summary>
+        /// True when the kernel already holds bytes for this connection, so a read needs no more peer
+        /// data (#641). Under TLS they are ciphertext and may end mid-record; the drain timeout bounds that.
+        /// </summary>
+        private bool HasSocketBytesAvailable()
+        {
+            var socket = _socket;
+            if (socket == null)
+                return false;
+
+            try
+            {
+                return socket.Available > 0;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+            catch (SocketException)
+            {
+                return false;
+            }
+        }
+
+        private CancellationTokenSource CreateDrainTimeoutSource()
+        {
+            var source = _transportReadToken.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(_transportReadToken)
+                : new CancellationTokenSource();
+            source.CancelAfter(DrainTimeout);
+            return source;
+        }
+
+        private static void ReturnBufferWhenReadEnds(ValueTask<int> pending, byte[] buffer)
+        {
+            // Consumes the ValueTask once; runs inline when it already ended. Reading Exception marks a
+            // fault observed, so it never reaches TaskScheduler.UnobservedTaskException.
+            _ = pending.AsTask().ContinueWith(
+                static (task, state) =>
+                {
+                    _ = task.Exception;
+                    ByteArrayPool.Return((byte[])state);
+                },
+                buffer,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
 
         private long GetDrainBudgetCharge(int decodedBytesRead)
