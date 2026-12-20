@@ -33,10 +33,12 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// Sends a WINDOW_UPDATE under the connection token only. Returns false when it was not sent
-        /// because the connection is shutting down; the caller then withdraws any credit it applied.
+        /// Sends a stream WINDOW_UPDATE under the connection token only. Returns false when it was not
+        /// sent because the connection is shutting down or the stream closed for receive before the
+        /// write lock was taken (<see cref="SendFrameWithPooledPayloadAsync"/>); the caller then
+        /// withdraws the credit it applied.
         /// </summary>
-        private Task<bool> SendWindowUpdateAsync(int streamId, int increment)
+        private Task<bool> SendStreamWindowUpdateAsync(int streamId, int increment)
         {
             return SendFrameWithPooledPayloadAsync(
                 Http2FrameType.WindowUpdate,
@@ -48,7 +50,8 @@ namespace TurboHTTP.Transport.Http2
                     payload[1] = (byte)((increment >> 16) & 0xFF);
                     payload[2] = (byte)((increment >> 8) & 0xFF);
                     payload[3] = (byte)(increment & 0xFF);
-                });
+                },
+                skipIfStreamClosedForReceive: true);
         }
 
         /// <summary>
@@ -110,12 +113,20 @@ namespace TurboHTTP.Transport.Http2
         /// a request or read was cancelled. Returns true once the frame is written and false when it
         /// was not written because the connection is shutting down; other write failures fail the
         /// connection and propagate.
+        /// With <paramref name="skipIfStreamClosedForReceive"/> the frame is also not written (false) when
+        /// the stream is closed for receive once the lock is held (#1565). Every RST_STREAM the client
+        /// sends is queued or written only after its stream left <see cref="_activeStreams"/>, and only a
+        /// lock holder writes frames, so this re-check under the lock sees every reset already on the
+        /// wire; a reset that removes the stream after the check is written behind this frame. A stream
+        /// WINDOW_UPDATE therefore never follows the client's own RST_STREAM for that stream (RFC 9113
+        /// Section 5.1: a closed stream gets no frames but PRIORITY).
         /// </summary>
         private async Task<bool> SendFrameWithPooledPayloadAsync(
             Http2FrameType type,
             int streamId,
             int payloadLength,
-            Action<byte[]> fillPayload)
+            Action<byte[]> fillPayload,
+            bool skipIfStreamClosedForReceive = false)
         {
             var payload = ByteArrayPool.Rent(payloadLength);
             try
@@ -127,6 +138,9 @@ namespace TurboHTTP.Transport.Http2
                 await _writeLock.WaitAsync(_cts.Token).ConfigureAwait(false);
                 try
                 {
+                    if (skipIfStreamClosedForReceive && IsStreamClosedForReceive(streamId))
+                        return false;
+
                     await WriteFrameLockedAsync(
                             type,
                             Http2FrameFlags.None,
@@ -351,19 +365,26 @@ namespace TurboHTTP.Transport.Http2
 
             try
             {
+                // A cheap early exit only: the stream can still be reset before the write lock is taken,
+                // so SendStreamWindowUpdateAsync checks again under the lock (#1565).
                 if (IsStreamClosedForReceive(streamId))
                     return;
 
                 // Credit the local receive window BEFORE the WINDOW_UPDATE is written (RFC 9113 Section
                 // 6.9). The read loop runs concurrently with this consumer: once the frame is on the wire
                 // the peer may send DATA using the new credit, and the read loop must already count it.
-                // Withdrawn again when the frame was not sent (SendWindowUpdateAsync returned false
-                // because the connection is shutting down, or the write threw).
+                // Withdrawn again when the frame was not sent (SendStreamWindowUpdateAsync returned false
+                // because the connection is shutting down or the stream was closed meanwhile, or the
+                // write threw).
                 stream.AdjustRecvWindowSize(flowControlledLength);
                 bool sent;
                 try
                 {
-                    sent = await SendWindowUpdateAsync(streamId, flowControlledLength).ConfigureAwait(false);
+                    var hook = Volatile.Read(ref TestHookBeforeStreamWindowUpdate);
+                    if (hook != null)
+                        await hook(streamId).ConfigureAwait(false);
+
+                    sent = await SendStreamWindowUpdateAsync(streamId, flowControlledLength).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -374,7 +395,7 @@ namespace TurboHTTP.Transport.Http2
 
                 if (!sent)
                 {
-                    // Connection is shutting down.
+                    // Connection is shutting down, or the stream was closed: nothing is advertised.
                     stream.AdjustRecvWindowSize(-flowControlledLength);
                 }
             }
@@ -383,6 +404,13 @@ namespace TurboHTTP.Transport.Http2
                 stream.ReleaseLease();
             }
         }
+
+        /// <summary>
+        /// Test seam (#1565): awaited by <see cref="OnStreamChunkConsumedAsync"/> with the stream id after
+        /// its early closed-for-receive check and before the WINDOW_UPDATE is sent, so a test can reset
+        /// the stream in that gap. Always null outside tests.
+        /// </summary>
+        internal Func<int, Task> TestHookBeforeStreamWindowUpdate;
 
         internal async Task AbortStreamFromBodySourceAsync(Http2Stream stream)
         {

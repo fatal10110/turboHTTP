@@ -109,7 +109,7 @@ namespace TurboHTTP.Transport.Tls
     /// SecTrust (<see cref="MacSecTrustVerifier"/>), iOS SecTrust through the native bridge
     /// (<see cref="AppleTrustVerifier"/>), all installed here; Android
     /// <c>X509TrustManagerExtensions</c> is registered by the BouncyCastle glue through
-    /// <see cref="RegisterPlatformVerifier"/>, since it needs UnityEngine's JNI (#239, #248).
+    /// <see cref="RequirePlatformVerifier(PlatformCertificateVerifier)"/>, since it needs UnityEngine's JNI (#239, #248).
     /// Linux has no verifier: BouncyCastle is unsupported there and every chain is rejected with
     /// <see cref="CertificateVerificationStatus.NoVerifier"/>, as on any platform without a
     /// registered verifier. Any bridge failure or timeout is a rejection too. Failing closed is
@@ -246,14 +246,43 @@ namespace TurboHTTP.Transport.Tls
             => platform == VerifierPlatform.Linux ? LinuxUnsupportedDetail : NoVerifierDetail;
 
         /// <summary>
-        /// Installs the native verifier for this platform once; later calls are ignored. Returns
-        /// whether <paramref name="verifier"/> was installed.
+        /// Installs <paramref name="verifier"/> into <paramref name="slot"/> once (first wins).
+        /// Returns whether <paramref name="verifier"/> is the installed one: true when this call
+        /// installed it or an equal delegate was installed before; false when a different verifier
+        /// holds the slot, which the caller must treat as a failure (#924). Takes an explicit slot so
+        /// tests drive it without the process-wide verifier.
         /// </summary>
-        internal static bool RegisterPlatformVerifier(PlatformCertificateVerifier verifier)
+        internal static bool InstallPlatformVerifier(
+            ref PlatformCertificateVerifier slot, PlatformCertificateVerifier verifier)
         {
             if (verifier == null)
                 throw new ArgumentNullException(nameof(verifier));
-            return Interlocked.CompareExchange(ref s_platformVerifier, verifier, null) == null;
+            var installed = Interlocked.CompareExchange(ref slot, verifier, null);
+            return installed == null || installed.Equals(verifier);
+        }
+
+        /// <summary>
+        /// Installs <paramref name="verifier"/> as the process-wide platform verifier, failing closed
+        /// (#924): see <see cref="RequirePlatformVerifier(ref PlatformCertificateVerifier, PlatformCertificateVerifier)"/>.
+        /// </summary>
+        /// <exception cref="InvalidOperationException">A different platform verifier is installed.</exception>
+        internal static void RequirePlatformVerifier(PlatformCertificateVerifier verifier)
+            => RequirePlatformVerifier(ref s_platformVerifier, verifier);
+
+        /// <summary>
+        /// <see cref="InstallPlatformVerifier"/> that fails closed (#924): when a different verifier
+        /// holds <paramref name="slot"/> it throws and leaves the slot unchanged, so the caller never
+        /// goes on as if its verifier were the one that checks server certificates.
+        /// </summary>
+        /// <exception cref="InvalidOperationException">A different platform verifier is installed.</exception>
+        internal static void RequirePlatformVerifier(
+            ref PlatformCertificateVerifier slot, PlatformCertificateVerifier verifier)
+        {
+            if (!InstallPlatformVerifier(ref slot, verifier))
+            {
+                throw new InvalidOperationException(
+                    "another platform certificate verifier is installed; the requested verifier cannot verify server certificates");
+            }
         }
 
         /// <summary>
