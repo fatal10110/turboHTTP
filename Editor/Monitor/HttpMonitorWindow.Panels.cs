@@ -10,6 +10,26 @@ namespace TurboHTTP.Editor
 {
     public partial class HttpMonitorWindow
     {
+        // Raw tab text cache, keyed by the event, the mask toggle and the capture policy (#1010).
+        private string _rawText;
+        private HttpMonitorEvent _rawTextEvent;
+        private bool _rawTextMasked;
+        private RedactionPolicy _rawTextPolicy;
+
+        internal HttpMonitorEvent SelectedEvent
+        {
+            get => _selectedEvent;
+            set => _selectedEvent = value;
+        }
+
+        internal bool HasCachedRawText => _rawText != null;
+
+        internal bool MaskConfidentialHeaders
+        {
+            get => _maskConfidentialHeaders;
+            set => _maskConfidentialHeaders = value;
+        }
+
         private void DrawToolbar()
         {
             EditorGUILayout.BeginHorizontal(EditorStyles.toolbar);
@@ -175,56 +195,64 @@ namespace TurboHTTP.Editor
 
         private void DrawDetailsPanel()
         {
+            // Every path closes the group it opened (#1010): an early return used to skip EndVertical when
+            // nothing was selected, leaving OnGUI's horizontal group unbalanced.
             EditorGUILayout.BeginVertical();
+            if (_selectedEvent == null)
             {
-                if (_selectedEvent == null)
-                {
-                    EditorGUILayout.HelpBox("Select a request to view details.", MessageType.Info);
-                    return;
-                }
-
-                _selectedTab = GUILayout.Toolbar(_selectedTab, _tabNames);
-
-                _detailsScroll = EditorGUILayout.BeginScrollView(_detailsScroll);
-                {
-                    switch (_selectedTab)
-                    {
-                        case 0:
-                            DrawRequestTab();
-                            break;
-                        case 1:
-                            DrawResponseTab();
-                            break;
-                        case 2:
-                            DrawTimelineTab();
-                            break;
-                        case 3:
-                            DrawRawTab();
-                            break;
-                    }
-                }
-                EditorGUILayout.EndScrollView();
-
-                EditorGUILayout.BeginHorizontal();
-                {
-                    if (GUILayout.Button("Copy URL", GUILayout.Width(100f)))
-                    {
-                        EditorGUIUtility.systemCopyBuffer = _selectedEvent.Url ?? string.Empty;
-                    }
-
-                    if (GUILayout.Button("Replay", GUILayout.Width(100f)))
-                    {
-                        ReplayEvent(_selectedEvent);
-                    }
-
-                    if (GUILayout.Button("Export", GUILayout.Width(100f)))
-                    {
-                        ExportEvent(_selectedEvent);
-                    }
-                }
-                EditorGUILayout.EndHorizontal();
+                ClearRawTextCache();
+                EditorGUILayout.HelpBox("Select a request to view details.", MessageType.Info);
             }
+            else
+            {
+                DrawSelectedEventDetails();
+            }
+
             EditorGUILayout.EndVertical();
+        }
+
+        private void DrawSelectedEventDetails()
+        {
+            _selectedTab = GUILayout.Toolbar(_selectedTab, _tabNames);
+
+            _detailsScroll = EditorGUILayout.BeginScrollView(_detailsScroll);
+            {
+                switch (_selectedTab)
+                {
+                    case 0:
+                        DrawRequestTab();
+                        break;
+                    case 1:
+                        DrawResponseTab();
+                        break;
+                    case 2:
+                        DrawTimelineTab();
+                        break;
+                    case 3:
+                        DrawRawTab();
+                        break;
+                }
+            }
+            EditorGUILayout.EndScrollView();
+
+            EditorGUILayout.BeginHorizontal();
+            {
+                if (GUILayout.Button("Copy URL", GUILayout.Width(100f)))
+                {
+                    EditorGUIUtility.systemCopyBuffer = _selectedEvent.Url ?? string.Empty;
+                }
+
+                if (GUILayout.Button("Replay", GUILayout.Width(100f)))
+                {
+                    ReplayEvent(_selectedEvent);
+                }
+
+                if (GUILayout.Button("Export", GUILayout.Width(100f)))
+                {
+                    ExportEvent(_selectedEvent);
+                }
+            }
+            EditorGUILayout.EndHorizontal();
         }
 
         private void DrawRequestTab()
@@ -335,12 +363,52 @@ namespace TurboHTTP.Editor
 
         private void DrawRawTab()
         {
+            EditorGUILayout.TextArea(GetRawText(), GUILayout.ExpandHeight(true));
+        }
+
+        /// <summary>
+        /// Raw tab text of the selected event, built once per selection (and mask setting or capture policy)
+        /// instead of on every OnGUI event (#1010).
+        /// </summary>
+        internal string GetRawText()
+        {
+            var evt = _selectedEvent;
+            if (evt == null)
+            {
+                ClearRawTextCache();
+                return string.Empty;
+            }
+
+            var policy = MonitorInterceptor.RedactionPolicy;
+            if (_rawText == null
+                || !ReferenceEquals(_rawTextEvent, evt)
+                || _rawTextMasked != _maskConfidentialHeaders
+                || !ReferenceEquals(_rawTextPolicy, policy))
+            {
+                _rawText = BuildRawText(evt);
+                _rawTextEvent = evt;
+                _rawTextMasked = _maskConfidentialHeaders;
+                _rawTextPolicy = policy;
+            }
+
+            return _rawText;
+        }
+
+        private void ClearRawTextCache()
+        {
+            _rawText = null;
+            _rawTextEvent = null;
+            _rawTextPolicy = null;
+        }
+
+        private string BuildRawText(HttpMonitorEvent selectedEvent)
+        {
             var raw = new StringBuilder(4096);
 
             // Request line (approximate HTTP/1.1 wire format)
-            raw.Append(_selectedEvent.Method);
+            raw.Append(selectedEvent.Method);
             raw.Append(' ');
-            var url = _selectedEvent.Url ?? "/";
+            var url = selectedEvent.Url ?? "/";
             if (Uri.TryCreate(url, UriKind.Absolute, out var parsed))
                 raw.Append(parsed.PathAndQuery);
             else
@@ -354,9 +422,9 @@ namespace TurboHTTP.Editor
                 raw.AppendLine(parsed.Authority);
             }
 
-            AppendRawHeaders(raw, _selectedEvent.RequestHeaders);
+            AppendRawHeaders(raw, selectedEvent.RequestHeaders);
             raw.AppendLine();
-            var requestBody = _selectedEvent.GetRequestBodyAsString();
+            var requestBody = selectedEvent.GetRequestBodyAsString();
             if (!string.IsNullOrEmpty(requestBody))
             {
                 raw.AppendLine(requestBody);
@@ -365,25 +433,25 @@ namespace TurboHTTP.Editor
 
             // Response status line
             raw.Append("HTTP/1.1 ");
-            raw.Append(_selectedEvent.StatusCode);
+            raw.Append(selectedEvent.StatusCode);
             raw.Append(' ');
-            raw.AppendLine(_selectedEvent.StatusText);
-            AppendRawHeaders(raw, _selectedEvent.ResponseHeaders);
+            raw.AppendLine(selectedEvent.StatusText);
+            AppendRawHeaders(raw, selectedEvent.ResponseHeaders);
             raw.AppendLine();
-            var responseBody = _selectedEvent.GetResponseBodyAsString();
+            var responseBody = selectedEvent.GetResponseBodyAsString();
             if (!string.IsNullOrEmpty(responseBody))
             {
                 raw.AppendLine(responseBody);
             }
 
-            if (!string.IsNullOrEmpty(_selectedEvent.Error))
+            if (!string.IsNullOrEmpty(selectedEvent.Error))
             {
                 raw.AppendLine();
                 raw.AppendLine("--- Error ---");
-                raw.AppendLine(_selectedEvent.Error);
+                raw.AppendLine(selectedEvent.Error);
             }
 
-            EditorGUILayout.TextArea(raw.ToString(), GUILayout.ExpandHeight(true));
+            return raw.ToString();
         }
 
         private void AppendRawHeaders(StringBuilder builder, IReadOnlyDictionary<string, string> headers)
