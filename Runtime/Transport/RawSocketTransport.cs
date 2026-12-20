@@ -254,9 +254,10 @@ namespace TurboHTTP.Transport
             }
             catch (HandlerCallbackException handlerFault)
             {
-                // #668: the handler's own OnResponseError threw while the safety wrapper reported a callback
-                // fault, so it already had its terminal callback: surface its exception, never report again
-                // (architecture.md, "Handler callbacks").
+                // #668, #1465: the handler's own OnResponseError threw while the safety wrapper (HTTP/1.1) or
+                // the HTTP/2 stream reported a failure, so it already had its terminal callback: surface its
+                // exception, never report again (architecture.md, "Handler callbacks"). The only place that
+                // records RequestFailed for it.
                 context.RecordEvent("RequestFailed");
                 ExceptionDispatchInfo.Capture(handlerFault.InnerException ?? handlerFault).Throw();
                 throw;
