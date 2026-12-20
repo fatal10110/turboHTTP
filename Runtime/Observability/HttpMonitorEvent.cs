@@ -133,7 +133,8 @@ namespace TurboHTTP.Observability
             Method = method ?? string.Empty;
             Url = url ?? string.Empty;
             RequestHeaders = CopyHeaders(requestHeaders);
-            RequestBody = CloneBody(requestBody);
+            // Bodies are taken as given: MonitorEventBuilder hands over copies the event owns (#1057).
+            RequestBody = requestBody;
             RequestBodyCaptureNote = requestBodyCaptureNote ?? string.Empty;
             OriginalRequestBodySize = Math.Max(0, originalRequestBodySize);
             IsRequestBodyTruncated = isRequestBodyTruncated;
@@ -142,7 +143,7 @@ namespace TurboHTTP.Observability
             StatusCode = statusCode;
             StatusText = statusText ?? string.Empty;
             ResponseHeaders = CopyHeaders(responseHeaders);
-            ResponseBody = CloneBody(responseBody);
+            ResponseBody = responseBody;
             OriginalResponseBodySize = Math.Max(0, originalResponseBodySize);
             IsResponseBodyTruncated = isResponseBodyTruncated;
             IsResponseBodyBinary = isResponseBodyBinary;
@@ -178,33 +179,6 @@ namespace TurboHTTP.Observability
                 OriginalResponseBodySize);
         }
 
-        internal static bool IsLikelyBinaryPayload(
-            ReadOnlyMemory<byte> body,
-            IReadOnlyDictionary<string, string> headers)
-        {
-            if (body.IsEmpty)
-            {
-                return false;
-            }
-
-            if (HasLikelyBinaryContentType(headers))
-            {
-                return true;
-            }
-
-            var sampleLength = Math.Min(body.Length, 512);
-            var span = body.Span;
-            for (int i = 0; i < sampleLength; i++)
-            {
-                if (span[i] == 0)
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
         internal static string GetBodyAsString(
             ReadOnlyMemory<byte> body,
             IReadOnlyDictionary<string, string> headers,
@@ -218,7 +192,7 @@ namespace TurboHTTP.Observability
             }
 
             var totalSize = originalSize > 0 ? originalSize : body.Length;
-            if (isBinary || IsLikelyBinaryPayload(body, headers))
+            if (isBinary || MonitorBinaryContent.IsLikelyBinaryPayload(body, headers))
             {
                 var suffix = isTruncated ? ", preview only" : string.Empty;
                 return $"<Binary Data: {totalSize} bytes{suffix}>";
@@ -231,63 +205,6 @@ namespace TurboHTTP.Observability
             }
 
             return text;
-        }
-
-        private static bool HasLikelyBinaryContentType(
-            IReadOnlyDictionary<string, string> headers)
-        {
-            if (headers == null
-                || !headers.TryGetValue("Content-Type", out var contentType))
-            {
-                return false;
-            }
-
-            return IsLikelyBinaryContentType(contentType);
-        }
-
-        /// <summary>
-        /// Content-type half of <see cref="IsLikelyBinaryPayload"/>: <c>true</c> for media types whose
-        /// bodies are not text (images, audio, archives, octet streams, ...). <c>null</c> or empty is
-        /// not binary.
-        /// </summary>
-        internal static bool IsLikelyBinaryContentType(string contentType)
-        {
-            if (string.IsNullOrEmpty(contentType))
-            {
-                return false;
-            }
-
-            if (contentType.StartsWith("text/", StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-
-            if (contentType.IndexOf("json", StringComparison.OrdinalIgnoreCase) >= 0
-                || contentType.IndexOf("xml", StringComparison.OrdinalIgnoreCase) >= 0
-                || contentType.IndexOf("javascript", StringComparison.OrdinalIgnoreCase) >= 0
-                || contentType.IndexOf("graphql", StringComparison.OrdinalIgnoreCase) >= 0
-                || contentType.IndexOf("x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                return false;
-            }
-
-            return contentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase)
-                || contentType.StartsWith("video/", StringComparison.OrdinalIgnoreCase)
-                || contentType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)
-                || contentType.StartsWith("font/", StringComparison.OrdinalIgnoreCase)
-                || contentType.IndexOf("application/octet-stream", StringComparison.OrdinalIgnoreCase) >= 0
-                || contentType.IndexOf("application/x-protobuf", StringComparison.OrdinalIgnoreCase) >= 0
-                || contentType.IndexOf("application/vnd.unity", StringComparison.OrdinalIgnoreCase) >= 0
-                || contentType.IndexOf("application/pdf", StringComparison.OrdinalIgnoreCase) >= 0
-                || contentType.IndexOf("application/zip", StringComparison.OrdinalIgnoreCase) >= 0
-                || contentType.IndexOf("application/gzip", StringComparison.OrdinalIgnoreCase) >= 0;
-        }
-
-        private static ReadOnlyMemory<byte> CloneBody(ReadOnlyMemory<byte> body)
-        {
-            // MonitorInterceptor.CreateBodySnapshot already returns a defensive copy.
-            // No additional cloning needed — HttpMonitorEvent is immutable.
-            return body;
         }
 
         private static IReadOnlyDictionary<string, string> CopyHeaders(
