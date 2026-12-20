@@ -25,6 +25,7 @@ namespace TurboHTTP.Cache
             var maxAge = default(DeltaDirective);
             var staleWhileRevalidate = default(DeltaDirective);
             var minFresh = default(DeltaDirective);
+            var maxStale = default(MaxStaleDirective);
 
             if (values != null)
             {
@@ -60,6 +61,8 @@ namespace TurboHTTP.Cache
                             staleWhileRevalidate.Read(argument);
                         else if (string.Equals(name, "min-fresh", StringComparison.OrdinalIgnoreCase))
                             minFresh.Read(argument);
+                        else if (string.Equals(name, "max-stale", StringComparison.OrdinalIgnoreCase))
+                            maxStale.Read(argument);
                     }
                 }
             }
@@ -74,7 +77,9 @@ namespace TurboHTTP.Cache
                 maxAge.Invalid,
                 staleWhileRevalidate.Value,
                 minFresh.Value,
-                onlyIfCached);
+                onlyIfCached,
+                maxStale.Unlimited,
+                maxStale.Limit);
         }
 
         // RFC 9111 section 4.2.1: of duplicated directives the first occurrence is used, and a present but invalid
@@ -96,6 +101,28 @@ namespace TurboHTTP.Cache
                     Value = lifetime;
                 else
                     Invalid = true;
+            }
+        }
+
+        // RFC 9111 section 5.2.1.2: max-stale [ "=" delta-seconds ] (#1490). Without an argument any staleness is
+        // accepted. The first occurrence wins (section 4.2.1); a present but invalid argument ("max-stale=soon",
+        // "max-stale=") accepts no staleness, the conservative reading: not serving stale is always allowed.
+        private struct MaxStaleDirective
+        {
+            public bool Unlimited;
+            public TimeSpan? Limit;
+            private bool _seen;
+
+            public void Read(string argument)
+            {
+                if (_seen)
+                    return;
+
+                _seen = true;
+                if (argument == null)
+                    Unlimited = true;
+                else if (CacheDeltaSeconds.TryParseLifetime(argument, out var limit))
+                    Limit = limit;
             }
         }
 
