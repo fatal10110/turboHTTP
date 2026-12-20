@@ -247,10 +247,59 @@ namespace TurboHTTP.Tests.Retry
             Assert.Throws<ArgumentNullException>(() => policy.RetryableStatusCodes = null);
             Assert.Throws<ArgumentOutOfRangeException>(() => policy.RetryableStatusCodes = new[] { 503, 499 });
             Assert.Throws<ArgumentOutOfRangeException>(() => policy.RetryableStatusCodes = new[] { 600 });
-            Assert.Throws<ArgumentOutOfRangeException>(() => policy.RetryableStatusCodes = new[] { 429 });
+            Assert.Throws<ArgumentOutOfRangeException>(() => policy.RetryableStatusCodes = new[] { 428 });
+            Assert.Throws<ArgumentOutOfRangeException>(() => policy.RetryableStatusCodes = new[] { 404 });
+            Assert.Throws<ArgumentOutOfRangeException>(() => policy.RetryableStatusCodes = new[] { 407 });
 
             CollectionAssert.AreEqual(new[] { 500, 502, 503, 504 }, policy.RetryableStatusCodes,
                 "a rejected value leaves the set unchanged");
+        }
+
+        [Test]
+        public void Setter_Accepts408And429()
+        {
+            // #512: 408 (RFC 9110 section 15.5.9) and 429 (RFC 6585 section 4) invite a later attempt.
+            var policy = new RetryPolicy { RetryableStatusCodes = new[] { 408, 429, 503 } };
+
+            CollectionAssert.AreEqual(new[] { 408, 429, 503 }, policy.RetryableStatusCodes);
+        }
+
+        [TestCase(408)]
+        [TestCase(429)]
+        public void OptedIn4xx_IsRetried_ButNotByDefault(int status)
+        {
+            AssertAsync.Run(async () =>
+            {
+                var byDefault = StatusSequence(status, 200);
+                var (first, _) = await SendAsync(CreatePolicy(), byDefault);
+                using (first)
+                {
+                    Assert.AreEqual(status, (int)first.StatusCode);
+                    Assert.AreEqual(1, byDefault.RequestCount, "408 and 429 are not in the default set");
+                }
+
+                var policy = CreatePolicy();
+                policy.RetryableStatusCodes = new[] { 408, 429, 500, 502, 503, 504 };
+                var optedIn = StatusSequence(status, 200);
+                var (second, _) = await SendAsync(policy, optedIn);
+                using (second)
+                {
+                    Assert.AreEqual(HttpStatusCode.OK, second.StatusCode);
+                    Assert.AreEqual(2, optedIn.RequestCount);
+                }
+            });
+        }
+
+        [Test]
+        public void DefaultSet_IsTheCoreClassifierSet()
+        {
+            // #512: one definition; UHttpError.IsRetryable and the policy default agree code by code.
+            var policy = new RetryPolicy();
+            for (int code = 100; code < 600; code++)
+            {
+                var error = new UHttpError(UHttpErrorType.HttpError, "status", null, (HttpStatusCode)code);
+                Assert.AreEqual(policy.IsRetryableStatus(code), error.IsRetryable(), "status " + code);
+            }
         }
 
         [Test]

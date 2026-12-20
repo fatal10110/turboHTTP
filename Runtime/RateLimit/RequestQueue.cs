@@ -23,6 +23,10 @@ namespace TurboHTTP.RateLimit
     /// Items are dequeued in priority order (High before Normal before Low).
     /// Within the same priority level, items are dequeued in FIFO order.
     /// </summary>
+    /// <remarks>
+    /// The queue is unbounded unless it is created with a capacity (<see cref="RequestQueue{T}(int)"/>);
+    /// a bounded queue refuses items beyond <see cref="Capacity"/> across all priority levels.
+    /// </remarks>
     /// <typeparam name="T">The type of items in the queue.</typeparam>
     public sealed class RequestQueue<T> : IDisposable
     {
@@ -34,7 +38,9 @@ namespace TurboHTTP.RateLimit
         // increment, Shutdown's flag write, and every _count decrement with its drained check run under
         // it. Once _shutdown is set under the gate no item can be added, so "shut down and _count == 0"
         // observed under the gate is final and _shutdownCts is only cancelled with nothing left behind.
+        // The capacity check sits under the same gate as the increment, so Count never exceeds Capacity.
         private readonly object _gate = new object();
+        private readonly int _capacity;
         private int _count;
         private int _disposed;
         private int _shutdown;
@@ -43,6 +49,10 @@ namespace TurboHTTP.RateLimit
         // Test hook (#511): runs in Enqueue between the unlocked fast-path shutdown check and the
         // authoritative check under _gate, i.e. in the window where Shutdown used to strand an item.
         internal Action AfterEnqueueShutdownCheckForTest;
+
+        // Test hook (#510): runs in TryTakeSignalledItem after a signal was consumed and before the
+        // priority queues are scanned, i.e. where a concurrent consumer can take the item first.
+        internal Action BeforeTakeSignalledItemForTest;
 
         /// <summary>
         /// Approximate number of items currently in the queue across all priority levels.
@@ -55,10 +65,33 @@ namespace TurboHTTP.RateLimit
         public bool IsShutdown => Volatile.Read(ref _shutdown) != 0;
 
         /// <summary>
-        /// Creates a new request queue.
+        /// The most items the queue holds at once across all priority levels.
+        /// <see cref="int.MaxValue"/> for a queue created without a capacity (unbounded).
+        /// </summary>
+        public int Capacity => _capacity;
+
+        /// <summary>
+        /// Creates a new unbounded request queue.
         /// </summary>
         public RequestQueue()
+            : this(int.MaxValue)
         {
+        }
+
+        /// <summary>
+        /// Creates a new request queue that holds at most <paramref name="capacity"/> items across all
+        /// priority levels. <see cref="Enqueue"/> throws and <see cref="TryEnqueue"/> returns false while
+        /// the queue is full.
+        /// </summary>
+        /// <param name="capacity">The most items the queue holds at once; must be at least 1.
+        /// <see cref="int.MaxValue"/> means unbounded.</param>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="capacity"/> is less than 1.</exception>
+        public RequestQueue(int capacity)
+        {
+            if (capacity < 1)
+                throw new ArgumentOutOfRangeException(nameof(capacity), capacity, "Capacity must be at least 1.");
+
+            _capacity = capacity;
             int priorityCount = 3; // High, Normal, Low
             _queues = new ConcurrentQueue<T>[priorityCount];
             for (int i = 0; i < priorityCount; i++)
@@ -73,9 +106,25 @@ namespace TurboHTTP.RateLimit
         /// </summary>
         /// <param name="item">The item to enqueue.</param>
         /// <param name="priority">The priority level. Default is <see cref="RequestPriority.Normal"/>.</param>
-        /// <exception cref="InvalidOperationException">The queue has been shut down.</exception>
+        /// <exception cref="InvalidOperationException">The queue has been shut down, or it is full
+        /// (<see cref="Count"/> has reached <see cref="Capacity"/>).</exception>
         /// <exception cref="ObjectDisposedException">The queue has been disposed.</exception>
         public void Enqueue(T item, RequestPriority priority = RequestPriority.Normal)
+        {
+            if (!TryEnqueue(item, priority))
+                throw new InvalidOperationException("The queue is full (capacity " + _capacity + ").");
+        }
+
+        /// <summary>
+        /// Enqueue an item with the specified priority unless the queue is full.
+        /// </summary>
+        /// <param name="item">The item to enqueue.</param>
+        /// <param name="priority">The priority level. Default is <see cref="RequestPriority.Normal"/>.</param>
+        /// <returns>True if the item was enqueued; false if <see cref="Count"/> has reached
+        /// <see cref="Capacity"/>.</returns>
+        /// <exception cref="InvalidOperationException">The queue has been shut down.</exception>
+        /// <exception cref="ObjectDisposedException">The queue has been disposed.</exception>
+        public bool TryEnqueue(T item, RequestPriority priority = RequestPriority.Normal)
         {
             ThrowIfDisposed();
 
@@ -90,6 +139,10 @@ namespace TurboHTTP.RateLimit
                 if (Volatile.Read(ref _shutdown) != 0)
                     throw new InvalidOperationException("Cannot enqueue items after shutdown.");
 
+                // Every decrement also runs under the gate, so this check is exact (#510).
+                if (Volatile.Read(ref _count) >= _capacity)
+                    return false;
+
                 _queues[(int)priority].Enqueue(item);
                 Interlocked.Increment(ref _count);
             }
@@ -97,6 +150,7 @@ namespace TurboHTTP.RateLimit
             // Outside the gate: the item is counted, so a graceful shutdown cannot cancel the waiters
             // before this signal is consumed.
             _itemAvailable.Release();
+            return true;
         }
 
         /// <summary>
@@ -148,8 +202,10 @@ namespace TurboHTTP.RateLimit
                 if (TryTakeSignalledItem(out item))
                     return item;
 
-                // Extremely rare contention path: a signal was consumed but no item
-                // was observed. Retry instead of faulting the consumer.
+                // Rare contention path: a signal was consumed but no item was observed. The item that
+                // signal stands for is still queued, so give the signal back as TryDequeue does (#510);
+                // dropping it would leave that item without a signal and strand it. Then retry.
+                RestoreSignal();
             }
         }
 
@@ -176,7 +232,14 @@ namespace TurboHTTP.RateLimit
                 return true;
 
             // Rare contention path: a permit was consumed but no item was observed.
-            // Restore the semaphore signal to avoid permanently drifting counts.
+            RestoreSignal();
+            return false;
+        }
+
+        // Gives back a consumed _itemAvailable signal for which no item was observed, so the signal
+        // count keeps matching the queued items. Both dequeue paths use it (#510).
+        private void RestoreSignal()
+        {
             try
             {
                 _itemAvailable.Release();
@@ -185,13 +248,13 @@ namespace TurboHTTP.RateLimit
             {
                 // Ignore races with disposal.
             }
-
-            return false;
         }
 
         // Called after consuming one _itemAvailable signal.
         private bool TryTakeSignalledItem(out T item)
         {
+            BeforeTakeSignalledItemForTest?.Invoke();
+
             for (int i = 0; i < _queues.Length; i++)
             {
                 if (_queues[i].TryDequeue(out item))

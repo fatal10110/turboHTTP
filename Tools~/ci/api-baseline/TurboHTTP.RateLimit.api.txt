@@ -22,9 +22,12 @@ public enum TurboHTTP.RateLimit.RequestPriority : int
   Normal = 1
 public sealed class TurboHTTP.RateLimit.RequestQueue<T> : System.IDisposable
   public .ctor()
+  public .ctor(int capacity)
   public System.Threading.Tasks.Task<T> DequeueAsync(System.Threading.CancellationToken cancellationToken = default)
   public bool IsShutdown { get; }
   public bool TryDequeue(out T item)
+  public bool TryEnqueue(T item, TurboHTTP.RateLimit.RequestPriority priority = 1)
+  public int Capacity { get; }
   public int Count { get; }
   public void Dispose()
   public void Enqueue(T item, TurboHTTP.RateLimit.RequestPriority priority = 1)
