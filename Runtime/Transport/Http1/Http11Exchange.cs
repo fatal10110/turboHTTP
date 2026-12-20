@@ -138,7 +138,7 @@ namespace TurboHTTP.Transport.Http1
                             ct,
                             requestWriteState,
                             options.StreamingOptions,
-                            tlsEarlyResponse == null ? options.EarlyResponseSocket : null,
+                            options.EarlyResponseOverTls ? null : options.EarlyResponseSocket,
                             tlsEarlyResponse)
                         .ConfigureAwait(false);
                 }
@@ -166,7 +166,11 @@ namespace TurboHTTP.Transport.Http1
                 else
                 {
                     if (options.IsFirstByteWatchdogArmed)
-                        await AwaitFirstResponseByteAsync(stream, reader, options, earlyHeadRead, ct).ConfigureAwait(false);
+                    {
+                        await AwaitFirstResponseByteAsync(
+                                stream, reader, options, tlsEarlyResponse?.FirstResponseByte, ct)
+                            .ConfigureAwait(false);
+                    }
 
                     head = await (earlyHeadRead ?? Http11ResponseParser.ParseHeadAsync(reader, request.Method, ct, context))
                         .ConfigureAwait(false);
@@ -235,7 +239,7 @@ namespace TurboHTTP.Transport.Http1
             Stream stream,
             Http11ResponseParser.BufferedStreamReader reader,
             Http11ExchangeOptions options,
-            Task earlyHeadRead,
+            Task earlyFirstByteRead,
             CancellationToken ct)
         {
             var firstByteTimeout = options.FirstByteTimeout;
@@ -247,9 +251,11 @@ namespace TurboHTTP.Transport.Http1
                 using (RegisterAbortOnCancel(stream, options, watchdog.Token))
                 {
                     // false = EOF: ParseHeadAsync then reports the ClosedBeforeStatusLine stale case.
-                    // A head read the TLS early-response check already started is the first-byte read
-                    // (#1470); it was started with the caller's token, so only the abort ends it.
-                    await (earlyHeadRead ?? reader.EnsureBufferedAsync(linked.Token)).ConfigureAwait(false);
+                    // A head read the TLS early-response check already started owns the first-byte read
+                    // (#1470): the watchdog waits for its first plaintext byte, not for its final head
+                    // (an interim 1xx proves the peer alive). It was started with the caller's token, so
+                    // only the abort ends it.
+                    await (earlyFirstByteRead ?? reader.EnsureBufferedAsync(linked.Token)).ConfigureAwait(false);
                 }
             }
             catch (Exception ex) when (watchdog.IsCancellationRequested && !ct.IsCancellationRequested)
@@ -816,6 +822,7 @@ namespace TurboHTTP.Transport.Http1
         private readonly HttpMethod _method;
         private readonly RequestContext _context;
         private readonly CancellationToken _ct;
+        private Task<bool> _firstResponseByte;
         private Task<ParsedResponseHead> _pendingHead;
         private int _finalNonSuccess;
 
@@ -835,6 +842,13 @@ namespace TurboHTTP.Transport.Http1
 
         /// <summary>The head read this check started; null while none started.</summary>
         internal Task<ParsedResponseHead> PendingHead => _pendingHead;
+
+        /// <summary>
+        /// The first step of <see cref="PendingHead"/>: completes once the reader holds a response byte
+        /// (false at EOF), so the reused-connection first-byte watchdog (#47) waits for the first byte,
+        /// not for the final head behind an interim 1xx. Null while no head read started.
+        /// </summary>
+        internal Task FirstResponseByte => _firstResponseByte;
 
         /// <summary>
         /// The check for a one-shot exchange over TLS that writes body bytes after the head; null
@@ -874,14 +888,18 @@ namespace TurboHTTP.Transport.Http1
                 if (!HasReceivedBytes(_socket))
                     return false;
 
-                _pendingHead = ReadHeadAsync();
+                var firstResponseByte = _reader.EnsureBufferedAsync(_ct);
+                _firstResponseByte = firstResponseByte;
+                _pendingHead = ReadHeadAsync(firstResponseByte);
             }
 
             return Volatile.Read(ref _finalNonSuccess) != 0;
         }
 
-        private async Task<ParsedResponseHead> ReadHeadAsync()
+        private async Task<ParsedResponseHead> ReadHeadAsync(Task<bool> firstResponseByte)
         {
+            // false = EOF: ParseHeadAsync then reports the connection closed before the status line.
+            await firstResponseByte.ConfigureAwait(false);
             var head = await Http11ResponseParser.ParseHeadAsync(_reader, _method, _ct, _context)
                 .ConfigureAwait(false);
             if ((int)head.StatusCode >= 300)

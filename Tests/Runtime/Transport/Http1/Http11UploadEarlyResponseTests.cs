@@ -214,6 +214,60 @@ namespace TurboHTTP.Tests.Transport.Http1
             }, Guard);
         }
 
+        [Test]
+        public void OneShotOverTls_InterimResponseDuringUpload_SatisfiesFirstByteWatchdog()
+        {
+            AssertAsync.Run(async () =>
+            {
+                const long bodyBytes = 1024 * 1024;
+                var firstByteTimeout = TimeSpan.FromMilliseconds(100);
+                var interimSent = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var watchdogAborted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var server = new UploadServer(async socket =>
+                {
+                    await ReadHeadAsync(socket);
+                    // RFC 9110 Section 15.2: a client accepts an interim response at any time.
+                    await SendAsciiAsync(socket, "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n");
+                    interimSent.TrySetResult(true);
+                    await DrainAsync(socket, bodyBytes);
+                    // The final head follows the watchdog's abort, so a watchdog that waits for the final
+                    // head fails the exchange; without an abort it follows a bound far past the expiry.
+                    await Task.WhenAny(watchdogAborted.Task, Task.Delay(TimeSpan.FromTicks(firstByteTimeout.Ticks * 20)));
+                    await SendAsciiAsync(socket, Ok);
+                    await DrainAsync(socket, long.MaxValue);
+                });
+                using var client = await server.ConnectAsync();
+
+                using var stream = new TicketSwallowingStream(new NetworkStream(client, ownsSocket: false));
+                var body = new GatedZeroStream(bodyBytes, WaitForResponseBytesAsync(interimSent.Task, client, stream));
+                using var request = new UHttpRequest(HttpMethod.PUT, new Uri("https://localhost/upload"))
+                    .WithBodyFactory(_ => new ValueTask<Stream>(body), bodyBytes);
+                stream.Body = body;
+                var writeState = new Http11RequestWriteState();
+
+                // A reused connection: the first-byte watchdog is armed; its abort only records the call.
+                using var head = await Http11Exchange.SendAsync(
+                    stream,
+                    new Http11ResponseParser.BufferedStreamReader(stream),
+                    request,
+                    new Http11ExchangeOptions(
+                        new StreamingOptions(),
+                        firstByteTimeout,
+                        _ => watchdogAborted.TrySetResult(true),
+                        connectionState: null,
+                        earlyResponseSocket: client,
+                        earlyResponseOverTls: true),
+                    new RequestContext(request),
+                    writeState,
+                    CancellationToken.None);
+
+                Assert.AreEqual(HttpStatusCode.OK, head.StatusCode);
+                Assert.IsFalse(watchdogAborted.Task.IsCompleted, "the interim response was the reused connection's first byte");
+                Assert.IsTrue(writeState.HasWrittenCompleteMessage);
+                Assert.Less(stream.ProducedAtFirstRead, bodyBytes, "the interim response started the head read during the upload");
+            }, Guard);
+        }
+
         // --- #627: chunked requests and HTTP/1.0 peers ---
 
         [TestCase("HTTP/1.0", 2)]
@@ -525,6 +579,14 @@ namespace TurboHTTP.Tests.Transport.Http1
             await ticketSent.ConfigureAwait(false);
             // The early-response check may already have started the read that swallows the ticket.
             while (socket.Available == 0 && stream.Swallowed == 0)
+                socket.Poll(1000, SelectMode.SelectRead);
+        }
+
+        private static async Task WaitForResponseBytesAsync(Task responseSent, Socket socket, TicketSwallowingStream stream)
+        {
+            await responseSent.ConfigureAwait(false);
+            // The early-response check may already have started the read that took the bytes.
+            while (socket.Available == 0 && stream.ProducedAtFirstRead < 0)
                 socket.Poll(1000, SelectMode.SelectRead);
         }
 
