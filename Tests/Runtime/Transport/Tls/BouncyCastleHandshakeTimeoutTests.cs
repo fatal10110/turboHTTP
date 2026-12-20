@@ -10,9 +10,8 @@ namespace TurboHTTP.Tests.Transport.Tls
 {
     /// <summary>
     /// #142: the BouncyCastle handshake is bounded as a whole. BouncyCastle checks its handshake
-    /// timeout only in blocking mode, which the provider does not use, so the provider enforces
-    /// <c>TurboTlsClient.GetHandshakeTimeoutMillis</c> itself by disposing the inner stream at the
-    /// deadline. The bound holds for a silent peer and for one that keeps sending records.
+    /// timeout only in blocking mode, which the provider does not use, so the provider enforces its
+    /// own handshake deadline by disposing the inner stream at the deadline. The bound holds for a silent peer and for one that keeps sending records.
     /// </summary>
     [TestFixture]
     public class BouncyCastleHandshakeTimeoutTests

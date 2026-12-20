@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -83,8 +84,6 @@ namespace TurboHTTP.Tests.Transport.Tls
         [Test]
         public void ConcurrentHandshakes_OverSaea_WithClampedThreadPool_CompleteWithoutBlockingIo()
         {
-            var provider = BouncyCastleLoopbackServer.GetProviderOrFail();
-
             // Echo one byte so each connection also proves post-handshake I/O. The server is
             // asynchronous: Unity Mono's synchronous SslStream holds a pool worker per blocked read,
             // so a synchronous server would starve the clamped pool by itself (#206).
@@ -102,6 +101,10 @@ namespace TurboHTTP.Tests.Transport.Tls
                 return;
             }
 
+            // After the server: loading the test certificate registers the test trust anchor, without
+            // which the BouncyCastle provider is unusable on Linux (#934) and the test would skip.
+            var provider = BouncyCastleLoopbackServer.GetProviderOrFail();
+
             ThreadPool.GetMaxThreads(out int maxWorkers, out int maxIo);
             ThreadPool.GetMinThreads(out int minWorkers, out int minIo);
             // The smallest pool the runtime accepts (it refuses fewer workers than CPUs).
@@ -112,6 +115,7 @@ namespace TurboHTTP.Tests.Transport.Tls
 
             var spies = new ConcurrentBag<SyncIoSpyStream>();
             var sockets = new ConcurrentBag<Socket>();
+            var completed = new StrongBox<int>();
             bool clamped = ThreadPool.SetMaxThreads(clampWorkers, clampIo);
             try
             {
@@ -120,7 +124,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                     var connections = new Task[handshakes];
                     for (int i = 0; i < handshakes; i++)
                     {
-                        connections[i] = HandshakeAndEchoAsync(provider, server.Port, (byte)i, spies, sockets);
+                        connections[i] = HandshakeAndEchoAsync(provider, server.Port, (byte)i, spies, sockets, completed);
                     }
                     await Task.WhenAll(connections).ConfigureAwait(false);
                 });
@@ -129,12 +133,16 @@ namespace TurboHTTP.Tests.Transport.Tls
                 bool finished = ((IAsyncResult)work).AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(60));
                 if (!finished)
                 {
+                    // Pool state for the stall report (#1250): no free workers points at blocked pool
+                    // threads, free workers at a lost continuation.
+                    ThreadPool.GetAvailableThreads(out int freeWorkers, out int freeIo);
                     foreach (var socket in sockets)
                     {
                         try { socket.Dispose(); } catch { }
                     }
                     Assert.Fail($"{handshakes} concurrent BouncyCastle handshakes over SAEA stalled with the " +
-                                $"thread pool clamped to {clampWorkers} workers (clamp applied: {clamped}).");
+                                $"thread pool clamped to {clampWorkers} workers (clamp applied: {clamped}); " +
+                                $"{server.AcceptedConnections} accepted, {Volatile.Read(ref completed.Value)} completed, free workers {freeWorkers}, free I/O {freeIo}.");
                 }
 
                 Assert.IsNull(work.Exception, work.Exception?.ToString());
@@ -162,7 +170,8 @@ namespace TurboHTTP.Tests.Transport.Tls
             int port,
             byte value,
             ConcurrentBag<SyncIoSpyStream> spies,
-            ConcurrentBag<Socket> sockets)
+            ConcurrentBag<Socket> sockets,
+            StrongBox<int> completed)
         {
             var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             sockets.Add(socket);
@@ -185,6 +194,7 @@ namespace TurboHTTP.Tests.Transport.Tls
             // #910: Dispose sends close_notify through the inner stream's async write; the counts
             // asserted after the run include it (one synchronous Write per Dispose before the fix).
             secure.Dispose();
+            Interlocked.Increment(ref completed.Value);
         }
     }
 }
