@@ -48,11 +48,7 @@ namespace TurboHTTP.Transport.BouncyCastle
         {
             if (Volatile.Read(ref s_registered) != 0)
                 return;
-            if (!ServerCertificateVerifier.RegisterPlatformVerifier(Verify))
-            {
-                throw new InvalidOperationException(
-                    "another platform certificate verifier is installed; the Android trust manager cannot verify server certificates");
-            }
+            ServerCertificateVerifier.RequirePlatformVerifier(Verify);
             Volatile.Write(ref s_registered, 1);
         }
 

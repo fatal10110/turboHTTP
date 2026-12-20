@@ -52,6 +52,33 @@ namespace TurboHTTP.Tests.Transport.Tls
         }
 
         [Test]
+        public void Require_Throws_AndLeavesSlot_WhenAnotherVerifierIsInstalled()
+        {
+            PlatformCertificateVerifier other = Other;
+            PlatformCertificateVerifier slot = other;
+
+            Assert.Throws<InvalidOperationException>(
+                () => ServerCertificateVerifier.RequirePlatformVerifier(ref slot, Mine),
+                "a foreign verifier in the slot must fail the registration closed");
+            Assert.AreSame(other, slot, "the installed verifier is left in place");
+
+            Assert.Throws<InvalidOperationException>(
+                () => ServerCertificateVerifier.RequirePlatformVerifier(ref slot, Mine),
+                "every later registration keeps failing");
+        }
+
+        [Test]
+        public void Require_Succeeds_ForAnEmptySlotAndForTheSameVerifier()
+        {
+            PlatformCertificateVerifier slot = null;
+
+            Assert.DoesNotThrow(() => ServerCertificateVerifier.RequirePlatformVerifier(ref slot, Mine));
+            Assert.IsTrue(slot == (PlatformCertificateVerifier)Mine, "the slot holds the registered verifier");
+            Assert.DoesNotThrow(() => ServerCertificateVerifier.RequirePlatformVerifier(ref slot, Mine),
+                "re-registering the installed verifier is success");
+        }
+
+        [Test]
         public void Install_RejectsNull()
         {
             PlatformCertificateVerifier slot = null;
