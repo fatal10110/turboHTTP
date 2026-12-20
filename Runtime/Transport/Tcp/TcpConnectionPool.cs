@@ -484,6 +484,18 @@ namespace TurboHTTP.Transport.Tcp
         private readonly ConcurrentDictionary<string, HostPermitSemaphore> _semaphores
             = new ConcurrentDictionary<string, HostPermitSemaphore>(StringComparer.OrdinalIgnoreCase);
 
+        // In-flight DNS lookups by host (#855): concurrent dials to one host share one lookup. An entry stays
+        // until the resolver itself completes, also after every dial waiting on it timed out, so a resolver
+        // that hangs holds at most one abandoned lookup per host. Removed by the lookup's completion only.
+        private readonly ConcurrentDictionary<string, Task<IPAddress[]>> _dnsLookups
+            = new ConcurrentDictionary<string, Task<IPAddress[]>>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Test seam (#855): replaces the DNS timeout's <see cref="Task.Delay(int, CancellationToken)"/>. The
+        /// token is the dial's linked timeout source, cancelled once the lookup completes first.
+        /// </summary>
+        internal Func<int, CancellationToken, Task> DnsTimeoutDelayHook { get; set; }
+
         // Requests waiting for a per-host permit (Interlocked). Only the contended path touches it.
         private int _permitWaiterCount;
 
@@ -651,7 +663,7 @@ namespace TurboHTTP.Transport.Tcp
             string poolKeyOverride,
             CancellationToken ct)
         {
-            return GetConnectionCoreAsync(host, port, secure, poolKeyOverride, skipIdle: false, skipAfterPermitWait: null, ct);
+            return GetConnectionCoreAsync(host, port, secure, poolKeyOverride, permitKeyOverride: null, skipIdle: false, skipAfterPermitWait: null, ct);
         }
 
         /// <summary>
@@ -668,7 +680,7 @@ namespace TurboHTTP.Transport.Tcp
             Func<string, int, bool> skipAfterPermitWait,
             CancellationToken ct)
         {
-            return GetConnectionCoreAsync(host, port, secure, poolKeyOverride: null, skipIdle: false, skipAfterPermitWait, ct);
+            return GetConnectionCoreAsync(host, port, secure, poolKeyOverride: null, permitKeyOverride: null, skipIdle: false, skipAfterPermitWait, ct);
         }
 
         /// <summary>
@@ -681,7 +693,7 @@ namespace TurboHTTP.Transport.Tcp
         internal ValueTask<ConnectionLease> GetNewConnectionAsync(
             string host, int port, bool secure, CancellationToken ct)
         {
-            return GetConnectionCoreAsync(host, port, secure, poolKeyOverride: null, skipIdle: true, skipAfterPermitWait: null, ct);
+            return GetConnectionCoreAsync(host, port, secure, poolKeyOverride: null, permitKeyOverride: null, skipIdle: true, skipAfterPermitWait: null, ct);
         }
 
         /// <summary>
@@ -692,7 +704,29 @@ namespace TurboHTTP.Transport.Tcp
         internal ValueTask<ConnectionLease> GetNewConnectionAsync(
             string host, int port, bool secure, string poolKeyOverride, CancellationToken ct)
         {
-            return GetConnectionCoreAsync(host, port, secure, poolKeyOverride, skipIdle: true, skipAfterPermitWait: null, ct);
+            return GetConnectionCoreAsync(host, port, secure, poolKeyOverride, permitKeyOverride: null, skipIdle: true, skipAfterPermitWait: null, ct);
+        }
+
+        /// <summary>
+        /// A proxy leg whose per-host permit is counted under <paramref name="permitKey"/> instead of its pool
+        /// key (#1504): a forwarded <c>http://</c> request pools its connection under the forward-proxy key,
+        /// shared by every origin behind the proxy, and counts it against a per (proxy x origin) permit of
+        /// <c>maxConnectionsPerHost</c>. The proxy endpoint permit is taken as for every pool key override.
+        /// <paramref name="skipIdle"/> opens a new connection (the stale retry, #831).
+        /// </summary>
+        internal ValueTask<ConnectionLease> GetProxyConnectionAsync(
+            string host,
+            int port,
+            bool secure,
+            string poolKey,
+            string permitKey,
+            bool skipIdle,
+            CancellationToken ct)
+        {
+            if (string.IsNullOrEmpty(poolKey))
+                throw new ArgumentException("A proxy leg needs a pool key.", nameof(poolKey));
+
+            return GetConnectionCoreAsync(host, port, secure, poolKey, permitKey, skipIdle, skipAfterPermitWait: null, ct);
         }
 
         private ValueTask<ConnectionLease> GetConnectionCoreAsync(
@@ -700,6 +734,7 @@ namespace TurboHTTP.Transport.Tcp
             int port,
             bool secure,
             string poolKeyOverride,
+            string permitKeyOverride,
             bool skipIdle,
             Func<string, int, bool> skipAfterPermitWait,
             CancellationToken ct)
@@ -707,14 +742,19 @@ namespace TurboHTTP.Transport.Tcp
             if (Volatile.Read(ref _disposed) != 0)
                 throw new ObjectDisposedException(nameof(TcpConnectionPool));
 
-            // A proxy leg (pool key override) counts its per-host permit under its pool key, so each origin
-            // behind one proxy has its own limit (a CONNECT tunnel key is origin x proxy), and takes the
-            // proxy endpoint's separate, larger cap as a second permit (#851).
+            // Permit model of a proxy leg (pool key override, #851, #1504, #1512): its per-host permit
+            // (maxConnectionsPerHost) is counted per origin behind the proxy, under its pool key (a CONNECT
+            // tunnel key is origin x proxy) or under permitKeyOverride (a forwarded request: the pool key is
+            // shared by all origins, the permit key is origin x proxy). What every leg to one physical proxy
+            // endpoint shares is the endpoint's separate, larger cap, taken as a second permit. Direct
+            // connections to the proxy host never count against either.
             var hasOverride = !string.IsNullOrEmpty(poolKeyOverride);
             var poolKey = hasOverride
                 ? poolKeyOverride
                 : BuildConnectionKey(host, port, secure);
-            var semaphoreKey = poolKey;
+            var semaphoreKey = hasOverride && !string.IsNullOrEmpty(permitKeyOverride)
+                ? permitKeyOverride
+                : poolKey;
             var endpointPermitKey = hasOverride
                 ? BuildProxyEndpointPermitKey(host, port, secure)
                 : null;
@@ -1276,7 +1316,12 @@ namespace TurboHTTP.Transport.Tcp
             }
         }
 
-        private async Task<IPAddress[]> ResolveDnsAsync(string host, CancellationToken ct)
+        /// <summary>
+        /// Resolves <paramref name="host"/> under the DNS timeout. Concurrent dials to one host share one
+        /// in-flight lookup (#855); <paramref name="ct"/> and the timeout end only this dial's wait, never the
+        /// shared lookup, and the timeout's delay is cancelled when the lookup completes first.
+        /// </summary>
+        internal async Task<IPAddress[]> ResolveDnsAsync(string host, CancellationToken ct)
         {
             // Localhost names are loopback without asking the resolver (RFC 6761 section 6.3, #322).
             if (LocalhostNames.IsLocalhostName(host))
@@ -1284,27 +1329,89 @@ namespace TurboHTTP.Transport.Tcp
 
             // Dns.GetHostAddressesAsync has no CancellationToken in .NET Standard 2.1.
             // Wrap with a timeout to prevent 30+ second hangs on mobile networks.
-            var dnsTask = _dnsResolver != null ? _dnsResolver(host) : Dns.GetHostAddressesAsync(host);
-            var timeoutTask = Task.Delay(_dnsTimeoutMs, ct);
-            var completed = await Task.WhenAny(dnsTask, timeoutTask).ConfigureAwait(false);
-
-            if (completed == timeoutTask)
+            var dnsTask = GetOrStartDnsLookup(host);
+            using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
-                // Observe the abandoned DNS task to prevent UnobservedTaskException.
-                // The task may complete (or fault) after the timeout; suppress its result.
-                _ = dnsTask.ContinueWith(
-                    static t => { _ = t.Exception; },
-                    CancellationToken.None,
-                    TaskContinuationOptions.NotOnRanToCompletion,
-                    TaskScheduler.Default);
+                var delayHook = DnsTimeoutDelayHook;
+                var timeoutTask = delayHook != null
+                    ? delayHook(_dnsTimeoutMs, timeoutCts.Token)
+                    : Task.Delay(_dnsTimeoutMs, timeoutCts.Token);
+                var completed = await Task.WhenAny(dnsTask, timeoutTask).ConfigureAwait(false);
 
-                // Check cancellation FIRST — distinguish user cancellation from DNS timeout.
+                if (completed != timeoutTask)
+                {
+                    // The lookup won: stop the timer now instead of leaving it to fire (#855).
+                    timeoutCts.Cancel();
+                    return await dnsTask.ConfigureAwait(false);
+                }
+
+                // The shared lookup stays in flight (and in _dnsLookups) for the other dials and is
+                // observed by its own completion. Check cancellation FIRST: user cancellation is not a
+                // DNS timeout.
                 ct.ThrowIfCancellationRequested();
                 throw new UHttpException(new UHttpError(UHttpErrorType.Timeout,
                     $"DNS resolution timed out after {_dnsTimeoutMs}ms"));
             }
+        }
 
-            return await dnsTask.ConfigureAwait(false);
+        /// <summary>
+        /// The in-flight lookup of <paramref name="host"/>, started when there is none (#855). The entry is
+        /// published before the resolver runs, so a resolver completing synchronously still removes it.
+        /// </summary>
+        private Task<IPAddress[]> GetOrStartDnsLookup(string host)
+        {
+            while (true)
+            {
+                if (_dnsLookups.TryGetValue(host, out var inFlight))
+                    return inFlight;
+
+                // Waiters resume off the resolver's completing thread.
+                var completion = new TaskCompletionSource<IPAddress[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+                if (!_dnsLookups.TryAdd(host, completion.Task))
+                    continue;
+
+                // Owned by the _dnsLookups entry: it completes the entry's task and unmaps it, and never faults.
+                _ = RunDnsLookupAsync(host, completion);
+                return completion.Task;
+            }
+        }
+
+        private async Task RunDnsLookupAsync(string host, TaskCompletionSource<IPAddress[]> completion)
+        {
+            IPAddress[] addresses = null;
+            Exception error = null;
+            var cancelled = false;
+            try
+            {
+                addresses = await (_dnsResolver != null ? _dnsResolver(host) : Dns.GetHostAddressesAsync(host))
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled = true;
+            }
+            catch (Exception ex)
+            {
+                error = ex;
+            }
+
+            // Unmapped first: a dial after this starts a fresh lookup instead of reading a cached answer.
+            TryRemoveExact(_dnsLookups, host, completion.Task);
+
+            if (cancelled)
+            {
+                completion.TrySetCanceled();
+            }
+            else if (error != null)
+            {
+                completion.TrySetException(error);
+                // Observed here: every dial may have timed out and left it (UnobservedTaskException).
+                _ = completion.Task.Exception;
+            }
+            else
+            {
+                completion.TrySetResult(addresses);
+            }
         }
 
         private Task<Socket> ConnectSocketAsync(

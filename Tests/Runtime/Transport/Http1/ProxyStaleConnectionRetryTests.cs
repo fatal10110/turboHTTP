@@ -11,6 +11,7 @@ using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Transport;
+using TurboHTTP.Transport.Proxy;
 using TurboHTTP.Transport.Tcp;
 
 namespace TurboHTTP.Tests.Transport.Http1
@@ -108,7 +109,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             });
         }
 
-        /// <summary>Puts a live connection to the proxy in the pool's idle queue for the proxy key.</summary>
+        /// <summary>Puts a live connection to the proxy in the pool's idle queue for the forward-proxy key (#1504).</summary>
         private static async Task InjectIdleProxyConnectionAsync(TcpConnectionPool pool, int proxyPort)
         {
             var tcp = new TcpClient();
@@ -119,7 +120,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 "_idleConnections",
                 BindingFlags.NonPublic | BindingFlags.Instance);
             var idle = (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)idleField.GetValue(pool);
-            idle.GetOrAdd(TcpConnectionPool.BuildConnectionKey("127.0.0.1", proxyPort, false), _ => new ConcurrentQueue<PooledConnection>())
+            idle.GetOrAdd(ProxyConnector.BuildForwardProxyPoolKey("127.0.0.1", proxyPort), _ => new ConcurrentQueue<PooledConnection>())
                 .Enqueue(connection);
         }
 
