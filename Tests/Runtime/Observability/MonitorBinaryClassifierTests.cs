@@ -105,8 +105,49 @@ namespace TurboHTTP.Tests.Observability
                 Encoding.ASCII.GetBytes("abc"),
                 3,
                 truncated: false,
-                contentType: contentTypes.Length == 0 ? null : string.Join(", ", contentTypes));
+                contentType: headers.GetCombined("Content-Type"));
             Assert.AreEqual(expectedBinary, preview.ToString().StartsWith("<binary", StringComparison.Ordinal), "log preview");
+        }
+
+        [TestCase("image/png", "application/json", false)]
+        [TestCase("application/json", "image/png", false)]
+        [TestCase("image/png", "application/octet-stream", true)]
+        public void LoggedBodyPreviews_ClassifyTheCombinedContentType(string first, string second, bool expectedBinary)
+        {
+            // The request and response log lines classify the same combined field value the Monitor stores, not
+            // only the first field line, so a repeated Content-Type gets one answer everywhere.
+            var expectedCombined = new HttpHeaders();
+            expectedCombined.Add("Content-Type", first);
+            expectedCombined.Add("Content-Type", second);
+            Assert.AreEqual(expectedBinary, MonitorBinaryContent.IsBinaryContentType(expectedCombined.GetCombined("Content-Type")));
+
+            var responseHeaders = new HttpHeaders();
+            responseHeaders.Add("Content-Type", first);
+            responseHeaders.Add("Content-Type", second);
+            var transport = new MockTransport();
+            transport.EnqueueResponse(headers: responseHeaders, body: Encoding.ASCII.GetBytes("abc"));
+
+            var logs = new List<string>();
+            var logging = new LoggingInterceptor(logs.Add, LoggingInterceptor.LogLevel.Detailed, logBody: true);
+            var request = new UHttpRequest(HttpMethod.POST, new Uri("https://example.test/upload"))
+                .WithBody(Encoding.ASCII.GetBytes("xyz"));
+            request.Headers.Add("Content-Type", first);
+            request.Headers.Add("Content-Type", second);
+
+            AssertAsync.Run(async () =>
+            {
+                var pipeline = new TestInterceptorPipeline(new IHttpInterceptor[] { logging }, transport);
+                await pipeline.ExecuteAsync(request, new RequestContext(request));
+            });
+
+            var requestLine = logs.Find(l => l.Contains("\n  Body: ") && l.Contains("-> POST"));
+            var responseLine = logs.Find(l => l.Contains("\n  Body: ") && l.Contains("<= POST"));
+            Assert.IsNotNull(requestLine, string.Join("\n", logs));
+            Assert.IsNotNull(responseLine, string.Join("\n", logs));
+            Assert.AreEqual(expectedBinary, requestLine.Contains("Body: <binary"), "request preview: " + requestLine);
+            Assert.AreEqual(expectedBinary, responseLine.Contains("Body: <binary"), "response preview: " + responseLine);
+            Assert.AreEqual(!expectedBinary, requestLine.Contains("xyz"), "request preview text: " + requestLine);
+            Assert.AreEqual(!expectedBinary, responseLine.Contains("abc"), "response preview text: " + responseLine);
         }
 
         [Test]

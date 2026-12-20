@@ -152,7 +152,7 @@ namespace TurboHTTP.Observability
                         body.Span.Slice(0, previewBytes),
                         body.Length,
                         body.Length > previewBytes,
-                        request.Headers.Get("Content-Type"));
+                        request.Headers.GetCombined("Content-Type"));
                 }
                 else if (request.Content != null && !request.Content.IsEmpty)
                 {
