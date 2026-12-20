@@ -220,9 +220,12 @@ namespace TurboHTTP.Tests.UnityModule
         {
             var settings = Saturating(MainThreadBackpressurePolicy.Reject, capacity: 1);
             var queue = new MainThreadWorkQueue(settings);
-            queue.TryEnqueueImmediate(new NoopWorkItem(), MainThreadDispatcherWorkKind.User, out _);
+            Assert.IsTrue(queue.EnqueueAsync(new NoopWorkItem(), MainThreadDispatcherWorkKind.User, default)
+                .IsCompletedSuccessfully);
 
-            Assert.IsFalse(queue.TryEnqueueImmediate(new NoopWorkItem(), MainThreadDispatcherWorkKind.User, out var rejection));
+            var rejected = queue.EnqueueAsync(new NoopWorkItem(), MainThreadDispatcherWorkKind.User, default);
+            Assert.IsTrue(rejected.IsFaulted, "Reject fails the call at once, without waiting");
+            var rejection = rejected.AsTask().Exception.InnerException;
             Assert.IsInstanceOf<MainThreadDispatchRejectedException>(rejection);
             Assert.IsInstanceOf<InvalidOperationException>(rejection);
             Assert.AreEqual(

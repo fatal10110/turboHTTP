@@ -80,9 +80,23 @@ namespace TurboHTTP.Tests.UnityModule
                 MainThreadDispatcher.ResetStaticState();
                 Assert.AreEqual(MainThreadDispatcherLifecycleState.Uninitialized, MainThreadDispatcher.LifecycleState);
 
-                var fromWorker = Task.Run(() => ProbeExecuteAsync(() => MainThreadDispatcher.ExecuteAsync(() => { })));
-                yield return new WaitUntil(() => fromWorker.IsCompleted);
-                Assert.AreEqual("faulted:InvalidOperationException", fromWorker.Result);
+                // #1521: the worker's call is made and completes while this thread, the main thread, is
+                // blocked in Join, so no frame passes in between: a player-loop tick (the PlayerLoop hook's
+                // recovery) or other main-thread code cannot re-initialize the dispatcher first, which
+                // queued the call and left its task WaitingForActivation. A worker call before
+                // initialization fails at once, so the Join never waits on the main thread.
+                string fromWorker = null;
+                var worker = new Thread(() =>
+                    fromWorker = ProbeExecuteAsync(() => MainThreadDispatcher.ExecuteAsync(() => { })));
+                worker.Start();
+                worker.Join();
+
+                Assert.AreEqual(
+                    MainThreadDispatcherLifecycleState.Uninitialized,
+                    MainThreadDispatcher.LifecycleState,
+                    "the state is still Uninitialized after the worker's call");
+                Assert.AreEqual("faulted:InvalidOperationException", fromWorker);
+                yield return null;
             }
             finally
             {
