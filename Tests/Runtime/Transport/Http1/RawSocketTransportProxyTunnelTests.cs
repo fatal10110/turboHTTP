@@ -526,45 +526,6 @@ namespace TurboHTTP.Tests.Transport.Http1
         }
 
         [Test]
-        public void MarkSslStreamViableIfAuto_SslStreamProvider_SetsViableProbeState()
-        {
-            TlsProviderSelector.ResetProbeState();
-            try
-            {
-                InvokeMarkSslStreamViableIfAuto(TlsBackend.Auto, SslStreamTlsProvider.Instance);
-
-                Assert.AreEqual(1, GetSslStreamViabilityState());
-                Assert.IsFalse(TlsProviderSelector.IsSslStreamKnownBroken());
-            }
-            finally
-            {
-                TlsProviderSelector.ResetProbeState();
-            }
-        }
-
-        [Test]
-        public void MarkSslStreamViableIfAuto_BouncyCastleProvider_DoesNotPromoteSslStream()
-        {
-            TlsProviderSelector.ResetProbeState();
-            try
-            {
-                // Identity by property (#933): a provider that only reports the name "SslStream" is not
-                // the platform provider.
-                InvokeMarkSslStreamViableIfAuto(TlsBackend.Auto, new NamedOnlyTlsProvider("SslStream"));
-                Assert.AreEqual(0, GetSslStreamViabilityState());
-
-                InvokeMarkSslStreamViableIfAuto(TlsBackend.Auto, new NamedOnlyTlsProvider("BouncyCastle"));
-
-                Assert.AreEqual(0, GetSslStreamViabilityState());
-                Assert.IsFalse(TlsProviderSelector.IsSslStreamKnownBroken());
-            }
-            finally
-            {
-                TlsProviderSelector.ResetProbeState();
-            }
-        }
-
-        [Test]
         public void EstablishConnectTunnelAsync_TlsFailure_PropagatesProviderException()
         {
             AssertAsync.Run(async () =>
@@ -1237,16 +1198,6 @@ namespace TurboHTTP.Tests.Transport.Http1
                 Task.FromResult(new TlsResult(innerStream, null, "1.3", providerName: ProviderName));
         }
 
-        private static void InvokeMarkSslStreamViableIfAuto(TlsBackend tlsBackend, ITlsProvider tlsProvider)
-        {
-            var method = typeof(RawSocketTransport).GetMethod(
-                "MarkSslStreamViableIfAuto",
-                BindingFlags.NonPublic | BindingFlags.Static);
-            Assert.IsNotNull(method);
-
-            method.Invoke(null, new object[] { tlsBackend, tlsProvider });
-        }
-
         private static Task<TlsResult> InvokeEstablishConnectTunnelAsync(
             RawSocketTransport transport,
             Stream stream,
@@ -1289,16 +1240,6 @@ namespace TurboHTTP.Tests.Transport.Http1
             Assert.IsNotNull(method);
 
             return (UHttpRequest)method.Invoke(null, new object[] { request });
-        }
-
-        private static int GetSslStreamViabilityState()
-        {
-            var field = typeof(TlsProviderSelector).GetField(
-                "_sslStreamViabilityState",
-                BindingFlags.NonPublic | BindingFlags.Static);
-            Assert.IsNotNull(field);
-
-            return (int)field.GetValue(null);
         }
 
         private static async Task RunHttp2OriginAsync(

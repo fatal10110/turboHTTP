@@ -417,7 +417,8 @@ namespace TurboHTTP.Transport.Tcp
         private readonly int _maxConnectionsPerProxy;
         private readonly TimeSpan _connectionIdleTimeout;
         private readonly TlsBackend _tlsBackend;
-        // Test seam: replaces TlsProviderSelector.GetProvider when set (internal ctor only).
+        // Test seam: replaces TlsProviderSelector.ResolveProvider when set (internal ctor only); also
+        // reached by CONNECT tunnel handshakes through ResolveTlsProvider (#918).
         private readonly Func<TlsBackend, ITlsProvider> _tlsProviderResolver;
         // Test seam: replaces Dns.GetHostAddressesAsync when set (internal ctor only, #378).
         private readonly Func<string, Task<IPAddress[]>> _dnsResolver;
@@ -1262,29 +1263,21 @@ namespace TurboHTTP.Transport.Tcp
             {
                 try
                 {
+                    // The SslStream provider records its own viability diagnostics (#935).
                     var tlsResult = await tlsProvider.WrapAsync(
                         stream, host, AlpnProtocols.H2AndHttp11, ct).ConfigureAwait(false);
-
-                    // Only mark SslStream as viable when it was actually used: identity by property,
-                    // never by ProviderName (#933).
-                    if (_tlsBackend == TlsBackend.Auto && TlsProviderSelector.IsSslStreamProvider(tlsProvider))
-                        TlsProviderSelector.MarkSslStreamViable();
 
                     stream = tlsResult.SecureStream;
                     negotiatedAlpn = tlsResult.NegotiatedAlpn;
                     tlsVersion = tlsResult.TlsVersion;
                     tlsProviderName = tlsResult.ProviderName;
                 }
-                catch (Exception ex)
+                catch
                 {
                     // Fail closed: Auto never retries on another provider (no runtime
-                    // catch-and-retry). A platform-level failure is only recorded for diagnostics.
-                    if (_tlsBackend == TlsBackend.Auto && TlsProviderSelector.IsPlatformTlsException(ex))
-                        TlsProviderSelector.MarkSslStreamBroken(ex);
-
-                    // ITlsProvider ownership rule (#933): the provider already disposed the stream on
-                    // failure; this covers a provider that predates the rule. Idempotent. Cascades to
-                    // NetworkStream -> Socket.
+                    // catch-and-retry). ITlsProvider ownership rule (#933): the provider already
+                    // disposed the stream on failure; this covers a provider that predates the rule.
+                    // Idempotent. Cascades to NetworkStream -> Socket.
                     stream.Dispose();
                     throw;
                 }
@@ -1299,25 +1292,15 @@ namespace TurboHTTP.Transport.Tcp
         }
 
         /// <summary>
-        /// The TLS provider for this pool's backend, through the test seam when set. A failure is a
-        /// <see cref="TlsHandshakeException"/> (<see cref="TlsProviderSelector.ResolveProvider(TlsBackend)"/>); under
-        /// Auto a platform-level one is recorded for diagnostics, as a failed handshake is.
+        /// The TLS provider for this pool's backend, through the test seam when set: the single owner
+        /// of the TLS backend for every handshake on this pool's connections, direct ones and those
+        /// inside CONNECT tunnels (<see cref="Proxy.ProxyConnector"/>, #918). A failure is a
+        /// <see cref="TlsHandshakeException"/> (<see cref="TlsProviderSelector.ResolveProvider(TlsBackend)"/>).
         /// </summary>
-        private ITlsProvider ResolveTlsProvider()
-        {
-            try
-            {
-                return _tlsProviderResolver != null
-                    ? _tlsProviderResolver(_tlsBackend)
-                    : TlsProviderSelector.ResolveProvider(_tlsBackend);
-            }
-            catch (Exception ex)
-            {
-                if (_tlsBackend == TlsBackend.Auto && TlsProviderSelector.IsPlatformTlsException(ex))
-                    TlsProviderSelector.MarkSslStreamBroken(ex);
-                throw;
-            }
-        }
+        internal ITlsProvider ResolveTlsProvider() =>
+            _tlsProviderResolver != null
+                ? _tlsProviderResolver(_tlsBackend)
+                : TlsProviderSelector.ResolveProvider(_tlsBackend);
 
         /// <summary>
         /// Resolves <paramref name="host"/> under the DNS timeout. Concurrent dials to one host share one

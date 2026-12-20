@@ -121,8 +121,9 @@ namespace TurboHTTP.Tests.Transport
                 listener.AcceptTcpClient().Close();
                 Assert.IsFalse(listener.Pending(), "No second connection may be opened for a retry.");
 
-                Assert.IsTrue(TlsProviderSelector.IsSslStreamKnownBroken(),
-                    "The platform failure is recorded for diagnostics.");
+                Assert.IsFalse(TlsProviderSelector.IsSslStreamKnownBroken(),
+                    "Only the built-in SslStream provider records viability (#935); a provider that only " +
+                    "reports the name SslStream records nothing.");
                 Assert.AreEqual("SslStream", TlsProviderSelector.GetProvider(TlsBackend.Auto).ProviderName,
                     "A recorded platform failure never routes Auto to another provider.");
             }
