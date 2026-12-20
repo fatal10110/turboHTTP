@@ -866,53 +866,29 @@ namespace TurboHTTP.Middleware
 
             CompressionKind[] resolved = null;
             var count = 0;
-            for (var line = 0; line < fieldLines.Count; line++)
+            // The shared list rule (#654): every field line, OWS-only trimming, empty members ignored.
+            var codings = new HttpFieldListTokenizer(fieldLines);
+            while (codings.MoveNext())
             {
-                var contentEncoding = fieldLines[line];
-                if (string.IsNullOrEmpty(contentEncoding))
-                    continue;
-
-                var start = 0;
-                while (start < contentEncoding.Length)
+                if (!TryParseCompressionKind(codings.Current, out var compression))
                 {
-                    var end = contentEncoding.IndexOf(',', start);
-                    if (end < 0)
-                        end = contentEncoding.Length;
+                    // An unknown coding anywhere in the combined list: the body cannot be decoded here.
+                    return CompressionResolution.PassThrough;
+                }
 
-                    var tokenStart = start;
-                    var tokenEnd = end;
-                    while (tokenStart < tokenEnd && char.IsWhiteSpace(contentEncoding[tokenStart]))
-                        tokenStart++;
-                    while (tokenEnd > tokenStart && char.IsWhiteSpace(contentEncoding[tokenEnd - 1]))
-                        tokenEnd--;
-
-                    if (tokenEnd > tokenStart)
+                if (compression.HasValue)
+                {
+                    // Keep scanning past the cap: an unknown coding later in the list still passes through.
+                    if (count < MaxContentCodings)
                     {
-                        if (!TryParseCompressionKind(
-                                contentEncoding.Substring(tokenStart, tokenEnd - tokenStart),
-                                out var compression))
-                        {
-                            // An unknown coding anywhere in the combined list: the body cannot be decoded here.
-                            return CompressionResolution.PassThrough;
-                        }
-
-                        if (compression.HasValue)
-                        {
-                            // Keep scanning past the cap: an unknown coding later in the list still passes through.
-                            if (count < MaxContentCodings)
-                            {
-                                resolved ??= new CompressionKind[MaxContentCodings];
-                                resolved[count] = compression.Value;
-                                count++;
-                            }
-                            else
-                            {
-                                count = MaxContentCodings + 1;
-                            }
-                        }
+                        resolved ??= new CompressionKind[MaxContentCodings];
+                        resolved[count] = compression.Value;
+                        count++;
                     }
-
-                    start = end + 1;
+                    else
+                    {
+                        count = MaxContentCodings + 1;
+                    }
                 }
             }
 
@@ -929,22 +905,22 @@ namespace TurboHTTP.Middleware
             return CompressionResolution.Decode;
         }
 
-        private static bool TryParseCompressionKind(string token, out CompressionKind? compression)
+        private static bool TryParseCompressionKind(ReadOnlySpan<char> token, out CompressionKind? compression)
         {
-            if (string.Equals(token, "gzip", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(token, "x-gzip", StringComparison.OrdinalIgnoreCase))
+            if (token.Equals("gzip".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+                token.Equals("x-gzip".AsSpan(), StringComparison.OrdinalIgnoreCase))
             {
                 compression = CompressionKind.Gzip;
                 return true;
             }
 
-            if (string.Equals(token, "deflate", StringComparison.OrdinalIgnoreCase))
+            if (token.Equals("deflate".AsSpan(), StringComparison.OrdinalIgnoreCase))
             {
                 compression = CompressionKind.Deflate;
                 return true;
             }
 
-            if (string.Equals(token, "identity", StringComparison.OrdinalIgnoreCase))
+            if (token.Equals("identity".AsSpan(), StringComparison.OrdinalIgnoreCase))
             {
                 compression = null;
                 return true;
