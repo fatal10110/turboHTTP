@@ -45,8 +45,6 @@ namespace TurboHTTP.Tests.Performance
             _knownLength = knownLength;
             _connection = new Http2Connection(
                 _sink,
-                "phase22a.local",
-                443,
                 new Http2Options(),
                 new StreamingOptions { DefaultStreamingSendBufferBytes = SendBufferBytes });
 

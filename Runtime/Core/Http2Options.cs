@@ -4,31 +4,46 @@ namespace TurboHTTP.Core
 {
     /// <summary>
     /// Configuration options for the HTTP/2 connection manager and client settings.
+    /// Assigning any property, even to its default value, counts as configuring these options: a client
+    /// built from them then creates its own transport instead of sharing the default one.
     /// </summary>
     public sealed class Http2Options
     {
+        // 0 = no transport cap (#147).
+        internal const long DefaultMaxResponseBodySize = 0;
+        internal const int DefaultMaxConcurrentStreams = 100;
+        // RFC 9113 Section 6.5.2: the protocol's initial SETTINGS_INITIAL_WINDOW_SIZE (Http2Constants.DefaultInitialWindowSize).
+        internal const int DefaultInitialWindowSize = 65535;
+        // Smallest accepted InitialWindowSize: a zero receive window never opens (#680).
+        internal const int MinInitialWindowSize = 1;
+        // Largest accepted InitialWindowSize: 2^31-1, the RFC 9113 Section 6.5.2 maximum (#679).
+        internal const int MaxInitialWindowSize = int.MaxValue;
+        // RFC 9113 Section 6.5.2 bounds and initial value of SETTINGS_MAX_FRAME_SIZE (Http2Constants.MaxFrameSizeMin/Max).
+        internal const int DefaultMaxFrameSize = 16384;
+        internal const int MinMaxFrameSize = 16384;
+        internal const int MaxMaxFrameSize = 16777215;
+        internal const int DefaultMaxHeaderListSize = 64 * 1024;
+        internal const int DefaultMaxConnectionsPerOrigin = 1;
+        internal static readonly TimeSpan DefaultPingInterval = TimeSpan.FromSeconds(30);
+        internal static readonly TimeSpan DefaultPingTimeout = TimeSpan.FromSeconds(10);
+        internal static readonly TimeSpan DefaultReuseProbeIdleThreshold = TimeSpan.Zero;
+
         private bool _enablePush; // RFC 9113 Section 8.4: push is refused, so it is not advertised (#520)
-        private int _maxConcurrentStreams = 100;
+        private int _maxConcurrentStreams = DefaultMaxConcurrentStreams;
         private long _maxResponseBodySize = DefaultMaxResponseBodySize;
-        private int _initialWindowSize = 65535; // Http2Constants.DefaultInitialWindowSize
-        private int _maxFrameSize = 16384; // Http2Constants.DefaultMaxFrameSize
-        private int _maxHeaderListSize = 64 * 1024; // 64 KB default
+        private int _initialWindowSize = DefaultInitialWindowSize;
+        private int _maxFrameSize = DefaultMaxFrameSize;
+        private int _maxHeaderListSize = DefaultMaxHeaderListSize;
         private int _maxDecodedHeaderBytes = UHttpClientOptions.DefaultHttp2MaxDecodedHeaderBytes;
         private TimeSpan _pingInterval = DefaultPingInterval;
         private TimeSpan _pingTimeout = DefaultPingTimeout;
         private bool _enableHttp2ThroughConnectTunnels;
-        private int _maxConnectionsPerOrigin = 1;
-        private TimeSpan _reuseProbeIdleThreshold = TimeSpan.Zero;
-        // 0 = no transport cap (#147). IsDefault compares against the same constant (#275).
-        internal const long DefaultMaxResponseBodySize = 0;
-        // Smallest accepted InitialWindowSize: a zero receive window never opens (#680).
-        internal const int MinInitialWindowSize = 1;
-        internal static readonly TimeSpan DefaultPingInterval = TimeSpan.FromSeconds(30);
-        internal static readonly TimeSpan DefaultPingTimeout = TimeSpan.FromSeconds(10);
-        internal int TestPerStreamReceiveBufferBytesOverride { get; set; }
-        internal int TestMaxConnectionBufferedBytesOverride { get; set; }
-        internal int TestStallTimeoutMillisecondsOverride { get; set; }
-        internal int TestMaintenanceIntervalMillisecondsOverride { get; set; }
+        private int _maxConnectionsPerOrigin = DefaultMaxConnectionsPerOrigin;
+        private TimeSpan _reuseProbeIdleThreshold = DefaultReuseProbeIdleThreshold;
+
+        // Set by every setter, even when it assigns the default value (#184, #521), so IsDefault()
+        // means "never configured", not "equal to the defaults".
+        private bool _explicitlySet;
 
         /// <summary>
         /// Advertised as SETTINGS_ENABLE_PUSH in the initial SETTINGS frame (RFC 9113 Section 6.5.2).
@@ -40,7 +55,11 @@ namespace TurboHTTP.Core
         public bool EnablePush
         {
             get => _enablePush;
-            set => _enablePush = value;
+            set
+            {
+                _enablePush = value;
+                _explicitlySet = true;
+            }
         }
 
         /// <summary>
@@ -56,6 +75,7 @@ namespace TurboHTTP.Core
             {
                 if (value < 0) throw new ArgumentOutOfRangeException(nameof(value), "Must be non-negative.");
                 _maxConcurrentStreams = value;
+                _explicitlySet = true;
             }
         }
 
@@ -73,24 +93,33 @@ namespace TurboHTTP.Core
             {
                 if (value < 0) throw new ArgumentOutOfRangeException(nameof(value), "Must be non-negative.");
                 _maxResponseBodySize = value;
+                _explicitlySet = true;
             }
         }
 
         /// <summary>
         /// Advertised as SETTINGS_INITIAL_WINDOW_SIZE in the initial SETTINGS frame (RFC 9113
-        /// Section 6.5.2): the receive window each response stream starts with. Must be at least 1: the
-        /// client only sends a stream WINDOW_UPDATE for body bytes it has consumed (RFC 9113 Section
-        /// 6.9.1), so a zero window would stall every response body. Defaults to 65535 (64 KB - 1).
+        /// Section 6.5.2): the receive window each response stream starts with. Must be between 1 and
+        /// 2147483647 (2^31-1, the largest window RFC 9113 Sections 6.5.2 and 6.9.1 allow): the client
+        /// only sends a stream WINDOW_UPDATE for body bytes it has consumed (RFC 9113 Section 6.9.1),
+        /// so a zero window would stall every response body. Defaults to 65535 (64 KB - 1).
+        /// The connection-level receive window is derived from this value: it is topped up to
+        /// max(65535, min(<see cref="StreamingOptions.MaxConnectionBufferedBytes"/>, max(1 MiB, InitialWindowSize))),
+        /// so one stream can use its whole window as long as the connection buffer allows it. The
+        /// connection stops topping its window up while more than
+        /// <see cref="StreamingOptions.MaxConnectionBufferedBytes"/> are buffered unread.
         /// </summary>
+        /// <exception cref="ArgumentOutOfRangeException">The value is below 1.</exception>
         public int InitialWindowSize
         {
             get => _initialWindowSize;
             set
             {
-                if (value < MinInitialWindowSize)
+                if (value < MinInitialWindowSize || value > MaxInitialWindowSize)
                     throw new ArgumentOutOfRangeException(nameof(value),
                         "Must be between 1 and 2147483647: a zero receive window never opens, so every response body would stall.");
                 _initialWindowSize = value;
+                _explicitlySet = true;
             }
         }
 
@@ -105,9 +134,10 @@ namespace TurboHTTP.Core
             get => _maxFrameSize;
             set
             {
-                if (value < 16384 || value > 16777215)
+                if (value < MinMaxFrameSize || value > MaxMaxFrameSize)
                     throw new ArgumentOutOfRangeException(nameof(value), "Must be between 16384 and 16777215.");
                 _maxFrameSize = value;
+                _explicitlySet = true;
             }
         }
 
@@ -126,6 +156,7 @@ namespace TurboHTTP.Core
             {
                 if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value), "Must be greater than 0.");
                 _maxHeaderListSize = value;
+                _explicitlySet = true;
             }
         }
 
@@ -144,6 +175,7 @@ namespace TurboHTTP.Core
             {
                 if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value), "Must be greater than 0.");
                 _maxDecodedHeaderBytes = value;
+                _explicitlySet = true;
             }
         }
 
@@ -160,6 +192,7 @@ namespace TurboHTTP.Core
                 if (value < TimeSpan.Zero || value.TotalMilliseconds > int.MaxValue)
                     throw new ArgumentOutOfRangeException(nameof(value), "Must be between zero and int.MaxValue milliseconds.");
                 _pingInterval = value;
+                _explicitlySet = true;
             }
         }
 
@@ -176,6 +209,7 @@ namespace TurboHTTP.Core
                 if (value <= TimeSpan.Zero || value.TotalMilliseconds > int.MaxValue)
                     throw new ArgumentOutOfRangeException(nameof(value), "Must be greater than zero and at most int.MaxValue milliseconds.");
                 _pingTimeout = value;
+                _explicitlySet = true;
             }
         }
 
@@ -191,7 +225,11 @@ namespace TurboHTTP.Core
         public bool EnableHttp2ThroughConnectTunnels
         {
             get => _enableHttp2ThroughConnectTunnels;
-            set => _enableHttp2ThroughConnectTunnels = value;
+            set
+            {
+                _enableHttp2ThroughConnectTunnels = value;
+                _explicitlySet = true;
+            }
         }
 
         /// <summary>
@@ -211,6 +249,7 @@ namespace TurboHTTP.Core
             {
                 if (value < 1) throw new ArgumentOutOfRangeException(nameof(value), "Must be at least 1.");
                 _maxConnectionsPerOrigin = value;
+                _explicitlySet = true;
             }
         }
 
@@ -232,11 +271,12 @@ namespace TurboHTTP.Core
                 if (value < TimeSpan.Zero || value.TotalMilliseconds > int.MaxValue)
                     throw new ArgumentOutOfRangeException(nameof(value), "Must be between zero and int.MaxValue milliseconds.");
                 _reuseProbeIdleThreshold = value;
+                _explicitlySet = true;
             }
         }
 
         /// <summary>
-        /// Returns a copy of these options.
+        /// Returns a copy of these options, including whether any option was configured.
         /// </summary>
         public Http2Options Clone()
         {
@@ -254,31 +294,18 @@ namespace TurboHTTP.Core
                 _enableHttp2ThroughConnectTunnels = _enableHttp2ThroughConnectTunnels,
                 _maxConnectionsPerOrigin = _maxConnectionsPerOrigin,
                 _reuseProbeIdleThreshold = _reuseProbeIdleThreshold,
-                TestPerStreamReceiveBufferBytesOverride = TestPerStreamReceiveBufferBytesOverride,
-                TestMaxConnectionBufferedBytesOverride = TestMaxConnectionBufferedBytesOverride,
-                TestStallTimeoutMillisecondsOverride = TestStallTimeoutMillisecondsOverride,
-                TestMaintenanceIntervalMillisecondsOverride = TestMaintenanceIntervalMillisecondsOverride
+                _explicitlySet = _explicitlySet
             };
         }
 
+        /// <summary>
+        /// True when no option was ever assigned. Assigning a value equal to its default still counts as
+        /// configured (#521, the same rule as <see cref="ConnectionPoolOptions"/>, #184), so the client then
+        /// builds a dedicated transport from these options.
+        /// </summary>
         internal bool IsDefault()
         {
-            return !_enablePush &&
-                   _maxConcurrentStreams == 100 &&
-                   _maxResponseBodySize == DefaultMaxResponseBodySize &&
-                   _initialWindowSize == 65535 &&
-                   _maxFrameSize == 16384 &&
-                   _maxHeaderListSize == 64 * 1024 &&
-                   _maxDecodedHeaderBytes == UHttpClientOptions.DefaultHttp2MaxDecodedHeaderBytes &&
-                   _pingInterval == DefaultPingInterval &&
-                   _pingTimeout == DefaultPingTimeout &&
-                   !_enableHttp2ThroughConnectTunnels &&
-                   _maxConnectionsPerOrigin == 1 &&
-                   _reuseProbeIdleThreshold == TimeSpan.Zero &&
-                   TestPerStreamReceiveBufferBytesOverride == 0 &&
-                   TestMaxConnectionBufferedBytesOverride == 0 &&
-                   TestStallTimeoutMillisecondsOverride == 0 &&
-                   TestMaintenanceIntervalMillisecondsOverride == 0;
+            return !_explicitlySet;
         }
     }
 }

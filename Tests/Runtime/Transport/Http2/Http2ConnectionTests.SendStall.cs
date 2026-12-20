@@ -26,7 +26,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             AssertAsync.Run(async () =>
             {
                 using var cts = new CancellationTokenSource(10000);
-                var (conn, serverStream, gate) = await CreateGatedConnectionAsync(cts.Token, CreateSendStallOptions());
+                var (conn, serverStream, gate) = await CreateGatedConnectionAsync(cts.Token, testTuning: CreateSendStallTuning());
                 var serverCodec = new Http2FrameCodec(serverStream);
 
                 // Stream A: HEADERS on the wire, waiting for its response.
@@ -59,7 +59,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             {
                 using var cts = new CancellationTokenSource(10000);
                 using var requestCts = new CancellationTokenSource();
-                var (conn, _, gate) = await CreateGatedConnectionAsync(cts.Token, CreateSendStallOptions());
+                var (conn, _, gate) = await CreateGatedConnectionAsync(cts.Token, testTuning: CreateSendStallTuning());
 
                 // The first write larger than a frame header is this request's HEADERS payload.
                 var headersHeld = gate.BlockWrite(count => count > FrameHeaderBytes);
@@ -84,7 +84,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             AssertAsync.Run(async () =>
             {
                 using var cts = new CancellationTokenSource(10000);
-                var (conn, _, gate) = await CreateGatedConnectionAsync(cts.Token, CreateSendStallOptions());
+                var (conn, _, gate) = await CreateGatedConnectionAsync(cts.Token, testTuning: CreateSendStallTuning());
 
                 // Like a socket write that ignores its token, the held HEADERS write outlives the
                 // connection shutdown: only the test ends it.
@@ -187,8 +187,8 @@ namespace TurboHTTP.Tests.Transport.Http2
             });
         }
 
-        private static Http2Options CreateSendStallOptions() =>
-            CreateTestHttp2Options(
+        private static Http2Connection.TestTuning CreateSendStallTuning() =>
+            CreateTestTuning(
                 stallTimeoutMilliseconds: SendStallTimeoutMilliseconds,
                 maintenanceIntervalMilliseconds: SendStallMaintenanceIntervalMilliseconds);
 

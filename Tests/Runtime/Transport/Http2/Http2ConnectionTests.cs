@@ -38,15 +38,15 @@ namespace TurboHTTP.Tests.Transport.Http2
                 CancellationToken ct = default,
                 Http2Options options = null,
                 StreamingOptions streamingOptions = null,
-                Func<Stream, Stream> wrapClientStream = null)
+                Func<Stream, Stream> wrapClientStream = null,
+                Http2Connection.TestTuning testTuning = null)
         {
             var duplex = CreateDuplex();
             var conn = new Http2Connection(
                 wrapClientStream != null ? wrapClientStream(duplex.ClientStream) : duplex.ClientStream,
-                "test.example.com",
-                443,
                 options ?? new Http2Options(),
-                streamingOptions ?? new StreamingOptions());
+                streamingOptions ?? new StreamingOptions(),
+                testTuning);
             var scope = _connectionScopes.Track(new Http2ConnectionScope(conn, duplex));
 
             var serverCodec = new Http2FrameCodec(duplex.ServerStream);
@@ -105,23 +105,19 @@ namespace TurboHTTP.Tests.Transport.Http2
             }
         }
 
-        private static Http2Options CreateTestHttp2Options(
-            int? perStreamReceiveBufferBytes = null,
-            int? maxConnectionBufferedBytes = null,
-            int? stallTimeoutMilliseconds = null,
-            int? maintenanceIntervalMilliseconds = null)
+        private static Http2Connection.TestTuning CreateTestTuning(
+            int perStreamReceiveBufferBytes = 0,
+            int maxConnectionBufferedBytes = 0,
+            int stallTimeoutMilliseconds = 0,
+            int maintenanceIntervalMilliseconds = 0)
         {
-            var options = new Http2Options();
-            if (perStreamReceiveBufferBytes.HasValue)
-                options.TestPerStreamReceiveBufferBytesOverride = perStreamReceiveBufferBytes.Value;
-            if (maxConnectionBufferedBytes.HasValue)
-                options.TestMaxConnectionBufferedBytesOverride = maxConnectionBufferedBytes.Value;
-            if (stallTimeoutMilliseconds.HasValue)
-                options.TestStallTimeoutMillisecondsOverride = stallTimeoutMilliseconds.Value;
-            if (maintenanceIntervalMilliseconds.HasValue)
-                options.TestMaintenanceIntervalMillisecondsOverride = maintenanceIntervalMilliseconds.Value;
-
-            return options;
+            return new Http2Connection.TestTuning
+            {
+                PerStreamReceiveBufferBytes = perStreamReceiveBufferBytes,
+                MaxConnectionBufferedBytes = maxConnectionBufferedBytes,
+                StallTimeoutMilliseconds = stallTimeoutMilliseconds,
+                MaintenanceIntervalMilliseconds = maintenanceIntervalMilliseconds
+            };
         }
 
         [Test]
@@ -139,8 +135,6 @@ namespace TurboHTTP.Tests.Transport.Http2
             var duplex = new TestDuplexStream();
             using var conn = new Http2Connection(
                 duplex.ClientStream,
-                "test.example.com",
-                443,
                 http2Options,
                 streamingOptions);
 
@@ -155,8 +149,6 @@ namespace TurboHTTP.Tests.Transport.Http2
         {
             using var conn = new Http2Connection(
                 new TestDuplexStream().ClientStream,
-                "test.example.com",
-                443,
                 new Http2Options(),
                 new StreamingOptions());
 
@@ -199,8 +191,6 @@ namespace TurboHTTP.Tests.Transport.Http2
             {
                 using var conn = new Http2Connection(
                     new TestDuplexStream().ClientStream,
-                    "test.example.com",
-                    443,
                     new Http2Options(),
                     new StreamingOptions());
 
@@ -239,8 +229,6 @@ namespace TurboHTTP.Tests.Transport.Http2
             {
                 using var conn = new Http2Connection(
                     new TestDuplexStream().ClientStream,
-                    "test.example.com",
-                    443,
                     new Http2Options(),
                     new StreamingOptions());
 
@@ -318,7 +306,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 CancellationToken ct = default)
         {
             var duplex = new TestDuplexStream();
-            var conn = new Http2Connection(duplex.ClientStream, "test.example.com", 443, new Http2Options(), new StreamingOptions());
+            var conn = new Http2Connection(duplex.ClientStream, new Http2Options(), new StreamingOptions());
 
             var serverCodec = new Http2FrameCodec(duplex.ServerStream);
             var serverTask = Task.Run(async () =>
