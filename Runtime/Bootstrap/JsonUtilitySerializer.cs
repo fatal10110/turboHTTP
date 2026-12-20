@@ -87,12 +87,13 @@ namespace TurboHTTP.JSON
         /// <summary>
         /// Installs <see cref="Instance"/> as <see cref="JsonSerializer.Default"/> when the default is
         /// still the built-in <see cref="LiteJsonSerializer"/>, so a serializer the project
-        /// registered earlier is kept. Called by the startup bootstrap on the main thread.
+        /// registered earlier is kept, and records it as the startup default so
+        /// <see cref="JsonSerializer.HasCustomSerializer"/> keeps reporting false. Called by the startup
+        /// bootstrap on the main thread.
         /// </summary>
         internal static void RegisterAsDefaultIfBuiltIn()
         {
-            if (!JsonSerializer.HasCustomSerializer())
-                JsonSerializer.SetDefault(Instance);
+            JsonSerializer.InstallStartupDefault(Instance);
         }
 
         /// <inheritdoc />
