@@ -24,12 +24,15 @@ namespace TurboHTTP.Cache
 
         private readonly Dictionary<string, CacheSlot> _entries = new Dictionary<string, CacheSlot>(StringComparer.Ordinal);
         private readonly LinkedList<string> _lruKeys = new LinkedList<string>();
-        private readonly SemaphoreSlim _gate = new SemaphoreSlim(1, 1);
+        // Guards _entries, _lruKeys, _currentSizeBytes and _disposed (#502). Never held across an await or a call out of
+        // this class; every operation completes synchronously under it.
+        private readonly object _lock = new object();
+        private static readonly Task<CacheEntry> MissingEntryTask = Task.FromResult<CacheEntry>(null);
 
         private readonly int _maxEntries;
         private readonly long _maxSizeBytes;
         private long _currentSizeBytes;
-        private int _disposed;
+        private bool _disposed;
 
         private sealed class CacheSlot
         {
@@ -62,27 +65,27 @@ namespace TurboHTTP.Cache
         /// Gets a copy of the entry for <paramref name="key"/> and marks it most recently used. Returns null when missing.
         /// The caller owns the returned clone; mutating it does not change the stored entry.
         /// </summary>
+        /// <remarks>Completes synchronously, like every operation of this storage.</remarks>
         /// <exception cref="ArgumentException"><paramref name="key"/> is null or empty.</exception>
         /// <exception cref="ObjectDisposedException">The storage is disposed.</exception>
-        public async Task<CacheEntry> GetAsync(string key, CancellationToken cancellationToken = default)
+        public Task<CacheEntry> GetAsync(string key, CancellationToken cancellationToken = default)
         {
-            ThrowIfDisposed();
-
+            if (IsDisposed())
+                return Task.FromException<CacheEntry>(CreateDisposedException());
             if (string.IsNullOrEmpty(key))
-                throw new ArgumentException("Cache key cannot be null or empty.", nameof(key));
+                return Task.FromException<CacheEntry>(new ArgumentException("Cache key cannot be null or empty.", nameof(key)));
+            if (cancellationToken.IsCancellationRequested)
+                return Task.FromCanceled<CacheEntry>(cancellationToken);
 
-            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
+            lock (_lock)
             {
+                if (_disposed)
+                    return Task.FromException<CacheEntry>(CreateDisposedException());
                 if (!_entries.TryGetValue(key, out var slot))
-                    return null;
+                    return MissingEntryTask;
 
                 TouchUnsafe(slot);
-                return slot.Entry.Clone();
-            }
-            finally
-            {
-                _gate.Release();
+                return Task.FromResult(slot.Entry.Clone());
             }
         }
 
@@ -93,27 +96,32 @@ namespace TurboHTTP.Cache
         /// <exception cref="ArgumentException"><paramref name="key"/> is null or empty.</exception>
         /// <exception cref="ArgumentNullException"><paramref name="entry"/> is null.</exception>
         /// <exception cref="ObjectDisposedException">The storage is disposed.</exception>
-        public async Task SetAsync(string key, CacheEntry entry, CancellationToken cancellationToken = default)
+        public Task SetAsync(string key, CacheEntry entry, CancellationToken cancellationToken = default)
         {
-            ThrowIfDisposed();
-
+            if (IsDisposed())
+                return Task.FromException(CreateDisposedException());
             if (string.IsNullOrEmpty(key))
-                throw new ArgumentException("Cache key cannot be null or empty.", nameof(key));
+                return Task.FromException(new ArgumentException("Cache key cannot be null or empty.", nameof(key)));
             if (entry == null)
-                throw new ArgumentNullException(nameof(entry));
+                return Task.FromException(new ArgumentNullException(nameof(entry)));
+            if (cancellationToken.IsCancellationRequested)
+                return Task.FromCanceled(cancellationToken);
 
+            // The copy and the size estimate are taken outside the lock.
             var normalized = EnsureKey(entry, key);
             var entrySizeBytes = EstimateEntrySizeBytes(normalized);
 
-            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
+            lock (_lock)
             {
+                if (_disposed)
+                    return Task.FromException(CreateDisposedException());
+
                 if (_entries.TryGetValue(key, out var existing))
                     RemoveSlotUnsafe(key, existing);
 
                 // Cannot fit this entry under current constraints.
                 if (entrySizeBytes > _maxSizeBytes)
-                    return;
+                    return Task.CompletedTask;
 
                 // No freshness sweep (#500): the bounds alone make room, least recently used first.
                 while (_entries.Count >= _maxEntries || _currentSizeBytes + entrySizeBytes > _maxSizeBytes)
@@ -133,100 +141,107 @@ namespace TurboHTTP.Cache
                 };
 
                 _currentSizeBytes += entrySizeBytes;
-            }
-            finally
-            {
-                _gate.Release();
+                return Task.CompletedTask;
             }
         }
 
         /// <summary>
         /// Removes the entry for <paramref name="key"/> if present.
         /// </summary>
-        public async Task RemoveAsync(string key, CancellationToken cancellationToken = default)
+        /// <exception cref="ArgumentException"><paramref name="key"/> is null or empty.</exception>
+        /// <exception cref="ObjectDisposedException">The storage is disposed.</exception>
+        public Task RemoveAsync(string key, CancellationToken cancellationToken = default)
         {
-            ThrowIfDisposed();
-
+            if (IsDisposed())
+                return Task.FromException(CreateDisposedException());
             if (string.IsNullOrEmpty(key))
-                throw new ArgumentException("Cache key cannot be null or empty.", nameof(key));
+                return Task.FromException(new ArgumentException("Cache key cannot be null or empty.", nameof(key)));
+            if (cancellationToken.IsCancellationRequested)
+                return Task.FromCanceled(cancellationToken);
 
-            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
+            lock (_lock)
             {
+                if (_disposed)
+                    return Task.FromException(CreateDisposedException());
                 if (_entries.TryGetValue(key, out var slot))
                     RemoveSlotUnsafe(key, slot);
-            }
-            finally
-            {
-                _gate.Release();
+                return Task.CompletedTask;
             }
         }
 
         /// <summary>
         /// Removes all entries.
         /// </summary>
-        public async Task ClearAsync(CancellationToken cancellationToken = default)
+        /// <exception cref="ObjectDisposedException">The storage is disposed.</exception>
+        public Task ClearAsync(CancellationToken cancellationToken = default)
         {
-            ThrowIfDisposed();
+            if (IsDisposed())
+                return Task.FromException(CreateDisposedException());
+            if (cancellationToken.IsCancellationRequested)
+                return Task.FromCanceled(cancellationToken);
 
-            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
+            lock (_lock)
             {
+                if (_disposed)
+                    return Task.FromException(CreateDisposedException());
                 _entries.Clear();
                 _lruKeys.Clear();
                 _currentSizeBytes = 0;
-            }
-            finally
-            {
-                _gate.Release();
+                return Task.CompletedTask;
             }
         }
 
         /// <summary>
         /// Gets the current number of entries.
         /// </summary>
-        public async Task<int> GetCountAsync(CancellationToken cancellationToken = default)
+        /// <exception cref="ObjectDisposedException">The storage is disposed.</exception>
+        public Task<int> GetCountAsync(CancellationToken cancellationToken = default)
         {
-            ThrowIfDisposed();
+            if (IsDisposed())
+                return Task.FromException<int>(CreateDisposedException());
+            if (cancellationToken.IsCancellationRequested)
+                return Task.FromCanceled<int>(cancellationToken);
 
-            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
+            lock (_lock)
             {
-                return _entries.Count;
-            }
-            finally
-            {
-                _gate.Release();
+                if (_disposed)
+                    return Task.FromException<int>(CreateDisposedException());
+                return Task.FromResult(_entries.Count);
             }
         }
 
         /// <summary>
         /// Gets the current estimated size in bytes (bodies plus a fixed per-entry overhead).
         /// </summary>
-        public async Task<long> GetSizeAsync(CancellationToken cancellationToken = default)
+        /// <exception cref="ObjectDisposedException">The storage is disposed.</exception>
+        public Task<long> GetSizeAsync(CancellationToken cancellationToken = default)
         {
-            ThrowIfDisposed();
+            if (IsDisposed())
+                return Task.FromException<long>(CreateDisposedException());
+            if (cancellationToken.IsCancellationRequested)
+                return Task.FromCanceled<long>(cancellationToken);
 
-            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
+            lock (_lock)
             {
-                return _currentSizeBytes;
-            }
-            finally
-            {
-                _gate.Release();
+                if (_disposed)
+                    return Task.FromException<long>(CreateDisposedException());
+                return Task.FromResult(_currentSizeBytes);
             }
         }
 
         /// <summary>
-        /// Releases the storage. Later calls throw <see cref="ObjectDisposedException"/>. Safe to call more than once.
+        /// Releases the storage. An operation already running completes normally; every operation that takes the lock
+        /// after this returns fails with <see cref="ObjectDisposedException"/> (#502). Safe to call more than once and
+        /// concurrently with other operations.
         /// </summary>
         public void Dispose()
         {
-            if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0)
-                return;
-
-            _gate.Dispose();
+            // Only the flag: there is no waiter to release and nothing to free, so no operation can hang or throw from
+            // its cleanup because of a concurrent Dispose.
+            lock (_lock)
+            {
+                _disposed = true;
+            }
         }
 
         private static CacheEntry EnsureKey(CacheEntry entry, string key)
@@ -249,7 +264,7 @@ namespace TurboHTTP.Cache
                 staleWhileRevalidate: entry.StaleWhileRevalidate,
                 alwaysValidate: entry.AlwaysValidate,
                 noStaleReuse: entry.NoStaleReuse,
-                trailers: entry.Trailers);
+                trailers: entry.Trailers).WithMonotonicAnchorOf(entry);
         }
 
         internal static long EstimateEntrySizeBytes(CacheEntry entry)
@@ -315,10 +330,15 @@ namespace TurboHTTP.Cache
             _lruKeys.AddFirst(slot.LruNode);
         }
 
-        private void ThrowIfDisposed()
+        // Fast path before the lock; the authoritative check runs again under it.
+        private bool IsDisposed()
         {
-            if (Volatile.Read(ref _disposed) != 0)
-                throw new ObjectDisposedException(nameof(MemoryCacheStorage));
+            return Volatile.Read(ref _disposed);
+        }
+
+        private static ObjectDisposedException CreateDisposedException()
+        {
+            return new ObjectDisposedException(nameof(MemoryCacheStorage));
         }
     }
 }

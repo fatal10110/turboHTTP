@@ -5,7 +5,6 @@ namespace TurboHTTP.Cache
 {
     internal interface IStreamingCacheAccumulator : IDisposable
     {
-        long Length { get; }
         void Write(ReadOnlySpan<byte> chunk);
         SegmentedBuffer DetachBuffer();
     }
@@ -13,8 +12,6 @@ namespace TurboHTTP.Cache
     internal sealed class SegmentedBufferStreamingCacheAccumulator : IStreamingCacheAccumulator
     {
         private SegmentedBuffer _buffer = new SegmentedBuffer();
-
-        public long Length => _buffer?.Length ?? 0;
 
         public void Write(ReadOnlySpan<byte> chunk)
         {

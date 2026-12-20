@@ -38,7 +38,6 @@ namespace TurboHTTP.Cache
             CacheInterceptor owner,
             UHttpRequest request,
             string baseKey,
-            RequestContext context,
             DateTime? requestTimeUtc = null)
         {
             _inner = inner ?? throw new ArgumentNullException(nameof(inner));
@@ -51,7 +50,6 @@ namespace TurboHTTP.Cache
             _requestHeaders = request.Headers.Clone();
             _baseKey = baseKey ?? throw new ArgumentNullException(nameof(baseKey));
             _maxCacheableResponseBodyBytes = owner.MaxCacheableResponseBodyBytes;
-            _ = context ?? throw new ArgumentNullException(nameof(context));
             _requestTimeUtc = requestTimeUtc ?? owner.GetUtcNow();
         }
 
