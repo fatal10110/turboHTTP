@@ -46,7 +46,6 @@ namespace TurboHTTP.Transport.BouncyCastle
 
         private readonly string _targetHost;
         private readonly string[] _alpnProtocols;
-        private readonly int _handshakeTimeoutMillis;
 
         /// <summary>
         /// ALPN protocol negotiated by the server, or null if no match.
@@ -59,28 +58,22 @@ namespace TurboHTTP.Transport.BouncyCastle
         public string NegotiatedVersion { get; private set; }
 
         /// <summary>
-        /// Cipher suite negotiated (for diagnostics).
+        /// The negotiated cipher suite's IANA code point as <c>0x</c> plus four uppercase hex digits
+        /// (for example <c>0x1301</c> for TLS_AES_128_GCM_SHA256), for diagnostics; the value of
+        /// <see cref="TlsResult.CipherSuite"/> (#936).
         /// </summary>
         public string NegotiatedCipherSuite { get; private set; }
 
+        /// <summary>
+        /// The handshake bound is not passed here: BouncyCastle reads
+        /// <c>GetHandshakeTimeoutMillis</c> only in blocking mode, and the provider drives the
+        /// engine non-blocking and enforces the bound itself (BouncyCastleTlsProvider.WrapAsync, #936).
+        /// </summary>
         public TurboTlsClient(TlsCrypto crypto, string targetHost, string[] alpnProtocols)
-            : this(crypto, targetHost, alpnProtocols, DefaultHandshakeTimeoutMillis)
-        {
-        }
-
-        public TurboTlsClient(
-            TlsCrypto crypto,
-            string targetHost,
-            string[] alpnProtocols,
-            int handshakeTimeoutMillis)
             : base(crypto)
         {
-            if (handshakeTimeoutMillis <= 0)
-                throw new ArgumentOutOfRangeException(nameof(handshakeTimeoutMillis));
-
             _targetHost = targetHost ?? throw new ArgumentNullException(nameof(targetHost));
             _alpnProtocols = alpnProtocols ?? Array.Empty<string>();
-            _handshakeTimeoutMillis = handshakeTimeoutMillis;
         }
 
         public override TlsAuthentication GetAuthentication()
@@ -89,12 +82,6 @@ namespace TurboHTTP.Transport.BouncyCastle
             // caller's host, normalized by TlsCertificateNameMatcher.
             return new TurboTlsAuthentication(m_context, _targetHost);
         }
-
-        /// <summary>
-        /// The handshake bound. BouncyCastle reads it only in blocking mode; the provider drives the
-        /// engine non-blocking and enforces this value itself (BouncyCastleTlsProvider.WrapAsync).
-        /// </summary>
-        public override int GetHandshakeTimeoutMillis() => _handshakeTimeoutMillis;
 
         /// <summary>
         /// RFC 8446 section 6.1: end of stream without close_notify is a truncation, never a clean

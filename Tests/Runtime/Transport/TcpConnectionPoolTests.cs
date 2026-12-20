@@ -269,10 +269,15 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void GetConnection_WithPoolKeyOverride_SemaphoreUsesPhysicalEndpoint()
         {
+            // Permit model of pool key overrides (#851, #1512): the per-host permit (maxConnectionsPerHost) is
+            // per origin behind the proxy (the tunnel key), so tunnels to two origins never wait for each other
+            // there (ProxyPermitScopeTests.TunnelsToDifferentOrigins_DoNotShareThePerHostPermit). The permit the
+            // physical endpoint shares across all override keys is the proxy endpoint cap; with that cap at 1,
+            // the second tunnel key waits for the first lease.
             Task.Run(async () =>
             {
                 using var server = new PassiveServer();
-                using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1);
+                using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1, maxConnectionsPerProxy: 1);
 
                 using var lease1 = await pool.GetConnectionAsync(
                     "127.0.0.1",
@@ -289,7 +294,8 @@ namespace TurboHTTP.Tests.Transport
                     CancellationToken.None).AsTask();
 
                 // The second pool key maps to the same physical endpoint, so it queues on that endpoint's
-                // permit; the waiter is counted before GetConnectionAsync returns (#1333).
+                // proxy cap (its own per-origin permit was free); the waiter is counted before
+                // GetConnectionAsync returns (#1333).
                 Assert.AreEqual(1, pool.PermitWaiterCount, "The second lease did not wait for the endpoint's permit.");
                 Assert.IsFalse(pendingLeaseTask.IsCompleted);
 

@@ -80,6 +80,33 @@ namespace TurboHTTP.Transport.Proxy
         }
 
         /// <summary>
+        /// The pool key of forwarded <c>http://</c> requests through a proxy (#1504):
+        /// <c>forward|proxyHost:proxyPort:</c>. Every origin behind the proxy shares these idle connections
+        /// (a forward-proxy connection is not bound to an origin), and they stay apart from direct
+        /// connections to the proxy host.
+        /// </summary>
+        internal static string BuildForwardProxyPoolKey(string proxyHost, int proxyPort)
+        {
+            return "forward|" + TcpConnectionPool.BuildConnectionKey(proxyHost, proxyPort, false);
+        }
+
+        /// <summary>
+        /// The per-host permit key of a forwarded <c>http://</c> request (#1504):
+        /// <c>forward|proxyHost:proxyPort:|targetHost:targetPort:</c>, so each origin behind the proxy has its
+        /// own <c>maxConnectionsPerHost</c>, as a CONNECT tunnel to it has.
+        /// </summary>
+        internal static string BuildForwardProxyPermitKey(
+            string proxyHost,
+            int proxyPort,
+            string targetHost,
+            int targetPort)
+        {
+            return BuildForwardProxyPoolKey(proxyHost, proxyPort) +
+                "|" +
+                TcpConnectionPool.BuildConnectionKey(targetHost, targetPort, false);
+        }
+
+        /// <summary>
         /// The proxy host of both CONNECT tunnel keys, the tunnel pool key
         /// (<see cref="BuildConnectTunnelPoolKey"/>) and the tunneled HTTP/2 key of
         /// <see cref="TurboHTTP.Transport.Http2.Http2ConnectionManager"/> (#835): <paramref name="proxyHost"/> without
@@ -209,7 +236,9 @@ namespace TurboHTTP.Transport.Proxy
         /// A proxy connection ready for an HTTP/1.1 request: the forward-proxy connection, or a
         /// connection with an established CONNECT tunnel to the target. <paramref name="skipIdle"/>
         /// (the stale retry, #831) opens new proxy connections only, for the first connection and for
-        /// the authenticated reconnect after a Basic 407 alike.
+        /// the authenticated reconnect after a Basic 407 alike. A forward-proxy connection
+        /// (<paramref name="establishTunnel"/> false) with <paramref name="targetHost"/> set counts its
+        /// per-host permit per origin (<see cref="BuildForwardProxyPermitKey"/>, #1504).
         /// </summary>
         internal async Task<ConnectionLease> AcquirePreparedLeaseAsync(
             string proxyHost,
@@ -227,6 +256,12 @@ namespace TurboHTTP.Transport.Proxy
             // lacks or this platform cannot use fails as a TlsHandshakeException with no socket opened.
             var tunnelTlsProvider = establishTunnel ? TlsProviderSelector.ResolveProvider(_tlsBackend) : null;
 
+            // A forwarded request counts against its origin's permit, not the pool key shared by all
+            // origins (#1504); a tunnel's pool key already is origin x proxy.
+            var permitKey = !establishTunnel && !string.IsNullOrEmpty(poolKeyOverride) && !string.IsNullOrEmpty(targetHost)
+                ? BuildForwardProxyPermitKey(proxyHost, proxyPort, targetHost, targetPort)
+                : null;
+
             ConnectionLease lease = null;
             try
             {
@@ -235,21 +270,36 @@ namespace TurboHTTP.Transport.Proxy
                 var includeAuth = false;
                 while (true)
                 {
-                    lease = skipIdle
-                        ? await _pool.GetNewConnectionAsync(
+                    if (permitKey != null)
+                    {
+                        lease = await _pool.GetProxyConnectionAsync(
                                 proxyHost,
                                 proxyPort,
                                 secure: false,
                                 poolKeyOverride,
-                                ct)
-                            .ConfigureAwait(false)
-                        : await _pool.GetConnectionAsync(
-                                proxyHost,
-                                proxyPort,
-                                secure: false,
-                                poolKeyOverride,
+                                permitKey,
+                                skipIdle,
                                 ct)
                             .ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        lease = skipIdle
+                            ? await _pool.GetNewConnectionAsync(
+                                    proxyHost,
+                                    proxyPort,
+                                    secure: false,
+                                    poolKeyOverride,
+                                    ct)
+                                .ConfigureAwait(false)
+                            : await _pool.GetConnectionAsync(
+                                    proxyHost,
+                                    proxyPort,
+                                    secure: false,
+                                    poolKeyOverride,
+                                    ct)
+                                .ConfigureAwait(false);
+                    }
 
                     if (!establishTunnel)
                         return lease;

@@ -40,7 +40,7 @@ namespace TurboHTTP.Transport.Http1
         /// <summary>True through a forward proxy or CONNECT tunnel; false for a direct connection.</summary>
         public bool ViaProxyConnection { get; }
 
-        /// <summary>The origin (direct) or the tunnel target (null for a forward proxy).</summary>
+        /// <summary>The origin (direct), the tunnel target, or the forwarded origin (forward proxy, #1504).</summary>
         public string Host { get; }
         public int Port { get; }
         public bool Secure { get; }
