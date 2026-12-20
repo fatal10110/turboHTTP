@@ -71,3 +71,6 @@ T:System.Net.Http.HttpClient;TurboHTTP uses its own transport
 T:System.Net.WebClient;TurboHTTP uses its own transport
 T:System.Net.HttpWebRequest;TurboHTTP uses its own transport
 T:UnityEngine.Networking.UnityWebRequest;The transport never uses UnityWebRequest (CLAUDE.md section 3); AudioClipHandler's file:// decode is the one baselined use
+
+# Mono/IL2CPP: Unity's Socket.Receive(Span<byte>, SocketFlags) drops the flags (receives with SocketFlags.None), so a Peek consumes the bytes (#1511).
+M:System.Net.Sockets.Socket.Receive(System.Span{System.Byte},System.Net.Sockets.SocketFlags);Unity Mono ignores the flags (a Peek consumes, #1511); use Receive(byte[], int, int, SocketFlags, out SocketError)

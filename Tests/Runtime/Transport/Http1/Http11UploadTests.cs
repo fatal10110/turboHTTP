@@ -219,6 +219,59 @@ namespace TurboHTTP.Tests.Transport.Http1
             }
         }
 
+        [UnityTest]
+        public IEnumerator EarlyResponseTlsCheck_WithNoReceivedBytes_AllocatesNothing()
+        {
+            const int probes = 10000;
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            Socket accepted = null;
+            NetworkStream stream = null;
+            var meter = new AllocationMeter();
+            try
+            {
+                client.Connect(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
+                accepted = listener.AcceptSocket();
+                stream = new NetworkStream(client, ownsSocket: false);
+                using var reader = new Http11ResponseParser.BufferedStreamReader(stream);
+                using var request = new UHttpRequest(HttpMethod.POST, new Uri("https://localhost/upload"))
+                    .WithBody(new byte[1024 * 1024]);
+                var check = Http11TlsEarlyResponseRead.CreateFor(
+                    reader,
+                    request,
+                    new Http11ExchangeOptions(new StreamingOptions(), earlyResponseSocket: client, earlyResponseOverTls: true),
+                    context: null,
+                    new Http11RequestWriteState(),
+                    CancellationToken.None);
+                Assert.IsNotNull(check, "a large body over TLS arms the check");
+
+                yield return meter.Calibrate();
+                bool anyStop = check.HasFinalNonSuccessHead(); // warm-up
+
+                yield return null;
+                meter.Begin();
+                for (int i = 0; i < probes; i++)
+                    anyStop |= check.HasFinalNonSuccessHead();
+                meter.End();
+                yield return null;
+
+                TestContext.WriteLine($"Allocated {meter.Allocated} bytes for {probes} TLS checks ({meter.Name}).");
+                Assert.IsFalse(anyStop);
+                Assert.IsNull(check.PendingHead, "no received byte, no response read");
+                // Less than one byte per check: a per-chunk allocation would be at least an object header each.
+                Assert.Less(meter.Allocated, probes);
+            }
+            finally
+            {
+                meter.Dispose();
+                stream?.Dispose();
+                accepted?.Dispose();
+                client.Dispose();
+                listener.Stop();
+            }
+        }
+
         // --- #635: the Trailer header names only fields that can be sent ---
 
         [Test]
