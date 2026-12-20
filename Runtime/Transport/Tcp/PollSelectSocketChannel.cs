@@ -133,6 +133,7 @@ namespace TurboHTTP.Transport.Tcp
         private int _sendOffset;
         private bool _sendBusy;    // a SendAsync owns the send direction (inline or queued)
         private bool _sendPending; // the remainder is queued for the poll thread
+        private bool _sendServicing; // the poll thread is reading the queued send's memory (#1466)
 
         public PollSelectSocketChannel(Socket socket)
         {
@@ -186,6 +187,12 @@ namespace TurboHTTP.Transport.Tcp
 
         /// <summary>Test hook: as <see cref="TestHookReceiveServiced"/>, once a queued send wrote its last byte.</summary>
         internal Action TestHookSendServiced { get; set; }
+
+        /// <summary>
+        /// Test hook: runs on the poll thread once it took a queued send for servicing, right before
+        /// it reads the caller's memory, so a test can fail the send in between (#1466).
+        /// </summary>
+        internal Action TestHookSendServicing { get; set; }
 
         /// <summary>
         /// Test hook: runs on the caller's thread when an operation was published as pending and
@@ -459,21 +466,27 @@ namespace TurboHTTP.Transport.Tcp
             ReadOnlyMemory<byte> data;
             int offset;
 
+            // While _sendServicing is set this thread reads the caller's memory outside the lock, so
+            // AbortPendingOperations leaves the send pending instead of failing it: the caller must
+            // not see the send end (and reuse its memory) while it is still being read (#1466).
             lock (_sendLock)
             {
                 if (!_sendPending) return;
                 src = _sendSource;
                 data = _sendData;
                 offset = _sendOffset;
+                _sendServicing = true;
             }
 
             int total;
             try
             {
+                TestHookSendServicing?.Invoke();
                 total = SendAvailable(data, offset, allowCopy: true);
             }
             catch (Exception ex)
             {
+                lock (_sendLock) { _sendServicing = false; }
                 FailSend(ex);
                 return;
             }
@@ -481,10 +494,17 @@ namespace TurboHTTP.Transport.Tcp
             if (total < data.Length)
             {
                 // Kernel buffer full: record progress and return to the loop, which waits on
-                // read+write interest so the receive side keeps being serviced meanwhile.
-                lock (_sendLock) { _sendOffset = total; }
+                // read+write interest so the receive side keeps being serviced meanwhile. A dispose
+                // that left the send pending meanwhile ends the loop, whose exit fails it.
+                lock (_sendLock)
+                {
+                    _sendServicing = false;
+                    _sendOffset = total;
+                }
                 return;
             }
+
+            lock (_sendLock) { _sendServicing = false; }
 
             TestHookSendServiced?.Invoke();
 
@@ -616,7 +636,11 @@ namespace TurboHTTP.Transport.Tcp
             }
             lock (_sendLock)
             {
-                if (_sendPending)
+                // A send the poll thread is reading stays pending: that thread fails it itself once
+                // the read ends (its loop sees the dispose and exits through here), so the caller
+                // never sees it end while its memory is still in use (#1466). Never set when the
+                // poll thread runs this from its exit.
+                if (_sendPending && !_sendServicing)
                 {
                     sendSrc = _sendSource;
                     _sendPending = false;
