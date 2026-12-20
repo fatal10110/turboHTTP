@@ -20,7 +20,11 @@ namespace TurboHTTP.WebSocket
         private Uri _uri;
         private WebSocketConnectionOptions _options;
         private IWebSocketClient _client;
+        // Guarded by _sync: every read, swap and dispose of the session's lifecycle source takes the lock (#1103).
         private CancellationTokenSource _lifecycleCts;
+
+        // Published with Volatile.Write by the connect path and taken with Interlocked by StopReceivePumpAsync and
+        // ConnectAsync, so a close on another thread sees the pump the connect path started (#1108).
         private Task _receivePumpTask;
 
         // The session's delivery queue (swapped by ConnectAsync under _sync), receive exclusivity and OnMessage
@@ -63,8 +67,11 @@ namespace TurboHTTP.WebSocket
         // Guarded by _sync: a disconnect of the current connection that arrived while the reconnect loop
         // was active. The loop owner runs the loop again for it instead of releasing the loop (#417).
         private PendingDisconnect _pendingDisconnect;
-        private WebSocketMetrics _latestMetrics;
-        private WebSocketHealthSnapshot _latestHealth;
+
+        // #1108: the metrics and health of the last connection, read by Metrics and Health between connections.
+        // One immutable object published with Volatile.Write or Interlocked.CompareExchange: the two structs span
+        // many words, and a plain field copy can tear when a child callback writes while another thread reads.
+        private LatestSnapshot _latest = LatestSnapshot.Initial;
 
         /// <inheritdoc />
         public event Action OnConnected;
@@ -143,7 +150,7 @@ namespace TurboHTTP.WebSocket
             get
             {
                 var client = Volatile.Read(ref _client);
-                return client?.Metrics ?? _latestMetrics;
+                return client?.Metrics ?? Volatile.Read(ref _latest).Metrics;
             }
         }
 
@@ -153,7 +160,7 @@ namespace TurboHTTP.WebSocket
             get
             {
                 var client = Volatile.Read(ref _client);
-                return client?.Health ?? _latestHealth;
+                return client?.Health ?? Volatile.Read(ref _latest).Health;
             }
         }
 
@@ -184,7 +191,7 @@ namespace TurboHTTP.WebSocket
             {
                 ThrowIfCannotConnectLocked();
                 previousLifecycle = _lifecycleCts;
-                previousPump = _receivePumpTask;
+                previousPump = Volatile.Read(ref _receivePumpTask);
                 previousLoop = _reconnectLoopDone?.Task;
                 _connectInProgress = 1;
             }
@@ -208,8 +215,7 @@ namespace TurboHTTP.WebSocket
                     _uri = uri;
                     _options = options;
                     previousQueue = _receiver.ReplaceQueue(WebSocketMessageQueue.Create(options));
-                    if (ReferenceEquals(_receivePumpTask, previousPump))
-                        _receivePumpTask = null;
+                    Interlocked.CompareExchange(ref _receivePumpTask, null, previousPump);
                     _lifecycleCts?.Dispose();
                     _lifecycleCts = new CancellationTokenSource();
                     _closedEventRaised = 0;
@@ -217,8 +223,7 @@ namespace TurboHTTP.WebSocket
                     _nextReconnectAttempt = 1;
                     Volatile.Write(ref _sessionOpened, 0);
                     Volatile.Write(ref _lastDisconnect, null);
-                    _latestMetrics = default;
-                    _latestHealth = WebSocketHealthSnapshot.Unknown;
+                    Volatile.Write(ref _latest, LatestSnapshot.Initial);
                 }
 
                 // A connection that ended on its own leaves its unread messages readable (#1106); they belong to
@@ -533,12 +538,11 @@ namespace TurboHTTP.WebSocket
                 await previous.DisposeAsync().ConfigureAwait(false);
             }
 
-            _latestMetrics = nextClient.Metrics;
-            _latestHealth = nextClient.Health;
+            Volatile.Write(ref _latest, new LatestSnapshot(nextClient.Metrics, nextClient.Health));
             if (initialConnect)
                 Volatile.Write(ref _sessionOpened, 1);
 
-            _receivePumpTask = RunReceivePumpAsync(nextClient, lifecycleToken);
+            Volatile.Write(ref _receivePumpTask, RunReceivePumpAsync(nextClient, lifecycleToken));
 
             // A close that took the published child since raises OnClosed itself; OnConnected and OnReconnected
             // are not raised after OnClosed (#1103). The check and the in-flight mark are one step under _sync, and
@@ -984,11 +988,9 @@ namespace TurboHTTP.WebSocket
 
         private async Task StopReceivePumpAsync()
         {
-            var task = _receivePumpTask;
+            var task = Interlocked.Exchange(ref _receivePumpTask, null);
             if (task == null)
                 return;
-
-            _receivePumpTask = null;
 
             try
             {
@@ -1040,22 +1042,42 @@ namespace TurboHTTP.WebSocket
             WebSocketCallbacks.Invoke(OnError, error, "[TurboHTTP] A WebSocket OnError handler threw.");
         }
 
-        private void HandleChildMetricsUpdated(WebSocketMetrics metrics)
+        /// <summary>The child's metrics callback; internal so tests can drive it from several threads (#1108).</summary>
+        internal void HandleChildMetricsUpdated(WebSocketMetrics metrics)
         {
-            _latestMetrics = metrics;
-            _latestHealth = Health;
+            PublishLatest(metrics);
 
             WebSocketCallbacks.Invoke(OnMetricsUpdated, metrics, "[TurboHTTP] A WebSocket OnMetricsUpdated handler threw.");
         }
 
         private void HandleChildConnectionQualityChanged(ConnectionQuality quality)
         {
-            _latestHealth = Health;
+            PublishLatest(null);
 
             WebSocketCallbacks.Invoke(
                 OnConnectionQualityChanged,
                 quality,
                 "[TurboHTTP] A WebSocket OnConnectionQualityChanged handler threw.");
+        }
+
+        /// <summary>
+        /// Publishes a new <see cref="LatestSnapshot"/> from a child callback (#1108): the metrics passed in (or the
+        /// published ones when null) and the current child's health (or the published health between connections).
+        /// The compare-exchange loop keeps a concurrent metrics and quality callback from losing each other's part.
+        /// </summary>
+        private void PublishLatest(WebSocketMetrics? metrics)
+        {
+            var current = Volatile.Read(ref _latest);
+            while (true)
+            {
+                var client = Volatile.Read(ref _client);
+                var next = new LatestSnapshot(metrics ?? current.Metrics, client?.Health ?? current.Health);
+                var seen = Interlocked.CompareExchange(ref _latest, next, current);
+                if (ReferenceEquals(seen, current))
+                    return;
+
+                current = seen;
+            }
         }
 
         private void RaiseClosed(WebSocketCloseCode code, string reason)
@@ -1091,6 +1113,25 @@ namespace TurboHTTP.WebSocket
         {
             if (Volatile.Read(ref _disposed) != 0)
                 throw new ObjectDisposedException(nameof(ResilientWebSocketClient));
+        }
+
+        /// <summary>
+        /// The last connection's metrics and health as one immutable object, swapped whole so a reader never
+        /// sees a half-written struct (#1108).
+        /// </summary>
+        private sealed class LatestSnapshot
+        {
+            public static readonly LatestSnapshot Initial = new LatestSnapshot(default, WebSocketHealthSnapshot.Unknown);
+
+            public LatestSnapshot(WebSocketMetrics metrics, WebSocketHealthSnapshot health)
+            {
+                Metrics = metrics;
+                Health = health;
+            }
+
+            public WebSocketMetrics Metrics { get; }
+
+            public WebSocketHealthSnapshot Health { get; }
         }
 
         private sealed class PendingDisconnect
