@@ -39,7 +39,6 @@ namespace TurboHTTP.Middleware
         // RequestMetadataKeys.IsCrossSiteRequest is a site comparison against it (#801).
         private readonly Uri _siteForCookies;
         private readonly HashSet<string> _visitedTargets = new HashSet<string>(StringComparer.Ordinal);
-        private readonly List<string> _redirectChain = new List<string>();
         private readonly TaskCompletionSource<object> _completion =
             new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -77,8 +76,6 @@ namespace TurboHTTP.Middleware
             // Timeout.InfiniteTimeSpan means no total budget (ApplyTotalRedirectTimeoutBudget, #1420).
             _totalTimeoutBudget = initialRequest.Timeout;
             _siteForCookies = initialRequest.Uri;
-            // Hops recorded in context state and timeline events never carry user-info or query values (#795).
-            _redirectChain.Add(UrlRedaction.RedactUrl(initialRequest.Uri.AbsoluteUri));
 
             // Snapshot: only observers registered by interceptors outside this redirect interceptor
             // (they ran first). Interceptors inside it see every hop response themselves.
@@ -218,8 +215,8 @@ namespace TurboHTTP.Middleware
                 await DiscardBodyAsync(body).ConfigureAwait(false);
 
                 _redirectCount++;
-                _redirectChain.Add(UrlRedaction.RedactUrl(targetUri.AbsoluteUri));
-                _context.SetState("RedirectChain", _redirectChain.ToArray());
+                // The hop list is the "Redirect" timeline events; they never carry user-info or
+                // query values (#795). No context state duplicates them (#796).
                 _context.RecordEvent("Redirect", new Dictionary<string, object>
                 {
                     { "from", UrlRedaction.RedactUrl(_currentRequest.Uri.AbsoluteUri) },
@@ -351,11 +348,17 @@ namespace TurboHTTP.Middleware
             _completion.TrySetException(exception ?? mapped);
         }
 
-        private async ValueTask DiscardBodyAsync(IResponseBodySource body)
+        // RFC 9110 section 15.4: a redirect's content is informational. Bounded in bytes as well as
+        // time (#1494): the transport's self-drain when it has one, else at most
+        // ResponseBodyDiscardHelper.IntermediateBodyDiscardBudgetBytes are read and a longer body is
+        // aborted, which closes its connection.
+        private ValueTask DiscardBodyAsync(IResponseBodySource body)
         {
-            await ResponseBodyDiscardHelper
-                .DiscardAsync(body, _cancellationToken, _responseDiscardTimeout)
-                .ConfigureAwait(false);
+            return ResponseBodyDiscardHelper.DiscardBoundedAsync(
+                body,
+                _context,
+                _cancellationToken,
+                _responseDiscardTimeout);
         }
     }
 }

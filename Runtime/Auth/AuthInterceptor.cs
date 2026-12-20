@@ -486,8 +486,10 @@ namespace TurboHTTP.Auth
                 if (!_finalAttempt && statusCode == 401 && IsTokenOrigin(context))
                 {
                     Rejected = true;
+                    // RFC 9110 section 11.6.1: the challenge's content is not the caller's. Bounded
+                    // in bytes as well as time (#1494).
                     await ResponseBodyDiscardHelper
-                        .DiscardAsync(body, _dispatchCancellationToken, RejectedResponseDiscardTimeout)
+                        .DiscardBoundedAsync(body, context, _dispatchCancellationToken, RejectedResponseDiscardTimeout)
                         .ConfigureAwait(false);
                     return;
                 }
