@@ -134,6 +134,7 @@ namespace TurboHTTP.WebSocket
 
         public bool IsControlFrame => IsControlOpcode(Opcode);
 
+        /// <summary>Test helper: true for Continuation, Text and Binary frames.</summary>
         public bool IsDataFrame => (byte)Opcode <= 0x2;
 
         internal static bool IsControlOpcode(WebSocketOpcode opcode)

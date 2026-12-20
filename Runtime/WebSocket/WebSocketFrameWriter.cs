@@ -19,11 +19,12 @@ namespace TurboHTTP.WebSocket
         private const int MaskKeyBatchByteSize = 256; // 64 mask keys * 4 bytes
 
         private readonly RandomNumberGenerator _rng;
-        private readonly object _maskKeyLock = new object();
         private readonly byte[] _maskKeyBatchBuffer;
         private readonly byte[] _maskingChunkBuffer;
         private readonly byte[] _headerBuffer;
 
+        // Used only by the message helpers below (tests and the test server); the connection fragments through
+        // its own path (WebSocketConnection.WriteMessageFramesAsync) so control frames interleave (#86, #1134).
         private readonly int _fragmentationThreshold;
         private int _maskKeyBatchOffset;
         private int _disposed;
@@ -59,6 +60,7 @@ namespace TurboHTTP.WebSocket
             _headerBuffer = new byte[14];
         }
 
+        /// <summary>Test helper: writes a text message through <see cref="WriteMessageAsync"/>.</summary>
         public async Task WriteTextAsync(Stream stream, string message, CancellationToken ct)
         {
             ThrowIfDisposed();
@@ -107,6 +109,7 @@ namespace TurboHTTP.WebSocket
             }
         }
 
+        /// <summary>Test helper: writes a binary message through <see cref="WriteMessageAsync"/>.</summary>
         public Task WriteBinaryAsync(Stream stream, ReadOnlyMemory<byte> payload, CancellationToken ct)
         {
             ThrowIfDisposed();
@@ -190,6 +193,7 @@ namespace TurboHTTP.WebSocket
 
         /// <summary>
         /// Writes a text or binary message, fragmenting when payload exceeds the configured threshold.
+        /// Test helper: the connection does not call it (#1134).
         /// </summary>
         public async Task WriteMessageAsync(
             Stream stream,
@@ -392,22 +396,21 @@ namespace TurboHTTP.WebSocket
             return offset;
         }
 
+        // Callers serialize writes (the connection's frame lock), as the shared header and masking buffers
+        // require; the mask-key batch needs no lock of its own (#1134).
         private uint NextMaskKey()
         {
-            lock (_maskKeyLock)
+            if (_maskKeyBatchOffset >= _maskKeyBatchBuffer.Length)
             {
-                if (_maskKeyBatchOffset >= _maskKeyBatchBuffer.Length)
-                {
-                    _rng.GetBytes(_maskKeyBatchBuffer);
-                    _maskKeyBatchOffset = 0;
-                }
-
-                uint maskKey = BinaryPrimitives.ReadUInt32BigEndian(
-                    new ReadOnlySpan<byte>(_maskKeyBatchBuffer, _maskKeyBatchOffset, 4));
-
-                _maskKeyBatchOffset += 4;
-                return maskKey;
+                _rng.GetBytes(_maskKeyBatchBuffer);
+                _maskKeyBatchOffset = 0;
             }
+
+            uint maskKey = BinaryPrimitives.ReadUInt32BigEndian(
+                new ReadOnlySpan<byte>(_maskKeyBatchBuffer, _maskKeyBatchOffset, 4));
+
+            _maskKeyBatchOffset += 4;
+            return maskKey;
         }
 
         private static void ApplyMaskInPlace(

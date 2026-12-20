@@ -166,11 +166,13 @@ namespace TurboHTTP.Tests.WebSocket
                     Assert.IsNotNull(HandleHealthQualityChangedMethod);
                     HandleHealthQualityChangedMethod.Invoke(connection, new object[] { ConnectionQuality.Poor });
 
+                    // #1480: both events are raised on the diagnostics worker; each report follows its handler's
+                    // throw, so the counts are read once both were reported.
+                    await AssertReportedAsync("MetricsUpdated").ConfigureAwait(false);
+                    await AssertReportedAsync("ConnectionQualityChanged").ConfigureAwait(false);
                     Assert.GreaterOrEqual(Volatile.Read(ref metricsRaised), 1);
                     Assert.AreEqual(1, Volatile.Read(ref qualityRaised));
                     Assert.AreEqual(WebSocketState.Open, connection.State);
-                    await AssertReportedAsync("MetricsUpdated").ConfigureAwait(false);
-                    await AssertReportedAsync("ConnectionQualityChanged").ConfigureAwait(false);
                 }
                 finally
                 {
@@ -219,6 +221,8 @@ namespace TurboHTTP.Tests.WebSocket
                 Assert.AreEqual(WebSocketState.Open, client.State, "A throwing OnConnected must not fail the connect.");
 
                 await client.SendAsync("out", CancellationToken.None).ConfigureAwait(false);
+                // #1480: OnMetricsUpdated runs on the diagnostics worker; its report means the handler ran.
+                await AssertReportedAsync("OnMetricsUpdated").ConfigureAwait(false);
                 Assert.GreaterOrEqual(Volatile.Read(ref metrics), 1);
 
                 var receive = client.ReceiveAsync(CancellationToken.None).AsTask();

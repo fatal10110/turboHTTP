@@ -46,6 +46,17 @@ namespace TurboHTTP.JSON
     /// <c>[Serializable]</c> wrapper class.
     /// </para>
     /// <para>
+    /// <b>Limits.</b> Before <see cref="JsonUtility.FromJson(string, Type)"/> one leading byte-order mark
+    /// (U+FEFF) is removed (RFC 8259 section 8.1) and the text is scanned for its nesting depth: more than 64
+    /// levels of objects and arrays (the limit of <see cref="LiteJsonSerializer"/>, RFC 8259 section 9) throws
+    /// <see cref="JsonSerializationException"/> "Maximum nesting depth (64) exceeded" before the text reaches
+    /// the engine's parser. The output of <see cref="JsonUtility.ToJson(object)"/> is checked the same way,
+    /// and a value whose float or double field is NaN or infinite throws
+    /// <see cref="JsonSerializationException"/> instead of sending a body that is not JSON (RFC 8259
+    /// section 6 has no NaN or Infinity). <c>[SerializeReference]</c> fields let the JSON choose the
+    /// concrete type to create: do not use them in DTOs read from untrusted servers.
+    /// </para>
+    /// <para>
     /// <b>IL2CPP stripping.</b> <see cref="JsonUtility"/> reads fields through Unity's serializer;
     /// a DTO that the code only creates through JSON keeps its fields as long as the type is
     /// referenced from code (it is, through <c>AsJson&lt;T&gt;</c>). Mark DTOs <c>[Preserve]</c>
@@ -119,6 +130,7 @@ namespace TurboHTTP.JSON
         {
             if (type == null)
                 throw new ArgumentNullException(nameof(type));
+            json = StripByteOrderMark(json);
             if (string.IsNullOrEmpty(json))
                 throw new JsonSerializationException("JSON string is null or empty");
 
@@ -196,7 +208,9 @@ namespace TurboHTTP.JSON
             }
 
             EnsureHasSerializableFields(type);
-            return JsonUtility.ToJson(value);
+            string json = JsonUtility.ToJson(value);
+            ScanJsonText(json, rejectNonJsonWords: true);
+            return json;
         }
 
         private static string SerializeDictionary(IDictionary dictionary, int depth)
@@ -265,9 +279,103 @@ namespace TurboHTTP.JSON
                 throw new JsonSerializationException($"Cannot convert null to value type '{type.Name}'");
             }
 
+            // The engine parser gets no text deeper than LiteJson accepts (#941).
+            ScanJsonText(json, rejectNonJsonWords: false);
+
             Type target = nullableUnderlying ?? type;
             EnsureHasSerializableFields(target);
             return JsonUtility.FromJson(json, target);
+        }
+
+        /// <summary>
+        /// Removes one leading byte-order mark (U+FEFF), which a UTF-8 body may start with and LiteJson
+        /// ignores too (RFC 8259 section 8.1).
+        /// </summary>
+        internal static string StripByteOrderMark(string json)
+        {
+            return json != null && json.Length > 0 && json[0] == '\uFEFF' ? json.Substring(1) : json;
+        }
+
+        /// <summary>
+        /// One allocation-free pass over JSON text, outside string literals: throws
+        /// <see cref="JsonSerializationException"/> when objects and arrays nest deeper than
+        /// <see cref="MaxDepth"/> (the limit of LiteJson's reader) and, with
+        /// <paramref name="rejectNonJsonWords"/>, when a bare word other than <c>true</c>, <c>false</c> or
+        /// <c>null</c> appears (JsonUtility writes non-finite floats as words such as <c>NaN</c> and
+        /// <c>Infinity</c>, which are not JSON numbers). Syntax errors are left to the parser.
+        /// </summary>
+        internal static void ScanJsonText(string json, bool rejectNonJsonWords)
+        {
+            int depth = 0;
+            int i = 0;
+            int length = json.Length;
+            while (i < length)
+            {
+                char c = json[i];
+                if (c == '"')
+                {
+                    // Skip the string literal, escapes included; an unterminated one ends the scan.
+                    i++;
+                    while (i < length && json[i] != '"')
+                        i += json[i] == '\\' ? 2 : 1;
+                    i++;
+                }
+                else if (c == '{' || c == '[')
+                {
+                    if (++depth > MaxDepth)
+                        throw new JsonSerializationException($"Maximum nesting depth ({MaxDepth}) exceeded");
+                    i++;
+                }
+                else if (c == '}' || c == ']')
+                {
+                    // Clamped: stray closers must not buy extra levels for the nesting that follows.
+                    if (depth > 0)
+                        depth--;
+                    i++;
+                }
+                else if (c == '-' || IsAsciiDigit(c))
+                {
+                    // A number token, exponent included, so its 'e' is not read as a word.
+                    i++;
+                    while (i < length && IsNumberChar(json[i]))
+                        i++;
+                }
+                else if (rejectNonJsonWords && IsAsciiLetter(c))
+                {
+                    int start = i;
+                    while (i < length && (IsAsciiLetter(json[i]) || IsAsciiDigit(json[i])))
+                        i++;
+                    if (!IsJsonLiteral(json, start, i - start))
+                        throw NonJsonWord(json, start, i - start);
+                }
+                else
+                {
+                    i++;
+                }
+            }
+        }
+
+        private static bool IsAsciiDigit(char c) => c >= '0' && c <= '9';
+
+        private static bool IsAsciiLetter(char c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+
+        private static bool IsNumberChar(char c) =>
+            IsAsciiDigit(c) || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-';
+
+        private static bool IsJsonLiteral(string json, int start, int length)
+        {
+            return (length == 4 && (string.CompareOrdinal(json, start, "true", 0, 4) == 0
+                    || string.CompareOrdinal(json, start, "null", 0, 4) == 0))
+                || (length == 5 && string.CompareOrdinal(json, start, "false", 0, 5) == 0);
+        }
+
+        private static JsonSerializationException NonJsonWord(string json, int start, int length)
+        {
+            // Bounded quote: the word is engine output, but its length is not ours to trust.
+            string word = length <= 32 ? json.Substring(start, length) : json.Substring(start, 32) + "...";
+            return new JsonSerializationException(
+                $"JsonUtility wrote '{word}' at position {start}, which is not JSON: NaN and Infinity are not JSON "
+                + "numbers (RFC 8259 section 6). Use finite values, or a nullable or string field for missing values.");
         }
 
         private static Array DeserializeArray(string json, Type elementType, int depth)
