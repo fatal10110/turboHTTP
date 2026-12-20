@@ -41,7 +41,7 @@ namespace TurboHTTP.Transport.Tls
     /// </remarks>
     internal sealed class SslStreamTlsProvider : ITlsProvider, IBuiltInTlsProvider
     {
-        private const string Http11Protocol = "http/1.1";
+        private const string Http11Protocol = AlpnProtocols.Http11;
 
         /// <summary>
         /// Protocol versions passed to the handshake: <see cref="SslProtocols.None"/> lets the
@@ -203,6 +203,10 @@ namespace TurboHTTP.Transport.Tls
         /// <see cref="IOException"/> whose inner exception is a <see cref="TimeoutException"/>.
         /// A selected protocol the caller did not offer fails the handshake (RFC 7301 section 3.2,
         /// <see cref="EnsureOfferedProtocol"/>).
+        /// Every handshake records the SslStream viability diagnostics here, whoever calls it (the
+        /// pool, a CONNECT tunnel, the WebSocket transport, #935): a success marks SslStream viable, a
+        /// platform-level failure (<see cref="TlsProviderSelector.IsPlatformTlsException"/>) marks it
+        /// known broken until the next success. No outcome changes which provider is used.
         /// </summary>
         public async Task<TlsResult> WrapAsync(
             Stream innerStream,
@@ -213,9 +217,10 @@ namespace TurboHTTP.Transport.Tls
             // One per handshake: records whether the certificate callback rejected the chain, the only
             // evidence that tells a certificate verdict from any other AuthenticationException.
             var certificateCheck = new CertificateCheck();
+            TlsResult result;
             try
             {
-                return await WrapCoreAsync(innerStream, host, alpnProtocols, certificateCheck, ct)
+                result = await WrapCoreAsync(innerStream, host, alpnProtocols, certificateCheck, ct)
                     .ConfigureAwait(false);
             }
             catch (Exception ex)
@@ -226,10 +231,14 @@ namespace TurboHTTP.Transport.Tls
                 }
 
                 var classified = ClassifyHandshakeFailure(ex, certificateCheck.RejectedErrors);
+                TlsProviderSelector.RecordSslStreamHandshakeFailure(classified ?? ex);
                 if (classified == null)
                     throw;
                 throw classified;
             }
+
+            TlsProviderSelector.MarkSslStreamViable();
+            return result;
         }
 
         private async Task<TlsResult> WrapCoreAsync(
@@ -452,7 +461,7 @@ namespace TurboHTTP.Transport.Tls
             for (int i = 0; i < alpnProtocols.Length; i++)
             {
                 string protocol = alpnProtocols[i];
-                if (string.Equals(protocol, "h2", StringComparison.Ordinal))
+                if (string.Equals(protocol, AlpnProtocols.H2, StringComparison.Ordinal))
                 {
                     protocols.Add(SslApplicationProtocol.Http2);
                     offersH2 = true;

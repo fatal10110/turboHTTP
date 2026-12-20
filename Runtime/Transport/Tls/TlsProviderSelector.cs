@@ -25,7 +25,10 @@ namespace TurboHTTP.Transport.Tls
 
         // SslStream handshake viability state, diagnostics only (never changes provider routing).
         // 0 = not yet probed, 1 = viable (handshake succeeded), 2 = platform TLS failure observed.
-        // Written by TcpConnectionPool / RawSocketTransport after real TLS handshake attempts.
+        // The latest recorded outcome wins (#935): written only by SslStreamTlsProvider.WrapAsync after
+        // each handshake (every caller: pool, CONNECT tunnel, WebSocket) and by GetAutoProvider when
+        // SslStream cannot be obtained; cleared per play session (RawSocketTransport.EnsureRegistered).
+        // Interlocked writes, Volatile reads (ARM64 / 32-bit IL2CPP memory model).
         private static int _sslStreamViabilityState;
 
         // Volatile backing field ensures writes from the main thread are visible to
@@ -260,35 +263,41 @@ namespace TurboHTTP.Transport.Tls
             provider is IBuiltInTlsProvider builtIn && builtIn.Backend == TlsBackend.SslStream;
 
         /// <summary>
-        /// Returns true if a previous Auto-mode TLS handshake failed with a platform-level
-        /// exception. Diagnostic only (surfaced by <see cref="TlsPlatformCapabilities"/>):
-        /// Auto mode never switches providers because of it.
+        /// True when the latest recorded SslStream outcome is a platform-level TLS failure (a failed
+        /// handshake of the built-in provider, or Auto unable to obtain it). A later successful
+        /// handshake clears it, and so does the start of a play session (#935). Diagnostic only
+        /// (surfaced by <see cref="TlsPlatformCapabilities"/>): no backend switches providers because of it.
         /// </summary>
         internal static bool IsSslStreamKnownBroken() =>
             Volatile.Read(ref _sslStreamViabilityState) == 2;
 
         /// <summary>
-        /// Mark SslStream as viable after a successful TLS handshake.
-        /// Only transitions from unknown (0) to viable (1); does not overwrite a broken (2) state.
-        /// Logs at most once (on the first 0→1 transition), after clearing the cached
-        /// <see cref="TlsPlatformCapabilities"/> summary so it reflects the new state (#930).
+        /// Record a successful SslStream handshake (called by <see cref="SslStreamTlsProvider.WrapAsync"/>).
+        /// Moves unknown or broken to viable, so a transient platform failure is not reported forever
+        /// (#935). On a transition it clears the cached <see cref="TlsPlatformCapabilities"/> summary
+        /// first (#930), then logs once per transition; a handshake on an already viable state only reads.
         /// </summary>
         internal static void MarkSslStreamViable()
         {
-            if (Interlocked.CompareExchange(ref _sslStreamViabilityState, 1, 0) == 0)
-            {
-                TlsPlatformCapabilities.Invalidate();
-                Log("[TurboHTTP TLS] Provider selected: SslStream (first successful handshake).");
-            }
+            if (Volatile.Read(ref _sslStreamViabilityState) == 1)
+                return;
+
+            int prev = Interlocked.Exchange(ref _sslStreamViabilityState, 1);
+            if (prev == 1)
+                return;
+
+            TlsPlatformCapabilities.Invalidate();
+            Log(prev == 0
+                ? "[TurboHTTP TLS] Provider selected: SslStream (first successful handshake)."
+                : "[TurboHTTP TLS] SslStream: handshake succeeded after a platform TLS failure; known-broken cleared.");
         }
 
         /// <summary>
-        /// Record a platform-level TLS handshake failure for diagnostics.
-        /// Uses Exchange (not CompareExchange) so a failure always wins,
-        /// even if a concurrent connection succeeded first.
-        /// Logs once, on the first transition, with the failure type. The failure still
-        /// propagates to the caller: Auto mode never retries on another provider. A transition
-        /// clears the cached <see cref="TlsPlatformCapabilities"/> summary first (#930).
+        /// Record a platform-level TLS failure for diagnostics. Uses Exchange, so the latest outcome
+        /// wins over a concurrent success; a later success clears it again (<see cref="MarkSslStreamViable"/>).
+        /// Logs on each transition with the failure type. The failure still propagates to the caller:
+        /// Auto mode never retries on another provider. A transition clears the cached
+        /// <see cref="TlsPlatformCapabilities"/> summary first (#930).
         /// </summary>
         internal static void MarkSslStreamBroken(Exception reason = null)
         {
@@ -303,7 +312,21 @@ namespace TurboHTTP.Transport.Tls
         }
 
         /// <summary>
-        /// Reset probe state. Internal, for testing only.
+        /// Record a failed SslStream handshake (called by <see cref="SslStreamTlsProvider.WrapAsync"/>
+        /// with the exception it rethrows): only a platform-level failure
+        /// (<see cref="IsPlatformTlsException"/>) marks SslStream broken. A certificate verdict,
+        /// negotiation alert, I/O error, timeout or cancellation leaves the state as it is.
+        /// </summary>
+        internal static void RecordSslStreamHandshakeFailure(Exception failure)
+        {
+            if (IsPlatformTlsException(failure))
+                MarkSslStreamBroken(failure);
+        }
+
+        /// <summary>
+        /// Clears the recorded SslStream viability. Called at the start of each play session by
+        /// <c>RawSocketTransport.EnsureRegistered</c> (the bootstrap runs it at SubsystemRegistration,
+        /// also with Enter Play Mode without a domain reload), and by tests.
         /// </summary>
         internal static void ResetProbeState()
         {
@@ -377,10 +400,13 @@ namespace TurboHTTP.Transport.Tls
 
             Log("[TurboHTTP TLS] SslStream unavailable at initialization; " +
                 "Auto mode does not fall back to another provider.");
-            throw new PlatformNotSupportedException(
+            var unavailable = new PlatformNotSupportedException(
                 "No usable TLS provider for TlsBackend.Auto: SslStream is unavailable on this runtime, " +
                 "and Auto never selects a provider without full certificate chain validation. " +
                 "BouncyCastle is used only when TlsBackend.BouncyCastle is selected explicitly.");
+            // Recorded here, the one place every resolver (pool, tunnel, WebSocket) reaches (#935).
+            MarkSslStreamBroken(unavailable);
+            throw unavailable;
         }
 
         private static bool TryGetSslStreamProvider(out ITlsProvider provider)
