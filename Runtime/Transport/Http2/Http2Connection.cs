@@ -602,14 +602,26 @@ namespace TurboHTTP.Transport.Http2
                     // reader gets a UHttpException instead of waiting forever, and disposing the faulted
                     // body releases its buffered chunks and the connection's buffered-byte count (#716).
                     // The reader gets its own instance: the dispatch throws another one below.
-                    if (stream.ResponseStarted && !(ex is HandlerCallbackException))
+                    if (stream.ResponseStarted &&
+                        !(ex is HandlerCallbackException) &&
+                        !(ex is Http2Stream.ResponseStartFaultException))
+                    {
                         stream.FaultResponseBody(ClassifyDispatchFailure(ex, stream));
+                    }
                 }
 
-                if (ex is HandlerCallbackException handlerFault)
+                // The handler's own OnResponseError threw (#1465): it already had its terminal callback, so
+                // the fault keeps its type up to RawSocketTransport.DispatchAsync, which records
+                // RequestFailed once and surfaces the inner exception without calling the handler again
+                // (#668, architecture.md "Handler callbacks"). Never classified, so never replayed.
+                if (ex is HandlerCallbackException)
+                    throw;
+
+                // OnResponseStartAsync threw and the handler was not told: its own exception surfaces, and
+                // the caller reports it once (RawSocketTransport: one OnResponseError, one RequestFailed).
+                if (ex is Http2Stream.ResponseStartFaultException startFault)
                 {
-                    context.RecordEvent("RequestFailed");
-                    ExceptionDispatchInfo.Capture(handlerFault.InnerException ?? handlerFault).Throw();
+                    ExceptionDispatchInfo.Capture(startFault.InnerException ?? startFault).Throw();
                     throw;
                 }
 

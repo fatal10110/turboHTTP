@@ -2,31 +2,32 @@ using System;
 using System.Buffers;
 using System.Threading;
 
-#if DEBUG || TURBOHTTP_POOL_DIAGNOSTICS
+#if TURBOHTTP_POOL_DIAGNOSTICS
 using System.Diagnostics;
 #endif
 
 namespace TurboHTTP.Observability
 {
     /// <summary>
-    /// Wraps an <see cref="IMemoryOwner{T}"/> with a length-sliced view and, in debug
-    /// builds, guards against use-after-return and double-return defects.
+    /// Wraps an <see cref="IMemoryOwner{T}"/> with a length-sliced view and guards against
+    /// use-after-return.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// In release builds the wrapper is effectively zero-overhead: all guard fields
-    /// are compiled away and the <see cref="Memory"/> property is a direct pass-through
-    /// to the inner owner's memory sliced to the requested length.
-    /// </para>
-    /// <para>
-    /// In <c>DEBUG</c> or <c>TURBOHTTP_POOL_DIAGNOSTICS</c> builds the wrapper:
+    /// In every build the wrapper:
     /// </para>
     /// <list type="bullet">
-    ///   <item>Captures the allocation stack trace for diagnostics.</item>
-    ///   <item>Throws <see cref="ObjectDisposedException"/> on any access after <see cref="Dispose"/>.</item>
-    ///   <item>Throws <see cref="InvalidOperationException"/> on double-<see cref="Dispose"/>.</item>
-    ///   <item>Enforces that <see cref="Memory"/> never exceeds the requested length.</item>
+    ///   <item>Throws <see cref="ObjectDisposedException"/> when <see cref="Memory"/> is read after <see cref="Dispose"/>.</item>
+    ///   <item>Never exposes more than the requested length through <see cref="Memory"/>.</item>
+    ///   <item>Treats a second <see cref="Dispose"/> as a no-op: only the first call returns the inner owner.</item>
     /// </list>
+    /// <para>
+    /// When the <c>TURBOHTTP_POOL_DIAGNOSTICS</c> scripting define is set, the wrapper also
+    /// captures the allocation stack trace (added to the <see cref="ObjectDisposedException"/>
+    /// message) and throws <see cref="InvalidOperationException"/> on a double <see cref="Dispose"/>.
+    /// <c>DEBUG</c> alone (Editor and development builds) does not enable either, so the
+    /// constructor captures no stack trace there.
+    /// </para>
     /// <para>
     /// <b>Thread safety:</b> <see cref="Dispose"/> is safe to call from any thread.
     /// However, callers must ensure no in-flight operation holds a <see cref="Memory"/>
@@ -41,7 +42,7 @@ namespace TurboHTTP.Observability
         private IMemoryOwner<T> _owner;
         private readonly int _length;
 
-#if DEBUG || TURBOHTTP_POOL_DIAGNOSTICS
+#if TURBOHTTP_POOL_DIAGNOSTICS
         private readonly string _allocationStack;
 #endif
 
@@ -60,12 +61,12 @@ namespace TurboHTTP.Observability
             _owner = owner;
             _length = length;
 
-#if DEBUG || TURBOHTTP_POOL_DIAGNOSTICS
+#if TURBOHTTP_POOL_DIAGNOSTICS
             // fNeedFileInfo: true provides file/line numbers in Editor and Mono builds.
             // Under IL2CPP (iOS/Android) file info may be absent even in development builds
             // because symbol data is stored in separate .sym files; method names are still
-            // captured and are useful for diagnostics. Requires System.Diagnostics.StackTrace
-            // to be preserved in link.xml when building with high IL2CPP stripping levels.
+            // captured and are useful for diagnostics. This direct constructor call keeps
+            // StackTrace through UnityLinker; no link.xml rule is needed (#1064).
             _allocationStack = new StackTrace(skipFrames: 1, fNeedFileInfo: true).ToString();
 #endif
         }
@@ -73,18 +74,14 @@ namespace TurboHTTP.Observability
         /// <summary>
         /// Returns the logically usable slice of the underlying memory.
         /// </summary>
-        /// <exception cref="ObjectDisposedException">Thrown in debug builds if the buffer has been returned.</exception>
+        /// <exception cref="ObjectDisposedException">The buffer has been returned (<see cref="Dispose"/> was called).</exception>
         public Memory<T> Memory
         {
             get
             {
                 var owner = Volatile.Read(ref _owner);
-#if DEBUG || TURBOHTTP_POOL_DIAGNOSTICS
                 if (owner == null)
-                    throw new ObjectDisposedException(
-                        nameof(PooledBuffer<T>),
-                        $"Buffer was already returned to the pool. Allocation site:\n{_allocationStack}");
-#endif
+                    ThrowDisposed();
                 return owner.Memory.Slice(0, _length);
             }
         }
@@ -92,17 +89,17 @@ namespace TurboHTTP.Observability
         /// <summary>
         /// Returns the underlying buffer to the pool.
         /// First-dispose-wins: concurrent calls are safe — only the first caller disposes
-        /// the inner owner; subsequent calls throw in debug builds or silently no-op in release.
+        /// the inner owner; subsequent calls are no-ops unless <c>TURBOHTTP_POOL_DIAGNOSTICS</c> is set.
         /// </summary>
         /// <exception cref="InvalidOperationException">
-        /// Thrown in <c>DEBUG</c>/<c>TURBOHTTP_POOL_DIAGNOSTICS</c> builds on double-return.
+        /// Thrown on a double return only when the <c>TURBOHTTP_POOL_DIAGNOSTICS</c> scripting define is set.
         /// </exception>
         public void Dispose()
         {
             var owner = Interlocked.Exchange(ref _owner, null);
             if (owner == null)
             {
-#if DEBUG || TURBOHTTP_POOL_DIAGNOSTICS
+#if TURBOHTTP_POOL_DIAGNOSTICS
                 throw new InvalidOperationException(
                     $"PooledBuffer<{typeof(T).Name}> was returned to the pool twice. " +
                     $"Allocation site:\n{_allocationStack}");
@@ -112,6 +109,17 @@ namespace TurboHTTP.Observability
             }
 
             owner.Dispose();
+        }
+
+        private void ThrowDisposed()
+        {
+#if TURBOHTTP_POOL_DIAGNOSTICS
+            throw new ObjectDisposedException(
+                nameof(PooledBuffer<T>),
+                $"Buffer was already returned to the pool. Allocation site:\n{_allocationStack}");
+#else
+            throw new ObjectDisposedException(nameof(PooledBuffer<T>), "Buffer was already returned to the pool.");
+#endif
         }
     }
 }

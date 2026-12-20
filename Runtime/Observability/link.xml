@@ -1,13 +1,9 @@
 <linker>
   <!--
-    Preserve System.Diagnostics.StackTrace and StackFrame for PooledBuffer<T> debug guard.
-    Required when building with IL2CPP high stripping level and TURBOHTTP_POOL_DIAGNOSTICS
-    or DEBUG scripting defines are active. Without this, the StackTrace constructor and
-    StackFrame.GetFileName/GetFileLineNumber may be stripped, causing link errors.
-    Both types are implemented in mscorlib on Unity's Mono/IL2CPP class libraries.
+    TurboHTTP.Observability needs no linker rules. PooledBuffer<T> captures an allocation stack
+    trace only under the TURBOHTTP_POOL_DIAGNOSTICS define, and its direct StackTrace constructor
+    call keeps that type through UnityLinker, so mscorlib's StackTrace/StackFrame are no longer
+    preserved for every build (#1064). The file stays so the player-smoke link.xml inventory
+    (Tools~/agent-tools/test_android_player_run.py) keeps classifying this module.
   -->
-  <assembly fullname="mscorlib">
-    <type fullname="System.Diagnostics.StackTrace" preserve="all"/>
-    <type fullname="System.Diagnostics.StackFrame" preserve="all"/>
-  </assembly>
 </linker>
