@@ -170,19 +170,33 @@ namespace TurboHTTP.WebSocket
         /// </summary>
         public Task ConnectAsync(Uri uri, CancellationToken ct = default)
         {
-            return ConnectAsync(uri, _boundOptions, ct);
+            // #1140: WebSocketClient.Create already cloned and validated the bound options, and nothing mutates them.
+            return ConnectCoreAsync(uri, _boundOptions, optionsFrozen: _boundOptions != null, ct);
         }
 
         /// <inheritdoc />
-        public async Task ConnectAsync(Uri uri, WebSocketConnectionOptions options, CancellationToken ct = default)
+        public Task ConnectAsync(Uri uri, WebSocketConnectionOptions options, CancellationToken ct = default)
+        {
+            return ConnectCoreAsync(uri, options, optionsFrozen: false, ct);
+        }
+
+        private async Task ConnectCoreAsync(
+            Uri uri,
+            WebSocketConnectionOptions options,
+            bool optionsFrozen,
+            CancellationToken ct)
         {
             ThrowIfDisposed();
 
             // #1093: rejected before any state change, event or reconnect attempt.
             WebSocketConnection.ValidateConnectUri(uri);
 
-            options = options?.Clone() ?? new WebSocketConnectionOptions();
-            options.Validate();
+            // #1140: cloned and validated once, at the public entry point; each attempt derives its own copy below.
+            if (!optionsFrozen)
+            {
+                options = options?.Clone() ?? new WebSocketConnectionOptions();
+                options.Validate();
+            }
 
             CancellationTokenSource previousLifecycle;
             Task previousPump;
@@ -488,16 +502,20 @@ namespace TurboHTTP.WebSocket
                 await StopReceivePumpAsync().ConfigureAwait(false);
 
             // #1099: the inner client has no delivery queue of its own; the pump below reads its connection directly.
-            IWebSocketClient nextClient = WebSocketClient.CreatePassThrough(_providedTransport);
+            var passThroughClient = WebSocketClient.CreatePassThrough(_providedTransport);
+            IWebSocketClient nextClient = passThroughClient;
             nextClient.OnMetricsUpdated += HandleChildMetricsUpdated;
             nextClient.OnConnectionQualityChanged += HandleChildConnectionQualityChanged;
 
+            // The attempt's own copy (the inner client rejects an enabled policy), handed over without another
+            // clone (#1140).
             var connectOptions = _options?.Clone() ?? new WebSocketConnectionOptions();
             connectOptions.ReconnectPolicy = WebSocketReconnectPolicy.None;
 
             try
             {
-                await nextClient.ConnectAsync(_uri, connectOptions, linked.Token).ConfigureAwait(false);
+                await passThroughClient.ConnectWithFrozenOptionsAsync(_uri, connectOptions, linked.Token)
+                    .ConfigureAwait(false);
             }
             catch
             {

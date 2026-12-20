@@ -207,7 +207,10 @@ namespace TurboHTTP.WebSocket
         /// Editor and on desktop). When it is <see langword="false"/>, or the installed
         /// <see cref="CleartextTrafficPolicy.PlatformPolicy"/> refuses the host, the connect throws
         /// <see cref="WebSocketException"/> with <see cref="WebSocketError.CleartextNotPermitted"/>
-        /// before any socket is opened.
+        /// (not retryable) before the <see cref="IWebSocketTransport"/> is called, whichever transport the
+        /// client uses. <c>RawSocketWebSocketTransport</c> also applies the policy itself, before any DNS
+        /// lookup or socket, when it is called directly; another transport called outside a client must
+        /// apply it itself (<see cref="CleartextTrafficPolicy.IsPermitted(string, bool)"/>).
         /// </summary>
         public bool AllowCleartext { get; set; } = CleartextTrafficPolicy.DefaultAllowCleartext;
 
