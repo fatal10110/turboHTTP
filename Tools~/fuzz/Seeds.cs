@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Text;
 using TurboHTTP.Transport.Http2;
 
@@ -33,6 +34,8 @@ namespace TurboHTTP.Tools.Fuzz
                 ["connect-reply"] = ConnectReply(),
                 ["ws-handshake"] = WsHandshake(),
                 ["inflate-layer"] = InflateLayer(),
+                ["wav"] = Wav(),
+                ["aiff"] = Aiff(),
             };
         }
 
@@ -459,6 +462,201 @@ namespace TurboHTTP.Tools.Fuzz
                 ("empty", new[] { Mode(true, true, true, 0) }),
             };
         }
+
+        // The raw file. Built like the PcmDecoderBoundsTests fixtures: the valid files cover every sample
+        // format and padding rule, the malformed ones every bounds check of the WAV parser.
+        private static List<(string, byte[])> Wav()
+        {
+            var pcm16 = new short[] { 0, 16384, -16384, 32767 };
+            var valid = RiffWav(WavFmt(1, 1, 8000, 16), RiffChunk("data", Pcm16(pcm16, bigEndian: false)));
+            var floats = new byte[16];
+            var floatValues = new[] { 0f, 0.5f, -0.5f, 1f };
+            for (int i = 0; i < floatValues.Length; i++)
+                BitConverter.GetBytes(floatValues[i]).CopyTo(floats, i * 4);
+            var odd = new byte[9];
+            Array.Copy(Pcm16(pcm16, bigEndian: false), odd, 8);
+            odd[8] = 0x7F;
+            var junk = new List<byte[]> { WavFmt(1, 1, 8000, 16) };
+            for (int i = 0; i < 70; i++)
+                junk.Add(RiffChunk("JUNK", new byte[2]));
+            junk.Add(RiffChunk("data", Pcm16(pcm16, bigEndian: false)));
+            byte[] FmtWith(int format, int channels, int rate, int bits) =>
+                RiffWav(WavFmt(format, channels, rate, bits), RiffChunk("data", Pcm16(pcm16, bigEndian: false)));
+
+            return new List<(string, byte[])>
+            {
+                ("pcm16-mono", valid),
+                ("pcm16-stereo", FmtWith(1, 2, 44100, 16)),
+                ("pcm8", RiffWav(WavFmt(1, 1, 8000, 8), RiffChunk("data", new byte[] { 0, 64, 128, 192, 255 }))),
+                ("pcm24", RiffWav(WavFmt(1, 1, 8000, 24), RiffChunk("data", new byte[] { 0, 0, 0x80, 0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x40 }))),
+                ("pcm32", RiffWav(WavFmt(1, 2, 8000, 32), RiffChunk("data", new byte[] { 0, 0, 0, 0x80, 0xFF, 0xFF, 0xFF, 0x7F }))),
+                ("float32", RiffWav(WavFmt(3, 2, 48000, 32), RiffChunk("data", floats))),
+                ("float32-nan", RiffWav(WavFmt(3, 1, 8000, 32), RiffChunk("data", Hex("0000c07f0000807f")))),
+                ("odd-chunk-pad", RiffWav(WavFmt(1, 1, 8000, 16), RiffChunk("LIST", new byte[] { 1, 2, 3 }), RiffChunk("data", Pcm16(pcm16, bigEndian: false)))),
+                ("odd-data-size", RiffWav(WavFmt(1, 1, 8000, 16), RiffChunk("data", odd), RiffChunk("LIST", new byte[4]))),
+                ("junk-chunks-past-64", RiffWav(junk.ToArray())),
+                ("fmt-extensible-size", RiffWav(RiffChunk("fmt ", Concat(WavFmt(1, 1, 8000, 16).Skip(8).ToArray(), new byte[24])), RiffChunk("data", Pcm16(pcm16, bigEndian: false)))),
+                ("truncated-header", Slice(valid, 0, 30)),
+                ("riff-magic-wrong", Concat(Encoding.ASCII.GetBytes("RIFX"), Slice(valid, 4, valid.Length - 4))),
+                ("data-past-eof", RiffWav(WavFmt(1, 1, 8000, 16), RiffChunk("data", Pcm16(pcm16, bigEndian: false), declaredSize: 100))),
+                ("data-size-near-int-max", RiffWav(WavFmt(1, 1, 8000, 16), RiffChunk("data", Pcm16(pcm16, bigEndian: false), declaredSize: int.MaxValue - 4))),
+                ("unknown-chunk-size-int-max", RiffWav(RiffChunk("LIST", new byte[4], declaredSize: int.MaxValue), WavFmt(1, 1, 8000, 16), RiffChunk("data", Pcm16(pcm16, bigEndian: false)))),
+                ("chunk-size-high-bit", RiffWav(WavFmt(1, 1, 8000, 16), RiffChunk("data", Pcm16(pcm16, bigEndian: false), declaredSize: unchecked((int)0xFFFFFFF0)))),
+                ("fmt-too-small", RiffWav(RiffChunk("fmt ", new byte[14]), RiffChunk("data", Pcm16(pcm16, bigEndian: false)), RiffChunk("pad ", new byte[8]))),
+                ("data-missing", RiffWav(WavFmt(1, 1, 8000, 16), RiffChunk("LIST", new byte[16]))),
+                ("zero-channels", FmtWith(1, 0, 8000, 16)),
+                ("negative-channels", FmtWith(1, -1, 8000, 16)),
+                ("zero-sample-rate", FmtWith(1, 1, 0, 16)),
+                ("unsupported-bits", FmtWith(1, 1, 8000, 12)),
+                ("unsupported-format", FmtWith(2, 1, 8000, 16)),
+                ("float16", RiffWav(WavFmt(3, 1, 8000, 16), RiffChunk("data", new byte[0]), RiffChunk("pad ", new byte[8]))),
+                ("max-channels", FmtWith(1, 32767, 8000, 32)),
+            };
+        }
+
+        // The raw file: plain AIFF in every sample size, AIFF-C NONE and sowt, and the bounds checks of the parser.
+        private static List<(string, byte[])> Aiff()
+        {
+            var pcm16 = new short[] { 0, 16384, -16384, 32767 };
+            var be16 = Pcm16(pcm16, bigEndian: true);
+            var valid = RiffAiff("AIFF", RiffChunk("COMM", AiffComm(1, 4, 16, 8000), bigEndian: true), AiffSsnd(be16));
+            byte[] Plain(int channels, int frames, int bits, byte[] sound) =>
+                RiffAiff("AIFF", RiffChunk("COMM", AiffComm(channels, frames, bits, 8000), bigEndian: true), AiffSsnd(sound));
+            byte[] Aifc(string type, string name, byte[] sound, int bits = 16, int channels = 1, int rate = 8000) =>
+                RiffAiff("AIFC", RiffChunk("COMM", AiffComm(channels, 4, bits, rate, type, name), bigEndian: true), AiffSsnd(sound));
+            var sowt = new byte[8];
+            for (int i = 0; i < pcm16.Length; i++)
+                BitConverter.GetBytes(pcm16[i]).CopyTo(sowt, i * 2);
+            var odd = new byte[9];
+            Array.Copy(be16, odd, 8);
+            odd[8] = 0x7F;
+            var junk = new List<byte[]> { RiffChunk("COMM", AiffComm(1, 4, 16, 8000), bigEndian: true) };
+            for (int i = 0; i < 70; i++)
+                junk.Add(RiffChunk("ANNO", new byte[2], bigEndian: true));
+            junk.Add(AiffSsnd(be16));
+
+            return new List<(string, byte[])>
+            {
+                ("pcm16-mono", valid),
+                ("pcm16-stereo-44100", Plain(2, 2, 16, be16)),
+                ("pcm8", Plain(1, 4, 8, new byte[] { 0x00, 0x40, 0x80, 0x7F })),
+                ("pcm24", Plain(1, 3, 24, new byte[] { 0x80, 0x00, 0x00, 0x7F, 0xFF, 0xFF, 0x00, 0x00, 0x00 })),
+                ("pcm32", Plain(2, 1, 32, new byte[] { 0x80, 0, 0, 0, 0x7F, 0xFF, 0xFF, 0xFF })),
+                ("aifc-none", RiffAiff("AIFC", RiffChunk("FVER", Hex("a2805140"), bigEndian: true),
+                    RiffChunk("COMM", AiffComm(1, 4, 16, 8000, "NONE", "not compressed"), bigEndian: true), AiffSsnd(be16))),
+                ("aifc-sowt-16", Aifc("sowt", "", sowt, 16, 2, 44100)),
+                ("aifc-sowt-24", Aifc("sowt", "", new byte[] { 0x00, 0x00, 0x80, 0xFF, 0xFF, 0x7F }, 24)),
+                ("aifc-sowt-32", Aifc("sowt", "", new byte[] { 0x00, 0x00, 0x00, 0x80, 0xFF, 0xFF, 0xFF, 0x7F }, 32)),
+                ("odd-chunk-pad", RiffAiff("AIFF", RiffChunk("COMM", AiffComm(1, 4, 16, 8000), bigEndian: true), RiffChunk("ANNO", new byte[] { 0x41, 0x42, 0x43 }, bigEndian: true), AiffSsnd(be16))),
+                ("odd-sound-size", RiffAiff("AIFF", RiffChunk("COMM", AiffComm(1, 0, 16, 8000), bigEndian: true), AiffSsnd(odd), RiffChunk("ANNO", new byte[4], bigEndian: true))),
+                ("frames-below-available", Plain(1, 2, 16, be16)),
+                ("frames-huge", Plain(2, int.MaxValue, 16, be16)),
+                ("ssnd-data-offset", RiffAiff("AIFF", RiffChunk("COMM", AiffComm(1, 4, 16, 8000), bigEndian: true), RiffChunk("SSND", AiffSsndBody(Concat(new byte[2], be16), 2), bigEndian: true))),
+                ("chunks-past-64", RiffAiff("AIFF", junk.ToArray())),
+                ("truncated-header", Slice(valid, 0, 40)),
+                ("form-magic-wrong", Concat(Encoding.ASCII.GetBytes("RIFF"), Slice(valid, 4, valid.Length - 4))),
+                ("form-type-unsupported", Concat(Slice(valid, 0, 8), Encoding.ASCII.GetBytes("WAVE"), Slice(valid, 12, valid.Length - 12))),
+                ("comm-past-eof", RiffAiff("AIFF", RiffChunk("COMM", AiffComm(1, 4, 16, 8000), bigEndian: true, declaredSize: 4096), AiffSsnd(be16))),
+                ("ssnd-size-near-int-max", RiffAiff("AIFF", RiffChunk("COMM", AiffComm(1, 4, 16, 8000), bigEndian: true), RiffChunk("SSND", AiffSsndBody(be16), bigEndian: true, declaredSize: int.MaxValue - 4))),
+                ("unknown-chunk-size-int-max", RiffAiff("AIFF", RiffChunk("ANNO", new byte[4], bigEndian: true, declaredSize: int.MaxValue), RiffChunk("COMM", AiffComm(1, 4, 16, 8000), bigEndian: true), AiffSsnd(be16))),
+                ("chunk-size-high-bit", RiffAiff("AIFF", RiffChunk("COMM", AiffComm(1, 4, 16, 8000), bigEndian: true), RiffChunk("SSND", AiffSsndBody(be16), bigEndian: true, declaredSize: unchecked((int)0xFFFFFFF0)))),
+                ("comm-too-small", RiffAiff("AIFF", RiffChunk("COMM", new byte[16], bigEndian: true), AiffSsnd(be16), RiffChunk("ANNO", new byte[8], bigEndian: true))),
+                ("zero-channels", Plain(0, 4, 16, be16)),
+                ("frames-high-bit", Plain(1, unchecked((int)0x80000000), 16, be16)),
+                ("unsupported-sample-size", Plain(1, 4, 12, be16)),
+                ("rate-infinite", RiffAiff("AIFF", RiffChunk("COMM", AiffCommRaw(1, 4, 16, 0x7FFF, 0x8000000000000000UL), bigEndian: true), AiffSsnd(be16))),
+                ("rate-above-int-max", RiffAiff("AIFF", RiffChunk("COMM", AiffCommRaw(1, 4, 16, 16383 + 40, 0x8000000000000000UL), bigEndian: true), AiffSsnd(be16))),
+                ("rate-denormal", RiffAiff("AIFF", RiffChunk("COMM", AiffCommRaw(1, 4, 16, 0, 1), bigEndian: true), AiffSsnd(be16))),
+                ("ssnd-too-small", RiffAiff("AIFF", RiffChunk("COMM", AiffComm(1, 4, 16, 8000), bigEndian: true), RiffChunk("SSND", new byte[4], bigEndian: true), RiffChunk("ANNO", new byte[12], bigEndian: true))),
+                ("ssnd-offset-past-chunk", RiffAiff("AIFF", RiffChunk("COMM", AiffComm(1, 4, 16, 8000), bigEndian: true), RiffChunk("SSND", AiffSsndBody(be16, int.MaxValue), bigEndian: true))),
+                ("ssnd-missing", RiffAiff("AIFF", RiffChunk("COMM", AiffComm(1, 4, 16, 8000), bigEndian: true), RiffChunk("ANNO", new byte[16], bigEndian: true))),
+                ("comm-missing", RiffAiff("AIFF", RiffChunk("ANNO", new byte[26], bigEndian: true), AiffSsnd(be16))),
+                ("aifc-comm-without-type", RiffAiff("AIFC", RiffChunk("COMM", AiffComm(1, 4, 16, 8000), bigEndian: true), AiffSsnd(be16), RiffChunk("ANNO", new byte[8], bigEndian: true))),
+                ("aifc-ulaw", Aifc("ulaw", "", be16)),
+                ("aifc-fl32", Aifc("fl32", "", be16)),
+                ("aifc-uppercase-sowt", Aifc("SOWT", "", be16)),
+            };
+        }
+
+        private static byte[] RiffChunk(string id, byte[] body, bool bigEndian = false, int? declaredSize = null)
+        {
+            using var chunk = new MemoryStream();
+            chunk.Write(Encoding.ASCII.GetBytes(id), 0, 4);
+            chunk.Write(Int32(declaredSize ?? body.Length, bigEndian), 0, 4);
+            chunk.Write(body, 0, body.Length);
+            if ((body.Length & 1) == 1)
+                chunk.WriteByte(0);
+            return chunk.ToArray();
+        }
+
+        private static byte[] RiffContainer(string magic, string formType, bool bigEndian, byte[][] chunks)
+        {
+            var body = Concat(Encoding.ASCII.GetBytes(formType), Concat(chunks));
+            return Concat(Encoding.ASCII.GetBytes(magic), Int32(body.Length, bigEndian), body);
+        }
+
+        private static byte[] RiffWav(params byte[][] chunks) => RiffContainer("RIFF", "WAVE", false, chunks);
+
+        private static byte[] RiffAiff(string formType, params byte[][] chunks) => RiffContainer("FORM", formType, true, chunks);
+
+        private static byte[] Int32(int value, bool bigEndian)
+        {
+            var bytes = BitConverter.GetBytes(value);
+            if (BitConverter.IsLittleEndian == bigEndian)
+                Array.Reverse(bytes);
+            return bytes;
+        }
+
+        private static byte[] Int16(int value, bool bigEndian)
+        {
+            var bytes = BitConverter.GetBytes((short)value);
+            if (BitConverter.IsLittleEndian == bigEndian)
+                Array.Reverse(bytes);
+            return bytes;
+        }
+
+        private static byte[] Pcm16(short[] samples, bool bigEndian) =>
+            Concat(samples.Select(sample => Int16(sample, bigEndian)).ToArray());
+
+        private static byte[] WavFmt(int audioFormat, int channels, int sampleRate, int bits)
+        {
+            int blockAlign = channels * (bits / 8);
+            return RiffChunk("fmt ", Concat(Int16(audioFormat, false), Int16(channels, false), Int32(sampleRate, false),
+                Int32(sampleRate * blockAlign, false), Int16(blockAlign, false), Int16(bits, false)));
+        }
+
+        // COMM body: channels, frames, sample size, the 80-bit extended sample rate, and for AIFF-C the
+        // compression type with an optional pstring name (padded to an even length).
+        private static byte[] AiffComm(int channels, int frames, int bits, int sampleRate, string type = null, string name = null)
+        {
+            int exponent = 0;
+            while ((sampleRate >> (exponent + 1)) > 0)
+                exponent++;
+            var comm = AiffCommRaw(channels, frames, bits, 16383 + exponent, (ulong)sampleRate << (63 - exponent));
+            if (type == null)
+                return comm;
+            var tail = Encoding.ASCII.GetBytes(type);
+            if (name != null)
+            {
+                var pstring = Concat(new[] { (byte)name.Length }, Encoding.ASCII.GetBytes(name));
+                tail = Concat(tail, pstring, new byte[pstring.Length & 1]);
+            }
+
+            return Concat(comm, tail);
+        }
+
+        private static byte[] AiffCommRaw(int channels, int frames, int bits, int exponent, ulong mantissa)
+        {
+            var rate = new byte[8];
+            for (int i = 0; i < 8; i++)
+                rate[i] = (byte)(mantissa >> (56 - 8 * i));
+            return Concat(Int16(channels, true), Int32(frames, true), Int16(bits, true), Int16(exponent, true), rate);
+        }
+
+        private static byte[] AiffSsndBody(byte[] sound, int dataOffset = 0) =>
+            Concat(Int32(dataOffset, true), Int32(0, true), sound);
+
+        private static byte[] AiffSsnd(byte[] sound) => RiffChunk("SSND", AiffSsndBody(sound), bigEndian: true);
 
         private static byte[] Compress(byte[] data, Func<Stream, Stream> encoder)
         {
