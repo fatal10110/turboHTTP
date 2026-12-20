@@ -271,6 +271,24 @@ class NamespaceTests(unittest.TestCase):
         self.assertEqual(1, len(errors), errors)
         self.assertIn(f"NAMESPACE_EXCEPTIONS lists {self.HAPPY_EYEBALLS}", errors[0])
 
+    def test_type_in_the_global_namespace_fails(self):
+        self.write("Runtime/Cache/Stray.cs", "using System;\n\ninternal static class Stray { }\n")
+        errors = self.errors()
+        self.assertEqual(1, len(errors), errors)
+        self.assertIn("Runtime/Cache/Stray.cs:3: type declared outside any namespace", errors[0])
+
+    def test_global_type_before_a_namespace_block_fails(self):
+        self.write("Runtime/Cache/Stray.cs",
+                   "[Serializable]\npublic sealed partial class Stray { }\n\nnamespace TurboHTTP.Cache\n{\n}\n")
+        errors = self.errors()
+        self.assertEqual(1, len(errors), errors)
+        self.assertIn("Runtime/Cache/Stray.cs:2: type declared outside any namespace", errors[0])
+
+    def test_attribute_only_assembly_info_passes(self):
+        self.write("Runtime/Cache/AssemblyInfo2.cs", "using System.Runtime.CompilerServices;\n\n"
+                   "[assembly: InternalsVisibleTo(\"TurboHTTP.Tests.Runtime\")]\n// class mentioned in a comment\n")
+        self.assertEqual([], self.errors())
+
     def test_file_outside_every_assembly_fails(self):
         # Runtime/TurboHTTP.Complete.asmdef owns every Runtime/ folder without an asmdef of its own.
         self.write("Runtime/Loose.cs", "namespace TurboHTTP.Loose\n{\n}\n")

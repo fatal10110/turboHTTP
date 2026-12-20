@@ -993,6 +993,11 @@ def check_docs(files):
     return errors
 
 
+_TYPE_DECLARATION = re.compile(
+    r"^\s*(?:\[[^\]]*\]\s*)*(?:(?:public|internal|private|protected|static|sealed|abstract|partial|unsafe|readonly|ref|new)\s+)*"
+    r"(?:class|struct|interface|enum|delegate|record)\b")
+
+
 def owning_assembly(path, asmdef_dirs):
     """Name of the asmdef in the nearest ancestor folder of `path` (how Unity assigns a script), or None."""
     d = os.path.dirname(path)
@@ -1022,10 +1027,17 @@ def check_namespaces(files):
             errors.append(f"namespace: {f} is in no assembly (no .asmdef in its folder or above)")
             continue
         with open(os.path.join(ROOT, f), encoding="utf-8-sig") as fh:
+            in_namespace = False
             for n, line in enumerate(fh, 1):
                 m = _NAMESPACE.match(line)
                 if not m:
+                    # C# 9 has no file-scoped namespaces: a type before the first namespace block is global.
+                    if not in_namespace and _TYPE_DECLARATION.match(line):
+                        errors.append(f"namespace: {f}:{n}: type declared outside any namespace (it belongs in "
+                                      f"{assembly} or a child of it, Development~/docs/agents/architecture.md)")
+                        in_namespace = True  # one report per file
                     continue
+                in_namespace = True
                 ns = m.group(1)
                 if ns == assembly or ns.startswith(assembly + "."):
                     continue
