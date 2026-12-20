@@ -97,7 +97,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     BuildFieldsFrame(firstHeaders.StreamId, false, (":status", "200"), ("content-length", "abc")),
                     cts.Token);
                 await AssertResetAsync(serverCodec, firstHeaders.StreamId, Http2ErrorCode.ProtocolError, cts.Token);
-                await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await WithWatchdogResult(firstTask, cts.Token));
+                await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await WithWatchdogResult(firstTask, cts.Token));
 
                 await serverCodec.WriteFrameAsync(BuildFrameOnStream(lateFrame, firstHeaders.StreamId), cts.Token);
 
@@ -186,7 +186,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await serverCodec.WriteFrameAsync(BuildDataFrame(headers.StreamId, "abc", endStream: true), cts.Token);
 
                 // RFC 9110 Section 6.4.1: no byte of it reaches the caller; the stream is reset as malformed.
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(
                     async () => await WithWatchdogResult(responseTask, cts.Token));
                 StringAssert.Contains("exceeds content-length 0", ex.HttpError.Message);
                 await AssertResetAsync(serverCodec, headers.StreamId, Http2ErrorCode.ProtocolError, cts.Token);
@@ -257,7 +257,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await serverCodec.WriteFrameAsync(BuildFieldsFrame(headers.StreamId, false, fields.ToArray()), cts.Token);
                 await serverCodec.WriteFrameAsync(BuildDataFrame(headers.StreamId, "hello", endStream: true), cts.Token);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(
                     async () => await WithWatchdogResult(responseTask, cts.Token));
                 StringAssert.Contains("invalid or conflicting content-length", ex.HttpError.Message);
                 await AssertResetAsync(serverCodec, headers.StreamId, Http2ErrorCode.ProtocolError, cts.Token);
@@ -316,7 +316,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     (":status", "200"), ("content-length", "5"), ("content-length", "5")), cts.Token);
                 await serverCodec.WriteFrameAsync(BuildDataFrame(headers.StreamId, "hel", endStream: true), cts.Token);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(
                     async () => await WithWatchdogResult(responseTask, cts.Token));
                 StringAssert.Contains("does not match content-length 5", ex.HttpError.Message);
                 await AssertResetAsync(serverCodec, headers.StreamId, Http2ErrorCode.ProtocolError, cts.Token);

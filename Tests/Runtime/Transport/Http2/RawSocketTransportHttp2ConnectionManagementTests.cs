@@ -62,7 +62,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     if (i == 25)
                     {
                         // A stream error affects only its stream (RFC 9113 Section 5.4.2); not replayed.
-                        var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(() => tasks[i]);
+                        var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(() => tasks[i]);
                         StringAssert.Contains("RST_STREAM", ex.HttpError.Message);
                         continue;
                     }
@@ -382,7 +382,7 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 manager.Dispose();
                 Assert.IsFalse(conn.IsAlive, "manager Dispose must close connections that are still draining");
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(() => task);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(() => task);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type, ex.ToString());
                 // At or below the GOAWAY last-stream-id: the server may have processed it (RFC 9113 Section 6.8).
                 Http2FailureAssert.IsNotMarkedUnprocessed(ex);

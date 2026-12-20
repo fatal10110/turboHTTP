@@ -126,7 +126,7 @@ namespace TurboHTTP.Tests.Pipeline
                 using var cts = new CancellationTokenSource();
                 cts.Cancel();
 
-                await TestHelpers.AssertThrowsAsync<OperationCanceledException>(async () =>
+                await TestHelpers.AssertThrowsInstanceOfAsync<OperationCanceledException>(async () =>
                     await TransportDispatchHelper.CollectResponseAsync(
                         pipeline.Pipeline,
                         request,

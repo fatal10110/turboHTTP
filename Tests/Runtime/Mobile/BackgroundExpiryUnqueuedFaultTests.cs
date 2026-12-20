@@ -99,7 +99,7 @@ namespace TurboHTTP.Tests.Mobile
                 using var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/caller-cancel"));
                 using var cts = new CancellationTokenSource();
 
-                var cancellation = await TestHelpers.AssertThrowsAsync<OperationCanceledException>(async () =>
+                var cancellation = await TestHelpers.AssertThrowsInstanceOfAsync<OperationCanceledException>(async () =>
                 {
                     await TransportDispatchHelper.CollectResponseAsync(
                         interceptor.Wrap((req, handler, ctx, ct) =>

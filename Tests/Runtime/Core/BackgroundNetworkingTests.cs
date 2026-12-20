@@ -97,7 +97,7 @@ namespace TurboHTTP.Tests.Core
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/cancel-no-bridge"));
                 var context = new RequestContext(request);
 
-                await TestHelpers.AssertThrowsAsync<OperationCanceledException>(async () =>
+                await TestHelpers.AssertThrowsInstanceOfAsync<OperationCanceledException>(async () =>
                 {
                     await TransportDispatchHelper.CollectResponseAsync(
                         interceptor.Wrap((req, handler, ctx, ct) => throw new OperationCanceledException(ct)),
@@ -166,7 +166,7 @@ namespace TurboHTTP.Tests.Core
                 var context = new RequestContext(request);
                 using var cts = new CancellationTokenSource();
 
-                await TestHelpers.AssertThrowsAsync<OperationCanceledException>(async () =>
+                await TestHelpers.AssertThrowsInstanceOfAsync<OperationCanceledException>(async () =>
                 {
                     await TransportDispatchHelper.CollectResponseAsync(
                         interceptor.Wrap(async (req, handler, ctx, ct) =>
@@ -255,7 +255,7 @@ namespace TurboHTTP.Tests.Core
 
                 var context = new RequestContext(request);
 
-                await TestHelpers.AssertThrowsAsync<OperationCanceledException>(async () =>
+                await TestHelpers.AssertThrowsAsync<BackgroundRequestQueuedException>(async () =>
                 {
                     await TransportDispatchHelper.CollectResponseAsync(
                         interceptor.Wrap((req, handler, ctx, ct) => throw new OperationCanceledException(ct)),

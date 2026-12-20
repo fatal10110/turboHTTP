@@ -95,7 +95,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 // Shorter than Http2Connection.SettingsAckTimeout (5 s): the request token must win.
                 var winner = await Task.WhenAny(create, Task.Delay(TimeSpan.FromSeconds(4)));
                 Assert.AreSame(create, winner, "HTTP/2 preface wait outlived the request token");
-                AssertAsync.ThrowsAsync<OperationCanceledException>(() => create);
+                AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(() => create);
 
                 await AssertCompletesAsync(server.ClosedByClient(0), "h2 connection was not disposed on cancel");
                 Assert.IsFalse(manager.HasConnection("h2.example.com", 443));

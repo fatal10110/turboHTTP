@@ -198,7 +198,7 @@ namespace TurboHTTP.Tests.WebSocket
 
                     var completed = await Task.WhenAny(closeTask, Task.Delay(Guard)).ConfigureAwait(false);
                     Assert.AreSame(closeTask, completed, "CloseAsync ignored the caller's cancellation.");
-                    AssertAsync.ThrowsAsync<OperationCanceledException>(() => closeTask);
+                    AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(() => closeTask);
 
                     Assert.AreEqual(WebSocketState.Closed, connection.State, "A canceled close left the connection Closing.");
                     Assert.AreEqual(WebSocketCloseCode.AbnormalClosure, connection.CloseStatus.Value.Code);

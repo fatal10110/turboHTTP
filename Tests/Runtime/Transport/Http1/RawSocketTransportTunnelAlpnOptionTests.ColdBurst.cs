@@ -135,7 +135,7 @@ namespace TurboHTTP.Tests.Transport.Http1
 
                 // A's tunnel fails: A fails (no connection to fall back to), B and C open their own.
                 failFirst.TrySetResult(true);
-                await TestHelpers.AssertThrowsAsync<UHttpException>(() => taskA);
+                await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(() => taskA);
                 await WaitForTunnelConditionAsync(() => provider.Offers.Count == 3, cts.Token);
 
                 // The second tunnel publishes HTTP/2 and serves its request.

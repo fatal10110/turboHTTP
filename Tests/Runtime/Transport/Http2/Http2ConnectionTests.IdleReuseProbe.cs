@@ -44,7 +44,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.AreEqual(Http2FrameType.Ping, ping.Type);
                 Assert.IsFalse(ping.HasFlag(Http2FrameFlags.Ack));
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(() => task);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(() => task);
                 var retryable = RawSocketTransport.FindH2Retryable(ex);
                 Assert.IsNotNull(retryable, "the request must be replayable on a fresh connection");
                 Assert.IsTrue(retryable.RequestNotProcessed, "nothing was sent for the request");

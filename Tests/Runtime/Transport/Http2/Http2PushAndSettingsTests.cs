@@ -97,7 +97,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.AreEqual(Http2FrameType.GoAway, goaway.Type, "The push is not refused stream by stream");
                 Assert.AreEqual((uint)Http2ErrorCode.ProtocolError, ReadGoAwayErrorCode(goaway));
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 var pex = ex.HttpError.InnerException as Http2ProtocolException;
                 Assert.IsNotNull(pex, ex.ToString());
@@ -216,7 +216,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.AreEqual(Http2FrameType.GoAway, reply.Type, "RFC 9113 Section 6.5.2: not acknowledged");
                 Assert.AreEqual((uint)Http2ErrorCode.ProtocolError, ReadGoAwayErrorCode(reply));
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 var pex = ex.HttpError.InnerException as Http2ProtocolException;
                 Assert.IsNotNull(pex, ex.ToString());
@@ -354,7 +354,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.AreEqual(Http2FrameType.RstStream, reset.Type, "RFC 9113 Section 10.5.1: only the stream fails");
                 Assert.AreEqual((uint)Http2ErrorCode.ProtocolError, ReadErrorCode(reset));
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await task);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await task);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 Assert.IsTrue(conn.IsAlive);
 
@@ -414,7 +414,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.AreEqual((uint)Http2ErrorCode.EnhanceYourCalm, ReadGoAwayErrorCode(goaway),
                     "CLAUDE.md section 3 / RFC 9113 Section 10.5.1: the buffered block stays bounded");
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await task);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await task);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
 
                 conn.Dispose();

@@ -115,7 +115,7 @@ namespace TurboHTTP.Tests.WebSocket
                     using var cancelled = new CancellationTokenSource();
                     cancelled.Cancel();
 
-                    AssertAsync.ThrowsAsync<OperationCanceledException>(
+                    AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(
                         () => connection.SendTextAsync("never", cancelled.Token));
 
                     Assert.AreEqual(WebSocketState.Open, connection.State);

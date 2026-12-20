@@ -45,7 +45,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.AreEqual(headersA.StreamId, rst.StreamId);
                 Assert.AreEqual((uint)Http2ErrorCode.FrameSizeError, ReadErrorCode(rst));
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await taskA);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await taskA);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 Assert.IsInstanceOf<Http2ProtocolException>(ex.HttpError.InnerException);
 

@@ -260,7 +260,7 @@ namespace TurboHTTP.Tests.Core
                 cts.Cancel();
 
                 // Before #559 the caller's own cancellation surfaced as PluginException("initialize").
-                await TestHelpers.AssertThrowsAsync<OperationCanceledException>(
+                await TestHelpers.AssertThrowsInstanceOfAsync<OperationCanceledException>(
                     () => TestHelpers.AssertCompletesWithinAsync(register, Bound, "registration did not end"));
                 Assert.AreEqual(0, client.GetRegisteredPlugins().Count);
                 Assert.Throws<InvalidOperationException>(
