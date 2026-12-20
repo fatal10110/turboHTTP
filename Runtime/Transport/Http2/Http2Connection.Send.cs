@@ -75,34 +75,16 @@ namespace TurboHTTP.Transport.Http2
         /// must not leave a partial frame on the wire (RFC 9113 Section 4.1). Any write failure leaves
         /// the peer's view of the framing undefined, so the connection is failed.
         /// </summary>
-        private Task WriteFrameLockedAsync(
+        private async Task WriteFrameLockedAsync(
             Http2FrameType type,
             Http2FrameFlags flags,
             int streamId,
             ReadOnlyMemory<byte> payload,
-            bool flush = true) =>
-            WriteFrameCoreAsync(type, flags, streamId, payload, flush, initializeToken: default);
-
-        /// <summary>
-        /// <see cref="WriteFrameLockedAsync"/> with its failure policy. <paramref name="initializeToken"/> is
-        /// only for the initial SETTINGS of <see cref="InitializeAsync"/>, written with its caller's token
-        /// before the read loop and every other writer start; a token that cannot be cancelled means the
-        /// connection token.
-        /// </summary>
-        private async Task WriteFrameCoreAsync(
-            Http2FrameType type,
-            Http2FrameFlags flags,
-            int streamId,
-            ReadOnlyMemory<byte> payload,
-            bool flush,
-            CancellationToken initializeToken)
+            bool flush = true)
         {
             try
             {
-                // _cts.Token is read inside the try: it throws ObjectDisposedException once the connection
-                // resources are released.
-                var token = initializeToken.CanBeCanceled ? initializeToken : _cts.Token;
-                await _codec.WriteFrameAsync(type, flags, streamId, payload, token, flush)
+                await _codec.WriteFrameAsync(type, flags, streamId, payload, _cts.Token, flush)
                     .ConfigureAwait(false);
             }
             catch (Exception ex)
