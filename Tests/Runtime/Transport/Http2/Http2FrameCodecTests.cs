@@ -395,9 +395,12 @@ namespace TurboHTTP.Tests.Transport.Http2
     [TestFixture]
     public class Http2LongFieldAtomicityTests
     {
-        // A field declaration: at least one modifier (locals have none), then long, a name and ; or =.
+        // A field declaration: at least one modifier (locals have none), then a 64-bit type and one or more
+        // declarators (name, optional initializer), ending in ;. "=>" is an expression-bodied member, not a field.
         private static readonly Regex s_longField = new Regex(
-            @"^\s*(?:(?:private|internal|public|protected|static|readonly|volatile)\s+)+long\s+(\w+)\s*(?:;|=(?!>))",
+            @"^\s*(?:(?:private|internal|public|protected|static|readonly|volatile)\s+)+" +
+            @"(?:long|ulong|double|(?:System\.)?(?:Int64|UInt64|Double))\s+" +
+            @"(?<name>\w+)(?:\s*=(?!>)[^,;]*)?(?:\s*,\s*(?<name>\w+)(?:\s*=(?!>)[^,;]*)?)*\s*;",
             RegexOptions.Multiline);
 
         private static readonly Regex s_volatileAccess = new Regex(
@@ -427,12 +430,14 @@ namespace TurboHTTP.Tests.Transport.Http2
             const string source =
                 "        private long _writeProgressTimestamp;\n" +
                 "        private int _count;\n" +
+                "        private static ulong _sent, _received = 0;\n" +
+                "        internal double _rate = 1.5;\n" +
                 "        internal long Elapsed => Volatile.Read(ref _writeProgressTimestamp);\n" +
                 "            Volatile.Write(ref _writeProgressTimestamp, 0);\n" +
                 "            long local = Volatile.Read(ref _count);\n";
             var longFields = new HashSet<string>(StringComparer.Ordinal);
             CollectLongFields(source, longFields);
-            CollectionAssert.AreEquivalent(new[] { "_writeProgressTimestamp" }, longFields);
+            CollectionAssert.AreEquivalent(new[] { "_writeProgressTimestamp", "_sent", "_received", "_rate" }, longFields);
 
             var violations = new List<string>();
             FindVolatileLongAccess("sample.cs", source.Split('\n'), longFields, violations);
@@ -442,7 +447,10 @@ namespace TurboHTTP.Tests.Transport.Http2
         private static void CollectLongFields(string source, HashSet<string> longFields)
         {
             foreach (Match match in s_longField.Matches(source))
-                longFields.Add(match.Groups[1].Value);
+            {
+                foreach (Capture name in match.Groups["name"].Captures)
+                    longFields.Add(name.Value);
+            }
         }
 
         private static void FindVolatileLongAccess(
