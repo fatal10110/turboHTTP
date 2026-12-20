@@ -125,6 +125,12 @@ namespace TurboHTTP.Transport.Http1
 
         public bool KeepAlive { get; internal set; }
 
+        /// <summary>
+        /// True when the status line named HTTP/1.0 (RFC 9112 Section 2.3): the peer may not handle
+        /// chunked requests (RFC 9112 Section 6.1), so the transport does not keep the connection (#627).
+        /// </summary>
+        internal bool IsHttp10 { get; set; }
+
         public Http11ResponseBodyKind BodyKind { get; internal set; }
 
         public long? ContentLength { get; internal set; }
@@ -196,14 +202,18 @@ namespace TurboHTTP.Transport.Http1
                 HttpHeaders headers,
                 bool keepAlive,
                 Http11ResponseBodyKind bodyKind,
-                long? contentLength)
+                long? contentLength,
+                bool isHttp10 = false)
             {
                 StatusCode = statusCode;
                 Headers = headers;
                 KeepAlive = keepAlive;
                 BodyKind = bodyKind;
                 ContentLength = contentLength;
+                IsHttp10 = isHttp10;
             }
+
+            public bool IsHttp10 { get; }
 
             public HttpStatusCode StatusCode { get; }
 
@@ -415,7 +425,8 @@ namespace TurboHTTP.Transport.Http1
                     headers,
                     keepAlive,
                     bodyKind,
-                    contentLength);
+                    contentLength,
+                    isHttp10);
             }
             finally
             {
@@ -435,6 +446,7 @@ namespace TurboHTTP.Transport.Http1
                 StatusCode = data.StatusCode,
                 Headers = data.Headers,
                 KeepAlive = data.KeepAlive,
+                IsHttp10 = data.IsHttp10,
                 BodyKind = data.BodyKind,
                 ContentLength = data.ContentLength
             };

@@ -102,13 +102,19 @@ namespace TurboHTTP.Transport.Http1
         /// reported through <see cref="Http11RequestWriteState.StoppedForEarlyResponse"/>, so it needs a
         /// <paramref name="writeState"/>.
         /// </param>
+        /// <param name="tlsEarlyResponse">
+        /// The early-response check of a TLS connection (#1470), used instead of
+        /// <paramref name="earlyResponseSocket"/>: the socket holds ciphertext, so the check reads the
+        /// response through the exchange's reader. Null when not armed.
+        /// </param>
         public static async Task SerializeAsync(
             UHttpRequest request,
             Stream stream,
             CancellationToken ct,
             Http11RequestWriteState writeState = null,
             StreamingOptions streamingOptions = null,
-            Socket earlyResponseSocket = null)
+            Socket earlyResponseSocket = null,
+            Http11TlsEarlyResponseRead tlsEarlyResponse = null)
         {
             if (request == null) throw new ArgumentNullException(nameof(request));
             if (stream == null) throw new ArgumentNullException(nameof(stream));
@@ -164,7 +170,9 @@ namespace TurboHTTP.Transport.Http1
                         stream,
                         writeState,
                         streamingSendBufferBytes,
-                        writeState != null ? earlyResponseSocket : null,
+                        writeState != null
+                            ? new EarlyResponseProbe(earlyResponseSocket, tlsEarlyResponse)
+                            : default,
                         ct)
                     .ConfigureAwait(false);
             }
@@ -232,7 +240,7 @@ namespace TurboHTTP.Transport.Http1
                     stream,
                     writeState,
                     streamingOptions.DefaultStreamingSendBufferBytes,
-                    earlyResponseSocket: null,
+                    earlyResponse: default,
                     ct)
                 .ConfigureAwait(false);
         }
@@ -290,7 +298,7 @@ namespace TurboHTTP.Transport.Http1
             Stream stream,
             Http11RequestWriteState writeState,
             int streamingSendBufferBytes,
-            Socket earlyResponseSocket,
+            EarlyResponseProbe earlyResponse,
             CancellationToken ct)
         {
             if (bodyWriteMode.Kind == RequestBodyWriteKind.None)
@@ -298,22 +306,15 @@ namespace TurboHTTP.Transport.Http1
 
             if (!bodyWriteMode.BufferedBody.IsEmpty)
             {
-                writeState?.RecordBodyBytesWritten(bodyWriteMode.BufferedBody.Length);
-                Task pendingWrite = null;
-                try
-                {
-                    await Http11RequestWriteRace.WriteAsync(stream, bodyWriteMode.BufferedBody, ct, out pendingWrite)
-                        .ConfigureAwait(false);
-                }
-                catch
-                {
-                    // The memory is the body's (a leased owner for WithLeasedBody): keep it out of
-                    // its pool until the abandoned write ends.
-                    if (Http11RequestWriteRace.IsStillRunning(pendingWrite))
-                        content?.DeferResourceReleaseUntil(pendingWrite);
-                    throw;
-                }
-
+                await WriteBufferedBodyAsync(
+                        content,
+                        bodyWriteMode.BufferedBody,
+                        stream,
+                        writeState,
+                        streamingSendBufferBytes,
+                        earlyResponse,
+                        ct)
+                    .ConfigureAwait(false);
                 return;
             }
 
@@ -325,7 +326,7 @@ namespace TurboHTTP.Transport.Http1
                         stream,
                         writeState,
                         streamingSendBufferBytes,
-                        earlyResponseSocket,
+                        earlyResponse,
                         ct)
                     .ConfigureAwait(false);
                 return;
@@ -337,7 +338,7 @@ namespace TurboHTTP.Transport.Http1
                     stream,
                     writeState,
                     streamingSendBufferBytes,
-                    earlyResponseSocket,
+                    earlyResponse,
                     ct)
                 .ConfigureAwait(false);
         }
@@ -429,13 +430,58 @@ namespace TurboHTTP.Transport.Http1
             headerWriter.Append("\r\n");
         }
 
+        /// <summary>
+        /// Writes a buffered body. With an armed early-response check and a body larger than one send
+        /// buffer, it goes out in <paramref name="sliceBytes"/> slices with the check before each one
+        /// (RFC 9112 Section 9.5, #1470); otherwise in one write.
+        /// </summary>
+        private static async Task WriteBufferedBodyAsync(
+            UHttpRequestBody content,
+            ReadOnlyMemory<byte> body,
+            Stream stream,
+            Http11RequestWriteState writeState,
+            int sliceBytes,
+            EarlyResponseProbe earlyResponse,
+            CancellationToken ct)
+        {
+            if (!earlyResponse.IsArmed || sliceBytes <= 0 || body.Length <= sliceBytes)
+                sliceBytes = body.Length;
+
+            Task pendingWrite = null;
+            try
+            {
+                int offset = 0;
+                while (offset < body.Length)
+                {
+                    // Stopping leaves the rest of the declared Content-Length unsent: the message is
+                    // incomplete and the connection is closed after the response.
+                    if (StopForEarlyResponse(earlyResponse, writeState))
+                        return;
+
+                    int count = Math.Min(sliceBytes, body.Length - offset);
+                    writeState?.RecordBodyBytesWritten(count);
+                    await Http11RequestWriteRace.WriteAsync(stream, body.Slice(offset, count), ct, out pendingWrite)
+                        .ConfigureAwait(false);
+                    offset += count;
+                }
+            }
+            catch
+            {
+                // The memory is the body's (a leased owner for WithLeasedBody): keep it out of
+                // its pool until the abandoned write ends.
+                if (Http11RequestWriteRace.IsStillRunning(pendingWrite))
+                    content?.DeferResourceReleaseUntil(pendingWrite);
+                throw;
+            }
+        }
+
         private static async Task WriteKnownLengthBodyAsync(
             RequestBodyReadSession session,
             long knownLength,
             Stream stream,
             Http11RequestWriteState writeState,
             int streamingSendBufferBytes,
-            Socket earlyResponseSocket,
+            EarlyResponseProbe earlyResponse,
             CancellationToken ct)
         {
             var buffer = ByteArrayPool.Rent(streamingSendBufferBytes);
@@ -445,7 +491,7 @@ namespace TurboHTTP.Transport.Http1
                 long remaining = knownLength;
                 while (remaining > 0)
                 {
-                    if (StopForEarlyResponse(earlyResponseSocket, writeState))
+                    if (StopForEarlyResponse(earlyResponse, writeState))
                         return;
 
                     int bytesToRead = remaining > buffer.Length
@@ -497,7 +543,7 @@ namespace TurboHTTP.Transport.Http1
             Stream stream,
             Http11RequestWriteState writeState,
             int streamingSendBufferBytes,
-            Socket earlyResponseSocket,
+            EarlyResponseProbe earlyResponse,
             CancellationToken ct)
         {
             var bodyBuffer = ByteArrayPool.Rent(streamingSendBufferBytes);
@@ -509,7 +555,7 @@ namespace TurboHTTP.Transport.Http1
                 {
                     // Stopping here leaves out the last chunk and the trailers: the message is
                     // incomplete and the connection is closed after the response (#1164).
-                    if (StopForEarlyResponse(earlyResponseSocket, writeState))
+                    if (StopForEarlyResponse(earlyResponse, writeState))
                         return;
 
                     int bytesRead;
@@ -566,13 +612,40 @@ namespace TurboHTTP.Transport.Http1
         // "HTTP/1.1 413": the status line prefix that carries the status code (RFC 9112 Section 4).
         private const int EarlyStatusLineBytes = 12;
 
-        private static bool StopForEarlyResponse(Socket earlyResponseSocket, Http11RequestWriteState writeState)
+        private static bool StopForEarlyResponse(EarlyResponseProbe earlyResponse, Http11RequestWriteState writeState)
         {
-            if (earlyResponseSocket == null || !HasEarlyFinalNonSuccessResponse(earlyResponseSocket))
+            if (!earlyResponse.HasFinalNonSuccessResponse())
                 return false;
 
             writeState.MarkStoppedForEarlyResponse();
             return true;
+        }
+
+        /// <summary>
+        /// The early final response check of one body write (#1164, #1470): a peek at the plaintext
+        /// socket, or the TLS connection's response read. <c>default</c> = not armed.
+        /// </summary>
+        private readonly struct EarlyResponseProbe
+        {
+            private readonly Socket _plaintextSocket;
+            private readonly Http11TlsEarlyResponseRead _tlsRead;
+
+            internal EarlyResponseProbe(Socket plaintextSocket, Http11TlsEarlyResponseRead tlsRead)
+            {
+                // A TLS check replaces the socket peek: the socket holds ciphertext there.
+                _plaintextSocket = tlsRead == null ? plaintextSocket : null;
+                _tlsRead = tlsRead;
+            }
+
+            internal bool IsArmed => _plaintextSocket != null || _tlsRead != null;
+
+            internal bool HasFinalNonSuccessResponse()
+            {
+                if (_tlsRead != null)
+                    return _tlsRead.HasFinalNonSuccessHead();
+
+                return _plaintextSocket != null && HasEarlyFinalNonSuccessResponse(_plaintextSocket);
+            }
         }
 
         /// <summary>
@@ -582,17 +655,23 @@ namespace TurboHTTP.Transport.Http1
         /// allocates nothing; otherwise the status line prefix is peeked, so the response parser still
         /// reads it. An interim 1xx (or a 2xx) does not stop the upload; a 1xx still unread hides any
         /// final response behind it from this check.
+        /// The peek uses the <c>byte[]</c> overload: Mono's and Unity's
+        /// <c>Socket.Receive(Span&lt;byte&gt;, SocketFlags)</c> drops the flags and receives with
+        /// <see cref="SocketFlags.None"/>, so a "peek" there consumed the status line prefix and the
+        /// parser read "Content Too Large" as the status line (#1511).
         /// </summary>
         internal static bool HasEarlyFinalNonSuccessResponse(Socket socket)
         {
+            byte[] statusLine = null;
             try
             {
                 if (socket.Available < EarlyStatusLineBytes)
                     return false;
 
-                Span<byte> statusLine = stackalloc byte[EarlyStatusLineBytes];
-                int peeked = socket.Receive(statusLine, SocketFlags.Peek);
-                return IsFinalNonSuccessStatusLine(statusLine.Slice(0, peeked));
+                statusLine = ByteArrayPool.Rent(EarlyStatusLineBytes);
+                int peeked = socket.Receive(statusLine, 0, EarlyStatusLineBytes, SocketFlags.Peek, out var error);
+                return error == SocketError.Success &&
+                    IsFinalNonSuccessStatusLine(new ReadOnlySpan<byte>(statusLine, 0, peeked));
             }
             catch (SocketException)
             {
@@ -601,6 +680,11 @@ namespace TurboHTTP.Transport.Http1
             catch (ObjectDisposedException)
             {
                 return false;
+            }
+            finally
+            {
+                if (statusLine != null)
+                    ByteArrayPool.Return(statusLine);
             }
         }
 
