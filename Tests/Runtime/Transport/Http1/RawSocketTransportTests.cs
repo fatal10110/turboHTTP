@@ -2140,7 +2140,8 @@ namespace TurboHTTP.Tests.Transport.Http1
                     "_idleConnections",
                     System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
                 var idle = (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)idleField.GetValue(pool);
-                var key = "127.0.0.1:" + proxyServer.Port + ":";
+                // Forwarded http:// requests pool under the proxy's forward key (#1504).
+                var key = TurboHTTP.Transport.Proxy.ProxyConnector.BuildForwardProxyPoolKey("127.0.0.1", proxyServer.Port);
                 var queue = idle.GetOrAdd(key, _ => new ConcurrentQueue<PooledConnection>());
                 queue.Enqueue(failingConn);
 
@@ -2207,7 +2208,8 @@ namespace TurboHTTP.Tests.Transport.Http1
                     "_idleConnections",
                     System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
                 var idle = (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)idleField.GetValue(pool);
-                var key = "127.0.0.1:" + proxyServer.Port + ":";
+                // Forwarded http:// requests pool under the proxy's forward key (#1504).
+                var key = TurboHTTP.Transport.Proxy.ProxyConnector.BuildForwardProxyPoolKey("127.0.0.1", proxyServer.Port);
                 var queue = idle.GetOrAdd(key, _ => new ConcurrentQueue<PooledConnection>());
                 queue.Enqueue(failingConn);
                 await failingConnectionCounted.Task;
