@@ -15,6 +15,7 @@ namespace TurboHTTP.Observability
         private readonly MonitorInterceptor.RequestCapture _request;
         private readonly Action<ReadOnlyMemory<byte>> _onObservedChunkRead;
         private readonly Action<ObservedResponseBodyCompletion> _onObservedBodyDispose;
+        private readonly Action _onObservedBodyAbort;
 
         // Serialises CaptureBody against the end of CaptureOnce: a chunk read that races the error path
         // (OnResponseError, or a throwing inner OnResponseStartAsync) must not buffer into, or reserve
@@ -27,6 +28,10 @@ namespace TurboHTTP.Observability
         private SegmentedBuffer _responseBody;
         private int _bufferedCaptureLimit;
         private int _bufferedResponseBytes;
+        // In-flight bytes reserved through MonitorInterceptor.ReserveInFlightCaptureBytes and not yet
+        // released. Released once: by CaptureOnce, or earlier by an abort (a dropped streamed response is
+        // aborted from its finalizer and never disposed, so CaptureOnce would not run for it).
+        private int _reservedCaptureBytes;
         private long _totalResponseBytes;
         private bool _responseBodyWasTruncated;
         private bool _responseBodySniffedBinary;
@@ -42,6 +47,7 @@ namespace TurboHTTP.Observability
             _request = MonitorInterceptor.CaptureRequest(request);
             _onObservedChunkRead = CaptureBody;
             _onObservedBodyDispose = OnObservedBodyDispose;
+            _onObservedBodyAbort = OnObservedBodyAbort;
         }
 
         public void OnRequestStart(UHttpRequest request, RequestContext context)
@@ -79,7 +85,8 @@ namespace TurboHTTP.Observability
                     bodyToForward = new ObservedResponseBodySource(
                         body,
                         _onObservedChunkRead,
-                        _onObservedBodyDispose);
+                        _onObservedBodyDispose,
+                        _onObservedBodyAbort);
                 }
             }
 
@@ -152,6 +159,7 @@ namespace TurboHTTP.Observability
                         if (_responseBody == null)
                             _responseBody = new SegmentedBuffer();
 
+                        _reservedCaptureBytes += granted;
                         _responseBody.Write(chunk.Slice(0, granted));
                         _bufferedResponseBytes += granted;
                     }
@@ -168,6 +176,19 @@ namespace TurboHTTP.Observability
                 _responseBodyWasTruncated = _bufferedResponseBytes > 0 || _totalResponseBytes > 0;
 
             CaptureOnce(_responseContext, completion.Error);
+        }
+
+        // The observed body was aborted (read failure, cancellation, or a dropped response's finalizer). Its
+        // dispose callback may never run, so the in-flight reservation is released now and buffering stops;
+        // the prefix already buffered stays for CaptureOnce if the body is still disposed later.
+        private void OnObservedBodyAbort()
+        {
+            lock (_captureLock)
+            {
+                _responseCaptureStopped = true;
+                MonitorInterceptor.ReleaseInFlightCaptureBytes(_reservedCaptureBytes);
+                _reservedCaptureBytes = 0;
+            }
         }
 
         private void CaptureOnce(RequestContext context, Exception exception)
@@ -196,7 +217,8 @@ namespace TurboHTTP.Observability
                 {
                     _responseBody?.Dispose();
                     _responseBody = null;
-                    MonitorInterceptor.ReleaseInFlightCaptureBytes(_bufferedResponseBytes);
+                    MonitorInterceptor.ReleaseInFlightCaptureBytes(_reservedCaptureBytes);
+                    _reservedCaptureBytes = 0;
                     _bufferedCaptureLimit = 0;
                     _bufferedResponseBytes = 0;
                     _totalResponseBytes = 0;

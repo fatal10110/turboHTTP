@@ -131,6 +131,39 @@ namespace TurboHTTP.Tests.Observability
             });
         }
 
+        [Test]
+        public void StreamedBody_AbortedWithoutDispose_ReleasesTheInFlightBytes()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var inFlightBefore = MonitorInterceptor.InFlightCaptureBytes;
+                var body = await StartStreamedResponseAsync(BuildChunks(4, nulOffset: -1));
+                var buffer = new byte[ChunkSize];
+                Assert.AreEqual(ChunkSize, await body.ReadAsync(buffer, CancellationToken.None));
+                Assert.AreEqual(ChunkSize, await body.ReadAsync(buffer, CancellationToken.None));
+                Assert.AreEqual(2 * ChunkSize, MonitorInterceptor.InFlightCaptureBytes - inFlightBefore);
+
+                // A dropped streamed response is aborted from its finalizer (UHttpStreamingResponse
+                // .AbortDroppedBody) and never disposed: the reservation must not outlive it.
+                body.Abort();
+
+                Assert.AreEqual(
+                    inFlightBefore,
+                    MonitorInterceptor.InFlightCaptureBytes,
+                    "an aborted body releases its in-flight capture bytes without a dispose");
+
+                await body.DisposeAsync();
+
+                Assert.AreEqual(
+                    inFlightBefore,
+                    MonitorInterceptor.InFlightCaptureBytes,
+                    "a dispose after the abort must not release the bytes a second time");
+                var evt = SingleEvent();
+                Assert.IsTrue(evt.IsResponseBodyTruncated);
+                Assert.AreEqual(2 * ChunkSize, evt.ResponseBody.Length, "the prefix buffered before the abort is kept");
+            });
+        }
+
         private static async Task<IResponseBodySource> StartStreamedResponseAsync(List<ReadOnlyMemory<byte>> chunks)
         {
             var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/blob"));
