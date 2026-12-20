@@ -38,43 +38,73 @@ namespace TurboHTTP.Editor
         private const int MinBinaryPreviewKb = 1;
         private const int MaxBinaryPreviewKb = 1024;
 
+        /// <summary>
+        /// Capture requests in the HTTP Monitor (<see cref="MonitorInterceptor.CaptureEnabled"/>).
+        /// Default <c>true</c>.
+        /// Setting it writes the preference and applies it to the running monitor at once.
+        /// </summary>
         public static bool EnableMonitor
         {
             get => EditorPrefs.GetBool(EnableMonitorKey, true);
-            set => EditorPrefs.SetBool(EnableMonitorKey, value);
+            set
+            {
+                EditorPrefs.SetBool(EnableMonitorKey, value);
+                ApplyMonitorPreferences();
+            }
         }
 
+        /// <summary>
+        /// Number of captured requests the HTTP Monitor keeps (<see cref="MonitorInterceptor.HistoryCapacity"/>),
+        /// clamped to 10-10000. Default 1000.
+        /// Setting it writes the preference and applies it to the running monitor at once.
+        /// </summary>
         public static int HistoryCapacity
         {
             get => Mathf.Clamp(
                 EditorPrefs.GetInt(HistoryCapacityKey, DefaultHistoryCapacity),
                 MinHistoryCapacity,
                 MaxHistoryCapacity);
-            set => EditorPrefs.SetInt(
-                HistoryCapacityKey,
-                Mathf.Clamp(value, MinHistoryCapacity, MaxHistoryCapacity));
+            set
+            {
+                EditorPrefs.SetInt(HistoryCapacityKey, Mathf.Clamp(value, MinHistoryCapacity, MaxHistoryCapacity));
+                ApplyMonitorPreferences();
+            }
         }
 
+        /// <summary>
+        /// Bytes of each request or response body the HTTP Monitor captures, in MB (longer bodies are
+        /// truncated; <see cref="MonitorInterceptor.MaxCaptureSizeBytes"/>), clamped to 1-50. Default 5.
+        /// Setting it writes the preference and applies it to the running monitor at once.
+        /// </summary>
         public static int MaxCaptureSizeMb
         {
             get => Mathf.Clamp(
                 EditorPrefs.GetInt(MaxCaptureSizeMbKey, DefaultMaxCaptureSizeMb),
                 MinMaxCaptureSizeMb,
                 MaxMaxCaptureSizeMb);
-            set => EditorPrefs.SetInt(
-                MaxCaptureSizeMbKey,
-                Mathf.Clamp(value, MinMaxCaptureSizeMb, MaxMaxCaptureSizeMb));
+            set
+            {
+                EditorPrefs.SetInt(MaxCaptureSizeMbKey, Mathf.Clamp(value, MinMaxCaptureSizeMb, MaxMaxCaptureSizeMb));
+                ApplyMonitorPreferences();
+            }
         }
 
+        /// <summary>
+        /// Bytes of a binary body the HTTP Monitor keeps for its preview, in KB
+        /// (<see cref="MonitorInterceptor.BinaryPreviewBytes"/>), clamped to 1-1024. Default 64.
+        /// Setting it writes the preference and applies it to the running monitor at once.
+        /// </summary>
         public static int BinaryPreviewKb
         {
             get => Mathf.Clamp(
                 EditorPrefs.GetInt(BinaryPreviewKbKey, DefaultBinaryPreviewKb),
                 MinBinaryPreviewKb,
                 MaxBinaryPreviewKb);
-            set => EditorPrefs.SetInt(
-                BinaryPreviewKbKey,
-                Mathf.Clamp(value, MinBinaryPreviewKb, MaxBinaryPreviewKb));
+            set
+            {
+                EditorPrefs.SetInt(BinaryPreviewKbKey, Mathf.Clamp(value, MinBinaryPreviewKb, MaxBinaryPreviewKb));
+                ApplyMonitorPreferences();
+            }
         }
 
         /// <summary>
@@ -82,11 +112,16 @@ namespace TurboHTTP.Editor
         /// header values with the export policy (the active <see cref="MonitorInterceptor.RedactionPolicy"/>
         /// plus <see cref="RedactionPolicy.DefaultSensitiveHeaderNames"/> and URL query values), which matters
         /// when "Redact Captured Secrets" is off. JSON exports are always masked. Default <c>true</c>.
+        /// Setting it writes the preference and applies it to the running monitor at once.
         /// </summary>
         public static bool MaskConfidentialHeaders
         {
             get => EditorPrefs.GetBool(MaskConfidentialHeadersKey, DefaultMaskConfidentialHeaders);
-            set => EditorPrefs.SetBool(MaskConfidentialHeadersKey, value);
+            set
+            {
+                EditorPrefs.SetBool(MaskConfidentialHeadersKey, value);
+                ApplyMonitorPreferences();
+            }
         }
 
         /// <summary>
@@ -94,24 +129,37 @@ namespace TurboHTTP.Editor
         /// body fields) when the Monitor captures a request. Default <c>true</c>; turning it off stores raw
         /// credentials in memory. Applied only while the active policy is <see cref="RedactionPolicy.Default"/>
         /// or <see cref="RedactionPolicy.None"/>: a custom policy installed by application code is kept.
+        /// Setting it writes the preference and applies it to the running monitor at once.
         /// </summary>
         public static bool RedactCapturedSecrets
         {
             get => EditorPrefs.GetBool(RedactCapturedSecretsKey, DefaultRedactCapturedSecrets);
-            set => EditorPrefs.SetBool(RedactCapturedSecretsKey, value);
+            set
+            {
+                EditorPrefs.SetBool(RedactCapturedSecretsKey, value);
+                ApplyMonitorPreferences();
+            }
         }
 
         /// <summary>
-        /// Capture requests while no HTTP Monitor window is open. Default <c>false</c>.
+        /// Capture requests while no HTTP Monitor window is open
+        /// (<see cref="MonitorInterceptor.CaptureWithoutViewer"/>). Default <c>false</c>.
+        /// Setting it writes the preference and applies it to the running monitor at once.
         /// </summary>
         public static bool CaptureWhileMonitorClosed
         {
             get => EditorPrefs.GetBool(CaptureWhileClosedKey, DefaultCaptureWhileClosed);
-            set => EditorPrefs.SetBool(CaptureWhileClosedKey, value);
+            set
+            {
+                EditorPrefs.SetBool(CaptureWhileClosedKey, value);
+                ApplyMonitorPreferences();
+            }
         }
 
         /// <summary>
-        /// Total bytes the capture history may hold, in MB (oldest entries are evicted). Default 32.
+        /// Total bytes the capture history may hold, in MB (oldest entries are evicted;
+        /// <see cref="MonitorInterceptor.MaxTotalCaptureBytes"/>), clamped to 1-1024. Default 32.
+        /// Setting it writes the preference and applies it to the running monitor at once.
         /// </summary>
         public static int MaxTotalCaptureMb
         {
@@ -119,9 +167,13 @@ namespace TurboHTTP.Editor
                 EditorPrefs.GetInt(MaxTotalCaptureMbKey, DefaultMaxTotalCaptureMb),
                 MinMaxTotalCaptureMb,
                 MaxMaxTotalCaptureMb);
-            set => EditorPrefs.SetInt(
-                MaxTotalCaptureMbKey,
-                Mathf.Clamp(value, MinMaxTotalCaptureMb, MaxMaxTotalCaptureMb));
+            set
+            {
+                EditorPrefs.SetInt(
+                    MaxTotalCaptureMbKey,
+                    Mathf.Clamp(value, MinMaxTotalCaptureMb, MaxMaxTotalCaptureMb));
+                ApplyMonitorPreferences();
+            }
         }
 
         /// <summary>
@@ -144,8 +196,9 @@ namespace TurboHTTP.Editor
 
         // Preference values last written to the MonitorInterceptor statics (#1014). The statics have one
         // owner at a time: these preferences are applied on load (domain reload) and whenever one of them
-        // changes; a value application code set afterwards (for example in a BeforeSceneLoad initializer) is
-        // left alone until the user changes that preference. Editor main thread only.
+        // changes (each public setter applies at once, #1012); a value application code set afterwards (for
+        // example in a BeforeSceneLoad initializer) is left alone until that preference changes. Editor main
+        // thread only.
         private static bool _preferencesApplied;
         private static bool _appliedEnableMonitor;
         private static int _appliedHistoryCapacity;
