@@ -136,7 +136,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                         () =>
                         {
                             var trailers = new HttpHeaders();
-                            trailers.Set("Digest", "sha-256=abc\0");
+                            // Past the #522 call-site check, to reach the HTTP/2 last-line check.
+                            trailers.AddUnvalidatedForTesting("Digest", "sha-256=abc\0");
                             return trailers;
                         });
                 var responseTask = conn.SendRequestAsync(request, new RequestContext(request), cts.Token);

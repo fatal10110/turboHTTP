@@ -2,6 +2,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Threading;
 using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Core
@@ -11,6 +12,16 @@ namespace TurboHTTP.Core
     /// Per RFC 9110 Section 5.3, multiple header field lines with the same name
     /// can be combined with comma separation, except for Set-Cookie (RFC 6265).
     /// </summary>
+    /// <remarks>
+    /// <para>Every collection validates the fields it is given (#522): a name must be an RFC 9110
+    /// Section 5.1 token and a value may not contain CR, LF or NUL (RFC 9110 Section 5.5). The headers
+    /// of a <see cref="UHttpRequest"/> apply the full request-field rule (see <see cref="Set"/>).</para>
+    /// <para><see cref="GetValues"/> and <see cref="Names"/> return read-only snapshots: a later change
+    /// to the collection never changes a list already returned, and enumerating one while the
+    /// collection changes is safe.</para>
+    /// <para>Not thread-safe for writers: one owner mutates a collection. Once it is no longer
+    /// mutated, any number of threads may read it concurrently.</para>
+    /// </remarks>
     public class HttpHeaders : IEnumerable<KeyValuePair<string, string>>
     {
         /// <summary>
@@ -18,9 +29,16 @@ namespace TurboHTTP.Core
         /// </summary>
         public static readonly HttpHeaders Empty = new HttpHeaders(true);
 
-        private readonly Dictionary<string, List<string>> _headers;
+        private static readonly char[] ForbiddenValueChars = { '\r', '\n', '\0' };
+
+        private readonly Dictionary<string, FieldList> _headers;
         private readonly bool _frozen;
         private readonly bool _requestFields;
+
+        // Snapshot of the names, built on the first Names read after the set of names changed.
+        // Readers may build it concurrently, so it is published with Volatile; the single writer
+        // clears it whenever a name is added or removed.
+        private FieldList _names;
 
         /// <summary>Creates empty headers with case-insensitive names.</summary>
         public HttpHeaders() : this(false)
@@ -34,7 +52,7 @@ namespace TurboHTTP.Core
 
         private HttpHeaders(bool frozen, bool requestFields)
         {
-            _headers = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            _headers = new Dictionary<string, FieldList>(StringComparer.OrdinalIgnoreCase);
             _frozen = frozen;
             _requestFields = requestFields;
         }
@@ -43,8 +61,9 @@ namespace TurboHTTP.Core
         /// True for the collection a <see cref="UHttpRequest"/> owns (#573): <see cref="Set"/>,
         /// <see cref="Add"/> and the indexer throw <see cref="ArgumentException"/> at the call site
         /// for a field that may not be sent (<see cref="HttpFieldSyntax.ValidateRequestField"/>).
-        /// Other collections (response headers, trailers, caller-built sets) keep the lenient
-        /// blank-name check; what they hold is validated when it is copied into a request.
+        /// Other collections (response headers, trailers, caller-built sets) reject only a non-token
+        /// name and a CR, LF or NUL in a value (#522), so received obs-text and whitespace are kept;
+        /// what they hold is validated in full when it is copied into a request.
         /// </summary>
         internal bool ValidatesRequestFields => _requestFields;
 
@@ -81,13 +100,14 @@ namespace TurboHTTP.Core
                 ValidateRequestFields(source);
 
             _headers.Clear();
+            InvalidateNames();
             if (source == null)
                 return;
 
             foreach (var kvp in source._headers)
             {
                 if (kvp.Value.Count > 0)
-                    _headers[kvp.Key] = new List<string>(kvp.Value);
+                    _headers[kvp.Key] = kvp.Value.Share();
             }
         }
 
@@ -113,9 +133,14 @@ namespace TurboHTTP.Core
                     continue;
 
                 if (_headers.TryGetValue(kvp.Key, out var values))
-                    values.AddRange(kvp.Value);
+                {
+                    _headers[kvp.Key] = values.AppendRange(kvp.Value);
+                }
                 else
-                    _headers[kvp.Key] = new List<string>(kvp.Value);
+                {
+                    _headers[kvp.Key] = kvp.Value.Share();
+                    InvalidateNames();
+                }
             }
         }
 
@@ -126,10 +151,7 @@ namespace TurboHTTP.Core
         internal void AddUnvalidatedForTesting(string name, string value)
         {
             ThrowIfFrozen();
-            if (_headers.TryGetValue(name, out var values))
-                values.Add(value ?? string.Empty);
-            else
-                _headers[name] = new List<string> { value ?? string.Empty };
+            AppendValue(name, value ?? string.Empty);
         }
 
         private static void ValidateRequestFields(HttpHeaders source)
@@ -151,23 +173,39 @@ namespace TurboHTTP.Core
                 return;
             }
 
-            if (string.IsNullOrWhiteSpace(name))
-                throw new ArgumentException("Header name cannot be null or empty", nameof(name));
+            // RFC 9110 Sections 5.1 and 5.5 (#522): a name that is not a token or a CR/LF/NUL in a
+            // value can never be a field line on either wire. Nothing else is checked here, so the
+            // obs-text and whitespace a peer may send survive in response headers and trailers.
+            HttpFieldSyntax.ValidateRequestFieldName(name);
+            if (string.IsNullOrEmpty(value))
+                return;
+
+            int invalid = value.IndexOfAny(ForbiddenValueChars);
+            if (invalid >= 0)
+            {
+                throw new ArgumentException(
+                    $"Header value for '{name}' contains an invalid character (U+{(int)value[invalid]:X4} " +
+                    $"at index {invalid}); CR, LF and NUL are not allowed in a field value (RFC 9110 Section 5.5).",
+                    nameof(value));
+            }
         }
 
         /// <summary>
         /// Set a header, replacing all existing values for that name.
         /// </summary>
-        /// <exception cref="ArgumentException">The name is null or blank; for the headers of a
-        /// <see cref="UHttpRequest"/>, also a name that is not an RFC 9110 token or a value that is not a
-        /// valid field value (control characters other than HTAB, DEL, characters above U+00FF, or
-        /// leading/trailing whitespace).</exception>
+        /// <exception cref="ArgumentException">The name is null, empty or not an RFC 9110 token, or the
+        /// value contains CR, LF or NUL; for the headers of a <see cref="UHttpRequest"/>, also a value that
+        /// is not a valid field value (control characters other than HTAB, DEL, characters above U+00FF,
+        /// or leading/trailing whitespace). The message never contains the value.</exception>
         public void Set(string name, string value)
         {
             ThrowIfFrozen();
             ValidateField(name, value);
 
-            _headers[name] = new List<string> { value ?? string.Empty };
+            int count = _headers.Count;
+            _headers[name] = new FieldList(value ?? string.Empty);
+            if (_headers.Count != count)
+                InvalidateNames();
         }
 
         /// <summary>
@@ -179,14 +217,21 @@ namespace TurboHTTP.Core
         {
             ThrowIfFrozen();
             ValidateField(name, value);
+            AppendValue(name, value ?? string.Empty);
+        }
 
+        private void AppendValue(string name, string value)
+        {
             if (_headers.TryGetValue(name, out var values))
             {
-                values.Add(value ?? string.Empty);
+                var updated = values.Append(value);
+                if (!ReferenceEquals(updated, values))
+                    _headers[name] = updated;
             }
             else
             {
-                _headers[name] = new List<string> { value ?? string.Empty };
+                _headers[name] = new FieldList(value);
+                InvalidateNames();
             }
         }
 
@@ -236,17 +281,23 @@ namespace TurboHTTP.Core
                 return null;
             if (values.Count == 1)
                 return values[0];
-            return string.Join(", ", values);
+            return values.Join(", ");
         }
 
         /// <summary>
-        /// Get all values for a header name.
-        /// Returns empty list if the header is not present.
+        /// Get all values for a header name, in insertion order.
+        /// Returns an empty list if the header is not present.
         /// </summary>
+        /// <remarks>
+        /// The list is a read-only snapshot (#522): it cannot be cast to a mutable list, and a later
+        /// <see cref="Set"/>, <see cref="Add"/>, <see cref="Remove"/> or <see cref="Clear"/> does not
+        /// change it. Taking it allocates nothing; the next <see cref="Add"/> for the same name copies
+        /// the values once.
+        /// </remarks>
         public IReadOnlyList<string> GetValues(string name)
         {
             if (_headers.TryGetValue(name, out var values))
-                return values;
+                return values.Share();
             return Array.Empty<string>();
         }
 
@@ -264,13 +315,39 @@ namespace TurboHTTP.Core
         public bool Remove(string name)
         {
             ThrowIfFrozen();
-            return _headers.Remove(name);
+            if (!_headers.Remove(name))
+                return false;
+
+            InvalidateNames();
+            return true;
         }
 
         /// <summary>
-        /// Get all header names.
+        /// Get all header names, each once, with the casing it was first added with.
         /// </summary>
-        public IEnumerable<string> Names => _headers.Keys;
+        /// <remarks>
+        /// A read-only snapshot (#522): enumerating it while the collection is changed (for example
+        /// removing each name in turn) is safe, and it does not show names added or removed after it
+        /// was taken. It is built once per change to the set of names and shared until the next one.
+        /// </remarks>
+        public IEnumerable<string> Names
+        {
+            get
+            {
+                var names = Volatile.Read(ref _names);
+                if (names != null)
+                    return names;
+
+                if (_headers.Count == 0)
+                    return Array.Empty<string>();
+
+                var keys = new string[_headers.Count];
+                _headers.Keys.CopyTo(keys, 0);
+                names = FieldList.Snapshot(keys);
+                Volatile.Write(ref _names, names);
+                return names;
+            }
+        }
 
         /// <summary>
         /// Remove all headers.
@@ -279,6 +356,7 @@ namespace TurboHTTP.Core
         {
             ThrowIfFrozen();
             _headers.Clear();
+            InvalidateNames();
         }
 
         /// <summary>
@@ -289,12 +367,17 @@ namespace TurboHTTP.Core
         /// <summary>
         /// Create a deep copy of this header collection.
         /// </summary>
+        /// <remarks>
+        /// The copy is never frozen and validates what it is given exactly as this collection does: a
+        /// copy of the headers of a <see cref="UHttpRequest"/> keeps the request-field rule (#522). The
+        /// two collections are independent; their values are copied on the first change to a name.
+        /// </remarks>
         public HttpHeaders Clone()
         {
-            var clone = new HttpHeaders();
+            var clone = new HttpHeaders(frozen: false, requestFields: _requestFields);
             foreach (var kvp in _headers)
             {
-                clone._headers[kvp.Key] = new List<string>(kvp.Value);
+                clone._headers[kvp.Key] = kvp.Value.Share();
             }
             return clone;
         }
@@ -327,12 +410,120 @@ namespace TurboHTTP.Core
             set => Set(name, value);
         }
 
+        private void InvalidateNames()
+        {
+            Volatile.Write(ref _names, null);
+        }
+
         private void ThrowIfFrozen()
         {
             if (_frozen)
             {
                 throw new InvalidOperationException(
                     "Cannot modify a frozen HttpHeaders instance.");
+            }
+        }
+
+        /// <summary>
+        /// The values of one name (or a names snapshot), copy-on-write. Once shared (handed out by
+        /// <see cref="GetValues"/> or <see cref="Names"/>, or held by two collections after
+        /// <see cref="Clone"/>) an instance is never changed again: <see cref="Append"/> and
+        /// <see cref="AppendRange"/> return a private copy instead. Only the owning collection's single
+        /// writer appends; the shared flag only ever goes from false to true, so concurrent readers
+        /// setting it race benignly. Private, so no caller can reach a mutator by a cast.
+        /// </summary>
+        private sealed class FieldList : IReadOnlyList<string>
+        {
+            private string[] _items;
+            private int _count;
+            private bool _shared;
+
+            internal FieldList(string value)
+            {
+                _items = new[] { value };
+                _count = 1;
+            }
+
+            private FieldList(string[] items, int count, bool shared)
+            {
+                _items = items;
+                _count = count;
+                _shared = shared;
+            }
+
+            /// <summary>A shared, never-changing list over <paramref name="items"/>, which it now owns.</summary>
+            internal static FieldList Snapshot(string[] items)
+            {
+                return new FieldList(items, items.Length, shared: true);
+            }
+
+            public int Count => _count;
+
+            public string this[int index]
+            {
+                get
+                {
+                    if ((uint)index >= (uint)_count)
+                        throw new ArgumentOutOfRangeException(nameof(index));
+                    return _items[index];
+                }
+            }
+
+            /// <summary>Marks this list as shared (never changed again) and returns it.</summary>
+            internal FieldList Share()
+            {
+                if (!_shared)
+                    _shared = true;
+                return this;
+            }
+
+            /// <summary>Adds <paramref name="value"/>; returns this list, or a private copy when this one is shared.</summary>
+            internal FieldList Append(string value)
+            {
+                var target = Writable(1);
+                target._items[target._count++] = value;
+                return target;
+            }
+
+            /// <summary>Adds every value of <paramref name="other"/>; returns this list, or a private copy when this one is shared.</summary>
+            internal FieldList AppendRange(FieldList other)
+            {
+                int added = other._count;
+                var target = Writable(added);
+                Array.Copy(other._items, 0, target._items, target._count, added);
+                target._count += added;
+                return target;
+            }
+
+            internal string Join(string separator)
+            {
+                return string.Join(separator, _items, 0, _count);
+            }
+
+            public IEnumerator<string> GetEnumerator()
+            {
+                for (int i = 0; i < _count; i++)
+                    yield return _items[i];
+            }
+
+            IEnumerator IEnumerable.GetEnumerator()
+            {
+                return GetEnumerator();
+            }
+
+            private FieldList Writable(int extra)
+            {
+                int needed = _count + extra;
+                if (_shared)
+                {
+                    var copy = new string[Math.Max(needed, _count * 2)];
+                    Array.Copy(_items, copy, _count);
+                    return new FieldList(copy, _count, shared: false);
+                }
+
+                if (needed > _items.Length)
+                    Array.Resize(ref _items, Math.Max(needed, _items.Length * 2));
+                return this;
             }
         }
     }

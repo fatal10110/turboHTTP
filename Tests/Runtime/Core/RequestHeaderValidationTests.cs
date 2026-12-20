@@ -123,7 +123,8 @@ namespace TurboHTTP.Tests.Core
         public void Constructor_InvalidHeaderValue_Throws(string value)
         {
             var headers = new HttpHeaders();
-            headers.Set("X-Test", value);
+            // Bypasses the call-site check (#522) to reach the constructor's request-field check.
+            headers.AddUnvalidatedForTesting("X-Test", value);
 
             Assert.Throws<ArgumentException>(
                 () => new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/"), headers));
@@ -133,14 +134,15 @@ namespace TurboHTTP.Tests.Core
         public void Constructor_InvalidHeaderName_Throws(string name)
         {
             var headers = new HttpHeaders();
-            if (string.IsNullOrWhiteSpace(name))
+            if (name == null)
             {
-                // A caller-built HttpHeaders already rejects a null or blank name.
+                // A caller-built HttpHeaders already rejects a null name (#522: and every non-token name).
                 Assert.Throws<ArgumentException>(() => headers.Set(name, "value"));
                 return;
             }
 
-            headers.Set(name, "value");
+            // Bypasses the call-site check (#522) to reach the constructor's request-field check.
+            headers.AddUnvalidatedForTesting(name, "value");
 
             Assert.Throws<ArgumentException>(
                 () => new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/"), headers));
@@ -152,7 +154,7 @@ namespace TurboHTTP.Tests.Core
             var request = CreateRequest().WithHeader("X-Existing", "kept");
             var replacement = new HttpHeaders();
             replacement.Set("X-Good", "fine");
-            replacement.Set("X-Bad", "a\r\nInjected: yes");
+            replacement.AddUnvalidatedForTesting("X-Bad", "a\r\nInjected: yes"); // past the #522 call-site check
 
             Assert.Throws<ArgumentException>(() => request.WithHeaders(replacement));
 
@@ -166,7 +168,7 @@ namespace TurboHTTP.Tests.Core
         {
             var request = CreateRequest();
             var replacement = new HttpHeaders();
-            replacement.Set(":path", "/admin");
+            replacement.AddUnvalidatedForTesting(":path", "/admin"); // past the #522 call-site check
 
             Assert.Throws<ArgumentException>(() => request.WithHeaders(replacement));
             Assert.AreEqual(0, request.Headers.Count);
@@ -176,12 +178,13 @@ namespace TurboHTTP.Tests.Core
         public void DefaultHeaders_InvalidField_CreateRequestThrows()
         {
             var badValue = new UHttpClientOptions();
-            badValue.DefaultHeaders.Set("X-Default", "a" + Nul + "b");
+            // Past the #522 call-site check, to reach the check when defaults are copied into a request.
+            badValue.DefaultHeaders.AddUnvalidatedForTesting("X-Default", "a" + Nul + "b");
             using (var client = CreateClient(badValue))
                 Assert.Throws<ArgumentException>(() => client.Get("https://example.test/"));
 
             var badName = new UHttpClientOptions();
-            badName.DefaultHeaders.Set("X Default", "value");
+            badName.DefaultHeaders.AddUnvalidatedForTesting("X Default", "value");
             using (var client = CreateClient(badName))
                 Assert.Throws<ArgumentException>(() => client.Get("https://example.test/"));
         }
@@ -225,13 +228,15 @@ namespace TurboHTTP.Tests.Core
         }
 
         [Test]
-        public void CallerBuiltHeaders_StayLenientUntilCopiedIntoARequest()
+        public void CallerBuiltHeaders_KeepReceivedValueShapesUntilCopiedIntoARequest()
         {
-            // Response headers, trailers and caller-built sets keep the blank-name check only;
-            // what they hold is validated when it reaches a request.
+            // Response headers, trailers and caller-built sets reject only non-token names and
+            // CR/LF/NUL (#522, HttpHeadersValidationTests); the rest of the request-field rule
+            // applies when what they hold reaches a request.
             var headers = new HttpHeaders();
-            Assert.DoesNotThrow(() => headers.Set("X Y", " padded "));
-            Assert.DoesNotThrow(() => headers.Clone().Add("X-Test", "a" + Nul));
+            Assert.DoesNotThrow(() => headers.Set("X-Y", " padded "));
+            Assert.Throws<ArgumentException>(
+                () => new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/"), headers));
         }
     }
 }

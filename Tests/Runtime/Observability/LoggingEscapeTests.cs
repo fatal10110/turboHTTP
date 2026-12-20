@@ -130,7 +130,8 @@ namespace TurboHTTP.Tests.Observability
         public void ResponseHeaderValues_AreEscaped()
         {
             var headers = new HttpHeaders();
-            headers.Set("X-Evil", "a\r\n[TurboHTTP] forged\u001b[0m");
+            // Past the #522 call-site check: the logger must escape whatever a collection holds.
+            headers.AddUnvalidatedForTesting("X-Evil", "a\r\n[TurboHTTP] forged\u001b[0m");
 
             var logs = RunDetailed(
                 new MockTransport(HttpStatusCode.OK, headers, null),
