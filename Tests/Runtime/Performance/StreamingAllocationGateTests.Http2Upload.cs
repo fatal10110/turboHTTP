@@ -6,23 +6,37 @@ namespace TurboHTTP.Tests.Performance
 {
     /// <summary>
     /// #1263: the HTTP/2 streamed upload (<c>Http2Connection.SendStreamingDataAsync</c>, known and unknown
-    /// length, without trailers) must not allocate per DATA frame, judged with the budget of the HTTP/1.1
-    /// streamed-upload gates (<see cref="NoPerUnitAllocation"/>). The upload is
+    /// length, without trailers) must not allocate per DATA frame in optimized code (<see cref="Http2UploadBudget"/>).
+    /// The upload is
     /// <see cref="Http2StreamedUploadRun"/>; <see cref="Http2StreamedUploadAllocationTests"/> runs the same
     /// upload on .NET in the Unity-free job.
     /// </summary>
     public sealed partial class StreamingAllocationGateTests
     {
+        // Optimized code allocates nothing per DATA frame (precise 0, 32 B/frame on the frame counter, as the
+        // HTTP/1.1 upload gates). Without the optimizer (the Test Runner's development players, #438) every async
+        // method on the per-chunk path allocates its state machine: SendBufferedDataAsync, WriteFrameLockedAsync
+        // and Http2FrameCodec.WriteFrameAsync, measured at 360/361 B per frame on unoptimized .NET
+        // (Http2StreamedUploadAllocationTests allows 376). The unoptimized Mono and IL2CPP
+        // budgets are that cost plus a margin, scaled as the HTTP/2 read gate's are (394 Mono / 411 IL2CPP measured,
+        // 416 / 432 allowed). They are not measured on a player yet: the next host player run confirms or
+        // tightens them (#1263).
+        private static readonly AllocationBudget Http2UploadBudget = new AllocationBudget(
+            precise: 0,
+            optimizedFrame: 32,
+            unoptimizedMonoFrame: 416,
+            unoptimizedIl2CppFrame: 448);
+
         [UnityTest]
         public IEnumerator Http2StreamedUploadKnownLength_ManagedBytesPerDataFrame_StaysWithinBudget()
         {
-            return MeasureHttp2Upload("http2_streamed_upload_content_length", knownLength: true, budget: NoPerUnitAllocation);
+            return MeasureHttp2Upload("http2_streamed_upload_content_length", knownLength: true, budget: Http2UploadBudget);
         }
 
         [UnityTest]
         public IEnumerator Http2StreamedUploadUnknownLength_ManagedBytesPerDataFrame_StaysWithinBudget()
         {
-            return MeasureHttp2Upload("http2_streamed_upload_unknown_length", knownLength: false, budget: NoPerUnitAllocation);
+            return MeasureHttp2Upload("http2_streamed_upload_unknown_length", knownLength: false, budget: Http2UploadBudget);
         }
 
         /// <summary>

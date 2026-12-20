@@ -69,7 +69,11 @@ namespace TurboHTTP.Tests.Performance
                 65535,
                 _connection);
 
-            _session = _request.Content.OpenReadSessionAsync(CancellationToken.None).GetAwaiter().GetResult();
+            ValueTask<RequestBodyReadSession> open = _request.Content.OpenReadSessionAsync(CancellationToken.None);
+            if (!open.IsCompletedSuccessfully)
+                throw new InvalidOperationException("The request body read session did not open synchronously.");
+
+            _session = open.Result;
         }
 
         /// <summary>Non-empty DATA frames written (the unit the gates divide by).</summary>
