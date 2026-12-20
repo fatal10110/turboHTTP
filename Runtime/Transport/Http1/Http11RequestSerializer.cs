@@ -832,23 +832,16 @@ namespace TurboHTTP.Transport.Http1
         /// </summary>
         private static string RemoveExpectContinueMember(string value)
         {
-            var span = value.AsSpan();
             string result = string.Empty;
-            while (true)
+            var members = new HttpFieldListTokenizer(value.AsSpan());
+            while (members.MoveNext())
             {
-                int comma = span.IndexOf(',');
-                var member = HttpFieldSyntax.TrimOws(comma >= 0 ? span.Slice(0, comma) : span);
-                if (member.Length > 0 &&
-                    !member.Equals("100-continue".AsSpan(), StringComparison.OrdinalIgnoreCase))
-                {
+                var member = members.Current;
+                if (!member.Equals("100-continue".AsSpan(), StringComparison.OrdinalIgnoreCase))
                     result = result.Length == 0 ? member.ToString() : result + ", " + member.ToString();
-                }
-
-                if (comma < 0)
-                    return result;
-
-                span = span.Slice(comma + 1);
             }
+
+            return result;
         }
 
         private static bool IsProxyAbsoluteForm(UHttpRequest request)

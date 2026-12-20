@@ -27,8 +27,10 @@ namespace TurboHTTP.Transport.Proxy
     internal sealed class ProxyConnector
     {
         /// <summary>
-        /// Largest 407 body drained so the forward-proxy retry can reuse the connection (#236);
-        /// a larger, chunked or close-delimited body closes the connection instead.
+        /// Largest 407 body drained so the retry can reuse the connection: the one proxy challenge
+        /// drain cap, for the forward-proxy 407 (#236) and the CONNECT 407 of both stacks
+        /// (<see cref="ConnectReplyReader.MaxDrainBytes"/>, #622). A larger, chunked or
+        /// close-delimited body is not drained; the retry goes on a new connection instead.
         /// </summary>
         internal const int MaxProxyChallengeDrainBytes = 64 * 1024;
 
@@ -776,10 +778,19 @@ namespace TurboHTTP.Transport.Proxy
             if (proxy?.Credentials == null)
                 return null;
 
-            var user = proxy.Credentials.UserName ?? string.Empty;
-            var pass = proxy.Credentials.Password ?? string.Empty;
-            var token = Convert.ToBase64String(Encoding.UTF8.GetBytes(user + ":" + pass));
-            return "Basic " + token;
+            return BuildBasicProxyAuthorization(proxy.Credentials.UserName, proxy.Credentials.Password);
+        }
+
+        /// <summary>
+        /// The one Basic <c>Proxy-Authorization</c> value of the HTTP transport and the WebSocket proxy
+        /// tunnel (RFC 7617 section 2, RFC 9110 section 11.7.2, #622): <c>"Basic "</c> and the base64 of
+        /// the UTF-8 user-id, a colon and the password (null is empty). The value goes on the proxy hop
+        /// only, never inside a tunnel or to an origin, and is never logged.
+        /// </summary>
+        internal static string BuildBasicProxyAuthorization(string userName, string password)
+        {
+            var userPass = (userName ?? string.Empty) + ":" + (password ?? string.Empty);
+            return "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes(userPass));
         }
 
         private static IReadOnlyDictionary<string, object> CloneMetadataWith(

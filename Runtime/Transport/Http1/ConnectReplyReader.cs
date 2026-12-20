@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Threading;
@@ -36,13 +35,16 @@ namespace TurboHTTP.Transport.Http1
         public bool IsTunnelEstablished => StatusCode >= 200 && StatusCode <= 299;
 
         /// <summary>
-        /// Every Transfer-Encoding field line joined into one list (RFC 9110 section 5.3), or null
-        /// when the field is absent or blank.
+        /// True when any Transfer-Encoding field line carries a coding (RFC 9110 section 5.3: the
+        /// lines form one list; a blank field is no coding).
         /// </summary>
-        internal string TransferEncoding => ConnectReplyReader.JoinValues(Headers.GetValues("Transfer-Encoding"));
+        internal bool HasTransferCoding => HttpFieldList.HasMembers(Headers.GetValues("Transfer-Encoding"));
 
-        /// <summary>True when the final transfer coding of a non-2xx reply is <c>chunked</c>.</summary>
-        public bool IsChunked => ConnectReplyReader.EndsWithChunked(TransferEncoding);
+        /// <summary>
+        /// True when the final transfer coding of the combined list is <c>chunked</c>, whatever
+        /// precedes it: the drain only needs the framing (RFC 9112 section 6.3 rule 4).
+        /// </summary>
+        public bool IsChunked => HttpFieldList.LastMemberIs(Headers.GetValues("Transfer-Encoding"), "chunked");
 
         /// <summary>True when the reply carries a Content-Length field.</summary>
         public bool HasContentLength => Headers.Contains("Content-Length");
@@ -51,19 +53,21 @@ namespace TurboHTTP.Transport.Http1
         /// True when any Connection field line carries the <c>close</c> option (RFC 9112 section 9.6):
         /// every value is evaluated, not only the first (#624).
         /// </summary>
-        public bool HasConnectionClose => ConnectReplyReader.ContainsToken(Headers.GetValues("Connection"), "close");
+        public bool HasConnectionClose => HttpFieldList.ContainsToken(Headers.GetValues("Connection"), "close");
 
         /// <summary>True when the status line names HTTP/1.0.</summary>
         public bool IsHttp10 { get; }
 
         /// <summary>
-        /// Reads the body length from every Content-Length value (RFC 9110 section 8.6, RFC 9112
-        /// section 6.3 rule 5): false when the field is absent, a value is not a decimal length, or
-        /// the values disagree (#624). Repeated identical values, on one line or several, are one length.
+        /// Reads the body length from every Content-Length value with the HTTP/1.1 parser's rule
+        /// (<see cref="HttpFieldList.ParseContentLength"/>, RFC 9110 section 8.6, RFC 9112 section 6.3
+        /// rule 5): false when the field is absent, a value is not a decimal length, or the values
+        /// disagree (#624). Repeated identical values, on one line or several, are one length.
         /// </summary>
         internal bool TryGetContentLength(out long length)
         {
-            return ConnectReplyReader.TryParseContentLength(Headers.GetValues("Content-Length"), out length);
+            return HttpFieldList.ParseContentLength(Headers.GetValues("Content-Length"), out length) ==
+                ContentLengthParseResult.Valid;
         }
 
         /// <summary>
@@ -71,15 +75,18 @@ namespace TurboHTTP.Transport.Http1
         /// and the WebSocket proxy tunnel (#229): another CONNECT may follow on the same connection
         /// only when the body has a known length and the proxy keeps the connection open, that is
         /// one valid Content-Length (conflicting values fail, #624) without Transfer-Encoding (RFC 9112
-        /// section 6.3 rules 3 and 8: TE with CL is an error, no framing runs to close), no
-        /// <c>close</c> option in any Connection value (RFC 9112 section 9.6), and for HTTP/1.0 an
-        /// explicit <c>keep-alive</c> (RFC 9112 section 9.3).
+        /// section 6.3 rules 3 and 8: TE with CL is an error, no framing runs to close) and no larger
+        /// than the drain cap (<see cref="ConnectReplyReader.MaxDrainBytes"/>: a larger body is not
+        /// read, the next CONNECT goes on a new connection, #622), no <c>close</c> option in any
+        /// Connection value (RFC 9112 section 9.6), and for HTTP/1.0 an explicit <c>keep-alive</c>
+        /// (RFC 9112 section 9.3).
         /// </summary>
         public bool CanRetryOnSameConnection =>
             !HasConnectionClose &&
             !Headers.Contains("Transfer-Encoding") &&
-            TryGetContentLength(out _) &&
-            (!IsHttp10 || ConnectReplyReader.ContainsToken(Headers.GetValues("Connection"), "keep-alive"));
+            TryGetContentLength(out var length) &&
+            length <= ConnectReplyReader.MaxDrainBytes &&
+            (!IsHttp10 || HttpFieldList.ContainsToken(Headers.GetValues("Connection"), "keep-alive"));
     }
 
     /// <summary>
@@ -96,8 +103,13 @@ namespace TurboHTTP.Transport.Http1
         /// <summary>Largest header block accepted, status line and line terminators included.</summary>
         internal const int MaxHeaderBytes = 16 * 1024;
 
-        /// <summary>Largest non-2xx body drained so the connection can carry another CONNECT.</summary>
-        internal const int MaxDrainBytes = 1024 * 1024;
+        /// <summary>
+        /// Largest non-2xx body drained so the connection can carry another CONNECT: the one proxy
+        /// challenge drain cap, shared with the forward-proxy 407
+        /// (<see cref="Proxy.ProxyConnector.MaxProxyChallengeDrainBytes"/>, #622). A larger body is
+        /// not drained; the retry uses a new connection.
+        /// </summary>
+        internal const int MaxDrainBytes = Proxy.ProxyConnector.MaxProxyChallengeDrainBytes;
 
         /// <summary>
         /// Reads the status line and header block of the final CONNECT reply, skipping interim 1xx
@@ -289,12 +301,11 @@ namespace TurboHTTP.Transport.Http1
         {
 
             const string drainLimitMessage = "Proxy CONNECT response body is too large to drain.";
-            var transferEncoding = reply.TransferEncoding;
-            if (transferEncoding != null)
+            if (reply.HasTransferCoding)
             {
                 // RFC 9112 section 6.3: Transfer-Encoding overrides Content-Length; a final coding
                 // other than chunked means the body runs to connection close.
-                if (!EndsWithChunked(transferEncoding))
+                if (!reply.IsChunked)
                 {
                     throw Fail(
                         Http11FailureKind.UnsupportedFraming,
@@ -366,90 +377,6 @@ namespace TurboHTTP.Transport.Http1
                 if (delimiter == null || delimiter.Length != 0)
                     throw Fail(ChunkedFramingMessage);
             }
-        }
-
-        internal static bool TryParseContentLength(IReadOnlyList<string> values, out long length)
-        {
-            length = -1;
-            if (values == null || values.Count == 0)
-                return false;
-
-            for (var i = 0; i < values.Count; i++)
-            {
-                var parts = values[i].Split(',');
-                for (var j = 0; j < parts.Length; j++)
-                {
-                    if (!TryParseDecimalLength(HttpFieldSyntax.TrimOws(parts[j].AsSpan()), out var parsed))
-                        return false;
-                    if (length >= 0 && parsed != length)
-                        return false;
-                    length = parsed;
-                }
-            }
-
-            return length >= 0;
-        }
-
-        private static bool TryParseDecimalLength(ReadOnlySpan<char> value, out long length)
-        {
-            length = 0;
-            if (value.Length == 0 || value.Length > 18)
-                return false;
-
-            for (var i = 0; i < value.Length; i++)
-            {
-                var c = value[i];
-                if (c < '0' || c > '9')
-                    return false;
-                length = (length * 10) + (c - '0');
-            }
-
-            return true;
-        }
-
-        internal static string JoinValues(IReadOnlyList<string> values)
-        {
-            if (values == null || values.Count == 0)
-                return null;
-
-            var joined = values.Count == 1 ? values[0] : string.Join(", ", values);
-            return string.IsNullOrWhiteSpace(joined) ? null : joined;
-        }
-
-        internal static bool EndsWithChunked(string transferEncoding)
-        {
-            if (string.IsNullOrWhiteSpace(transferEncoding))
-                return false;
-
-            var lastComma = transferEncoding.LastIndexOf(',');
-            var last = lastComma >= 0 ? transferEncoding.Substring(lastComma + 1) : transferEncoding;
-            return string.Equals(last.Trim(), "chunked", StringComparison.OrdinalIgnoreCase);
-        }
-
-        internal static bool ContainsToken(IReadOnlyList<string> values, string token)
-        {
-            for (var i = 0; i < values.Count; i++)
-            {
-                if (ContainsToken(values[i], token))
-                    return true;
-            }
-
-            return false;
-        }
-
-        internal static bool ContainsToken(string value, string token)
-        {
-            if (string.IsNullOrWhiteSpace(value))
-                return false;
-
-            var parts = value.Split(',');
-            for (var i = 0; i < parts.Length; i++)
-            {
-                if (HttpFieldSyntax.TrimOws(parts[i].AsSpan()).Equals(token.AsSpan(), StringComparison.OrdinalIgnoreCase))
-                    return true;
-            }
-
-            return false;
         }
 
         // Every reply fault maps through the shared HTTP/1.1 mapping (#669): a NetworkError whose

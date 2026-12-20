@@ -313,31 +313,10 @@ namespace TurboHTTP.WebSocket
                 prefetchedBytes: raw.Trailing);
         }
 
+        // RFC 9110 sections 5.6.1 and 7.8: every field line, OWS-only trimming, case-insensitive (#654).
         private static bool HeaderContainsToken(HttpHeaders headers, string name, string token)
         {
-            var values = headers.GetValues(name);
-            for (int i = 0; i < values.Count; i++)
-            {
-                if (ContainsToken(values[i], token))
-                    return true;
-            }
-
-            return false;
-        }
-
-        private static bool ContainsToken(string value, string expectedToken)
-        {
-            if (string.IsNullOrWhiteSpace(value))
-                return false;
-
-            var parts = value.Split(',');
-            for (int i = 0; i < parts.Length; i++)
-            {
-                if (string.Equals(parts[i].Trim(), expectedToken, StringComparison.OrdinalIgnoreCase))
-                    return true;
-            }
-
-            return false;
+            return HttpFieldList.ContainsToken(headers.GetValues(name), token);
         }
 
         private static bool TryValidateSubProtocol(
@@ -384,20 +363,9 @@ namespace TurboHTTP.WebSocket
                 return Array.Empty<string>();
 
             var result = new List<string>(values.Count);
-
-            for (int i = 0; i < values.Count; i++)
-            {
-                if (string.IsNullOrWhiteSpace(values[i]))
-                    continue;
-
-                var split = values[i].Split(',');
-                for (int j = 0; j < split.Length; j++)
-                {
-                    var token = split[j].Trim();
-                    if (token.Length > 0)
-                        result.Add(token);
-                }
-            }
+            var members = new HttpFieldListTokenizer(values);
+            while (members.MoveNext())
+                result.Add(members.Current.ToString());
 
             return result;
         }
@@ -505,83 +473,28 @@ namespace TurboHTTP.WebSocket
                 return ErrorBodyFraming.CloseDelimited;
 
             var transferEncoding = headers.GetValues("Transfer-Encoding");
-            if (transferEncoding != null && transferEncoding.Count > 0)
+            if (transferEncoding.Count > 0)
             {
                 // Transfer-Encoding overrides Content-Length; without chunked as the final coding the body
-                // is close-delimited (RFC 9112 section 6.3, items 3 and 4).
-                return IsChunkedFinalCoding(transferEncoding)
+                // is close-delimited (RFC 9112 section 6.3, items 3 and 4). The CONNECT reply reader's
+                // rule: the last member of every field line (#654).
+                return HttpFieldList.LastMemberIs(transferEncoding, "chunked")
                     ? ErrorBodyFraming.Chunked
                     : ErrorBodyFraming.CloseDelimited;
             }
 
-            var lengthValues = headers.GetValues("Content-Length");
-            if (lengthValues != null && lengthValues.Count > 0)
+            // The HTTP/1.1 parser's Content-Length rule (#1376). An invalid or conflicting value is
+            // unrecoverable framing (RFC 9112 section 6.3, item 5): skip the body rather than guess its end.
+            switch (HttpFieldList.ParseContentLength(headers.GetValues("Content-Length"), out contentLength))
             {
-                // An invalid Content-Length is unrecoverable framing (RFC 9112 section 6.3, item 5): skip
-                // the body rather than guess its end.
-                if (!TryParseContentLength(lengthValues, out contentLength))
+                case ContentLengthParseResult.Absent:
+                    return ErrorBodyFraming.CloseDelimited;
+                case ContentLengthParseResult.Valid:
+                    return contentLength == 0 ? ErrorBodyFraming.None : ErrorBodyFraming.ContentLength;
+                default:
+                    contentLength = 0;
                     return ErrorBodyFraming.None;
-
-                return contentLength == 0 ? ErrorBodyFraming.None : ErrorBodyFraming.ContentLength;
             }
-
-            return ErrorBodyFraming.CloseDelimited;
-        }
-
-        private static bool IsChunkedFinalCoding(IReadOnlyList<string> values)
-        {
-            string last = null;
-            for (int i = 0; i < values.Count; i++)
-            {
-                var value = values[i];
-                if (string.IsNullOrEmpty(value))
-                    continue;
-
-                var parts = value.Split(',');
-                for (int j = 0; j < parts.Length; j++)
-                {
-                    var token = parts[j].Trim();
-                    int parameters = token.IndexOf(';');
-                    if (parameters >= 0)
-                        token = token.Substring(0, parameters).Trim();
-
-                    if (token.Length > 0)
-                        last = token;
-                }
-            }
-
-            return last != null && string.Equals(last, "chunked", StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static bool TryParseContentLength(IReadOnlyList<string> values, out long length)
-        {
-            // A list of identical values is one length (RFC 9110 section 8.6); anything else is invalid.
-            length = -1;
-            for (int i = 0; i < values.Count; i++)
-            {
-                var parts = (values[i] ?? string.Empty).Split(',');
-                for (int j = 0; j < parts.Length; j++)
-                {
-                    var token = parts[j].Trim();
-                    if (token.Length == 0 || token.Length > 18)
-                        return false;
-
-                    long parsed = 0;
-                    for (int k = 0; k < token.Length; k++)
-                    {
-                        char c = token[k];
-                        if (c < '0' || c > '9')
-                            return false;
-                        parsed = parsed * 10 + (c - '0');
-                    }
-
-                    if (length >= 0 && parsed != length)
-                        return false;
-                    length = parsed;
-                }
-            }
-
-            return length >= 0;
         }
 
         private static async Task<bool> CopyBodyBytesAsync(
@@ -612,12 +525,17 @@ namespace TurboHTTP.WebSocket
         {
             // RFC 9112 section 7.1: chunk-size [ chunk-ext ] CRLF chunk-data CRLF ... last-chunk. Trailers are
             // not read: the connection is never reused after a failed upgrade.
-            var line = new byte[MaxChunkLineBytes];
+            // The chunk-size line rule and length cap of the HTTP/1.1 body readers (#1376, #661).
+            var line = new byte[HttpFieldSyntax.MaxChunkSizeLineLength + 1]; // + the CR before LF
             while (output.Length < maxBytes)
             {
                 int lineLength = await source.ReadLineAsync(line, ct).ConfigureAwait(false);
-                if (lineLength < 0 || !TryParseChunkSize(line, lineLength, out long chunkSize) || chunkSize == 0)
+                if (lineLength < 0 ||
+                    !HttpFieldSyntax.TryParseChunkSizeLine(new ReadOnlySpan<byte>(line, 0, lineLength), out long chunkSize) ||
+                    chunkSize == 0)
+                {
                     return;
+                }
 
                 long take = Math.Min(chunkSize, maxBytes - output.Length);
                 if (!await CopyBodyBytesAsync(source, output, take, ct).ConfigureAwait(false) || take < chunkSize)
@@ -627,36 +545,6 @@ namespace TurboHTTP.WebSocket
                     return;
             }
         }
-
-        private static bool TryParseChunkSize(byte[] line, int length, out long size)
-        {
-            size = 0;
-            int digits = 0;
-            for (int i = 0; i < length; i++)
-            {
-                byte b = line[i];
-                int value;
-                if (b >= '0' && b <= '9')
-                    value = b - '0';
-                else if (b >= 'a' && b <= 'f')
-                    value = b - 'a' + 10;
-                else if (b >= 'A' && b <= 'F')
-                    value = b - 'A' + 10;
-                else if (b == ';' || b == ' ' || b == '\t')
-                    break;
-                else
-                    return false;
-
-                if (++digits > 15)
-                    return false;
-
-                size = (size << 4) | (long)value;
-            }
-
-            return digits > 0;
-        }
-
-        private const int MaxChunkLineBytes = 1024;
 
         private enum ErrorBodyFraming
         {
@@ -733,8 +621,8 @@ namespace TurboHTTP.WebSocket
             }
 
             /// <summary>
-            /// Reads one LF-terminated line (a trailing CR is dropped) into <paramref name="line"/>; returns its
-            /// length, or -1 at EOF or when the line does not fit.
+            /// Reads one CRLF-terminated line into <paramref name="line"/>; returns its length without the CRLF,
+            /// or -1 at EOF, on a bare LF, or when the line (CR included) does not fit.
             /// </summary>
             public async ValueTask<int> ReadLineAsync(byte[] line, CancellationToken ct)
             {
@@ -748,9 +636,11 @@ namespace TurboHTTP.WebSocket
                     byte b = segment.Array[segment.Offset];
                     if (b == (byte)'\n')
                     {
-                        if (length > 0 && line[length - 1] == (byte)'\r')
-                            length--;
-                        return length;
+                        // RFC 9112 section 7.1: chunk lines end in CRLF; a bare LF fails as in the
+                        // HTTP/1.1 body readers (#661).
+                        if (length == 0 || line[length - 1] != (byte)'\r')
+                            return -1;
+                        return length - 1;
                     }
 
                     if (length == line.Length)
