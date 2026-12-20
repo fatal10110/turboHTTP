@@ -473,7 +473,7 @@ namespace TurboHTTP.WebSocket
                 }
                 _connectedAtUtc = DateTimeOffset.UtcNow;
                 _frameReader = new WebSocketFrameReader(
-                    options.MaxFrameSize,
+                    options.EffectiveMaxFrameSize,
                     _allowedRsvMask,
                     maxMessageSize: options.MaxMessageSize);
 
