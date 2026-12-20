@@ -680,8 +680,14 @@ namespace TurboHTTP.Transport.Http2
                 AbortRequestBody();
 
                 // Signalled before the body source is aborted; the reference held here keeps the stream
-                // out of the pool while both run.
-                TrySetException(new HandlerCallbackException(ex), generation);
+                // out of the pool while both run. A HandlerCallbackException comes from a safety-wrapped
+                // handler whose own OnResponseError threw while reporting this fault: the handler had its
+                // terminal callback, so the fault keeps its type up to RawSocketTransport.DispatchAsync,
+                // which surfaces it without calling the handler again (#1465, #668). Any other fault was
+                // not reported to the handler: the dispatch unwraps it for its caller to report once.
+                TrySetException(
+                    ex is HandlerCallbackException ? ex : new ResponseStartFaultException(ex),
+                    generation);
                 try
                 {
                     bodySource?.Abort();
@@ -870,6 +876,21 @@ namespace TurboHTTP.Transport.Http2
         {
             if (Volatile.Read(ref _disposed) != 0)
                 throw new ObjectDisposedException(nameof(Http2Stream));
+        }
+
+        /// <summary>
+        /// A fault of the handler's <see cref="IHttpHandler.OnResponseStartAsync"/> that the handler was not
+        /// told about. <see cref="Http2Connection"/> unwraps it, so the dispatch surfaces the handler's own
+        /// exception and its caller reports it once; unlike <see cref="HandlerCallbackException"/> (the
+        /// handler's own <see cref="IHttpHandler.OnResponseError"/> threw), it never reaches
+        /// <see cref="RawSocketTransport"/> (#1465).
+        /// </summary>
+        internal sealed class ResponseStartFaultException : Exception
+        {
+            public ResponseStartFaultException(Exception innerException)
+                : base(innerException?.Message ?? "Handler response start failed.", innerException)
+            {
+            }
         }
     }
 }
