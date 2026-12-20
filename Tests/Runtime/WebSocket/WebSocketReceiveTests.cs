@@ -300,8 +300,11 @@ namespace TurboHTTP.Tests.WebSocket
         }
 
         [Test]
-        public void KeepAlivePong_BeforeMetricsHandlerReturns_RecordsRttForEchoedCounterOnly()
+        public void KeepAlivePong_RecordsRttForEchoedCounterOnly()
         {
+            // #1522: synchronized on frame order, not on MetricsUpdated. The previous version waited for the pong's
+            // metrics raise, which the 1-tick MetricsUpdateInterval skipped whenever the clock (millisecond-rounded on
+            // the Mono/IL2CPP class library) showed no time since the previous raise.
             AssertAsync.Run(async () =>
             {
                 using var peer = new InMemoryWebSocketPeer { AnswerPings = false };
@@ -309,63 +312,37 @@ namespace TurboHTTP.Tests.WebSocket
                 options.PingInterval = TimeSpan.FromMilliseconds(50);
                 options.PongTimeout = TimeSpan.FromSeconds(30);
                 options.EnableHealthMonitoring = true;
-                options.MetricsUpdateMessageInterval = 0;
-                options.MetricsUpdateInterval = TimeSpan.FromTicks(1);
 
                 var connection = new WebSocketConnection();
-                using var release = new ManualResetEventSlim(false);
-                var keepAliveHandlerEntered =
-                    new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                var healthAfterPong = new WebSocketHealthSnapshot?[3];
-                int blocked = 0;
                 try
                 {
-                    connection.MetricsUpdated += (sender, metrics) =>
-                    {
-                        long pongs = metrics.PongsReceived;
-                        if (pongs >= 1 && pongs <= 2)
-                        {
-                            // Raised by the receive loop after the pong was handled.
-                            lock (healthAfterPong)
-                                healthAfterPong[pongs] = sender.Health;
-                            return;
-                        }
-
-                        if (pongs == 0 && metrics.PingsSent == 1 && Interlocked.Exchange(ref blocked, 1) == 0)
-                        {
-                            // The keep-alive loop raises this right after the first Ping; it stays here until the
-                            // pongs below were handled, so nothing after the raise has run yet.
-                            keepAliveHandlerEntered.TrySetResult(true);
-                            release.Wait(HandlerBound);
-                        }
-                    };
-
                     await connection.ConnectAsync(TestUri, peer, options, CancellationToken.None).ConfigureAwait(false);
 
-                    var ping = await peer.ReadFrameAsync(Guard).ConfigureAwait(false);
-                    Assert.AreEqual(WebSocketOpcode.Ping, ping.Opcode);
-                    Assert.AreEqual(8, ping.Payload.Length);
-                    await WithGuard(keepAliveHandlerEntered.Task, "The keep-alive metrics raise never ran.")
-                        .ConfigureAwait(false);
+                    var ping = await ReadKeepAlivePingAsync(peer).ConfigureAwait(false);
 
-                    // A Pong that does not echo the Ping's counter is no RTT measurement.
+                    // A Pong that does not echo the Ping's counter is no RTT measurement. The receive loop handles
+                    // frames in order, so once the probe Ping is answered the foreign Pong was fully handled.
                     var foreign = (byte[])ping.Payload.Clone();
                     foreign[0] ^= 0xFF;
                     await peer.SendFrameAsync(WebSocketOpcode.Pong, foreign, fin: true).ConfigureAwait(false);
-                    var afterForeign = await WaitForHealthAsync(healthAfterPong, 1).ConfigureAwait(false);
-                    Assert.AreEqual(TimeSpan.Zero, afterForeign.CurrentRtt, "A foreign Pong produced an RTT sample.");
+                    var keepAlivePing = await ProbeAsync(peer, "probe-1").ConfigureAwait(false);
+                    Assert.AreEqual(1, connection.Metrics.PongsReceived);
+                    Assert.AreEqual(TimeSpan.Zero, connection.Health.CurrentRtt, "A foreign Pong produced an RTT sample.");
 
-                    // The echo arrives while the keep-alive loop is still inside the handler.
-                    await peer.SendFrameAsync(WebSocketOpcode.Pong, ping.Payload, fin: true).ConfigureAwait(false);
-                    var afterEcho = await WaitForHealthAsync(healthAfterPong, 2).ConfigureAwait(false);
+                    // Any Pong releases the keep-alive wait, so the loop sends its next Ping; it then waits for a Pong
+                    // before it publishes another, so the echo below answers the last Ping.
+                    var lastPing = keepAlivePing ?? await ReadKeepAlivePingAsync(peer).ConfigureAwait(false);
+                    await peer.SendFrameAsync(WebSocketOpcode.Pong, lastPing.Payload, fin: true).ConfigureAwait(false);
+                    await ProbeAsync(peer, "probe-2").ConfigureAwait(false);
+
+                    Assert.AreEqual(2, connection.Metrics.PongsReceived);
                     Assert.Greater(
-                        afterEcho.CurrentRtt,
+                        connection.Health.CurrentRtt,
                         TimeSpan.Zero,
-                        "The echoed Pong arrived before the keep-alive loop finished and got no RTT sample.");
+                        "The Pong echoing the last Ping's counter got no RTT sample.");
                 }
                 finally
                 {
-                    release.Set();
                     await connection.DisposeAsync().ConfigureAwait(false);
                 }
             });
@@ -382,22 +359,38 @@ namespace TurboHTTP.Tests.WebSocket
             };
         }
 
-        private static async Task<WebSocketHealthSnapshot> WaitForHealthAsync(WebSocketHealthSnapshot?[] slots, int index)
+        private static async Task<InMemoryWebSocketPeer.ReceivedFrame> ReadKeepAlivePingAsync(InMemoryWebSocketPeer peer)
         {
-            var deadline = System.Diagnostics.Stopwatch.StartNew();
+            var frame = await peer.ReadFrameAsync(Guard).ConfigureAwait(false);
+            Assert.AreEqual(WebSocketOpcode.Ping, frame.Opcode);
+            Assert.AreEqual(8, frame.Payload.Length);
+            return frame;
+        }
+
+        /// <summary>
+        /// Sends a Ping with <paramref name="probe"/> as payload and reads until its Pong: every frame the peer sent
+        /// before it was handled. Returns the keep-alive Ping read on the way, if any.
+        /// </summary>
+        private static async Task<InMemoryWebSocketPeer.ReceivedFrame?> ProbeAsync(InMemoryWebSocketPeer peer, string probe)
+        {
+            byte[] payload = System.Text.Encoding.ASCII.GetBytes(probe);
+            await peer.SendFrameAsync(WebSocketOpcode.Ping, payload, fin: true).ConfigureAwait(false);
+
+            InMemoryWebSocketPeer.ReceivedFrame? keepAlivePing = null;
             while (true)
             {
-                lock (slots)
+                var frame = await peer.ReadFrameAsync(Guard).ConfigureAwait(false);
+                if (frame.Opcode == WebSocketOpcode.Ping)
                 {
-                    if (slots[index].HasValue)
-                        return slots[index].Value;
+                    Assert.IsFalse(keepAlivePing.HasValue, "A second keep-alive Ping without a Pong in between.");
+                    Assert.AreEqual(8, frame.Payload.Length);
+                    keepAlivePing = frame;
+                    continue;
                 }
 
-                if (deadline.Elapsed > Guard)
-                    Assert.Fail("Pong " + index + " was never handled.");
-
-                // Polling a predicate under a deadline, not a sleep used as synchronization.
-                await Task.Delay(5).ConfigureAwait(false);
+                Assert.AreEqual(WebSocketOpcode.Pong, frame.Opcode);
+                CollectionAssert.AreEqual(payload, frame.Payload);
+                return keepAlivePing;
             }
         }
 

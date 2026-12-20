@@ -21,7 +21,6 @@ namespace TurboHTTP.WebSocket
             string requestTarget,
             string hostHeader,
             IReadOnlyList<string> requestedSubProtocols,
-            IReadOnlyList<string> requestedExtensions,
             byte[] requestBytes)
         {
             Uri = uri;
@@ -29,7 +28,6 @@ namespace TurboHTTP.WebSocket
             RequestTarget = requestTarget;
             HostHeader = hostHeader;
             RequestedSubProtocols = requestedSubProtocols;
-            RequestedExtensions = requestedExtensions;
             RequestBytes = requestBytes;
         }
 
@@ -37,13 +35,13 @@ namespace TurboHTTP.WebSocket
 
         public string ClientKey { get; }
 
+        /// <summary>Test helper: the request-target written on the request line.</summary>
         public string RequestTarget { get; }
 
+        /// <summary>Test helper: the Host header value written.</summary>
         public string HostHeader { get; }
 
         public IReadOnlyList<string> RequestedSubProtocols { get; }
-
-        public IReadOnlyList<string> RequestedExtensions { get; }
 
         public byte[] RequestBytes { get; }
     }
@@ -167,7 +165,6 @@ namespace TurboHTTP.WebSocket
                 requestTarget,
                 hostHeader,
                 requestedSubProtocols,
-                requestedExtensions,
                 requestBytes);
         }
 
@@ -242,7 +239,7 @@ namespace TurboHTTP.WebSocket
                     continue;
 
                 var value = rawValue.Trim();
-                if (!IsHeaderToken(value))
+                if (!WebSocketExtensionOffer.IsValidToken(value))
                 {
                     throw new ArgumentException(
                         "Invalid sub-protocol token: " + value,
@@ -297,43 +294,6 @@ namespace TurboHTTP.WebSocket
                     "Header value for '" + name + "' must contain ASCII characters only.",
                     nameof(value));
             }
-        }
-
-        private static bool IsHeaderToken(string token)
-        {
-            if (string.IsNullOrEmpty(token))
-                return false;
-
-            for (int i = 0; i < token.Length; i++)
-            {
-                char c = token[i];
-                if (c <= 32 || c >= 127)
-                    return false;
-
-                switch (c)
-                {
-                    case '(':
-                    case ')':
-                    case '<':
-                    case '>':
-                    case '@':
-                    case ',':
-                    case ';':
-                    case ':':
-                    case '\\':
-                    case '"':
-                    case '/':
-                    case '[':
-                    case ']':
-                    case '?':
-                    case '=':
-                    case '{':
-                    case '}':
-                        return false;
-                }
-            }
-
-            return true;
         }
 
         private static bool IsAscii(string value)

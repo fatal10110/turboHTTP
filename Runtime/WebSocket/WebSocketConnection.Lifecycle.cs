@@ -143,6 +143,9 @@ namespace TurboHTTP.WebSocket
             if (Interlocked.CompareExchange(ref _finalized, 1, 0) != 0)
                 return;
 
+            // #1480: pending diagnostics are dropped and no raise starts from here on.
+            _diagnostics.Stop();
+
             // RFC 6455 section 7.1.5 (#1127): once a valid Close frame was received its status is the connection
             // close code, whatever ends the connection afterwards (a failed or timed-out reply, a reset before the
             // server's FIN, an abort). The peer closed cleanly, so none of those is a connection failure: no
@@ -326,6 +329,10 @@ namespace TurboHTTP.WebSocket
                 TaskScheduler.Default);
         }
 
+        /// <summary>
+        /// Takes a metrics snapshot when an interval is reached and posts it to the diagnostics dispatcher, which
+        /// raises <see cref="MetricsUpdated"/> on its worker (#1480): no handler runs on the calling loop.
+        /// </summary>
         private void TryPublishMetricsUpdate()
         {
             var metrics = _metrics;
@@ -333,20 +340,37 @@ namespace TurboHTTP.WebSocket
             if (metrics == null || options == null)
                 return;
 
-            if (!metrics.ShouldPublishSnapshot(
-                options.MetricsUpdateMessageInterval,
-                options.MetricsUpdateInterval))
+            // Under the dispatcher lock (never held by a handler), so snapshots are taken, recorded by the health
+            // monitor and posted in one order. Lock order: dispatcher, then the collector's or the monitor's own
+            // lock; neither calls out while holding its lock (the monitor raises OnQualityChanged after its lock,
+            // which re-enters this lock to post the quality before the snapshot).
+            lock (_diagnostics.SyncRoot)
             {
-                return;
+                if (!metrics.ShouldPublishSnapshot(
+                    options.MetricsUpdateMessageInterval,
+                    options.MetricsUpdateInterval))
+                {
+                    return;
+                }
+
+                var snapshot = metrics.GetSnapshot();
+                Volatile.Read(ref _healthMonitor)?.RecordMetricsSnapshot(snapshot);
+                _diagnostics.PostMetrics(snapshot);
             }
+        }
 
-            var snapshot = metrics.GetSnapshot();
-            Volatile.Read(ref _healthMonitor)?.RecordMetricsSnapshot(snapshot);
+        /// <summary>Health-monitor callback: posts the new quality; the dispatcher raises it (#1480).</summary>
+        private void HandleHealthQualityChanged(ConnectionQuality quality)
+        {
+            _diagnostics.PostQuality(quality);
+        }
 
+        private void RaiseMetricsUpdated(WebSocketMetrics snapshot)
+        {
             WebSocketCallbacks.Invoke(MetricsUpdated, this, snapshot, "[TurboHTTP] A WebSocket MetricsUpdated handler threw.");
         }
 
-        private void HandleHealthQualityChanged(ConnectionQuality quality)
+        private void RaiseConnectionQualityChanged(ConnectionQuality quality)
         {
             WebSocketCallbacks.Invoke(
                 ConnectionQualityChanged,
@@ -427,12 +451,7 @@ namespace TurboHTTP.WebSocket
                 return TimeSpan.MaxValue;
 
             long now = System.Diagnostics.Stopwatch.GetTimestamp();
-            long delta = now - fromTimestamp;
-            if (delta <= 0)
-                return TimeSpan.Zero;
-
-            double seconds = delta / StopwatchFrequency;
-            return TimeSpan.FromSeconds(seconds);
+            return WebSocketMetricsCollector.StopwatchDeltaToTimeSpan(now - fromTimestamp);
         }
 
         private static TimeSpan ElapsedBetweenStopwatch(long startTimestamp, long endTimestamp)
@@ -440,12 +459,7 @@ namespace TurboHTTP.WebSocket
             if (startTimestamp <= 0 || endTimestamp <= startTimestamp)
                 return TimeSpan.Zero;
 
-            long delta = endTimestamp - startTimestamp;
-            double seconds = delta / StopwatchFrequency;
-            if (seconds <= 0)
-                return TimeSpan.Zero;
-
-            return TimeSpan.FromSeconds(seconds);
+            return WebSocketMetricsCollector.StopwatchDeltaToTimeSpan(endTimestamp - startTimestamp);
         }
 
         private static async Task AwaitWithCancellation(Task task, CancellationToken ct)

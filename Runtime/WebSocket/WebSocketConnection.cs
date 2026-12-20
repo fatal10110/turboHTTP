@@ -26,7 +26,6 @@ namespace TurboHTTP.WebSocket
                 [WebSocketState.Closed] = Array.Empty<WebSocketState>()
             };
 
-        private static readonly double StopwatchFrequency = System.Diagnostics.Stopwatch.Frequency;
 
         // Frame-level lock: serialises every frame written through the shared, non-thread-safe frame writer.
         // Data messages take it per fragment so ping/pong frames can go between fragments (RFC 6455 5.4,
@@ -102,7 +101,6 @@ namespace TurboHTTP.WebSocket
         // arrives at once is matched (#1130). Written by the keep-alive loop, read by the receive loop; Volatile.
         private KeepAlivePing _lastPing;
         private long _pingCounter;
-        private long _lastPongCounter;
 
         // Receive-loop backpressure (#78): 1 while the read loop waits for space in _receiveQueue,
         // plus the Stopwatch timestamp of the last time such a wait ended. Interlocked/Volatile owned.
@@ -126,12 +124,37 @@ namespace TurboHTTP.WebSocket
         private WebSocketMetricsCollector _metrics;
         private WebSocketHealthMonitor _healthMonitor;
 
+        // #1480: raises MetricsUpdated and ConnectionQualityChanged off the receive loop, the keep-alive loop and
+        // senders. Created with the connection, stopped by FinalizeClose; owns its own lock and worker.
+        private readonly WebSocketDiagnosticsDispatcher _diagnostics;
+
+        /// <summary>Creates a connection in the <see cref="WebSocketState.None"/> state.</summary>
+        public WebSocketConnection()
+        {
+            _diagnostics = new WebSocketDiagnosticsDispatcher(RaiseMetricsUpdated, RaiseConnectionQualityChanged);
+        }
+
         public event Action<WebSocketConnection, WebSocketState> StateChanged;
 
         public event Action<WebSocketConnection, Exception> Error;
 
+        /// <summary>
+        /// Raised with a metrics snapshot once the configured message count or time interval is reached.
+        /// </summary>
+        /// <remarks>
+        /// Raised on a dispatcher worker, never on the receive loop, the keep-alive loop or the sending thread, so a
+        /// slow handler delays no frame read, Pong reply or send (#1480). One handler runs at a time; while it runs,
+        /// newer snapshots replace older pending ones (handlers see snapshots in the order they were taken, possibly
+        /// with some skipped). No raise starts after the connection closed.
+        /// </remarks>
         public event Action<WebSocketConnection, WebSocketMetrics> MetricsUpdated;
 
+        /// <summary>Raised when the health monitor's connection quality changes.</summary>
+        /// <remarks>
+        /// Raised on the same dispatcher worker as <see cref="MetricsUpdated"/>, one handler at a time; a change that
+        /// is superseded while a handler runs is coalesced into the newest quality. No raise starts after the
+        /// connection closed.
+        /// </remarks>
         public event Action<WebSocketConnection, ConnectionQuality> ConnectionQualityChanged;
 
         public WebSocketState State => (WebSocketState)Volatile.Read(ref _state);
@@ -180,6 +203,9 @@ namespace TurboHTTP.WebSocket
         /// when <see cref="ReceiveAsync"/> can already return it. Set before connecting; null otherwise.
         /// </summary>
         internal Func<Task> MessageEnqueuedTestHook { get; set; }
+
+        /// <summary>Tests only (#1480): the diagnostics dispatcher's current or last worker.</summary>
+        internal Task DiagnosticsWorkerTask => _diagnostics.WorkerTask;
 
         /// <summary>
         /// Reports that the application resumed from a suspension (iOS/Android backgrounding, #1132). A keep-alive
@@ -315,7 +341,8 @@ namespace TurboHTTP.WebSocket
 
             _transport = transport;
             _options = options;
-            _frameWriter = new WebSocketFrameWriter(options.FragmentationThreshold);
+            // FragmentationThreshold applies in WriteMessageFramesAsync; the writer's own threshold serves its test helpers.
+            _frameWriter = new WebSocketFrameWriter();
             _messageAssembler = new MessageAssembler(options.MaxMessageSize, options.MaxFragmentCount);
             _receiveQueue = WebSocketMessageQueue.Create(options);
             // #1135: Abort or Dispose during the connect cancels the transport connect and the handshake

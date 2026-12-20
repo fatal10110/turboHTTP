@@ -44,11 +44,21 @@ namespace TurboHTTP.WebSocket
         event Action<WebSocketCloseCode, string> OnClosed;
 
         /// <summary> Event raised when connection metrics change. </summary>
-        /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
+        /// <remarks>
+        /// Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).
+        /// The socket clients raise it on a background diagnostics worker, never on the receive loop, so a slow
+        /// handler delays no frame read or Pong reply (#1480); one handler runs at a time, snapshots arrive in the
+        /// order they were taken (newer ones replace those still pending while a handler runs), and none is
+        /// raised after the connection closed.
+        /// </remarks>
         event Action<WebSocketMetrics> OnMetricsUpdated;
 
         /// <summary> Event raised when the physical connection quality changes (e.g. Good to Poor). </summary>
-        /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
+        /// <remarks>
+        /// Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).
+        /// Raised on the same diagnostics worker as <see cref="OnMetricsUpdated"/> (#1480); a change superseded
+        /// while a handler runs is coalesced into the newest quality.
+        /// </remarks>
         event Action<ConnectionQuality> OnConnectionQualityChanged;
 
         /// <summary> Gets the current state of the WebSocket connection. </summary>

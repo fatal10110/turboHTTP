@@ -59,6 +59,8 @@ namespace TurboHTTP.WebSocket
             message = null;
             var frame = frameLease.Frame;
 
+            // The connection handles control frames before the assembler (RFC 6455 section 5.5); this branch
+            // serves callers that do not, the test server and the fuzz harness (#1134).
             if (frame.IsControlFrame)
             {
                 message = CreateMessageFromLease(frameLease, frame.Opcode);
