@@ -855,7 +855,8 @@ namespace TurboHTTP.Tests.Middleware
                 using var _ = await pipeline.ExecuteAsync(request, new RequestContext(request));
 
                 Assert.AreEqual(2, callCount);
-                Assert.AreEqual(1, redirectBody.DrainAsyncCount);
+                Assert.AreEqual(1, redirectBody.DiscardReadCount);
+                Assert.AreEqual(0, redirectBody.DrainAsyncCount);
                 Assert.AreEqual(0, redirectBody.AbortCount);
                 Assert.AreEqual(1, redirectBody.DisposeAsyncCount);
             });
@@ -869,7 +870,7 @@ namespace TurboHTTP.Tests.Middleware
                 int callCount = 0;
                 var redirectBody = new ProbeResponseBodySource
                 {
-                    ThrowOnDrain = true
+                    ThrowOnDiscard = true
                 };
 
                 var transport = new CallbackTransport((req, handler, ctx, ct) =>
@@ -896,7 +897,8 @@ namespace TurboHTTP.Tests.Middleware
                 using var _ = await pipeline.ExecuteAsync(request, new RequestContext(request));
 
                 Assert.AreEqual(2, callCount);
-                Assert.AreEqual(1, redirectBody.DrainAsyncCount);
+                Assert.AreEqual(1, redirectBody.DiscardReadCount);
+                Assert.AreEqual(0, redirectBody.DrainAsyncCount);
                 Assert.AreEqual(1, redirectBody.AbortCount);
                 Assert.AreEqual(1, redirectBody.DisposeAsyncCount);
             });
@@ -910,7 +912,7 @@ namespace TurboHTTP.Tests.Middleware
                 int callCount = 0;
                 var redirectBody = new ProbeResponseBodySource
                 {
-                    BlockOnDrainUntilCanceled = true
+                    BlockOnDiscardUntilCanceled = true
                 };
 
                 var transport = new CallbackTransport((req, handler, ctx, ct) =>
@@ -932,7 +934,8 @@ namespace TurboHTTP.Tests.Middleware
                     pipeline.ExecuteAsync(request, new RequestContext(request), cts.Token));
 
                 Assert.AreEqual(1, callCount);
-                Assert.AreEqual(1, redirectBody.DrainAsyncCount);
+                Assert.AreEqual(1, redirectBody.DiscardReadCount);
+                Assert.AreEqual(0, redirectBody.DrainAsyncCount);
                 Assert.AreEqual(1, redirectBody.AbortCount);
                 Assert.AreEqual(1, redirectBody.DisposeAsyncCount);
             });
@@ -1143,10 +1146,15 @@ namespace TurboHTTP.Tests.Middleware
             }
         }
 
+        // The redirect interceptor discards a hop body through ReadAsync within a byte budget
+        // (#1494), so the probe's discard behaviour sits on ReadAsync; DrainAsync is the transport's
+        // unbounded drain, which the interceptor must not call.
         private sealed class ProbeResponseBodySource : IResponseBodySource
         {
-            public bool ThrowOnDrain { get; set; }
-            public bool BlockOnDrainUntilCanceled { get; set; }
+            public bool ThrowOnDiscard { get; set; }
+            public bool BlockOnDiscardUntilCanceled { get; set; }
+
+            public int DiscardReadCount { get; private set; }
 
             public int DrainAsyncCount { get; private set; }
 
@@ -1170,21 +1178,28 @@ namespace TurboHTTP.Tests.Middleware
 
             public ValueTask<int> ReadAsync(Memory<byte> destination, CancellationToken ct)
             {
+                DiscardReadCount++;
+                ct.ThrowIfCancellationRequested();
+
+                if (BlockOnDiscardUntilCanceled)
+                    return BlockUntilCanceledAsync(ct);
+
+                if (ThrowOnDiscard)
+                    throw new IOException("read failed");
+
                 return new ValueTask<int>(0);
             }
 
             public ValueTask DrainAsync(CancellationToken ct)
             {
                 DrainAsyncCount++;
-                ct.ThrowIfCancellationRequested();
-
-                if (BlockOnDrainUntilCanceled)
-                    return new ValueTask(Task.Delay(Timeout.Infinite, ct));
-
-                if (ThrowOnDrain)
-                    throw new IOException("drain failed");
-
                 return default;
+            }
+
+            private static async ValueTask<int> BlockUntilCanceledAsync(CancellationToken ct)
+            {
+                await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+                return 0;
             }
 
             public void Abort()

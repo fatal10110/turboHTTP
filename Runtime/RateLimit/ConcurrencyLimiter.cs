@@ -10,11 +10,15 @@ namespace TurboHTTP.RateLimit
     /// Limits concurrent operations on a per-host basis using semaphores.
     /// Also enforces a global concurrency limit across all hosts.
     /// Thread-safe and disposable.
-    /// <para>Host entries are reference-counted: an entry is pinned from the moment an
-    /// <see cref="AcquireAsync"/> call looks it up until the matching <see cref="Release"/> (or the
-    /// failed acquire) unpins it, and only unpinned entries are evicted. A release therefore always
-    /// returns its permit to the same semaphore it was taken from, and two semaphores never exist
-    /// for one host at the same time (#73).</para>
+    /// <para><b>Leases:</b> <see cref="AcquireLeaseAsync(string, CancellationToken)"/> returns the
+    /// permit as an <see cref="IDisposable"/> lease; disposing it releases the per-host and the global
+    /// permit exactly once, however often it is disposed. A failed or cancelled acquire returns no lease
+    /// and holds nothing. The older <see cref="AcquireAsync"/> / <see cref="Release"/> pair still works,
+    /// but <see cref="Release"/> is obsolete: it identifies the permit only by its host key (#509).</para>
+    /// <para>Host entries are reference-counted: an entry is pinned from the moment an acquire looks it
+    /// up until its release (or the failed acquire) unpins it, and only unpinned entries are evicted. A
+    /// release therefore always returns its permit to the same semaphore it was taken from, and two
+    /// semaphores never exist for one host at the same time (#73).</para>
     /// <para><b>Release accounting:</b> each host entry counts the permits it holds. A
     /// <see cref="Release"/> without a matching successful <see cref="AcquireAsync"/> (a double
     /// release, a release after a failed or cancelled acquire, an unknown host) is a no-op, so the
@@ -133,7 +137,9 @@ namespace TurboHTTP.RateLimit
         /// Acquire a concurrency permit for the given host.
         /// Blocks asynchronously until both a per-host and global permit are available. The per-host
         /// permit is taken first, so waiters queued behind a saturated host hold no global permit.
-        /// The caller MUST call <see cref="Release"/> when the operation completes.
+        /// The caller MUST call <see cref="Release"/> when the operation completes; prefer
+        /// <see cref="AcquireLeaseAsync(string, CancellationToken)"/>, whose lease cannot release another
+        /// caller's permit (#509).
         /// The wait is bounded only when <see cref="MaxQueueLength"/> or <see cref="MaxWait"/> is set.
         /// </summary>
         /// <param name="host">The host key (typically hostname or host:port).</param>
@@ -147,6 +153,37 @@ namespace TurboHTTP.RateLimit
         public async Task AcquireAsync(string host, CancellationToken cancellationToken = default)
         {
             await AcquireCoreAsync(host, _maxWait, cancellationToken).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Acquires a concurrency permit for the given host and returns it as a lease (#509).
+        /// Waits as <see cref="AcquireAsync"/> does: the per-host permit first, then the global one,
+        /// bounded only when <see cref="MaxQueueLength"/> or <see cref="MaxWait"/> is set.
+        /// Disposing the lease releases the per-host and the global permit exactly once; later
+        /// <see cref="IDisposable.Dispose"/> calls do nothing, and disposing it after the limiter itself
+        /// was disposed does not throw. A failed or cancelled call returns no lease and holds no permit.
+        /// </summary>
+        /// <example>
+        /// <code>
+        /// using (await limiter.AcquireLeaseAsync("api.example.com", ct))
+        /// {
+        ///     // at most MaxConnectionsPerHost of these run per host, MaxTotalConnections in total
+        /// }
+        /// </code>
+        /// </example>
+        /// <param name="host">The host key (typically hostname or host:port), compared case-insensitively.</param>
+        /// <param name="cancellationToken">Token to cancel the wait.</param>
+        /// <returns>The lease holding the permit; dispose it when the operation completes.</returns>
+        /// <exception cref="ObjectDisposedException">The limiter has been disposed.</exception>
+        /// <exception cref="ArgumentNullException"><paramref name="host"/> is null.</exception>
+        /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
+        /// <exception cref="UHttpException"><see cref="UHttpErrorType.LimitExceeded"/>: the call would
+        /// wait while <see cref="MaxQueueLength"/> calls already wait. <see cref="UHttpErrorType.Timeout"/>:
+        /// no permit within <see cref="MaxWait"/>.</exception>
+        public async Task<IDisposable> AcquireLeaseAsync(string host, CancellationToken cancellationToken = default)
+        {
+            var entry = await AcquireCoreAsync(host, _maxWait, cancellationToken).ConfigureAwait(false);
+            return new Lease(this, entry);
         }
 
         /// <summary>
@@ -304,10 +341,13 @@ namespace TurboHTTP.RateLimit
         /// have churned through the entry cache in between. A release while the host holds no permit
         /// (double release, failed or cancelled acquire, unknown host) does nothing (#509); because the
         /// host key is shared, an extra release while other permits of the host are held still frees
-        /// one of them early.
+        /// one of them early. Use <see cref="AcquireLeaseAsync(string, CancellationToken)"/> and dispose
+        /// the lease instead.
         /// </summary>
         /// <param name="host">The host key used in the corresponding <see cref="AcquireAsync"/> call.</param>
         /// <exception cref="ArgumentNullException"><paramref name="host"/> is null.</exception>
+        [Obsolete("Release(string) identifies the permit only by its host key, so an extra call frees another " +
+            "caller's permit of that host. Use AcquireLeaseAsync and dispose the returned lease (#509).")]
         public void Release(string host)
         {
             if (host == null)
@@ -381,8 +421,10 @@ namespace TurboHTTP.RateLimit
         }
 
         /// <summary>
-        /// Disposes all semaphores. Outstanding <see cref="AcquireAsync"/> calls
-        /// will throw <see cref="ObjectDisposedException"/>.
+        /// Disposes all semaphores. Outstanding <see cref="AcquireAsync"/> and
+        /// <see cref="AcquireLeaseAsync(string, CancellationToken)"/> calls will throw
+        /// <see cref="ObjectDisposedException"/>; permits still held are released by their lease (or
+        /// <see cref="Release"/>), which does not throw after disposal.
         /// </summary>
         public void Dispose()
         {

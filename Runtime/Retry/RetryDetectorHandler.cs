@@ -11,13 +11,10 @@ namespace TurboHTTP.Retry
     {
         /// <summary>
         /// Bytes of a suppressed retryable body read to keep the connection reusable when the
-        /// transport does not drain bodies itself (#514). A longer body, or one declaring a longer
-        /// <see cref="IResponseBodySource.Length"/>, is aborted instead: a peer must not make a retry
-        /// download an unbounded error body. Matches the HTTP/1.1 transport's keep-alive drain budget.
+        /// transport does not drain bodies itself (#514); the shared
+        /// <see cref="ResponseBodyDiscardHelper.IntermediateBodyDiscardBudgetBytes"/>.
         /// </summary>
-        internal const int SuppressedBodyDiscardBudgetBytes = 64 * 1024;
-
-        private const int DiscardReadBufferBytes = 8 * 1024;
+        internal const int SuppressedBodyDiscardBudgetBytes = ResponseBodyDiscardHelper.IntermediateBodyDiscardBudgetBytes;
 
         private static readonly Func<DateTimeOffset> SystemUtcNow = () => DateTimeOffset.UtcNow;
 
@@ -131,44 +128,15 @@ namespace TurboHTTP.Retry
             _inner.OnResponseError(error, context);
         }
 
-        private async ValueTask DiscardBodyAsync(IResponseBodySource body, RequestContext context)
+        private ValueTask DiscardBodyAsync(IResponseBodySource body, RequestContext context)
         {
-            if (context != null && context.GetState(TransportBehaviorFlags.SelfDrainsResponseBody, false))
-            {
-                // #514: the transport bounds the drain on dispose (HTTP/1.1 drains at most 64 KiB
-                // within 2 s for keep-alive, else closes the connection; HTTP/2 resets the stream),
-                // so the body is handed straight back instead of being read to its end here.
-                await DisposeSuppressedBodyAsync(body).ConfigureAwait(false);
-                return;
-            }
-
-            // Any other transport: read at most the budget, then abort (#514).
-            await ResponseBodyDiscardHelper
-                .DiscardAsync(
-                    new BudgetedDiscardBody(body, SuppressedBodyDiscardBudgetBytes),
-                    _dispatchCancellationToken,
-                    _responseDiscardTimeout)
-                .ConfigureAwait(false);
-        }
-
-        private static async ValueTask DisposeSuppressedBodyAsync(IResponseBodySource body)
-        {
-            try
-            {
-                await body.DisposeAsync().ConfigureAwait(false);
-            }
-            catch
-            {
-                // A dispose that cannot complete releases the transport resources instead; the
-                // suppressed body's failure is not the caller's (the request is retried).
-                try
-                {
-                    body.Abort();
-                }
-                catch
-                {
-                }
-            }
+            // #514: the transport's bounded self-drain when it has one, else at most the budget is
+            // read before the body is aborted.
+            return ResponseBodyDiscardHelper.DiscardBoundedAsync(
+                body,
+                context,
+                _dispatchCancellationToken,
+                _responseDiscardTimeout);
         }
 
         /// <summary>
@@ -259,71 +227,6 @@ namespace TurboHTTP.Retry
 
             delay = saturated ? TimeSpan.MaxValue : TimeSpan.FromTicks(seconds * TimeSpan.TicksPerSecond);
             return true;
-        }
-        /// <summary>
-        /// Wraps a suppressed body so <see cref="ResponseBodyDiscardHelper"/>'s drain reads at most
-        /// <c>budgetBytes</c> (plus one byte that tells a body ending at the budget from a longer one)
-        /// and aborts the rest (#514). Every other member forwards to the wrapped body, which the
-        /// helper still disposes or aborts exactly once.
-        /// </summary>
-        private sealed class BudgetedDiscardBody : IResponseBodySource
-        {
-            private readonly IResponseBodySource _inner;
-            private readonly long _budgetBytes;
-
-            internal BudgetedDiscardBody(IResponseBodySource inner, long budgetBytes)
-            {
-                _inner = inner;
-                _budgetBytes = budgetBytes;
-            }
-
-            public long? Length => _inner.Length;
-
-            public bool TryGetBufferedData(out ReadOnlyMemory<byte> data) => _inner.TryGetBufferedData(out data);
-
-            public bool TryDetachBufferedBody(out DetachedBufferedBody body) => _inner.TryDetachBufferedBody(out body);
-
-            public ValueTask<int> ReadAsync(Memory<byte> destination, CancellationToken ct) => _inner.ReadAsync(destination, ct);
-
-            public async ValueTask DrainAsync(CancellationToken ct)
-            {
-                var length = _inner.Length;
-                if (length.HasValue && length.Value > _budgetBytes)
-                {
-                    _inner.Abort();
-                    return;
-                }
-
-                var buffer = ByteArrayPool.Rent((int)Math.Min(DiscardReadBufferBytes, _budgetBytes + 1));
-                try
-                {
-                    long total = 0;
-                    while (true)
-                    {
-                        var toRead = (int)Math.Min(buffer.Length, _budgetBytes - total + 1);
-                        var read = await _inner.ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
-                        if (read <= 0)
-                            return;
-
-                        total += read;
-                        if (total > _budgetBytes)
-                        {
-                            _inner.Abort();
-                            return;
-                        }
-                    }
-                }
-                finally
-                {
-                    ByteArrayPool.Return(buffer);
-                }
-            }
-
-            public void Abort() => _inner.Abort();
-
-            public ValueTask<HttpHeaders> GetTrailersAsync(CancellationToken ct) => _inner.GetTrailersAsync(ct);
-
-            public ValueTask DisposeAsync() => _inner.DisposeAsync();
         }
     }
 }

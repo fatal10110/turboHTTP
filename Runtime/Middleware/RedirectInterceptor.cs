@@ -123,7 +123,7 @@ namespace TurboHTTP.Middleware
                     // Each hop is on the context while it is dispatched (inner interceptors and
                     // handlers see the hop); once the chain ends, on every path, the context holds
                     // the request this interceptor received again (#758). The hop URIs stay in the
-                    // "RedirectChain" context state.
+                    // "Redirect" timeline events.
                     context.UpdateRequest(request);
                 }
             };

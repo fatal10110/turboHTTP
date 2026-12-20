@@ -10,7 +10,8 @@ namespace TurboHTTP.Tests.Middleware
 {
     /// <summary>
     /// #795: redirect exception messages carry at most scheme and host, and the Redirect timeline event
-    /// and the RedirectChain state never carry user-info or query values of a hop.
+    /// never carries user-info or query values of a hop. #796: the timeline events are the hop list;
+    /// no "RedirectChain" context state duplicates them.
     /// </summary>
     [TestFixture]
     public class RedirectRedactionTests
@@ -19,7 +20,7 @@ namespace TurboHTTP.Tests.Middleware
         private const string Token = "TOKEN-SECRET-c42";
 
         [Test]
-        public void FollowedRedirect_EventAndChainCarryNoUserInfoOrQuerySecret()
+        public void FollowedRedirect_EventCarriesNoUserInfoOrQuerySecret_AndNoChainStateIsWritten()
         {
             AssertAsync.Run(async () =>
             {
@@ -49,14 +50,9 @@ namespace TurboHTTP.Tests.Middleware
                 }
 
                 Assert.IsTrue(found, "Redirect event recorded");
-                var chain = context.GetState<string[]>("RedirectChain");
-                Assert.IsNotNull(chain);
-                Assert.AreEqual(2, chain.Length);
-                foreach (var hop in chain)
-                {
-                    Assert.That(hop, Does.Not.Contain(Password));
-                    Assert.That(hop, Does.Not.Contain(Token));
-                }
+                Assert.IsNull(
+                    context.GetState<object>("RedirectChain"),
+                    "#796: the hop list lives only in the Redirect timeline events");
             });
         }
 

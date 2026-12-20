@@ -6,6 +6,10 @@ using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.RateLimit;
 
+// These tests cover the obsolete AcquireAsync/Release(string) pair on purpose; the lease API is
+// covered by ConcurrencyPublicLeaseTests (#509).
+#pragma warning disable CS0618
+
 namespace TurboHTTP.Tests.RateLimit
 {
     /// <summary>
