@@ -15,7 +15,8 @@ namespace TurboHTTP.Tests.WebSocket
     /// <see cref="ResilientWebSocketClient"/> ownership and reconnect decisions: a failed CloseAsync never orphans
     /// the live child (#1102), a child that finished connecting after a close or dispose is released instead of
     /// published (#1103), a 3xx handshake answer ends the reconnect loop with its status and Location (#1107),
-    /// and the default policy reconnects on 1012 and 1013 (#1158).
+    /// the default policy reconnects on 1012 and 1013 (#1158), and a superseded child's late metrics callback
+    /// leaves the snapshot alone (#1554).
     /// </summary>
     [TestFixture]
     public sealed class ResilientWebSocketClientRaceTests
@@ -341,6 +342,94 @@ namespace TurboHTTP.Tests.WebSocket
                 Assert.AreEqual(0, Volatile.Read(ref closed));
                 Assert.AreEqual(2, transport.ConnectCount);
             });
+        }
+
+        [Test]
+        public void StaleChildMetricsCallback_AfterConnectAsyncReset_LeavesMetricsAndHealthReset()
+        {
+            AssertAsync.Run(async () =>
+            {
+                // Every connect after the first answers 301: the second ConnectAsync resets the snapshot and
+                // attaches no child, so Metrics and Health read the snapshot.
+                using var transport = new RaceTransport(redirectAfterFirstConnect: true);
+                await using var client = new ResilientWebSocketClient(transport);
+                var forwarded = new ConcurrentQueue<long>();
+                client.OnMetricsUpdated += metrics => forwarded.Enqueue(metrics.BytesSent);
+
+                await client.ConnectAsync(TestUri, CreateOptions(maxRetries: 3), CancellationToken.None)
+                    .ConfigureAwait(false);
+                var stale = client.CurrentChild;
+                Assert.IsNotNull(stale);
+                await WebSocketReceiveBackpressureTests.WaitWithTimeout(
+                    client.CloseAsync(WebSocketCloseCode.NormalClosure, null, CancellationToken.None), Guard,
+                    "CloseAsync did not complete.").ConfigureAwait(false);
+
+                var error = await CaptureAsync(() =>
+                    client.ConnectAsync(TestUri, CreateOptions(maxRetries: 3), CancellationToken.None))
+                    .ConfigureAwait(false);
+                Assert.IsInstanceOf<WebSocketException>(error);
+                Assert.IsNull(client.CurrentChild);
+                AssertReset(client, "before the stale callbacks");
+
+                // The released child's callbacks, already dispatched when it was unsubscribed, arrive late.
+                client.HandleChildMetricsUpdated(stale, Uniform(StaleSentinel));
+                client.HandleChildConnectionQualityChanged(stale, ConnectionQuality.Poor);
+
+                AssertReset(client, "after the released child's late callbacks");
+                CollectionAssert.Contains(forwarded.ToArray(), StaleSentinel,
+                    "The late callback was not forwarded to OnMetricsUpdated.");
+            });
+        }
+
+        [Test]
+        public void StaleChildMetricsCallback_AfterReconnect_DoesNotOverwriteTheReplacementsSnapshot()
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var transport = new RaceTransport();
+                await using var client = new ResilientWebSocketClient(transport);
+                var reconnected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                client.OnReconnected += () => reconnected.TrySetResult(true);
+
+                await client.ConnectAsync(TestUri, CreateOptions(maxRetries: 3), CancellationToken.None)
+                    .ConfigureAwait(false);
+                var stale = client.CurrentChild;
+                Assert.IsNotNull(stale);
+                await transport.Peer(0).SendFrameAsync(WebSocketOpcode.Close, GoingAwayPayload, fin: true)
+                    .ConfigureAwait(false);
+                await WebSocketReceiveBackpressureTests.WaitWithTimeout(reconnected.Task, Guard,
+                    "The client did not reconnect after 1001.").ConfigureAwait(false);
+                var replacement = client.CurrentChild;
+                Assert.IsNotNull(replacement);
+                Assert.AreNotSame(stale, replacement);
+
+                // The replaced child's late callback lands while the replacement is current; Abort then detaches
+                // the replacement without publishing, so Metrics reads the snapshot the replacement left.
+                client.HandleChildMetricsUpdated(stale, Uniform(StaleSentinel));
+                client.Abort();
+
+                Assert.IsNull(client.CurrentChild);
+                Assert.AreNotEqual(StaleSentinel, client.Metrics.BytesSent,
+                    "The replaced child's late callback overwrote the replacement's snapshot.");
+            });
+        }
+
+        // A metrics value no real connection in these tests reaches.
+        private const long StaleSentinel = 987654321;
+
+        private static void AssertReset(ResilientWebSocketClient client, string when)
+        {
+            Assert.AreEqual(0, client.Metrics.BytesSent, "Metrics changed " + when + ".");
+            Assert.AreEqual(TimeSpan.Zero, client.Metrics.LastActivityAge, "Metrics changed " + when + ".");
+            Assert.AreEqual(ConnectionQuality.Unknown, client.Health.Quality, "Health changed " + when + ".");
+            Assert.AreEqual(TimeSpan.Zero, client.Health.AverageRtt, "Health changed " + when + ".");
+        }
+
+        private static WebSocketMetrics Uniform(long value)
+        {
+            var ticks = TimeSpan.FromTicks(value);
+            return new WebSocketMetrics(
+                value, value, value, value, value, value, value, value, value, value, value, ticks, ticks);
         }
 
         private static async Task<Exception> CaptureAsync(Func<Task> action)

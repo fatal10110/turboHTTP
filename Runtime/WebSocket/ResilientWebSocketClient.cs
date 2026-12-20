@@ -71,7 +71,12 @@ namespace TurboHTTP.WebSocket
         // #1108: the metrics and health of the last connection, read by Metrics and Health between connections.
         // One immutable object published with Volatile.Write or Interlocked.CompareExchange: the two structs span
         // many words, and a plain field copy can tear when a child callback writes while another thread reads.
-        private LatestSnapshot _latest = LatestSnapshot.Initial;
+        private LatestSnapshot _latest = LatestSnapshot.CreateInitial();
+
+        // #1554: one relay per subscribed child, so a callback knows which child raised it and every unsubscribe
+        // removes the delegates its subscribe added. Guarded by _sync; at most the current child, a child being
+        // connected and one being released are listed.
+        private readonly List<ChildCallbacks> _childCallbacks = new List<ChildCallbacks>(2);
 
         /// <inheritdoc />
         public event Action OnConnected;
@@ -124,6 +129,9 @@ namespace TurboHTTP.WebSocket
 
         /// <summary>The current inner connection, or null between connections (tests and diagnostics).</summary>
         internal WebSocketConnection CurrentConnection => (Volatile.Read(ref _client) as WebSocketClient)?.Connection;
+
+        /// <summary>The current child client, or null between connections (tests and diagnostics).</summary>
+        internal IWebSocketClient CurrentChild => Volatile.Read(ref _client);
 
         /// <inheritdoc />
         public WebSocketState State
@@ -237,7 +245,7 @@ namespace TurboHTTP.WebSocket
                     _nextReconnectAttempt = 1;
                     Volatile.Write(ref _sessionOpened, 0);
                     Volatile.Write(ref _lastDisconnect, null);
-                    Volatile.Write(ref _latest, LatestSnapshot.Initial);
+                    Volatile.Write(ref _latest, LatestSnapshot.CreateInitial());
                 }
 
                 // A connection that ended on its own leaves its unread messages readable (#1106); they belong to
@@ -367,8 +375,7 @@ namespace TurboHTTP.WebSocket
             var client = TakeClient();
             if (client != null)
             {
-                client.OnMetricsUpdated -= HandleChildMetricsUpdated;
-                client.OnConnectionQualityChanged -= HandleChildConnectionQualityChanged;
+                UnsubscribeChild(client);
                 try
                 {
                     await client.CloseAsync(code, reason, ct).ConfigureAwait(false);
@@ -407,8 +414,7 @@ namespace TurboHTTP.WebSocket
             var client = TakeClient();
             if (client != null)
             {
-                client.OnMetricsUpdated -= HandleChildMetricsUpdated;
-                client.OnConnectionQualityChanged -= HandleChildConnectionQualityChanged;
+                UnsubscribeChild(client);
                 client.Abort();
                 client.Dispose();
             }
@@ -430,8 +436,7 @@ namespace TurboHTTP.WebSocket
             var client = TakeClient();
             if (client != null)
             {
-                client.OnMetricsUpdated -= HandleChildMetricsUpdated;
-                client.OnConnectionQualityChanged -= HandleChildConnectionQualityChanged;
+                UnsubscribeChild(client);
                 client.Abort();
                 client.Dispose();
             }
@@ -454,8 +459,7 @@ namespace TurboHTTP.WebSocket
             var client = TakeClient();
             if (client != null)
             {
-                client.OnMetricsUpdated -= HandleChildMetricsUpdated;
-                client.OnConnectionQualityChanged -= HandleChildConnectionQualityChanged;
+                UnsubscribeChild(client);
                 try
                 {
                     await client.DisposeAsync().ConfigureAwait(false);
@@ -502,15 +506,15 @@ namespace TurboHTTP.WebSocket
                 await StopReceivePumpAsync().ConfigureAwait(false);
 
             // #1099: the inner client has no delivery queue of its own; the pump below reads its connection directly.
-            var passThroughClient = WebSocketClient.CreatePassThrough(_providedTransport);
-            IWebSocketClient nextClient = passThroughClient;
-            nextClient.OnMetricsUpdated += HandleChildMetricsUpdated;
-            nextClient.OnConnectionQualityChanged += HandleChildConnectionQualityChanged;
-
             // The attempt's own copy (the inner client rejects an enabled policy), handed over without another
-            // clone (#1140).
+            // clone (#1140). Made before the child subscribes, so nothing between subscribe and the try below
+            // can throw and leave the child's relay registered (#1554).
             var connectOptions = _options?.Clone() ?? new WebSocketConnectionOptions();
             connectOptions.ReconnectPolicy = WebSocketReconnectPolicy.None;
+
+            var passThroughClient = WebSocketClient.CreatePassThrough(_providedTransport);
+            IWebSocketClient nextClient = passThroughClient;
+            SubscribeChild(nextClient);
 
             try
             {
@@ -519,8 +523,7 @@ namespace TurboHTTP.WebSocket
             }
             catch
             {
-                nextClient.OnMetricsUpdated -= HandleChildMetricsUpdated;
-                nextClient.OnConnectionQualityChanged -= HandleChildConnectionQualityChanged;
+                UnsubscribeChild(nextClient);
                 await nextClient.DisposeAsync().ConfigureAwait(false);
                 throw;
             }
@@ -551,8 +554,7 @@ namespace TurboHTTP.WebSocket
 
             if (previous != null)
             {
-                previous.OnMetricsUpdated -= HandleChildMetricsUpdated;
-                previous.OnConnectionQualityChanged -= HandleChildConnectionQualityChanged;
+                UnsubscribeChild(previous);
                 await previous.DisposeAsync().ConfigureAwait(false);
             }
 
@@ -816,8 +818,7 @@ namespace TurboHTTP.WebSocket
                         var current = Interlocked.Exchange(ref _client, null);
                         if (current != null)
                         {
-                            current.OnMetricsUpdated -= HandleChildMetricsUpdated;
-                            current.OnConnectionQualityChanged -= HandleChildConnectionQualityChanged;
+                            UnsubscribeChild(current);
                             await current.DisposeAsync().ConfigureAwait(false);
                         }
 
@@ -867,8 +868,7 @@ namespace TurboHTTP.WebSocket
 
         private async Task ReleaseChildAsync(IWebSocketClient child)
         {
-            child.OnMetricsUpdated -= HandleChildMetricsUpdated;
-            child.OnConnectionQualityChanged -= HandleChildConnectionQualityChanged;
+            UnsubscribeChild(child);
             try
             {
                 await child.DisposeAsync().ConfigureAwait(false);
@@ -1060,17 +1060,30 @@ namespace TurboHTTP.WebSocket
             WebSocketCallbacks.Invoke(OnError, error, "[TurboHTTP] A WebSocket OnError handler threw.");
         }
 
-        /// <summary>The child's metrics callback; internal so tests can drive it from several threads (#1108).</summary>
+        /// <summary>
+        /// An unattributed metrics callback: publishes without the current-child check. Only the #1108 snapshot
+        /// tests call it, to publish between connections from several threads.
+        /// </summary>
         internal void HandleChildMetricsUpdated(WebSocketMetrics metrics)
         {
-            PublishLatest(metrics);
+            HandleChildMetricsUpdated(null, metrics);
+        }
+
+        /// <summary>
+        /// <paramref name="source"/>'s metrics callback; internal so tests can drive a superseded child's late
+        /// callback (#1554). The snapshot changes only while <paramref name="source"/> is the current child.
+        /// </summary>
+        internal void HandleChildMetricsUpdated(IWebSocketClient source, WebSocketMetrics metrics)
+        {
+            PublishLatest(source, metrics);
 
             WebSocketCallbacks.Invoke(OnMetricsUpdated, metrics, "[TurboHTTP] A WebSocket OnMetricsUpdated handler threw.");
         }
 
-        private void HandleChildConnectionQualityChanged(ConnectionQuality quality)
+        /// <summary><paramref name="source"/>'s connection-quality callback (see <see cref="HandleChildMetricsUpdated(IWebSocketClient, WebSocketMetrics)"/>).</summary>
+        internal void HandleChildConnectionQualityChanged(IWebSocketClient source, ConnectionQuality quality)
         {
-            PublishLatest(null);
+            PublishLatest(source, null);
 
             WebSocketCallbacks.Invoke(
                 OnConnectionQualityChanged,
@@ -1083,12 +1096,26 @@ namespace TurboHTTP.WebSocket
         /// published ones when null) and the current child's health (or the published health between connections).
         /// The compare-exchange loop keeps a concurrent metrics and quality callback from losing each other's part.
         /// </summary>
-        private void PublishLatest(WebSocketMetrics? metrics)
+        /// <remarks>
+        /// #1554: a callback from a child that is no longer <c>_client</c> (taken by a close, replaced by a reconnect
+        /// or a new ConnectAsync) publishes nothing, so it cannot overwrite the snapshot ConnectAsync reset or the
+        /// one a replacement child published. The loop reads <c>_latest</c> before <c>_client</c>: a write of
+        /// <c>_latest</c> that follows a swap of <c>_client</c> (ConnectAsync's reset with no child attached, the
+        /// replacement's publish) makes the compare-exchange of a check that still saw the old child fail, and the
+        /// retry sees the swap. That holds because every write of <c>_latest</c> is a new instance
+        /// (<see cref="LatestSnapshot.CreateInitial"/> for resets), so a comparand can never match again after a
+        /// later write (no ABA). While a child is attached the getters read it, not the snapshot. A null
+        /// <paramref name="source"/> skips the check.
+        /// </remarks>
+        private void PublishLatest(IWebSocketClient source, WebSocketMetrics? metrics)
         {
             var current = Volatile.Read(ref _latest);
             while (true)
             {
                 var client = Volatile.Read(ref _client);
+                if (source != null && !ReferenceEquals(client, source))
+                    return;
+
                 var next = new LatestSnapshot(metrics ?? current.Metrics, client?.Health ?? current.Health);
                 var seen = Interlocked.CompareExchange(ref _latest, next, current);
                 if (ReferenceEquals(seen, current))
@@ -1096,6 +1123,44 @@ namespace TurboHTTP.WebSocket
 
                 current = seen;
             }
+        }
+
+        /// <summary>Subscribes the resilient client to <paramref name="child"/>'s diagnostics through its own relay (#1554).</summary>
+        private void SubscribeChild(IWebSocketClient child)
+        {
+            var callbacks = new ChildCallbacks(this, child);
+            lock (_sync)
+                _childCallbacks.Add(callbacks);
+
+            child.OnMetricsUpdated += callbacks.MetricsUpdated;
+            child.OnConnectionQualityChanged += callbacks.ConnectionQualityChanged;
+        }
+
+        /// <summary>
+        /// Removes <paramref name="child"/>'s relay; a second call for the same child does nothing. A callback the
+        /// child already dispatched still runs, and <see cref="PublishLatest"/> ignores it once the child is not current.
+        /// </summary>
+        private void UnsubscribeChild(IWebSocketClient child)
+        {
+            ChildCallbacks callbacks = null;
+            lock (_sync)
+            {
+                for (int i = 0; i < _childCallbacks.Count; i++)
+                {
+                    if (ReferenceEquals(_childCallbacks[i].Child, child))
+                    {
+                        callbacks = _childCallbacks[i];
+                        _childCallbacks.RemoveAt(i);
+                        break;
+                    }
+                }
+            }
+
+            if (callbacks == null)
+                return;
+
+            child.OnMetricsUpdated -= callbacks.MetricsUpdated;
+            child.OnConnectionQualityChanged -= callbacks.ConnectionQualityChanged;
         }
 
         private void RaiseClosed(WebSocketCloseCode code, string reason)
@@ -1139,7 +1204,11 @@ namespace TurboHTTP.WebSocket
         /// </summary>
         private sealed class LatestSnapshot
         {
-            public static readonly LatestSnapshot Initial = new LatestSnapshot(default, WebSocketHealthSnapshot.Unknown);
+            /// <summary>
+            /// A new empty snapshot. Every write of <c>_latest</c> is a fresh instance (#1554): a shared reset object
+            /// would let a stale publish's compare-exchange succeed against a later reset (ABA).
+            /// </summary>
+            public static LatestSnapshot CreateInitial() => new LatestSnapshot(default, WebSocketHealthSnapshot.Unknown);
 
             public LatestSnapshot(WebSocketMetrics metrics, WebSocketHealthSnapshot health)
             {
@@ -1150,6 +1219,39 @@ namespace TurboHTTP.WebSocket
             public WebSocketMetrics Metrics { get; }
 
             public WebSocketHealthSnapshot Health { get; }
+        }
+
+        /// <summary>
+        /// One child's diagnostics relay (#1554): its delegates carry the child, so the resilient client can tell a
+        /// late callback from a superseded child from one raised by the current child.
+        /// </summary>
+        private sealed class ChildCallbacks
+        {
+            private readonly ResilientWebSocketClient _owner;
+
+            public ChildCallbacks(ResilientWebSocketClient owner, IWebSocketClient child)
+            {
+                _owner = owner;
+                Child = child;
+                MetricsUpdated = RelayMetricsUpdated;
+                ConnectionQualityChanged = RelayConnectionQualityChanged;
+            }
+
+            public IWebSocketClient Child { get; }
+
+            public Action<WebSocketMetrics> MetricsUpdated { get; }
+
+            public Action<ConnectionQuality> ConnectionQualityChanged { get; }
+
+            private void RelayMetricsUpdated(WebSocketMetrics metrics)
+            {
+                _owner.HandleChildMetricsUpdated(Child, metrics);
+            }
+
+            private void RelayConnectionQualityChanged(ConnectionQuality quality)
+            {
+                _owner.HandleChildConnectionQualityChanged(Child, quality);
+            }
         }
 
         private sealed class PendingDisconnect
