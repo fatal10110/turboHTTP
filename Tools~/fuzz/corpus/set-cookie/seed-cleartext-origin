@@ -1,0 +1,2 @@
+s=1; Secure
+h=2; HttpOnly; Path=/; Domain=.example.com

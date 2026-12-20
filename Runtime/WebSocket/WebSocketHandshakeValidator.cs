@@ -22,7 +22,6 @@ namespace TurboHTTP.WebSocket
             string reasonPhrase,
             HttpHeaders responseHeaders,
             string negotiatedSubProtocol,
-            IReadOnlyList<string> negotiatedExtensions,
             byte[] errorBody,
             string errorMessage,
             byte[] prefetchedBytes)
@@ -32,7 +31,6 @@ namespace TurboHTTP.WebSocket
             ReasonPhrase = reasonPhrase ?? string.Empty;
             ResponseHeaders = responseHeaders ?? new HttpHeaders();
             NegotiatedSubProtocol = negotiatedSubProtocol;
-            NegotiatedExtensions = negotiatedExtensions ?? Array.Empty<string>();
             ErrorBody = errorBody ?? Array.Empty<byte>();
             ErrorMessage = errorMessage ?? string.Empty;
             PrefetchedBytes = prefetchedBytes ?? Array.Empty<byte>();
@@ -48,8 +46,6 @@ namespace TurboHTTP.WebSocket
 
         public string NegotiatedSubProtocol { get; }
 
-        public IReadOnlyList<string> NegotiatedExtensions { get; }
-
         /// <summary>
         /// Bounded body bytes captured for non-101 responses (up to validator limit).
         /// </summary>
@@ -63,10 +59,12 @@ namespace TurboHTTP.WebSocket
         /// </summary>
         public byte[] PrefetchedBytes { get; }
 
+        /// <summary>Test helper: <see cref="ErrorBody"/> as UTF-8 text.</summary>
         public string ErrorBodyText => ErrorBody.Length == 0
             ? string.Empty
             : Encoding.UTF8.GetString(ErrorBody);
 
+        /// <summary>Test helper: throws <see cref="WebSocketHandshakeException"/> for a failed result.</summary>
         public void ThrowIfFailed()
         {
             if (Success)
@@ -180,7 +178,6 @@ namespace TurboHTTP.WebSocket
                         reasonPhrase: string.Empty,
                         responseHeaders: new HttpHeaders(),
                         negotiatedSubProtocol: null,
-                        negotiatedExtensions: Array.Empty<string>(),
                         errorBody: Array.Empty<byte>(),
                         errorMessage: ex.Message,
                         prefetchedBytes: Array.Empty<byte>());
@@ -197,7 +194,6 @@ namespace TurboHTTP.WebSocket
                         reasonPhrase: reasonPhrase,
                         responseHeaders: headers,
                         negotiatedSubProtocol: null,
-                        negotiatedExtensions: Array.Empty<string>(),
                         // The head is malformed, so its framing cannot be trusted: keep only what was read.
                         errorBody: CopyPrefetchedBody(raw.Trailing, maxErrorBodyBytes),
                         errorMessage: parseError,
@@ -243,7 +239,6 @@ namespace TurboHTTP.WebSocket
                     reasonPhrase: reasonPhrase,
                     responseHeaders: headers,
                     negotiatedSubProtocol: null,
-                    negotiatedExtensions: Array.Empty<string>(),
                     errorBody: await ReadErrorBodyAsync(
                         stream,
                         statusCode,
@@ -307,15 +302,12 @@ namespace TurboHTTP.WebSocket
                     raw.Trailing);
             }
 
-            var negotiatedExtensions = ParseHeaderTokenList(headers.GetValues("Sec-WebSocket-Extensions"));
-
             return new WebSocketHandshakeResult(
                 success: true,
                 statusCode: statusCode,
                 reasonPhrase: reasonPhrase,
                 responseHeaders: headers,
                 negotiatedSubProtocol: selectedSubProtocol,
-                negotiatedExtensions: negotiatedExtensions,
                 errorBody: Array.Empty<byte>(),
                 errorMessage: string.Empty,
                 prefetchedBytes: raw.Trailing);
@@ -893,7 +885,6 @@ namespace TurboHTTP.WebSocket
                 reasonPhrase: reasonPhrase,
                 responseHeaders: headers,
                 negotiatedSubProtocol: null,
-                negotiatedExtensions: Array.Empty<string>(),
                 errorBody: Array.Empty<byte>(),
                 errorMessage: errorMessage,
                 prefetchedBytes: prefetched ?? Array.Empty<byte>());

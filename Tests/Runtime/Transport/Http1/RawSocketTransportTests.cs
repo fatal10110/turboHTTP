@@ -1835,7 +1835,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                     using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
                     var buffer = new byte[5];
 
-                    var ex = AssertAsync.ThrowsAsync<OperationCanceledException>(async () =>
+                    var ex = AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(async () =>
                         await response.Body.ReadAsync(buffer, 0, buffer.Length, cts.Token));
 
                     Assert.AreEqual(cts.Token, ex.CancellationToken);
@@ -2450,7 +2450,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 });
 
                 using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
-                AssertAsync.ThrowsAsync<OperationCanceledException>(async () =>
+                AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(async () =>
                     await client.Get("https://origin.example.com/secure").SendBufferedAsync(cts.Token));
             });
         }

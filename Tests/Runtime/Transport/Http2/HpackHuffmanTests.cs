@@ -105,12 +105,14 @@ namespace TurboHTTP.Tests.Transport.Http2
         [Test]
         public void Decode_TruncatedInput_Throws()
         {
-            // A single byte 0x00 is not a valid complete Huffman sequence
-            // for any printable character. It should either decode or throw.
-            // 0x00 in binary = 00000000. '0' is 5-bit code 0x0 = 00000.
-            // So 0x00 = '0' (5 bits) + 000 padding — but padding must be all 1s
-            // This actually decodes to '0' with invalid padding.
-            // The padding validation is relaxed in Phase 3 per the spec notes.
+            // Symbol 0x00 has the 13-bit code 11111111|11000 (RFC 7541 Appendix B), so it encodes as
+            // 0xFF 0xC7 (code + 3 padding bits). Cut after the first byte, the string ends in eight 1 bits
+            // of an unfinished code: padding strictly longer than 7 bits, a decoding error (Section 5.2).
+            var encoded = Http2TestConveniences.HuffmanEncode(new byte[] { 0x00 });
+            Assert.AreEqual(new byte[] { 0xFF, 0xC7 }, encoded);
+            Assert.AreEqual(new byte[] { 0x00 }, HpackHuffman.Decode(encoded, 0, encoded.Length));
+
+            Assert.Throws<HpackDecodingException>(() => HpackHuffman.Decode(encoded, 0, 1));
         }
 
         private static void AssertRoundTrip(string s)

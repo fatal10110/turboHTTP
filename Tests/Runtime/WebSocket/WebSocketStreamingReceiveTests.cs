@@ -70,7 +70,7 @@ namespace TurboHTTP.Tests.WebSocket
                 using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
                 await using var enumerator = client.ReceiveAllAsync(cts.Token).GetAsyncEnumerator();
 
-                AssertAsync.ThrowsAsync<OperationCanceledException>(async () =>
+                AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(async () =>
                     await enumerator.MoveNextAsync().AsTask().ConfigureAwait(false));
             });
         }

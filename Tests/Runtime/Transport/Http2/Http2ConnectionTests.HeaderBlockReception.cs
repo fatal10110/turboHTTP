@@ -221,7 +221,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     | goaway.Payload[7];
                 Assert.AreEqual((uint)Http2ErrorCode.EnhanceYourCalm, errorCode);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await task);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await task);
                 Assert.IsInstanceOf<Http2ProtocolException>(ex.HttpError.InnerException);
 
                 conn.Dispose();
@@ -280,7 +280,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await WriteFieldBlockAsync(serverCodec, Http2FrameType.Headers, headers.StreamId,
                     Array.Empty<byte>(), block, endStream: true, split: false, cts.Token);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await task);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await task);
                 StringAssert.Contains("Malformed HTTP/2 response", ex.HttpError.Message);
                 Assert.IsFalse(ex.HttpError.Message.Contains(value), "the field value is never echoed");
                 Http2FailureAssert.IsProtocolError(ex, Http2ErrorCode.ProtocolError);

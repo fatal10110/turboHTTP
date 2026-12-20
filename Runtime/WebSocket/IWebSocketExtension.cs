@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Text;
+using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.WebSocket
 {
@@ -144,35 +145,9 @@ namespace TurboHTTP.WebSocket
             return true;
         }
 
-        internal static bool IsTokenChar(char c)
-        {
-            if (c <= 32 || c >= 127)
-                return false;
-
-            switch (c)
-            {
-                case '(':
-                case ')':
-                case '<':
-                case '>':
-                case '@':
-                case ',':
-                case ';':
-                case ':':
-                case '\\':
-                case '"':
-                case '/':
-                case '[':
-                case ']':
-                case '?':
-                case '=':
-                case '{':
-                case '}':
-                    return false;
-                default:
-                    return true;
-            }
-        }
+        // RFC 9110 section 5.6.2 tchar: the one table shared by the HTTP stack and the WebSocket token checks
+        // (extension offers, sub-protocols in the handshake and the options, #1134).
+        internal static bool IsTokenChar(char c) => HttpFieldSyntax.IsTokenChar(c);
     }
 
     /// <summary>

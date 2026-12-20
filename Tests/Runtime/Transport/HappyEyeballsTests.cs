@@ -143,7 +143,7 @@ namespace TurboHTTP.Tests.Transport
                 }, out _);
 
                 using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(40));
-                await TestHelpers.AssertThrowsAsync<OperationCanceledException>(async () =>
+                await TestHelpers.AssertThrowsInstanceOfAsync<OperationCanceledException>(async () =>
                 {
                     await HappyEyeballsConnector.ConnectAsync(
                         new[] { address6, address4 },

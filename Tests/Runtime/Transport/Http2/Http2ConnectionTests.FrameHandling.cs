@@ -81,7 +81,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 }, cts.Token);
 
                 // RFC 9113 Section 6.8: the stream above last-stream-id was not processed.
-                var refused = AssertAsync.ThrowsAsync<UHttpException>(async () => await task2);
+                var refused = AssertAsync.ThrowsInstanceOfAsync<UHttpException>(async () => await task2);
                 Http2FailureAssert.IsNotProcessed(refused, "GOAWAY");
 
                 await serverCodec.WriteFrameAsync(
@@ -161,7 +161,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                         continue;
                     }
 
-                    var refused = AssertAsync.ThrowsAsync<UHttpException, UHttpResponse>(() => responseTasks[i]);
+                    var refused = AssertAsync.ThrowsInstanceOfAsync<UHttpException, UHttpResponse>(() => responseTasks[i]);
                     Http2FailureAssert.IsNotProcessed(refused, "GOAWAY");
                     failureCount++;
                 }
@@ -200,7 +200,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = 4
                 }, cts.Token);
 
-                var ex = AssertAsync.ThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = AssertAsync.ThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type, ex.ToString());
                 StringAssert.Contains("RST_STREAM: InternalError", ex.HttpError.Message);
                 Http2FailureAssert.IsNotMarkedUnprocessed(ex);
@@ -239,7 +239,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = 4
                 }, cts.Token);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 StringAssert.Contains("RST_STREAM: Cancel", ex.HttpError.Message);
 
@@ -289,7 +289,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     | goawayFrame.Payload[7];
                 Assert.AreEqual((uint)Http2ErrorCode.ProtocolError, errorCode);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 Assert.IsInstanceOf<Http2ProtocolException>(ex.HttpError.InnerException);
                 conn.Dispose();
@@ -336,7 +336,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     | goaway.Payload[7];
                 Assert.AreEqual((uint)Http2ErrorCode.FrameSizeError, errorCode);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 Assert.IsInstanceOf<Http2ProtocolException>(ex.HttpError.InnerException);
                 conn.Dispose();
@@ -417,7 +417,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 }, CancellationToken.None);
 
                 // RFC 9113 Section 6.5: a SETTINGS ACK with a payload is a connection error of type FRAME_SIZE_ERROR.
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await initTask);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await initTask);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 var pex = ex.HttpError.InnerException as Http2ProtocolException;
                 Assert.IsNotNull(pex, ex.ToString());
@@ -466,7 +466,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = 0
                 }, cts.Token);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 Assert.IsInstanceOf<Http2ProtocolException>(ex.HttpError.InnerException);
 
@@ -514,7 +514,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = 1
                 }, cts.Token);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 Assert.IsInstanceOf<Http2ProtocolException>(ex.HttpError.InnerException);
 
@@ -554,7 +554,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = 3
                 }, cts.Token);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 Assert.IsInstanceOf<Http2ProtocolException>(ex.HttpError.InnerException);
 

@@ -487,16 +487,17 @@ namespace TurboHTTP.WebSocket
 
                 if (frame.Opcode == WebSocketOpcode.Pong)
                 {
+                    // #1130: the Ping this Pong may answer is read before the Pong is published (_lastPongTimestamp,
+                    // _pongWaiter): the keep-alive loop publishes its next Ping only after it saw this Pong, so a
+                    // timely echo is always matched against its own Ping, however late this thread runs on.
+                    var lastPing = Volatile.Read(ref _lastPing);
                     long pongTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
                     Interlocked.Exchange(ref _lastPongTimestamp, pongTimestamp);
                     // RFC 6455 section 5.5.3: a Pong echoes its Ping's payload, here the 8-byte keep-alive counter.
                     bool hasPongCounter = frame.Payload.Length == 8;
-                    long pongCounter = 0;
-                    if (hasPongCounter)
-                    {
-                        pongCounter = unchecked((long)BinaryPrimitives.ReadUInt64BigEndian(frame.Payload.Span));
-                        Interlocked.Exchange(ref _lastPongCounter, pongCounter);
-                    }
+                    long pongCounter = hasPongCounter
+                        ? unchecked((long)BinaryPrimitives.ReadUInt64BigEndian(frame.Payload.Span))
+                        : 0;
 
                     Interlocked.Exchange(ref _pongWaiter, null)?.TrySetResult(pongTimestamp);
                     _metrics?.RecordPongReceived();
@@ -504,7 +505,6 @@ namespace TurboHTTP.WebSocket
                     // #1126: read once; FinalizeClose (an Abort on another thread) clears the field.
                     // #1130: an RTT sample only for the Pong that echoes the last Ping's counter, against that Ping's
                     // timestamp; an unsolicited Pong or a stale echo is no measurement.
-                    var lastPing = Volatile.Read(ref _lastPing);
                     var healthMonitor = Volatile.Read(ref _healthMonitor);
                     if (healthMonitor != null &&
                         hasPongCounter &&

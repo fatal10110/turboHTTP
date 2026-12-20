@@ -41,7 +41,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await serverCodec.WriteFrameAsync(BuildFieldsFrame(headers.StreamId,
                     new List<(string, string)> { (":status", hostileStatus) }, endStream: true), cts.Token);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(
                     async () => await WithWatchdogResult(responseTask, cts.Token));
                 StringAssert.Contains("Invalid :status value", ex.HttpError.Message);
                 StringAssert.DoesNotContain("forged", ex.HttpError.Message);
@@ -82,7 +82,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                         cts.Token);
                 }
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(
                     async () => await WithWatchdogResult(responseTask, cts.Token));
                 StringAssert.Contains("Unexpected pseudo-header", ex.HttpError.Message);
                 AssertSafeMalformedMessage(ex);
@@ -176,7 +176,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                         BuildResponseHeadersFrame(headers.StreamId, 103, endStream: false), cts.Token);
                 }
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(
                     async () => await WithWatchdogResult(responseTask, cts.Token));
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 StringAssert.Contains("Malformed HTTP/2 response", ex.HttpError.Message);
@@ -208,7 +208,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await serverCodec.WriteFrameAsync(BuildFieldsFrame(headers.StreamId,
                     new List<(string, string)> { (":status", "200"), (fieldName, "v") }, endStream: true), cts.Token);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(
                     async () => await WithWatchdogResult(responseTask, cts.Token));
                 StringAssert.Contains("Malformed HTTP/2 response", ex.HttpError.Message);
 

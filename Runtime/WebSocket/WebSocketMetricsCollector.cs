@@ -4,7 +4,11 @@ namespace TurboHTTP.WebSocket
 {
     internal sealed class WebSocketMetricsCollector
     {
-        private static readonly double StopwatchFrequency = System.Diagnostics.Stopwatch.Frequency;
+        // TimeSpan ticks per Stopwatch tick. The conversion goes through TimeSpan.FromTicks, which is exact on every
+        // runtime: TimeSpan.FromSeconds rounds to whole milliseconds on the .NET Framework class library Unity's Mono
+        // and IL2CPP use (#1522), so a sub-millisecond interval or RTT came out as zero there.
+        private static readonly double TimeSpanTicksPerStopwatchTick =
+            (double)TimeSpan.TicksPerSecond / System.Diagnostics.Stopwatch.Frequency;
         // Lock-based counters avoid torn 64-bit writes/reads on 32-bit IL2CPP targets.
         private readonly object _gate = new object();
 
@@ -67,20 +71,6 @@ namespace TurboHTTP.WebSocket
                     _bytesReceived += byteCount;
 
                 _framesReceived++;
-                TouchActivity_NoLock();
-            }
-        }
-
-        public void RecordFramesReceived(int frameCount, int byteCount)
-        {
-            lock (_gate)
-            {
-                if (byteCount > 0)
-                    _bytesReceived += byteCount;
-
-                if (frameCount > 0)
-                    _framesReceived += frameCount;
-
                 TouchActivity_NoLock();
             }
         }
@@ -199,12 +189,24 @@ namespace TurboHTTP.WebSocket
             if (fromTimestamp <= 0)
                 return TimeSpan.Zero;
 
-            long now = System.Diagnostics.Stopwatch.GetTimestamp();
-            long delta = now - fromTimestamp;
-            if (delta <= 0)
+            return StopwatchDeltaToTimeSpan(System.Diagnostics.Stopwatch.GetTimestamp() - fromTimestamp);
+        }
+
+        /// <summary>
+        /// Converts a Stopwatch tick delta to a <see cref="TimeSpan"/> at tick precision (zero for a delta of zero
+        /// or less, <see cref="TimeSpan.MaxValue"/> past its range). Shared by the connection's RTT and keep-alive
+        /// timing.
+        /// </summary>
+        internal static TimeSpan StopwatchDeltaToTimeSpan(long stopwatchDelta)
+        {
+            if (stopwatchDelta <= 0)
                 return TimeSpan.Zero;
 
-            return TimeSpan.FromSeconds(delta / StopwatchFrequency);
+            double ticks = stopwatchDelta * TimeSpanTicksPerStopwatchTick;
+            if (ticks >= long.MaxValue)
+                return TimeSpan.MaxValue;
+
+            return TimeSpan.FromTicks((long)ticks);
         }
     }
 }

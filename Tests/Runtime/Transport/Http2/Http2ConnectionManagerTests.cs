@@ -230,7 +230,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     BuildGoAwayFrame(lastStreamId: 0, errorCode: 0),
                     cts.Token);
 
-                var error = await TestHelpers.AssertThrowsAsync<UHttpException>(
+                var error = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(
                     async () => await responseTask);
                 Assert.AreEqual(UHttpErrorType.NetworkError, error.HttpError.Type);
                 StringAssert.Contains("GOAWAY", error.Message);

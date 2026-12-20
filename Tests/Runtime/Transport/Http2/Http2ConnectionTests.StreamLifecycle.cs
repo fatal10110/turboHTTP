@@ -184,7 +184,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await serverCodec.WriteFrameAsync(
                     BuildResponseHeadersFrame(headers.StreamId, 103, endStream: true), cts.Token);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(
                     async () => await WithWatchdogResult(responseTask, cts.Token));
                 StringAssert.Contains("Malformed HTTP/2 response", ex.HttpError.Message);
                 Http2FailureAssert.IsProtocolError(ex, Http2ErrorCode.ProtocolError);
@@ -219,7 +219,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = block.Length
                 }, cts.Token);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(
                     async () => await WithWatchdogResult(responseTask, cts.Token));
                 StringAssert.Contains(":status", ex.HttpError.Message);
 
@@ -248,7 +248,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     headers.StreamId, 200, new Dictionary<string, string> { { "content-length", "10" } }), cts.Token);
                 await serverCodec.WriteFrameAsync(BuildDataFrame(headers.StreamId, "abcd", endStream: true), cts.Token);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(
                     async () => await WithWatchdogResult(responseTask, cts.Token));
                 StringAssert.Contains("content-length", ex.HttpError.Message);
                 Http2FailureAssert.IsProtocolError(ex, Http2ErrorCode.ProtocolError);
@@ -310,7 +310,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     new Dictionary<string, string> { { "content-length", "10" } },
                     endStream: true), cts.Token);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(
                     async () => await WithWatchdogResult(responseTask, cts.Token));
                 StringAssert.Contains("content-length", ex.HttpError.Message);
                 Http2FailureAssert.IsProtocolError(ex, Http2ErrorCode.ProtocolError);
@@ -344,7 +344,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await serverCodec.WriteFrameAsync(BuildTrailingHeadersFrame(
                     headers.StreamId, new Dictionary<string, string> { { "x-checksum", "1" } }), cts.Token);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(
                     async () => await WithWatchdogResult(responseTask, cts.Token));
                 StringAssert.Contains("content-length", ex.HttpError.Message);
                 Http2FailureAssert.IsProtocolError(ex, Http2ErrorCode.ProtocolError);

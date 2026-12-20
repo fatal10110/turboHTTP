@@ -234,7 +234,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = headerBlock.Length
                 }, cts.Token);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(
                     async () => await WithWatchdog(responseTask, cts.Token));
                 Assert.That(ex.Message, Does.Contain(expectedReason));
 

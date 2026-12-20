@@ -173,7 +173,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 },
                 handshakeTimeoutMillis: 30000);
 
-            var ex = AssertAsync.ThrowsAsync<OperationCanceledException>(
+            var ex = AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(
                 async () => await provider.WrapAsync(new DisposeCountingStream(), "localhost", Http11Only, cts.Token));
 
             Assert.AreEqual(cts.Token, ex.CancellationToken);

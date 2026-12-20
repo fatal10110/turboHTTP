@@ -2,8 +2,8 @@
   <!--
     Parser fuzz harness (#112). Not a Unity assembly: Tools~ is ignored by Unity. It links the
     shadow-build DLLs (Tools~/ci/shadow_build.py) so it exercises the netstandard2.1 assemblies the
-    analyzers checked. The assembly name matches the InternalsVisibleTo grant in
-    Runtime/Transport/AssemblyInfo.cs. Run it through Tools~/fuzz/run.sh (README.md).
+    analyzers checked. The assembly name matches the InternalsVisibleTo grants in the AssemblyInfo.cs of
+    Runtime/Core, Transport, WebSocket, Middleware and Cache. Run it through Tools~/fuzz/run.sh (README.md).
 
     Two drivers:
       default             the built-in seeded mutation loop (no coverage guidance, no extra packages)
@@ -34,8 +34,15 @@
     <Reference Include="TurboHTTP.Transport" HintPath="$(ShadowBin)TurboHTTP.Transport.dll" />
     <Reference Include="TurboHTTP.WebSocket" HintPath="$(ShadowBin)TurboHTTP.WebSocket.dll" />
     <Reference Include="TurboHTTP.JSON" HintPath="$(ShadowBin)TurboHTTP.JSON.dll" />
+    <Reference Include="TurboHTTP.Middleware" HintPath="$(ShadowBin)TurboHTTP.Middleware.dll" />
+    <Reference Include="TurboHTTP.Cache" HintPath="$(ShadowBin)TurboHTTP.Cache.dll" />
     <!-- TurboHTTP.Core links UnityEngine (PlatformInfo/PlatformConfig); no fuzz target calls it. -->
     <Reference Include="UnityEngine" HintPath="$(UnityManaged)UnityEngine.dll" Private="true" />
     <Reference Include="UnityEngine.CoreModule" HintPath="$(UnityManaged)UnityEngine.CoreModule.dll" Private="true" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- One mutator source for the harness and the Unity regression tests (#886); its NUnit helpers
+         (SeededMutator.Runner.cs) stay out. -->
+    <Compile Include="$(RepoRoot)Tests/Runtime/SeededMutator.cs" Link="SeededMutator.cs" />
   </ItemGroup>
 </Project>

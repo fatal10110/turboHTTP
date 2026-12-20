@@ -107,7 +107,7 @@ namespace TurboHTTP.Tests.Auth
                 var waiter = oauth.GetValidTokenAsync(Key, NewRefreshRequest(), CancellationToken.None);
 
                 starterCts.Cancel();
-                await TestHelpers.AssertThrowsAsync<OperationCanceledException>(async () => await starter);
+                await TestHelpers.AssertThrowsInstanceOfAsync<OperationCanceledException>(async () => await starter);
                 Assert.IsFalse(waiter.IsCompleted, "the shared refresh must survive the starter's cancellation");
 
                 gate.TrySetResult(true);

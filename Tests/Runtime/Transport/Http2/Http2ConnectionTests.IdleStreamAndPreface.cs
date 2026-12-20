@@ -51,7 +51,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 int idleId = evenId ? 2 : headers.StreamId + 2;
                 await serverCodec.WriteFrameAsync(BuildFrameOnStream(kind, idleId), cts.Token);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 var pex = ex.HttpError.InnerException as Http2ProtocolException;
                 Assert.IsNotNull(pex, ex.ToString());
@@ -187,7 +187,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await WritePushPromiseAsync(serverCodec, serverEncoder, headers.StreamId, promisedStreamId: 2, cts.Token);
                 await WritePushPromiseAsync(serverCodec, serverEncoder, headers.StreamId, secondPromisedId, cts.Token);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 var pex = ex.HttpError.InnerException as Http2ProtocolException;
                 Assert.IsNotNull(pex, ex.ToString());
                 Assert.AreEqual(Http2ErrorCode.ProtocolError, pex.ErrorCode);
@@ -259,7 +259,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await serverCodec.WriteFrameAsync(first, cts.Token);
 
                 // Fails with the protocol error, not at the 5 s SETTINGS ACK timeout.
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await initTask);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await initTask);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type, ex.ToString());
                 var pex = ex.HttpError.InnerException as Http2ProtocolException;
                 Assert.IsNotNull(pex, ex.ToString());

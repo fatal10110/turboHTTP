@@ -60,7 +60,7 @@ build=(dotnet build "Tools~/fuzz/TurboHTTP.Fuzz.csproj" -c Release -nologo -v q)
 rm -rf "${out:?}/bin" "${out:?}/obj"
 "${build[@]}"
 if [ "$driver" = libfuzzer ]; then
-  for dll in TurboHTTP.Core TurboHTTP.Transport TurboHTTP.WebSocket TurboHTTP.JSON; do
+  for dll in TurboHTTP.Core TurboHTTP.Transport TurboHTTP.WebSocket TurboHTTP.JSON TurboHTTP.Middleware TurboHTTP.Cache; do
     sharpfuzz "$bin/$dll.dll"
   done
 fi
@@ -80,7 +80,10 @@ for target in "${targets[@]}"; do
   corpus="Tools~/fuzz/corpus/$target"
   artifacts="$out/artifacts/$target"
   mkdir -p "$artifacts"
-  echo "== $target ($driver)"
+  case "$driver" in
+    replay) echo "== $target (replay)" ;;
+    *) echo "== $target ($driver, seed $seed)" ;;
+  esac
   # Instrumented DLLs write coverage into the shared memory libfuzzer-dotnet maps; run outside it they
   # crash with AccessViolationException. libFuzzer executes every seed corpus file first anyway.
   if [ "$driver" != libfuzzer ]; then
@@ -93,9 +96,11 @@ for target in "${targets[@]}"; do
         --max-len "$max_len" --artifacts "$artifacts" || status=1
       ;;
     libfuzzer)
-      # New inputs go to the work corpus (first directory); the committed corpus stays read-only.
+      # New inputs go to the work corpus (first directory); the committed corpus stays read-only. The
+      # weekly workflow restores and saves the work corpus with actions/cache, so it grows across runs (#902).
       work="$out/work/$target"
       mkdir -p "$work"
+      echo "work corpus $work: $(find "$work" -type f | wc -l | tr -d ' ') inputs"
       flags=(-timeout=30 -rss_limit_mb=2560 -max_len="$max_len" -seed="$seed" -print_final_stats=1
         -artifact_prefix="$artifacts/")
       [ -n "$runs" ] && flags+=(-runs="$runs")
