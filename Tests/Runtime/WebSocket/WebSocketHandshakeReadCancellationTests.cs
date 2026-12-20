@@ -97,6 +97,7 @@ namespace TurboHTTP.Tests.WebSocket
                     new Uri("wss://origin.test/socket"),
                     new WebSocketProxySettings(new Uri("http://proxy.test:8080")),
                     allowCleartextCredentials: false,
+                    includeAuth: false,
                     cts.Token);
                 await AssertCompletesAsync(stream.ReadPending, "the CONNECT reply read never started");
                 cts.Cancel();
@@ -125,6 +126,7 @@ namespace TurboHTTP.Tests.WebSocket
                         new Uri("http://proxy.test:8080"),
                         new ProxyCredentials("user", "pass")),
                     allowCleartextCredentials: true,
+                    includeAuth: false,
                     cts.Token);
                 await AssertCompletesAsync(stream.ReadPending, "the authenticated CONNECT reply read never started");
                 cts.Cancel();

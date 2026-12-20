@@ -140,67 +140,87 @@ namespace TurboHTTP.WebSocket.Transport
 
             var addresses = await ResolveDnsAsync(connectHost, options.DnsTimeoutMs, _dnsResolver, ct).ConfigureAwait(false);
 
-            Socket socket;
-            try
+            // #1088: a Basic 407 the proxy will not follow with another CONNECT on the same connection
+            // is answered once on a new one (includeProxyAuth), as the HTTP transport does. The second
+            // pass never asks for another reconnect (the helper answers a 407 only once).
+            var includeProxyAuth = false;
+            while (true)
             {
-                // An IPv4 literal without an IPv4 route retries through NAT64 synthesis (#167).
-                socket = await Nat64AddressSynthesizer.ConnectWithLiteralFallbackAsync(
-                    connectHost,
-                    addresses,
-                    candidates => ConnectSocketAsync(candidates, connectPort, options.ConnectTimeout, ct),
-                    name => ResolveDnsAsync(name, options.DnsTimeoutMs, _dnsResolver, ct),
-                    ct).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (
-                IsFailureFromCancellation(ex, ct) ||
-                (useProxy && !(ex is WebSocketException) && !(ex is OperationCanceledException)))
-            {
-                // One clause: under IL2CPP an exception thrown by an earlier clause of a filtered try is
-                // caught by a later one (#320).
-                if (IsFailureFromCancellation(ex, ct))
+                Socket socket;
+                try
+                {
+                    // An IPv4 literal without an IPv4 route retries through NAT64 synthesis (#167).
+                    socket = await Nat64AddressSynthesizer.ConnectWithLiteralFallbackAsync(
+                        connectHost,
+                        addresses,
+                        candidates => ConnectSocketAsync(candidates, connectPort, options.ConnectTimeout, ct),
+                        name => ResolveDnsAsync(name, options.DnsTimeoutMs, _dnsResolver, ct),
+                        ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (
+                    IsFailureFromCancellation(ex, ct) ||
+                    (useProxy && !(ex is WebSocketException) && !(ex is OperationCanceledException)))
+                {
+                    // One clause: under IL2CPP an exception thrown by an earlier clause of a filtered try is
+                    // caught by a later one (#320).
+                    if (IsFailureFromCancellation(ex, ct))
+                        throw new OperationCanceledException("WebSocket connect was canceled.", ex, ct);
+
+                    throw new WebSocketException(
+                        WebSocketError.ProxyConnectionFailed,
+                        "Failed to connect to the configured proxy endpoint.",
+                        ex);
+                }
+
+                // The stream owns the socket; it keeps the handle until a read pending at disposal ended (#384).
+                Stream stream = new HoldingNetworkStream(socket);
+
+                // #226 (same pattern as #162 in RawSocketTransport): Mono/IL2CPP NetworkStream ignores the
+                // token once a read is pending, so a proxy that never answers CONNECT or a server that
+                // stalls the TLS handshake would hold this call past the handshake timeout. Disposing the
+                // stream (and the socket it owns) on cancellation faults the pending read; the fault is
+                // reported as cancellation, never as a proxy or tunnel failure.
+                Stream connected;
+                var disposeOnCancel = RegisterDisposeOnCancel(stream, socket, ct);
+                try
+                {
+                    connected = await EstablishStreamAsync(
+                            stream, uri, host, tlsProvider, useProxy, proxySettings, options, includeProxyAuth, ct)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception ex) when (IsFailureFromCancellation(ex, ct))
+                {
+                    stream.Dispose();
                     throw new OperationCanceledException("WebSocket connect was canceled.", ex, ct);
+                }
+                finally
+                {
+                    disposeOnCancel.Dispose();
+                }
 
-                throw new WebSocketException(
-                    WebSocketError.ProxyConnectionFailed,
-                    "Failed to connect to the configured proxy endpoint.",
-                    ex);
-            }
+                if (connected == null)
+                {
+                    // This connection is done (the proxy closes it, or the 407 body has no known end);
+                    // it is disposed here, its one owner, before the new connection is opened.
+                    stream.Dispose();
+                    if (ct.IsCancellationRequested)
+                        throw new OperationCanceledException("WebSocket connect was canceled.", ct);
 
-            // The stream owns the socket; it keeps the handle until a read pending at disposal ended (#384).
-            Stream stream = new HoldingNetworkStream(socket);
+                    includeProxyAuth = true;
+                    continue;
+                }
 
-            // #226 (same pattern as #162 in RawSocketTransport): Mono/IL2CPP NetworkStream ignores the
-            // token once a read is pending, so a proxy that never answers CONNECT or a server that
-            // stalls the TLS handshake would hold this call past the handshake timeout. Disposing the
-            // stream (and the socket it owns) on cancellation faults the pending read; the fault is
-            // reported as cancellation, never as a proxy or tunnel failure.
-            Stream connected;
-            var disposeOnCancel = RegisterDisposeOnCancel(stream, socket, ct);
-            try
-            {
-                connected = await EstablishStreamAsync(
-                    stream, uri, host, tlsProvider, useProxy, proxySettings, options, ct).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (IsFailureFromCancellation(ex, ct))
-            {
-                stream.Dispose();
-                throw new OperationCanceledException("WebSocket connect was canceled.", ex, ct);
-            }
-            finally
-            {
-                disposeOnCancel.Dispose();
-            }
+                if (ct.IsCancellationRequested)
+                {
+                    // The token fired after the last read completed: the callback may already have
+                    // disposed the stream, so it is never handed out.
+                    connected.Dispose();
+                    stream.Dispose();
+                    throw new OperationCanceledException("WebSocket connect was canceled.", ct);
+                }
 
-            if (ct.IsCancellationRequested)
-            {
-                // The token fired after the last read completed: the callback may already have
-                // disposed the stream, so it is never handed out.
-                connected.Dispose();
-                stream.Dispose();
-                throw new OperationCanceledException("WebSocket connect was canceled.", ct);
+                return connected;
             }
-
-            return connected;
         }
 
         private async Task<Stream> EstablishStreamAsync(
@@ -211,6 +231,7 @@ namespace TurboHTTP.WebSocket.Transport
             bool useProxy,
             WebSocketProxySettings proxySettings,
             WebSocketConnectionOptions options,
+            bool includeProxyAuth,
             CancellationToken ct)
         {
             if (Volatile.Read(ref _disposed) != 0)
@@ -223,9 +244,15 @@ namespace TurboHTTP.WebSocket.Transport
             {
                 try
                 {
-                    stream = await ProxyTunnelConnector.EstablishAsync(
-                            stream, uri, proxySettings, options.AllowCleartext, ct)
+                    var tunnel = await ProxyTunnelConnector.EstablishAsync(
+                            stream, uri, proxySettings, options.AllowCleartext, includeProxyAuth, ct)
                         .ConfigureAwait(false);
+
+                    // Null: reconnect with credentials (#1088); the caller owns and disposes this stream.
+                    if (tunnel == null)
+                        return null;
+
+                    stream = tunnel;
                 }
                 catch (Exception ex)
                 {

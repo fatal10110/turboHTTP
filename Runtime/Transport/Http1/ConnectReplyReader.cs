@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
@@ -177,6 +178,9 @@ namespace TurboHTTP.Transport.Http1
             }
 
             var headers = new HttpHeaders();
+            string pendingName = null;
+            string pendingValue = null;
+            StringBuilder foldedValue = null;
             while (true)
             {
                 var line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
@@ -184,27 +188,78 @@ namespace TurboHTTP.Transport.Http1
                     throw Fail("Proxy closed the connection before the CONNECT response header block ended.");
 
                 if (line.Length == 0)
+                {
+                    if (pendingName != null)
+                        AddField(headers, pendingName, pendingValue, foldedValue);
                     break;
+                }
+
+                if (HttpFieldSyntax.IsOws(line[0]))
+                {
+                    // RFC 9112 section 2.2: whitespace between the status line and the first field
+                    // line is invalid; it is not a fold of anything.
+                    if (pendingName == null)
+                        throw Fail("Invalid proxy CONNECT response header: Whitespace-led line before the first response header field.");
+
+                    // RFC 9112 section 5.2 (#1461): a recipient of an obs-fold in a response replaces
+                    // it with SP before interpreting the field, like the main parser. The line was
+                    // already charged to the LineReader's per-line and header-block caps.
+                    foldedValue = AppendContinuation(foldedValue ?? new StringBuilder(pendingValue), line);
+                    continue;
+                }
+
+                if (pendingName != null)
+                {
+                    AddField(headers, pendingName, pendingValue, foldedValue);
+                    foldedValue = null;
+                }
 
                 // RFC 9112 sections 5.1 and 5.2, RFC 9110 sections 5.1 and 5.5 (#624): no line is
-                // skipped; whitespace before the colon, obs-fold, a non-token name, a missing colon and
+                // skipped; whitespace before the colon, a non-token name, a missing colon and
                 // NUL/C0/DEL in a value fail the reply, with the main parser's fixed error text.
-                if (!HttpResponseHeadReader.TryParseHeaderField(line.AsSpan(), out var name, out var value, out var fieldError))
+                if (!HttpResponseHeadReader.TryParseHeaderField(line.AsSpan(), out pendingName, out pendingValue, out var fieldError))
                     throw Fail("Invalid proxy CONNECT response header: " + fieldError + ".");
-
-                try
-                {
-                    headers.Add(name, value);
-                }
-                catch (ArgumentException)
-                {
-                    // Never a raw ArgumentException (UHttpErrorType.Unknown) for a peer fault; the
-                    // inner exception is dropped so no peer text reaches the error.
-                    throw Fail("Invalid proxy CONNECT response header.");
-                }
             }
 
             return new ConnectReply(statusCode, headers, isHttp10);
+        }
+
+        // Joins one obs-fold continuation line to the pending value with a single SP (RFC 9112 section 5.2).
+        private static StringBuilder AppendContinuation(StringBuilder foldedValue, string line)
+        {
+            var continuation = HttpFieldSyntax.TrimOws(line.AsSpan());
+            if (continuation.Length != 0)
+            {
+                if (foldedValue.Length != 0)
+                    foldedValue.Append(' ');
+                foldedValue.Append(continuation);
+            }
+
+            return foldedValue;
+        }
+
+        // Adds one parsed field. A value joined from obs-fold lines (foldedValue non-null) is checked
+        // again as a whole: the continuation text was never checked (RFC 9112 section 5.2).
+        private static void AddField(HttpHeaders headers, string name, string value, StringBuilder foldedValue)
+        {
+            if (foldedValue != null)
+            {
+                value = foldedValue.ToString();
+                var reason = HttpFieldSyntax.GetFieldValueRejectReason(name, value);
+                if (reason != null)
+                    throw Fail("Invalid proxy CONNECT response header: Response header " + reason + ".");
+            }
+
+            try
+            {
+                headers.Add(name, value);
+            }
+            catch (ArgumentException)
+            {
+                // Never a raw ArgumentException (UHttpErrorType.Unknown) for a peer fault; the
+                // inner exception is dropped so no peer text reaches the error.
+                throw Fail("Invalid proxy CONNECT response header.");
+            }
         }
 
         /// <summary>
