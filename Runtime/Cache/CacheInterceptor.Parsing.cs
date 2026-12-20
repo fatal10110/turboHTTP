@@ -251,6 +251,7 @@ namespace TurboHTTP.Cache
             // conservative max with apparent_age is optional and would reintroduce the device clock skew).
             // The entry is stale once corrected_initial_age + resident_time reaches the lifetime.
             var upstreamAgeSeconds = ParseAgeSeconds(headers);
+            // Whole-second Age (an int): exact on every runtime, second resolution by design (#1557).
             var remainingLifetime = freshnessLifetime.Value - TimeSpan.FromSeconds(upstreamAgeSeconds);
             return AddClamped(nowUtc, remainingLifetime);
         }

@@ -282,7 +282,11 @@ namespace TurboHTTP.Unity
                     return;
 
                 var queueLatencyTicks = Stopwatch.GetTimestamp() - item.EnqueueTimestamp;
-                var queueLatency = TimeSpan.FromSeconds(queueLatencyTicks / (double)Stopwatch.Frequency);
+                // Tick precise: TimeSpan.FromSeconds(double) rounds to whole milliseconds on Unity's Mono
+                // runtime (#1557), which would report most queue latencies as zero.
+                var queueLatency = queueLatencyTicks <= 0
+                    ? TimeSpan.Zero
+                    : TimeSpan.FromTicks((long)(queueLatencyTicks * ((double)TimeSpan.TicksPerSecond / Stopwatch.Frequency)));
 
                 var texture = await item.DecodeAsync(item.CancellationToken).ConfigureAwait(false);
                 item.Task.TrySetResult(new ScheduledTextureDecodeResult(texture, queueLatency));

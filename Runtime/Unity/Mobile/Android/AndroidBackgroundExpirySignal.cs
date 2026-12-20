@@ -172,13 +172,16 @@ namespace TurboHTTP.Unity.Mobile.Android
         {
             get
             {
+                // Whole configured milliseconds: exact on every runtime, millisecond resolution by design.
                 if (!AndroidAppPauseSource.TryGetPauseStart(out var pausedAt))
                     return TimeSpan.FromMilliseconds(_budgetMilliseconds);
 
+                // Tick precise: TimeSpan.FromSeconds(double) rounds to whole milliseconds on Unity's Mono
+                // runtime (#1557). left is at most the configured budget, so the cast cannot overflow.
                 var left = pausedAt + _budgetTicks - Stopwatch.GetTimestamp();
                 return left <= 0
                     ? TimeSpan.Zero
-                    : TimeSpan.FromSeconds(left / (double)Stopwatch.Frequency);
+                    : TimeSpan.FromTicks((long)(left * ((double)TimeSpan.TicksPerSecond / Stopwatch.Frequency)));
             }
         }
 

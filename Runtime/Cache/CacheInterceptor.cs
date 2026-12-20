@@ -1269,6 +1269,7 @@ namespace TurboHTTP.Cache
             if (_policy.EnableHeuristicFreshness && TryGetHeuristicLifetime(statusCode, headers, out var heuristicLifetime))
             {
                 // Like an explicit lifetime, counted from the corrected initial age (RFC 9111 section 4.2.3).
+                // Whole-second Age (an int): exact on every runtime, second resolution by design (#1557).
                 expiresAtUtc = AddClamped(nowUtc, heuristicLifetime - TimeSpan.FromSeconds(ParseAgeSeconds(headers)));
                 return true;
             }
@@ -1435,6 +1436,7 @@ namespace TurboHTTP.Cache
             if (requestCacheControl.MaxAge.HasValue)
             {
                 var residentTime = nowUtc > entry.CachedAtUtc ? nowUtc - entry.CachedAtUtc : TimeSpan.Zero;
+                // Whole-second Age (an int): exact on every runtime, second resolution by design (#1557).
                 var age = TimeSpan.FromSeconds(ParseAgeSeconds(entry.Headers)) + residentTime;
                 if (age > requestCacheControl.MaxAge.Value)
                     return false;

@@ -49,7 +49,8 @@ namespace TurboHTTP.WebSocket
                     nameof(maxDelay),
                     "Max delay must be <= int.MaxValue milliseconds (about 24.8 days).");
             }
-            if (backoffMultiplier < 1.0)
+            // Negated so NaN is rejected too: a NaN multiplier would make every delay after the first NaN.
+            if (!(backoffMultiplier >= 1.0))
                 throw new ArgumentOutOfRangeException(nameof(backoffMultiplier), "Backoff multiplier must be >= 1.0.");
             if (jitterFactor < 0.0 || jitterFactor > 1.0)
             {
@@ -120,7 +121,12 @@ namespace TurboHTTP.WebSocket
             if (rawDelayMs > cappedMaxMs)
                 rawDelayMs = cappedMaxMs;
 
-            return TimeSpan.FromMilliseconds(rawDelayMs);
+            // MaxDelay itself at the cap, so no double round trip can exceed the Task.Delay limit (#1142). Below it
+            // the conversion is tick precise: TimeSpan.FromMilliseconds(double) rounds to whole milliseconds on
+            // Unity's Mono runtime (#1557); rawDelayMs is then in [0, int.MaxValue ms), so the cast cannot overflow.
+            return rawDelayMs >= cappedMaxMs
+                ? MaxDelay
+                : TimeSpan.FromTicks((long)(rawDelayMs * TimeSpan.TicksPerMillisecond));
         }
 
         /// <summary>Whether the 1-based <paramref name="attempt"/> may run after a close with <paramref name="closeCode"/> (null when no close code applies).</summary>
