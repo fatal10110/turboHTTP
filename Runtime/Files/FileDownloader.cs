@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -20,15 +21,42 @@ namespace TurboHTTP.Files
     /// </summary>
     public class DownloadProgress
     {
+        /// <summary>
+        /// Bytes of the file on disk so far, including the partial a resumed download continued.
+        /// </summary>
         public long BytesDownloaded { get; set; }
+
+        /// <summary>
+        /// Expected size of the complete file: the resumed partial plus the response's
+        /// <c>Content-Length</c>; 0 when the response has no valid <c>Content-Length</c>.
+        /// </summary>
         public long TotalBytes { get; set; }
+
+        /// <summary>
+        /// <see cref="BytesDownloaded"/> as a percentage of <see cref="TotalBytes"/> (0 to 100);
+        /// 0 while <see cref="TotalBytes"/> is unknown.
+        /// </summary>
         public float Percentage => TotalBytes > 0 ? (float)BytesDownloaded / TotalBytes * 100f : 0f;
+
+        /// <summary>
+        /// Time since the download started, measured with a monotonic clock
+        /// (<see cref="System.Diagnostics.Stopwatch"/>), so a wall-clock change does not affect it.
+        /// </summary>
         public TimeSpan Elapsed { get; set; }
+
+        /// <summary>
+        /// Average transfer rate of this call in bytes per second: bytes received by this call
+        /// (a resumed partial is not counted) divided by <see cref="Elapsed"/>; 0 before any time
+        /// has elapsed.
+        /// </summary>
         public double SpeedBytesPerSecond { get; set; }
     }
 
     /// <summary>
     /// Options for file downloads.
+    /// <para><see cref="FileDownloader.DownloadFileAsync"/> reads every option once, when it is
+    /// called: changing an instance while a download runs (for example from the
+    /// <see cref="Progress"/> callback) affects only later downloads.</para>
     /// </summary>
     public class DownloadOptions
     {
@@ -104,9 +132,22 @@ namespace TurboHTTP.Files
     /// </summary>
     public class DownloadResult
     {
+        /// <summary>Full (canonicalized) path of the downloaded file.</summary>
         public string FilePath { get; set; }
+
+        /// <summary>Size of the downloaded file in bytes, including a resumed partial.</summary>
         public long FileSize { get; set; }
+
+        /// <summary>
+        /// Duration of the download, from the start of the call to the commit of the file, measured
+        /// with a monotonic clock (<see cref="System.Diagnostics.Stopwatch"/>).
+        /// </summary>
         public TimeSpan ElapsedTime { get; set; }
+
+        /// <summary>
+        /// <c>true</c> when an existing <c>.part</c> file was continued with a range request;
+        /// <c>false</c> when the file was downloaded from the start.
+        /// </summary>
         public bool WasResumed { get; set; }
     }
 
@@ -192,6 +233,11 @@ namespace TurboHTTP.Files
         /// </summary>
         public string BasePath { get; set; }
 
+        /// <summary>
+        /// Creates a downloader that sends its requests through <paramref name="client"/> (its
+        /// interceptors, timeouts and transport apply). The client is not owned or disposed.
+        /// </summary>
+        /// <exception cref="ArgumentNullException"><paramref name="client"/> is null.</exception>
         public FileDownloader(UHttpClient client)
         {
             _client = client ?? throw new ArgumentNullException(nameof(client));
@@ -248,65 +294,105 @@ namespace TurboHTTP.Files
                     nameof(options));
             }
 
-            // Read once: the bound must not change while the body streams (0 = unlimited).
-            long maxBytes = options.MaxBytes;
-
             // Path traversal protection: canonicalize and validate against BasePath
             destinationPath = Path.GetFullPath(destinationPath);
-            var partPath = destinationPath + PartFileSuffix;
-            var validatorPath = destinationPath + ValidatorFileSuffix;
+
+            // Every option is read here, once (#1019): a caller or progress callback that changes
+            // the options while the body streams cannot change this download's resume, progress,
+            // checksum or size rules.
+            var session = new DownloadSession(url, destinationPath, options);
             if (BasePath != null)
-                EnsureWithinBasePath(BasePath, destinationPath, partPath, validatorPath);
+                EnsureWithinBasePath(BasePath, destinationPath, session.PartPath, session.ValidatorPath);
 
-            var startTime = DateTime.UtcNow;
-            long existingSize = 0;
-            string ifRange = null;
+            // Monotonic: a wall-clock adjustment cannot make the elapsed time jump or go negative.
+            var timer = Stopwatch.StartNew();
+            FindResumablePartial(session);
 
-            // Resume only a partial file whose strong validator was recorded when it was started
-            // (RFC 9110 section 13.1.5: If-Range needs a strong validator). The destination path
-            // itself always holds a complete file and is never appended to.
-            if (options.EnableResume && File.Exists(partPath))
+            UHttpStreamingResponse response = await NegotiateResponseAsync(session, cancellationToken)
+                .ConfigureAwait(false);
+            try
             {
-                // Only a partial started for this same URL is resumed (#1027).
-                ifRange = TryReadValidator(validatorPath, url);
-                if (ifRange != null)
-                    existingSize = new FileInfo(partPath).Length;
-                if (existingSize <= 0)
-                {
-                    existingSize = 0;
-                    ifRange = null;
-                }
+                PrepareDestination(session, response, out long totalSize, out long expectedCompleteLength);
+                await WritePartFileAsync(
+                        session,
+                        response,
+                        totalSize,
+                        expectedCompleteLength,
+                        timer,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                return CommitDownload(session, timer);
+            }
+            finally
+            {
+                await response.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>
+        /// Resume only a partial file whose strong validator was recorded when it was started
+        /// (RFC 9110 section 13.1.5: If-Range needs a strong validator). The destination path
+        /// itself always holds a complete file and is never appended to.
+        /// </summary>
+        private static void FindResumablePartial(DownloadSession session)
+        {
+            if (!session.EnableResume || !File.Exists(session.PartPath))
+                return;
+
+            // Only a partial started for this same URL is resumed (#1027).
+            string ifRange = TryReadValidator(session.ValidatorPath, session.Url);
+            long existingSize = 0;
+            if (ifRange != null)
+                existingSize = new FileInfo(session.PartPath).Length;
+            if (existingSize <= 0)
+            {
+                existingSize = 0;
+                ifRange = null;
             }
 
+            session.ExistingSize = existingSize;
+            session.IfRange = ifRange;
+        }
+
+        /// <summary>
+        /// Sends the (range) request and settles whether the partial is continued: a restart, a
+        /// non-success status or an unsolicited 206 is handled here. Returns the response whose body
+        /// is written, owned by the caller; on an exception no response is left open.
+        /// </summary>
+        private async Task<UHttpStreamingResponse> NegotiateResponseAsync(
+            DownloadSession session,
+            CancellationToken cancellationToken)
+        {
             UHttpStreamingResponse response = await SendDownloadRequestAsync(
-                    url,
-                    existingSize,
-                    ifRange,
-                    options.EnableResume,
+                    session.Url,
+                    session.ExistingSize,
+                    session.IfRange,
+                    session.EnableResume,
                     cancellationToken)
                 .ConfigureAwait(false);
             try
             {
-                if (existingSize > 0)
+                if (session.ExistingSize > 0)
                 {
                     // 416: the partial no longer fits the representation. A 206 whose Content-Range
                     // does not continue exactly where the partial ends cannot be appended (RFC 9110
                     // section 14.4). Both mean the partial is unusable: discard it and start over.
                     bool restart = (int)response.StatusCode == 416 ||
                                    (response.StatusCode == HttpStatusCode.PartialContent &&
-                                    !IsResumableContinuation(response.Headers, existingSize, ifRange));
+                                    !IsResumableContinuation(response.Headers, session.ExistingSize, session.IfRange));
                     if (restart)
                     {
-                        existingSize = 0;
-                        DeletePartFiles(partPath, validatorPath);
+                        session.ExistingSize = 0;
+                        DeletePartFiles(session.PartPath, session.ValidatorPath);
 
-                        await response.DisposeAsync().ConfigureAwait(false);
+                        var discarded = response;
                         response = null;
+                        await discarded.DisposeAsync().ConfigureAwait(false);
                         response = await SendDownloadRequestAsync(
-                                url,
+                                session.Url,
                                 0,
                                 null,
-                                options.EnableResume,
+                                session.EnableResume,
                                 cancellationToken)
                             .ConfigureAwait(false);
                     }
@@ -316,7 +402,7 @@ namespace TurboHTTP.Files
                 // the destination survive a 4xx/5xx (or a 416 on a non-range request).
                 ThrowIfNotSuccessful(response);
 
-                if (response.StatusCode == HttpStatusCode.PartialContent && existingSize == 0)
+                if (response.StatusCode == HttpStatusCode.PartialContent && session.ExistingSize == 0)
                 {
                     // 206 is only valid as an answer to a Range request (RFC 9110 section 15.3.7).
                     throw new UHttpException(new UHttpError(
@@ -328,200 +414,264 @@ namespace TurboHTTP.Files
                 // Any other 2xx on a resume attempt (200 when the server ignored Range or the
                 // If-Range validator no longer matches) carries the full representation: restart.
                 if (response.StatusCode != HttpStatusCode.PartialContent)
-                    existingSize = 0;
+                    session.ExistingSize = 0;
 
-                // A resumed 206 must end with exactly the complete length it announced.
-                long expectedCompleteLength = -1;
-                if (existingSize > 0)
-                {
-                    TryParseContentRange(
-                        response.Headers.Get("Content-Range"),
-                        out _,
-                        out _,
-                        out expectedCompleteLength);
-                }
-
-                // Determine total size from Content-Length
-                long totalSize = 0;
-                long contentLength = -1;
-                var contentLengthHeader = response.Headers.Get("Content-Length");
-                if (!string.IsNullOrEmpty(contentLengthHeader) && long.TryParse(contentLengthHeader, out var cl))
-                {
-                    contentLength = cl;
-                    totalSize = existingSize + cl;
-                }
-
-                // A representation announced larger than MaxBytes is refused before any file is
-                // touched; the resumed partial counts toward the limit and is discarded with it.
-                // Written as subtractions so a hostile Content-Length cannot overflow the check.
-                if (maxBytes > 0 &&
-                    (existingSize > maxBytes ||
-                     contentLength > maxBytes - existingSize ||
-                     expectedCompleteLength > maxBytes))
-                {
-                    DeletePartFiles(partPath, validatorPath);
-                    throw MaxBytesExceeded(maxBytes);
-                }
-
-                // Ensure directory exists
-                var dir = Path.GetDirectoryName(destinationPath);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-                {
-                    Directory.CreateDirectory(dir);
-                }
-
-                if (existingSize == 0)
-                {
-                    // Unpair the old partial from its validator before anything else: if the
-                    // truncating open below fails (file locked, no permission) or the process dies,
-                    // the old bytes are left without a validator and are never resumed.
-                    DeleteFileIfExists(validatorPath);
-                }
-
-                bool bodyComplete = false;
-                bool maxBytesExceeded = false;
-                try
-                {
-                    using (var hashState = CreateHashState(options))
-                    {
-                        if (hashState.IsEnabled && existingSize > 0)
-                        {
-                            await SeedHashStateFromExistingFileAsync(
-                                    partPath,
-                                    hashState,
-                                    cancellationToken)
-                                .ConfigureAwait(false);
-                        }
-
-                        long downloadedThisSession = 0;
-                        var fileMode = existingSize > 0 ? FileMode.Append : FileMode.Create;
-                        using (var fileStream = new FileStream(
-                            partPath,
-                            fileMode,
-                            FileAccess.Write,
-                            FileShare.None,
-                            DownloadBufferSize,
-                            FileOptions.Asynchronous))
-                        {
-                            if (existingSize == 0)
-                            {
-                                // The partial is now truncated and belongs to the new
-                                // representation: record its strong validator and URL before
-                                // writing its bytes, so an interrupted download resumes only
-                                // against the same representation of the same URL. No strong
-                                // validator, or a sidecar that cannot be written: not resumed.
-                                WriteValidatorBestEffort(
-                                    validatorPath,
-                                    options.EnableResume ? SelectStrongValidator(response.Headers) : null,
-                                    url);
-                            }
-
-                            byte[] buffer = ByteArrayPool.Rent(DownloadBufferSize);
-                            try
-                            {
-                                while (true)
-                                {
-                                    int bytesRead = await response.Body.ReadAsync(
-                                            buffer.AsMemory(0, buffer.Length),
-                                            cancellationToken)
-                                        .ConfigureAwait(false);
-                                    if (bytesRead == 0)
-                                        break;
-
-                                    // Checked before the write, so the file never holds more
-                                    // than MaxBytes (existingSize + downloaded <= MaxBytes here).
-                                    if (maxBytes > 0 &&
-                                        bytesRead > maxBytes - existingSize - downloadedThisSession)
-                                    {
-                                        maxBytesExceeded = true;
-                                        throw MaxBytesExceeded(maxBytes);
-                                    }
-
-                                    await fileStream.WriteAsync(
-                                            new ReadOnlyMemory<byte>(buffer, 0, bytesRead),
-                                            cancellationToken)
-                                        .ConfigureAwait(false);
-
-                                    downloadedThisSession += bytesRead;
-                                    hashState.Append(buffer, bytesRead);
-                                    ReportProgress(
-                                        options.Progress,
-                                        existingSize + downloadedThisSession,
-                                        downloadedThisSession,
-                                        totalSize,
-                                        startTime);
-                                }
-                            }
-                            finally
-                            {
-                                ByteArrayPool.Return(buffer);
-                            }
-
-                            await fileStream.FlushAsync(cancellationToken).ConfigureAwait(false);
-                        }
-
-                        if (expectedCompleteLength >= 0 &&
-                            new FileInfo(partPath).Length != expectedCompleteLength)
-                        {
-                            // The 206 body did not fill the representation its Content-Range
-                            // described: the partial cannot be trusted or committed.
-                            DeletePartFiles(partPath, validatorPath);
-                            throw new UHttpException(new UHttpError(
-                                UHttpErrorType.HttpError,
-                                "Partial Content body length does not match its Content-Range.",
-                                statusCode: response.StatusCode));
-                        }
-
-                        bodyComplete = true;
-                        try
-                        {
-                            VerifyHashes(options, hashState);
-                        }
-                        catch (ChecksumMismatchException)
-                        {
-                            // Corrupt bytes must not be resumed from or appended to later.
-                            DeletePartFiles(partPath, validatorPath);
-                            throw;
-                        }
-                    }
-                }
-                catch (Exception ex) when (existingSize > 0 && !bodyComplete && !IsCancellation(ex, cancellationToken))
-                {
-                    // A resumed attempt that fails for any reason other than cancellation (a body
-                    // that cannot be decoded or read, a disk error) may fail the same way on every
-                    // later attempt: discard the partial so the next call starts over (#1026).
-                    // The file stream is closed here.
-                    TryDeleteFile(partPath);
-                    TryDeleteFile(validatorPath);
-                    throw;
-                }
-                finally
-                {
-                    // Without resume an interrupted partial has no further use; an oversized one
-                    // must not keep occupying storage either. The file stream is closed here.
-                    if (!bodyComplete && (!options.EnableResume || maxBytesExceeded))
-                        DeletePartFiles(partPath, validatorPath);
-                }
-
-                // The destination only ever receives a complete, verified file.
-                CommitPartFile(partPath, destinationPath);
-
-                // The download succeeded: a sidecar left behind has no partial to resume.
-                TryDeleteFile(validatorPath);
-
-                return new DownloadResult
-                {
-                    FilePath = destinationPath,
-                    FileSize = new FileInfo(destinationPath).Length,
-                    ElapsedTime = DateTime.UtcNow - startTime,
-                    WasResumed = existingSize > 0
-                };
+                return response;
             }
-            finally
+            catch
             {
                 if (response != null)
                     await response.DisposeAsync().ConfigureAwait(false);
+                throw;
             }
+        }
+
+        /// <summary>
+        /// Reads the announced sizes, refuses a representation larger than
+        /// <see cref="DownloadOptions.MaxBytes"/> before anything is written, and prepares the
+        /// destination directory and the validator sidecar for the body.
+        /// </summary>
+        private static void PrepareDestination(
+            DownloadSession session,
+            UHttpStreamingResponse response,
+            out long totalSize,
+            out long expectedCompleteLength)
+        {
+            long existingSize = session.ExistingSize;
+            long maxBytes = session.MaxBytes;
+
+            // A resumed 206 must end with exactly the complete length it announced.
+            expectedCompleteLength = -1;
+            if (existingSize > 0)
+            {
+                TryParseContentRange(
+                    response.Headers.Get("Content-Range"),
+                    out _,
+                    out _,
+                    out expectedCompleteLength);
+            }
+
+            // Determine total size from Content-Length: 1*DIGIT (RFC 9110 section 8.6), so no sign,
+            // whitespace or culture-specific form is accepted; anything else counts as absent.
+            totalSize = 0;
+            long contentLength = -1;
+            var contentLengthHeader = response.Headers.Get("Content-Length");
+            if (!string.IsNullOrEmpty(contentLengthHeader) &&
+                long.TryParse(contentLengthHeader, NumberStyles.None, CultureInfo.InvariantCulture, out var cl))
+            {
+                contentLength = cl;
+                totalSize = existingSize + cl;
+            }
+
+            // A representation announced larger than MaxBytes is refused before any file is
+            // touched; the resumed partial counts toward the limit and is discarded with it.
+            // Written as subtractions so a hostile Content-Length cannot overflow the check.
+            if (maxBytes > 0 &&
+                (existingSize > maxBytes ||
+                 contentLength > maxBytes - existingSize ||
+                 expectedCompleteLength > maxBytes))
+            {
+                DeletePartFiles(session.PartPath, session.ValidatorPath);
+                throw MaxBytesExceeded(maxBytes);
+            }
+
+            // Ensure directory exists
+            var dir = Path.GetDirectoryName(session.DestinationPath);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            if (existingSize == 0)
+            {
+                // Unpair the old partial from its validator before anything else: if the
+                // truncating open below fails (file locked, no permission) or the process dies,
+                // the old bytes are left without a validator and are never resumed.
+                DeleteFileIfExists(session.ValidatorPath);
+            }
+        }
+
+        /// <summary>
+        /// Streams the body into the <c>.part</c> file, checks a resumed 206 filled its announced
+        /// length and verifies the expected hashes. Every failure leaves the partial in the state
+        /// the resume rules require (kept, or deleted with its sidecar).
+        /// </summary>
+        private static async Task WritePartFileAsync(
+            DownloadSession session,
+            UHttpStreamingResponse response,
+            long totalSize,
+            long expectedCompleteLength,
+            Stopwatch timer,
+            CancellationToken cancellationToken)
+        {
+            bool bodyComplete = false;
+            try
+            {
+                using (var hashState = CreateHashState(session))
+                {
+                    if (hashState.IsEnabled && session.ExistingSize > 0)
+                    {
+                        await SeedHashStateFromExistingFileAsync(
+                                session.PartPath,
+                                hashState,
+                                cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+
+                    await CopyBodyToPartFileAsync(
+                            session,
+                            response,
+                            hashState,
+                            totalSize,
+                            timer,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+
+                    if (expectedCompleteLength >= 0 &&
+                        new FileInfo(session.PartPath).Length != expectedCompleteLength)
+                    {
+                        // The 206 body did not fill the representation its Content-Range
+                        // described: the partial cannot be trusted or committed.
+                        DeletePartFiles(session.PartPath, session.ValidatorPath);
+                        throw new UHttpException(new UHttpError(
+                            UHttpErrorType.HttpError,
+                            "Partial Content body length does not match its Content-Range.",
+                            statusCode: response.StatusCode));
+                    }
+
+                    bodyComplete = true;
+                    try
+                    {
+                        VerifyHashes(session, hashState);
+                    }
+                    catch (ChecksumMismatchException)
+                    {
+                        // Corrupt bytes must not be resumed from or appended to later.
+                        DeletePartFiles(session.PartPath, session.ValidatorPath);
+                        throw;
+                    }
+                }
+            }
+            catch (Exception ex) when (session.ExistingSize > 0 && !bodyComplete && !IsCancellation(ex, cancellationToken))
+            {
+                // A resumed attempt that fails for any reason other than cancellation (a body
+                // that cannot be decoded or read, a disk error) may fail the same way on every
+                // later attempt: discard the partial so the next call starts over (#1026).
+                // The file stream is closed here.
+                TryDeleteFile(session.PartPath);
+                TryDeleteFile(session.ValidatorPath);
+                throw;
+            }
+            finally
+            {
+                // Without resume an interrupted partial has no further use; an oversized one
+                // must not keep occupying storage either. The file stream is closed here.
+                if (!bodyComplete && (!session.EnableResume || session.MaxBytesExceeded))
+                    DeletePartFiles(session.PartPath, session.ValidatorPath);
+            }
+        }
+
+        /// <summary>
+        /// The copy loop: appends to (resume) or truncates the <c>.part</c> file, records the
+        /// validator of a new representation first, and stops before a write would pass
+        /// <see cref="DownloadOptions.MaxBytes"/>. The file stream is closed when this returns.
+        /// </summary>
+        private static async Task CopyBodyToPartFileAsync(
+            DownloadSession session,
+            UHttpStreamingResponse response,
+            DownloadHashState hashState,
+            long totalSize,
+            Stopwatch timer,
+            CancellationToken cancellationToken)
+        {
+            long existingSize = session.ExistingSize;
+            long maxBytes = session.MaxBytes;
+            long downloadedThisSession = 0;
+            var fileMode = existingSize > 0 ? FileMode.Append : FileMode.Create;
+            using (var fileStream = new FileStream(
+                session.PartPath,
+                fileMode,
+                FileAccess.Write,
+                FileShare.None,
+                DownloadBufferSize,
+                FileOptions.Asynchronous))
+            {
+                if (existingSize == 0)
+                {
+                    // The partial is now truncated and belongs to the new
+                    // representation: record its strong validator and URL before
+                    // writing its bytes, so an interrupted download resumes only
+                    // against the same representation of the same URL. No strong
+                    // validator, or a sidecar that cannot be written: not resumed.
+                    WriteValidatorBestEffort(
+                        session.ValidatorPath,
+                        session.EnableResume ? SelectStrongValidator(response.Headers) : null,
+                        session.Url);
+                }
+
+                byte[] buffer = ByteArrayPool.Rent(DownloadBufferSize);
+                try
+                {
+                    while (true)
+                    {
+                        int bytesRead = await response.Body.ReadAsync(
+                                buffer.AsMemory(0, buffer.Length),
+                                cancellationToken)
+                            .ConfigureAwait(false);
+                        if (bytesRead == 0)
+                            break;
+
+                        // Checked before the write, so the file never holds more
+                        // than MaxBytes (existingSize + downloaded <= MaxBytes here).
+                        if (maxBytes > 0 &&
+                            bytesRead > maxBytes - existingSize - downloadedThisSession)
+                        {
+                            session.MaxBytesExceeded = true;
+                            throw MaxBytesExceeded(maxBytes);
+                        }
+
+                        await fileStream.WriteAsync(
+                                new ReadOnlyMemory<byte>(buffer, 0, bytesRead),
+                                cancellationToken)
+                            .ConfigureAwait(false);
+
+                        downloadedThisSession += bytesRead;
+                        hashState.Append(buffer, bytesRead);
+                        ReportProgress(
+                            session.Progress,
+                            existingSize + downloadedThisSession,
+                            downloadedThisSession,
+                            totalSize,
+                            timer);
+                    }
+                }
+                finally
+                {
+                    ByteArrayPool.Return(buffer);
+                }
+
+                await fileStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>
+        /// Moves the complete, verified partial to the destination and removes its sidecar.
+        /// </summary>
+        private static DownloadResult CommitDownload(DownloadSession session, Stopwatch timer)
+        {
+            // The destination only ever receives a complete, verified file.
+            CommitPartFile(session.PartPath, session.DestinationPath);
+
+            // The download succeeded: a sidecar left behind has no partial to resume.
+            TryDeleteFile(session.ValidatorPath);
+
+            return new DownloadResult
+            {
+                FilePath = session.DestinationPath,
+                FileSize = new FileInfo(session.DestinationPath).Length,
+                ElapsedTime = timer.Elapsed,
+                WasResumed = session.ExistingSize > 0
+            };
         }
 
         private async Task<UHttpStreamingResponse> SendDownloadRequestAsync(
@@ -962,12 +1112,12 @@ namespace TurboHTTP.Files
             long bytesDownloaded,
             long bytesTransferredThisOperation,
             long totalBytes,
-            DateTime startTimeUtc)
+            Stopwatch timer)
         {
             if (progress == null)
                 return;
 
-            var elapsed = DateTime.UtcNow - startTimeUtc;
+            var elapsed = timer.Elapsed;
             progress.Report(new DownloadProgress
             {
                 BytesDownloaded = bytesDownloaded,
@@ -979,12 +1129,12 @@ namespace TurboHTTP.Files
             });
         }
 
-        private static DownloadHashState CreateHashState(DownloadOptions options)
+        private static DownloadHashState CreateHashState(DownloadSession session)
         {
             // An expected hash alone enables verification (#1018); the obsolete flag plays no part.
             return new DownloadHashState(
-                options != null && !string.IsNullOrEmpty(options.ExpectedMd5),
-                options != null && !string.IsNullOrEmpty(options.ExpectedSha256));
+                !string.IsNullOrEmpty(session.ExpectedMd5),
+                !string.IsNullOrEmpty(session.ExpectedSha256));
         }
 
         private static async Task SeedHashStateFromExistingFileAsync(
@@ -1024,24 +1174,63 @@ namespace TurboHTTP.Files
             }
         }
 
-        private static void VerifyHashes(DownloadOptions options, DownloadHashState hashState)
+        private static void VerifyHashes(DownloadSession session, DownloadHashState hashState)
         {
-            if (options == null || hashState == null)
-                return;
-
-            if (!string.IsNullOrEmpty(options.ExpectedMd5))
+            // The expected hashes are the ones read at entry, so they always match the hash state
+            // CreateHashState built from the same snapshot.
+            if (!string.IsNullOrEmpty(session.ExpectedMd5))
             {
                 var actualMd5 = hashState.GetMd5HexAndReset();
-                if (!actualMd5.Equals(options.ExpectedMd5, StringComparison.OrdinalIgnoreCase))
-                    throw new ChecksumMismatchException("MD5", options.ExpectedMd5, actualMd5);
+                if (!actualMd5.Equals(session.ExpectedMd5, StringComparison.OrdinalIgnoreCase))
+                    throw new ChecksumMismatchException("MD5", session.ExpectedMd5, actualMd5);
             }
 
-            if (!string.IsNullOrEmpty(options.ExpectedSha256))
+            if (!string.IsNullOrEmpty(session.ExpectedSha256))
             {
                 var actualSha256 = hashState.GetSha256HexAndReset();
-                if (!actualSha256.Equals(options.ExpectedSha256, StringComparison.OrdinalIgnoreCase))
-                    throw new ChecksumMismatchException("SHA256", options.ExpectedSha256, actualSha256);
+                if (!actualSha256.Equals(session.ExpectedSha256, StringComparison.OrdinalIgnoreCase))
+                    throw new ChecksumMismatchException("SHA256", session.ExpectedSha256, actualSha256);
             }
+        }
+
+        /// <summary>
+        /// One download's paths, its options as read once at entry (#1019) and the resume state the
+        /// negotiation settles. Owned by a single <see cref="DownloadFileAsync"/> call, whose
+        /// awaits run one after another, so it needs no synchronization.
+        /// </summary>
+        private sealed class DownloadSession
+        {
+            internal DownloadSession(string url, string destinationPath, DownloadOptions options)
+            {
+                Url = url;
+                DestinationPath = destinationPath;
+                PartPath = destinationPath + PartFileSuffix;
+                ValidatorPath = destinationPath + ValidatorFileSuffix;
+                EnableResume = options.EnableResume;
+                Progress = options.Progress;
+                ExpectedMd5 = options.ExpectedMd5;
+                ExpectedSha256 = options.ExpectedSha256;
+                MaxBytes = options.MaxBytes; // 0 = unlimited
+            }
+
+            internal string Url { get; }
+            internal string DestinationPath { get; }
+            internal string PartPath { get; }
+            internal string ValidatorPath { get; }
+            internal bool EnableResume { get; }
+            internal IProgress<DownloadProgress> Progress { get; }
+            internal string ExpectedMd5 { get; }
+            internal string ExpectedSha256 { get; }
+            internal long MaxBytes { get; }
+
+            /// <summary>Bytes of the partial being continued; 0 for a download from scratch.</summary>
+            internal long ExistingSize { get; set; }
+
+            /// <summary>The stored strong validator sent as <c>If-Range</c>, or <c>null</c>.</summary>
+            internal string IfRange { get; set; }
+
+            /// <summary>The body grew past <see cref="MaxBytes"/> while streaming.</summary>
+            internal bool MaxBytesExceeded { get; set; }
         }
 
         private sealed class DownloadHashState : IDisposable

@@ -37,10 +37,10 @@ public sealed class TurboHTTP.Files.FileRequestBody : TurboHTTP.Core.UHttpReques
   public override TurboHTTP.Core.RequestBodyReplayability Replayability { get; }
   public override bool IsEmpty { get; }
   public override bool TryGetBufferedData(out System.ReadOnlyMemory<byte> data)
-  public override int GetHashCode()
   public string Path { get; }
 public static class TurboHTTP.Files.FileRequestBuilderExtensions
   public static TurboHTTP.Core.UHttpRequest WithFileBody(this TurboHTTP.Core.UHttpRequest request, string path, int bufferSize = 32768)
+  public static TurboHTTP.Core.UHttpRequest WithMultipartBody(this TurboHTTP.Core.UHttpRequest request, TurboHTTP.Files.MultipartFormDataBuilder builder)
 public class TurboHTTP.Files.MultipartFormDataBuilder
   public .ctor()
   public .ctor(string boundary)
