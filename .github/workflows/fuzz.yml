@@ -27,6 +27,8 @@ on:
       # Parsing.cs (freshness), Variants.cs (Vary) and CacheInterceptor.cs (CacheControlDirectives, MaxVaryHeaders).
       - "Runtime/Cache/CacheInterceptor*.cs"
       - "Runtime/Cache/CacheDeltaSeconds.cs"
+      # The wav and aiff targets (#1560): the PCM decoders and the value they return.
+      - "Runtime/Unity/Decoders/**"
       - "Tests/Runtime/SeededMutator.cs"
       - ".github/workflows/fuzz.yml"
   schedule:
@@ -63,7 +65,7 @@ jobs:
       fail-fast: false
       matrix:
         target: [h1-response, h1-chunked-body, hpack, h2-frames, h2-connection, ws-frames, ws-inflate, json,
-          set-cookie, cache-headers, auth-challenge, connect-reply, ws-handshake, inflate-layer]
+          set-cookie, cache-headers, auth-challenge, connect-reply, ws-handshake, inflate-layer, wav, aiff]
     steps:
       - uses: actions/checkout@v7
         with:

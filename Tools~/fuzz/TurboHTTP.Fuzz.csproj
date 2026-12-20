@@ -36,7 +36,8 @@
     <Reference Include="TurboHTTP.JSON" HintPath="$(ShadowBin)TurboHTTP.JSON.dll" />
     <Reference Include="TurboHTTP.Middleware" HintPath="$(ShadowBin)TurboHTTP.Middleware.dll" />
     <Reference Include="TurboHTTP.Cache" HintPath="$(ShadowBin)TurboHTTP.Cache.dll" />
-    <!-- TurboHTTP.Core links UnityEngine (PlatformInfo/PlatformConfig); no fuzz target calls it. -->
+    <Reference Include="TurboHTTP.Unity" HintPath="$(ShadowBin)TurboHTTP.Unity.dll" />
+    <!-- TurboHTTP.Core links UnityEngine (PlatformInfo/PlatformConfig); no fuzz target calls it (the wav and aiff targets call only the decoders' DecodeAsync, never AudioClip). -->
     <Reference Include="UnityEngine" HintPath="$(UnityManaged)UnityEngine.dll" Private="true" />
     <Reference Include="UnityEngine.CoreModule" HintPath="$(UnityManaged)UnityEngine.CoreModule.dll" Private="true" />
   </ItemGroup>

@@ -20,9 +20,13 @@ does not import this folder.
 | `connect-reply` | `ConnectReplyReader.ReadAsync` and the reply's framing and reuse answers (RFC 9110 9.3.6) | raw CONNECT reply | `UHttpException`; an interim status as the final reply is a finding |
 | `ws-handshake` | `WebSocketHandshakeValidator.ValidateAsync` for the RFC 6455 4.2.2 example key, sub-protocols `chat`, `superchat` (RFC 6455 4.1, 4.2.2) | raw handshake response | none (failures are results); a non-101 success, an unoffered sub-protocol or an error body past 1 KiB is a finding |
 | `inflate-layer` | `InflateLayerStream`: gzip members and header flags, CRC32/ISIZE, zlib and Adler-32, raw DEFLATE (RFC 9110 8.4.1, RFC 1950-1952) | `[mode][body]`: bit 0 gzip, bit 1 wire layer, bit 2 async reads, bits 3-6 log2 read size | `InvalidDataException`, `IOException` |
+| `wav` | `WavPcmDecoder.DecodeAsync`: RIFF chunk walk, fmt and data chunks, PCM 8/16/24/32 and IEEE float 32 (RIFF WAVE; `TurboHTTP.Unity`, never touches `AudioClip`) | the raw file | `InvalidOperationException` wrapping the decoder's own `InvalidOperationException`; an inner index, overflow or argument fault, a channel count or sample rate below 1, partial frames or more samples than input bytes is a finding |
+| `aiff` | `AiffPcmDecoder.DecodeAsync`: FORM chunk walk, COMM (80-bit extended sample rate) and SSND, AIFF-C `NONE` and `sowt` (Apple AIFF 1.3) | the raw file | same as `wav` |
 
 `[read size]` is one byte: every read the target makes returns at most `(byte % 64) + 1` bytes, so frame
 headers, length fields and status lines arrive split at every offset, as TCP may segment them (#890).
+
+The `wav` and `aiff` targets add no range check on the samples: IEEE float WAV returns the stored values, NaN included (`seed-float32-nan`; tracked in #1615, which adds the finite check).
 
 Any other exception, a frame or message past its configured bound, more output than input where the
 format forbids it, a hang or a memory blow-up is a finding.
@@ -85,7 +89,8 @@ The Unity Test Runner side is `Tests/Runtime/{Transport/ParserFuzzRegressionTest
 Transport/ConnectReplyFuzzRegressionTests, WebSocket/WebSocketFuzzRegressionTests,
 WebSocket/WebSocketHandshakeFuzzRegressionTests, JSON/JsonFuzzRegressionTests,
 Middleware/CookieFuzzRegressionTests, Middleware/InflateLayerFuzzRegressionTests,
-Cache/CacheHeaderFuzzRegressionTests, Core/AuthChallengeFuzzRegressionTests}.cs`: a fixed seed over
+Cache/CacheHeaderFuzzRegressionTests, Core/AuthChallengeFuzzRegressionTests,
+Unity/WavFuzzRegressionTests, Unity/AiffFuzzRegressionTests}.cs`: a fixed seed over
 inline seeds, a few thousand inputs per target, so the Unity runtime checks the same oracles the
 harness does.
 
