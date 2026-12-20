@@ -1,11 +1,15 @@
 // Autobahn testsuite client harness (#217): drives TurboHTTP's WebSocketClient against the
 // `wstest -m fuzzingserver` reference server. For every case the server serves, the harness opens
 // /runCase, echoes each message back with the same type until the server closes, and finally asks the
-// server to write its report (/updateReports). Pass/fail is decided from that report by
-// check_report.py, not here. Run through run.sh (README.md).
+// server to write its report (/updateReports). With --results <file> it also writes the server's case
+// count and each case's id and harness outcome (completed, timeout, handshake-failed) as JSON, so
+// check_report.py can fail on a case missing from the report or one the harness never completed (#900).
+// Pass/fail is decided by check_report.py, not here. Run through run.sh (README.md).
 using System;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.WebSocket;
@@ -23,6 +27,7 @@ namespace TurboHTTP.Tools.Autobahn
         {
             string server = "ws://127.0.0.1:9001";
             string agent = "TurboHTTP";
+            string resultsPath = null;
             // Above the fuzzing server's own per-case limit (480 s for the 128 KiB 12.x/13.x cases).
             int caseTimeoutSeconds = 600;
             for (int i = 0; i < args.Length; i++)
@@ -31,11 +36,12 @@ namespace TurboHTTP.Tools.Autobahn
                 {
                     case "--server" when i + 1 < args.Length: server = args[++i].TrimEnd('/'); break;
                     case "--agent" when i + 1 < args.Length: agent = args[++i]; break;
+                    case "--results" when i + 1 < args.Length: resultsPath = args[++i]; break;
                     case "--case-timeout" when i + 1 < args.Length:
                         caseTimeoutSeconds = int.Parse(args[++i], CultureInfo.InvariantCulture);
                         break;
                     default:
-                        Console.Error.WriteLine("usage: TurboHTTP.Autobahn [--server ws://host:9001] [--agent name] [--case-timeout s]");
+                        Console.Error.WriteLine("usage: TurboHTTP.Autobahn [--server ws://host:9001] [--agent name] [--case-timeout s] [--results file.json]");
                         return 2;
                 }
             }
@@ -47,20 +53,109 @@ namespace TurboHTTP.Tools.Autobahn
             Console.WriteLine("autobahn: " + count + " case(s) on " + server + ", agent " + agent);
 
             string agentArg = Uri.EscapeDataString(agent);
-            int timedOut = 0;
+            int timedOut = 0, handshakeFailed = 0;
+            var cases = new CaseResult[count];
             for (int n = 1; n <= count; n++)
             {
-                var uri = new Uri(server + "/runCase?case=" + n.ToString(CultureInfo.InvariantCulture) + "&agent=" + agentArg);
+                string number = n.ToString(CultureInfo.InvariantCulture);
+                string id = await GetCaseIdAsync(new Uri(server + "/getCaseInfo?case=" + number)).ConfigureAwait(false);
+                var uri = new Uri(server + "/runCase?case=" + number + "&agent=" + agentArg);
                 var watch = Stopwatch.StartNew();
-                string outcome = await RunCaseAsync(uri, TimeSpan.FromSeconds(caseTimeoutSeconds)).ConfigureAwait(false);
+                string detail = await RunCaseAsync(uri, TimeSpan.FromSeconds(caseTimeoutSeconds)).ConfigureAwait(false);
+                string outcome = Classify(detail);
                 if (outcome == "timeout")
                     timedOut++;
-                Console.WriteLine("autobahn: case " + n + "/" + count + " " + outcome + " (" + watch.ElapsedMilliseconds + " ms)");
+                else if (outcome == "handshake-failed")
+                    handshakeFailed++;
+                cases[n - 1] = new CaseResult(n, id, outcome, detail, watch.ElapsedMilliseconds);
+                Console.WriteLine("autobahn: case " + n + "/" + count + " " + (id ?? "?") + " " + detail + " (" + watch.ElapsedMilliseconds + " ms)");
             }
 
+            // Written before the report request, so a failed /updateReports still leaves the per-case outcomes.
+            if (resultsPath != null)
+                WriteResults(resultsPath, agent, count, cases);
+
             await RunControlSessionAsync(new Uri(server + "/updateReports?agent=" + agentArg)).ConfigureAwait(false);
-            Console.WriteLine("autobahn: report updated" + (timedOut > 0 ? "; " + timedOut + " case(s) hit the harness timeout" : ""));
+            Console.WriteLine("autobahn: report updated"
+                + (timedOut > 0 ? "; " + timedOut + " case(s) hit the harness timeout" : "")
+                + (handshakeFailed > 0 ? "; " + handshakeFailed + " case(s) failed the handshake" : ""));
             return 0;
+        }
+
+        private readonly struct CaseResult
+        {
+            public readonly int Number;
+            public readonly string Id;
+            public readonly string Outcome;
+            public readonly string Detail;
+            public readonly long Milliseconds;
+
+            public CaseResult(int number, string id, string outcome, string detail, long milliseconds)
+            {
+                Number = number;
+                Id = id;
+                Outcome = outcome;
+                Detail = detail;
+                Milliseconds = milliseconds;
+            }
+        }
+
+        // check_report.py fails on any outcome but "completed" unless expectations.json lists it for the case.
+        private static string Classify(string detail)
+        {
+            if (detail.StartsWith("timeout", StringComparison.Ordinal))
+                return "timeout";
+            if (detail.StartsWith("handshake-failed", StringComparison.Ordinal))
+                return "handshake-failed";
+            return "completed";
+        }
+
+        private static void WriteResults(string path, string agent, int count, CaseResult[] cases)
+        {
+            string dir = Path.GetDirectoryName(Path.GetFullPath(path));
+            Directory.CreateDirectory(dir);
+            using var stream = File.Create(path);
+            using var json = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = true });
+            json.WriteStartObject();
+            json.WriteString("agent", agent);
+            json.WriteNumber("caseCount", count);
+            json.WriteStartArray("cases");
+            foreach (CaseResult c in cases)
+            {
+                json.WriteStartObject();
+                json.WriteNumber("case", c.Number);
+                if (c.Id != null)
+                    json.WriteString("id", c.Id);
+                else
+                    json.WriteNull("id");
+                json.WriteString("outcome", c.Outcome);
+                json.WriteString("detail", c.Detail);
+                json.WriteNumber("ms", c.Milliseconds);
+                json.WriteEndObject();
+            }
+
+            json.WriteEndArray();
+            json.WriteEndObject();
+        }
+
+        // The case id ("1.1.1") the expectations are keyed by; null when the server does not answer.
+        private static async Task<string> GetCaseIdAsync(Uri uri)
+        {
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+                using var client = new WebSocketClient();
+                await client.ConnectAsync(uri, CreateOptions(), cts.Token).ConfigureAwait(false);
+                using var message = await client.ReceiveAsync(cts.Token).ConfigureAwait(false);
+                using var doc = JsonDocument.Parse(message.Text);
+                return doc.RootElement.GetProperty("id").GetString();
+            }
+            catch (Exception ex)
+            {
+                // Any failure leaves the id unknown; check_report.py fails such a case.
+                Console.WriteLine("autobahn: getCaseInfo failed: " + Describe(ex));
+                return null;
+            }
         }
 
         private static WebSocketConnectionOptions CreateOptions()

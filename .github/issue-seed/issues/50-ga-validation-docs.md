@@ -378,7 +378,7 @@ Source: 2026-10 full review (test gaps).
 key: TEST-03
 title: [Testing] Negative TLS test suite for SslStream and BouncyCastle providers
 milestone: v1.0 GA: Docs, validation & release
-labels: type:test, type:security, area:tls, area:testing, priority:P1, source:review-2026-10
+labels: type:test, area:tls, area:testing, priority:P1, source:review-2026-10
 ---
 ## Summary
 No test asserts that bad certificates are rejected. The BouncyCastle provider would currently accept an untrusted root ([[TLS-01]]).

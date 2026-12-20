@@ -20,7 +20,9 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-image="${AUTOBAHN_IMAGE:-crossbario/autobahn-testsuite}"
+# Pinned by digest (#900): the tag's single linux/amd64 manifest, read from Docker Hub's tag API and the
+# registry's Docker-Content-Digest. Bump the tag and the digest together.
+image="${AUTOBAHN_IMAGE:-crossbario/autobahn-testsuite:25.10.1@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074}"
 port="${AUTOBAHN_PORT:-9001}"
 out=".build/autobahn"
 name="turbohttp-autobahn-$$"
@@ -36,7 +38,7 @@ if [ "$shadow" = 1 ] || [ ! -f .build/shadow/editor/bin/Debug/netstandard2.1/Tur
 fi
 dotnet build "Tools~/autobahn/TurboHTTP.Autobahn.csproj" -c Release -nologo -v q
 
-rm -rf "$out/reports" "$out/config"
+rm -rf "$out/reports" "$out/config" "$out/harness-results.json"
 mkdir -p "$out/reports" "$out/config"
 python3 - "Tools~/autobahn/config/fuzzingserver.json" "$out/config/fuzzingserver.json" "$cases" <<'PY'
 import json, sys
@@ -65,8 +67,12 @@ for _ in range(120):
 sys.exit(1)
 PY
 
-dotnet "$out/bin/Release/net8.0/TurboHTTP.Autobahn.dll" --server "ws://127.0.0.1:$port" | tee "$out/harness.log"
+dotnet "$out/bin/Release/net8.0/TurboHTTP.Autobahn.dll" --server "ws://127.0.0.1:$port" \
+  --results "$out/harness-results.json" | tee "$out/harness.log"
 
-check=(python3 "Tools~/autobahn/check_report.py" "$out/reports/clients/index.json" --expectations "Tools~/autobahn/expectations.json")
+# The harness file carries the server's case count and the per-case outcomes (#900): the check fails on a
+# missing case, a timeout or a failed handshake also with --partial.
+check=(python3 "Tools~/autobahn/check_report.py" "$out/reports/clients/index.json"
+  --harness "$out/harness-results.json" --expectations "Tools~/autobahn/expectations.json")
 [ -n "$cases" ] && check+=(--partial)
 "${check[@]}"

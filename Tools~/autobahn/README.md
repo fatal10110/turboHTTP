@@ -16,14 +16,16 @@ candidate, and after any change to `Runtime/WebSocket` framing, close handling, 
 Needs docker, the .NET 8 SDK and the Unity managed DLLs the shadow build uses (`run.sh` calls
 `Tools~/ci/fetch-unity-dlls.sh` when they are missing, or set `UNITY_DLLS` / `UNITY_PATH`). On
 GitHub the same gate is the manual `autobahn` workflow (Actions, "Run workflow"), which uploads the
-reports as the `autobahn-reports` artifact.
+reports as the `autobahn-reports` artifact. A pull request that changes `Runtime/WebSocket/**`,
+`Runtime/WebSocket.Transport/**` or this gate runs the fast groups 1-7 and 10 in the same workflow
+(#900); it is advisory, not a required check.
 
 Run it on an otherwise idle machine. The fuzzing server is a single Python process; on a host
 under heavy load the large `permessage-deflate` cases (12.x) back up the server and later cases fail
 their handshakes. The harness then reports `handshake-failed`/`timeout` per case.
 
 Exit code 0 means the gate passes. Reports: `.build/autobahn/reports/clients/index.html` (per case,
-with wire logs), harness log `.build/autobahn/harness.log`, server log `.build/autobahn/fuzzingserver.log`.
+with wire logs), harness log `.build/autobahn/harness.log` and outcomes `.build/autobahn/harness-results.json`, server log `.build/autobahn/fuzzingserver.log`.
 
 ## How it works
 
@@ -33,12 +35,17 @@ with wire logs), harness log `.build/autobahn/harness.log`, server log `.build/a
    asks the server for the case count, then per case opens `/runCase?case=N&agent=TurboHTTP` with
    `WebSocketClient` and echoes every message back with the same type until the server closes.
    Last, `/updateReports` makes the server write the report.
-3. The server runs in docker (`crossbario/autobahn-testsuite`, `wstest -m fuzzingserver`,
-   `config/fuzzingserver.json`) on `127.0.0.1:9001`.
+3. The server runs in docker (`crossbario/autobahn-testsuite`, pinned by tag and digest in `run.sh`, which
+   `AUTOBAHN_IMAGE` overrides; `wstest -m fuzzingserver`, `config/fuzzingserver.json`) on
+   `127.0.0.1:9001`. The harness asks `/getCaseInfo` for each case's id and writes the case count and
+   each case's outcome (`completed`, `timeout`, `handshake-failed`) to `.build/autobahn/harness-results.json`.
 4. `check_report.py` reads `index.json`: every case must be OK or INFORMATIONAL, or be listed in
    `expectations.json` with the result it is documented to produce and why (a list of results for
    a timing-dependent case). An unlisted NON-STRICT/UNIMPLEMENTED/FAILED case, a listed case with a
-   result not listed for it, or a listed case that did not run fails the gate.
+   result not listed for it, or a listed case that did not run fails the gate. From the harness file
+   (#900), also with `--cases`: a report that does not hold every case the server served, a harness
+   that did not record every case, and a case that timed out, failed its handshake or has no id
+   (unless `expectations.json` lists that outcome under `"harness"`) fail the gate.
 
 Harness options (`Program.cs`): `AllowCleartext` (the server is `ws://`), `MaxMessageSize` and
 `MaxFrameSize` 16 MiB and `ReceiveQueueMaxBytes` 32 MiB (9.1.6/9.2.6 send 16 MiB messages),
