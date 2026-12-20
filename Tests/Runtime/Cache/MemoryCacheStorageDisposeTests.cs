@@ -64,6 +64,10 @@ namespace TurboHTTP.Tests.Cache
 
                                 if (Interlocked.Increment(ref operations) == 2000)
                                     contended.TrySetResult(true);
+
+                                // Every operation completes synchronously, so yield to let the Dispose continuation
+                                // and the other workers run on a small thread pool.
+                                await Task.Yield();
                             }
                         });
                     }
