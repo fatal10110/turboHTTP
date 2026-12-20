@@ -245,7 +245,7 @@ namespace TurboHTTP.Tools.H2Interop
                 if (tls.NegotiatedApplicationProtocol != SslApplicationProtocol.Http2)
                     throw new InvalidOperationException("ALPN did not select h2 (" + tls.NegotiatedApplicationProtocol + ")");
 
-                connection = new Http2Connection(tls, Host, port, new Http2Options(), new StreamingOptions());
+                connection = new Http2Connection(tls, new Http2Options(), new StreamingOptions());
                 tls = null;
                 await connection.InitializeAsync(ct).ConfigureAwait(false);
                 tally.ConnectionOpened();
