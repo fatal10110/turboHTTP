@@ -75,6 +75,10 @@ namespace TurboHTTP.Testing
             "read without consuming what is sent, or a stream-backed JSON, form or multipart body, which would be " +
             "hashed unredacted. Send it as an in-memory body to have it compared.";
 
+        // Appended to a Warn/Relaxed mismatch of a replay-only transport (#1073).
+        private const string NoInnerTransportNote =
+            "No inner transport to fall back to: the request fails as under Strict.";
+
         // Without a salt (recordings written before #93) the request body hash is plain SHA-256; with one
         // it is HMAC-SHA256 under the salt. The salt is stored in the recording file, so the HMAC hides
         // nothing from someone holding the file: callers pass the redacted body, so redacted values never

@@ -22,8 +22,8 @@ namespace TurboHTTP.Observability
     /// </remarks>
     public sealed class RedactionPolicy
     {
-        /// <summary>Placeholder that replaces a redacted value.</summary>
-        public const string RedactedValue = "[REDACTED]";
+        /// <summary>Placeholder that replaces a redacted value (<c>[REDACTED]</c>, shared by every module).</summary>
+        public const string RedactedValue = RedactionDefaults.Placeholder;
 
         // Exact names (case-insensitive). With _matchPatterns, a name matching the default credential pattern
         // (SensitiveHeaders.MatchesPattern) is also sensitive unless it is in _excludedHeaders (#1066).

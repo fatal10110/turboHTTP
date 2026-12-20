@@ -14,7 +14,7 @@ namespace TurboHTTP.JSON
     /// </summary>
     /// <remarks>
     /// Redaction follows the HTTP Monitor's body policy (<c>MonitorBodyRedaction</c> in
-    /// TurboHTTP.Observability, which this module may not reference): a JSON field or a form field whose
+    /// TurboHTTP.Observability) with the same shared Core names (<see cref="RedactionDefaults"/>, #1082): a JSON field or a form field whose
     /// name matches a default credential name (ignoring case and the separators <c>_</c>, <c>-</c>,
     /// <c>.</c> and spaces) has its whole value replaced by <see cref="Placeholder"/>; text keeps its
     /// content but every embedded URL has its query values and user-info redacted. Fails closed: a body
@@ -31,55 +31,16 @@ namespace TurboHTTP.JSON
         /// <summary>Largest body that is decoded and redacted; a larger one becomes <see cref="Placeholder"/>.</summary>
         internal const int MaxRedactedInputBytes = 64 * 1024;
 
-        internal const string Placeholder = UrlRedaction.Placeholder;
+        internal const string Placeholder = RedactionDefaults.Placeholder;
 
         internal const string TruncationMarker = "...[truncated]";
 
-        // Same list as MonitorBodyRedaction.DefaultJsonFieldNames (a test pins the parity).
-        internal static readonly string[] DefaultJsonFieldNames =
-        {
-            "password",
-            "token",
-            "access_token",
-            "refresh_token",
-            "id_token",
-            "client_secret",
-            "code",
-            "code_verifier",
-            "authorization",
-            "apiKey",
-            "secret",
-            "cookie"
-        };
-
-        // Same list as MonitorBodyRedaction.DefaultQueryParameterNames (a test pins the parity).
-        internal static readonly string[] DefaultQueryParameterNames =
-        {
-            "api_key",
-            "apikey",
-            "key",
-            "token",
-            "access_token",
-            "refresh_token",
-            "id_token",
-            "client_secret",
-            "code",
-            "code_verifier",
-            "signature",
-            "sig",
-            "auth",
-            "password",
-            "X-Amz-Signature",
-            "X-Amz-Credential",
-            "X-Amz-Security-Token",
-            "X-Goog-Signature",
-            "X-Goog-Credential"
-        };
-
-        private static readonly HashSet<string> NormalizedJsonFields = BuildNormalizedSet(DefaultJsonFieldNames, null);
+        // The shared Core tables (#1082), also used by the HTTP Monitor and RecordReplay recordings.
+        private static readonly HashSet<string> NormalizedJsonFields =
+            RedactionDefaults.BuildNormalizedSet(RedactionDefaults.JsonFieldNames);
 
         private static readonly HashSet<string> NormalizedFormFields =
-            BuildNormalizedSet(DefaultJsonFieldNames, DefaultQueryParameterNames);
+            RedactionDefaults.BuildNormalizedSet(RedactionDefaults.JsonFieldNames, RedactionDefaults.QueryParameterNames);
 
         private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
 
@@ -345,34 +306,7 @@ namespace TurboHTTP.JSON
 
         private static bool IsSensitive(string name, HashSet<string> normalizedNames)
         {
-            return !string.IsNullOrWhiteSpace(name) && normalizedNames.Contains(NormalizeFieldName(name));
-        }
-
-        private static HashSet<string> BuildNormalizedSet(string[] first, string[] second)
-        {
-            var set = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var name in first)
-                set.Add(NormalizeFieldName(name));
-            if (second != null)
-            {
-                foreach (var name in second)
-                    set.Add(NormalizeFieldName(name));
-            }
-
-            return set;
-        }
-
-        private static string NormalizeFieldName(string name)
-        {
-            var builder = new StringBuilder(name.Length);
-            foreach (var c in name)
-            {
-                if (c == '_' || c == '-' || c == '.' || c == ' ')
-                    continue;
-                builder.Append(char.ToLowerInvariant(c));
-            }
-
-            return builder.ToString();
+            return !string.IsNullOrWhiteSpace(name) && normalizedNames.Contains(RedactionDefaults.NormalizeFieldName(name));
         }
     }
 }

@@ -15,7 +15,7 @@ namespace TurboHTTP.Core.Internal
     /// </summary>
     internal static class UrlRedaction
     {
-        internal const string Placeholder = "[REDACTED]";
+        internal const string Placeholder = RedactionDefaults.Placeholder;
 
         /// <summary>
         /// Returns <paramref name="url"/> with user-info and query values replaced by
