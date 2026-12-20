@@ -133,8 +133,10 @@ namespace TurboHTTP.Transport.Http2
         public bool HasHandlerFault => Volatile.Read(ref _handlerFaulted) != 0;
         /// <summary>
         /// True once the request body must not be sent any further: the peer reset the stream, the stream
-        /// failed or was cancelled, the handler faulted, the response body was abandoned or faulted. A
-        /// response that merely started or completed does NOT stop the upload (RFC 9113 Section 8.1).
+        /// failed or was cancelled, the handler faulted, the response body was abandoned or faulted, or the
+        /// upload was abandoned (<see cref="MarkLocalAbandoned"/>). A response that merely started or
+        /// completed does NOT stop the upload while the peer grants window (RFC 9113 Section 8.1); a sender
+        /// blocked on flow control after a complete response abandons it (#710).
         /// </summary>
         public bool IsRequestBodyAborted
         {
@@ -375,7 +377,9 @@ namespace TurboHTTP.Transport.Http2
         /// <summary>
         /// Records that the peer's END_STREAM was received. Returns true when this closed both
         /// directions; <paramref name="resetNoError"/> is then true when the request body was abandoned
-        /// and the stream must be ended with RST_STREAM(NO_ERROR).
+        /// and the stream must be ended with RST_STREAM(NO_ERROR). When the request side is still open,
+        /// a sender blocked on flow control is woken: the response is complete, so it abandons the rest
+        /// of the body (RFC 9113 Section 8.1, #710).
         /// </summary>
         public bool MarkRemoteClosed(out bool resetNoError)
         {
@@ -383,6 +387,11 @@ namespace TurboHTTP.Transport.Http2
             UpdateStateFromCloseFlags(previous | RemoteClosedFlag);
             bool closedBoth = (previous & RemoteClosedFlag) == 0 && (previous & LocalClosedFlag) != 0;
             resetNoError = closedBoth && (previous & AbandonPendingFlag) != 0;
+
+            // After the flag is published (OrCloseFlags is a full fence): pairs with the IsRemoteClosed
+            // read in Http2Connection.WaitForSendWindowAsync, which takes the signal first.
+            if ((previous & (RemoteClosedFlag | LocalClosedFlag)) == 0)
+                _connection?.WakeSendWindowWaiters();
             return closedBoth;
         }
 
@@ -837,12 +846,12 @@ namespace TurboHTTP.Transport.Http2
                 return;
             }
 
-            // Wake an uploader blocked on the send window so it re-checks IsRequestBodyAborted: a response
-            // body the reader abandoned publishes no wake-up of its own and completes the stream here. A
-            // completed response alone does not stop the upload (IsRequestBodyAborted ignores completion;
-            // RFC 9113 Section 8.1 leaves that to the server's RST_STREAM(NO_ERROR)), so such a waiter just
-            // waits again until the request token ends the upload without an error for the delivered
-            // response (#711, Http2Connection.DispatchAsync).
+            // Wake an uploader blocked on the send window so it re-checks its state: a response body the
+            // reader abandoned publishes no wake-up of its own and completes the stream here, and that
+            // waiter then stops (IsRequestBodyAborted). Completion alone does not stop the upload; the
+            // peer's END_STREAM does once the uploader has no window left: it abandons the rest of the
+            // body with RST_STREAM(NO_ERROR) (RFC 9113 Section 8.1, #710, MarkRemoteClosed wakes it).
+            // Any other waiter re-checks its window and waits again.
             _connection?.WakeSendWindowWaiters();
 
             try
