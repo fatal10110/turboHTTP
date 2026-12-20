@@ -29,11 +29,11 @@ namespace TurboHTTP.Tests.Testing
             server.When(HttpMethod.GET, "/delayed")
                 .Respond(r => r.Status(HttpStatusCode.OK).Delay(TimeSpan.FromMilliseconds(10)));
 
-            var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/delayed"));
+            using var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/delayed"));
             var task = StartUnderBlockedContext(
                 () => server.DispatchAsync(request, new RequestContext(request)).AsTask());
 
-            AssertCompletesWithOk(task, request);
+            AssertCompletesWithOk(task);
         }
 
         [Test]
@@ -49,11 +49,11 @@ namespace TurboHTTP.Tests.Testing
                     return new MockResponse { StatusCode = 200 };
                 });
 
-            var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/async"));
+            using var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/async"));
             var task = StartUnderBlockedContext(
                 () => server.DispatchAsync(request, new RequestContext(request)).AsTask());
 
-            AssertCompletesWithOk(task, request);
+            AssertCompletesWithOk(task);
         }
 
         [Test]
@@ -73,7 +73,7 @@ namespace TurboHTTP.Tests.Testing
             var task = StartUnderBlockedContext(
                 () => client.Get("https://example.test/client-delayed").SendBufferedAsync().AsTask());
 
-            AssertCompletesWithOk(task, request: null);
+            AssertCompletesWithOk(task);
         }
 
         // Starts the request on this thread with the non-pumping context installed, then blocks this
@@ -96,14 +96,13 @@ namespace TurboHTTP.Tests.Testing
             }
         }
 
-        private static void AssertCompletesWithOk(Task<UHttpResponse> completed, UHttpRequest request)
+        private static void AssertCompletesWithOk(Task<UHttpResponse> completed)
         {
             AssertAsync.Run(async () =>
             {
                 using var response = await completed.ConfigureAwait(false);
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
             });
-            request?.Dispose();
         }
 
         private sealed class NonPumpingSynchronizationContext : SynchronizationContext

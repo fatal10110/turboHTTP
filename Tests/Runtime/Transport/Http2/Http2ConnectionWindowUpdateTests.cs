@@ -30,44 +30,51 @@ namespace TurboHTTP.Tests.Transport.Http2
             {
                 using var cts = new CancellationTokenSource(15000);
                 var (conn, serverStream) = await CreateInitializedConnectionAsync(cts.Token);
-                var serverCodec = new Http2FrameCodec(serverStream);
+                UHttpRequest request = null;
+                try
+                {
+                    var serverCodec = new Http2FrameCodec(serverStream);
 
-                var body = new byte[InitialWindow + FirstGrant + SecondGrant];
-                new Random(891).NextBytes(body);
-                var request = new UHttpRequest(HttpMethod.POST, new Uri("https://test.example.com/upload"), body: body);
-                var responseTask = conn.SendRequestAsync(request, new RequestContext(request), cts.Token);
+                    var body = new byte[InitialWindow + FirstGrant + SecondGrant];
+                    new Random(891).NextBytes(body);
+                    request = new UHttpRequest(HttpMethod.POST, new Uri("https://test.example.com/upload"), body: body);
+                    var responseTask = conn.SendRequestAsync(request, new RequestContext(request), cts.Token);
 
-                var headersFrame = await ReadUntilAsync(serverCodec, Http2FrameType.Headers, cts.Token);
-                int streamId = headersFrame.StreamId;
+                    var headersFrame = await ReadUntilAsync(serverCodec, Http2FrameType.Headers, cts.Token);
+                    int streamId = headersFrame.StreamId;
 
-                // Only the connection window may block: open the stream window far beyond the body.
-                await WriteWindowUpdateAsync(serverCodec, streamId, 1 << 20, cts.Token);
+                    // Only the connection window may block: open the stream window far beyond the body.
+                    await WriteWindowUpdateAsync(serverCodec, streamId, 1 << 20, cts.Token);
 
-                // The connection window allows the first 65535 bytes and nothing more.
-                var phase = await ReadDataAsync(serverCodec, streamId, InitialWindow, cts.Token);
-                Assert.AreEqual(InitialWindow, phase.Bytes, "DATA beyond the initial connection window");
-                Assert.IsFalse(phase.EndStream);
-                Assert.AreEqual(0, await ReadDataUntilBarrierAsync(serverCodec, cts.Token),
-                    "DATA was sent on a zero connection window");
+                    // The connection window allows the first 65535 bytes and nothing more.
+                    var phase = await ReadDataAsync(serverCodec, streamId, InitialWindow, cts.Token);
+                    Assert.AreEqual(InitialWindow, phase.Bytes, "DATA beyond the initial connection window");
+                    Assert.IsFalse(phase.EndStream);
+                    Assert.AreEqual(0, await ReadDataUntilBarrierAsync(serverCodec, cts.Token),
+                        "DATA was sent on a zero connection window");
 
-                await WriteWindowUpdateAsync(serverCodec, 0, FirstGrant, cts.Token);
-                phase = await ReadDataAsync(serverCodec, streamId, FirstGrant, cts.Token);
-                Assert.AreEqual(FirstGrant, phase.Bytes, "DATA after the first stream-0 WINDOW_UPDATE");
-                Assert.IsFalse(phase.EndStream);
-                Assert.AreEqual(0, await ReadDataUntilBarrierAsync(serverCodec, cts.Token),
-                    "DATA beyond the granted connection window");
+                    await WriteWindowUpdateAsync(serverCodec, 0, FirstGrant, cts.Token);
+                    phase = await ReadDataAsync(serverCodec, streamId, FirstGrant, cts.Token);
+                    Assert.AreEqual(FirstGrant, phase.Bytes, "DATA after the first stream-0 WINDOW_UPDATE");
+                    Assert.IsFalse(phase.EndStream);
+                    Assert.AreEqual(0, await ReadDataUntilBarrierAsync(serverCodec, cts.Token),
+                        "DATA beyond the granted connection window");
 
-                await WriteWindowUpdateAsync(serverCodec, 0, SecondGrant, cts.Token);
-                phase = await ReadDataAsync(serverCodec, streamId, SecondGrant, cts.Token, untilEndStream: true);
-                Assert.AreEqual(SecondGrant, phase.Bytes, "DATA after the second stream-0 WINDOW_UPDATE");
-                Assert.IsTrue(phase.EndStream, "the body ends with the last granted byte");
+                    await WriteWindowUpdateAsync(serverCodec, 0, SecondGrant, cts.Token);
+                    phase = await ReadDataAsync(serverCodec, streamId, SecondGrant, cts.Token, untilEndStream: true);
+                    Assert.AreEqual(SecondGrant, phase.Bytes, "DATA after the second stream-0 WINDOW_UPDATE");
+                    Assert.IsTrue(phase.EndStream, "the body ends with the last granted byte");
 
-                await serverCodec.WriteFrameAsync(BuildResponseHeadersFrame(streamId, 200), cts.Token);
-                using var response = await responseTask;
-                Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
-
-                conn.Dispose();
-                request.Dispose();
+                    await serverCodec.WriteFrameAsync(BuildResponseHeadersFrame(streamId, 200), cts.Token);
+                    using var response = await responseTask;
+                    Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+                }
+                finally
+                {
+                    // Also on a failed assertion or the cts timeout: stop the read loop before later tests run.
+                    conn.Dispose();
+                    request?.Dispose();
+                }
             });
         }
 
