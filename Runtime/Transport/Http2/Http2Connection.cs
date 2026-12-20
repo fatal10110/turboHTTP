@@ -371,7 +371,7 @@ namespace TurboHTTP.Transport.Http2
             // NUL/CR/LF/CTL or surrounding whitespace in a value) fails the request here, before a stream
             // slot or id is taken and before any frame is written. Not replayable: InvalidRequest.
             ValidateRequestFields(request.Headers);
-            var authority = BuildRequestAuthority(request.Uri);
+            var authority = BuildRequestAuthority(request);
 
             Http2Stream stream = null;
             int streamId = -1;
@@ -521,7 +521,9 @@ namespace TurboHTTP.Transport.Http2
                     if (sendRequestBody)
                     {
                         // The upload continues after the response starts or completes, until the body
-                        // ends or the stream is reset or abandoned (RFC 9113 Section 8.1).
+                        // ends or the stream is reset or abandoned (RFC 9113 Section 8.1). A sender left
+                        // without window after a complete response abandons the body with
+                        // RST_STREAM(NO_ERROR) and returns normally (#710, WaitForSendWindowAsync).
                         bool uploadEndedByRequestToken = false;
                         long requestBodyBytesSent = 0;
                         try
@@ -543,9 +545,9 @@ namespace TurboHTTP.Transport.Http2
                             // (Http2Stream.Cancel), so the upload only ends here: RST_STREAM(CANCEL) below,
                             // unless that callback already reset the stream. The dispatch does not fail:
                             // OnResponseError is valid only before the response starts. The same holds for a
-                            // completed early response: a complete response does not end the upload by itself
-                            // (the server may stop it with RST_STREAM(NO_ERROR), RFC 9113 Section 8.1), and
-                            // the request token ending it later is not an error of a response delivered.
+                            // completed early response whose upload still has window (a sender blocked on flow
+                            // control abandons it itself, #710): the request token ending it later is not an
+                            // error of a response delivered.
                             stream.AbortRequestBody();
                             uploadEndedByRequestToken = true;
                         }

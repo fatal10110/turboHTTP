@@ -1522,6 +1522,12 @@ namespace TurboHTTP.Transport
             if (RequestAsksToCloseConnection(request))
                 head.KeepAlive = false;
 
+            // RFC 9112 Section 6.1: a client sends Transfer-Encoding only to a server it knows handles
+            // HTTP/1.1. An HTTP/1.0 peer's keep-alive is optional to honor (RFC 9112 Section 9.3) and is
+            // declined, so its connection never carries a later chunked request (#627).
+            if (head.IsHttp10)
+                head.KeepAlive = false;
+
             if (ShouldRetryWithoutExpectation(head, request, requestWriteState))
             {
                 // RFC 9110 Section 10.1.1 (#214): the 417 never reaches the handler. The head and its
@@ -1665,15 +1671,19 @@ namespace TurboHTTP.Transport
             TimeSpan firstByteTimeout = default)
         {
             var stream = lease.Connection.Stream;
-            // Plaintext on the socket (not TLS): the body writer can see an early final response there
-            // (#1164). Ciphertext would never match the status line check, so a wrong guess only disables it.
-            var earlyResponseSocket = lease.Connection.IsSecure ? null : lease.Connection.Socket;
+            // The body writer checks the socket for an early final response (#1164): a peek on plaintext,
+            // one head read through the reader on TLS (#1470), where the socket holds ciphertext.
             return Http11Exchange.SendAsync(
                 stream,
                 new Http11ResponseParser.BufferedStreamReader(stream),
                 request,
                 new Http11ExchangeOptions(
-                    _streamingOptions, firstByteTimeout, AbortLeaseConnection, lease, earlyResponseSocket),
+                    _streamingOptions,
+                    firstByteTimeout,
+                    AbortLeaseConnection,
+                    lease,
+                    lease.Connection.Socket,
+                    earlyResponseOverTls: lease.Connection.IsSecure),
                 context,
                 requestWriteState,
                 ct);

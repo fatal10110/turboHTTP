@@ -69,10 +69,19 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var responseTask = conn.SendRequestAsync(request, new RequestContext(request), cts.Token).AsTask();
 
                 var headers = await ReadFrameMatchingAsync(serverCodec, f => f.Type == Http2FrameType.Headers, cts.Token);
+
+                // The peer grants window for the whole body before it completes the response (frames are
+                // handled in order), so the uploader never runs out of window after the response is
+                // complete; one that does abandons the rest with RST_STREAM(NO_ERROR) (#710, see
+                // Http2ConnectionTests.CompleteResponseUpload.cs).
+                await serverCodec.WriteFrameAsync(BuildWindowUpdateFrame(0, LifecycleUploadBytes), cts.Token);
+                await serverCodec.WriteFrameAsync(
+                    BuildWindowUpdateFrame(headers.StreamId, LifecycleUploadBytes), cts.Token);
                 await serverCodec.WriteFrameAsync(
                     BuildResponseHeadersFrame(headers.StreamId, 202, endStream: true), cts.Token);
 
-                // A complete response is not a reason to stop: only RST_STREAM is (RFC 9113 Section 8.1).
+                // A complete response alone is not a reason to stop while the window is open (RFC 9113
+                // Section 8.1).
                 int uploaded = await ReadUploadGrantingWindowAsync(serverCodec, headers.StreamId, cts.Token);
                 Assert.AreEqual(LifecycleUploadBytes, uploaded);
 

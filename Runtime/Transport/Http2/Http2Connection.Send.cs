@@ -1,6 +1,7 @@
 #pragma warning disable UAL0010, UAL0013 // Unity 6.7 domain-reload analyzer (#1327)
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Net.Sockets;
 using System.Threading;
@@ -388,7 +389,9 @@ namespace TurboHTTP.Transport.Http2
                 .ConfigureAwait(false);
         }
 
-        private async Task<long> SendBufferedDataAsync(
+        // ValueTask: called once per streamed body chunk and normally completes synchronously; a Task<long>
+        // result would be allocated per chunk (#1263, Http2StreamedUploadAllocationTests).
+        private async ValueTask<long> SendBufferedDataAsync(
             int streamId,
             ReadOnlyMemory<byte> body,
             Http2Stream stream,
@@ -400,7 +403,7 @@ namespace TurboHTTP.Transport.Http2
             while (offset < body.Length)
             {
                 // Stop when the stream was reset or abandoned; a started or completed response does not
-                // stop the upload (RFC 9113 Section 8.1).
+                // stop the upload while the peer grants window (RFC 9113 Section 8.1, #710).
                 if (stream.IsRequestBodyAborted)
                     break;
 
@@ -412,7 +415,7 @@ namespace TurboHTTP.Transport.Http2
 
                 if (available <= 0)
                 {
-                    await WaitForSendWindowAsync(stream, ct).ConfigureAwait(false);
+                    await WaitForSendWindowAsync(streamId, stream, ct).ConfigureAwait(false);
                     continue;
                 }
 
@@ -437,7 +440,7 @@ namespace TurboHTTP.Transport.Http2
                     {
                         lockHeld = false;
                         await ReleaseWriteLockAsync().ConfigureAwait(false);
-                        await WaitForSendWindowAsync(stream, ct).ConfigureAwait(false);
+                        await WaitForSendWindowAsync(streamId, stream, ct).ConfigureAwait(false);
                         continue;
                     }
 
@@ -480,7 +483,12 @@ namespace TurboHTTP.Transport.Http2
             return totalBytesSent;
         }
 
-        private async Task<long> SendStreamingDataAsync(
+        /// <summary>
+        /// Streams a request body read session as DATA frames within the send windows, then ends the
+        /// stream with END_STREAM or the trailers. Internal, not private, for the per-DATA-frame allocation
+        /// gate (#1263, Tests/Runtime/Performance/Http2StreamedUploadRun.cs).
+        /// </summary>
+        internal async Task<long> SendStreamingDataAsync(
             int streamId,
             RequestBodyReadSession session,
             Func<HttpHeaders> trailerProvider,
@@ -787,8 +795,11 @@ namespace TurboHTTP.Transport.Http2
         /// abandoned, connection failure, or <paramref name="ct"/>. Returns at once when the window is
         /// already positive or the upload is aborted; callers re-check and loop. A window may be
         /// negative after an INITIAL_WINDOW_SIZE decrease (RFC 9113 Section 6.9.2): that is a wait too.
+        /// A sender blocked after the peer's END_STREAM (a complete response, RFC 9113 Section 8.1)
+        /// abandons the rest of the body instead of waiting (#710): see
+        /// <see cref="AbandonUploadAfterCompleteResponseAsync"/>.
         /// </summary>
-        private async ValueTask WaitForSendWindowAsync(Http2Stream stream, CancellationToken ct)
+        private async ValueTask WaitForSendWindowAsync(int streamId, Http2Stream stream, CancellationToken ct)
         {
             // Take the signal BEFORE re-reading the state. Every waker publishes its state change first
             // and then swaps the signal out, so a change after this point completes this very signal.
@@ -807,6 +818,14 @@ namespace TurboHTTP.Transport.Http2
                 return;
             }
 
+            // Read after the signal was taken: Http2Stream.MarkRemoteClosed publishes the flag and then
+            // wakes, so an END_STREAM arriving after this read completes the signal awaited below.
+            if (stream.IsRemoteClosed)
+            {
+                await AbandonUploadAfterCompleteResponseAsync(streamId, stream).ConfigureAwait(false);
+                return;
+            }
+
             // A non-cancelable token registers nothing; a cancelled one wakes every waiter once, and
             // the others simply re-check and wait again.
             using (ct.Register(s_wakeSendWindowWaiters, this))
@@ -816,6 +835,23 @@ namespace TurboHTTP.Transport.Http2
 
             ct.ThrowIfCancellationRequested();
             ThrowIfConnectionClosedForSend();
+        }
+
+        /// <summary>
+        /// Ends the upload of a stream whose response is complete (the peer's END_STREAM was received)
+        /// while the sender is blocked on flow control (#710). RFC 9113 Section 8.1: a response that is
+        /// complete before the request does not depend on the rest of the body, and RST_STREAM(NO_ERROR)
+        /// ends the stream without error and without discarding that response. Without this the sender
+        /// waits for a WINDOW_UPDATE a server that stopped reading never sends, until the request
+        /// deadline. A peer that keeps granting window still gets the whole body: only a sender with no
+        /// window left stops. The abandon marks the request body aborted, so the caller's loop exits and
+        /// nothing else is written for the stream; <see cref="Http2Stream.MarkLocalAbandoned"/> returns
+        /// true only once, so the reset is sent once.
+        /// </summary>
+        private async Task AbandonUploadAfterCompleteResponseAsync(int streamId, Http2Stream stream)
+        {
+            if (stream.MarkLocalAbandoned())
+                await ResetStreamIfActiveAsync(streamId, stream, Http2ErrorCode.NoError).ConfigureAwait(false);
         }
 
         private void ThrowIfConnectionClosedForSend()
@@ -840,14 +876,45 @@ namespace TurboHTTP.Transport.Http2
 
         /// <summary>
         /// The request's <c>:authority</c>: the same authority as the HTTP/1.1 Host header (RFC 9113
-        /// Section 8.3.1, #46), computed before a stream slot or id is taken: a
-        /// host with no ASCII wire form is a non-retryable <see cref="UHttpErrorType.InvalidRequest"/>.
+        /// Section 8.3.1, #46), computed before a stream slot or id is taken. A caller Host header
+        /// overrides the URI authority as it does on HTTP/1.1 (#712) and is then not sent as a field, so
+        /// Host and <c>:authority</c> never differ. More than one Host value, a Host value that is not a
+        /// <c>uri-host [":" port]</c> authority (empty, userinfo, a character outside RFC 3986 Section 3.2),
+        /// or a URI host with no ASCII wire form is a non-retryable
+        /// <see cref="UHttpErrorType.InvalidRequest"/>.
         /// </summary>
-        private static string BuildRequestAuthority(Uri uri)
+        private static string BuildRequestAuthority(UHttpRequest request)
         {
+            var headers = request.Headers;
+            if (headers.Contains("Host"))
+            {
+                var values = headers.GetValues("Host");
+                if (values.Count > 1)
+                {
+                    // As on HTTP/1.1 (RFC 9112 Section 3.2, #669): one Host, so one :authority.
+                    throw CreateInvalidRequestException(
+                        "The request carries " + values.Count.ToString(CultureInfo.InvariantCulture) +
+                        " Host header values; HTTP/2 carries exactly one :authority.");
+                }
+
+                if (values.Count == 1)
+                {
+                    var host = values[0];
+                    if (!IsValidAuthorityOverride(host))
+                    {
+                        // The value itself is not echoed: it is caller data and may carry credentials.
+                        throw CreateInvalidRequestException(
+                            "The Host header value is not a valid HTTP/2 :authority (uri-host [\":\" port], " +
+                            "without userinfo; RFC 9113 Section 8.3.1).");
+                    }
+
+                    return host;
+                }
+            }
+
             try
             {
-                return HttpAuthority.FromUri(uri);
+                return HttpAuthority.FromUri(request.Uri);
             }
             catch (HttpFieldValidationException ex)
             {
@@ -855,6 +922,36 @@ namespace TurboHTTP.Transport.Http2
             }
         }
 
+        /// <summary>
+        /// True when <paramref name="value"/> can be sent as <c>:authority</c>: non-empty and made only of
+        /// RFC 3986 Section 3.2 authority characters (unreserved, pct-encoded, sub-delims, ':', '[', ']'),
+        /// without '@': RFC 9113 Section 8.3.1 forbids userinfo for "http" and "https".
+        /// </summary>
+        private static bool IsValidAuthorityOverride(string value)
+        {
+            if (string.IsNullOrEmpty(value))
+                return false;
+
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                bool allowed =
+                    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                    c == '-' || c == '.' || c == '_' || c == '~' || c == '%' ||
+                    c == '!' || c == '$' || c == '&' || c == '\'' || c == '(' || c == ')' ||
+                    c == '*' || c == '+' || c == ',' || c == ';' || c == '=' ||
+                    c == ':' || c == '[' || c == ']';
+                if (!allowed)
+                    return false;
+            }
+
+            return true;
+        }
+
+        private static UHttpException CreateInvalidRequestException(string message) =>
+            new UHttpException(new UHttpError(UHttpErrorType.InvalidRequest, message));
+
+        // "host" is not sent as a field: a caller value already went into :authority (BuildRequestAuthority).
         private static bool IsHttp2ForbiddenHeader(string name)
         {
             return string.Equals(name, "connection", StringComparison.OrdinalIgnoreCase)

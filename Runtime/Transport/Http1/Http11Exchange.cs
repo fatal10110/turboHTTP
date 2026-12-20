@@ -30,21 +30,28 @@ namespace TurboHTTP.Transport.Http1
         /// </param>
         /// <param name="connectionState">State passed to <paramref name="abortConnection"/>.</param>
         /// <param name="earlyResponseSocket">
-        /// The connection's socket when the stream carries plaintext over it, else null: the one-shot body
-        /// writer checks it for an early final non-2xx response between chunks (RFC 9112 Section 9.5, #1164).
+        /// The connection's socket, or null: the one-shot body writer checks it for an early final
+        /// non-2xx response between chunks and slices (RFC 9112 Section 9.5, #1164).
+        /// </param>
+        /// <param name="earlyResponseOverTls">
+        /// True when the stream is TLS over <paramref name="earlyResponseSocket"/>: the socket holds
+        /// ciphertext, so received bytes start one head read through the reader instead of a peek
+        /// (<see cref="Http11TlsEarlyResponseRead"/>, #1470).
         /// </param>
         internal Http11ExchangeOptions(
             StreamingOptions streamingOptions,
             TimeSpan firstByteTimeout = default,
             Action<object> abortConnection = null,
             object connectionState = null,
-            Socket earlyResponseSocket = null)
+            Socket earlyResponseSocket = null,
+            bool earlyResponseOverTls = false)
         {
             StreamingOptions = streamingOptions ?? throw new ArgumentNullException(nameof(streamingOptions));
             FirstByteTimeout = firstByteTimeout;
             AbortConnection = abortConnection;
             ConnectionState = connectionState;
             EarlyResponseSocket = earlyResponseSocket;
+            EarlyResponseOverTls = earlyResponseOverTls;
         }
 
         internal StreamingOptions StreamingOptions { get; }
@@ -52,6 +59,7 @@ namespace TurboHTTP.Transport.Http1
         internal Action<object> AbortConnection { get; }
         internal object ConnectionState { get; }
         internal Socket EarlyResponseSocket { get; }
+        internal bool EarlyResponseOverTls { get; }
 
         internal bool IsFirstByteWatchdogArmed =>
             FirstByteTimeout > TimeSpan.Zero && FirstByteTimeout != Timeout.InfiniteTimeSpan;
@@ -113,9 +121,14 @@ namespace TurboHTTP.Transport.Http1
             CancellationToken ct)
         {
             bool readerOwned = true;
+            // TLS (#1470): the early-response check may start the head read during the upload; that
+            // read is owned here until its head is returned, disposed or the read is drained.
+            Http11TlsEarlyResponseRead tlsEarlyResponse = null;
             try
             {
                 context?.RecordEvent("TransportSending");
+                tlsEarlyResponse = Http11TlsEarlyResponseRead.CreateFor(
+                    reader, request, options, context, requestWriteState, ct);
                 Exception sendException = null;
                 try
                 {
@@ -125,7 +138,8 @@ namespace TurboHTTP.Transport.Http1
                             ct,
                             requestWriteState,
                             options.StreamingOptions,
-                            options.EarlyResponseSocket)
+                            options.EarlyResponseOverTls ? null : options.EarlyResponseSocket,
+                            tlsEarlyResponse)
                         .ConfigureAwait(false);
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested
@@ -140,18 +154,25 @@ namespace TurboHTTP.Transport.Http1
                 }
 
                 context?.RecordEvent("TransportReceiving");
+                // The head read the TLS early-response check started, if any: the head is read once.
+                var earlyHeadRead = tlsEarlyResponse?.PendingHead;
                 ParsedResponseHead head;
                 if (sendException != null)
                 {
-                    head = await ReadFinalHeadAfterSendFailureAsync(reader, request, context, sendException, ct)
+                    head = await ReadFinalHeadAfterSendFailureAsync(
+                            reader, request, context, sendException, earlyHeadRead, ct)
                         .ConfigureAwait(false);
                 }
                 else
                 {
                     if (options.IsFirstByteWatchdogArmed)
-                        await AwaitFirstResponseByteAsync(stream, reader, options, ct).ConfigureAwait(false);
+                    {
+                        await AwaitFirstResponseByteAsync(
+                                stream, reader, options, tlsEarlyResponse?.FirstResponseByte, ct)
+                            .ConfigureAwait(false);
+                    }
 
-                    head = await Http11ResponseParser.ParseHeadAsync(reader, request.Method, ct, context)
+                    head = await (earlyHeadRead ?? Http11ResponseParser.ParseHeadAsync(reader, request.Method, ct, context))
                         .ConfigureAwait(false);
 
                     // The body writer stopped for this final response (RFC 9112 Section 9.5, #1164): the
@@ -168,10 +189,39 @@ namespace TurboHTTP.Transport.Http1
             }
             finally
             {
+                var earlyHeadRead = tlsEarlyResponse?.PendingHead;
+                if (readerOwned && earlyHeadRead != null)
+                    readerOwned = await ReleaseEarlyHeadReadAsync(earlyHeadRead, stream, options).ConfigureAwait(false);
+
                 // Idempotent: a helper that disposed a head it had built also released the reader.
                 if (readerOwned)
                     reader.Dispose();
             }
+        }
+
+        /// <summary>
+        /// Releases the head read a TLS early-response check started when the exchange fails before it
+        /// returned that head (#1470): a pending read is ended by closing the connection and drained,
+        /// a head it produced is disposed (it owns the reader). Returns false when the read outlived
+        /// the bounded wait: it may still write into the reader buffer, which is then left to the GC.
+        /// </summary>
+        private static async Task<bool> ReleaseEarlyHeadReadAsync(
+            Task<ParsedResponseHead> earlyHeadRead,
+            Stream stream,
+            Http11ExchangeOptions options)
+        {
+            if (!earlyHeadRead.IsCompleted)
+            {
+                AbortConnection(stream, options);
+                if (!await WaitForAbortedReadAsync(earlyHeadRead).ConfigureAwait(false))
+                    return false;
+            }
+
+            if (earlyHeadRead.Status == TaskStatus.RanToCompletion)
+                (await earlyHeadRead.ConfigureAwait(false)).Dispose();
+            else
+                _ = earlyHeadRead.Exception;
+            return true;
         }
 
         /// <summary>
@@ -189,6 +239,7 @@ namespace TurboHTTP.Transport.Http1
             Stream stream,
             Http11ResponseParser.BufferedStreamReader reader,
             Http11ExchangeOptions options,
+            Task earlyFirstByteRead,
             CancellationToken ct)
         {
             var firstByteTimeout = options.FirstByteTimeout;
@@ -200,7 +251,11 @@ namespace TurboHTTP.Transport.Http1
                 using (RegisterAbortOnCancel(stream, options, watchdog.Token))
                 {
                     // false = EOF: ParseHeadAsync then reports the ClosedBeforeStatusLine stale case.
-                    await reader.EnsureBufferedAsync(linked.Token).ConfigureAwait(false);
+                    // A head read the TLS early-response check already started owns the first-byte read
+                    // (#1470): the watchdog waits for its first plaintext byte, not for its final head
+                    // (an interim 1xx proves the peer alive). It was started with the caller's token, so
+                    // only the abort ends it.
+                    await (earlyFirstByteRead ?? reader.EnsureBufferedAsync(linked.Token)).ConfigureAwait(false);
                 }
             }
             catch (Exception ex) when (watchdog.IsCancellationRequested && !ct.IsCancellationRequested)
@@ -543,12 +598,13 @@ namespace TurboHTTP.Transport.Http1
             UHttpRequest request,
             RequestContext context,
             Exception sendException,
+            Task<ParsedResponseHead> earlyHeadRead,
             CancellationToken ct)
         {
             ParsedResponseHead finalHead;
             try
             {
-                finalHead = await Http11ResponseParser.ParseHeadAsync(reader, request.Method, ct, context)
+                finalHead = await (earlyHeadRead ?? Http11ResponseParser.ParseHeadAsync(reader, request.Method, ct, context))
                     .ConfigureAwait(false);
             }
             catch (Exception responseReadException)
@@ -745,6 +801,126 @@ namespace TurboHTTP.Transport.Http1
             context.SetState(
                 TransportBehaviorFlags.RequestBodyBytesSent,
                 requestWriteState.BodyBytesWritten);
+        }
+    }
+    /// <summary>
+    /// The early final response check of a one-shot upload over TLS (RFC 9112 Section 9.5, #1470).
+    /// The socket holds ciphertext (TLS 1.3 session tickets arrive there too), so a peek cannot see a
+    /// status line: once <see cref="Socket.Available"/> reports received bytes between body chunks, ONE
+    /// head read starts through the exchange's reader, and the body stops once it produced a final
+    /// non-2xx head. Records without plaintext (session tickets) leave that read pending while the
+    /// upload goes on. Without received bytes the check is one <see cref="Socket.Available"/> query and
+    /// allocates nothing. The body writer is the only caller of <see cref="HasFinalNonSuccessHead"/>
+    /// (sequential awaits); <see cref="Http11Exchange"/> reads <see cref="PendingHead"/> after the write
+    /// ended and owns that read on every path (the head it returns, the send-failure head, the release
+    /// on failure or cancellation).
+    /// </summary>
+    internal sealed class Http11TlsEarlyResponseRead
+    {
+        private readonly Socket _socket;
+        private readonly Http11ResponseParser.BufferedStreamReader _reader;
+        private readonly HttpMethod _method;
+        private readonly RequestContext _context;
+        private readonly CancellationToken _ct;
+        private Task<bool> _firstResponseByte;
+        private Task<ParsedResponseHead> _pendingHead;
+        private int _finalNonSuccess;
+
+        private Http11TlsEarlyResponseRead(
+            Socket socket,
+            Http11ResponseParser.BufferedStreamReader reader,
+            HttpMethod method,
+            RequestContext context,
+            CancellationToken ct)
+        {
+            _socket = socket;
+            _reader = reader;
+            _method = method;
+            _context = context;
+            _ct = ct;
+        }
+
+        /// <summary>The head read this check started; null while none started.</summary>
+        internal Task<ParsedResponseHead> PendingHead => _pendingHead;
+
+        /// <summary>
+        /// The first step of <see cref="PendingHead"/>: completes once the reader holds a response byte
+        /// (false at EOF), so the reused-connection first-byte watchdog (#47) waits for the first byte,
+        /// not for the final head behind an interim 1xx. Null while no head read started.
+        /// </summary>
+        internal Task FirstResponseByte => _firstResponseByte;
+
+        /// <summary>
+        /// The check for a one-shot exchange over TLS that writes body bytes after the head; null
+        /// otherwise (plaintext, no write state, no body, or a small body sent with the head).
+        /// </summary>
+        internal static Http11TlsEarlyResponseRead CreateFor(
+            Http11ResponseParser.BufferedStreamReader reader,
+            UHttpRequest request,
+            Http11ExchangeOptions options,
+            RequestContext context,
+            Http11RequestWriteState writeState,
+            CancellationToken ct)
+        {
+            if (!options.EarlyResponseOverTls || options.EarlyResponseSocket == null || writeState == null)
+                return null;
+
+            var mode = RequestBodyFraming.Resolve(request.Content);
+            if (mode.Kind == RequestBodyWriteKind.None)
+                return null;
+            if (!mode.BufferedBody.IsEmpty &&
+                mode.BufferedBody.Length <= options.StreamingOptions.SmallBufferedRequestThresholdBytes)
+            {
+                return null; // written with the head in one write: there is no point between chunks
+            }
+
+            return new Http11TlsEarlyResponseRead(options.EarlyResponseSocket, reader, request.Method, context, ct);
+        }
+
+        /// <summary>
+        /// True once the head read produced a final non-2xx head; starts that read when the socket
+        /// first holds received bytes. An interim 1xx is read past, a 2xx does not stop the body.
+        /// </summary>
+        internal bool HasFinalNonSuccessHead()
+        {
+            if (_pendingHead == null)
+            {
+                if (!HasReceivedBytes(_socket))
+                    return false;
+
+                var firstResponseByte = _reader.EnsureBufferedAsync(_ct);
+                _firstResponseByte = firstResponseByte;
+                _pendingHead = ReadHeadAsync(firstResponseByte);
+            }
+
+            return Volatile.Read(ref _finalNonSuccess) != 0;
+        }
+
+        private async Task<ParsedResponseHead> ReadHeadAsync(Task<bool> firstResponseByte)
+        {
+            // false = EOF: ParseHeadAsync then reports the connection closed before the status line.
+            await firstResponseByte.ConfigureAwait(false);
+            var head = await Http11ResponseParser.ParseHeadAsync(_reader, _method, _ct, _context)
+                .ConfigureAwait(false);
+            if ((int)head.StatusCode >= 300)
+                Volatile.Write(ref _finalNonSuccess, 1);
+            return head;
+        }
+
+        private static bool HasReceivedBytes(Socket socket)
+        {
+            try
+            {
+                return socket.Available > 0;
+            }
+            catch (SocketException)
+            {
+                return false;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
         }
     }
 }
