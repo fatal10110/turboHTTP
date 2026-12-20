@@ -156,11 +156,11 @@ namespace TurboHTTP.UniTask
         /// <param name="cancellationToken">Reaches the transport: cancelling it aborts the in-flight request
         /// and releases its connection. For a deadline, set <see cref="UHttpRequest.WithTimeout(System.TimeSpan)"/>
         /// on the request (enforced by the transport), or cancel this token from a timer.</param>
-        /// <param name="playerLoopTiming">Player-loop timing to yield to before the result is returned; defaults
-        /// to <see cref="TurboHttpUniTaskOptions.DefaultPlayerLoopTiming"/>. <see cref="PlayerLoopTiming.Update"/>
-        /// adds no yield: the result is returned where the response await resumed, which is the main thread
-        /// only when the call started on the main thread (Unity's <c>SynchronizationContext</c>). Any other
-        /// timing resumes on the main thread in that player-loop phase.</param>
+        /// <param name="playerLoopTiming">Player-loop timing the result is returned in; defaults to
+        /// <see cref="TurboHttpUniTaskOptions.DefaultPlayerLoopTiming"/>. The continuation always runs on the
+        /// main thread, whichever thread made the call: the adapter yields to the requested timing, except
+        /// that <see cref="PlayerLoopTiming.Update"/> adds no yield when the response await already resumed
+        /// on the main thread (a call started there, through Unity's <c>SynchronizationContext</c>).</param>
         public static UniTask<UHttpResponse> AsUniTask(
             this UHttpClient client,
             UHttpRequest request,
@@ -180,11 +180,11 @@ namespace TurboHTTP.UniTask
         /// <param name="cancellationToken">Reaches the transport: cancelling it aborts the in-flight request
         /// and releases its connection. For a deadline, set <see cref="UHttpRequest.WithTimeout(System.TimeSpan)"/>
         /// on the request (enforced by the transport), or cancel this token from a timer.</param>
-        /// <param name="playerLoopTiming">Player-loop timing to yield to before the result is returned; defaults
-        /// to <see cref="TurboHttpUniTaskOptions.DefaultPlayerLoopTiming"/>. <see cref="PlayerLoopTiming.Update"/>
-        /// adds no yield: the result is returned where the response await resumed, which is the main thread
-        /// only when the call started on the main thread (Unity's <c>SynchronizationContext</c>). Any other
-        /// timing resumes on the main thread in that player-loop phase.</param>
+        /// <param name="playerLoopTiming">Player-loop timing the result is returned in; defaults to
+        /// <see cref="TurboHttpUniTaskOptions.DefaultPlayerLoopTiming"/>. The continuation always runs on the
+        /// main thread, whichever thread made the call: the adapter yields to the requested timing, except
+        /// that <see cref="PlayerLoopTiming.Update"/> adds no yield when the response await already resumed
+        /// on the main thread (a call started there, through Unity's <c>SynchronizationContext</c>).</param>
         public static UniTask<UHttpResponse> AsUniTask(
             this UHttpRequest request,
             CancellationToken cancellationToken = default,
@@ -197,12 +197,15 @@ namespace TurboHTTP.UniTask
 
         // UniTask bridges ValueTask only on Unity 2022.3+ (UniTask.AsValueTask.cs), and Task.AsUniTask()
         // throws without a SynchronizationContext, so both paths await here instead.
+        // One contract for every timing (#945): the result is returned on the main thread in the requested
+        // player-loop timing. Only Update skips the yield, and only when the await already resumed on the
+        // main thread, so the default call from the main thread is not delayed by an extra frame.
         private static async UniTask<UHttpResponse> AwaitResponse(
             ValueTask<UHttpResponse> operation,
             PlayerLoopTiming playerLoopTiming)
         {
             var response = await operation;
-            if (playerLoopTiming == PlayerLoopTiming.Update)
+            if (playerLoopTiming == PlayerLoopTiming.Update && PlayerLoopHelper.IsMainThread)
                 return response;
 
             try

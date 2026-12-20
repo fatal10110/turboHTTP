@@ -222,6 +222,12 @@ namespace TurboHTTP.Unity
         private readonly object _gate = new object();
         private readonly Queue<QueueEntry> _controlQueue = new Queue<QueueEntry>();
         private readonly Queue<QueueEntry> _userQueue = new Queue<QueueEntry>();
+        // Lifecycle work (WebSocket connected/closed/disconnected, #90) that user-lane backpressure
+        // would have rejected, evicted or shed: it is never dropped, and it runs only after every user
+        // item queued before it and before the user items queued after it (#1478). Owned by _gate. It
+        // holds no ordinary user work, so the user queue itself never grows past its capacity; each
+        // producer bounds its own lifecycle work (one item per lifecycle event).
+        private readonly Queue<LifecycleEntry> _lifecycleQueue = new Queue<LifecycleEntry>();
         // Callers waiting for user-queue space under the Wait policy, oldest first. Owned by _gate. A
         // waiter that times out or is canceled removes its own node (#973), so Count is the number of
         // live waiters that MaxPendingWaiters bounds.
@@ -241,6 +247,12 @@ namespace TurboHTTP.Unity
         private long _droppedItems;
         private long _waitedItems;
         private long _lowMemoryDroppedItems;
+
+        // User items ever enqueued and ever removed (run, dropped, shed or failed). Every removal takes
+        // the head of the FIFO user queue, so once _userRemoved reaches a lifecycle entry's barrier no
+        // user item queued before that entry is left. Owned by _gate.
+        private long _userEnqueued;
+        private long _userRemoved;
 
         public MainThreadWorkQueue(MainThreadDispatcherSettings settings)
         {
@@ -273,9 +285,16 @@ namespace TurboHTTP.Unity
                     dropped = new List<QueueEntry>(_userQueue.Count - _userQueueCapacity);
                     while (_userQueue.Count > _userQueueCapacity)
                     {
-                        dropped.Add(_userQueue.Dequeue());
-                        _droppedItems++;
+                        var entry = DequeueUser_NoLock();
                         SignalSpaceWaiter_NoLock();
+                        if (entry.IsLifecycle)
+                        {
+                            MoveToLifecycleLane_NoLock(entry);
+                            continue;
+                        }
+
+                        dropped.Add(entry);
+                        _droppedItems++;
                     }
                 }
             }
@@ -313,10 +332,18 @@ namespace TurboHTTP.Unity
             }
         }
 
+        /// <summary>
+        /// Queues <paramref name="workItem"/>. User work is subject to the backpressure policy; with
+        /// <paramref name="lifecycle"/> set it is never turned away: where the policy would reject it
+        /// (Reject, Wait with the waiter limit reached or the wait timed out) it takes the lifecycle lane
+        /// behind every user item queued so far, and where DropOldest, a resize or low-memory shedding
+        /// would evict it, it moves to the lifecycle lane ahead of the user items queued after it (#1478).
+        /// </summary>
         public async ValueTask EnqueueAsync(
             IMainThreadDispatchWorkItem workItem,
             MainThreadDispatcherWorkKind workKind,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool lifecycle = false)
         {
             if (workItem == null) throw new ArgumentNullException(nameof(workItem));
 
@@ -331,6 +358,7 @@ namespace TurboHTTP.Unity
                 return;
             }
 
+            var waitTimedOut = false;
             while (true)
             {
                 LinkedListNode<TaskCompletionSource<bool>> waiter = null;
@@ -343,13 +371,19 @@ namespace TurboHTTP.Unity
 
                     if (_userQueue.Count < _userQueueCapacity)
                     {
-                        EnqueueUser_NoLock(workItem);
+                        EnqueueUser_NoLock(workItem, lifecycle);
                         return;
                     }
 
                     switch (_backpressurePolicy)
                     {
                         case MainThreadBackpressurePolicy.Reject:
+                            if (lifecycle)
+                            {
+                                EnqueueLifecycleBehindUserWork_NoLock(workItem);
+                                return;
+                            }
+
                             _rejectedItems++;
                             throw new MainThreadDispatchRejectedException(
                                 MainThreadDispatchRejectionReason.QueueFull,
@@ -359,18 +393,31 @@ namespace TurboHTTP.Unity
                             {
                                 if (_userQueue.Count > 0)
                                 {
-                                    var dropped = _userQueue.Dequeue();
-                                    droppedWorkItem = dropped.WorkItem;
-                                    _droppedItems++;
+                                    var dropped = DequeueUser_NoLock();
+                                    if (dropped.IsLifecycle)
+                                    {
+                                        MoveToLifecycleLane_NoLock(dropped);
+                                    }
+                                    else
+                                    {
+                                        droppedWorkItem = dropped.WorkItem;
+                                        _droppedItems++;
+                                    }
                                 }
 
-                                EnqueueUser_NoLock(workItem);
+                                EnqueueUser_NoLock(workItem, lifecycle);
                                 SignalSpaceWaiter_NoLock();
                                 break;
                             }
 
                         case MainThreadBackpressurePolicy.Wait:
                         default:
+                            if (lifecycle && (waitTimedOut || _spaceWaiters.Count >= _maxPendingWaiters))
+                            {
+                                EnqueueLifecycleBehindUserWork_NoLock(workItem);
+                                return;
+                            }
+
                             if (_spaceWaiters.Count >= _maxPendingWaiters)
                             {
                                 _rejectedItems++;
@@ -400,90 +447,16 @@ namespace TurboHTTP.Unity
                 if (waiter == null)
                     return;
 
-                await WaitForQueueSpaceAsync(waiter, waitTimeout, cancellationToken).ConfigureAwait(false);
-            }
-        }
-
-        public bool TryEnqueueImmediate(
-            IMainThreadDispatchWorkItem workItem,
-            MainThreadDispatcherWorkKind workKind,
-            out Exception rejection)
-        {
-            if (workItem == null) throw new ArgumentNullException(nameof(workItem));
-
-            IMainThreadDispatchWorkItem dropped = null;
-
-            lock (_gate)
-            {
                 try
                 {
-                    EnsureAcceptingWork_NoLock();
+                    await WaitForQueueSpaceAsync(waiter, waitTimeout, cancellationToken).ConfigureAwait(false);
                 }
-                catch (Exception ex)
+                catch (MainThreadDispatchRejectedException) when (lifecycle)
                 {
-                    rejection = ex;
-                    return false;
-                }
-
-                if (workKind == MainThreadDispatcherWorkKind.Control)
-                {
-                    EnqueueControl_NoLock(workItem);
-                    rejection = null;
-                    return true;
-                }
-
-                if (_userQueue.Count < _userQueueCapacity)
-                {
-                    EnqueueUser_NoLock(workItem);
-                    rejection = null;
-                    return true;
-                }
-
-                switch (_backpressurePolicy)
-                {
-                    case MainThreadBackpressurePolicy.DropOldest:
-                        {
-                            if (_userQueue.Count > 0)
-                            {
-                                var droppedEntry = _userQueue.Dequeue();
-                                dropped = droppedEntry.WorkItem;
-                                _droppedItems++;
-                            }
-
-                            EnqueueUser_NoLock(workItem);
-                            SignalSpaceWaiter_NoLock();
-                            rejection = null;
-                            break;
-                        }
-
-                    case MainThreadBackpressurePolicy.Wait:
-                        _rejectedItems++;
-                        rejection = new MainThreadDispatchRejectedException(
-                            MainThreadDispatchRejectionReason.QueueFull,
-                            "MainThreadDispatcher queue is full. Immediate enqueue cannot wait.");
-                        return false;
-
-                    case MainThreadBackpressurePolicy.Reject:
-                    default:
-                        _rejectedItems++;
-                        rejection = new MainThreadDispatchRejectedException(
-                            MainThreadDispatchRejectionReason.QueueFull,
-                            "MainThreadDispatcher queue is full and rejected new user work.");
-                        return false;
+                    // The wait timed out: the next pass puts the lifecycle item behind the user work.
+                    waitTimedOut = true;
                 }
             }
-
-            if (dropped != null)
-            {
-                TryFailWorkItem(
-                    dropped,
-                    new MainThreadDispatchRejectedException(
-                        MainThreadDispatchRejectionReason.DroppedOldest,
-                        "MainThreadDispatcher dropped oldest queued user work due to backpressure."));
-            }
-
-            rejection = null;
-            return true;
         }
 
         public bool TryDequeue(out MainThreadDequeuedWorkItem dequeuedItem)
@@ -501,9 +474,23 @@ namespace TurboHTTP.Unity
                     return true;
                 }
 
+                // A lifecycle entry runs once the user items queued before it are gone (the user queue
+                // cannot be empty while it waits; the second test only keeps it from being stranded).
+                if (_lifecycleQueue.Count > 0 &&
+                    (_lifecycleQueue.Peek().Barrier <= _userRemoved || _userQueue.Count == 0))
+                {
+                    var lifecycle = _lifecycleQueue.Dequeue().Entry;
+                    _dequeuedItems++;
+                    dequeuedItem = new MainThreadDequeuedWorkItem(
+                        lifecycle.WorkItem,
+                        lifecycle.WorkKind,
+                        lifecycle.EnqueueTimestamp);
+                    return true;
+                }
+
                 if (_userQueue.Count > 0)
                 {
-                    var user = _userQueue.Dequeue();
+                    var user = DequeueUser_NoLock();
                     _dequeuedItems++;
                     SignalSpaceWaiter_NoLock();
 
@@ -535,10 +522,17 @@ namespace TurboHTTP.Unity
 
                 for (var i = 0; i < toDrop; i++)
                 {
-                    dropped.Add(_userQueue.Dequeue());
+                    var entry = DequeueUser_NoLock();
+                    SignalSpaceWaiter_NoLock();
+                    if (entry.IsLifecycle)
+                    {
+                        MoveToLifecycleLane_NoLock(entry);
+                        continue;
+                    }
+
+                    dropped.Add(entry);
                     _droppedItems++;
                     _lowMemoryDroppedItems++;
-                    SignalSpaceWaiter_NoLock();
                 }
             }
 
@@ -562,15 +556,21 @@ namespace TurboHTTP.Unity
                 _rejectNewWork = true;
                 _rejectReason = exception.Message;
 
-                pendingWork = new List<QueueEntry>(_controlQueue.Count + _userQueue.Count);
+                pendingWork = new List<QueueEntry>(
+                    _controlQueue.Count + _lifecycleQueue.Count + _userQueue.Count);
                 while (_controlQueue.Count > 0)
                 {
                     pendingWork.Add(_controlQueue.Dequeue());
                 }
 
+                while (_lifecycleQueue.Count > 0)
+                {
+                    pendingWork.Add(_lifecycleQueue.Dequeue().Entry);
+                }
+
                 while (_userQueue.Count > 0)
                 {
-                    pendingWork.Add(_userQueue.Dequeue());
+                    pendingWork.Add(DequeueUser_NoLock());
                 }
 
                 waiters = new List<TaskCompletionSource<bool>>(_spaceWaiters.Count);
@@ -599,7 +599,8 @@ namespace TurboHTTP.Unity
             {
                 return new MainThreadWorkQueueMetrics(
                     userQueueDepth: _userQueue.Count,
-                    controlQueueDepth: _controlQueue.Count,
+                    // Lifecycle work is isolated from user backpressure like control work.
+                    controlQueueDepth: _controlQueue.Count + _lifecycleQueue.Count,
                     waiterDepth: _spaceWaiters.Count,
                     enqueuedItems: _enqueuedItems,
                     dequeuedItems: _dequeuedItems,
@@ -683,17 +684,43 @@ namespace TurboHTTP.Unity
             _controlQueue.Enqueue(new QueueEntry(
                 workItem,
                 MainThreadDispatcherWorkKind.Control,
-                StopwatchTimestamp.Now));
+                StopwatchTimestamp.Now,
+                isLifecycle: false));
             _enqueuedItems++;
         }
 
-        private void EnqueueUser_NoLock(IMainThreadDispatchWorkItem workItem)
+        private void EnqueueUser_NoLock(IMainThreadDispatchWorkItem workItem, bool lifecycle)
         {
             _userQueue.Enqueue(new QueueEntry(
                 workItem,
                 MainThreadDispatcherWorkKind.User,
-                StopwatchTimestamp.Now));
+                StopwatchTimestamp.Now,
+                lifecycle));
             _enqueuedItems++;
+            _userEnqueued++;
+        }
+
+        private QueueEntry DequeueUser_NoLock()
+        {
+            _userRemoved++;
+            return _userQueue.Dequeue();
+        }
+
+        // A lifecycle item the full user lane turned away waits behind every user item queued so far.
+        private void EnqueueLifecycleBehindUserWork_NoLock(IMainThreadDispatchWorkItem workItem)
+        {
+            _lifecycleQueue.Enqueue(new LifecycleEntry(
+                new QueueEntry(workItem, MainThreadDispatcherWorkKind.User, StopwatchTimestamp.Now, isLifecycle: true),
+                barrier: _userEnqueued));
+            _enqueuedItems++;
+        }
+
+        // A lifecycle entry evicted from the head of the user queue: every user item queued before it is
+        // already gone, so it runs next, ahead of the user items queued after it. Already counted as
+        // enqueued.
+        private void MoveToLifecycleLane_NoLock(QueueEntry entry)
+        {
+            _lifecycleQueue.Enqueue(new LifecycleEntry(entry, barrier: _userRemoved));
         }
 
         private void EnsureAcceptingWork_NoLock()
@@ -737,16 +764,33 @@ namespace TurboHTTP.Unity
             public QueueEntry(
                 IMainThreadDispatchWorkItem workItem,
                 MainThreadDispatcherWorkKind workKind,
-                long enqueueTimestamp)
+                long enqueueTimestamp,
+                bool isLifecycle)
             {
                 WorkItem = workItem;
                 WorkKind = workKind;
                 EnqueueTimestamp = enqueueTimestamp;
+                IsLifecycle = isLifecycle;
             }
 
             public IMainThreadDispatchWorkItem WorkItem { get; }
             public MainThreadDispatcherWorkKind WorkKind { get; }
             public long EnqueueTimestamp { get; }
+            public bool IsLifecycle { get; }
+        }
+
+        private readonly struct LifecycleEntry
+        {
+            public LifecycleEntry(QueueEntry entry, long barrier)
+            {
+                Entry = entry;
+                Barrier = barrier;
+            }
+
+            public QueueEntry Entry { get; }
+
+            // The user-queue removal count at which every user item queued before this entry is gone.
+            public long Barrier { get; }
         }
 
         private static class StopwatchTimestamp

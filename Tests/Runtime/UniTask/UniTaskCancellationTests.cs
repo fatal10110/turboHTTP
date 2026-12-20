@@ -1,5 +1,6 @@
 #if TURBOHTTP_UNITASK
 using System;
+using System.Collections;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
@@ -8,13 +9,15 @@ using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Testing;
 using TurboHTTP.UniTask;
+using UnityEngine.TestTools;
 
 namespace TurboHTTP.Tests.UniTaskAdapter
 {
     /// <summary>
     /// The UniTask adapters cancel the request through its token, and the race wrappers dispose a
     /// response that arrives after they stopped waiting (#97). Compiled only when com.cysharp.unitask is
-    /// installed; the bodies run on the thread pool, so nothing here needs the player loop.
+    /// installed. The bodies start on the thread pool; a successful adapter call resumes on the main thread
+    /// in the player loop (#945), so those tests are coroutines instead of blocking the main thread.
     /// </summary>
     [TestFixture]
     public class UniTaskCancellationTests
@@ -55,11 +58,12 @@ namespace TurboHTTP.Tests.UniTaskAdapter
             }).GetAwaiter().GetResult();
         }
 
-        [Test]
-        public void AsUniTask_RequestTimeout_ReachesTheTransport()
+        [UnityTest]
+        public IEnumerator AsUniTask_RequestTimeout_ReachesTheTransport()
         {
-            Task.Run(async () =>
+            return Cysharp.Threading.Tasks.UniTask.ToCoroutine(async () =>
             {
+                await Cysharp.Threading.Tasks.UniTask.SwitchToThreadPool();
                 var seen = TimeSpan.Zero;
                 var transport = new MockTransport(req =>
                 {
@@ -71,15 +75,16 @@ namespace TurboHTTP.Tests.UniTaskAdapter
                 using var response = await client.Get(Url).WithTimeout(TimeSpan.FromMilliseconds(1234)).AsUniTask();
 
                 Assert.That(seen, Is.EqualTo(TimeSpan.FromMilliseconds(1234)));
-            }).GetAwaiter().GetResult();
+            });
         }
 
 #pragma warning disable CS0618 // the obsolete race wrappers are the subject of these tests
-        [Test]
-        public void AttachToCancellationToken_Cancelled_DisposesTheLateResponse()
+        [UnityTest]
+        public IEnumerator AttachToCancellationToken_Cancelled_DisposesTheLateResponse()
         {
-            Task.Run(async () =>
+            return Cysharp.Threading.Tasks.UniTask.ToCoroutine(async () =>
             {
+                await Cysharp.Threading.Tasks.UniTask.SwitchToThreadPool();
                 using var client = NewClient(new MockTransport(HttpStatusCode.OK, body: new byte[] { 1, 2, 3 }));
                 var source = new UniTaskCompletionSource<UHttpResponse>();
                 using var cts = new CancellationTokenSource();
@@ -100,14 +105,15 @@ namespace TurboHTTP.Tests.UniTaskAdapter
                 var late = await client.Get(Url).AsUniTask();
                 source.TrySetResult(late);
                 Assert.Throws<ObjectDisposedException>(() => _ = late.Body, "the late response is disposed");
-            }).GetAwaiter().GetResult();
+            });
         }
 
-        [Test]
-        public void WithTimeout_TimedOut_DisposesTheLateResponse()
+        [UnityTest]
+        public IEnumerator WithTimeout_TimedOut_DisposesTheLateResponse()
         {
-            Task.Run(async () =>
+            return Cysharp.Threading.Tasks.UniTask.ToCoroutine(async () =>
             {
+                await Cysharp.Threading.Tasks.UniTask.SwitchToThreadPool();
                 using var client = NewClient(new MockTransport(HttpStatusCode.OK, body: new byte[] { 1, 2, 3 }));
                 var source = new UniTaskCompletionSource<UHttpResponse>();
 
@@ -125,14 +131,15 @@ namespace TurboHTTP.Tests.UniTaskAdapter
                 var late = await client.Get(Url).AsUniTask();
                 source.TrySetResult(late);
                 Assert.Throws<ObjectDisposedException>(() => _ = late.Body, "the late response is disposed");
-            }).GetAwaiter().GetResult();
+            });
         }
 
-        [Test]
-        public void WithTimeout_CompletedInTime_ReturnsTheResponseUndisposed()
+        [UnityTest]
+        public IEnumerator WithTimeout_CompletedInTime_ReturnsTheResponseUndisposed()
         {
-            Task.Run(async () =>
+            return Cysharp.Threading.Tasks.UniTask.ToCoroutine(async () =>
             {
+                await Cysharp.Threading.Tasks.UniTask.SwitchToThreadPool();
                 using var client = NewClient(new MockTransport(HttpStatusCode.OK, body: new byte[] { 1, 2, 3 }));
                 var source = new UniTaskCompletionSource<UHttpResponse>();
                 var expected = await client.Get(Url).AsUniTask();
@@ -143,13 +150,14 @@ namespace TurboHTTP.Tests.UniTaskAdapter
 
                 Assert.That(response, Is.SameAs(expected));
                 Assert.That(response.Body.Length, Is.EqualTo(3));
-            }).GetAwaiter().GetResult();
+            });
         }
-        [Test]
-        public void WithTimeout_BeyondCancelAfterRange_ThrowsBeforeTakingTheRequest()
+        [UnityTest]
+        public IEnumerator WithTimeout_BeyondCancelAfterRange_ThrowsBeforeTakingTheRequest()
         {
-            Task.Run(async () =>
+            return Cysharp.Threading.Tasks.UniTask.ToCoroutine(async () =>
             {
+                await Cysharp.Threading.Tasks.UniTask.SwitchToThreadPool();
                 using var client = NewClient(new MockTransport(HttpStatusCode.OK, body: new byte[] { 1, 2, 3 }));
                 var source = new UniTaskCompletionSource<UHttpResponse>();
 
@@ -164,7 +172,7 @@ namespace TurboHTTP.Tests.UniTaskAdapter
 
                 Assert.That(response, Is.SameAs(expected), "the largest CancelAfter value is accepted");
                 Assert.That(response.Body.Length, Is.EqualTo(3), "the caller still owns an undisposed response");
-            }).GetAwaiter().GetResult();
+            });
         }
 #pragma warning restore CS0618
 
