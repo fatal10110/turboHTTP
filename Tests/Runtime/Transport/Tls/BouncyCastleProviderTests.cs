@@ -180,7 +180,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 using var memoryStream = new System.IO.MemoryStream();
 
                 // Should throw immediately without attempting handshake
-                AssertAsync.ThrowsAsync<OperationCanceledException>(async () =>
+                AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(async () =>
                     await provider.WrapAsync(memoryStream, "example.com", new[] { "h2" }, cts.Token));
             }).GetAwaiter().GetResult();
         }

@@ -115,39 +115,74 @@ namespace TurboHTTP.Tests
             return await task.ConfigureAwait(false);
         }
 
-        public static async Task<TException> AssertThrowsAsync<TException>(
+        /// <summary>
+        /// Awaits <paramref name="action"/> and expects exactly <typeparamref name="TException"/>: a
+        /// subclass fails the assertion (#882). Use <see cref="AssertThrowsInstanceOfAsync{TException}"/>
+        /// when the call site means a base type.
+        /// </summary>
+        public static Task<TException> AssertThrowsAsync<TException>(
             Func<Task> action,
             Func<TException, bool> predicate = null,
             string details = null)
             where TException : Exception
         {
+            return ExpectThrowsAsync(action, predicate, details, exactType: true);
+        }
+
+        /// <summary>
+        /// Awaits <paramref name="action"/> and expects <typeparamref name="TException"/> or any
+        /// subclass of it.
+        /// </summary>
+        public static Task<TException> AssertThrowsInstanceOfAsync<TException>(
+            Func<Task> action,
+            Func<TException, bool> predicate = null,
+            string details = null)
+            where TException : Exception
+        {
+            return ExpectThrowsAsync(action, predicate, details, exactType: false);
+        }
+
+        private static async Task<TException> ExpectThrowsAsync<TException>(
+            Func<Task> action,
+            Func<TException, bool> predicate,
+            string details,
+            bool exactType)
+            where TException : Exception
+        {
             if (action == null) throw new ArgumentNullException(nameof(action));
 
+            Exception caught = null;
             try
             {
                 await action().ConfigureAwait(false);
             }
-            catch (TException expected)
-            {
-                if (predicate != null && !predicate(expected))
-                {
-                    throw new AssertionException(
-                        details ??
-                        $"Exception predicate failed for {typeof(TException).Name}: {expected.Message}");
-                }
-
-                return expected;
-            }
             catch (Exception ex)
             {
-                throw new AssertionException(
-                    $"Expected exception {typeof(TException).Name} but got {ex.GetType().Name}: {ex.Message}",
-                    ex);
+                caught = ex;
             }
 
-            throw new AssertionException(
-                details ??
-                $"Expected exception {typeof(TException).Name} but no exception was thrown.");
+            if (caught == null)
+            {
+                throw new AssertionException(
+                    details ??
+                    $"Expected exception {typeof(TException).Name} but no exception was thrown.");
+            }
+
+            if (!(caught is TException expected) || (exactType && caught.GetType() != typeof(TException)))
+            {
+                throw new AssertionException(
+                    $"Expected exception {typeof(TException).Name} but got {caught.GetType().Name}: {caught.Message}",
+                    caught);
+            }
+
+            if (predicate != null && !predicate(expected))
+            {
+                throw new AssertionException(
+                    details ??
+                    $"Exception predicate failed for {typeof(TException).Name}: {expected.Message}");
+            }
+
+            return expected;
         }
     }
 }

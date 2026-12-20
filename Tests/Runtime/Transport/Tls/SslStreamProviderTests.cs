@@ -22,10 +22,12 @@ namespace TurboHTTP.Tests.Transport.Tls
         [Test]
         public void IsAlpnSupported_ReturnsBoolean()
         {
+            // The value depends on the platform and runtime; it must not throw and must not change
+            // between calls, since connection setup reads it per handshake.
             var provider = TlsProviderSelector.GetProvider(TlsBackend.SslStream);
-            // Result depends on platform/.NET version, but should not throw
-            var result = provider.IsAlpnSupported();
-            Assert.That(result, Is.TypeOf<bool>());
+            var first = provider.IsAlpnSupported();
+            Assert.AreEqual(first, provider.IsAlpnSupported());
+            Assert.AreEqual(first, TlsProviderSelector.GetProvider(TlsBackend.SslStream).IsAlpnSupported());
         }
 
         [Test]
@@ -36,17 +38,18 @@ namespace TurboHTTP.Tests.Transport.Tls
             Assert.AreSame(provider1, provider2, "SslStream provider should be a singleton");
         }
 
-        [Test]
-        public void IsAlpnSupported_ReturnsExpectedValue()
-        {
-            IsAlpnSupported_ReturnsBoolean();
-        }
-
 #if TURBOHTTP_INTEGRATION_TESTS
         [Test]
         [Category("Integration")]
         [Category("ExternalNetwork")]
-        public void WrapAsync_ValidServer_Succeeds()        {
+        public void WrapAsync_ValidServer_Succeeds()
+        {
+            AssertValidServerHandshake();
+        }
+
+        // Shared by the tests that handshake with a real server (#891: a test never calls another test).
+        private static void AssertValidServerHandshake()
+        {
             string version = null;
             Task.Run(async () =>
             {
@@ -119,8 +122,9 @@ namespace TurboHTTP.Tests.Transport.Tls
         [Test]
         [Category("Integration")]
         [Category("ExternalNetwork")]
-        public void WrapAsync_RealServer_SucceedsWithTls12OrHigher()        {
-            WrapAsync_ValidServer_Succeeds();
+        public void WrapAsync_RealServer_SucceedsWithTls12OrHigher()
+        {
+            AssertValidServerHandshake();
         }
 
         [Test]
@@ -139,7 +143,7 @@ namespace TurboHTTP.Tests.Transport.Tls
 
                 var provider = TlsProviderSelector.GetProvider(TlsBackend.SslStream);
 
-                AssertAsync.ThrowsAsync<OperationCanceledException>(async () =>
+                AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(async () =>
                     await provider.WrapAsync(stream, "www.google.com", new[] { "h2" }, cts.Token));
             }).GetAwaiter().GetResult();
         }

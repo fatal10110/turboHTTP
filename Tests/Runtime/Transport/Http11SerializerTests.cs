@@ -384,7 +384,7 @@ namespace TurboHTTP.Tests.Transport
                             return trailers;
                         });
 
-                var ex = AssertAsync.ThrowsAsync<ArgumentException>(async () => await SerializeAsync(request));
+                var ex = AssertAsync.ThrowsInstanceOfAsync<ArgumentException>(async () => await SerializeAsync(request));
                 StringAssert.Contains("CRLF", ex.Message);
             });
         }
@@ -436,7 +436,7 @@ namespace TurboHTTP.Tests.Transport
             var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
             // Bypasses the request-side check (#573) to reach the transport's last-line check.
             request.Headers.AddUnvalidatedForTesting("Host", "bad\r\nvalue");
-            AssertAsync.ThrowsAsync<ArgumentException>(async () => await SerializeAsync(request));
+            AssertAsync.ThrowsInstanceOfAsync<ArgumentException>(async () => await SerializeAsync(request));
         }
 
         [Test]
@@ -445,7 +445,7 @@ namespace TurboHTTP.Tests.Transport
             var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
             // Bypasses the request-side check (#573) to reach the transport's last-line check.
             request.Headers.AddUnvalidatedForTesting("X-Test", "bad\r\nvalue");
-            AssertAsync.ThrowsAsync<ArgumentException>(async () => await SerializeAsync(request));
+            AssertAsync.ThrowsInstanceOfAsync<ArgumentException>(async () => await SerializeAsync(request));
         }
 
         [Test]
@@ -454,7 +454,7 @@ namespace TurboHTTP.Tests.Transport
             var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
             // Bypasses the request-side check (#573) to reach the transport's last-line check.
             request.Headers.AddUnvalidatedForTesting("Bad:Name", "value");
-            AssertAsync.ThrowsAsync<ArgumentException>(async () => await SerializeAsync(request));
+            AssertAsync.ThrowsInstanceOfAsync<ArgumentException>(async () => await SerializeAsync(request));
         }
 
         [Test]
@@ -463,7 +463,7 @@ namespace TurboHTTP.Tests.Transport
             var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
             // Bypasses the request-side check (#573) to reach the transport's last-line check.
             request.Headers.AddUnvalidatedForTesting("Bad\r\nName", "value");
-            AssertAsync.ThrowsAsync<ArgumentException>(async () => await SerializeAsync(request));
+            AssertAsync.ThrowsInstanceOfAsync<ArgumentException>(async () => await SerializeAsync(request));
         }
 
         [Test]
@@ -472,7 +472,7 @@ namespace TurboHTTP.Tests.Transport
             var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
             // Bypasses the request-side check (#573) to reach the transport's last-line check.
             request.Headers.AddUnvalidatedForTesting("Bad Name", "value");
-            AssertAsync.ThrowsAsync<ArgumentException>(async () => await SerializeAsync(request));
+            AssertAsync.ThrowsInstanceOfAsync<ArgumentException>(async () => await SerializeAsync(request));
         }
 
         [Test]
@@ -481,7 +481,7 @@ namespace TurboHTTP.Tests.Transport
             var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
             // Bypasses the request-side check (#573) to reach the transport's last-line check.
             request.Headers.AddUnvalidatedForTesting("Bad@Name", "value");
-            AssertAsync.ThrowsAsync<ArgumentException>(async () => await SerializeAsync(request));
+            AssertAsync.ThrowsInstanceOfAsync<ArgumentException>(async () => await SerializeAsync(request));
         }
 
         [Test]
@@ -720,7 +720,7 @@ namespace TurboHTTP.Tests.Transport
             var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
             // Bypasses the request-side check (#573) to reach the transport's last-line check.
             request.Headers.AddUnvalidatedForTesting("", "value");
-            AssertAsync.ThrowsAsync<ArgumentException>(async () => await SerializeAsync(request));
+            AssertAsync.ThrowsInstanceOfAsync<ArgumentException>(async () => await SerializeAsync(request));
         }
 
         [Test]

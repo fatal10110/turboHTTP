@@ -33,9 +33,9 @@ namespace TurboHTTP.Tests
         {
             var never = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-            // Even ThrowsAsync<Exception> must not accept the bound failure as its expectation.
+            // Even the catch-all ThrowsInstanceOfAsync<Exception> must not accept the bound failure.
             Assert.Throws<AssertAsyncTimeoutException>(
-                () => AssertAsync.ThrowsAsync<Exception>(() => never.Task, ShortBound));
+                () => AssertAsync.ThrowsInstanceOfAsync<Exception>(() => never.Task, ShortBound));
         }
 
         [Test]

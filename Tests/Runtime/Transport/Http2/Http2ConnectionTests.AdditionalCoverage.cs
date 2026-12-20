@@ -142,7 +142,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 int streamId = requestHeaders.StreamId;
 
                 requestCts.Cancel();
-                await TestHelpers.AssertThrowsAsync<OperationCanceledException>(
+                await TestHelpers.AssertThrowsInstanceOfAsync<OperationCanceledException>(
                     async () => await TestHelpers.AssertCompletesWithinAsync(
                         responseTask.AsTask(),
                         TimeSpan.FromSeconds(1)));
@@ -314,7 +314,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     | goaway.Payload[7];
                 Assert.AreEqual((uint)Http2ErrorCode.ProtocolError, errorCode);
 
-                var ex = AssertAsync.ThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = AssertAsync.ThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 Http2FailureAssert.IsProtocolError(ex, Http2ErrorCode.ProtocolError);
 
                 conn.Dispose();
@@ -355,7 +355,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     | goaway.Payload[7];
                 Assert.AreEqual((uint)Http2ErrorCode.ProtocolError, errorCode);
 
-                var ex = AssertAsync.ThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = AssertAsync.ThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 Http2FailureAssert.IsProtocolError(ex, Http2ErrorCode.ProtocolError);
 
                 conn.Dispose();
@@ -377,7 +377,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     new Uri("https://test.example.com/already-cancelled"));
                 var context = new RequestContext(request);
 
-                AssertAsync.ThrowsAsync<OperationCanceledException>(async () =>
+                AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(async () =>
                     await conn.SendRequestAsync(request, context, alreadyCancelled.Token));
 
                 var activeStreamsField = typeof(Http2Connection).GetField(
@@ -564,13 +564,13 @@ namespace TurboHTTP.Tests.Transport.Http2
                 // RFC 9113 Section 6.10: CONTINUATION without an open field block is a PROTOCOL_ERROR.
                 Assert.AreEqual((uint)Http2ErrorCode.ProtocolError, await Http2TestSync.ReadGoAwayErrorCodeAsync(serverCodec));
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await task1);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await task1);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 Assert.IsInstanceOf<Http2ProtocolException>(ex.HttpError.InnerException);
 
                 var request2 = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/new-stream"));
                 var ctx2 = new RequestContext(request2);
-                var notSent = AssertAsync.ThrowsAsync<UHttpException>(async () =>
+                var notSent = AssertAsync.ThrowsInstanceOfAsync<UHttpException>(async () =>
                     await conn.SendRequestAsync(request2, ctx2, cts.Token));
                 Http2FailureAssert.IsNotProcessed(notSent, "connection is closed");
 

@@ -8,6 +8,13 @@ namespace TurboHTTP.Tests.Core
     [TestFixture]
     public class ConnectionOptionsTests
     {
+        // Its own registration: an earlier fixture's TearDown may have reset the factory (#883).
+        [SetUp]
+        public void SetUp()
+        {
+            RawSocketTransport.EnsureRegistered();
+        }
+
         [Test]
         public void DefaultOptions_ShouldReuseDefaultTransport()
         {

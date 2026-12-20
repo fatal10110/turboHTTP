@@ -77,7 +77,7 @@ namespace TurboHTTP.Tests.Transport
                 var second = pool.ResolveDnsAsync("dns.test", CancellationToken.None);
                 cancelled.Cancel();
 
-                AssertAsync.ThrowsAsync<OperationCanceledException>(async () => await first);
+                AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(async () => await first);
                 Assert.IsFalse(second.IsCompleted, "One dial's cancellation ended another dial's lookup.");
 
                 resolver.Complete(0, Loopback);

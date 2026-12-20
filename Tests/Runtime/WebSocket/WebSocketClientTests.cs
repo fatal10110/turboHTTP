@@ -193,7 +193,7 @@ namespace TurboHTTP.Tests.WebSocket
                 using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
                 await using var enumerator = client.ReceiveAllAsync(cts.Token).GetAsyncEnumerator();
 
-                AssertAsync.ThrowsAsync<OperationCanceledException>(async () =>
+                AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(async () =>
                     await enumerator.MoveNextAsync().AsTask().ConfigureAwait(false));
 
                 await client.CloseAsync(WebSocketCloseCode.NormalClosure, "done", CancellationToken.None)

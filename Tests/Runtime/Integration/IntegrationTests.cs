@@ -155,7 +155,7 @@ namespace TurboHTTP.Tests.Integration
                 });
 
                 using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromMilliseconds(50));
-                await TestHelpers.AssertThrowsAsync<OperationCanceledException>(async () =>
+                await TestHelpers.AssertThrowsInstanceOfAsync<OperationCanceledException>(async () =>
                 {
                     await client.Get("https://example.test/slow").SendBufferedAsync(cts.Token);
                 });

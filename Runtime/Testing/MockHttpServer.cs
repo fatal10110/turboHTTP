@@ -184,7 +184,9 @@ namespace TurboHTTP.Testing
             // #1241: a stream, factory or file body is read (bounded) before matching, so body predicates,
             // handlers and the history see its bytes. MockTransport shares a complete capture through the
             // context, so a body is not read twice.
-            var body = await ReadRequestBodyAsync(request, context, cancellationToken);
+            // ConfigureAwait(false) throughout: a caller that blocks a single-threaded context (the Unity
+            // main thread) on the request must not deadlock on a delayed or truly async response (#1071).
+            var body = await ReadRequestBodyAsync(request, context, cancellationToken).ConfigureAwait(false);
             var mockContext = new MockRequestContext(
                 request,
                 context,
@@ -209,13 +211,13 @@ namespace TurboHTTP.Testing
                 }
                 else
                 {
-                    responseModel = await route.Handler(mockContext);
+                    responseModel = await route.Handler(mockContext).ConfigureAwait(false);
                     if (responseModel == null)
                         responseModel = new MockResponse();
                 }
 
                 if (responseModel.Delay > TimeSpan.Zero)
-                    await Task.Delay(responseModel.Delay, cancellationToken);
+                    await Task.Delay(responseModel.Delay, cancellationToken).ConfigureAwait(false);
 
                 var response = new UHttpResponse(
                     statusCode: (HttpStatusCode)responseModel.StatusCode,

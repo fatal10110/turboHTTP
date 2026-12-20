@@ -87,7 +87,7 @@ namespace TurboHTTP.Tests.Files
 
                 var cancelled = Path.Combine(_tempDir, "cancelled.bin");
                 WritePartial(cancelled, new byte[] { 1, 2, 3, 4, 5 }, "\"v1\"", Url);
-                AssertAsync.ThrowsAsync<OperationCanceledException>(() => downloader.DownloadFileAsync(
+                AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(() => downloader.DownloadFileAsync(
                     Url, cancelled, new DownloadOptions { Progress = new ThrowOnReport(new OperationCanceledException()) }));
                 Assert.IsTrue(File.Exists(cancelled + ".part"), "a cancelled resume keeps its partial");
                 Assert.IsTrue(File.Exists(cancelled + ".part.validator"));

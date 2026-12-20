@@ -33,7 +33,7 @@ namespace TurboHTTP.Tests.Core
                 cts.Cancel();
 
                 // Before #1507 the caller's cancellation surfaced as PluginException("shutdown", "timed out").
-                await TestHelpers.AssertThrowsAsync<OperationCanceledException>(
+                await TestHelpers.AssertThrowsInstanceOfAsync<OperationCanceledException>(
                     () => TestHelpers.AssertCompletesWithinAsync(unregister, Bound, "unregistration did not end"));
                 Assert.AreEqual(0, client.GetRegisteredPlugins().Count, "the plugin is removed either way");
 

@@ -75,7 +75,7 @@ namespace TurboHTTP.Tests.Testing
                 var handler = new CallbackRecorder();
                 using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
 
-                await TestHelpers.AssertThrowsAsync<OperationCanceledException>(async () =>
+                await TestHelpers.AssertThrowsInstanceOfAsync<OperationCanceledException>(async () =>
                 {
                     await transport.DispatchAsync(request, handler, context, cts.Token);
                 });

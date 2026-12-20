@@ -266,6 +266,9 @@ namespace TurboHTTP.Tests.Core
         public void TearDown()
         {
             HttpTransportFactory.Reset();
+            // Restore the registration play-mode entry produced, so a later fixture that relies on
+            // HttpTransportFactory.Default (ConnectionOptionsTests) passes in any order (#883).
+            TurboHttpBootstrap.RegisterDefaultTransports();
         }
 
     }

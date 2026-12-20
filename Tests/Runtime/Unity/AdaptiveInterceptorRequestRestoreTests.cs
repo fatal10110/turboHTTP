@@ -46,7 +46,7 @@ namespace TurboHTTP.Tests.UnityModule
                 {
                     gate.SetCanceled();
 
-                    await TestHelpers.AssertThrowsAsync<OperationCanceledException>(async () => await run.Dispatch);
+                    await TestHelpers.AssertThrowsInstanceOfAsync<OperationCanceledException>(async () => await run.Dispatch);
 
                     AssertRestoredAndCopyDisposed(request, context, run);
                 }

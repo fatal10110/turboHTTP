@@ -446,7 +446,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = 4
                 }, cts.Token);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 StringAssert.Contains("RST_STREAM", ex.HttpError.Message);
 
                 // RFC 9113 Section 5.4.2: an endpoint MUST NOT send RST_STREAM in response to RST_STREAM.
@@ -760,7 +760,7 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/"));
                 var context = new RequestContext(request);
-                var notSent = AssertAsync.ThrowsAsync<UHttpException, UHttpResponse>(
+                var notSent = AssertAsync.ThrowsInstanceOfAsync<UHttpException, UHttpResponse>(
                     () => conn.SendRequestAsync(request, context, cts.Token));
                 Http2FailureAssert.IsNotProcessed(notSent, "the request was not sent");
 

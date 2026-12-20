@@ -44,57 +44,123 @@ public static class AssertAsync
         task.GetAwaiter().GetResult();
     }
 
+    /// <summary>
+    /// Expects exactly <typeparamref name="T"/>: a subclass of <typeparamref name="T"/> fails the
+    /// test (use <see cref="ThrowsInstanceOfAsync{T}(Func{Task})"/> for a base type).
+    /// </summary>
     public static T ThrowsAsync<T>(Func<Task> asyncDelegate) where T : Exception
     {
         return ThrowsAsync<T>(asyncDelegate, DefaultBound);
     }
 
     /// <summary>
-    /// Expects <typeparamref name="T"/> (exact type); fails when the body does not complete within
-    /// <paramref name="bound"/>. The bound failure is never matched against <typeparamref name="T"/>.
+    /// Expects exactly <typeparamref name="T"/> (a subclass fails the test); fails when the body
+    /// does not complete within <paramref name="bound"/>. The bound failure is never matched
+    /// against <typeparamref name="T"/>.
     /// </summary>
     public static T ThrowsAsync<T>(Func<Task> asyncDelegate, TimeSpan bound) where T : Exception
+    {
+        return Expect<T>(RunBounded(asyncDelegate, bound), exactType: true);
+    }
+
+    /// <summary>Expects exactly <typeparamref name="T"/>; a subclass fails the test.</summary>
+    public static T ThrowsAsync<T>(Func<ValueTask> asyncDelegate, bool preferValueTask = true) where T : Exception
+    {
+        _ = preferValueTask;
+        return Expect<T>(RunBounded(asyncDelegate), exactType: true);
+    }
+
+    /// <summary>Expects exactly <typeparamref name="T"/>; a subclass fails the test.</summary>
+    public static T ThrowsAsync<T, TResult>(Func<ValueTask<TResult>> asyncDelegate) where T : Exception
+    {
+        return Expect<T>(RunBounded(asyncDelegate), exactType: true);
+    }
+
+    /// <summary>Expects exactly <typeparamref name="T"/>; a subclass fails the test.</summary>
+    public static T ThrowsAsync<T, TResult>(Func<Task<TResult>> asyncDelegate) where T : Exception
+    {
+        return Expect<T>(RunBounded(asyncDelegate), exactType: true);
+    }
+
+    /// <summary>
+    /// Expects <typeparamref name="T"/> or any subclass of it (for call sites that mean a base
+    /// type, such as cancellation surfacing as <see cref="TaskCanceledException"/>).
+    /// </summary>
+    public static T ThrowsInstanceOfAsync<T>(Func<Task> asyncDelegate) where T : Exception
+    {
+        return ThrowsInstanceOfAsync<T>(asyncDelegate, DefaultBound);
+    }
+
+    /// <summary>
+    /// Expects <typeparamref name="T"/> or a subclass; fails when the body does not complete within
+    /// <paramref name="bound"/>. The bound failure is never matched against <typeparamref name="T"/>,
+    /// not even for <c>ThrowsInstanceOfAsync&lt;Exception&gt;</c>.
+    /// </summary>
+    public static T ThrowsInstanceOfAsync<T>(Func<Task> asyncDelegate, TimeSpan bound) where T : Exception
+    {
+        return Expect<T>(RunBounded(asyncDelegate, bound), exactType: false);
+    }
+
+    /// <summary>Expects <typeparamref name="T"/> or a subclass.</summary>
+    public static T ThrowsInstanceOfAsync<T>(Func<ValueTask> asyncDelegate, bool preferValueTask = true) where T : Exception
+    {
+        _ = preferValueTask;
+        return Expect<T>(RunBounded(asyncDelegate), exactType: false);
+    }
+
+    /// <summary>Expects <typeparamref name="T"/> or a subclass.</summary>
+    public static T ThrowsInstanceOfAsync<T, TResult>(Func<ValueTask<TResult>> asyncDelegate) where T : Exception
+    {
+        return Expect<T>(RunBounded(asyncDelegate), exactType: false);
+    }
+
+    /// <summary>Expects <typeparamref name="T"/> or a subclass.</summary>
+    public static T ThrowsInstanceOfAsync<T, TResult>(Func<Task<TResult>> asyncDelegate) where T : Exception
+    {
+        return Expect<T>(RunBounded(asyncDelegate), exactType: false);
+    }
+
+    private static Task RunBounded(Func<Task> asyncDelegate, TimeSpan bound)
     {
         if (asyncDelegate == null)
             throw new ArgumentNullException(nameof(asyncDelegate));
 
         var task = Task.Run(asyncDelegate);
         WaitBounded(task, bound);
-        return Expect<T>(task);
+        return task;
     }
 
-    public static T ThrowsAsync<T>(Func<ValueTask> asyncDelegate, bool preferValueTask = true) where T : Exception
+    private static Task RunBounded(Func<ValueTask> asyncDelegate)
     {
         if (asyncDelegate == null)
             throw new ArgumentNullException(nameof(asyncDelegate));
 
-        _ = preferValueTask;
         var task = Task.Run(async () => await asyncDelegate().ConfigureAwait(false));
         WaitBounded(task, DefaultBound);
-        return Expect<T>(task);
+        return task;
     }
 
-    public static T ThrowsAsync<T, TResult>(Func<ValueTask<TResult>> asyncDelegate) where T : Exception
+    private static Task RunBounded<TResult>(Func<ValueTask<TResult>> asyncDelegate)
     {
         if (asyncDelegate == null)
             throw new ArgumentNullException(nameof(asyncDelegate));
 
         Task task = Task.Run(async () => await asyncDelegate().ConfigureAwait(false));
         WaitBounded(task, DefaultBound);
-        return Expect<T>(task);
+        return task;
     }
 
-    public static T ThrowsAsync<T, TResult>(Func<Task<TResult>> asyncDelegate) where T : Exception
+    private static Task RunBounded<TResult>(Func<Task<TResult>> asyncDelegate)
     {
         if (asyncDelegate == null)
             throw new ArgumentNullException(nameof(asyncDelegate));
 
         Task task = Task.Run(asyncDelegate);
         WaitBounded(task, DefaultBound);
-        return Expect<T>(task);
+        return task;
     }
 
-    // Outside every catch (T): a hang fails the test even for ThrowsAsync<Exception>.
+    // Before every type check: a hang fails the test even for ThrowsInstanceOfAsync<Exception>.
     private static void WaitBounded(Task task, TimeSpan bound)
     {
         if (!((IAsyncResult)task).AsyncWaitHandle.WaitOne(bound))
@@ -105,18 +171,19 @@ public static class AssertAsync
         }
     }
 
-    private static T Expect<T>(Task completed) where T : Exception
+    // exactType: ex.GetType() == typeof(T), so ThrowsAsync<InvalidOperationException> rejects an
+    // ObjectDisposedException (#882); otherwise any T, as `catch (T)` would match.
+    private static T Expect<T>(Task completed, bool exactType) where T : Exception
     {
         try
         {
             completed.GetAwaiter().GetResult();
         }
-        catch (T expected)
-        {
-            return expected;
-        }
         catch (Exception ex)
         {
+            if (ex is T expected && (!exactType || ex.GetType() == typeof(T)))
+                return expected;
+
             throw new Exception($"Expected exception of type {typeof(T).Name}, but got {ex.GetType().Name}.", ex);
         }
 

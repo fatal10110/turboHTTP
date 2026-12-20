@@ -127,7 +127,7 @@ namespace TurboHTTP.Tests.WebSocket
             using var cts = new CancellationTokenSource();
             cts.Cancel();
 
-            AssertAsync.ThrowsAsync<OperationCanceledException>(
+            AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(
                 () => RawSocketWebSocketTransport.ResolveDnsAsync(
                     "dns-canceled.invalid",
                     10000,
