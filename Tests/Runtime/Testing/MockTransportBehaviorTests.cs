@@ -101,7 +101,7 @@ namespace TurboHTTP.Tests.Testing
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/cancelled"));
                 var handler = new CallbackRecorder();
 
-                await TestHelpers.AssertThrowsAsync<OperationCanceledException>(async () =>
+                await TestHelpers.AssertThrowsInstanceOfAsync<OperationCanceledException>(async () =>
                     await transport.DispatchAsync(
                         request, handler, new RequestContext(request), new CancellationToken(true)));
 
@@ -125,7 +125,7 @@ namespace TurboHTTP.Tests.Testing
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/late-cancel"));
                 var handler = new CallbackRecorder();
 
-                await TestHelpers.AssertThrowsAsync<OperationCanceledException>(async () =>
+                await TestHelpers.AssertThrowsInstanceOfAsync<OperationCanceledException>(async () =>
                     await transport.DispatchAsync(request, handler, new RequestContext(request), cts.Token));
 
                 CollectionAssert.AreEqual(new[] { "request" }, handler.Events);

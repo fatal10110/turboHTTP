@@ -120,7 +120,7 @@ namespace TurboHTTP.Tests.Transport
                 request.Headers.AddUnvalidatedForTesting("X-Test", value);
 
                 using var ms = new MemoryStream();
-                AssertAsync.ThrowsAsync<ArgumentException>(
+                AssertAsync.ThrowsInstanceOfAsync<ArgumentException>(
                     async () => await Http11RequestSerializer.SerializeAsync(request, ms, CancellationToken.None));
                 Assert.AreEqual(0, ms.Length, "nothing may be written for an invalid request");
             });
@@ -136,7 +136,7 @@ namespace TurboHTTP.Tests.Transport
                 request.Headers.AddUnvalidatedForTesting(":authority", "evil.example.com");
 
                 using var ms = new MemoryStream();
-                AssertAsync.ThrowsAsync<ArgumentException>(
+                AssertAsync.ThrowsInstanceOfAsync<ArgumentException>(
                     async () => await Http11RequestSerializer.SerializeAsync(request, ms, CancellationToken.None));
             });
         }
@@ -177,7 +177,7 @@ namespace TurboHTTP.Tests.Transport
                         });
 
                 using var ms = new MemoryStream();
-                var ex = AssertAsync.ThrowsAsync<ArgumentException>(
+                var ex = AssertAsync.ThrowsInstanceOfAsync<ArgumentException>(
                     async () => await Http11RequestSerializer.SerializeAsync(request, ms, CancellationToken.None));
                 StringAssert.Contains("0x00", ex.Message);
             });

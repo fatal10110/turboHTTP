@@ -35,7 +35,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                         var pending = source.ReadAsync(buffer, cts.Token).AsTask();
                         Assert.IsFalse(pending.IsCompleted, "a read on an empty body queue must wait");
                         cts.Cancel();
-                        AssertAsync.ThrowsAsync<OperationCanceledException>(async () => await pending);
+                        AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(async () => await pending);
                     }
 
                     Assert.AreEqual(

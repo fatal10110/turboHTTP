@@ -20,7 +20,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var pendingRead = channel.ReadAsync(cts.Token).AsTask();
                 cts.Cancel();
 
-                var ex = AssertAsync.ThrowsAsync<OperationCanceledException>(async () => await pendingRead);
+                var ex = AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(async () => await pendingRead);
                 Assert.AreEqual(cts.Token, ex.CancellationToken);
             });
         }

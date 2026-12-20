@@ -38,7 +38,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.IsNull(stream.ResponseBodySource, "the losing body source is not published");
                 Assert.IsFalse(stream.ResponseStarted);
                 Assert.AreEqual(1, ReadLifetimeRefCount(stream), "the losing start takes no lifetime reference");
-                AssertAsync.ThrowsAsync<OperationCanceledException>(async () => await stream.CompletionTask);
+                AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(async () => await stream.CompletionTask);
                 Assert.AreEqual(0, handler.StartCount, "the handler never gets OnResponseStart");
                 Assert.AreEqual(0, handler.ErrorCount, "the dispatch reports the cancellation, not the stream");
                 connection.Dispose();

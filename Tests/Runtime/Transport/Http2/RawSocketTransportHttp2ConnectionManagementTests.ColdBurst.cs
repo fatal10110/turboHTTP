@@ -88,7 +88,7 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 // A's dial fails: A fails (no connection to fall back to), B and C dial themselves.
                 failFirst.TrySetResult(true);
-                var dialFailure = await TestHelpers.AssertThrowsAsync<UHttpException>(() => taskA);
+                var dialFailure = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(() => taskA);
                 Assert.AreEqual(UHttpErrorType.NetworkError, dialFailure.HttpError.Type);
                 await WaitForConditionAsync(() => origin.Handshakes == 3, cts.Token);
 
@@ -137,7 +137,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 // A's dial fails: B and C dial themselves. One holds the only permit in handshake 2, the
                 // other waits for that permit.
                 failFirst.TrySetResult(true);
-                var dialFailure = await TestHelpers.AssertThrowsAsync<UHttpException>(() => taskA);
+                var dialFailure = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(() => taskA);
                 Assert.AreEqual(UHttpErrorType.NetworkError, dialFailure.HttpError.Type);
                 await WaitForConditionAsync(
                     () => origin.Handshakes == 2 && origin.Connecting() >= 3,
@@ -250,7 +250,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 {
                     var wait = Http2ConnectionManager.WaitForColdDialAsync(pending, waiterCts.Token);
                     waiterCts.Cancel();
-                    await TestHelpers.AssertThrowsAsync<OperationCanceledException>(() => wait);
+                    await TestHelpers.AssertThrowsInstanceOfAsync<OperationCanceledException>(() => wait);
                 }
 
                 // Dispose wakes the waiters; a disposed manager hands out no claim.

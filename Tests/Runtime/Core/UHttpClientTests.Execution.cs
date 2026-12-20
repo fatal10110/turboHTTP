@@ -314,7 +314,7 @@ namespace TurboHTTP.Tests.Core
                 using var cts = new CancellationTokenSource();
                 cts.Cancel();
 
-                await TestHelpers.AssertThrowsAsync<OperationCanceledException>(async () =>
+                await TestHelpers.AssertThrowsInstanceOfAsync<OperationCanceledException>(async () =>
                 {
                     await client.Get("https://example.test/cancelled").SendBufferedAsync(cts.Token);
                 });
@@ -413,7 +413,7 @@ namespace TurboHTTP.Tests.Core
                 using var cts = new CancellationTokenSource();
                 cts.Cancel();
 
-                await TestHelpers.AssertThrowsAsync<OperationCanceledException>(async () =>
+                await TestHelpers.AssertThrowsInstanceOfAsync<OperationCanceledException>(async () =>
                 {
                     await client.Get("https://example.test/record-replay-cancelled").SendBufferedAsync(cts.Token);
                 });

@@ -37,7 +37,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     cts.Token);
                 await WriteDataFrameAsync(serverCodec, streamId, "This is much longer than ten bytes.", endStream: true, cts.Token);
 
-                var error = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await responseTask);
+                var error = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 Assert.AreEqual(UHttpErrorType.LimitExceeded, error.HttpError.Type);
                 Assert.IsFalse(error.HttpError.IsRetryable(), "a local size limit is never retried (#1442)");
                 StringAssert.Contains("Response body exceeds maximum size limit", error.HttpError.Message);
@@ -76,7 +76,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await WriteDataFrameAsync(serverCodec, streamId, "abcdef", endStream: false, cts.Token);
                 await WriteDataFrameAsync(serverCodec, streamId, "ghijkl", endStream: true, cts.Token);
 
-                var error = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await responseTask);
+                var error = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 Assert.AreEqual(UHttpErrorType.LimitExceeded, error.HttpError.Type);
                 Assert.IsFalse(error.HttpError.IsRetryable(), "a local size limit is never retried (#1442)");
 

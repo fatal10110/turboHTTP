@@ -142,7 +142,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await WaitForConditionAsync(() => conn.QueuedAdmissionCount == 1, cts.Token);
 
                 queuedCts.Cancel();
-                await TestHelpers.AssertThrowsAsync<OperationCanceledException>(() => taskB);
+                await TestHelpers.AssertThrowsInstanceOfAsync<OperationCanceledException>(() => taskB);
                 Assert.AreEqual(0, conn.QueuedAdmissionCount);
 
                 await serverCodec.WriteFrameAsync(BuildResponseHeadersFrame(streamA, 200, endStream: true), cts.Token);

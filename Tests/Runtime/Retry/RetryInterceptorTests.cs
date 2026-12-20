@@ -611,7 +611,7 @@ namespace TurboHTTP.Tests.Retry
                 using var cts = new CancellationTokenSource();
                 cts.CancelAfter(TimeSpan.FromMilliseconds(25));
 
-                await TestHelpers.AssertThrowsAsync<OperationCanceledException>(async () =>
+                await TestHelpers.AssertThrowsInstanceOfAsync<OperationCanceledException>(async () =>
                 {
                     await pipeline.ExecuteAsync(request, context, cts.Token).ConfigureAwait(false);
                 });

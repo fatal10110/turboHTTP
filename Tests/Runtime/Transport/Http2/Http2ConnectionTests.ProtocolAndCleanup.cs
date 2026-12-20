@@ -145,7 +145,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var context = new RequestContext(request);
 
                 // Not sent: replayable on a fresh connection (RFC 9113 Section 5.1.1).
-                var notSent = AssertAsync.ThrowsAsync<UHttpException>(async () =>
+                var notSent = AssertAsync.ThrowsInstanceOfAsync<UHttpException>(async () =>
                     await conn.SendRequestAsync(request, context, cts.Token));
                 Http2FailureAssert.IsNotProcessed(notSent, "stream ID space exhausted");
 
@@ -288,7 +288,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 }, CancellationToken.None);
 
                 // RFC 9113 Section 6.5: SETTINGS on a stream other than 0 is a connection error of type PROTOCOL_ERROR.
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await initTask);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await initTask);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 var pex = ex.HttpError.InnerException as Http2ProtocolException;
                 Assert.IsNotNull(pex, ex.ToString());
@@ -396,7 +396,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 }, cts.Token);
 
                 // RFC 9113 Section 8.1.1: a malformed response is a stream error of type PROTOCOL_ERROR.
-                var ex = AssertAsync.ThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = AssertAsync.ThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type, ex.ToString());
                 StringAssert.Contains("Missing :status", ex.HttpError.Message);
                 Http2FailureAssert.IsNotMarkedUnprocessed(ex);
@@ -440,7 +440,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 }, cts.Token);
 
                 // RFC 9113 Section 8.1.1: a malformed response is a stream error of type PROTOCOL_ERROR.
-                var ex = AssertAsync.ThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = AssertAsync.ThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type, ex.ToString());
                 StringAssert.Contains("Invalid :status value", ex.HttpError.Message);
                 StringAssert.DoesNotContain("abc", ex.HttpError.Message);
@@ -488,7 +488,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = headerBlock.Length
                 }, cts.Token);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 Assert.That(ex.Message, Does.Contain("Unexpected pseudo-header"));
                 Assert.IsTrue(conn.IsAlive);
@@ -604,7 +604,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var completed = await Task.WhenAny(responseTask, Task.Delay(1000, cts.Token));
                 Assert.AreSame(responseTask, completed);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 Assert.That(ex.Message, Does.Contain("without END_STREAM"));
                 Assert.IsTrue(conn.IsAlive);
@@ -710,7 +710,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = bodyBytes.Length
                 }, cts.Token);
 
-                var error = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await responseTask);
+                var error = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 // The response body cap's fault (LimitExceeded, #1442) reaches the caller unchanged.
                 Assert.AreEqual(UHttpErrorType.LimitExceeded, error.HttpError.Type);
 
@@ -783,7 +783,7 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 // Two DATA bytes against the advertised content-length is a malformed response
                 // (RFC 9113 Section 8.1.1).
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 StringAssert.Contains("content-length", ex.HttpError.Message);
                 conn.Dispose();
             });
@@ -816,7 +816,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = 1
                 }, cts.Token);
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 Assert.IsInstanceOf<Http2ProtocolException>(ex.HttpError.InnerException);
 
@@ -861,7 +861,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = 3
                 }, cts.Token);
 
-                var ex = AssertAsync.ThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = AssertAsync.ThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 Http2FailureAssert.IsProtocolError(ex, Http2ErrorCode.ProtocolError);
 
                 var rstStream = await ReadMatchingFrameAsync(

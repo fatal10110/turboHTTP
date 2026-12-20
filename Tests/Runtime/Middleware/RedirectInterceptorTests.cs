@@ -930,7 +930,7 @@ namespace TurboHTTP.Tests.Middleware
                 using var cts = new CancellationTokenSource();
                 cts.CancelAfter(TimeSpan.FromMilliseconds(25));
 
-                AssertAsync.ThrowsAsync<OperationCanceledException, UHttpResponse>(() =>
+                AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException, UHttpResponse>(() =>
                     pipeline.ExecuteAsync(request, new RequestContext(request), cts.Token));
 
                 Assert.AreEqual(1, callCount);

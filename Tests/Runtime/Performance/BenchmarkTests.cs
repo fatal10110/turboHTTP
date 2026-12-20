@@ -19,7 +19,6 @@ namespace TurboHTTP.Tests.Performance
         private const int LeakCheckRounds = 5;
         private const int LeakCheckRequestsPerRound = 250;
         private const long MaxLeakGrowthBytes = 8L * 1024 * 1024;
-        private const int CoverageGatePercent = 80;
 
         [Test]
         [Category("Benchmark")]
@@ -89,19 +88,6 @@ namespace TurboHTTP.Tests.Performance
                     MaxLeakGrowthBytes,
                     $"Potential memory leak trend detected. Heap growth={growth} bytes.");
             }).GetAwaiter().GetResult();
-        }
-
-        [Test]
-        public void QualityGate_CommandMatrix_IsDocumented()
-        {
-            TestContext.Progress.WriteLine(
-                "Deterministic lane: Unity -runTests -batchmode -projectPath . -testResults ./test-results.xml --where \"cat != ExternalNetwork\"");
-            TestContext.Progress.WriteLine(
-                "External lane (optional): Unity -runTests -batchmode -projectPath . -testResults ./test-results-external.xml --where \"cat == ExternalNetwork\"");
-            TestContext.Progress.WriteLine(
-                $"Coverage lane: Unity Code Coverage package on Editor/Mono (gate >= {CoverageGatePercent}%); IL2CPP validated with functional pass/fail tests.");
-
-            Assert.Pass();
         }
 
         private static void ForceGc()

@@ -106,7 +106,7 @@ namespace TurboHTTP.Tests.WebSocket
         public void BuildRequest_HostWithoutWireForm_ThrowsWithoutTheHost(
             [ValueSource(nameof(InvalidUriHosts))] string host)
         {
-            var uri = ParseOrPass("ws://" + host + "/");
+            var uri = ParseHost("ws://" + host + "/");
 
             var ex = Assert.Throws<ArgumentException>(() => WebSocketHandshake.BuildRequest(uri));
             StringAssert.DoesNotContain(host, ex.Message);
@@ -117,7 +117,7 @@ namespace TurboHTTP.Tests.WebSocket
         public void ProxyConnect_HostWithoutWireForm_FailsHandshakeAndWritesNothing(
             [ValueSource(nameof(InvalidUriHosts))] string host)
         {
-            var uri = ParseOrPass("wss://" + host + "/");
+            var uri = ParseHost("wss://" + host + "/");
             var proxy = new ScriptedProxyStream("HTTP/1.1 200 Connection Established\r\n\r\n");
 
             var ex = AssertAsync.ThrowsAsync<WebSocketException>(
@@ -135,7 +135,7 @@ namespace TurboHTTP.Tests.WebSocket
             [Values("ws", "wss")] string scheme,
             [ValueSource(nameof(InvalidUriHosts))] string host)
         {
-            var uri = ParseOrPass(scheme + "://" + host + "/socket");
+            var uri = ParseHost(scheme + "://" + host + "/socket");
             var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
             try
@@ -192,7 +192,7 @@ namespace TurboHTTP.Tests.WebSocket
         public void ConnectionConnect_HostWithoutWireForm_FailsBeforeCustomTransport(
             [ValueSource(nameof(InvalidUriHosts))] string host)
         {
-            var uri = ParseOrPass("ws://" + host + "/socket");
+            var uri = ParseHost("ws://" + host + "/socket");
             var transport = new CountingTransport();
             var connection = new WebSocketConnection();
             try
@@ -242,12 +242,13 @@ namespace TurboHTTP.Tests.WebSocket
             };
         }
 
-        // A runtime whose Uri parser rejects the host already fails before any socket: that is the
-        // outcome under test, so it passes (.NET and Unity Mono parse all of InvalidUriHosts today).
-        private static Uri ParseOrPass(string uri)
+        // .NET and Unity Mono parse every InvalidUriHosts entry, so the client, not the Uri parser, must
+        // reject it. A runtime whose parser rejects one fails here with the reason instead of passing
+        // without exercising the client (#891).
+        private static Uri ParseHost(string uri)
         {
-            if (!Uri.TryCreate(uri, UriKind.Absolute, out var parsed))
-                Assert.Pass("The runtime's Uri parser rejects this host before the handshake.");
+            Assert.IsTrue(Uri.TryCreate(uri, UriKind.Absolute, out var parsed),
+                "The runtime's Uri parser rejects " + uri + "; the test needs a host it accepts.");
             return parsed;
         }
 

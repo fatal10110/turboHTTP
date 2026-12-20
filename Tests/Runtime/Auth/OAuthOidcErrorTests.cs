@@ -293,12 +293,12 @@ namespace TurboHTTP.Tests.Auth
                     }
                 });
 
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(
+                var ex = await TestHelpers.AssertThrowsAsync<OAuthException>(
                     () => api.Get("https://api.example.com/data").SendBufferedAsync(CancellationToken.None).AsTask());
 
-                Assert.IsInstanceOf<OAuthException>(ex, "the typed error crosses the pipeline unwrapped");
+                // The exact type: the typed error crosses the pipeline unwrapped.
                 Assert.AreEqual(UHttpErrorType.HttpError, ex.HttpError.Type);
-                Assert.IsTrue(((OAuthException)ex).ReauthorizationRequired);
+                Assert.IsTrue(ex.ReauthorizationRequired);
                 Assert.AreEqual(0, apiRequests);
             });
         }

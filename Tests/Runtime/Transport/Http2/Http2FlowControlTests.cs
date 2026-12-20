@@ -127,33 +127,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         }
 
         // --- Basic Window Update ---
-
-        [Test]
-        public void WindowUpdate_IncreasesConnectionWindow()
-        {
-            AssertAsync.Run(async () =>
-            {
-                using var cts = new CancellationTokenSource(10000);
-                var (conn, serverStream, duplex) = await CreateInitializedConnectionAsync(cts.Token);
-                var serverCodec = new Http2FrameCodec(serverStream);
-
-                // Send WINDOW_UPDATE on stream 0
-                await serverCodec.WriteFrameAsync(new Http2Frame
-                {
-                    Type = Http2FrameType.WindowUpdate,
-                    Flags = Http2FrameFlags.None,
-                    StreamId = 0,
-                    Payload = MakeWindowUpdatePayload(1000),
-                    Length = 4
-                }, cts.Token);
-
-                // Connection should still be alive (no error) once the read loop handled the WINDOW_UPDATE.
-                await Http2TestSync.ReadLoopBarrierAsync(serverCodec, cts.Token);
-                Assert.IsTrue(conn.IsAlive);
-
-                conn.Dispose();
-            });
-        }
+        // The stream-0 (connection) WINDOW_UPDATE test is Http2ConnectionWindowUpdateTests (#891).
 
         [Test]
         public void WindowUpdate_IncreasesStreamWindow()
@@ -256,7 +230,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 uint rstError = ((uint)rst.Payload[0] << 24) | ((uint)rst.Payload[1] << 16) |
                                 ((uint)rst.Payload[2] << 8) | rst.Payload[3];
                 Assert.AreEqual((uint)Http2ErrorCode.ProtocolError, rstError);
-                var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await task1);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await task1);
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 Assert.IsInstanceOf<Http2ProtocolException>(ex.HttpError.InnerException);
 
@@ -878,7 +852,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                                  ((uint)goaway.Payload[6] << 8) | goaway.Payload[7];
                 Assert.AreEqual((uint)Http2ErrorCode.FlowControlError, errorCode);
 
-                var ex = AssertAsync.ThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = AssertAsync.ThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 Http2FailureAssert.IsProtocolError(ex, Http2ErrorCode.FlowControlError);
 
                 conn.Dispose();
@@ -928,7 +902,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                                  ((uint)goaway.Payload[6] << 8) | goaway.Payload[7];
                 Assert.AreEqual((uint)Http2ErrorCode.FlowControlError, errorCode);
 
-                var ex = AssertAsync.ThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = AssertAsync.ThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 Http2FailureAssert.IsProtocolError(ex, Http2ErrorCode.FlowControlError);
 
                 conn.Dispose();
@@ -983,7 +957,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                                  ((uint)goaway.Payload[6] << 8) | goaway.Payload[7];
                 Assert.AreEqual((uint)Http2ErrorCode.FlowControlError, errorCode);
 
-                var ex = AssertAsync.ThrowsAsync<UHttpException>(async () => await responseTask);
+                var ex = AssertAsync.ThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
                 Http2FailureAssert.IsProtocolError(ex, Http2ErrorCode.FlowControlError);
 
                 conn.Dispose();
