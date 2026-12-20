@@ -7,9 +7,9 @@ namespace TurboHTTP.Observability
 {
     /// <summary>
     /// Redacts sensitive fields of JSON, <c>application/x-www-form-urlencoded</c> and <c>multipart/form-data</c>
-    /// bodies captured by the HTTP Monitor and written to its exports (#1058, #1368). Field names, matching and the placeholder follow
-    /// the RecordReplay body redaction (<c>RecordReplayRedactionPolicy</c> defaults in TurboHTTP.Testing,
-    /// which Observability may not reference): JSON fields match the default JSON field names, form fields
+    /// bodies captured by the HTTP Monitor and written to its exports (#1058, #1368). Field names, matching and the placeholder are
+    /// the shared Core defaults (<see cref="RedactionDefaults"/>, #1082), the same ones RecordReplay recordings
+    /// use by default: JSON fields match the default JSON field names, form fields
     /// match those or the default query-parameter names, ignoring case and the separators <c>_</c>,
     /// <c>-</c>, <c>.</c> and spaces; a matching field's whole value becomes
     /// <see cref="RedactionPolicy.RedactedValue"/>. A multipart part is a form field named by its
@@ -27,51 +27,15 @@ namespace TurboHTTP.Observability
         /// <summary>Deepest JSON nesting the scanner walks; deeper documents are replaced by the placeholder.</summary>
         internal const int MaxJsonDepth = 64;
 
-        // Same list as RecordReplayRedactionPolicy.DefaultSensitiveJsonFields (a test pins the parity).
-        internal static readonly string[] DefaultJsonFieldNames =
-        {
-            "password",
-            "token",
-            "access_token",
-            "refresh_token",
-            "id_token",
-            "client_secret",
-            "code",
-            "code_verifier",
-            "authorization",
-            "apiKey",
-            "secret",
-            "cookie"
-        };
+        // The shared Core tables (#1082), also used by the JSON error body and RecordReplay recordings.
+        internal static readonly string[] DefaultJsonFieldNames = RedactionDefaults.JsonFieldNames;
 
-        // Same list as RecordReplayRedactionPolicy.DefaultSensitiveQueryParameters (a test pins the parity).
-        internal static readonly string[] DefaultQueryParameterNames =
-        {
-            "api_key",
-            "apikey",
-            "key",
-            "token",
-            "access_token",
-            "refresh_token",
-            "id_token",
-            "client_secret",
-            "code",
-            "code_verifier",
-            "signature",
-            "sig",
-            "auth",
-            "password",
-            "X-Amz-Signature",
-            "X-Amz-Credential",
-            "X-Amz-Security-Token",
-            "X-Goog-Signature",
-            "X-Goog-Credential"
-        };
+        internal static readonly string[] DefaultQueryParameterNames = RedactionDefaults.QueryParameterNames;
 
-        private static readonly HashSet<string> NormalizedJsonFields = BuildNormalizedSet(DefaultJsonFieldNames, null);
+        private static readonly HashSet<string> NormalizedJsonFields = RedactionDefaults.BuildNormalizedSet(DefaultJsonFieldNames);
 
         private static readonly HashSet<string> NormalizedFormFields =
-            BuildNormalizedSet(DefaultJsonFieldNames, DefaultQueryParameterNames);
+            RedactionDefaults.BuildNormalizedSet(DefaultJsonFieldNames, DefaultQueryParameterNames);
 
         private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
 
@@ -161,13 +125,13 @@ namespace TurboHTTP.Observability
         /// <summary>Whether a JSON object member name is redacted (format-insensitive).</summary>
         internal static bool IsSensitiveJsonField(string name)
         {
-            return !string.IsNullOrWhiteSpace(name) && NormalizedJsonFields.Contains(NormalizeFieldName(name));
+            return !string.IsNullOrWhiteSpace(name) && NormalizedJsonFields.Contains(RedactionDefaults.NormalizeFieldName(name));
         }
 
         /// <summary>Whether a form field name (already percent-decoded) is redacted (format-insensitive).</summary>
         internal static bool IsSensitiveFormField(string name)
         {
-            return !string.IsNullOrWhiteSpace(name) && NormalizedFormFields.Contains(NormalizeFieldName(name));
+            return !string.IsNullOrWhiteSpace(name) && NormalizedFormFields.Contains(RedactionDefaults.NormalizeFieldName(name));
         }
 
         private static byte[] Placeholder()
@@ -369,34 +333,6 @@ namespace TurboHTTP.Observability
             builder.Append(text, position, text.Length - position);
             redacted = Encoding.UTF8.GetBytes(builder.ToString());
             return true;
-        }
-
-        private static HashSet<string> BuildNormalizedSet(string[] first, string[] second)
-        {
-            var set = new HashSet<string>(StringComparer.Ordinal);
-            for (int i = 0; i < first.Length; i++)
-                set.Add(NormalizeFieldName(first[i]));
-            if (second != null)
-            {
-                for (int i = 0; i < second.Length; i++)
-                    set.Add(NormalizeFieldName(second[i]));
-            }
-
-            return set;
-        }
-
-        private static string NormalizeFieldName(string name)
-        {
-            var builder = new StringBuilder(name.Length);
-            for (int i = 0; i < name.Length; i++)
-            {
-                var c = name[i];
-                if (c == '_' || c == '-' || c == '.' || c == ' ')
-                    continue;
-                builder.Append(char.ToLowerInvariant(c));
-            }
-
-            return builder.ToString();
         }
 
         private readonly struct ValueSpan
