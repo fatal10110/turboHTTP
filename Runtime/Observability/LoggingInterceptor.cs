@@ -198,7 +198,7 @@ namespace TurboHTTP.Observability
         /// <summary>
         /// Appends a log-safe preview of a peer-controlled body: <c>&lt;binary N bytes&gt;</c> when the
         /// content type is binary or the preview holds a NUL byte (the
-        /// <see cref="HttpMonitorEvent.IsLikelyBinaryPayload"/> heuristic), else the preview decoded as
+        /// <see cref="MonitorBinaryContent.IsLikelyBinaryPayload"/> heuristic), else the preview decoded as
         /// UTF-8 with control characters escaped and <c>...</c> when truncated.
         /// </summary>
         /// <param name="builder">Destination.</param>
@@ -216,7 +216,7 @@ namespace TurboHTTP.Observability
             if (preview.IsEmpty)
                 return;
 
-            if (HttpMonitorEvent.IsLikelyBinaryContentType(contentType) || preview.IndexOf((byte)0) >= 0)
+            if (MonitorBinaryContent.IsBinaryContentType(contentType) || preview.IndexOf((byte)0) >= 0)
             {
                 builder.Append("<binary ")
                     .Append(totalLength.ToString(CultureInfo.InvariantCulture))

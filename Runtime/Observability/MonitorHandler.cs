@@ -12,7 +12,7 @@ namespace TurboHTTP.Observability
         private readonly IHttpHandler _inner;
         // Captured in the constructor, while the request is live: a client-created request is disposed
         // once streamed headers arrive, before the body-dispose callback runs CaptureOnce (#1053).
-        private readonly MonitorInterceptor.RequestCapture _request;
+        private readonly MonitorEventBuilder.RequestCapture _request;
         private readonly Action<ReadOnlyMemory<byte>> _onObservedChunkRead;
         private readonly Action<ObservedResponseBodyCompletion> _onObservedBodyDispose;
         private readonly Action _onObservedBodyAbort;
@@ -28,7 +28,7 @@ namespace TurboHTTP.Observability
         private SegmentedBuffer _responseBody;
         private int _bufferedCaptureLimit;
         private int _bufferedResponseBytes;
-        // In-flight bytes reserved through MonitorInterceptor.ReserveInFlightCaptureBytes and not yet
+        // In-flight bytes reserved through MonitorHistoryStore.ReserveInFlightCaptureBytes and not yet
         // released. Released once: by CaptureOnce, or earlier by an abort (a dropped streamed response is
         // aborted from its finalizer and never disposed, so CaptureOnce would not run for it).
         private int _reservedCaptureBytes;
@@ -64,7 +64,7 @@ namespace TurboHTTP.Observability
             _statusCode = statusCode;
             _headers = headers?.Clone() ?? new HttpHeaders();
             _responseContext = context;
-            _bufferedCaptureLimit = MonitorInterceptor.GetBufferedResponseCaptureLimit(headers);
+            _bufferedCaptureLimit = MonitorSettings.GetBufferedResponseCaptureLimit(headers);
             _bufferedResponseBytes = 0;
             _totalResponseBytes = 0;
             _responseBodyWasTruncated = false;
@@ -130,18 +130,18 @@ namespace TurboHTTP.Observability
                 var offset = _totalResponseBytes;
                 _totalResponseBytes += chunk.Length;
 
-                // Sniff the first BinaryDetectionSampleBytes of the body as they arrive (#1055), with the same
+                // Sniff the first DetectionSampleBytes of the body as they arrive (#1055), with the same
                 // NUL test the event snapshot applies, so a binary body without a binary Content-Type buffers
                 // only its preview instead of up to MaxCaptureSizeBytes.
-                if (!_responseBodySniffedBinary && offset < MonitorInterceptor.BinaryDetectionSampleBytes)
+                if (!_responseBodySniffedBinary && offset < MonitorBinaryContent.DetectionSampleBytes)
                 {
-                    var sampleLength = (int)Math.Min(chunk.Length, MonitorInterceptor.BinaryDetectionSampleBytes - offset);
+                    var sampleLength = (int)Math.Min(chunk.Length, MonitorBinaryContent.DetectionSampleBytes - offset);
                     if (chunk.Slice(0, sampleLength).IndexOf((byte)0) >= 0)
                     {
                         _responseBodySniffedBinary = true;
                         _bufferedCaptureLimit = Math.Min(
                             _bufferedCaptureLimit,
-                            MonitorInterceptor.GetBufferedBinaryCaptureLimit());
+                            MonitorSettings.GetBufferedBinaryCaptureLimit());
                     }
                 }
 
@@ -150,7 +150,7 @@ namespace TurboHTTP.Observability
                     var wanted = Math.Min(chunk.Length, _bufferedCaptureLimit - _bufferedResponseBytes);
                     // In-flight bytes count against MaxTotalCaptureBytes across all captures in progress.
                     // A short grant stops buffering for good, so the captured bytes stay a prefix of the body.
-                    var granted = MonitorInterceptor.ReserveInFlightCaptureBytes(wanted);
+                    var granted = MonitorHistoryStore.ReserveInFlightCaptureBytes(wanted);
                     if (granted < wanted)
                         _responseCaptureStopped = true;
 
@@ -186,7 +186,7 @@ namespace TurboHTTP.Observability
             lock (_captureLock)
             {
                 _responseCaptureStopped = true;
-                MonitorInterceptor.ReleaseInFlightCaptureBytes(_reservedCaptureBytes);
+                MonitorHistoryStore.ReleaseInFlightCaptureBytes(_reservedCaptureBytes);
                 _reservedCaptureBytes = 0;
             }
         }
@@ -217,7 +217,7 @@ namespace TurboHTTP.Observability
                 {
                     _responseBody?.Dispose();
                     _responseBody = null;
-                    MonitorInterceptor.ReleaseInFlightCaptureBytes(_reservedCaptureBytes);
+                    MonitorHistoryStore.ReleaseInFlightCaptureBytes(_reservedCaptureBytes);
                     _reservedCaptureBytes = 0;
                     _bufferedCaptureLimit = 0;
                     _bufferedResponseBytes = 0;
