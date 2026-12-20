@@ -33,22 +33,30 @@ namespace TurboHTTP.Core.Internal
         /// </summary>
         public readonly long MissCount;
         /// <summary>
+        /// Total <see cref="ObjectPool{T}.Return"/> calls whose item was already stored in the pool
+        /// (a double return), since last reset. Such a call is a no-op: the item is not stored a second
+        /// time, the reset callback does not run again and no other counter moves. A non-zero value is
+        /// an ownership defect in the caller (CLAUDE.md section 4, Ownership).
+        /// </summary>
+        public readonly long DoubleReturnCount;
+        /// <summary>
         /// Estimated number of objects currently outstanding (RentCount - ReturnCount - DiscardCount):
         /// rented and not yet handed back. A steady non-zero value after all work has finished is a leak.
         /// </summary>
         public readonly long ActiveCount;
 
-        internal ObjectPoolDiagnostics(long rent, long ret, long miss, long discard)
+        internal ObjectPoolDiagnostics(long rent, long ret, long miss, long discard, long doubleReturn)
         {
             RentCount = rent;
             ReturnCount = ret;
             MissCount = miss;
             DiscardCount = discard;
+            DoubleReturnCount = doubleReturn;
             ActiveCount = rent - ret - discard;
         }
 
         public override string ToString() =>
-            $"ObjectPool — Rent={RentCount}, Return={ReturnCount}, Discard={DiscardCount}, Active={ActiveCount}, Miss={MissCount}";
+            $"ObjectPool — Rent={RentCount}, Return={ReturnCount}, Discard={DiscardCount}, Active={ActiveCount}, Miss={MissCount}, DoubleReturn={DoubleReturnCount}";
     }
 
     /// <summary>
@@ -69,6 +77,7 @@ namespace TurboHTTP.Core.Internal
         private long _returnCount;
         private long _missCount;
         private long _discardCount;
+        private long _doubleReturnCount;
 
         /// <summary>
         /// Number of items currently available in the pool at the moment of the call.
@@ -152,11 +161,31 @@ namespace TurboHTTP.Core.Internal
         /// The reset callback (if provided) is invoked before storing the item.
         /// If reset throws, the exception propagates and the item is not returned.
         /// </summary>
+        /// <remarks>
+        /// A double return (the same instance returned while it is still stored in the pool) never
+        /// stores the instance twice: the call does not throw, skips the reset callback and only
+        /// increments <see cref="ObjectPoolDiagnostics.DoubleReturnCount"/>. It does not throw because
+        /// <see cref="Return"/> runs on cleanup paths (finally blocks, dispose) where an exception
+        /// would skip the release of other resources. The check is a reference scan of the stored
+        /// items under the pool lock (bounded by the capacity) and allocates nothing. A stale return
+        /// of an instance that has already been rented out again cannot be told apart from a
+        /// legitimate return and is not detected.
+        /// </remarks>
         /// <param name="item">The item to return. Null items are silently ignored.</param>
         public void Return(T item)
         {
             if (item == null)
                 return;
+
+            // A double return must not run reset on an item that is idle in the pool.
+            lock (_lock)
+            {
+                if (ContainsLocked(item))
+                {
+                    Interlocked.Increment(ref _doubleReturnCount);
+                    return;
+                }
+            }
 
             // Run reset outside the lock and before touching counters.
             // If reset throws the item is not stored and neither counter is incremented.
@@ -164,6 +193,14 @@ namespace TurboHTTP.Core.Internal
 
             lock (_lock)
             {
+                // Re-check: a concurrent Return of the same instance may have stored it
+                // between the check above and this lock.
+                if (ContainsLocked(item))
+                {
+                    Interlocked.Increment(ref _doubleReturnCount);
+                    return;
+                }
+
                 if (_count < _capacity)
                 {
                     _items[_count] = item;
@@ -183,6 +220,19 @@ namespace TurboHTTP.Core.Internal
             Interlocked.Increment(ref _returnCount);
         }
 
+        // Caller holds _lock. The runtime's pools hold 16 to 128 items, so a linear reference
+        // scan bounded by _count needs no per-item bookkeeping and allocates nothing.
+        private bool ContainsLocked(T item)
+        {
+            for (int i = 0; i < _count; i++)
+            {
+                if (ReferenceEquals(_items[i], item))
+                    return true;
+            }
+
+            return false;
+        }
+
         /// <summary>
         /// Returns a diagnostics snapshot of this pool's activity counters.
         /// Individual counters are each read atomically but the snapshot as a whole is
@@ -193,7 +243,8 @@ namespace TurboHTTP.Core.Internal
                 Interlocked.Read(ref _rentCount),
                 Interlocked.Read(ref _returnCount),
                 Interlocked.Read(ref _missCount),
-                Interlocked.Read(ref _discardCount));
+                Interlocked.Read(ref _discardCount),
+                Interlocked.Read(ref _doubleReturnCount));
 
         /// <summary>
         /// Resets all diagnostic counters to zero.
@@ -205,6 +256,7 @@ namespace TurboHTTP.Core.Internal
             Interlocked.Exchange(ref _returnCount, 0);
             Interlocked.Exchange(ref _missCount, 0);
             Interlocked.Exchange(ref _discardCount, 0);
+            Interlocked.Exchange(ref _doubleReturnCount, 0);
         }
     }
 }
