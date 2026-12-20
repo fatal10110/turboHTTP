@@ -50,6 +50,9 @@ namespace TurboHTTP.Transport
         /// <summary>
         /// Backward-compatible constructor signature retained for binary compatibility.
         /// </summary>
+        /// <param name="pool">Connection pool; null creates one. The transport disposes the pool it uses.</param>
+        /// <param name="tlsBackend">TLS backend of the pool created when <paramref name="pool"/> is null.
+        /// A pool you pass keeps the backend it was built with, for direct and CONNECT tunnel handshakes alike (#918).</param>
         public RawSocketTransport(TcpConnectionPool pool = null, TlsBackend tlsBackend = TlsBackend.Auto)
             : this(pool, tlsBackend, new Http2Options(), new StreamingOptions())
         {
@@ -60,7 +63,8 @@ namespace TurboHTTP.Transport
         /// </summary>
         /// <param name="pool">Connection pool; null creates one. The transport takes ownership of the
         /// pool, including one you pass, and disposes it in <c>Dispose</c>; do not share it with another owner.</param>
-        /// <param name="tlsBackend">TLS backend selection.</param>
+        /// <param name="tlsBackend">TLS backend of the pool created when <paramref name="pool"/> is null.
+        /// A pool you pass keeps the backend it was built with, for direct and CONNECT tunnel handshakes alike (#918).</param>
         /// <param name="http2Options">HTTP/2 settings; must not be null.</param>
         /// <exception cref="ArgumentNullException"><paramref name="http2Options"/> is null.</exception>
         public RawSocketTransport(
@@ -76,7 +80,8 @@ namespace TurboHTTP.Transport
         /// copied, so later changes to the instances you pass have no effect.
         /// </summary>
         /// <param name="pool">Connection pool; null creates one. The transport disposes the pool it uses.</param>
-        /// <param name="tlsBackend">TLS backend selection.</param>
+        /// <param name="tlsBackend">TLS backend of the pool created when <paramref name="pool"/> is null.
+        /// A pool you pass keeps the backend it was built with, for direct and CONNECT tunnel handshakes alike (#918).</param>
         /// <param name="http2Options">HTTP/2 settings; must not be null.</param>
         /// <param name="streamingOptions">Buffer sizes and thresholds for streaming bodies; must not be null.</param>
         /// <exception cref="ArgumentNullException">An options argument is null.</exception>
@@ -108,9 +113,9 @@ namespace TurboHTTP.Transport
             _h2UsableAfterPermitWait = (h, p) => _h2Manager.GetIfExists(h, p) != null;
             _h2HandOff = new Http2HandOff(_h2Manager);
             // EnableHttp2ThroughConnectTunnels (#103) is fixed here; read-only afterwards.
+            // The pool owns the TLS backend for direct and tunnelled handshakes alike (#918).
             _proxyConnector = new ProxyConnector(
                 _pool,
-                tlsBackend,
                 h2Options.EnableHttp2ThroughConnectTunnels);
         }
 
@@ -126,9 +131,14 @@ namespace TurboHTTP.Transport
         /// The registered options factory (<see cref="HttpTransportFactory.CreateWithOptions(TlsBackend, ConnectionPoolOptions, Http2Options, StreamingOptions)"/>)
         /// throws <see cref="ArgumentNullException"/> for a null <see cref="ConnectionPoolOptions"/>,
         /// <see cref="Http2Options"/> or <see cref="StreamingOptions"/>, before it creates a connection pool.
+        /// Each call also starts a new TLS diagnostics session: the SslStream viability recorded so far
+        /// (<see cref="Tls.TlsPlatformCapabilitySummary.IsSystemTlsKnownBroken"/>) is cleared, so with
+        /// Enter Play Mode without a domain reload a session does not report the previous one's
+        /// failures (#935). It never changes which TLS provider is used.
         /// </summary>
         public static void EnsureRegistered()
         {
+            TlsProviderSelector.ResetProbeState();
             HttpTransportFactory.RegisterUnlessCurrent(
                 Registration.Default,
                 Registration.WithBackend,
@@ -706,7 +716,7 @@ namespace TurboHTTP.Transport
                     }
 
                     // 4c. Protocol routing based on ALPN
-                    if (lease.Connection.NegotiatedAlpnProtocol == "h2")
+                    if (lease.Connection.NegotiatedAlpnProtocol == AlpnProtocols.H2)
                     {
                         // The permit stays held until the connection is published or its preface failed:
                         // a request woken by an earlier release would find no connection yet and dial a
@@ -1374,9 +1384,6 @@ namespace TurboHTTP.Transport
             string tunnelPoolKey,
             TlsResult tlsResult) =>
             ProxyConnector.RebindConnectTunnelLease(lease, targetHost, targetPort, tunnelPoolKey, tlsResult);
-
-        internal static void MarkSslStreamViableIfAuto(TlsBackend tlsBackend, ITlsProvider tlsProvider) =>
-            ProxyConnector.MarkSslStreamViableIfAuto(tlsBackend, tlsProvider);
 
         internal Task<TlsResult> EstablishConnectTunnelAsync(
             Stream proxyStream,
