@@ -104,7 +104,8 @@ namespace TurboHTTP.Tests.Transport.Http2
         [Test]
         public void DescribePeerFieldName_NonAsciiAndTrailingNul_AreReplaced()
         {
-            // Built at run time: IL2CPP drops a trailing NUL from a [TestCase] string (#1514, #321).
+            // Not a [TestCase] argument: IL2CPP drops a trailing NUL from an attribute string; a NUL in a
+            // method-body literal survives (#1514, #321).
             Assert.AreEqual(":??", Http2Connection.DescribePeerFieldName(":é" + (char)0));
         }
 

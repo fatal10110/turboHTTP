@@ -104,8 +104,8 @@ namespace TurboHTTP.Tests.Core
             StringAssert.DoesNotContain("alice", ex.ToString());
         }
 
-        // ---- #1513: NUL cases of the #1089 rule, built at run time (IL2CPP drops NUL from a [TestCase]
-        // string, #1514) ----
+        // ---- #1513: NUL cases of the #1089 rule, in method bodies rather than [TestCase] arguments
+        // (IL2CPP drops a trailing NUL from an attribute string; a method-body literal keeps it, #1514) ----
 
         private const char Nul = (char)0;
 

@@ -193,8 +193,8 @@ namespace TurboHTTP.Tests.Files
         [Test]
         public void AddFile_ContentTypeWithTrailingNul_Throws()
         {
-            // Built at run time: IL2CPP drops a trailing NUL from a [TestCase] string, which left the
-            // valid "text/plain" (#1514, #321).
+            // Not a [TestCase] argument: IL2CPP drops a trailing NUL from an attribute string, which left
+            // the valid "text/plain"; a NUL in a method-body literal survives (#1514, #321).
             var builder = new MultipartFormDataBuilder();
 
             var ex = Assert.Throws<ArgumentException>(
