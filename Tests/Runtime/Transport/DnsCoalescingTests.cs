@@ -13,9 +13,9 @@ namespace TurboHTTP.Tests.Transport
 {
     /// <summary>
     /// #855: concurrent dials to one host share one in-flight DNS lookup; a dial's token or timeout ends only
-    /// its own wait; a lookup every dial abandoned stays the host's one in-flight lookup until the resolver
-    /// completes, so a hanging resolver holds at most one per host; the timeout's delay is cancelled when the
-    /// lookup completes first. The resolver and the timeout delay are test seams driven by hand.
+    /// its own wait; a timed-out lookup is unmapped so the next dial starts a fresh one, while dials that
+    /// joined it before the timeout still get its answer (one abandoned lookup per host per timeout window);
+    /// the timeout's delay is cancelled when the lookup completes first. The resolver and the timeout delay are test seams driven by hand.
     /// </summary>
     [TestFixture]
     public sealed class DnsCoalescingTests
@@ -87,7 +87,7 @@ namespace TurboHTTP.Tests.Transport
         }
 
         [Test]
-        public void TimedOutLookup_StaysTheHostsOnlyLookup_UntilTheResolverCompletes()
+        public void TimedOutLookup_IsUnmapped_SoTheNextDialStartsAFreshLookup()
         {
             AssertAsync.Run(async () =>
             {
@@ -98,22 +98,31 @@ namespace TurboHTTP.Tests.Transport
                     DnsTimeoutDelayHook = delays.Delay
                 };
 
-                // Three dials in a row time out on a resolver that never answers.
-                for (int i = 0; i < 3; i++)
-                {
-                    var dial = pool.ResolveDnsAsync("hang.test", CancellationToken.None);
-                    delays.Fire(i);
-                    var error = AssertAsync.ThrowsAsync<UHttpException>(async () => await dial);
-                    Assert.AreEqual(UHttpErrorType.Timeout, error.HttpError.Type);
-                }
+                // Two concurrent dials share one lookup (before #855 each started its own).
+                var first = pool.ResolveDnsAsync("hang.test", CancellationToken.None);
+                var second = pool.ResolveDnsAsync("hang.test", CancellationToken.None);
+                Assert.AreEqual(1, resolver.Calls, "Concurrent dials started one lookup each.");
 
-                // Before #855 every timed-out dial left one more abandoned lookup behind.
-                Assert.AreEqual(1, resolver.Calls, "A timed-out dial left an abandoned lookup and started another.");
+                // The first dial times out: only its wait ends, the second keeps the shared lookup.
+                delays.Fire(0);
+                var error = AssertAsync.ThrowsAsync<UHttpException>(async () => await first);
+                Assert.AreEqual(UHttpErrorType.Timeout, error.HttpError.Type);
+                Assert.IsFalse(second.IsCompleted, "One dial's timeout ended another dial's wait.");
 
-                var joined = pool.ResolveDnsAsync("hang.test", CancellationToken.None);
+                // The timed-out lookup is unmapped: the next dial asks the resolver again.
+                var third = pool.ResolveDnsAsync("hang.test", CancellationToken.None);
+                Assert.AreEqual(2, resolver.Calls, "A dial after a timeout joined the timed-out lookup.");
+
+                // The late answer of the old lookup reaches the dial that joined it, and its completion does
+                // not unmap the fresh lookup.
                 resolver.Complete(0, Loopback);
-                Assert.AreSame(Loopback, await joined);
-                Assert.AreEqual(1, resolver.Calls);
+                Assert.AreSame(Loopback, await second);
+                var fourth = pool.ResolveDnsAsync("hang.test", CancellationToken.None);
+                Assert.AreEqual(2, resolver.Calls, "The old lookup's completion unmapped the fresh lookup.");
+
+                resolver.Complete(1, Loopback);
+                Assert.AreSame(Loopback, await third);
+                Assert.AreSame(Loopback, await fourth);
             }, TimeSpan.FromSeconds(30));
         }
 

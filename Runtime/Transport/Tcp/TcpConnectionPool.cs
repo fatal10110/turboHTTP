@@ -1345,10 +1345,15 @@ namespace TurboHTTP.Transport.Tcp
                     return await dnsTask.ConfigureAwait(false);
                 }
 
-                // The shared lookup stays in flight (and in _dnsLookups) for the other dials and is
-                // observed by its own completion. Check cancellation FIRST: user cancellation is not a
-                // DNS timeout.
+                // Check cancellation FIRST: user cancellation is not a DNS timeout, and it leaves the
+                // shared lookup mapped for the other dials.
                 ct.ThrowIfCancellationRequested();
+
+                // A timed-out lookup is unmapped so the next dial starts a fresh one, which can succeed once
+                // the network recovers. Dials already waiting on it keep their own timeouts, and it is still
+                // observed by its own completion. Abandoned lookups stay bounded at one per host per
+                // DnsTimeoutMs window, whatever the dial count (#855).
+                TryRemoveExact(_dnsLookups, host, dnsTask);
                 throw new UHttpException(new UHttpError(UHttpErrorType.Timeout,
                     $"DNS resolution timed out after {_dnsTimeoutMs}ms"));
             }
