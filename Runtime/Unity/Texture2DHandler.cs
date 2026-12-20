@@ -2,7 +2,6 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -35,7 +34,7 @@ namespace TurboHTTP.Unity
         public bool ValidateImageContentType { get; set; } = true;
 
         /// <summary>
-        /// Default for <see cref="MaxSourceBytes"/>: 64 MiB.
+        /// Default for <see cref="MaxBodyBytes"/>: 64 MiB.
         /// </summary>
         public const long DefaultMaxSourceBytes = 64L * 1024 * 1024;
 
@@ -48,9 +47,9 @@ namespace TurboHTTP.Unity
 
         /// <summary>
         /// Maximum encoded payload size in bytes, checked against <c>Content-Length</c> and the
-        /// body before decode. Alias of <see cref="MaxSourceBytes"/>: both read and write the same
-        /// value, so the last assignment wins. Defaults to <see cref="DefaultMaxSourceBytes"/>;
-        /// <c>null</c> removes the limit.
+        /// body before decode. Defaults to <see cref="DefaultMaxSourceBytes"/>; <c>null</c> removes
+        /// the limit (the client's buffered-body limit still applies). The obsolete
+        /// <see cref="MaxSourceBytes"/> alias reads and writes the same value.
         /// </summary>
         public long? MaxBodyBytes
         {
@@ -62,8 +61,10 @@ namespace TurboHTTP.Unity
         /// Maximum encoded payload size in bytes, checked against <c>Content-Length</c> and the
         /// body before decode. Defaults to <see cref="DefaultMaxSourceBytes"/>; <c>null</c> removes
         /// the limit (the client's buffered-body limit still applies). Alias of
-        /// <see cref="MaxBodyBytes"/>.
+        /// <see cref="MaxBodyBytes"/>: both read and write the same value, so the last assignment
+        /// wins. Obsolete (#997): use <see cref="MaxBodyBytes"/>.
         /// </summary>
+        [Obsolete("Use MaxBodyBytes. MaxSourceBytes is an alias of the same limit and will be removed in a future release.")]
         public long? MaxSourceBytes
         {
             get => _maxSourceBytes;
@@ -86,16 +87,22 @@ namespace TurboHTTP.Unity
         public long? MaxPixels { get; set; } = DefaultMaxPixels;
 
         /// <summary>
-        /// Legacy: max concurrent decode workers for scheduler configuration.
-        /// Prefer configuring globally via <see cref="TextureDecodeScheduler.Configure(TextureDecodeSchedulerOptions)"/>.
+        /// Legacy: max concurrent decode workers for scheduler configuration. A non-default value
+        /// seeds <see cref="TextureDecodeScheduler.Shared"/> only while the scheduler still has its
+        /// defaults; a request whose value differs from the active configuration is not applied
+        /// and logs a warning. Obsolete (#997): configure the scheduler once at startup with
+        /// <see cref="TextureDecodeScheduler.Configure(TextureDecodeSchedulerOptions)"/>.
         /// </summary>
+        [Obsolete("Configure TextureDecodeScheduler.Shared at startup instead. A per-request value only seeds the shared scheduler while it has its defaults; this option will be removed in a future release.")]
         public int MaxConcurrentDecodes { get; set; } =
             Texture2DHandler.DefaultSchedulerMaxConcurrentDecodes;
 
         /// <summary>
-        /// Legacy: max queued decode requests for scheduler configuration.
-        /// Prefer configuring globally via <see cref="TextureDecodeScheduler.Configure(TextureDecodeSchedulerOptions)"/>.
+        /// Legacy: max queued decode requests for scheduler configuration, applied like
+        /// <see cref="MaxConcurrentDecodes"/>. Obsolete (#997): configure the scheduler once at
+        /// startup with <see cref="TextureDecodeScheduler.Configure(TextureDecodeSchedulerOptions)"/>.
         /// </summary>
+        [Obsolete("Configure TextureDecodeScheduler.Shared at startup instead. A per-request value only seeds the shared scheduler while it has its defaults; this option will be removed in a future release.")]
         public int MaxQueuedDecodes { get; set; } =
             Texture2DHandler.DefaultSchedulerMaxQueuedDecodes;
 
@@ -136,6 +143,18 @@ namespace TurboHTTP.Unity
         internal const int DefaultSchedulerMaxQueuedDecodes = 128;
 
         private static int _legacySchedulerOptionWarningIssued;
+
+        // Last legacy (MaxConcurrentDecodes, MaxQueuedDecodes) pair that was not applied and
+        // warned about, packed into one long so a loop with the same options warns once (#997).
+        private static long _lastIgnoredLegacySchedulerOptions = -1;
+
+        // Internal for tests.
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        internal static void ResetStaticState()
+        {
+            Interlocked.Exchange(ref _legacySchedulerOptionWarningIssued, 0);
+            Interlocked.Exchange(ref _lastIgnoredLegacySchedulerOptions, -1);
+        }
 
         /// <summary>
         /// Converts response bytes into a Texture2D.
@@ -200,8 +219,6 @@ namespace TurboHTTP.Unity
                     .ConfigureAwait(false);
             }
 
-            var totalStart = Stopwatch.GetTimestamp();
-
             var scheduled = await TextureDecodeScheduler.Shared
                 .ScheduleAsync(
                     token => spriteCreation == null
@@ -209,19 +226,6 @@ namespace TurboHTTP.Unity
                         : DecodeScheduledWithSpriteAsync(response, decodeInput, spriteCreation, token),
                     cancellationToken)
                 .ConfigureAwait(false);
-
-            var totalElapsedTicks = Stopwatch.GetTimestamp() - totalStart;
-            var totalElapsed = TimeSpan.FromSeconds(totalElapsedTicks / (double)Stopwatch.Frequency);
-            var decodeOnly = totalElapsed - scheduled.QueueLatency;
-            if (decodeOnly < TimeSpan.Zero)
-                decodeOnly = TimeSpan.Zero;
-
-            RecordDecodeDiagnostics(
-                response,
-                scheduled.QueueLatency,
-                decodeOnly,
-                decodeInput.LastDecodeUsedThreaded,
-                decodeInput.LastDecodeFellBackToUnity);
 
             return scheduled.Texture;
         }
@@ -415,7 +419,10 @@ namespace TurboHTTP.Unity
         {
             try
             {
-                var decoded = await decoder.DecodeAsync(
+                // The registry's image decode limiter enforces the routing policy's
+                // MaxImageDecodeConcurrency inside the scheduler slot (#960).
+                var decoded = await DecoderRegistry.DecodeImageAsync(
+                        decoder,
                         decodeInput.ImageBytes,
                         cancellationToken)
                     .ConfigureAwait(false);
@@ -522,6 +529,7 @@ namespace TurboHTTP.Unity
         /// </summary>
         private static void ValidateOptions(TextureOptions options)
         {
+#pragma warning disable CS0618 // the obsolete legacy scheduler options stay validated (#997)
             if (options.MaxConcurrentDecodes < 1)
             {
                 throw new ArgumentOutOfRangeException(
@@ -537,14 +545,15 @@ namespace TurboHTTP.Unity
                     options.MaxQueuedDecodes,
                     "MaxQueuedDecodes must be greater than 0.");
             }
+#pragma warning restore CS0618
 
             var maxSource = options.EffectiveMaxSourceBytes;
             if (maxSource.HasValue && maxSource.Value <= 0)
             {
                 throw new ArgumentOutOfRangeException(
-                    nameof(options.MaxSourceBytes),
+                    nameof(options.MaxBodyBytes),
                     maxSource.Value,
-                    "MaxSourceBytes must be greater than 0 when set.");
+                    "MaxBodyBytes must be greater than 0 when set.");
             }
 
             if (options.MaxPixels.HasValue && options.MaxPixels.Value <= 0)
@@ -568,10 +577,15 @@ namespace TurboHTTP.Unity
             }
         }
 
-        private static void ApplyLegacySchedulerOptions(TextureOptions options)
+        // Internal for tests (#997).
+        internal static void ApplyLegacySchedulerOptions(TextureOptions options)
         {
-            if (options.MaxConcurrentDecodes == DefaultSchedulerMaxConcurrentDecodes &&
-                options.MaxQueuedDecodes == DefaultSchedulerMaxQueuedDecodes)
+#pragma warning disable CS0618 // the obsolete legacy scheduler options keep their behavior (#997)
+            var maxConcurrentDecodes = options.MaxConcurrentDecodes;
+            var maxQueuedDecodes = options.MaxQueuedDecodes;
+#pragma warning restore CS0618
+            if (maxConcurrentDecodes == DefaultSchedulerMaxConcurrentDecodes &&
+                maxQueuedDecodes == DefaultSchedulerMaxQueuedDecodes)
             {
                 return;
             }
@@ -586,9 +600,26 @@ namespace TurboHTTP.Unity
             {
                 scheduler.Configure(new TextureDecodeSchedulerOptions
                 {
-                    MaxConcurrentDecodes = options.MaxConcurrentDecodes,
-                    MaxQueuedDecodes = options.MaxQueuedDecodes
+                    MaxConcurrentDecodes = maxConcurrentDecodes,
+                    MaxQueuedDecodes = maxQueuedDecodes
                 });
+            }
+            else if (current.MaxConcurrentDecodes != maxConcurrentDecodes ||
+                     current.MaxQueuedDecodes != maxQueuedDecodes)
+            {
+                // Not applied: say so instead of ignoring it silently (#997). One warning per
+                // distinct ignored pair in a row, so a loop with the same options does not flood.
+                var packed = ((long)maxConcurrentDecodes << 32) | (uint)maxQueuedDecodes;
+                if (Interlocked.Exchange(ref _lastIgnoredLegacySchedulerOptions, packed) != packed)
+                {
+                    Debug.LogWarning(
+                        "[TurboHTTP] TextureOptions.MaxConcurrentDecodes=" + maxConcurrentDecodes +
+                        " and MaxQueuedDecodes=" + maxQueuedDecodes + " were not applied: " +
+                        "TextureDecodeScheduler.Shared already uses MaxConcurrentDecodes=" +
+                        current.MaxConcurrentDecodes + " and MaxQueuedDecodes=" +
+                        current.MaxQueuedDecodes + ". Configure the scheduler once at startup with " +
+                        "TextureDecodeScheduler.Shared.Configure(...).");
+                }
             }
 
             if (Interlocked.CompareExchange(ref _legacySchedulerOptionWarningIssued, 1, 0) == 0)
@@ -628,7 +659,7 @@ namespace TurboHTTP.Unity
                 contentLength > maxSource.Value)
             {
                 throw new InvalidOperationException(
-                    "Image Content-Length exceeds configured MaxSourceBytes limit.");
+                    "Image Content-Length exceeds configured MaxBodyBytes limit.");
             }
 
             if (response.Body.Length > maxSource.Value)
@@ -841,22 +872,6 @@ namespace TurboHTTP.Unity
                 | (bytes[offset + 1] << 16)
                 | (bytes[offset + 2] << 8)
                 | bytes[offset + 3];
-        }
-
-        private static void RecordDecodeDiagnostics(
-            UHttpResponse response,
-            TimeSpan queueLatency,
-            TimeSpan decodeDuration,
-            bool usedThreadedDecode,
-            bool usedFallback)
-        {
-            if (!(response?.Request?.Metadata is IDictionary<string, object> mutableMetadata))
-                return;
-
-            mutableMetadata["unity.texture.queue_latency_ms"] = queueLatency.TotalMilliseconds;
-            mutableMetadata["unity.texture.decode_duration_ms"] = decodeDuration.TotalMilliseconds;
-            mutableMetadata["unity.texture.threaded_decode"] = usedThreadedDecode;
-            mutableMetadata["unity.texture.fallback_decode"] = usedFallback;
         }
 
         private static Sprite CreateSprite(Texture2D texture, Vector2? pivot, float pixelsPerUnit)

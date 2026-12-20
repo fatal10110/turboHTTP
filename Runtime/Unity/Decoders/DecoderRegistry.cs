@@ -17,7 +17,21 @@ namespace TurboHTTP.Unity.Decoders
     {
         public bool EnableManagedImageDecode { get; set; }
         public bool EnableManagedAudioDecode { get; set; }
+
+        /// <summary>
+        /// Maximum number of managed image decodes (<see cref="IImageDecoder.DecodeAsync"/>) that
+        /// run at the same time. <see cref="DecoderRegistry"/> enforces the value of the active
+        /// profile (#960); set it with <see cref="DecoderRegistryBuilder.SetMaxImageDecodeConcurrency"/>.
+        /// Changing an instance returned by <see cref="DecoderRegistry.GetRoutingPolicy"/> has no effect.
+        /// </summary>
         public int MaxImageDecodeConcurrency { get; set; } = 2;
+
+        /// <summary>
+        /// Maximum number of managed audio decodes (<see cref="IAudioDecoder.DecodeAsync"/>) that
+        /// run at the same time. <see cref="DecoderRegistry"/> enforces the value of the active
+        /// profile (#960); set it with <see cref="DecoderRegistryBuilder.SetMaxAudioDecodeConcurrency"/>.
+        /// Changing an instance returned by <see cref="DecoderRegistry.GetRoutingPolicy"/> has no effect.
+        /// </summary>
         public int MaxAudioDecodeConcurrency { get; set; } = 2;
         public string PolicyName { get; set; } = "fallback";
 
@@ -37,6 +51,12 @@ namespace TurboHTTP.Unity.Decoders
     /// <summary>
     /// Builder used by <see cref="DecoderRegistry.Initialize"/> for pre-bootstrap registration.
     /// </summary>
+    /// <remarks>
+    /// Decoders added here (and earlier <see cref="DecoderRegistry.RegisterImageDecoder"/> /
+    /// <see cref="DecoderRegistry.RegisterAudioDecoder"/> calls) are consulted before the built-in
+    /// decoders, in registration order, so a custom decoder replaces a built-in one for every
+    /// payload its <c>CanDecode</c> accepts (#960).
+    /// </remarks>
     public sealed class DecoderRegistryBuilder
     {
         private readonly List<IImageDecoder> _imageDecoders = new List<IImageDecoder>();
@@ -44,7 +64,14 @@ namespace TurboHTTP.Unity.Decoders
 
         internal IReadOnlyList<IImageDecoder> ImageDecoders => _imageDecoders;
         internal IReadOnlyList<IAudioDecoder> AudioDecoders => _audioDecoders;
+        internal int? MaxImageDecodeConcurrency { get; private set; }
+        internal int? MaxAudioDecodeConcurrency { get; private set; }
 
+        /// <summary>
+        /// Adds a custom image decoder. Custom decoders resolve before the built-in ones.
+        /// </summary>
+        /// <param name="decoder">The decoder to add.</param>
+        /// <returns>This builder.</returns>
         public DecoderRegistryBuilder AddImageDecoder(IImageDecoder decoder)
         {
             if (decoder == null) throw new ArgumentNullException(nameof(decoder));
@@ -52,11 +79,55 @@ namespace TurboHTTP.Unity.Decoders
             return this;
         }
 
+        /// <summary>
+        /// Adds a custom audio decoder. Custom decoders resolve before the built-in ones.
+        /// </summary>
+        /// <param name="decoder">The decoder to add.</param>
+        /// <returns>This builder.</returns>
         public DecoderRegistryBuilder AddAudioDecoder(IAudioDecoder decoder)
         {
             if (decoder == null) throw new ArgumentNullException(nameof(decoder));
             _audioDecoders.Add(decoder);
             return this;
+        }
+
+        /// <summary>
+        /// Overrides <see cref="DecoderRoutingPolicy.MaxImageDecodeConcurrency"/> of the platform
+        /// profile: at most <paramref name="maxConcurrency"/> managed image decodes run at once.
+        /// </summary>
+        /// <param name="maxConcurrency">The limit; at least 1.</param>
+        /// <returns>This builder.</returns>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxConcurrency"/> is less than 1.</exception>
+        public DecoderRegistryBuilder SetMaxImageDecodeConcurrency(int maxConcurrency)
+        {
+            MaxImageDecodeConcurrency = ValidateConcurrency(maxConcurrency);
+            return this;
+        }
+
+        /// <summary>
+        /// Overrides <see cref="DecoderRoutingPolicy.MaxAudioDecodeConcurrency"/> of the platform
+        /// profile: at most <paramref name="maxConcurrency"/> managed audio decodes run at once.
+        /// </summary>
+        /// <param name="maxConcurrency">The limit; at least 1.</param>
+        /// <returns>This builder.</returns>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxConcurrency"/> is less than 1.</exception>
+        public DecoderRegistryBuilder SetMaxAudioDecodeConcurrency(int maxConcurrency)
+        {
+            MaxAudioDecodeConcurrency = ValidateConcurrency(maxConcurrency);
+            return this;
+        }
+
+        private static int ValidateConcurrency(int maxConcurrency)
+        {
+            if (maxConcurrency < 1)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(maxConcurrency),
+                    maxConcurrency,
+                    "Decode concurrency must be at least 1.");
+            }
+
+            return maxConcurrency;
         }
     }
 
@@ -70,10 +141,19 @@ namespace TurboHTTP.Unity.Decoders
         private static readonly List<IAudioDecoder> AudioDecoders = new List<IAudioDecoder>();
         private static readonly HashSet<string> SessionWarnings = new HashSet<string>(StringComparer.Ordinal);
 
-        private static bool _bootstrapped;
-        private static bool _registrationSealed;
+        // Set once Initialize has run: the registry is bootstrapped and registration is sealed (#960).
+        private static bool _sealed;
 
-        /// <summary>Clears registrations and the bootstrap/seal flags. Internal for tests.</summary>
+        // Concurrency overrides from the builder; null keeps the platform profile's value.
+        private static int? _maxImageDecodeConcurrency;
+        private static int? _maxAudioDecodeConcurrency;
+
+        // Created by Initialize from the effective routing policy. Never disposed: a decode from
+        // before a reset may still hold or wait on it (same rule as #1006).
+        private static SemaphoreSlim _imageDecodeLimiter;
+        private static SemaphoreSlim _audioDecodeLimiter;
+
+        /// <summary>Clears registrations, overrides and the sealed flag. Internal for tests.</summary>
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         internal static void ResetStaticState()
         {
@@ -82,8 +162,11 @@ namespace TurboHTTP.Unity.Decoders
                 ImageDecoders.Clear();
                 AudioDecoders.Clear();
                 SessionWarnings.Clear();
-                _bootstrapped = false;
-                _registrationSealed = false;
+                _sealed = false;
+                _maxImageDecodeConcurrency = null;
+                _maxAudioDecodeConcurrency = null;
+                _imageDecodeLimiter = null;
+                _audioDecodeLimiter = null;
             }
         }
 
@@ -99,7 +182,10 @@ namespace TurboHTTP.Unity.Decoders
         /// with one throws <see cref="InvalidOperationException"/> instead of silently dropping
         /// its registrations (#959).
         /// </remarks>
-        /// <param name="configure">Optional callback that adds custom decoders to the defaults.</param>
+        /// <param name="configure">
+        /// Optional callback that adds custom decoders (resolved before the built-in ones) and
+        /// decode concurrency limits.
+        /// </param>
         /// <exception cref="InvalidOperationException">
         /// <paramref name="configure"/> is not <c>null</c> and the registry is already bootstrapped.
         /// </exception>
@@ -107,55 +193,80 @@ namespace TurboHTTP.Unity.Decoders
         {
             lock (Gate)
             {
-                if (_bootstrapped)
-                {
-                    if (configure != null)
-                    {
-                        throw new InvalidOperationException(
-                            "DecoderRegistry is already initialized; the configure callback was not applied. " +
-                            "Call DecoderRegistry.Initialize(builder => ...) once at startup, before any managed decode.");
-                    }
-
-                    return;
-                }
-
-                var builder = new DecoderRegistryBuilder();
-                AddDefaultDecoders_NoLock(builder);
-
-                for (var i = 0; i < ImageDecoders.Count; i++)
-                {
-                    builder.AddImageDecoder(ImageDecoders[i]);
-                }
-
-                for (var i = 0; i < AudioDecoders.Count; i++)
-                {
-                    builder.AddAudioDecoder(AudioDecoders[i]);
-                }
-
-                // Initialization is startup-only; keep configure under lock to avoid
-                // duplicate configure callback invocation in concurrent bootstrap races.
-                configure?.Invoke(builder);
-
-                ImageDecoders.Clear();
-                AudioDecoders.Clear();
-
-                for (var i = 0; i < builder.ImageDecoders.Count; i++)
-                {
-                    var decoder = builder.ImageDecoders[i];
-                    if (decoder != null)
-                        ImageDecoders.Add(decoder);
-                }
-
-                for (var i = 0; i < builder.AudioDecoders.Count; i++)
-                {
-                    var decoder = builder.AudioDecoders[i];
-                    if (decoder != null)
-                        AudioDecoders.Add(decoder);
-                }
-
-                _bootstrapped = true;
-                _registrationSealed = true;
+                Initialize_NoLock(configure);
             }
+        }
+
+        private static void Initialize_NoLock(Action<DecoderRegistryBuilder> configure)
+        {
+            if (_sealed)
+            {
+                if (configure != null)
+                {
+                    throw new InvalidOperationException(
+                        "DecoderRegistry is already initialized; the configure callback was not applied. " +
+                        "Call DecoderRegistry.Initialize(builder => ...) once at startup, before any managed decode.");
+                }
+
+                return;
+            }
+
+            // Custom decoders first, defaults last: resolution takes the first CanDecode
+            // match, so a custom decoder can replace a built-in one (#960). The defaults are
+            // built before any state changes, as before, so a failing constructor leaves the
+            // registry as it was.
+            var defaults = new DecoderRegistryBuilder();
+            AddDefaultDecoders(defaults);
+
+            var builder = new DecoderRegistryBuilder();
+            for (var i = 0; i < ImageDecoders.Count; i++)
+            {
+                builder.AddImageDecoder(ImageDecoders[i]);
+            }
+
+            for (var i = 0; i < AudioDecoders.Count; i++)
+            {
+                builder.AddAudioDecoder(AudioDecoders[i]);
+            }
+
+            // Initialization is startup-only; keep configure under lock to avoid
+            // duplicate configure callback invocation in concurrent bootstrap races.
+            configure?.Invoke(builder);
+
+            ImageDecoders.Clear();
+            AudioDecoders.Clear();
+
+            for (var i = 0; i < builder.ImageDecoders.Count; i++)
+            {
+                var decoder = builder.ImageDecoders[i];
+                if (decoder != null)
+                    ImageDecoders.Add(decoder);
+            }
+
+            for (var i = 0; i < builder.AudioDecoders.Count; i++)
+            {
+                var decoder = builder.AudioDecoders[i];
+                if (decoder != null)
+                    AudioDecoders.Add(decoder);
+            }
+
+            for (var i = 0; i < defaults.ImageDecoders.Count; i++)
+                ImageDecoders.Add(defaults.ImageDecoders[i]);
+
+            for (var i = 0; i < defaults.AudioDecoders.Count; i++)
+                AudioDecoders.Add(defaults.AudioDecoders[i]);
+
+            _maxImageDecodeConcurrency = builder.MaxImageDecodeConcurrency;
+            _maxAudioDecodeConcurrency = builder.MaxAudioDecodeConcurrency;
+            var policy = GetRoutingPolicy();
+            _imageDecodeLimiter = new SemaphoreSlim(
+                policy.MaxImageDecodeConcurrency,
+                policy.MaxImageDecodeConcurrency);
+            _audioDecodeLimiter = new SemaphoreSlim(
+                policy.MaxAudioDecodeConcurrency,
+                policy.MaxAudioDecodeConcurrency);
+
+            _sealed = true;
         }
 
         public static void BootstrapDefaults()
@@ -194,7 +305,91 @@ namespace TurboHTTP.Unity.Decoders
             }
         }
 
+        /// <summary>
+        /// Returns a new copy of the routing policy for the current platform, with the decode
+        /// concurrency overrides of <see cref="Initialize"/> applied.
+        /// </summary>
+        /// <returns>A copy; changing it has no effect on the registry.</returns>
         public static DecoderRoutingPolicy GetRoutingPolicy()
+        {
+            var policy = GetPlatformPolicy();
+            lock (Gate)
+            {
+                if (_maxImageDecodeConcurrency.HasValue)
+                    policy.MaxImageDecodeConcurrency = _maxImageDecodeConcurrency.Value;
+                if (_maxAudioDecodeConcurrency.HasValue)
+                    policy.MaxAudioDecodeConcurrency = _maxAudioDecodeConcurrency.Value;
+            }
+
+            return policy;
+        }
+
+        /// <summary>
+        /// Runs <paramref name="decoder"/> inside the image decode limiter, which admits
+        /// <see cref="DecoderRoutingPolicy.MaxImageDecodeConcurrency"/> decodes at once (#960).
+        /// </summary>
+        internal static async Task<DecodedImage> DecodeImageAsync(
+            IImageDecoder decoder,
+            ReadOnlyMemory<byte> encodedBytes,
+            CancellationToken cancellationToken)
+        {
+            if (decoder == null) throw new ArgumentNullException(nameof(decoder));
+
+            var limiter = GetImageDecodeLimiter();
+            await limiter.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return await decoder.DecodeAsync(encodedBytes, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                limiter.Release();
+            }
+        }
+
+        /// <summary>
+        /// Runs <paramref name="decoder"/> inside the audio decode limiter, which admits
+        /// <see cref="DecoderRoutingPolicy.MaxAudioDecodeConcurrency"/> decodes at once (#960).
+        /// </summary>
+        internal static async Task<DecodedAudio> DecodeAudioAsync(
+            IAudioDecoder decoder,
+            ReadOnlyMemory<byte> encodedBytes,
+            CancellationToken cancellationToken)
+        {
+            if (decoder == null) throw new ArgumentNullException(nameof(decoder));
+
+            var limiter = GetAudioDecodeLimiter();
+            await limiter.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return await decoder.DecodeAsync(encodedBytes, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                limiter.Release();
+            }
+        }
+
+        // Each decode waits on and releases the instance returned here (internal for tests).
+        internal static SemaphoreSlim GetImageDecodeLimiter()
+        {
+            lock (Gate)
+            {
+                Initialize_NoLock(null);
+                return _imageDecodeLimiter;
+            }
+        }
+
+        internal static SemaphoreSlim GetAudioDecodeLimiter()
+        {
+            lock (Gate)
+            {
+                Initialize_NoLock(null);
+                return _audioDecodeLimiter;
+            }
+        }
+
+        private static DecoderRoutingPolicy GetPlatformPolicy()
         {
             RuntimePlatform platform;
             try
@@ -424,7 +619,7 @@ namespace TurboHTTP.Unity.Decoders
 
         private static void ThrowIfSealed()
         {
-            if (_registrationSealed)
+            if (_sealed)
             {
                 throw new InvalidOperationException(
                     "Decoder registration is sealed after bootstrap. " +
@@ -443,7 +638,7 @@ namespace TurboHTTP.Unity.Decoders
             Debug.LogWarning("[TurboHTTP] " + message);
         }
 
-        private static void AddDefaultDecoders_NoLock(DecoderRegistryBuilder builder)
+        private static void AddDefaultDecoders(DecoderRegistryBuilder builder)
         {
             builder.AddImageDecoder(new StbImageSharpDecoder());
 
