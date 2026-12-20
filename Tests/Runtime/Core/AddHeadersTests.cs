@@ -53,7 +53,7 @@ namespace TurboHTTP.Tests.Core
             using var request = NewRequest().WithHeader("X-Trace", "a");
             var extra = new HttpHeaders();
             extra.Set("X-Valid", "ok");
-            extra.Set("X-Bad", "line\r\nInjected: 1");
+            extra.AddUnvalidatedForTesting("X-Bad", "line\r\nInjected: 1"); // past the #522 call-site check
 
             Assert.Throws<ArgumentException>(() => request.AddHeaders(extra));
 
