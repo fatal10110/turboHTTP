@@ -196,6 +196,15 @@ namespace TurboHTTP.Core
         /// <summary>
         /// Adds or replaces a header on this request. Note: Mutates the request in-place.
         /// </summary>
+        /// <remarks>
+        /// A <c>Host</c> header replaces the authority taken from <see cref="Uri"/> on both protocols, for
+        /// example to reach a virtual host on an IP address: HTTP/1.1 sends it as the Host field and HTTP/2 as
+        /// the <c>:authority</c> pseudo-header (RFC 9113 Section 8.3.1), never as a <c>host</c> field. On
+        /// HTTP/2 the value must be <c>uri-host [":" port]</c> (RFC 3986 authority characters, no userinfo),
+        /// otherwise the request fails with <see cref="UHttpErrorType.InvalidRequest"/>. An HTTP/1.1 request
+        /// sent to a forward proxy in absolute form keeps the URI authority. The connection, TLS server name
+        /// and certificate check still follow <see cref="Uri"/>.
+        /// </remarks>
         public UHttpRequest WithHeader(string name, string value)
         {
             ThrowIfDisposed();
