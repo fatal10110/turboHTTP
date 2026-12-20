@@ -18,6 +18,7 @@ namespace TurboHTTP.Cache
     public sealed class CachePolicy
     {
         private long _maxCacheableResponseBodyBytes = 8L * 1024 * 1024;
+        private int _variantIndexCapacity;
         // The storage this policy created as its default, or null for a snapshot (#472). Owned by the first
         // interceptor built from this policy while it is still the policy's Storage (_createdStorageClaimed, Interlocked).
         private readonly MemoryCacheStorage _createdStorage;
@@ -52,6 +53,7 @@ namespace TurboHTTP.Cache
             Storage = source.Storage;
             PartitionKeyProvider = source.PartitionKeyProvider;
             AddXCacheHeader = source.AddXCacheHeader;
+            _variantIndexCapacity = source._variantIndexCapacity;
         }
 
         /// <summary> Gets or sets whether caching is enabled. Default true. </summary>
@@ -66,7 +68,8 @@ namespace TurboHTTP.Cache
         /// without a heuristic lifetime (<see cref="EnableHeuristicFreshness"/>) is not stored. Default true. A response
         /// with <c>no-cache</c>/<c>must-revalidate</c> and a validator is stored regardless and revalidated before every
         /// use. With this false such a response is stored only if it has a validator (<c>ETag</c> or
-        /// <c>Last-Modified</c>), as already stale, and revalidated before every reuse.
+        /// <c>Last-Modified</c>), as already stale, and revalidated before every reuse unless a request's <c>max-stale</c>
+        /// accepts it stale.
         /// </summary>
         public bool DoNotCacheWithoutFreshness { get; set; } = true;
         /// <summary>
@@ -117,8 +120,36 @@ namespace TurboHTTP.Cache
         /// </remarks>
         public ICacheStorage Storage { get; set; }
         /// <summary>
+        /// Gets or sets the number of URIs (cache base keys) whose stored <c>Vary</c> variants a
+        /// <see cref="CacheInterceptor"/> tracks in memory. Default 0: automatic, the entry limit of a
+        /// <see cref="MemoryCacheStorage"/> assigned as <see cref="Storage"/>, else 4096.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// Beyond the bound the least recently used URI leaves the index and its <c>Vary</c> variants (not its unvaried
+        /// response) are removed from <see cref="Storage"/>, so no variant stays in storage that unsafe-method
+        /// invalidation (RFC 9111 section 4.4) could not reach. Set it to the entry limit of a custom
+        /// <see cref="ICacheStorage"/>, or of a storage that decorates a <see cref="MemoryCacheStorage"/>, so the index
+        /// removes nothing that storage would still keep. Each tracked URI costs a small in-memory record.
+        /// </para>
+        /// <para>Read once, when a <see cref="CacheInterceptor"/> is constructed from this policy.</para>
+        /// </remarks>
+        /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
+        public int VariantIndexCapacity
+        {
+            get => _variantIndexCapacity;
+            set
+            {
+                if (value < 0)
+                    throw new ArgumentOutOfRangeException(nameof(value), value, "Must be 0 (automatic) or greater.");
+
+                _variantIndexCapacity = value;
+            }
+        }
+        /// <summary>
         /// Gets or sets whether a response served by the cache gets an <c>X-Cache</c> header field with its provenance:
-        /// <c>HIT</c>, <c>STALE</c> (served while revalidating in the background), <c>REVALIDATED</c> or <c>MISS</c>
+        /// <c>HIT</c>, <c>STALE</c> (a stale response served while revalidating in the background, or accepted by the
+        /// request's <c>max-stale</c>), <c>REVALIDATED</c> or <c>MISS</c>
         /// (the <c>504</c> answer to <c>only-if-cached</c>). Default true. An <c>X-Cache</c> field the stored response
         /// already carries (set by the origin or a CDN) is never replaced. The provenance is also recorded in the request
         /// context under <see cref="CacheInterceptor.ProvenanceStateKey"/>, whatever this property says.
@@ -181,7 +212,12 @@ namespace TurboHTTP.Cache
     /// <c>min-fresh</c> accept a stored response only while its age is at most max-age and it stays fresh for at least
     /// min-fresh, otherwise it is validated (no stale-while-revalidate answer is given for them); <c>only-if-cached</c>
     /// never contacts the network and answers a request without a usable stored response with <c>504 (Gateway
-    /// Timeout)</c>. <c>max-stale</c> is not supported: it never makes the cache serve a stale response.
+    /// Timeout)</c>. <c>max-stale</c> (section 5.2.1.2) serves a stale stored response without validating it, marked
+    /// <c>X-Cache: STALE</c>, while its staleness (the time since it expired) is at most the argument, or at any
+    /// staleness without an argument; an invalid argument accepts none. It never applies to a stored response with
+    /// <c>no-cache</c> or <c>must-revalidate</c> (section 4.2.4), to a request with <c>no-cache</c>, or past the
+    /// request's <c>max-age</c> or with any <c>min-fresh</c>; with <c>only-if-cached</c> such a response answers instead
+    /// of the <c>504</c>. It works whatever <see cref="CachePolicy.EnableRevalidation"/> says.
     /// </para>
     /// <para>
     /// A request whose <c>Host</c> header differs from the authority of its URI bypasses the cache: it is neither
@@ -454,6 +490,10 @@ namespace TurboHTTP.Cache
             // Request-only directives (RFC 9111 sections 5.2.1.3 and 5.2.1.7, #474).
             public readonly TimeSpan? MinFresh;
             public readonly bool OnlyIfCached;
+            // Request max-stale (RFC 9111 section 5.2.1.2, #1490): without an argument (any staleness) or with a valid
+            // delta-seconds limit. Neither is set for an absent or invalid max-stale.
+            public readonly bool MaxStaleUnlimited;
+            public readonly TimeSpan? MaxStale;
 
             public CacheControlDirectives(
                 bool noStore,
@@ -465,7 +505,9 @@ namespace TurboHTTP.Cache
                 bool maxAgeInvalid,
                 TimeSpan? staleWhileRevalidate,
                 TimeSpan? minFresh,
-                bool onlyIfCached)
+                bool onlyIfCached,
+                bool maxStaleUnlimited,
+                TimeSpan? maxStale)
             {
                 NoStore = noStore;
                 NoCache = noCache;
@@ -477,6 +519,8 @@ namespace TurboHTTP.Cache
                 StaleWhileRevalidate = staleWhileRevalidate;
                 MinFresh = minFresh;
                 OnlyIfCached = onlyIfCached;
+                MaxStaleUnlimited = maxStaleUnlimited;
+                MaxStale = maxStale;
             }
         }
 
@@ -518,9 +562,18 @@ namespace TurboHTTP.Cache
             _ownsStorage = policy.TryClaimCreatedStorage(snapshot.Storage) || ownsStorage;
 
             _backgroundWorkToken = _backgroundWorkCancellation.Token;
-            // Every live bucket holds at least one storage entry, so the storage entry limit bounds
-            // the live index; storages with no known limit get a fixed cap.
-            _variantIndexCapacity = _policy.Storage is MemoryCacheStorage memoryStorage
+            // The policy's bound when set (#473). Otherwise every live bucket holds at least one storage entry, so
+            // the entry limit of a MemoryCacheStorage bounds the live index; storages with no known limit get a fixed cap.
+            _variantIndexCapacity = ResolveVariantIndexCapacity(_policy);
+        }
+
+        // CachePolicy.VariantIndexCapacity, 0 meaning automatic (#473).
+        internal static int ResolveVariantIndexCapacity(CachePolicy policy)
+        {
+            if (policy.VariantIndexCapacity > 0)
+                return policy.VariantIndexCapacity;
+
+            return policy.Storage is MemoryCacheStorage memoryStorage
                 ? memoryStorage.MaxEntries
                 : DefaultVariantIndexCapacity;
         }
@@ -629,6 +682,19 @@ namespace TurboHTTP.Cache
 
                             if (revalidationRequest != null)
                                 StartBackgroundRevalidation(revalidationRequest, next, baseKey, lookup);
+                            return;
+                        }
+
+                        // RFC 9111 section 5.2.1.2 (#1490): the request accepts this stale entry, so it is served as it
+                        // is, without a revalidation, whatever EnableRevalidation says; with only-if-cached it answers
+                        // instead of the 504. A request no-cache never gets here (forceRevalidation).
+                        if (!isFresh && AcceptsStaleEntry(lookup.Entry, requestCacheControl, nowUtc))
+                        {
+                            context.RecordEvent("CacheHit", new Dictionary<string, object>
+                            {
+                                { "key", BuildEventKey(baseKey) }
+                            });
+                            await ServeCachedEntryAsync(handler, lookup.Entry, request, context, "STALE").ConfigureAwait(false);
                             return;
                         }
 
@@ -1395,6 +1461,30 @@ namespace TurboHTTP.Cache
             }
 
             return true;
+        }
+
+        // RFC 9111 section 5.2.1.2 (#1490): a request max-stale accepts a stale entry whose staleness (the time since it
+        // expired) is at most its argument, or any staleness without one. Section 4.2.4 forbids it for an entry that
+        // must not be served stale: no-cache (AlwaysValidate) or must-revalidate (NoStaleReuse); an entry without an
+        // expiry never goes stale. The request's max-age still bounds the entry's age (section 5.2.1.1), and min-fresh
+        // asks for remaining freshness a stale entry does not have (section 5.2.1.3), so SatisfiesRequestFreshness
+        // refuses it for any min-fresh.
+        private static bool AcceptsStaleEntry(
+            CacheEntry entry,
+            in CacheControlDirectives requestCacheControl,
+            DateTime nowUtc)
+        {
+            if (!requestCacheControl.MaxStaleUnlimited && !requestCacheControl.MaxStale.HasValue)
+                return false;
+            if (entry.AlwaysValidate || entry.NoStaleReuse || !entry.ExpiresAtUtc.HasValue)
+                return false;
+            if (!entry.IsExpired(nowUtc) || !SatisfiesRequestFreshness(entry, requestCacheControl, nowUtc))
+                return false;
+            if (requestCacheControl.MaxStaleUnlimited)
+                return true;
+
+            var staleness = nowUtc - entry.ExpiresAtUtc.Value;
+            return staleness <= CacheDeltaSeconds.ClampLifetime(requestCacheControl.MaxStale.Value);
         }
 
         // RFC 9110 section 7.1: Host carries the authority of the target URI. One the caller set to anything other than

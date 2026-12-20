@@ -50,6 +50,7 @@ public sealed class TurboHTTP.Cache.CachePolicy
   public bool EnableHeuristicFreshness { get; set; }
   public bool EnableRevalidation { get; set; }
   public bool InvalidateOnUnsafeMethods { get; set; }
+  public int VariantIndexCapacity { get; set; }
   public long MaxCacheableResponseBodyBytes { get; set; }
 public interface TurboHTTP.Cache.ICacheStorage
   public System.Threading.Tasks.Task ClearAsync(System.Threading.CancellationToken cancellationToken = default)
