@@ -196,7 +196,7 @@ namespace TurboHTTP.Tests.Transport.Tls
             });
 
             using var pool = new TcpConnectionPool(tlsBackend: TlsBackend.SslStream);
-            var connector = new ProxyConnector(pool, TlsBackend.SslStream, http2ThroughConnectTunnels: false);
+            var connector = new ProxyConnector(pool, http2ThroughConnectTunnels: false);
             var proxy = new ProxySettings { Address = new Uri("http://127.0.0.1:" + server.Port) };
 
             var stopwatch = Stopwatch.StartNew();

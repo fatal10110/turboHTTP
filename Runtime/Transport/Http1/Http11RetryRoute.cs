@@ -3,6 +3,7 @@ using System.Threading.Tasks;
 using TurboHTTP.Core;
 using TurboHTTP.Transport.Proxy;
 using TurboHTTP.Transport.Tcp;
+using TurboHTTP.Transport.Tls;
 
 namespace TurboHTTP.Transport.Http1
 {
@@ -124,7 +125,7 @@ namespace TurboHTTP.Transport.Http1
         public bool NegotiatedHttp2(ConnectionLease lease, ProxyConnector proxyConnector)
         {
             if (!ViaProxyConnection)
-                return lease.Connection.NegotiatedAlpnProtocol == "h2";
+                return lease.Connection.NegotiatedAlpnProtocol == AlpnProtocols.H2;
 
             return EstablishTunnel && proxyConnector.IsHttp2Tunnel(lease);
         }

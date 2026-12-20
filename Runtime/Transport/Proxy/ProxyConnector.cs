@@ -38,8 +38,8 @@ namespace TurboHTTP.Transport.Proxy
         /// </summary>
         internal const int MaxForwardBasicAuthRecords = 32;
 
+        // Also the TLS backend's owner: tunnel handshakes resolve their provider through it (#918).
         private readonly TcpConnectionPool _pool;
-        private readonly TlsBackend _tlsBackend;
         private readonly bool _http2ThroughConnectTunnels;
 
         // #829: forward-proxy protection spaces (proxy endpoint x credential, BuildForwardProxyAuthKey)
@@ -48,10 +48,14 @@ namespace TurboHTTP.Transport.Proxy
         private readonly object _forwardBasicAuthLock = new object();
         private readonly HashSet<string> _forwardBasicAuth = new HashSet<string>(StringComparer.Ordinal);
 
-        internal ProxyConnector(TcpConnectionPool pool, TlsBackend tlsBackend, bool http2ThroughConnectTunnels)
+        /// <summary>
+        /// A connector over <paramref name="pool"/>, whose backend (and test resolver) also selects the
+        /// TLS provider inside every CONNECT tunnel, so a tunnel never uses another backend than a direct
+        /// connection of the same transport (#918).
+        /// </summary>
+        internal ProxyConnector(TcpConnectionPool pool, bool http2ThroughConnectTunnels)
         {
             _pool = pool ?? throw new ArgumentNullException(nameof(pool));
-            _tlsBackend = tlsBackend;
             _http2ThroughConnectTunnels = http2ThroughConnectTunnels;
         }
 
@@ -71,7 +75,7 @@ namespace TurboHTTP.Transport.Proxy
         /// with an HTTP/2 connection: the lease stays on HTTP/1.1 (#103).
         /// </summary>
         internal bool IsHttp2Tunnel(ConnectionLease lease) =>
-            _http2ThroughConnectTunnels && lease.Connection.NegotiatedAlpnProtocol == "h2";
+            _http2ThroughConnectTunnels && lease.Connection.NegotiatedAlpnProtocol == AlpnProtocols.H2;
 
         /// <summary>
         /// The pool key of a CONNECT tunnel: the proxy connection and the tunneled origin, so a tunnel
@@ -307,7 +311,8 @@ namespace TurboHTTP.Transport.Proxy
         {
             // The tunnel's TLS provider before any proxy connection (#827, #934): a backend the build
             // lacks or this platform cannot use fails as a TlsHandshakeException with no socket opened.
-            var tunnelTlsProvider = establishTunnel ? TlsProviderSelector.ResolveProvider(_tlsBackend) : null;
+            // Resolved by the pool, the backend's single owner (#918).
+            var tunnelTlsProvider = establishTunnel ? _pool.ResolveTlsProvider() : null;
 
             // A forwarded request counts against its origin's permit, not the pool key shared by all
             // origins (#1504); a tunnel's pool key already is origin x proxy.
@@ -502,7 +507,7 @@ namespace TurboHTTP.Transport.Proxy
             // Content-Length / Transfer-Encoding in a 2xx reply are ignored (#44).
             if (response.IsTunnelEstablished)
             {
-                tlsProvider ??= TlsProviderSelector.ResolveProvider(_tlsBackend);
+                tlsProvider ??= _pool.ResolveTlsProvider();
                 // HTTP/2 is offered inside the tunnel only when enabled (#103); RFC 9113 section 3.2
                 // selects h2 over TLS only through ALPN.
                 var tlsResult = await tlsProvider.WrapAsync(
@@ -511,7 +516,7 @@ namespace TurboHTTP.Transport.Proxy
                     ConnectTunnelAlpnProtocols,
                     ct).ConfigureAwait(false);
 
-                MarkSslStreamViableIfAuto(_tlsBackend, tlsProvider);
+                // The SslStream provider records its own viability diagnostics (#935).
                 return tlsResult;
             }
 
@@ -676,13 +681,6 @@ namespace TurboHTTP.Transport.Proxy
             }
 
             return SensitiveHeaders.MatchesPattern(name);
-        }
-
-        internal static void MarkSslStreamViableIfAuto(TlsBackend tlsBackend, ITlsProvider tlsProvider)
-        {
-            // Identity by property, never by ProviderName (#933).
-            if (tlsBackend == TlsBackend.Auto && TlsProviderSelector.IsSslStreamProvider(tlsProvider))
-                TlsProviderSelector.MarkSslStreamViable();
         }
 
         /// <summary>True for a 407 that offers the Basic scheme (RFC 9110 section 11.7.1, RFC 7617).</summary>

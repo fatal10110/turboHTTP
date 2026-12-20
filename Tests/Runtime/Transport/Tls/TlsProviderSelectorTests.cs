@@ -121,6 +121,7 @@ namespace TurboHTTP.Tests.Transport.Tls
 
         // --- SslStream viability probe state tests ---
 
+        [SetUp]
         [TearDown]
         public void ResetProbeState()
         {
@@ -157,12 +158,12 @@ namespace TurboHTTP.Tests.Transport.Tls
         }
 
         [Test]
-        public void MarkSslStreamViable_DoesNotOverrideBroken()
+        public void MarkSslStreamViable_ClearsBroken()
         {
             TlsProviderSelector.MarkSslStreamBroken();
             TlsProviderSelector.MarkSslStreamViable();
-            Assert.IsTrue(TlsProviderSelector.IsSslStreamKnownBroken(),
-                "Viable should not overwrite broken (CompareExchange only transitions from unknown)");
+            Assert.IsFalse(TlsProviderSelector.IsSslStreamKnownBroken(),
+                "A later successful handshake clears a recorded platform failure: Broken is not sticky (#935)");
         }
 
         [Test]
