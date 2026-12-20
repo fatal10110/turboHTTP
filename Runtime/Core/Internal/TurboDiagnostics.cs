@@ -14,7 +14,7 @@ namespace TurboHTTP.Core.Internal
     /// Policy: nothing is written on success paths, so a correctly configured client is silent.
     /// The default sink writes a warning to the Unity console (<c>UnityEngine.Debug.LogWarning</c>)
     /// in the Editor and in players, and to <see cref="System.Diagnostics.Trace"/> outside Unity.
-    /// The sink is replaceable (Observability exposes it publicly); <c>null</c> silences it.
+    /// The sink is replaceable (Core exposes it publicly as <see cref="UHttpDiagnostics"/>); <c>null</c> silences it.
     /// Messages must never carry secrets: callers log exception types, not exception text, URLs or
     /// header values (see <see cref="Describe"/>). A throwing sink is ignored.
     /// The sink and the once-flags are static: they are reset when Unity enters Play Mode, so
