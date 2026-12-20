@@ -41,7 +41,10 @@ Checks (all on git-tracked files):
             be listed in GatedPluginPaths of Editor/TurboHttpBackgroundPluginGate.cs, which applies exactly
             its Define, and every listed path must be such a plugin (#877)
 
-Usage: Tools~/ci/check_repo.py [meta|asmdef|json|unitynunit|ignores|reflect|il2cppfilter|swallowedassert|delayassert|coreapi|native|docs ...]   (default: all)
+  namespace  every namespace in Runtime/ and Editor/ C# is its owning assembly's name or a child of it
+            (architecture.md "Namespaces are TurboHTTP.<Module>"), except the reasoned NAMESPACE_EXCEPTIONS (#809)
+
+Usage: Tools~/ci/check_repo.py [meta|asmdef|json|unitynunit|ignores|reflect|il2cppfilter|swallowedassert|delayassert|coreapi|native|docs|namespace ...]   (default: all)
 """
 import json
 import os
@@ -127,7 +130,26 @@ ASMDEF_EXPECTED = {
 # A define constraint a package's versionDefines must supply, or the assembly never compiles.
 VERSION_DEFINES = {"TURBOHTTP_UNITASK": ("com.cysharp.unitask", "2.0.0")}
 UNSAFE_ALLOWED = {"TurboHTTP.Transport"}
-ENGINE_FREE = {"TurboHTTP.Transport", "TurboHTTP.SecureProtocol", "TurboHTTP.JSON", "TurboHTTP.WebSocket", "TurboHTTP.WebSocket.Transport"}
+# Assemblies that compile without UnityEngine/UnityEditor (the non-Unity harnesses under Tools~ load them on plain .NET).
+# Core, Observability, Unity and the Unity/UniTask adapters use the engine and are not listed (#866).
+ENGINE_FREE = {"TurboHTTP.Transport", "TurboHTTP.SecureProtocol", "TurboHTTP.JSON", "TurboHTTP.WebSocket", "TurboHTTP.WebSocket.Transport",
+               "TurboHTTP.Auth", "TurboHTTP.Cache", "TurboHTTP.Files", "TurboHTTP.Middleware", "TurboHTTP.RateLimit",
+               "TurboHTTP.Retry", "TurboHTTP.Testing"}
+# Shipped code (Runtime/, Editor/) whose namespace is neither its owning assembly's name nor a child of it (#809).
+# Keyed by (file, namespace); each entry needs a reason, and an entry the file no longer declares is reported.
+NAMESPACE_EXCEPTIONS = {
+    ("Runtime/Core/HappyEyeballsOptions.cs", "TurboHTTP.Transport.Connection"):
+        "public Core type; moving it to TurboHTTP.Core is source-breaking and waits for the v1.2 API-break window (#1607)",
+    ("Runtime/Bootstrap/JsonUtilitySerializer.cs", "TurboHTTP.JSON"):
+        "public JSON serializer over UnityEngine.JsonUtility; it lives in TurboHTTP.Complete because TurboHTTP.JSON "
+        "is engine-free, and keeps the JSON namespace (architecture.md, #271)",
+    ("Runtime/Bootstrap/TurboHttpBootstrap.cs", "TurboHTTP"):
+        "startup defaults of the TurboHTTP.Complete aggregate, which is not a module and has no namespace of its own (#216)",
+    ("Runtime/UniTask.WebSocket/WebSocketUniTaskExtensions.cs", "TurboHTTP.UniTask"):
+        "split out of TurboHTTP.UniTask (#116) and keeps its root namespace, so one using covers both adapters (architecture.md)",
+    ("Runtime/Transport/Internal/ModuleInitializerAttribute.cs", "System.Runtime.CompilerServices"):
+        "polyfill: the C# compiler recognizes [ModuleInitializer] only in this namespace",
+}
 
 
 def tracked():
@@ -971,14 +993,73 @@ def check_docs(files):
     return errors
 
 
+_TYPE_DECLARATION = re.compile(
+    r"^\s*(?:\[[^\]]*\]\s*)*(?:(?:public|internal|private|protected|static|sealed|abstract|partial|unsafe|readonly|ref|new)\s+)*"
+    r"(?:class|struct|interface|enum|delegate|record)\b")
+
+
+def owning_assembly(path, asmdef_dirs):
+    """Name of the asmdef in the nearest ancestor folder of `path` (how Unity assigns a script), or None."""
+    d = os.path.dirname(path)
+    while True:
+        if d in asmdef_dirs:
+            return asmdef_dirs[d]
+        if not d:
+            return None
+        d = os.path.dirname(d)
+
+
+def check_namespaces(files):
+    """Every namespace declared in Runtime/ and Editor/ C# is its owning assembly's name or a child of it
+    ("Namespaces are TurboHTTP.<Module>", architecture.md), except the reasoned NAMESPACE_EXCEPTIONS (#809).
+    Tests/ follow their own TurboHTTP.Tests.<Area> convention and are not checked; vendored Lib/ is skipped."""
+    errors = []
+    asmdef_dirs = {}
+    for f in files:
+        if f.endswith(".asmdef"):
+            asmdef_dirs[os.path.dirname(f)] = json.load(open(os.path.join(ROOT, f), encoding="utf-8-sig"))["name"]
+    seen = set()
+    for f in files:
+        if not (f.startswith(("Runtime/", "Editor/")) and f.endswith(".cs")) or f.startswith("Runtime/Transport/BouncyCastle/Lib/"):
+            continue
+        assembly = owning_assembly(f, asmdef_dirs)
+        if assembly is None:
+            errors.append(f"namespace: {f} is in no assembly (no .asmdef in its folder or above)")
+            continue
+        with open(os.path.join(ROOT, f), encoding="utf-8-sig") as fh:
+            in_namespace = False
+            for n, line in enumerate(fh, 1):
+                m = _NAMESPACE.match(line)
+                if not m:
+                    # C# 9 has no file-scoped namespaces: a type before the first namespace block is global.
+                    if not in_namespace and _TYPE_DECLARATION.match(line):
+                        errors.append(f"namespace: {f}:{n}: type declared outside any namespace (it belongs in "
+                                      f"{assembly} or a child of it, Development~/docs/agents/architecture.md)")
+                        in_namespace = True  # one report per file
+                    continue
+                in_namespace = True
+                ns = m.group(1)
+                if ns == assembly or ns.startswith(assembly + "."):
+                    continue
+                if (f, ns) in NAMESPACE_EXCEPTIONS:
+                    seen.add((f, ns))
+                    continue
+                errors.append(f"namespace: {f}:{n}: namespace {ns} is not {assembly} or a child of it "
+                              "(namespaces follow the owning assembly, Development~/docs/agents/architecture.md)")
+    for f, ns in sorted(set(NAMESPACE_EXCEPTIONS) - seen):
+        errors.append(f"namespace: NAMESPACE_EXCEPTIONS lists {f} ({ns}), which no longer declares it; remove the entry")
+    return errors
+
+
 def main():
     wanted = sys.argv[1:] or ["meta", "asmdef", "json", "unitynunit", "ignores", "reflect", "il2cppfilter",
-                              "swallowedassert", "delayassert", "coreapi", "native", "docs"]
+                              "swallowedassert", "delayassert", "coreapi", "native", "docs", "namespace"]
     files = tracked()
     checks = {"meta": check_meta, "asmdef": check_asmdef, "json": check_json, "unitynunit": check_unity_nunit,
               "ignores": check_ignores,
               "reflect": check_reflect, "il2cppfilter": check_il2cpp_filters,
-              "swallowedassert": check_swallowed_assertions, "delayassert": check_delay_then_assert, "coreapi": check_core_api, "native": check_native, "docs": check_docs}
+              "swallowedassert": check_swallowed_assertions, "delayassert": check_delay_then_assert, "coreapi": check_core_api, "native": check_native, "docs": check_docs,
+              "namespace": check_namespaces}
     errors = []
     for w in wanted:
         errors += checks[w](files)
