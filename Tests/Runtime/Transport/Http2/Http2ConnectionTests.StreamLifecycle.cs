@@ -366,39 +366,58 @@ namespace TurboHTTP.Tests.Transport.Http2
             AssertAsync.Run(async () =>
             {
                 using var cts = new CancellationTokenSource(10000);
-                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token);
+                GatedWriteStream gate = null;
+                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(
+                    cts.Token, wrapClientStream: s => gate = new GatedWriteStream(s));
                 var serverCodec = new Http2FrameCodec(serverStream);
 
-                // A zero stream window blocks the upload, so the stream stays active (half-closed remote)
-                // after the response's END_STREAM.
-                await WriteSettingsAndReadAckAsync(
-                    serverCodec, BuildSettingsPayload(Http2SettingId.InitialWindowSize, 0), cts.Token);
+                // #1530: the upload is held inside its first DATA payload write, so the stream stays active
+                // (half-closed remote) after the response's END_STREAM. A sender blocked on flow control
+                // instead is woken by that END_STREAM and abandons the upload with RST_STREAM(NO_ERROR)
+                // (RFC 9113 Section 8.1, #710), racing the late frame below. A writer that is mid-write is
+                // not woken, and the stream error's RST_STREAM waits for the write lock behind it.
+                var dataHeld = gate.BlockWrite(count => count == Http2FrameCodec.WriteProgressSliceBytes);
+                var removed = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+                conn.TestHookAfterActiveStreamRemoved = id => removed.TrySetResult(id);
 
-                var request = new UHttpRequest(HttpMethod.POST, new Uri("https://test.example.com/half-closed"))
-                    .WithBody(new byte[4096]);
-                var responseTask = conn.SendRequestAsync(request, new RequestContext(request), cts.Token).AsTask();
-                var headers = await ReadFrameMatchingAsync(serverCodec, f => f.Type == Http2FrameType.Headers, cts.Token);
+                try
+                {
+                    var request = new UHttpRequest(HttpMethod.POST, new Uri("https://test.example.com/half-closed"))
+                        .WithBody(new byte[LifecycleUploadBytes]);
+                    var responseTask = conn.SendRequestAsync(request, new RequestContext(request), cts.Token).AsTask();
+                    var headers = await ReadFrameMatchingAsync(serverCodec, f => f.Type == Http2FrameType.Headers, cts.Token);
+                    await WithWatchdog(dataHeld, cts.Token);
 
-                await serverCodec.WriteFrameAsync(BuildResponseHeadersFrame(headers.StreamId, 200), cts.Token);
-                await serverCodec.WriteFrameAsync(BuildDataFrame(headers.StreamId, "ok", endStream: true), cts.Token);
-                Assert.AreEqual(1, GetActiveStreams(conn).Count, "the upload keeps the stream open");
+                    await serverCodec.WriteFrameAsync(BuildResponseHeadersFrame(headers.StreamId, 200), cts.Token);
+                    await serverCodec.WriteFrameAsync(BuildDataFrame(headers.StreamId, "ok", endStream: true), cts.Token);
+                    await serverCodec.WriteFrameAsync(
+                        lateHeaders
+                            ? BuildTrailingHeadersFrame(headers.StreamId, new Dictionary<string, string> { { "x-late", "1" } })
+                            : BuildDataFrame(headers.StreamId, "late", endStream: false),
+                        cts.Token);
 
-                await serverCodec.WriteFrameAsync(
-                    lateHeaders
-                        ? BuildTrailingHeadersFrame(headers.StreamId, new Dictionary<string, string> { { "x-late", "1" } })
-                        : BuildDataFrame(headers.StreamId, "late", endStream: false),
-                    cts.Token);
+                    // Only the late frame's stream error removes the stream while the upload is held: the
+                    // response's END_STREAM leaves it active because the request side is still open.
+                    Assert.AreEqual(headers.StreamId, await WithWatchdogResult(removed.Task, cts.Token));
+                    gate.Release();
 
-                await AssertResetAsync(serverCodec, headers.StreamId, Http2ErrorCode.StreamClosed, cts.Token);
+                    await AssertResetAsync(serverCodec, headers.StreamId, Http2ErrorCode.StreamClosed, cts.Token);
 
-                // The response was complete before the stream error and stands; the blocked upload stops
-                // without a second RST_STREAM or more DATA.
-                var response = await WithWatchdogResult(responseTask, cts.Token);
-                Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
-                Assert.AreEqual("ok", response.GetBodyAsString());
-                await AssertNoFrameWithinAsync(serverCodec, TimeSpan.FromMilliseconds(100));
-                Assert.AreEqual(0, GetActiveStreams(conn).Count);
-                Assert.IsTrue(conn.IsAlive);
+                    // The response was complete before the stream error and stands; the upload stops after
+                    // the held write without a second RST_STREAM or more DATA.
+                    var response = await WithWatchdogResult(responseTask, cts.Token);
+                    Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+                    Assert.AreEqual("ok", response.GetBodyAsString());
+                    await AssertNoFrameWithinAsync(serverCodec, TimeSpan.FromMilliseconds(100));
+                    Assert.AreEqual(0, GetActiveStreams(conn).Count);
+                    Assert.IsTrue(conn.IsAlive);
+                }
+                finally
+                {
+                    conn.TestHookAfterActiveStreamRemoved = null;
+                    gate.Release();
+                }
+
                 conn.Dispose();
             });
         }
