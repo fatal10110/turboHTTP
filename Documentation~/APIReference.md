@@ -39,7 +39,7 @@ Snippets assume the usual Unity script header (`using System; using System.Threa
 
 Main HTTP client class. Thread-safe and reusable. **Create one instance per application or module** and dispose it when you are done.
 
-`UHttpClient` is sealed and implements `IDisposable` and `IAsyncDisposable`. Prefer `await client.DisposeAsync()`: it waits for every plugin's `ShutdownAsync` (each bounded by `PluginShutdownTimeout`) before it disposes owned interceptors and the owned transport. `Dispose()` never blocks: it starts plugin shutdown without waiting and disposes the owned components at once.
+`UHttpClient` is sealed and implements `IDisposable` and `IAsyncDisposable`. Prefer `await client.DisposeAsync()`: it waits for every plugin's `ShutdownAsync` (each bounded by `PluginShutdownTimeout`) before it disposes owned interceptors and the owned transport. `Dispose()` never blocks: it starts plugin shutdown without waiting and disposes the owned components at once. `DisposeAsync()` awaits each owned interceptor and an owned transport that implements `IAsyncDisposable` through its `DisposeAsync()`, one after the other, before it disposes the next; `Dispose()` calls `IDisposable.Dispose` only and skips a component that implements only `IAsyncDisposable`.
 
 **What the client owns.** A client created with default options (no `Transport`, and no `TlsBackend`, `ConnectionPool`, `Http2` or `Streaming` override) uses the shared `HttpTransportFactory.Default` transport and does **not** own it: disposing the client closes no connection and cancels no in-flight request, and idle pooled sockets stay open until the pool idle timeout (`ConnectionPoolOptions.ConnectionIdleTimeout`: 2 minutes in the Editor and on desktop, 45 seconds on iOS/Android). A client with a non-default `TlsBackend`, `ConnectionPool`, `Http2` or `Streaming` option owns the transport it created and disposes it. A `Transport` you set yourself is disposed only when `DisposeTransport` is `true`. To stop in-flight requests, cancel the `CancellationToken` you passed to them.
 
@@ -127,7 +127,9 @@ A buffered response. It is `IDisposable`: dispose it when you are done with the 
 | `AsJson<T>()` | Deserialize the body as JSON (`TurboHTTP.JSON`) |
 | `AsTexture2D()` | Decode the body as a texture (`TurboHTTP.Unity`) |
 
-**Reading header fields.** `HttpHeaders` offers two readers. `Get(name)` and the indexer return the value of the **first** field line, so use them for singleton fields such as `Content-Type`, `Content-Length`, `Location` or `ETag`: a later field line with the same name is ignored. `GetCombined(name)` is for list-based fields such as `Cache-Control`, `Vary`, `Content-Encoding` or `Accept`: it joins every field line, in the order received, with `", "` (RFC 9110 section 5.3) and returns `null` when the field is absent. It throws `ArgumentException` for `Set-Cookie`, whose field lines cannot be combined because a cookie value or an `Expires` attribute may contain a comma: read it with `GetValues("Set-Cookie")`.
+**Reading header fields.** `HttpHeaders` offers two readers. `Get(name)` and the indexer return the value of the **first** field line, so use them for singleton fields such as `Content-Type`, `Content-Length`, `Location` or `ETag`: a later field line with the same name is ignored. `GetCombined(name)` is for list-based fields such as `Cache-Control`, `Vary`, `Content-Encoding` or `Accept`: it joins every field line, in the order received, with `", "` (RFC 9110 section 5.3) and returns `null` when the field is absent. It throws `ArgumentException` for `Set-Cookie`, whose field lines cannot be combined because a cookie value or an `Expires` attribute may contain a comma: read it with `GetValues("Set-Cookie")`. `GetValues` and `Names` return read-only snapshots: a later change to the collection does not affect a list you already hold, and the list cannot be cast back to a mutable one.
+
+**Validation by collection.** Every `HttpHeaders` validates what it is given. A plain `new HttpHeaders()` (also `UHttpClientOptions.DefaultHeaders`, `WebSocketConnectionOptions.CustomHeaders` and the result of `Clone()`) throws `ArgumentException` from `Set`, `Add` and the indexer for a name that is not an RFC 9110 token and for a value with CR, LF or NUL. The headers a request owns keep the stricter full field-value rule (see [Core](Modules/Core.md#request-headers)), and `Clone()` keeps the rule of its source. Response headers and trailers keep what the peer sent, whitespace and obs-text included.
 
 ### UHttpStreamingResponse
 
@@ -149,7 +151,7 @@ Configuration options for `UHttpClient`.
 | Property | Type | Description |
 | :--- | :--- | :--- |
 | `BaseUrl` | `string` | Prefix that relative request URLs are appended to (leading slashes stripped): `https://host/api/v1` + `/users` gives `https://host/api/v1/users`. Must be an absolute `http://` or `https://` URI with a host; the `UHttpClient` constructor throws `ArgumentException` otherwise |
-| `DefaultTimeout` | `TimeSpan` | Default timeout (default: 30s), with the same range as `WithTimeout` (positive up to `Int32.MaxValue` ms, or `Timeout.InfiniteTimeSpan`; otherwise `ArgumentOutOfRangeException`). For streaming responses it ends when the response headers arrive; body reads are bounded only by `Streaming.StreamingResponseIdleTimeoutMs` (off by default) or your token |
+| `DefaultTimeout` | `TimeSpan` | Default timeout (default: 30 s in the Editor and on desktop, 45 s on iOS and Android players), with the same range as `WithTimeout` (positive up to `Int32.MaxValue` ms, or `Timeout.InfiniteTimeSpan`; otherwise `ArgumentOutOfRangeException`). For streaming responses it ends when the response headers arrive; body reads are bounded only by `Streaming.StreamingResponseIdleTimeoutMs` (off by default) or your token |
 | `DefaultHeaders` | `HttpHeaders` | Headers applied to every request. Validated like `WithHeader`: an invalid name or value makes `CreateRequest` throw `ArgumentException` |
 | `Transport` | `IHttpTransport` | Transport to use instead of the shared default: a `RawSocketTransport` or a `TurboHTTP.Testing` transport (`MockTransport`, `MockHttpServer.CreateTransport()`, `RecordReplayTransport`). Third-party `IHttpTransport` implementations are not supported in 1.0 ([Supported transports](Modules/Transport.md#supported-transports)) |
 | `DisposeTransport` | `bool` | Dispose the `Transport` you set together with the client, also when the `UHttpClient` constructor throws (see below) |
@@ -232,6 +234,15 @@ Every JSON helper (`AsJson<T>`, `TryAsJson`, `WithJsonBody`, `GetJsonAsync`/`Pos
   with `new LiteJsonSerializer(maxInputBytes, maxNodes)` registered through `JsonSerializer.SetDefault`;
   `new JsonReader(json, maxNodes)` covers direct reader use. `JsonUtilitySerializer` throws
   `JsonSerializationException` for a type it does not support, with a `NotSupportedException` as inner exception.
+  Untyped results read a number with a fraction or an exponent as `double`. With
+  `new LiteJsonSerializer(maxInputBytes, maxNodes, readFractionsAsDecimal: true)` (`ReadFractionsAsDecimal`
+  is then `true`) such a number arrives as `decimal` in `object`, `Dictionary<string, object>` and
+  `List<object>` results, exact up to 28-29 significant digits; a number `decimal` cannot hold still reads
+  as `double`. A `decimal` or `decimal?` target always reads its number exactly, whatever this setting.
+  `JsonUtilitySerializer` ignores a leading byte order mark, rejects JSON nested deeper than 64 levels with
+  `JsonSerializationException`, and throws `JsonSerializationException` on serialize when a `float` or
+  `double` field is NaN or infinite (JSON has no such numbers). Avoid `[SerializeReference]` fields in DTOs
+  you read from untrusted servers: the JSON chooses the concrete type that field is created with.
 - **Without TurboHTTP.Complete** (or after `JsonSerializer.ResetToDefault()`) the default is
   `LiteJsonSerializer`, which has no engine dependency and reads only `object`, `Dictionary<string, object>`,
   `List<object>` and primitives; call `JsonModuleRegistration.EnsureRegistered()` and set a serializer for
@@ -291,6 +302,8 @@ options.Interceptors.Add(new CacheInterceptor(new CachePolicy { EnableRevalidati
 options.Interceptors.Add(new RetryInterceptor(new RetryPolicy { MaxRetries = 3 }));
 options.Interceptors.Add(new ConcurrencyInterceptor(maxConnectionsPerHost: 6));
 ```
+
+`CacheInterceptor` copies the `CachePolicy` at construction, so changing the policy object afterwards has no effect. Storage the policy creates by default is owned by the first interceptor built from it and is disposed with that interceptor; storage you set through `CachePolicy.Storage` stays yours. `CachePolicy.AddXCacheHeader` (default `true`) adds `X-Cache` (`HIT`, `STALE`, `REVALIDATED` or `MISS` for the `504` answer to `only-if-cached`) to a response the cache serves, and never replaces an `X-Cache` the stored response already carries. The same provenance string is in the request context under `CacheInterceptor.ProvenanceStateKey` whatever `AddXCacheHeader` says, and is absent for a response that came from the network.
 
 `AuthInterceptor` sends the token only over `https` or to a loopback host (`localhost`, `127.0.0.0/8`, `::1`) by default. `AuthInterceptorOptions.AllowCleartext` (`bool`, default `false`) also allows it over plain `http` to other hosts: enable it only for trusted networks such as a LAN development server. Other `AuthInterceptorOptions`: `AllowedOrigins`, `Scheme`, `OverrideExistingAuthorization`, `RetryOnUnauthorized` (see [Auth](Modules/Auth.md)).
 
@@ -414,7 +427,9 @@ Registration and lifecycle:
 *   `RegisterPluginAsync` may also be called from a plugin's `InitializeAsync`. A registration cancelled through its token throws `OperationCanceledException`.
 *   Concurrent registrations initialize in parallel, and their interceptors are added in the order the registrations complete, not the order they started.
 *   `UnregisterPluginAsync` for a plugin whose registration is still initializing throws `PluginException`: await the registration first.
+*   `UnregisterPluginAsync` removes the plugin from the pipeline under the plugin lifecycle gate and releases the gate before `ShutdownAsync` runs, so a plugin may register or unregister other plugins from its own `ShutdownAsync`. The name stays reserved until the shutdown ends: `RegisterPluginAsync` or `UnregisterPluginAsync` of the same name meanwhile throws `PluginException` at once (a plugin that unregisters itself from `ShutdownAsync` fails fast instead of deadlocking). Cancelling the token you passed throws `OperationCanceledException` (the plugin is removed either way); only `PluginShutdownTimeout` reports a shutdown timeout as a `PluginException`.
 *   `PluginContext.RegisterInterceptor` works only while `InitializeAsync` runs and throws `InvalidOperationException` afterwards.
+*   `PluginContext.RegisterInterceptor(interceptor, InterceptorPlacement)` chooses where the interceptor sits; `RegisterInterceptor(interceptor)` is `InterceptorPlacement.Innermost`. From outermost to innermost the chain is: every registered plugin's `Outermost` contributions, then `UHttpClientOptions.Interceptors`, then every plugin's `Innermost` contributions. Within each plugin band the plugin registered first sits outside the ones registered later (a plugin added by a concurrent registration counts from when its initialization completed), and one plugin's contributions keep the order of its calls. Use `Outermost` for an interceptor that must sit outside a configured one, for example an auth interceptor outside a configured cache. The client validates the order of the whole chain after placement, when the plugin's initialization completes; an unsafe order fails the registration with `PluginException` and shuts the plugin down. A value that is not an `InterceptorPlacement` member throws `ArgumentOutOfRangeException`.
 
 The client checks what an interceptor forwards against what it received. The `TurboHTTP.Observability`
 interceptors (`LoggingInterceptor`, `MetricsInterceptor`, `MonitorInterceptor`) only observe, so `ObserveRequests` is

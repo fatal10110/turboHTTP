@@ -85,7 +85,7 @@ Read a header with `Get(name)` (the first field line, for singleton fields) or `
 
 `UHttpClientOptions.Proxy` and the environment variables choose the proxy for the client ([Transport](Transport.md#proxies)). `request.WithProxy(...)` overrides it for one request. `RequestMetadataKeys.ProxySettings` in the request metadata is only that request-level override: it holds an opaque, read-only value, and the client's own resolved proxy is not stored there, so an interceptor cannot read proxy credentials from metadata and a missing key means the client's proxy policy applies.
 
-Connection limits apply per origin through a proxy: `ConnectionPool.MaxConnectionsPerHost` counts the connections of each CONNECT tunnel key, one proxy endpoint carries at most 32 tunnel connections (or `MaxConnectionsPerHost` when larger), and forwarded `http://` requests share the proxy's per-host limit ([Transport](Transport.md#proxies)).
+Connection limits apply per origin through a proxy: `ConnectionPool.MaxConnectionsPerHost` counts the connections of each CONNECT tunnel key, one proxy endpoint carries at most 32 tunnel connections (or `MaxConnectionsPerHost` when larger), and forwarded `http://` requests count `MaxConnectionsPerHost` per origin through the proxy and toward that proxy endpoint cap, which they share with CONNECT tunnels ([Transport](Transport.md#proxies)).
 
 ### Request bodies
 
@@ -117,7 +117,7 @@ if (response.IsSuccessStatusCode)
 }
 ```
 
-**Streaming:** `SendStreamingAsync()` returns a `UHttpStreamingResponse` as soon as the status and headers have arrived. Read `Body` (a `Stream`) at your own pace with `ReadAsync` or `CopyToAsync` (a synchronous `Read` blocks the thread and cannot be cancelled), so a large download never sits in memory. The response owns the connection until you dispose it; always dispose it, also when you stop reading early (disposing aborts the rest of the transfer).
+**Streaming:** `SendStreamingAsync()` returns a `UHttpStreamingResponse` as soon as the status and headers have arrived. Read `Body` (a `Stream`) at your own pace with `ReadAsync` or `CopyToAsync` (a synchronous `Read` or `Read(Span<byte>)` blocks the calling thread and cannot be cancelled: keep it on worker threads, and use `ReadAsync` on the Unity main thread), so a large download never sits in memory. The response owns the connection until you dispose it; always dispose it, also when you stop reading early (disposing aborts the rest of the transfer). `Dispose()` behaves like `DisposeAsync()` for a body you have not read to the end: a small HTTP/1.1 remainder is drained in the background so the connection can be reused, and the request's permit is released after that. For an HTTP/1.1 chunked stream (server-sent events, long polling), disposing an idle body closes the connection at once; only data that has already arrived is drained.
 
 <!-- snippet: with UHttpClient client = null; CancellationToken ct = default; -->
 ```csharp

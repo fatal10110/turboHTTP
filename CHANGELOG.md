@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `HttpHeaders`: a plain `new HttpHeaders()` (also `UHttpClientOptions.DefaultHeaders`,
+  `WebSocketConnectionOptions.CustomHeaders` and `Clone()`) throws `ArgumentException` from `Set`, `Add` and
+  the indexer for a name that is not an RFC 9110 token or a value with CR, LF or NUL. `GetValues` and `Names`
+  return read-only snapshots. The headers of a request keep the stricter field-value rule, and `Clone()`
+  keeps the rule of its source.
+- The UniTask adapters resume on the main thread for every `PlayerLoopTiming`, `Update` included, from any
+  calling thread. A worker-thread caller that blocks the main thread on the result now deadlocks.
+- Forwarded `http://` requests through a proxy count `MaxConnectionsPerHost` per origin and count toward the
+  proxy endpoint cap shared with CONNECT tunnels.
+- `PooledBuffer<T>`: `TURBOHTTP_POOL_DIAGNOSTICS` adds allocation stack traces and the double-`Dispose`
+  exception; `DEBUG` alone no longer captures stack traces or throws on a double `Dispose`.
+- `PoolHealthReporter` reports `ByteArrayPool` only.
+- The Observability `link.xml` no longer preserves `StackTrace` and `StackFrame`.
+- `ConcurrencyLimiter.Release(string)` is obsolete: hold a permit with `AcquireLeaseAsync`.
+
+### Added
+- `PluginContext.RegisterInterceptor(IHttpInterceptor, InterceptorPlacement)` and `InterceptorPlacement`.
+- `ConcurrencyLimiter.AcquireLeaseAsync(string, CancellationToken)`.
+- `CachePolicy.AddXCacheHeader` and `CacheInterceptor.ProvenanceStateKey`.
+- `LiteJsonSerializer(int, int, bool readFractionsAsDecimal)` and `ReadFractionsAsDecimal`.
+
+### Fixed
+- `PooledBuffer<T>.Memory` throws `ObjectDisposedException` after `Dispose` in release builds.
+- A final non-2xx response during an HTTP/1.1 upload now stops the body over TLS and for large buffered
+  bodies, not only for streamed cleartext bodies. Connections to HTTP/1.0 peers are closed after each
+  response.
+- HTTP/2 ends an upload blocked on flow control after a complete response with `RST_STREAM(NO_ERROR)`, and a
+  `Host` header sets `:authority` (two values or an invalid one fail with `InvalidRequest`).
+- `Dispose()` of a streaming response drains an unread HTTP/1.1 body like `DisposeAsync()`.
+- WebSocket metrics and quality events no longer run on the receive loop, so a slow handler cannot delay
+  Pong replies or reads.
+- `CacheInterceptor` freshness no longer follows a device clock set back, and an origin `X-Cache` is kept.
+- `UnregisterPluginAsync` no longer holds the plugin gate during `ShutdownAsync`, and `UHttpClient.DisposeAsync`
+  awaits `IAsyncDisposable` interceptors and an owned transport.
+- The HTTP Monitor logs capture failures to the diagnostics sink by default, runs `HeaderValueTransform`
+  after redaction, and bounds streamed captures.
+- `JsonUtilitySerializer` ignores a byte order mark, limits nesting to 64 levels and throws on NaN and
+  Infinity fields.
+
 ## [1.1.1] - 2026-12-14
 
 A maintenance release for Unity 6.7.
