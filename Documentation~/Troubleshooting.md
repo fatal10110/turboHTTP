@@ -29,7 +29,8 @@ Common issues and solutions for TurboHTTP.
 5.  **iOS/Android:** Check if the OS trusts the specific CA signing the cert.
 6.  **Handshake timeout:** the whole handshake is bounded at 30 seconds, with either backend and also inside CONNECT tunnels. A timeout is a retryable `UHttpException` of type `NetworkError` whose inner exception is the `IOException` wrapping a `TimeoutException`.
 7.  **ALPN:** a server that selects a protocol the client did not offer fails the handshake (`TlsHandshakeException`, category Negotiation); names other than `h2` and `http/1.1` are offered as given.
-8.  **BouncyCastle on Linux:** it is unavailable there (`TlsProviderSelector.IsBouncyCastleAvailable()` is `false`); selecting it fails before connecting with a non-retryable `InvalidRequest`. Use `Auto` or `SslStream`.
+8.  **Truncated body without an error:** over `TlsBackend.SslStream` (also `Auto`), an HTTP/1.1 response that has neither `Content-Length` nor chunked coding ends when the connection closes, and a TCP close without `close_notify` looks like a complete body (RFC 9112 section 9.8), so a cut-off download is not reported. Use `TlsBackend.BouncyCastle` or a server that frames its bodies when completeness matters ([Transport](Modules/Transport.md#tls-failures)).
+9.  **BouncyCastle on Linux:** it is unavailable there (`TlsProviderSelector.IsBouncyCastleAvailable()` is `false`); selecting it fails before connecting with a non-retryable `InvalidRequest`. Use `Auto` or `SslStream`.
 
 See [Transport](Modules/Transport.md#tls-failures) for how each TLS failure maps to an error type, and [WebSocket](Modules/WebSocket.md#tls-failures) for `wss://`.
 
@@ -41,7 +42,7 @@ See [Transport](Modules/Transport.md#tls-failures) for how each TLS failure maps
 
 **Solutions:** read `UHttpError.ResponseHeaders` (a redacted copy of the proxy's reply headers, for example `Retry-After`), check the proxy credentials and `NO_PROXY`/`BypassList`, and see [Transport](Modules/Transport.md#proxies).
 
-**Many requests through a proxy wait:** `ConnectionPool.MaxConnectionsPerHost` applies per origin through a proxy (per CONNECT tunnel), and one proxy endpoint carries at most 32 tunnel connections, or `MaxConnectionsPerHost` when that is larger. Forwarded `http://` requests share the proxy's per-host limit. Raise `MaxConnectionsPerHost` if the proxy allows more.
+**Many requests through a proxy wait:** `ConnectionPool.MaxConnectionsPerHost` applies per origin through a proxy (per CONNECT tunnel), and one proxy endpoint carries at most 32 tunnel connections, or `MaxConnectionsPerHost` when that is larger. Forwarded `http://` requests count `MaxConnectionsPerHost` per origin through the proxy, and they count toward the proxy endpoint cap (32, or `MaxConnectionsPerHost` when larger) that they share with CONNECT tunnels. Raise `MaxConnectionsPerHost` if the proxy allows more.
 
 ### Response body too large (LimitExceeded)
 

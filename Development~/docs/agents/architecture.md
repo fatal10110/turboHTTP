@@ -85,9 +85,13 @@ recorded in the PR and in this table.
 - HTTP/2: `Http2ConnectionManager` → `Http2Connection` (partial classes: `.ReadLoop`, `.Send`,
   `.Lifecycle`), `HpackEncoder`/`HpackDecoder`, pooled `Http2Stream`. One read loop owns inbound
   frames; `_writeLock` serializes outbound frames.
-- Proxies: CONNECT tunnels keyed origin × proxy (`originHost:originPort|via|proxyHost:proxyPort`);
-  direct and tunneled HTTP/2 manager entries never alias; `Proxy-Authorization` is stripped before
-  origin dispatch.
+- Proxies: CONNECT tunnels keyed origin × proxy, the proxy host carrying a credential discriminator:
+  pool key `tunnel|[cred@]proxyHost:proxyPort:|targetHost:targetPort:s`, tunneled HTTP/2 manager key
+  `originHost:originPort|via|[cred@]proxyHost:proxyPort`, where `cred` is `c<32 hex>` (truncated HMAC-SHA256
+  of user name, password and domain under a per-process random key, never the credentials themselves;
+  `ProxyConnector.BuildTunnelProxyKeyHost`) and absent without credentials. Equal credentials share a tunnel,
+  different or no credentials never do; direct and tunneled HTTP/2 manager entries never alias;
+  `Proxy-Authorization` is stripped before origin dispatch.
 - Timeouts: `RawSocketTransport` applies `CancelAfter(request.Timeout)` and maps expiry to
   `UHttpErrorType.Timeout`; retry treats it as retryable via `IsRetryable()`.
 

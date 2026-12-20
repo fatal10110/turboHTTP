@@ -66,6 +66,8 @@ Recorded against www.google.com on Unity 2021.3.45f2:
 | `SslStream` | TLS 1.2 (recorded) | TLS 1.2 (recorded) | TLS 1.2 (recorded) | not recorded |
 | BouncyCastle | TLS 1.3 (recorded) | TLS 1.3 (recorded) | TLS 1.3 (recorded) | not recorded |
 
+**Truncation over `SslStream`.** With `TlsBackend.SslStream` (and `Auto`, which uses it), an HTTP/1.1 response with neither `Content-Length` nor chunked coding is delimited by the connection close, and a TCP close without `close_notify` reads as the end of the body (RFC 9112 section 9.8): a truncated body cannot be told from a complete one. This was recorded on .NET 8; the Unity Mono result is pending the next host-editor run and IL2CPP players are not validated on a device. Use `TlsBackend.BouncyCastle`, or servers that frame their bodies, when completeness matters ([Transport](Modules/Transport.md#tls-failures)). `TlsResult.CipherSuite` is a hex code point (for example `0x1301`) with BouncyCastle and `null` with `SslStream`.
+
 A custom `ITlsProvider` is accepted only for WebSocket (`WebSocketConnectionOptions.TlsProvider`, `wss://`). It replaces the built-in providers, so it alone must validate the chain, the host name (subjectAltName only) and the TLS 1.2 minimum; see [WebSocket](Modules/WebSocket.md#custom-tls-provider). `UHttpClientOptions` has no such option.
 
 ## HTTP/2 needs the BouncyCastle backend

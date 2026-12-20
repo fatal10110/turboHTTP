@@ -87,10 +87,11 @@ fails, the created client is disposed before the exception reaches you.
 When its user queue is full (`MainThreadDispatcherSettings.UserQueueCapacity`, policy
 `BackpressurePolicy`), message, metrics, quality and reconnect callbacks are dropped: a dropped
 message is disposed, `OnMessageDropped` is raised on the thread that saw the drop, and at most one
-warning (with the drop count since the previous one) is logged every 10 seconds. `OnConnected` and `OnClosed` are never dropped: they queue behind the
-messages already waiting and move to the dispatcher's control lane when the user queue rejects or
-evicts them, so under saturation they can arrive before older queued messages. `OnError` takes the
-same path, with at most 32 errors waiting on the control lane at once. Work the
+warning (with the drop count since the previous one) is logged every 10 seconds. `OnConnected` and `OnClosed` are never dropped and keep their order: when the user queue is full they wait
+in a lifecycle lane and run after the messages queued before them (and before anything raised later),
+instead of overtaking those messages. `OnError` still takes the dispatcher's control lane when the user
+queue rejects or evicts it, with at most 32 errors waiting there at once, so under saturation it can
+arrive before older queued messages. Work the
 user queue does not run fails with `MainThreadDispatchRejectedException` (its `Reason` says why),
 including work evicted by `DropOldest`.
 
@@ -112,7 +113,7 @@ players and `true` in the Editor and on desktop. Proxy Basic credentials are sen
 proxy's 407 offers `Basic`, and only when cleartext is allowed and
 `WebSocketProxySettings.AllowPlaintextProxyAuth` is `true` (copied from
 `ProxySettings.AllowPlaintextProxyAuth` by `WebSocketProxySettings.FromProxySettings`; `true` for
-settings made with the `WebSocketProxySettings` constructor). See PlatformNotes, "Cleartext traffic".
+settings made with the `WebSocketProxySettings` constructor). A proxy that closes the connection after its 407, or sends a chunked 407 body, is handled by reconnecting with the credentials. See PlatformNotes, "Cleartext traffic".
 
 ## Sending and Receiving
 
@@ -190,6 +191,8 @@ again after a short grace period (at most one second) before the connection is c
 in Unity players app resume is reported to every connection (`WebSocketClient`,
 `ResilientWebSocketClient` and `UnityWebSocketClient` alike), so time spent suspended does not count against
 the timeout. The round-trip time in `WebSocketMetrics` is measured only from Pongs that echo the keep-alive Ping the client sent. The metrics update that a send triggers is raised after the send lock has been released.
+
+**Metrics and quality events.** `WebSocketClient.OnMetricsUpdated` and `OnConnectionQualityChanged` (and `WebSocketConnection.MetricsUpdated` and `ConnectionQualityChanged`) are raised on a background diagnostics worker, never on the receive loop, so a slow handler no longer delays Pong replies or message reads. One handler runs at a time. Snapshots arrive in the order they were taken, and while a handler runs a newer snapshot replaces the pending ones, so a handler may see fewer updates than were taken; a quality change that a newer one supersedes is coalesced. Nothing posted after the close, or still pending when it happens, is raised; a value the worker had already taken may still be raised once. The Unity bridge still delivers on the main thread. `MetricsUpdateInterval` may be shorter than a millisecond: sub-millisecond intervals now work on Mono and IL2CPP.
 
 `IdleTimeout` (default zero: disabled) closes a connection that sent and received no application message
 for that long, whatever `PingInterval` is; pings and pongs do not count as activity. The client sends a
