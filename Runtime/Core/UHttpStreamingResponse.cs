@@ -136,7 +136,12 @@ namespace TurboHTTP.Core
             }
         }
 
-        /// <summary>Disposes the response and its body; never blocks on a pending body dispose. Idempotent.</summary>
+        /// <summary>
+        /// Disposes the response and its body; never blocks on a pending body dispose. Idempotent.
+        /// An unread body gets the same dispose as <see cref="DisposeAsync"/> (#584): the transport may
+        /// drain a small remainder in the background to keep the connection for reuse, and the
+        /// request is released once that dispose finishes.
+        /// </summary>
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -200,18 +205,13 @@ namespace TurboHTTP.Core
         }
 
         /// <summary>
-        /// Starts the synchronous dispose of the body source without waiting for it. Returns
-        /// <c>null</c> when the source is finished (aborted, disposed, or failed and aborted), or the
-        /// still-running dispose of a fully read body.
+        /// Starts the dispose of the body source without waiting for it, read to the end or not: the
+        /// source decides whether to drain a small remainder for reuse or to close (#584), as it does
+        /// for <see cref="DisposeAsync"/>. Returns <c>null</c> when the source is finished (disposed,
+        /// or failed and aborted), or its still-running dispose. Abort stays the failure path.
         /// </summary>
         private Task StartBodyDispose()
         {
-            if (!_body.HasReachedEndOfStream)
-            {
-                _bodySource.Abort();
-                return null;
-            }
-
             Task disposeTask;
             try
             {

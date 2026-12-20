@@ -74,7 +74,9 @@ namespace TurboHTTP.Tests.Core
             GC.Collect();
             GC.WaitForPendingFinalizers();
 
-            Assert.That(afterDispose, Is.EqualTo(ResponseCount), "Dispose before EOF aborts the body once");
+            // Dispose before EOF hands the body to its source's dispose once (#584), not to Abort.
+            Assert.That(probe.DisposeCount, Is.EqualTo(ResponseCount), "Dispose before EOF disposes the body once");
+            Assert.That(afterDispose, Is.EqualTo(0), "Dispose before EOF aborted the body");
             Assert.That(probe.AbortCount, Is.EqualTo(afterDispose), "a disposed response suppresses its finalizer");
         }
 
@@ -106,7 +108,12 @@ namespace TurboHTTP.Tests.Core
             private int _target = int.MaxValue;
             private TaskCompletionSource<bool> _reached;
 
+            private int _disposes;
+
             public int AbortCount => Volatile.Read(ref _aborts);
+            public int DisposeCount => Volatile.Read(ref _disposes);
+
+            public void OnDispose() => Interlocked.Increment(ref _disposes);
 
             public void OnAbort()
             {
@@ -167,7 +174,11 @@ namespace TurboHTTP.Tests.Core
             public ValueTask<HttpHeaders> GetTrailersAsync(CancellationToken ct) =>
                 new ValueTask<HttpHeaders>(HttpHeaders.Empty);
 
-            public ValueTask DisposeAsync() => default;
+            public ValueTask DisposeAsync()
+            {
+                _probe.OnDispose();
+                return default;
+            }
         }
     }
 }
