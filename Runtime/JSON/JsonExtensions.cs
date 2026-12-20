@@ -51,24 +51,27 @@ namespace TurboHTTP.JSON
 
         /// <summary>
         /// Try to deserialize the response body as JSON.
-        /// Returns false if deserialization fails or body is empty.
+        /// Returns false if the body is empty or the serializer reports the content as invalid JSON.
         /// </summary>
+        /// <remarks>
+        /// Only <see cref="JsonSerializationException"/> (bad data) is converted to false. A serializer
+        /// adapter must wrap its own parse exceptions in <see cref="JsonSerializationException"/> to have
+        /// them reported as false; any other exception it throws (including
+        /// <see cref="ArgumentNullException"/>) propagates.
+        /// </remarks>
+        /// <exception cref="ArgumentNullException"><paramref name="response"/> is null.</exception>
         /// <exception cref="NotSupportedException">
         /// The serializer cannot map <typeparamref name="T"/> at all (a configuration error, not bad data).
         /// </exception>
         public static bool TryAsJson<T>(this UHttpResponse response, out T result)
         {
+            if (response == null) throw new ArgumentNullException(nameof(response));
             try
             {
                 result = response.AsJson<T>();
                 return !response.Body.IsEmpty;
             }
             catch (JsonSerializationException)
-            {
-                result = default;
-                return false;
-            }
-            catch (ArgumentNullException)
             {
                 result = default;
                 return false;
