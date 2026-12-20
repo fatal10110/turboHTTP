@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Text;
 using System.Threading;
 using TurboHTTP.Core.Internal;
@@ -7,8 +6,7 @@ using TurboHTTP.Core.Internal;
 namespace TurboHTTP.Observability
 {
     /// <summary>
-    /// Periodically logs pool health diagnostics for <see cref="ByteArrayPool"/> and
-    /// registered <see cref="ObjectPool{T}"/> instances.
+    /// Periodically logs pool health diagnostics for the shared <see cref="ByteArrayPool"/>.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -37,6 +35,10 @@ namespace TurboHTTP.Observability
     /// though both draw from <c>ArrayPool&lt;byte&gt;.Shared</c> under the hood.
     /// </para>
     /// <para>
+    /// The runtime's internal object pools (parsed responses, header scratch, HTTP/2 streams) are
+    /// not part of the report; their counters are internal diagnostics only (#1063).
+    /// </para>
+    /// <para>
     /// After <see cref="Dispose"/> returns, an in-flight timer callback may still be
     /// executing. The reporter holds no disposable resources beyond the timer itself,
     /// so this is safe — but callers must not treat <see cref="Dispose"/> as a
@@ -47,7 +49,6 @@ namespace TurboHTTP.Observability
     {
         private readonly Action<string> _log;
         private readonly TimeSpan _interval;
-        private readonly List<IPoolSource> _sources = new List<IPoolSource>();
         private Timer _timer;
         private bool _disposed;
         private readonly object _lock = new object();
@@ -71,27 +72,6 @@ namespace TurboHTTP.Observability
 
             _interval = interval;
             _prevByteArray = ByteArrayPool.GetDiagnostics();
-        }
-
-        /// <summary>
-        /// Registers an <see cref="ObjectPool{T}"/> to be included in health reports.
-        /// </summary>
-        /// <param name="name">Human-readable pool name shown in log output.</param>
-        /// <param name="pool">The pool to monitor.</param>
-        /// <remarks>Internal since <see cref="ObjectPool{T}"/> became a Core-internal type (#77);
-        /// the shared <see cref="ByteArrayPool"/> is always reported.</remarks>
-        internal void Register<T>(string name, ObjectPool<T> pool) where T : class
-        {
-            if (name == null) throw new ArgumentNullException(nameof(name));
-            if (pool == null) throw new ArgumentNullException(nameof(pool));
-
-            lock (_lock)
-            {
-                if (_disposed)
-                    throw new ObjectDisposedException(nameof(PoolHealthReporter));
-
-                _sources.Add(new ObjectPoolSource<T>(name, pool));
-            }
         }
 
         /// <summary>
@@ -155,7 +135,9 @@ namespace TurboHTTP.Observability
             }
         }
 
-        private void Report()
+        // Builds and logs one report. Internal so tests can produce a report without the timer;
+        // it must not run concurrently with a started timer (_prevByteArray has no other guard).
+        internal void Report()
         {
             var sb = new StringBuilder();
             sb.AppendLine("[TurboHTTP][Pools]");
@@ -174,58 +156,7 @@ namespace TurboHTTP.Observability
             sb.Append($" | ClearOnReturn={cur.ClearOnReturnCount}");
             sb.AppendLine();
 
-            // Registered ObjectPool<T> sources.
-            List<IPoolSource> snapshot;
-            lock (_lock)
-            {
-                snapshot = new List<IPoolSource>(_sources);
-            }
-
-            foreach (var source in snapshot)
-                source.AppendReport(sb);
-
             _log(sb.ToString().TrimEnd());
-        }
-
-        // ── Inner types ──────────────────────────────────────────────────────────
-
-        private interface IPoolSource
-        {
-            void AppendReport(StringBuilder sb);
-        }
-
-        private sealed class ObjectPoolSource<T> : IPoolSource where T : class
-        {
-            private readonly string _name;
-            private readonly ObjectPool<T> _pool;
-            // _prev is only read/written from the timer callback, which is serialized
-            // by the self-scheduling pattern. No synchronization needed here.
-            private ObjectPoolDiagnostics _prev;
-
-            internal ObjectPoolSource(string name, ObjectPool<T> pool)
-            {
-                _name = name;
-                _pool = pool;
-                _prev = pool.GetDiagnostics();
-            }
-
-            public void AppendReport(StringBuilder sb)
-            {
-                var cur = _pool.GetDiagnostics();
-                var prev = _prev;
-                _prev = cur;
-
-                long rentDelta = cur.RentCount - prev.RentCount;
-                long returnDelta = cur.ReturnCount - prev.ReturnCount;
-                long missDelta = cur.MissCount - prev.MissCount;
-
-                sb.Append($"  {_name}");
-                sb.Append($" | Active={cur.ActiveCount}/{_pool.Capacity}");
-                sb.Append($" | +Rent={rentDelta}");
-                sb.Append($" | +Return={returnDelta}");
-                sb.Append($" | +Miss={missDelta}");
-                sb.AppendLine();
-            }
         }
     }
 }
