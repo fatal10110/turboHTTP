@@ -9,29 +9,97 @@ namespace TurboHTTP.WebSocket
     /// <summary>
     /// Message-level extension transform contract for the WebSocket pipeline.
     /// </summary>
-    /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
+    /// <remarks>
+    /// <para>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</para>
+    /// <para>Lifetime: the connection calls the registered factory once per connection attempt, so each instance
+    /// serves one connection and starts with no state from an earlier one. While connecting, on the connecting
+    /// thread and before either transform runs: <see cref="IWebSocketLimitAwareExtension.ApplyMessageLimit"/> (when
+    /// implemented), <see cref="BuildOffers"/>, then <see cref="AcceptNegotiation"/>. An instance the server did not
+    /// select, or that a failed negotiation discarded, is disposed without <see cref="Reset"/>.</para>
+    /// <para>Threading: <see cref="TransformOutbound"/> runs on the sending caller's thread under the connection's
+    /// message lock (one outbound message at a time); <see cref="TransformInbound"/> runs on the receive loop (one
+    /// inbound message at a time). The two can run concurrently on the same instance, so state used by both
+    /// directions needs its own synchronization; state used by one direction only does not. <see cref="Reset"/>
+    /// and <see cref="IDisposable.Dispose"/> run once neither transform is running and none will start.</para>
+    /// <para>Exceptions: an exception from <see cref="TransformInbound"/> fails the connection; throw a
+    /// <see cref="WebSocketException"/> with <see cref="WebSocketError.DecompressedMessageTooLarge"/> (close code
+    /// 1009) or <see cref="WebSocketError.DecompressionFailed"/> (close code 1007) for a message the extension cannot
+    /// process. An exception from <see cref="TransformOutbound"/> fails that send; a
+    /// <see cref="WebSocketError.CompressionFailed"/> or <see cref="WebSocketError.ProtocolViolation"/> error, or an
+    /// exception other than <see cref="WebSocketException"/>, also aborts the connection.</para>
+    /// </remarks>
     public interface IWebSocketExtension : IDisposable
     {
-        /// <summary>Extension name, matching the token it negotiates (for example <c>permessage-deflate</c>).</summary>
+        /// <summary>Extension name, matching the token it negotiates (for example <c>permessage-deflate</c>). Read on any thread; must not change.</summary>
         string Name { get; }
 
-        /// <summary>RSV bits this extension may set (0x40 RSV1, 0x20 RSV2, 0x10 RSV3). Negotiation fails for bits outside 0x70 or bits another negotiated extension already claims.</summary>
+        /// <summary>RSV bits this extension may set (0x40 RSV1, 0x20 RSV2, 0x10 RSV3). Negotiation fails for bits outside 0x70 or bits another negotiated extension already claims. Read on any thread; must not change.</summary>
         byte RsvBitMask { get; }
 
-        /// <summary>Offers to send in the <c>Sec-WebSocket-Extensions</c> request header, in preference order; null or empty offers nothing.</summary>
+        /// <summary>Offers to send in the <c>Sec-WebSocket-Extensions</c> request header, in preference order; null or empty offers nothing. Called once while connecting.</summary>
         IReadOnlyList<WebSocketExtensionOffer> BuildOffers();
 
-        /// <summary>Called with the parameters the server accepted for this extension; return <see langword="false"/> to reject them, which fails the negotiation.</summary>
+        /// <summary>Called with the parameters the server accepted for this extension; return <see langword="false"/> to reject them, which fails the negotiation. Called at most once while connecting, before either transform.</summary>
         bool AcceptNegotiation(WebSocketExtensionParameters serverParams);
 
-        /// <summary>Transforms an outbound message payload before framing. Return <see langword="null"/> to send <paramref name="payload"/> unchanged, or a buffer the connection then owns and disposes. Set <paramref name="rsvBits"/> to the RSV bits for the message, within <see cref="RsvBitMask"/>.</summary>
+        /// <summary>
+        /// Transforms an outbound data message payload before framing. Runs on the sending caller's thread under
+        /// the connection's message lock, possibly concurrently with <see cref="TransformInbound"/>.
+        /// </summary>
+        /// <param name="payload">The message payload (or the previous extension's output); valid only during the call: do not keep it.</param>
+        /// <param name="opcode">The message opcode (<see cref="WebSocketOpcode.Text"/> or <see cref="WebSocketOpcode.Binary"/>).</param>
+        /// <param name="rsvBits">Set to the RSV bits for the message, within <see cref="RsvBitMask"/> (0 for none).</param>
+        /// <returns>
+        /// <see langword="null"/> to send <paramref name="payload"/> unchanged; otherwise a buffer whose
+        /// <see cref="IMemoryOwner{T}.Memory"/> is the transformed payload. Ownership passes to the connection, which
+        /// disposes it exactly once after the message is written or fails; the extension must not use it afterwards.
+        /// </returns>
         IMemoryOwner<byte> TransformOutbound(ReadOnlyMemory<byte> payload, WebSocketOpcode opcode, out byte rsvBits);
 
-        /// <summary>Transforms an inbound assembled message whose RSV bits include this extension's mask. Return <see langword="null"/> to keep <paramref name="payload"/>, or a buffer the connection then owns and disposes.</summary>
+        /// <summary>
+        /// Transforms an inbound assembled data message whose RSV bits include this extension's mask. Runs on the
+        /// receive loop, possibly concurrently with <see cref="TransformOutbound"/>.
+        /// </summary>
+        /// <param name="payload">The assembled payload (or the next extension's output); valid only during the call: do not keep it.</param>
+        /// <param name="opcode">The message opcode (<see cref="WebSocketOpcode.Text"/> or <see cref="WebSocketOpcode.Binary"/>).</param>
+        /// <param name="rsvBits">The message's RSV bits not yet consumed by an extension applied before this one.</param>
+        /// <returns>
+        /// <see langword="null"/> to keep <paramref name="payload"/>; otherwise a buffer whose
+        /// <see cref="IMemoryOwner{T}.Memory"/> is the transformed payload. Ownership passes to the connection, which
+        /// disposes it exactly once; the extension must not use it afterwards. A result over the connection's
+        /// MaxMessageSize fails the connection with <see cref="WebSocketError.DecompressedMessageTooLarge"/>, but
+        /// only after the transform produced it: bound the output while producing it (see
+        /// <see cref="IWebSocketLimitAwareExtension"/>). Only TurboHTTP's internal pooled owner is handed to the
+        /// application without a copy; any other owner is copied into a pooled buffer and then disposed.
+        /// </returns>
         IMemoryOwner<byte> TransformInbound(ReadOnlyMemory<byte> payload, WebSocketOpcode opcode, byte rsvBits);
 
-        /// <summary>Clears any state the extension keeps between messages.</summary>
+        /// <summary>
+        /// Clears any state the extension keeps between messages. The connection calls it once, when it releases
+        /// its negotiated extensions after the connection closed, failed or was disposed: after the last transform
+        /// returned and immediately before <see cref="IDisposable.Dispose"/>. It is not called between messages (an
+        /// extension that drops per-message state does so inside its transforms) and not for instances that were
+        /// never negotiated. An exception it throws is ignored and <see cref="IDisposable.Dispose"/> still runs.
+        /// </summary>
         void Reset();
+    }
+
+    /// <summary>
+    /// Optional companion to <see cref="IWebSocketExtension"/> that receives the connection's message size limit
+    /// before negotiation, so a size-changing extension (for example a decompressor) can bound its output while it
+    /// produces it instead of relying on the connection's check after the transform returned.
+    /// </summary>
+    /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
+    public interface IWebSocketLimitAwareExtension : IWebSocketExtension
+    {
+        /// <summary>
+        /// Called once by the connection right after the factory created the extension, on the connecting thread,
+        /// before <see cref="IWebSocketExtension.BuildOffers"/> and before either transform can run (the receive loop
+        /// has not started, so a plain field write is visible to it).
+        /// </summary>
+        /// <param name="maxMessageSize">The connection's effective MaxMessageSize in bytes (positive): the largest
+        /// message the connection accepts, so an inbound transform result larger than this fails the connection.</param>
+        void ApplyMessageLimit(int maxMessageSize);
     }
 
     /// <summary>

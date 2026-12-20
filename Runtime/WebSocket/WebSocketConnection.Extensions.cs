@@ -163,6 +163,30 @@ namespace TurboHTTP.WebSocket
             }
         }
 
+        // The negotiated extensions' one defined Reset point (#1095): the last resource release, once no
+        // transform runs, right before DisposeExtensions. A throwing Reset must not skip the disposal.
+        private static void ResetExtensions(IReadOnlyList<IWebSocketExtension> extensions)
+        {
+            if (extensions == null || extensions.Count == 0)
+                return;
+
+            for (int i = extensions.Count - 1; i >= 0; i--)
+            {
+                var extension = extensions[i];
+                if (extension == null)
+                    continue;
+
+                try
+                {
+                    extension.Reset();
+                }
+                catch
+                {
+                    // Best effort shutdown path, like SafeDispose.
+                }
+            }
+        }
+
         private static void DisposeUnselectedExtensions(
             IReadOnlyList<IWebSocketExtension> configuredExtensions,
             IReadOnlyList<IWebSocketExtension> selectedExtensions)
@@ -207,10 +231,12 @@ namespace TurboHTTP.WebSocket
                         "Extension factory at index " + i + " returned null.");
                 }
 
-                // WithCompression's extension takes the connection's limit now, not the one current when
-                // WithCompression was called (#1141).
-                if (extension is PerMessageDeflateExtension deflate)
-                    deflate.ApplyConnectionMaxMessageSize(options.MaxMessageSize);
+                // The extension learns the connection's limit before negotiation and before the receive loop
+                // starts (the loop's start publishes the write), so it can bound inflation while producing the
+                // message (#1095). WithCompression's extension takes the limit current now, not the one current
+                // when WithCompression was called (#1141).
+                if (extension is IWebSocketLimitAwareExtension limitAware)
+                    limitAware.ApplyMessageLimit(options.MaxMessageSize);
 
                 result.Add(extension);
             }
