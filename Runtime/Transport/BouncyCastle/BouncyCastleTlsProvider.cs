@@ -73,8 +73,8 @@ namespace TurboHTTP.Transport.BouncyCastle
         /// its outcome is observed and discarded, and the stream is never handed to the caller.
         /// </para>
         /// <para>
-        /// The whole handshake is bounded by <see cref="TurboTlsClient.GetHandshakeTimeoutMillis"/>
-        /// (30 s by default, #142): at the deadline the handshake is abandoned the same way, so a
+        /// The whole handshake is bounded by the provider's handshake deadline
+        /// (<see cref="TurboTlsClient.DefaultHandshakeTimeoutMillis"/>, 30 s by default, #142): at the deadline the handshake is abandoned the same way, so a
         /// peer that never answers or trickles records cannot hold the connection, and the failure
         /// surfaces as a retryable <see cref="IOException"/> whose inner exception is a
         /// <see cref="TimeoutException"/>. BouncyCastle checks its own handshake timeout only in
@@ -141,7 +141,7 @@ namespace TurboHTTP.Transport.BouncyCastle
                 // Start on a pool thread: Connect() generates key shares (CPU work) before the
                 // first await, and the caller may be a thread that must not run it.
                 Task<TlsResult> handshake = Task.Run(
-                    () => HandshakeAsync(innerStream, host, alpnProtocols, _handshakeTimeoutMillis),
+                    () => HandshakeAsync(innerStream, host, alpnProtocols),
                     CancellationToken.None);
 
                 // The dispose above may never end the pending read on Mono and IL2CPP (#344): do
@@ -201,19 +201,17 @@ namespace TurboHTTP.Transport.BouncyCastle
         private async Task<TlsResult> HandshakeAsync(
             Stream innerStream,
             string host,
-            string[] alpnProtocols,
-            int handshakeTimeoutMillis)
+            string[] alpnProtocols)
         {
             var crypto = new BcTlsCrypto(new SecureRandom());
-            var client = new TurboTlsClient(
-                crypto, host, alpnProtocols ?? Array.Empty<string>(), handshakeTimeoutMillis);
+            var client = new TurboTlsClient(crypto, host, alpnProtocols ?? Array.Empty<string>());
             var secureStream = new BouncyCastleTlsStream(innerStream);
 
             try
             {
-                // Cancellation works through the registration in WrapAsync (inner dispose); the
-                // token is not passed down so a cancel never leaves a half-written record.
-                await secureStream.HandshakeAsync(client, CancellationToken.None).ConfigureAwait(false);
+                // Cancellation works through the registration in WrapAsync (inner dispose); no
+                // token is passed down so a cancel never leaves a half-written record.
+                await secureStream.HandshakeAsync(client).ConfigureAwait(false);
             }
             catch (Exception ex)
             {

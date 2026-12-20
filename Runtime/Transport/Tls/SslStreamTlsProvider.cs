@@ -29,6 +29,16 @@ namespace TurboHTTP.Transport.Tls
     /// The protocol version is OS-negotiated (<see cref="HandshakeProtocols"/>) and anything
     /// below TLS 1.2 is rejected after the handshake.
     /// </summary>
+    /// <remarks>
+    /// TLS closure (#926): the returned stream is the SslStream itself, which reports a TCP close
+    /// after a complete record as a 0-byte read whether or not close_notify arrived; only a close
+    /// inside a record fails the read (recorded on .NET 8, SslStreamTruncationTests). So this backend
+    /// cannot tell an HTTP/1.1 body delimited by connection close (RFC 9112 section 6.3, rule 8) from
+    /// one truncated by an injected TCP FIN, and returns it as complete: such bodies are
+    /// unverifiable here (RFC 9112 section 9.8, RFC 8446 section 6.1). Bodies framed by
+    /// Content-Length or chunked coding are unaffected, since their framing detects the cut. The
+    /// BouncyCastle backend requires close_notify and fails a truncated close-delimited body.
+    /// </remarks>
     internal sealed class SslStreamTlsProvider : ITlsProvider, IBuiltInTlsProvider
     {
         private const string Http11Protocol = "http/1.1";
@@ -312,11 +322,12 @@ namespace TurboHTTP.Transport.Tls
                     EnsureOfferedProtocol(negotiatedAlpn, alpnProtocols);
                 }
 
+                // The raw SslStream: a missing close_notify is not detectable on it (#926, class remarks).
                 return new TlsResult(
                     secureStream: sslStream,
                     negotiatedAlpn: negotiatedAlpn,
                     tlsVersion: FormatTlsVersion(negotiatedProtocol),
-                    cipherSuite: null, // SslStream doesn't expose this easily
+                    cipherSuite: null, // .NET Standard 2.1 exposes no negotiated suite (TlsResult.CipherSuite, #936)
                     providerName: ProviderName);
             }
             catch

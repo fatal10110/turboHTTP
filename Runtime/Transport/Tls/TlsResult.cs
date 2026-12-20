@@ -12,6 +12,13 @@ namespace TurboHTTP.Transport.Tls
         /// The TLS-secured stream. Use this for all subsequent communication.
         /// DO NOT use the original innerStream passed to WrapAsync.
         /// </summary>
+        /// <remarks>
+        /// End of stream is a clean TLS closure only if the stream can tell (RFC 8446 section 6.1).
+        /// The BouncyCastle provider's stream fails a read that ends without close_notify; the
+        /// SslStream provider's stream reports a close after a complete record as a normal end of
+        /// stream either way, so a response body delimited only by connection close (RFC 9112
+        /// section 9.8) cannot be verified as complete over it (#926).
+        /// </remarks>
         public Stream SecureStream { get; }
 
         /// <summary>
@@ -33,12 +40,18 @@ namespace TurboHTTP.Transport.Tls
         public string TlsVersion { get; }
 
         /// <summary>
-        /// Cipher suite negotiated (optional, may be null if provider doesn't expose it).
-        /// Example: "TLS_AES_128_GCM_SHA256"
+        /// The negotiated cipher suite as the provider reports it, for diagnostics and logging only;
+        /// null when the provider does not expose it. Not an IANA suite name.
         /// </summary>
         /// <remarks>
-        /// This is primarily for diagnostics and logging.
-        /// SslStream may not expose this on all platforms; BouncyCastle can provide it.
+        /// The built-in providers fill it as follows (#936):
+        /// <list type="bullet">
+        /// <item><description>BouncyCastle: the IANA code point as <c>0x</c> plus four uppercase hex
+        /// digits, for example <c>"0x1301"</c> for TLS_AES_128_GCM_SHA256 (RFC 8446 appendix B.4).</description></item>
+        /// <item><description>SslStream: always null (.NET Standard 2.1 exposes no negotiated suite).</description></item>
+        /// </list>
+        /// A custom <see cref="ITlsProvider"/> passes whatever it chose to the constructor. Nothing in
+        /// TurboHTTP reads the value, and the connection diagnostics do not carry it.
         /// </remarks>
         public string CipherSuite { get; }
 
