@@ -97,7 +97,7 @@ namespace TurboHTTP.Tests.Transport
         {
             var headers = new HttpHeaders();
             headers.Add("X-Multi", "fine");
-            headers.Add("X-Multi", "bad\0");
+            headers.AddUnvalidatedForTesting("X-Multi", "bad\0"); // past the #522 call-site check
 
             var ex = Assert.Throws<HttpFieldValidationException>(() => HttpFieldValidator.ValidateFields(headers));
             StringAssert.Contains("0x00", ex.Message);
@@ -171,7 +171,8 @@ namespace TurboHTTP.Tests.Transport
                         () =>
                         {
                             var trailers = new HttpHeaders();
-                            trailers.Set("Digest", "sha-256=abc\0");
+                            // Past the #522 call-site check, to reach the serializer's last-line check.
+                            trailers.AddUnvalidatedForTesting("Digest", "sha-256=abc\0");
                             return trailers;
                         });
 

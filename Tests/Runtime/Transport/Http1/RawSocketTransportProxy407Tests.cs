@@ -17,8 +17,8 @@ namespace TurboHTTP.Tests.Transport.Http1
 {
     /// <summary>
     /// Proxy 407 handling: the CONNECT retry reuses a connection only when the 407 is safely framed
-    /// (#229), and forwarded <c>http://</c> requests answer a Basic challenge instead of sending
-    /// Proxy-Authorization preemptively (#236).
+    /// (#229), and forwarded <c>http://</c> requests answer a Basic challenge (#236); only after a
+    /// challenge was answered successfully do they send Proxy-Authorization preemptively (#829).
     /// </summary>
     [TestFixture]
     public partial class RawSocketTransportProxy407Tests

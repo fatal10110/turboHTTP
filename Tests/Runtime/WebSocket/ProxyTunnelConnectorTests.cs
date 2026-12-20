@@ -29,7 +29,7 @@ namespace TurboHTTP.Tests.WebSocket
                 var proxy = new ScriptedProxyStream(
                     "HTTP/1.1 200 Connection Established\r\nContent-Length: 5\r\n\r\nHELLO");
 
-                var tunnel = await ProxyTunnelConnector.EstablishAsync(proxy, Target, Proxy, true, CancellationToken.None);
+                var tunnel = await ProxyTunnelConnector.EstablishAsync(proxy, Target, Proxy, true, false, CancellationToken.None);
 
                 Assert.AreEqual("HELLO", await ReadAllAsync(tunnel));
                 StringAssert.StartsWith("CONNECT echo.example.com:80 HTTP/1.1\r\n", proxy.Written);
@@ -43,7 +43,7 @@ namespace TurboHTTP.Tests.WebSocket
             {
                 var proxy = new ScriptedProxyStream("HTTP/1.1 204 No Content\r\n\r\nWS");
 
-                var tunnel = await ProxyTunnelConnector.EstablishAsync(proxy, Target, Proxy, true, CancellationToken.None);
+                var tunnel = await ProxyTunnelConnector.EstablishAsync(proxy, Target, Proxy, true, false, CancellationToken.None);
 
                 Assert.AreEqual("WS", await ReadAllAsync(tunnel));
             });
@@ -63,7 +63,7 @@ namespace TurboHTTP.Tests.WebSocket
                     new Uri("http://127.0.0.1:3128"),
                     new ProxyCredentials("user", "pass"));
 
-                var tunnel = await ProxyTunnelConnector.EstablishAsync(proxy, Target, settings, true, CancellationToken.None);
+                var tunnel = await ProxyTunnelConnector.EstablishAsync(proxy, Target, settings, true, false, CancellationToken.None);
 
                 Assert.AreEqual("TUN", await ReadAllAsync(tunnel));
                 var written = proxy.Written;
@@ -75,20 +75,62 @@ namespace TurboHTTP.Tests.WebSocket
         }
 
         [Test]
-        public void ProxyAuthWithChunkedBody_IsNotRetried()
+        public void ProxyAuthWithChunkedBody_AsksForReconnectWithoutCredentials()
+        {
+            AssertAsync.Run(async () =>
+            {
+                // #229/#1088: a chunked 407 body is not drained for another CONNECT on this connection;
+                // the caller reconnects with credentials, as the HTTP transport does.
+                var proxy = new ScriptedProxyStream(
+                    "HTTP/1.1 407 Proxy Authentication Required\r\n" +
+                    "Proxy-Authenticate: Basic realm=\"proxy\"\r\n" +
+                    "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n");
+                var settings = new WebSocketProxySettings(
+                    new Uri("http://127.0.0.1:3128"),
+                    new ProxyCredentials("user", "pass"));
+
+                var tunnel = await ProxyTunnelConnector.EstablishAsync(proxy, Target, settings, true, false, CancellationToken.None);
+
+                Assert.IsNull(tunnel);
+                Assert.AreEqual(1, CountConnects(proxy.Written));
+                Assert.IsFalse(proxy.Written.Contains("Proxy-Authorization"), proxy.Written);
+            });
+        }
+
+        [Test]
+        public void IncludeAuth_SendsCredentialsWithTheFirstConnect()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var proxy = new ScriptedProxyStream("HTTP/1.1 200 Connection Established\r\n\r\nTUN");
+                var settings = new WebSocketProxySettings(
+                    new Uri("http://127.0.0.1:3128"),
+                    new ProxyCredentials("user", "pass"));
+
+                var tunnel = await ProxyTunnelConnector.EstablishAsync(proxy, Target, settings, true, true, CancellationToken.None);
+
+                Assert.AreEqual("TUN", await ReadAllAsync(tunnel));
+                Assert.AreEqual(1, CountConnects(proxy.Written));
+                StringAssert.Contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n", proxy.Written);
+            });
+        }
+
+        [Test]
+        public void IncludeAuth_407AfterCredentials_FailsWithoutAnotherConnect()
         {
             var proxy = new ScriptedProxyStream(
                 "HTTP/1.1 407 Proxy Authentication Required\r\n" +
                 "Proxy-Authenticate: Basic realm=\"proxy\"\r\n" +
-                "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n");
+                "Connection: close\r\nContent-Length: 0\r\n\r\n");
             var settings = new WebSocketProxySettings(
                 new Uri("http://127.0.0.1:3128"),
                 new ProxyCredentials("user", "pass"));
 
             var ex = AssertAsync.ThrowsAsync<WebSocketException>(
-                () => ProxyTunnelConnector.EstablishAsync(proxy, Target, settings, true, CancellationToken.None));
+                () => ProxyTunnelConnector.EstablishAsync(proxy, Target, settings, true, true, CancellationToken.None));
 
             Assert.AreEqual(WebSocketError.ProxyTunnelFailed, ex.Error);
+            Assert.AreEqual(1, CountConnects(proxy.Written));
         }
 
         [Test]
@@ -97,7 +139,7 @@ namespace TurboHTTP.Tests.WebSocket
             var proxy = new ScriptedProxyStream("HTTP/1.1 200 " + new string('A', 128 * 1024));
 
             var ex = AssertAsync.ThrowsAsync<WebSocketException>(
-                () => ProxyTunnelConnector.EstablishAsync(proxy, Target, Proxy, true, CancellationToken.None));
+                () => ProxyTunnelConnector.EstablishAsync(proxy, Target, Proxy, true, false, CancellationToken.None));
 
             Assert.AreEqual(WebSocketError.ProxyTunnelFailed, ex.Error);
             Assert.LessOrEqual(proxy.ReadOffset, ConnectReplyReader.MaxLineBytes + 1);
@@ -120,7 +162,7 @@ namespace TurboHTTP.Tests.WebSocket
                 new ProxyCredentials("user", "pass"));
 
             var ex = AssertAsync.ThrowsAsync<WebSocketException>(
-                () => ProxyTunnelConnector.EstablishAsync(proxy, Target, settings, true, CancellationToken.None));
+                () => ProxyTunnelConnector.EstablishAsync(proxy, Target, settings, true, false, CancellationToken.None));
 
             Assert.AreEqual(WebSocketError.ProxyAuthenticationRequired, ex.Error);
             Assert.IsFalse(proxy.Written.Contains("Proxy-Authorization"), proxy.Written);
@@ -142,7 +184,7 @@ namespace TurboHTTP.Tests.WebSocket
                     new Uri("http://127.0.0.1:3128"),
                     new ProxyCredentials("user", "pass"));
 
-                var tunnel = await ProxyTunnelConnector.EstablishAsync(proxy, Target, settings, true, CancellationToken.None);
+                var tunnel = await ProxyTunnelConnector.EstablishAsync(proxy, Target, settings, true, false, CancellationToken.None);
 
                 Assert.AreEqual("TUN", await ReadAllAsync(tunnel));
                 Assert.AreEqual(2, CountConnects(proxy.Written));
@@ -164,7 +206,7 @@ namespace TurboHTTP.Tests.WebSocket
                 new ProxyCredentials("user", "pass"));
 
             var ex = AssertAsync.ThrowsAsync<WebSocketException>(
-                () => ProxyTunnelConnector.EstablishAsync(proxy, Target, settings, false, CancellationToken.None));
+                () => ProxyTunnelConnector.EstablishAsync(proxy, Target, settings, false, false, CancellationToken.None));
 
             Assert.AreEqual(WebSocketError.CleartextNotPermitted, ex.Error);
             Assert.IsFalse(proxy.Written.Contains("Proxy-Authorization"), proxy.Written);

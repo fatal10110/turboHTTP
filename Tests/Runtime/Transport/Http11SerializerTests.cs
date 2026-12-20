@@ -379,7 +379,8 @@ namespace TurboHTTP.Tests.Transport
                         () =>
                         {
                             var trailers = new HttpHeaders();
-                            trailers.Set("Digest", "sha-256=abc\r\nInjected: bad");
+                            // Past the #522 call-site check, to reach the serializer's last-line check.
+                            trailers.AddUnvalidatedForTesting("Digest", "sha-256=abc\r\nInjected: bad");
                             return trailers;
                         });
 

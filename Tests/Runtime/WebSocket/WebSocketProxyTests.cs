@@ -85,7 +85,7 @@ namespace TurboHTTP.Tests.WebSocket
         }
 
         [Test]
-        public void ProxyAuthentication_407ConnectionClose_DoesNotRetryUnsafeConnection()
+        public void ProxyAuthentication_407ConnectionClose_ReconnectsWithCredentials()
         {
             AssertAsync.Run(async () =>
             {
@@ -101,20 +101,22 @@ namespace TurboHTTP.Tests.WebSocket
                     new Uri("http://127.0.0.1:" + proxy.Port),
                     new ProxyCredentials("user", "pass"));
 
-                var ex = AssertAsync.ThrowsAsync<WebSocketException>(async () =>
-                    await client.ConnectAsync(
-                        server.CreateUri("/proxy-auth-close"),
-                        options,
-                        CancellationToken.None).ConfigureAwait(false));
+                // #1088: the 407 cannot be followed by another CONNECT on its connection, so the
+                // credentials go on a new one, as HTTPS through RawSocketTransport does.
+                await client.ConnectAsync(
+                    server.CreateUri("/proxy-auth-close"),
+                    options,
+                    CancellationToken.None).ConfigureAwait(false);
 
-                Assert.AreEqual(WebSocketError.ProxyTunnelFailed, ex.Error);
-                StringAssert.Contains("cannot be safely retried", ex.Message);
-                Assert.AreEqual(0, proxy.AuthenticatedConnectCount);
+                await client.SendAsync("close-ok", CancellationToken.None).ConfigureAwait(false);
+                using var message = await client.ReceiveAsync(CancellationToken.None).ConfigureAwait(false);
+                Assert.AreEqual("close-ok", message.Text);
+                Assert.AreEqual(1, proxy.AuthenticatedConnectCount);
             });
         }
 
         [Test]
-        public void ProxyAuthentication_407ChunkedBody_DoesNotRetryUnsafeConnection()
+        public void ProxyAuthentication_407ChunkedBody_ReconnectsWithCredentials()
         {
             AssertAsync.Run(async () =>
             {
@@ -130,15 +132,17 @@ namespace TurboHTTP.Tests.WebSocket
                     new Uri("http://127.0.0.1:" + proxy.Port),
                     new ProxyCredentials("user", "pass"));
 
-                var ex = AssertAsync.ThrowsAsync<WebSocketException>(async () =>
-                    await client.ConnectAsync(
-                        server.CreateUri("/proxy-auth-chunked"),
-                        options,
-                        CancellationToken.None).ConfigureAwait(false));
+                // #1088: the 407 cannot be followed by another CONNECT on its connection, so the
+                // credentials go on a new one, as HTTPS through RawSocketTransport does.
+                await client.ConnectAsync(
+                    server.CreateUri("/proxy-auth-chunked"),
+                    options,
+                    CancellationToken.None).ConfigureAwait(false);
 
-                Assert.AreEqual(WebSocketError.ProxyTunnelFailed, ex.Error);
-                StringAssert.Contains("cannot be safely retried", ex.Message);
-                Assert.AreEqual(0, proxy.AuthenticatedConnectCount);
+                await client.SendAsync("chunked-ok", CancellationToken.None).ConfigureAwait(false);
+                using var message = await client.ReceiveAsync(CancellationToken.None).ConfigureAwait(false);
+                Assert.AreEqual("chunked-ok", message.Text);
+                Assert.AreEqual(1, proxy.AuthenticatedConnectCount);
             });
         }
 

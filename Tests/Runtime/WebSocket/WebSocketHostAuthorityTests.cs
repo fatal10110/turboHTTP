@@ -95,7 +95,7 @@ namespace TurboHTTP.Tests.WebSocket
                 var proxy = new ScriptedProxyStream("HTTP/1.1 200 Connection Established\r\n\r\n");
 
                 await ProxyTunnelConnector.EstablishAsync(
-                    proxy, new Uri(uri), Proxy, true, CancellationToken.None);
+                    proxy, new Uri(uri), Proxy, true, false, CancellationToken.None);
 
                 StringAssert.StartsWith("CONNECT " + expectedAuthority + " HTTP/1.1\r\n", proxy.Written);
                 StringAssert.Contains("\r\nHost: " + expectedAuthority + "\r\n", proxy.Written);
@@ -121,7 +121,7 @@ namespace TurboHTTP.Tests.WebSocket
             var proxy = new ScriptedProxyStream("HTTP/1.1 200 Connection Established\r\n\r\n");
 
             var ex = AssertAsync.ThrowsAsync<WebSocketException>(
-                () => ProxyTunnelConnector.EstablishAsync(proxy, uri, Proxy, true, CancellationToken.None));
+                () => ProxyTunnelConnector.EstablishAsync(proxy, uri, Proxy, true, false, CancellationToken.None));
 
             Assert.AreEqual(WebSocketError.HandshakeFailed, ex.Error);
             Assert.AreEqual(string.Empty, proxy.Written);
