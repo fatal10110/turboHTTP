@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Net;
 using System.Threading;
 using TurboHTTP.Core;
+using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Observability
 {
@@ -24,7 +25,7 @@ namespace TurboHTTP.Observability
         private const int DefaultMaxCaptureSizeBytes = 5 * 1024 * 1024; // 5 MB
         private const int DefaultBinaryPreviewBytes = 64 * 1024; // 64 KB
         private const long DefaultMaxTotalCaptureBytes = 32L * 1024 * 1024; // 32 MB
-        private const int BinaryDetectionSampleBytes = 512;
+        internal const int BinaryDetectionSampleBytes = 512;
         private static readonly TimeSpan CaptureErrorLogCooldown = TimeSpan.FromSeconds(30);
 
         private static readonly object HistoryLock = new object();
@@ -32,6 +33,9 @@ namespace TurboHTTP.Observability
         private static HttpMonitorEvent[] _historyBuffer = new HttpMonitorEvent[DefaultHistoryCapacity];
         private static long[] _historySizes = new long[DefaultHistoryCapacity];
         private static long _historyBytes;
+        // Bytes streamed-response captures hold before their event is built (#1055); bounded by
+        // MaxTotalCaptureBytes through ReserveInFlightCaptureBytes.
+        private static long _inFlightCaptureBytes;
         private static long _maxTotalCaptureBytes = DefaultMaxTotalCaptureBytes;
         private static int _viewerCount;
         private static int _captureWithoutViewer;
@@ -124,9 +128,15 @@ namespace TurboHTTP.Observability
         private static Func<string, string, string> _headerValueTransform;
 
         /// <summary>
-        /// Optional hook for value-level header transformations (for example redaction).
+        /// Optional hook for value-level header transformations of captured headers.
         /// Disabled by default. Thread-safe: subscription/unsubscription may occur on any thread.
         /// </summary>
+        /// <remarks>
+        /// Order: the hook runs after <see cref="RedactionPolicy"/>, which stays the one redaction path. It
+        /// receives the header name and the already-redacted value, so it cannot reveal a value the policy
+        /// masked, and it can only mask further. A throwing hook leaves the policy-redacted value in place
+        /// and the failure is reported like any capture failure (see <see cref="DiagnosticLogger"/>).
+        /// </remarks>
         public static Func<string, string, string> HeaderValueTransform
         {
             get => Volatile.Read(ref _headerValueTransform);
@@ -138,6 +148,11 @@ namespace TurboHTTP.Observability
         /// <summary>
         /// Optional diagnostics sink used for throttled capture-failure logs.
         /// </summary>
+        /// <remarks>
+        /// When <c>null</c> (the default), capture failures go to the TurboHTTP diagnostics sink
+        /// (<see cref="TurboHttpDiagnostics.SetSink"/>). Messages carry the exception type names only, never
+        /// the exception text, which can hold URLs or header values.
+        /// </remarks>
         public static Action<string> DiagnosticLogger
         {
             get => Volatile.Read(ref _diagnosticLogger);
@@ -690,6 +705,48 @@ namespace TurboHTTP.Observability
             return Math.Max(liveCaptureLimit, BinaryDetectionSampleBytes);
         }
 
+        // Live limit once a streamed body's first bytes look binary (#1055): the event keeps at most
+        // BinaryPreviewBytes of it, so buffering more would only be dropped at snapshot time.
+        internal static int GetBufferedBinaryCaptureLimit()
+        {
+            return Math.Max(GetBodyCaptureLimit(isBinary: true), BinaryDetectionSampleBytes);
+        }
+
+        /// <summary>
+        /// Bytes currently buffered by response captures whose event is not built yet.
+        /// </summary>
+        internal static long InFlightCaptureBytes => Interlocked.Read(ref _inFlightCaptureBytes);
+
+        /// <summary>
+        /// Reserves up to <paramref name="requested"/> in-flight capture bytes so that all captures in
+        /// progress together stay within <see cref="MaxTotalCaptureBytes"/> (#1055). Returns the bytes
+        /// granted (0 when the budget is used up); the caller releases them with
+        /// <see cref="ReleaseInFlightCaptureBytes"/> once, when its capture completes.
+        /// </summary>
+        internal static int ReserveInFlightCaptureBytes(int requested)
+        {
+            if (requested <= 0)
+                return 0;
+
+            while (true)
+            {
+                var current = Interlocked.Read(ref _inFlightCaptureBytes);
+                var available = Interlocked.Read(ref _maxTotalCaptureBytes) - current;
+                if (available <= 0)
+                    return 0;
+
+                var granted = (int)Math.Min(requested, available);
+                if (Interlocked.CompareExchange(ref _inFlightCaptureBytes, current + granted, current) == current)
+                    return granted;
+            }
+        }
+
+        internal static void ReleaseInFlightCaptureBytes(int bytes)
+        {
+            if (bytes > 0)
+                Interlocked.Add(ref _inFlightCaptureBytes, -bytes);
+        }
+
         private static int GetBodyCaptureLimit(bool isBinary)
         {
             var limit = isBinary ? BinaryPreviewBytes : MaxCaptureSizeBytes;
@@ -1020,7 +1077,8 @@ namespace TurboHTTP.Observability
                 return;
             }
 
-            var message = $"[TurboHTTP][Monitor] Capture failure: {ex.Message}";
+            // Type names only: exception text can carry URLs, header values or body fragments (#1056).
+            var message = "[TurboHTTP][Monitor] Capture failure (" + TurboDiagnostics.Describe(ex) + ")";
             if (suppressedCount > 0)
             {
                 message += $" (suppressed {suppressedCount} similar failures)";
@@ -1029,6 +1087,7 @@ namespace TurboHTTP.Observability
             var logger = DiagnosticLogger;
             if (logger == null)
             {
+                TurboDiagnostics.Log(message);
                 return;
             }
 
