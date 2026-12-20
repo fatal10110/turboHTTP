@@ -229,12 +229,21 @@ namespace TurboHTTP.Files
         /// <summary>
         /// Apply this multipart data to a request (sets body + Content-Type).
         /// Uses a pooled buffer to avoid intermediate byte[] allocations.
+        /// <para>Prefer the fluent
+        /// <see cref="FileRequestBuilderExtensions.WithMultipartBody"/>, which does the same and
+        /// returns the request.</para>
         /// </summary>
         /// <exception cref="InvalidOperationException">The boundary was supplied by the caller and
         /// occurs as a delimiter in a part's content; the request is left unchanged.</exception>
         /// <exception cref="ArgumentNullException"><paramref name="request"/> is null.</exception>
         /// <exception cref="ObjectDisposedException"><paramref name="request"/> is disposed; no body is built.</exception>
         public void ApplyTo(UHttpRequest request)
+        {
+            ApplyToRequest(request);
+        }
+
+        // The one implementation of ApplyTo and WithMultipartBody.
+        internal UHttpRequest ApplyToRequest(UHttpRequest request)
         {
             if (request == null) throw new ArgumentNullException(nameof(request));
             // Rejected before the body is built, so a disposed request costs no pooled buffer (#1035).
@@ -254,6 +263,7 @@ namespace TurboHTTP.Files
 
             // The request owns the body from here and disposes it; a failure below must not dispose it again.
             request.WithHeader("Content-Type", GetContentType());
+            return request;
         }
 
         /// <summary>
