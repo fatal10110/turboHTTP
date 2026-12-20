@@ -1,0 +1,2 @@
+Bearer
+Bearer realm="example", error="invalid_token", error_description="expired"

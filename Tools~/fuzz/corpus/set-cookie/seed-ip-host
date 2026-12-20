@@ -1,0 +1,2 @@
+ip=1; Domain=192.0.2.1
+ip2=2; Domain=0.2.1; Path=/x

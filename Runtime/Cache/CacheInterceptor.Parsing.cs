@@ -13,7 +13,7 @@ namespace TurboHTTP.Cache
         // recipients accept both argument forms. A comma inside a quoted-string does not end the directive (#458), so
         // the field names of no-cache="set-cookie, max-age=600" never become directives of their own. Every field line
         // is one list: a directive repeated on a later line is a duplicate too.
-        private static CacheControlDirectives ParseCacheControl(IReadOnlyList<string> values)
+        internal static CacheControlDirectives ParseCacheControl(IReadOnlyList<string> values)
         {
             bool noStore = false;
             bool noCache = false;
@@ -185,7 +185,7 @@ namespace TurboHTTP.Cache
             return unescaped == null ? value.Substring(start) : unescaped.ToString();
         }
 
-        private static DateTime? ResolveExpiry(
+        internal static DateTime? ResolveExpiry(
             DateTime nowUtc,
             CacheControlDirectives cacheControl,
             HttpHeaders headers)
@@ -237,7 +237,7 @@ namespace TurboHTTP.Cache
             headers.Set("Date", receivedAtUtc.ToString("r", CultureInfo.InvariantCulture));
         }
 
-        private static bool TryParseHttpDate(string value, out DateTime utc)
+        internal static bool TryParseHttpDate(string value, out DateTime utc)
         {
             utc = default;
             if (string.IsNullOrWhiteSpace(value))
@@ -367,7 +367,7 @@ namespace TurboHTTP.Cache
                 headers.Remove(connectionTokens[i]);
         }
 
-        private static int ParseAgeSeconds(HttpHeaders headers)
+        internal static int ParseAgeSeconds(HttpHeaders headers)
         {
             if (headers == null)
                 return 0;

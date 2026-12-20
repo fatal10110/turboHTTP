@@ -15,7 +15,7 @@ namespace TurboHTTP.Cache
 {
     public sealed partial class CacheInterceptor
     {
-        private static bool TryResolveVary(HttpHeaders headers, out string[] varyHeaders, out bool wildcard)
+        internal static bool TryResolveVary(HttpHeaders headers, out string[] varyHeaders, out bool wildcard)
         {
             wildcard = false;
             var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -102,7 +102,7 @@ namespace TurboHTTP.Cache
         // header values (API keys, tokens, cookies) never reach ICacheStorage keys, CacheEntry.VaryKey or persisted
         // variant records verbatim, only as a truncated SHA-256 of all the header's values (#465). The part always ends
         // with ';', so it never equals the unvaried "~" or the variant record token (#470).
-        private static string BuildVaryKey(HttpHeaders requestHeaders, IReadOnlyList<string> varyHeaders)
+        internal static string BuildVaryKey(HttpHeaders requestHeaders, IReadOnlyList<string> varyHeaders)
         {
             if (varyHeaders == null || varyHeaders.Count == 0)
                 return string.Empty;
@@ -127,7 +127,7 @@ namespace TurboHTTP.Cache
             return sb.ToString();
         }
 
-        private static string BuildSignature(IReadOnlyList<string> varyHeaders)
+        internal static string BuildSignature(IReadOnlyList<string> varyHeaders)
         {
             if (varyHeaders == null || varyHeaders.Count == 0)
                 return string.Empty;
@@ -135,7 +135,7 @@ namespace TurboHTTP.Cache
             return string.Join("\n", varyHeaders);
         }
 
-        private static string[] ParseSignature(string signature)
+        internal static string[] ParseSignature(string signature)
         {
             if (string.IsNullOrEmpty(signature))
                 return Array.Empty<string>();

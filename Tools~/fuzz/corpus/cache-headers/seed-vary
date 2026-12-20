@@ -1,0 +1,4 @@
+Vary: Accept-Encoding, accept-language
+Vary: X-Api-Key, accept-encoding
+X-Api-Key: secret-api-key-value-1234
+Accept-Encoding: gzip
