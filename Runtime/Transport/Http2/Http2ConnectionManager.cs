@@ -492,8 +492,6 @@ namespace TurboHTTP.Transport.Http2
                     // The lease was already transferred, so we own the stream.
                     newConnection = new Http2Connection(
                         tlsStream,
-                        host,
-                        port,
                         _options,
                         _streamingOptions);
                     tlsStream = null;

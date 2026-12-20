@@ -312,7 +312,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         private static (Http2Stream stream, OutcomeCountingHandler handler, Http2Connection connection) CreateOutcomeStream()
         {
             var request = new UHttpRequest(HttpMethod.GET, new Uri("https://outcome.local/h2"));
-            var connection = new Http2Connection(Stream.Null, "outcome.local", 443, new Http2Options(), new StreamingOptions());
+            var connection = new Http2Connection(Stream.Null, new Http2Options(), new StreamingOptions());
             var handler = new OutcomeCountingHandler();
             var stream = new Http2Stream();
             stream.Initialize(1, request, handler, new RequestContext(request), 65535, 65535, connection);

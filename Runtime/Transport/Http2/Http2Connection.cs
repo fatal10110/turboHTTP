@@ -20,7 +20,10 @@ namespace TurboHTTP.Transport.Http2
     /// </summary>
     internal partial class Http2Connection : IDisposable
     {
-        private const int DefaultConnectionReceiveWindowTargetBytes = 1024 * 1024;
+        // Floor of the connection-level receive window target (#679): the window the connection tops
+        // itself up to is derived from InitialWindowSize and MaxConnectionBufferedBytes, never below this
+        // unless the connection buffer is smaller.
+        internal const int DefaultConnectionReceiveWindowTargetBytes = 1024 * 1024;
         private const int RecentlyResetStreamSoftLimit = 512;
         private const int RecentlyResetStreamHardLimit = 1024;
         private static readonly TimeSpan DefaultMaintenanceInterval = TimeSpan.FromSeconds(5);
@@ -28,10 +31,6 @@ namespace TurboHTTP.Transport.Http2
         {
             ((Http2Stream)state).HandleRequestCancellation();
         };
-
-        // Connection identity
-        public string Host { get; }
-        public int Port { get; }
 
         // I/O
         private readonly Stream _stream;
@@ -190,6 +189,9 @@ namespace TurboHTTP.Transport.Http2
         internal int PerStreamReceiveBufferBytes => _perStreamReceiveBufferBytes;
         internal int StreamingSendBufferBytes => _streamingSendBufferBytes;
         internal int MaxConnectionBufferedBytes => _maxConnectionBufferedBytes;
+
+        /// <summary>The connection-level receive window the connection tops itself up to (#679).</summary>
+        internal int ConnectionReceiveWindowTarget => _connectionRecvWindowTarget;
         internal long StallTimeoutMilliseconds => _stallTimeoutMs;
 
         /// <summary><see cref="StreamingOptions.StreamingResponseIdleTimeoutMs"/> of this connection (0: off, #1227).</summary>
@@ -215,12 +217,16 @@ namespace TurboHTTP.Transport.Http2
         /// <summary>The <see cref="Http2ConnectionManager"/> key this connection was published under.</summary>
         internal string ManagerKey { get; set; }
 
+        /// <summary>
+        /// Creates a connection over <paramref name="stream"/>, which it owns from here on.
+        /// <paramref name="testTuning"/> replaces internal limits and timers in tests only; the
+        /// transport always passes null.
+        /// </summary>
         public Http2Connection(
             Stream stream,
-            string host,
-            int port,
             Http2Options options,
-            StreamingOptions streamingOptions)
+            StreamingOptions streamingOptions,
+            TestTuning testTuning = null)
         {
             if (options == null)
             {
@@ -232,8 +238,6 @@ namespace TurboHTTP.Transport.Http2
             }
 
             _stream = stream ?? throw new ArgumentNullException(nameof(stream));
-            Host = host ?? throw new ArgumentNullException(nameof(host));
-            Port = port;
             _codec = new Http2FrameCodec(stream);
             _hpackEncoder = new HpackEncoder();
             _maxHeaderBlockBytes = Math.Min(MaxHeaderBlockBytesCeiling,
@@ -242,32 +246,76 @@ namespace TurboHTTP.Transport.Http2
             _schemeHeader = "https";
             _localSettings = new Http2Settings(options);
             _streamingSendBufferBytes = streamingOptions.DefaultStreamingSendBufferBytes;
-            _perStreamReceiveBufferBytes = options.TestPerStreamReceiveBufferBytesOverride > 0
-                ? options.TestPerStreamReceiveBufferBytesOverride
-                : Math.Max(
-                    streamingOptions.DefaultHttp2PerStreamReceiveBufferBytes,
-                    Math.Max(_localSettings.InitialWindowSize, _localSettings.MaxFrameSize));
-            _maxConnectionBufferedBytes = options.TestMaxConnectionBufferedBytesOverride > 0
-                ? options.TestMaxConnectionBufferedBytesOverride
+            _maxConnectionBufferedBytes = testTuning?.MaxConnectionBufferedBytes > 0
+                ? testTuning.MaxConnectionBufferedBytes
                 : streamingOptions.MaxConnectionBufferedBytes;
-            _connectionRecvWindowTarget = Math.Max(
-                Http2Constants.DefaultInitialWindowSize,
-                Math.Min(DefaultConnectionReceiveWindowTargetBytes, _maxConnectionBufferedBytes));
+            _connectionRecvWindowTarget = DeriveConnectionReceiveWindowTarget(
+                _localSettings.InitialWindowSize, _maxConnectionBufferedBytes);
+            _perStreamReceiveBufferBytes = testTuning?.PerStreamReceiveBufferBytes > 0
+                ? testTuning.PerStreamReceiveBufferBytes
+                : DerivePerStreamReceiveBufferBytes(
+                    streamingOptions.DefaultHttp2PerStreamReceiveBufferBytes,
+                    _localSettings.InitialWindowSize,
+                    _localSettings.MaxFrameSize,
+                    _maxConnectionBufferedBytes,
+                    _connectionRecvWindowTarget);
             _expectContinueTimeoutMs = streamingOptions.ExpectContinueTimeoutMs;
             _streamingResponseIdleTimeoutMs = streamingOptions.StreamingResponseIdleTimeoutMs;
-            _stallTimeoutMs = options.TestStallTimeoutMillisecondsOverride > 0
-                ? options.TestStallTimeoutMillisecondsOverride
+            _stallTimeoutMs = testTuning?.StallTimeoutMilliseconds > 0
+                ? testTuning.StallTimeoutMilliseconds
                 : (long)TimeSpan.FromSeconds(streamingOptions.Http2StallTimeoutSeconds).TotalMilliseconds;
-            _maintenanceInterval = TimeSpan.FromMilliseconds(
-                options.TestMaintenanceIntervalMillisecondsOverride > 0
-                    ? options.TestMaintenanceIntervalMillisecondsOverride
-                    : (int)DefaultMaintenanceInterval.TotalMilliseconds);
+            _maintenanceInterval = testTuning?.MaintenanceIntervalMilliseconds > 0
+                ? TimeSpan.FromMilliseconds(testTuning.MaintenanceIntervalMilliseconds)
+                : DefaultMaintenanceInterval;
             _pingInterval = options.PingInterval;
             _pingTimeout = options.PingTimeout;
             _reuseProbeIdleTicks = ToStopwatchTicks(options.ReuseProbeIdleThreshold);
             _lastInboundTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
             _settingsAckSource = new ResettableValueTaskSource<bool>();
             _settingsAckSource.PrepareForUse();
+        }
+
+        /// <summary>
+        /// The connection-level receive window target (#679): max(65535, min(maxConnectionBufferedBytes,
+        /// max(1 MiB, initialWindowSize))). It is at least the protocol's initial window (RFC 9113
+        /// Section 6.9.2), grows with the stream window so one stream can use its whole window, and never
+        /// exceeds the connection buffer budget.
+        /// </summary>
+        internal static int DeriveConnectionReceiveWindowTarget(int initialWindowSize, int maxConnectionBufferedBytes) =>
+            Math.Max(
+                Http2Constants.DefaultInitialWindowSize,
+                Math.Min(maxConnectionBufferedBytes, Math.Max(DefaultConnectionReceiveWindowTargetBytes, initialWindowSize)));
+
+        /// <summary>
+        /// The per-stream receive buffer capacity (#679): the preferred size raised to the stream window and
+        /// the largest frame, so a peer that respects the window never overflows it, capped at the most one
+        /// stream can buffer. The connection grants no window while it buffers more than
+        /// <paramref name="maxConnectionBufferedBytes"/>, so one stream holds at most that budget plus one
+        /// connection window plus one frame; a larger capacity is never usable.
+        /// </summary>
+        internal static int DerivePerStreamReceiveBufferBytes(
+            int preferredBytes,
+            int initialWindowSize,
+            int maxFrameSize,
+            int maxConnectionBufferedBytes,
+            int connectionWindowTarget)
+        {
+            int required = Math.Max(preferredBytes, Math.Max(initialWindowSize, maxFrameSize));
+            long ceiling = (long)maxConnectionBufferedBytes + connectionWindowTarget + maxFrameSize;
+            return required <= ceiling ? required : (int)ceiling;
+        }
+
+        /// <summary>
+        /// Test-only replacements for limits and timers that have no public option (#521, #679). Kept out
+        /// of <see cref="Http2Options"/> so they never change what a client configures; a value of 0 keeps
+        /// the derived value.
+        /// </summary>
+        internal sealed class TestTuning
+        {
+            internal int PerStreamReceiveBufferBytes { get; set; }
+            internal int MaxConnectionBufferedBytes { get; set; }
+            internal int StallTimeoutMilliseconds { get; set; }
+            internal int MaintenanceIntervalMilliseconds { get; set; }
         }
 
         /// <summary>

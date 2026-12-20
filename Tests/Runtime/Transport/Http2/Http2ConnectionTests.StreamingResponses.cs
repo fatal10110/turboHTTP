@@ -377,8 +377,8 @@ namespace TurboHTTP.Tests.Transport.Http2
             AssertAsync.Run(async () =>
             {
                 using var cts = new CancellationTokenSource(15000);
-                var options = CreateTestHttp2Options(maxConnectionBufferedBytes: 47 * 1024);
-                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token, options);
+                var tuning = CreateTestTuning(maxConnectionBufferedBytes: 47 * 1024);
+                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token, testTuning: tuning);
                 var serverCodec = new Http2FrameCodec(serverStream);
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/connection-cap"));
@@ -532,8 +532,8 @@ namespace TurboHTTP.Tests.Transport.Http2
             AssertAsync.Run(async () =>
             {
                 using var cts = new CancellationTokenSource(15000);
-                var options = CreateTestHttp2Options(perStreamReceiveBufferBytes: 1024);
-                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token, options);
+                var tuning = CreateTestTuning(perStreamReceiveBufferBytes: 1024);
+                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token, testTuning: tuning);
                 var serverCodec = new Http2FrameCodec(serverStream);
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/buffer-full"));
@@ -582,10 +582,10 @@ namespace TurboHTTP.Tests.Transport.Http2
             AssertAsync.Run(async () =>
             {
                 using var cts = new CancellationTokenSource(20000);
-                var options = CreateTestHttp2Options(
+                var tuning = CreateTestTuning(
                     stallTimeoutMilliseconds: 250,
                     maintenanceIntervalMilliseconds: 50);
-                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token, options);
+                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token, testTuning: tuning);
                 var serverCodec = new Http2FrameCodec(serverStream);
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/stall"));

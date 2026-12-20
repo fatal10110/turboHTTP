@@ -3,7 +3,10 @@ using System;
 namespace TurboHTTP.Core
 {
     /// <summary>
-    /// Runtime-configurable thresholds for buffered and streaming request/response paths.
+    /// Runtime-configurable thresholds for buffered and streaming request/response paths. Members read
+    /// by only one protocol say so (HTTP/1.1 only, HTTP/2 only).
+    /// Assigning any property, even to its default value, counts as configuring these options: a client
+    /// built from them then creates its own transport instead of sharing the default one.
     /// </summary>
     public sealed class StreamingOptions
     {
@@ -27,71 +30,126 @@ namespace TurboHTTP.Core
         private long? _autoExpectContinueThresholdBytes;
         private int _streamingResponseIdleTimeoutMs;
 
-        /// <summary>Largest buffered request body sent together with its headers in one write. Default 32 KiB. Must be positive.</summary>
+        // Set by every setter, even when it assigns the default value (#184, #521), so IsDefault()
+        // means "never configured", not "equal to the defaults".
+        private bool _explicitlySet;
+
+        /// <summary>HTTP/1.1 only: largest buffered request body sent together with its headers in one write. Default 32 KiB. Must be positive.</summary>
         public int SmallBufferedRequestThresholdBytes
         {
             get => _smallBufferedRequestThresholdBytes;
-            set => _smallBufferedRequestThresholdBytes = ValidatePositive(value, nameof(SmallBufferedRequestThresholdBytes));
+            set
+            {
+                _smallBufferedRequestThresholdBytes = ValidatePositive(value, nameof(SmallBufferedRequestThresholdBytes));
+                _explicitlySet = true;
+            }
         }
 
-        /// <summary>Chunk size for sending a streamed request body. Default 32 KiB. Must be positive.</summary>
+        /// <summary>HTTP/1.1 and HTTP/2: chunk size for sending a streamed request body. Default 32 KiB. Must be positive.</summary>
         public int DefaultStreamingSendBufferBytes
         {
             get => _defaultStreamingSendBufferBytes;
-            set => _defaultStreamingSendBufferBytes = ValidatePositive(value, nameof(DefaultStreamingSendBufferBytes));
-        }
-
-        /// <summary>Buffer size for reading a streamed HTTP/1.1 response body. Default 64 KiB. Must be positive.</summary>
-        public int DefaultStreamingReceiveBufferBytes
-        {
-            get => _defaultStreamingReceiveBufferBytes;
-            set => _defaultStreamingReceiveBufferBytes = ValidatePositive(value, nameof(DefaultStreamingReceiveBufferBytes));
+            set
+            {
+                _defaultStreamingSendBufferBytes = ValidatePositive(value, nameof(DefaultStreamingSendBufferBytes));
+                _explicitlySet = true;
+            }
         }
 
         /// <summary>
-        /// Preferred buffered receive capacity per HTTP/2 stream.
-        /// The effective transport buffer may be raised to satisfy the negotiated
-        /// flow-control window or max frame size required by the connection.
+        /// HTTP/1.1 only: size, in bytes, of the drain buffer an HTTP/1.1 response body uses to read and
+        /// discard body bytes nobody will consume, so the connection can be reused. A drain the caller
+        /// asks for reads in chunks of this size; the drain of a body disposed unread reads at most
+        /// min(this value, <see cref="BufferedDrainReuseThresholdBytes"/>) at a time. Despite its name it
+        /// does not size the socket receive buffers: the HTTP/1.1 response reader keeps its own fixed
+        /// buffers, whatever this value is. HTTP/2 does not read it (its per-stream buffer is
+        /// <see cref="DefaultHttp2PerStreamReceiveBufferBytes"/>). Default 64 KiB. Must be positive.
+        /// </summary>
+        public int DefaultStreamingReceiveBufferBytes
+        {
+            get => _defaultStreamingReceiveBufferBytes;
+            set
+            {
+                _defaultStreamingReceiveBufferBytes = ValidatePositive(value, nameof(DefaultStreamingReceiveBufferBytes));
+                _explicitlySet = true;
+            }
+        }
+
+        /// <summary>
+        /// HTTP/2 only: preferred capacity, in bytes, of the unread response body one HTTP/2 stream may
+        /// buffer. The connection raises it to at least <see cref="Http2Options.InitialWindowSize"/> and
+        /// <see cref="Http2Options.MaxFrameSize"/>, so a peer that respects the stream window never
+        /// overflows it, and caps it at the most one stream can ever buffer:
+        /// <see cref="MaxConnectionBufferedBytes"/> plus one connection window plus one frame (the
+        /// connection stops granting window while it buffers more than
+        /// <see cref="MaxConnectionBufferedBytes"/>). A stream that overflows it is reset. Default 256 KiB.
+        /// Must be positive.
         /// </summary>
         public int DefaultHttp2PerStreamReceiveBufferBytes
         {
             get => _defaultHttp2PerStreamReceiveBufferBytes;
-            set => _defaultHttp2PerStreamReceiveBufferBytes = ValidatePositive(value, nameof(DefaultHttp2PerStreamReceiveBufferBytes));
+            set
+            {
+                _defaultHttp2PerStreamReceiveBufferBytes = ValidatePositive(value, nameof(DefaultHttp2PerStreamReceiveBufferBytes));
+                _explicitlySet = true;
+            }
         }
 
-        /// <summary>Most bytes of an unread body that are drained to keep the connection reusable; a larger body closes the connection instead. Default 64 KiB. Must be positive.</summary>
+        /// <summary>HTTP/1.1 only: most bytes of an unread body that are drained to keep the connection reusable; a larger body closes the connection instead. Default 64 KiB. Must be positive.</summary>
         public int BufferedDrainReuseThresholdBytes
         {
             get => _bufferedDrainReuseThresholdBytes;
-            set => _bufferedDrainReuseThresholdBytes = ValidatePositive(value, nameof(BufferedDrainReuseThresholdBytes));
-        }
-
-        /// <summary>Upper bound on received HTTP/2 data buffered for one connection across all its streams. Default 8 MiB. Must be positive.</summary>
-        public int MaxConnectionBufferedBytes
-        {
-            get => _maxConnectionBufferedBytes;
-            set => _maxConnectionBufferedBytes = ValidatePositive(value, nameof(MaxConnectionBufferedBytes));
+            set
+            {
+                _bufferedDrainReuseThresholdBytes = ValidatePositive(value, nameof(BufferedDrainReuseThresholdBytes));
+                _explicitlySet = true;
+            }
         }
 
         /// <summary>
-        /// Seconds an HTTP/2 connection waits without progress before it gives up: a buffered response
+        /// HTTP/2 only: upper bound on received response data buffered unread for one connection across
+        /// all its streams. While more is buffered, the connection sends no connection-level
+        /// WINDOW_UPDATE, so the peer stops sending (RFC 9113 Section 6.9). It also caps the
+        /// connection-level receive window (see <see cref="Http2Options.InitialWindowSize"/>). Default
+        /// 8 MiB. Must be positive.
+        /// </summary>
+        public int MaxConnectionBufferedBytes
+        {
+            get => _maxConnectionBufferedBytes;
+            set
+            {
+                _maxConnectionBufferedBytes = ValidatePositive(value, nameof(MaxConnectionBufferedBytes));
+                _explicitlySet = true;
+            }
+        }
+
+        /// <summary>
+        /// HTTP/2 only: seconds an HTTP/2 connection waits without progress before it gives up: a buffered response
         /// body the consumer stopped reading is aborted, and a frame write the peer stopped accepting
         /// fails the whole connection with a network error. Default 60.
         /// </summary>
         public int Http2StallTimeoutSeconds
         {
             get => _http2StallTimeoutSeconds;
-            set => _http2StallTimeoutSeconds = ValidatePositive(value, nameof(Http2StallTimeoutSeconds));
+            set
+            {
+                _http2StallTimeoutSeconds = ValidatePositive(value, nameof(Http2StallTimeoutSeconds));
+                _explicitlySet = true;
+            }
         }
 
         /// <summary>
-        /// Timeout in milliseconds to wait for a 100 Continue response before proceeding
-        /// with request body transmission.
+        /// HTTP/1.1 and HTTP/2: timeout in milliseconds to wait for a 100 Continue response before
+        /// proceeding with request body transmission.
         /// </summary>
         public int ExpectContinueTimeoutMs
         {
             get => _expectContinueTimeoutMs;
-            set => _expectContinueTimeoutMs = ValidatePositive(value, nameof(ExpectContinueTimeoutMs));
+            set
+            {
+                _expectContinueTimeoutMs = ValidatePositive(value, nameof(ExpectContinueTimeoutMs));
+                _explicitlySet = true;
+            }
         }
 
         /// <summary>
@@ -102,9 +160,13 @@ namespace TurboHTTP.Core
         public long? AutoExpectContinueThresholdBytes
         {
             get => _autoExpectContinueThresholdBytes;
-            set => _autoExpectContinueThresholdBytes = ValidateNonNegativeNullable(
-                value,
-                nameof(AutoExpectContinueThresholdBytes));
+            set
+            {
+                _autoExpectContinueThresholdBytes = ValidateNonNegativeNullable(
+                    value,
+                    nameof(AutoExpectContinueThresholdBytes));
+                _explicitlySet = true;
+            }
         }
 
         /// <summary>
@@ -122,10 +184,14 @@ namespace TurboHTTP.Core
         public int StreamingResponseIdleTimeoutMs
         {
             get => _streamingResponseIdleTimeoutMs;
-            set => _streamingResponseIdleTimeoutMs = ValidateNonNegative(value, nameof(StreamingResponseIdleTimeoutMs));
+            set
+            {
+                _streamingResponseIdleTimeoutMs = ValidateNonNegative(value, nameof(StreamingResponseIdleTimeoutMs));
+                _explicitlySet = true;
+            }
         }
 
-        /// <summary>Returns a copy of these options.</summary>
+        /// <summary>Returns a copy of these options, including whether any option was configured.</summary>
         public StreamingOptions Clone()
         {
             return new StreamingOptions
@@ -139,22 +205,19 @@ namespace TurboHTTP.Core
                 _http2StallTimeoutSeconds = _http2StallTimeoutSeconds,
                 _expectContinueTimeoutMs = _expectContinueTimeoutMs,
                 _autoExpectContinueThresholdBytes = _autoExpectContinueThresholdBytes,
-                _streamingResponseIdleTimeoutMs = _streamingResponseIdleTimeoutMs
+                _streamingResponseIdleTimeoutMs = _streamingResponseIdleTimeoutMs,
+                _explicitlySet = _explicitlySet
             };
         }
 
+        /// <summary>
+        /// True when no option was ever assigned. Assigning a value equal to its default still counts as
+        /// configured (#521, the same rule as <see cref="ConnectionPoolOptions"/>, #184), so the client then
+        /// builds a dedicated transport from these options.
+        /// </summary>
         internal bool IsDefault()
         {
-            return _smallBufferedRequestThresholdBytes == DefaultSmallBufferedRequestThresholdBytesValue &&
-                   _defaultStreamingSendBufferBytes == DefaultStreamingSendBufferBytesValue &&
-                   _defaultStreamingReceiveBufferBytes == DefaultStreamingReceiveBufferBytesValue &&
-                   _defaultHttp2PerStreamReceiveBufferBytes == DefaultHttp2PerStreamReceiveBufferBytesValue &&
-                   _bufferedDrainReuseThresholdBytes == DefaultBufferedDrainReuseThresholdBytesValue &&
-                   _maxConnectionBufferedBytes == DefaultMaxConnectionBufferedBytesValue &&
-                   _http2StallTimeoutSeconds == DefaultHttp2StallTimeoutSecondsValue &&
-                   _expectContinueTimeoutMs == DefaultExpectContinueTimeoutMsValue &&
-                   !_autoExpectContinueThresholdBytes.HasValue &&
-                   _streamingResponseIdleTimeoutMs == 0;
+            return !_explicitlySet;
         }
 
         private static int ValidatePositive(int value, string paramName)

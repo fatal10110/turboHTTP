@@ -466,7 +466,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         {
             var request = new UHttpRequest(HttpMethod.GET, new Uri("https://flood.local/h2"));
             var connection = new Http2Connection(
-                Stream.Null, "flood.local", 443, new Http2Options(), new StreamingOptions());
+                Stream.Null, new Http2Options(), new StreamingOptions());
             var stream = new Http2Stream();
             stream.Initialize(1, request, NoOpHttpHandler.Instance, new RequestContext(request), 65535, 65535, connection);
             return (request, connection, new Http2ResponseBodySource(connection, stream, length, completed: false));

@@ -18,10 +18,11 @@ namespace TurboHTTP.Tests.Core
         }
 
         [Test]
-        public void IsDefault_TreatsPushDisabledAsDefault()
+        public void IsDefault_FalseOnceEnablePushIsAssigned()
         {
             Assert.IsTrue(new Http2Options().IsDefault());
-            Assert.IsTrue(new Http2Options { EnablePush = false }.IsDefault());
+            // #521: assigning the default value is still a configuration (explicit-set rule, #184).
+            Assert.IsFalse(new Http2Options { EnablePush = false }.IsDefault());
             Assert.IsFalse(new Http2Options { EnablePush = true }.IsDefault());
         }
 
