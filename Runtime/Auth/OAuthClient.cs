@@ -175,7 +175,7 @@ namespace TurboHTTP.Auth
         }
 
         /// <summary>Exchanges an authorization code for an OAuth token. The token request does not follow redirects. When the response carries an ID token, its <c>iss</c> (against <see cref="OAuthConfig.Issuer"/> when set), <c>aud</c>/<c>azp</c> (the client id), <c>exp</c> and <c>nonce</c> (against <see cref="OAuthCodeExchangeRequest.Nonce"/> when set) claims are validated (OpenID Connect Core 1.0 section 3.1.3.7); the signature is not. A <see cref="OAuthConfig.UseOidcDiscovery"/> config without a <see cref="OAuthConfig.TokenEndpoint"/> gets it from the issuer's discovery document first.</summary>
-        /// <exception cref="OAuthException">The token endpoint answered with an error status (<see cref="OAuthException.Error"/> holds the RFC 6749 section 5.2 code when the body carried one), the token response is invalid, an ID token required by the <c>openid</c> scope is missing, or the ID token fails claim validation.</exception>
+        /// <exception cref="OAuthException">TurboHTTP.JSON is not registered (<see cref="UHttpErrorType.InvalidRequest"/>, checked before any request is sent; the message names the module), the token endpoint answered with an error status (<see cref="OAuthException.Error"/> holds the RFC 6749 section 5.2 code when the body carried one), the token response is invalid, an ID token required by the <c>openid</c> scope is missing, or the ID token fails claim validation.</exception>
         /// <exception cref="UHttpException">The request failed, or the token endpoint answered with a redirect.</exception>
         /// <remarks>When <see cref="OAuthCodeExchangeRequest.TokenStoreKey"/> is set, the validated token is stored under it in <see cref="TokenStore"/> (a token that fails validation is not stored); once the token response is received that write is not cancelled by <paramref name="ct"/>. When it is blank, nothing is stored.</remarks>
         /// <exception cref="InvalidOperationException">Discovery was needed and the document failed validation or names another issuer.</exception>
@@ -190,6 +190,8 @@ namespace TurboHTTP.Auth
                 throw new ArgumentException("Authorization code is required.", nameof(request));
 
             request.Config.Validate();
+            // Before discovery and the POST (#753): the authorization code is single-use.
+            ThrowIfJsonModuleMissing();
             // Read before the first await, like every other request field (#751).
             var storeKey = string.IsNullOrWhiteSpace(request.TokenStoreKey) ? null : request.TokenStoreKey;
             var code = request.AuthorizationCode;
@@ -238,7 +240,9 @@ namespace TurboHTTP.Auth
         /// (OpenID Connect Core 1.0 section 12.2); a rejected one leaves the stored token unchanged. A refresh
         /// response without an ID token keeps the stored one.
         /// </remarks>
-        /// <exception cref="OAuthException">No refresh token is available, the token endpoint answered
+        /// <exception cref="OAuthException">TurboHTTP.JSON is not registered
+        /// (<see cref="UHttpErrorType.InvalidRequest"/>, checked before any request is sent; the message
+        /// names the module), no refresh token is available, the token endpoint answered
         /// with an error (only <c>invalid_grant</c> removes the stored token and sets
         /// <see cref="OAuthException.ReauthorizationRequired"/>), or the token response or its ID token
         /// failed validation.</exception>
@@ -255,6 +259,7 @@ namespace TurboHTTP.Auth
                 throw new ArgumentException("Refresh token is required.", nameof(request));
 
             request.Config.Validate();
+            ThrowIfJsonModuleMissing();
 
             var key = string.IsNullOrWhiteSpace(request.TokenStoreKey)
                 ? BuildTokenStoreKey(request.Config, request.Scope)
@@ -285,7 +290,9 @@ namespace TurboHTTP.Auth
         /// <param name="ct">Cancels this caller's wait; a refresh shared with other callers continues.</param>
         /// <returns>The replacement token, or <c>null</c> when the store holds no token for
         /// <paramref name="key"/> and <paramref name="rejectedAccessToken"/> is set.</returns>
-        /// <exception cref="OAuthException">No refresh token is available, or the token endpoint
+        /// <exception cref="OAuthException">TurboHTTP.JSON is not registered
+        /// (<see cref="UHttpErrorType.InvalidRequest"/>, checked before any request is sent; the message
+        /// names the module), no refresh token is available, or the token endpoint
         /// rejected the refresh (<see cref="OAuthException.Error"/>; for <c>invalid_grant</c> the stored
         /// token is removed and <see cref="OAuthException.ReauthorizationRequired"/> is set), or the
         /// token response or its ID token failed validation.</exception>
@@ -305,6 +312,7 @@ namespace TurboHTTP.Auth
                 throw new ArgumentException("Config is required.", nameof(refreshRequest));
 
             refreshRequest.Config.Validate();
+            ThrowIfJsonModuleMissing();
             var scope = refreshRequest.Scope;
             var refreshToken = refreshRequest.RefreshToken;
 
@@ -322,7 +330,7 @@ namespace TurboHTTP.Auth
         /// <summary>Fetches the provider metadata document (OpenID Connect Discovery; RFC 8414) from <paramref name="discoveryEndpoint"/>, which must be <c>https://</c> or a localhost URI and a well-known URL: <c>{issuer}/.well-known/openid-configuration</c> (OpenID Connect Discovery 1.0 section 4.1) or <c>https://host/.well-known/{suffix}{issuer path}</c> (RFC 8414 section 3.1); a query is allowed and ignored for the issuer. The request carries no authorization and does not follow redirects. The document's <c>issuer</c> must be present, absolute, <c>https</c> (loopback <c>http</c> only for a loopback endpoint) and identical, as a string, to the issuer the URL was built from (that issuer with or without its terminating <c>/</c>, which the URL construction removes) (OpenID Connect Discovery 1.0 section 4.3, RFC 8414 section 3.3). Missing endpoint fields are <c>null</c>. Thread-safe.</summary>
         /// <exception cref="ArgumentException">The endpoint is not https and not localhost, contains user information, or is not a well-known discovery URL.</exception>
         /// <exception cref="UHttpException">The request failed, or the server answered with a non-2xx status, a redirect included.</exception>
-        /// <exception cref="InvalidOperationException">The document's <c>issuer</c> is missing, is not an absolute https URL, or is not identical to the expected issuer.</exception>
+        /// <exception cref="InvalidOperationException">TurboHTTP.JSON is not registered (checked before the request is sent; the message names the module), the document is not valid JSON, or its <c>issuer</c> is missing, is not an absolute https URL, or is not identical to the expected issuer.</exception>
         /// <exception cref="ObjectDisposedException">The client is disposed.</exception>
         public async Task<OpenIdProviderMetadata> DiscoverAsync(Uri discoveryEndpoint, CancellationToken ct)
         {
@@ -350,6 +358,9 @@ namespace TurboHTTP.Auth
                     nameof(discoveryEndpoint));
             }
 
+            // Before the GET (#753); the bridge's message names TurboHTTP.JSON.
+            ProjectJsonBridge.GetRequiredDom("OIDC discovery");
+
             // No redirects (#752): RFC 8414 section 3.3 binds the issuer to the URL the metadata came from.
             using var response = await _client.Get(discoveryEndpoint.OriginalString)
                 .WithMetadata(AuthInterceptor.SkipAuthMetadataKey, true)
@@ -375,7 +386,7 @@ namespace TurboHTTP.Auth
         /// <summary>Returns the stored token for <paramref name="key"/>, refreshing it first when it is expired (or within the refresh skew of expiring) and a refresh token and <paramref name="refreshRequest"/> are available. Concurrent callers for one key share a single refresh. Thread-safe.</summary>
         /// <returns>The token, or <c>null</c> when nothing is stored under the key, or when the stored token has expired and cannot be refreshed (<paramref name="refreshRequest"/> is <c>null</c> or the token has no refresh token). Without a refresh, a token within the refresh skew of expiring but not yet expired is returned as stored. A stored token that has expired is never returned without a refresh. The <paramref name="refreshRequest"/> object is not modified.</returns>
         /// <exception cref="ArgumentException"><paramref name="key"/> is blank, or <paramref name="refreshRequest"/> has no config.</exception>
-        /// <exception cref="OAuthException">The refresh failed: see <see cref="RefreshTokenAsync"/>.</exception>
+        /// <exception cref="OAuthException">A refresh was needed and failed, or TurboHTTP.JSON is not registered (checked before the refresh request is sent): see <see cref="RefreshTokenAsync"/>.</exception>
         /// <exception cref="ObjectDisposedException">The client is disposed.</exception>
         /// <exception cref="UHttpException">The token request or, when discovery was needed, the discovery request failed.</exception>
         /// <exception cref="InvalidOperationException">Discovery was needed and the document failed validation (see <see cref="DiscoverAsync"/>) or names another issuer.</exception>
@@ -401,6 +412,7 @@ namespace TurboHTTP.Auth
 
             if (refreshRequest.Config == null)
                 throw new ArgumentException("Config is required.", nameof(refreshRequest));
+            ThrowIfJsonModuleMissing();
             var scope = refreshRequest.Scope;
             var config = await ResolveConfigAsync(refreshRequest.Config, ct).ConfigureAwait(false);
 
@@ -790,16 +802,36 @@ namespace TurboHTTP.Auth
                 .Replace('/', '_');
         }
 
+        private const string JsonRequiredBy = "OAuth token parsing";
+
         private static Dictionary<string, object> DeserializeToDictionary(string json)
         {
             // The document model is always LiteJson, so a custom JsonSerializer.Default cannot turn the
             // token response into a tree this code does not read (#1034).
-            var result = ProjectJsonBridge.DeserializeDom(json, requiredBy: "OAuth token parsing");
+            var result = ProjectJsonBridge.DeserializeDom(json, JsonRequiredBy);
             return result as Dictionary<string, object> ?? new Dictionary<string, object>(StringComparer.Ordinal);
+        }
+
+        // A missing TurboHTTP.JSON is a configuration error, not a bad response (#1550), and the token
+        // methods check it before any request is sent (#753), so a single-use authorization code or a
+        // refresh token is not spent on a response that cannot be parsed. The message is the bridge's
+        // fixed text, naming the module and the feature: no token, code or secret.
+        private static void ThrowIfJsonModuleMissing()
+        {
+            try
+            {
+                ProjectJsonBridge.GetRequiredDom(JsonRequiredBy);
+            }
+            catch (InvalidOperationException ex)
+            {
+                throw new OAuthException(UHttpErrorType.InvalidRequest, ex.Message, innerException: ex);
+            }
         }
 
         private static Dictionary<string, object> ParseJsonObject(string json, string what)
         {
+            // Outside the try: only a parse failure is "not valid JSON" (#1550).
+            ThrowIfJsonModuleMissing();
             try
             {
                 return DeserializeToDictionary(json);
@@ -833,7 +865,9 @@ namespace TurboHTTP.Auth
                 }
                 catch (InvalidOperationException)
                 {
-                    // Not JSON: the response carries no RFC 6749 section 5.2 parameters.
+                    // Not JSON: the response carries no RFC 6749 section 5.2 parameters. Every token
+                    // method checks for TurboHTTP.JSON before the POST, so only a registration
+                    // cleared during the request lands here; the status error is still reported.
                 }
 
                 if (data != null)

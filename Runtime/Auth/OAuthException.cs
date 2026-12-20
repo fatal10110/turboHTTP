@@ -8,7 +8,8 @@ namespace TurboHTTP.Auth
     /// An OAuth 2.0 token request failed: the token endpoint answered with an error (RFC 6749 section
     /// 5.2), its token response was unusable (missing <c>access_token</c>, an unsupported
     /// <c>token_type</c>, or an ID token that failed validation, OpenID Connect Core 1.0 sections
-    /// 3.1.3.7 and 12.2), or no refresh token is available.
+    /// 3.1.3.7 and 12.2), no refresh token is available, or TurboHTTP.JSON, which parses the token
+    /// response, is not registered.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -17,7 +18,8 @@ namespace TurboHTTP.Auth
     /// <see cref="AuthInterceptor"/>). <see cref="UHttpException.HttpError"/> has the type
     /// <see cref="UHttpErrorType.HttpError"/> and the token endpoint's status for an error response
     /// (retryable only for a 5xx status), <see cref="UHttpErrorType.InvalidRequest"/> when no refresh
-    /// token is available, and <see cref="UHttpErrorType.Unknown"/> for an unusable token response.
+    /// token is available or TurboHTTP.JSON is not registered (checked before any token request is
+    /// sent; the message names the module), and <see cref="UHttpErrorType.Unknown"/> for an unusable token response.
     /// </para>
     /// <para>
     /// The message never contains a token, a request body or <see cref="ErrorDescription"/>.
