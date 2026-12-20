@@ -464,7 +464,7 @@ namespace TurboHTTP.Cache
             }
         }
 
-        private readonly struct PreparedCacheEntry
+        internal readonly struct PreparedCacheEntry
         {
             public readonly CacheEntry Entry;
             public readonly string Signature;
@@ -1079,7 +1079,7 @@ namespace TurboHTTP.Cache
             return candidate.CachedAtUtc > current.CachedAtUtc;
         }
 
-        private PreparedCacheEntry PrepareEntryForStorage(
+        internal PreparedCacheEntry PrepareEntryForStorage(
             Uri requestUri,
             HttpHeaders requestHeaders,
             HttpStatusCode statusCode,
@@ -1096,15 +1096,55 @@ namespace TurboHTTP.Cache
             // the headers the cache looked up with, or null when they are the same request.
             requestHeaders = requestHeaders ?? new HttpHeaders();
 
+            // The stored copy; the shared builder evaluates it as received and then strips it (#481, #486).
+            return BuildEntryForStorage(
+                requestHeaders,
+                lookupRequestHeaders,
+                statusCode,
+                responseHeaders?.Clone() ?? new HttpHeaders(),
+                bodySnapshot,
+                trailers,
+                responseUrl ?? requestUri,
+                responseTimeUtc,
+                requestTimeUtc,
+                baseKey);
+        }
+
+        /// <summary>
+        /// The one storability decision and entry builder (#486), shared by a full response
+        /// (<see cref="PrepareEntryForStorage"/>) and a stored response freshened by a 304
+        /// (<see cref="MergeNotModifiedEntry"/>, RFC 9111 section 4.3.4), so the same header fields give the same
+        /// decision on both paths. Returns default when the response must not be stored.
+        /// </summary>
+        /// <param name="requestHeaders">The effective request's headers, as it left the pipeline (#495): the storage
+        /// rules and the Vary check read them.</param>
+        /// <param name="lookupRequestHeaders">The headers the cache looked up with, or null when they are
+        /// <paramref name="requestHeaders"/>: they select the variant (the key).</param>
+        /// <param name="headers">The response fields to store, a copy this method owns: evaluated as received, then
+        /// stripped of hop-by-hop fields and given a Date and the corrected Age; they become the entry's headers.</param>
+        /// <param name="responseTimeUtc">response_time (RFC 9111 section 4.2.3); null means now, without a response
+        /// delay.</param>
+        private PreparedCacheEntry BuildEntryForStorage(
+            HttpHeaders requestHeaders,
+            HttpHeaders lookupRequestHeaders,
+            HttpStatusCode statusCode,
+            HttpHeaders headers,
+            ReadOnlyMemory<byte> body,
+            HttpHeaders trailers,
+            Uri responseUrl,
+            DateTime? responseTimeUtc,
+            DateTime? requestTimeUtc,
+            string baseKey)
+        {
             // RFC 9110 section 7.6.1, RFC 9111 section 3.1: Cache-Control, Set-Cookie, Vary and Pragma are evaluated on
             // the fields as received; a field the Connection header names is dropped only from the stored copy (#481).
-            var responseHeadersForStorage = responseHeaders?.Clone() ?? new HttpHeaders();
-
-            var responseCacheControl = ParseCacheControl(responseHeadersForStorage.GetValues("Cache-Control"));
-            if (!PassesStorageRules(requestHeaders, responseHeadersForStorage, responseCacheControl))
+            var cacheControl = ParseCacheControl(headers.GetValues("Cache-Control"));
+            // A 304 can make the stored response unstorable (no-store, private) or arrive for a request that forbids
+            // storing (no-store, Authorization): the same rules as a full response (#487).
+            if (!PassesStorageRules(requestHeaders, headers, cacheControl))
                 return default;
 
-            if (!TryResolveVary(responseHeadersForStorage, out var varyHeaders, out var varyIsWildcard))
+            if (!TryResolveVary(headers, out var varyHeaders, out var varyIsWildcard))
                 return default;
             if (varyIsWildcard)
                 return default;
@@ -1115,27 +1155,28 @@ namespace TurboHTTP.Cache
                     return default;
             }
 
-            var pragmaNoCache = HasPragmaNoCache(responseHeadersForStorage);
-            StripHopByHopHeaders(responseHeadersForStorage);
+            var pragmaNoCache = HasPragmaNoCache(headers);
+            StripHopByHopHeaders(headers);
 
-            // response_time (RFC 9111 section 4.2.3): when the response arrived, not when this background store runs.
+            // response_time (RFC 9111 section 4.2.3): when the response (or the 304) arrived, not when this store runs;
+            // its Age is corrected by its request's response_delay.
             var nowUtc = responseTimeUtc ?? _utcNow();
-            EnsureDateHeader(responseHeadersForStorage, nowUtc);
+            EnsureDateHeader(headers, nowUtc);
             if (responseTimeUtc.HasValue)
-                ApplyResponseDelay(responseHeadersForStorage, requestTimeUtc, responseTimeUtc.Value);
-            var expiresAtUtc = ResolveExpiry(nowUtc, responseCacheControl, responseHeadersForStorage);
-            var eTag = responseHeadersForStorage.Get("ETag");
-            var lastModified = responseHeadersForStorage.Get("Last-Modified");
+                ApplyResponseDelay(headers, requestTimeUtc, responseTimeUtc.Value);
+            var expiresAtUtc = ResolveExpiry(nowUtc, cacheControl, headers);
+            var eTag = headers.Get("ETag");
+            var lastModified = headers.Get("Last-Modified");
             // no-cache validates before every reuse (RFC 9111 section 5.2.2.4); must-revalidate only forbids stale reuse
             // (section 5.2.2.2), so a fresh must-revalidate response is a HIT.
-            var alwaysValidate = responseCacheControl.NoCache || pragmaNoCache;
-            var noStaleReuse = responseCacheControl.MustRevalidate;
+            var alwaysValidate = cacheControl.NoCache || pragmaNoCache;
+            var noStaleReuse = cacheControl.MustRevalidate;
 
             if (!expiresAtUtc.HasValue
                 && !TryResolveMissingFreshness(
                     nowUtc,
                     statusCode,
-                    responseHeadersForStorage,
+                    headers,
                     alwaysValidate,
                     noStaleReuse,
                     eTag,
@@ -1149,7 +1190,7 @@ namespace TurboHTTP.Cache
             // it answers the effective request. Store only when both agree on every Vary-nominated header (#495);
             // the key is then the one a later lookup computes.
             if (lookupRequestHeaders != null &&
-                !VaryNominatedHeadersMatch(lookupRequestHeaders, requestHeaders, varyHeaders, responseHeadersForStorage))
+                !VaryNominatedHeadersMatch(lookupRequestHeaders, requestHeaders, varyHeaders, headers))
             {
                 return default;
             }
@@ -1161,16 +1202,16 @@ namespace TurboHTTP.Cache
             var entry = new CacheEntry(
                 key: storageKey,
                 statusCode: statusCode,
-                headers: responseHeadersForStorage,
-                body: bodySnapshot,
+                headers: headers,
+                body: body,
                 cachedAtUtc: nowUtc,
                 expiresAtUtc: expiresAtUtc,
                 eTag: eTag,
                 lastModified: lastModified,
-                responseUrl: responseUrl ?? requestUri,
+                responseUrl: responseUrl,
                 varyHeaders: varyHeaders,
                 varyKey: varyKey,
-                staleWhileRevalidate: responseCacheControl.StaleWhileRevalidate,
+                staleWhileRevalidate: cacheControl.StaleWhileRevalidate,
                 alwaysValidate: alwaysValidate,
                 noStaleReuse: noStaleReuse,
                 trailers: trailers).WithMonotonicAnchor(_utcNow(), _monotonicTimestamp());
@@ -1272,9 +1313,9 @@ namespace TurboHTTP.Cache
             return true;
         }
 
-        // storageRequestHeaders: the conditional request as it was sent (#495), for the storage rules; request.Headers
-        // still select the variant (the lookup-time headers).
-        private PreparedCacheEntry MergeNotModifiedEntry(
+        // storageRequestHeaders: the conditional request as it was sent (#495), for the storage rules and the Vary check;
+        // request.Headers still select the variant (the lookup-time headers).
+        internal PreparedCacheEntry MergeNotModifiedEntry(
             UHttpRequest request,
             HttpHeaders storageRequestHeaders,
             CacheEntry existing,
@@ -1310,73 +1351,20 @@ namespace TurboHTTP.Cache
                     mergedHeaders.Add(name, values[j]);
             }
 
-            // The fields as merged are evaluated before the 304's Connection-named fields leave the stored copy (#481).
-            if (!TryResolveVary(mergedHeaders, out var varyHeaders, out var varyIsWildcard))
-                return default;
-            if (varyIsWildcard)
-                return default;
-
-            if (TryResolveSensitiveVaryFlags(varyHeaders, out var hasCookieVary, out var hasAuthVary))
-            {
-                if ((hasCookieVary && !_policy.AllowVaryCookie) || (hasAuthVary && !_policy.AllowVaryAuthorization))
-                    return default;
-            }
-
-            var cacheControl = ParseCacheControl(mergedHeaders.GetValues("Cache-Control"));
-            // A 304 can make the stored response unstorable (no-store, private) or arrive for a request that forbids
-            // storing (no-store, Authorization): the same rules as a full response (#487).
-            if (!PassesStorageRules(storageRequestHeaders ?? request.Headers, mergedHeaders, cacheControl))
-                return default;
-
-            var pragmaNoCache = HasPragmaNoCache(mergedHeaders);
-            StripHopByHopHeaders(mergedHeaders);
-
-            // response_time of the 304; the 304's own Age is corrected by its revalidation request's response_delay.
-            var nowUtc = responseTimeUtc;
-            EnsureDateHeader(mergedHeaders, nowUtc);
-            ApplyResponseDelay(mergedHeaders, requestTimeUtc, nowUtc);
-            var expiresAtUtc = ResolveExpiry(nowUtc, cacheControl, mergedHeaders);
-            var eTag = mergedHeaders.Get("ETag");
-            var lastModified = mergedHeaders.Get("Last-Modified");
-            var alwaysValidate = cacheControl.NoCache || pragmaNoCache;
-            var noStaleReuse = cacheControl.MustRevalidate;
-
-            if (!expiresAtUtc.HasValue
-                && !TryResolveMissingFreshness(
-                    nowUtc,
-                    existing.StatusCode,
-                    mergedHeaders,
-                    alwaysValidate,
-                    noStaleReuse,
-                    eTag,
-                    lastModified,
-                    out expiresAtUtc))
-            {
-                return default;
-            }
-
-            var varyKey = BuildVaryKey(request.Headers, varyHeaders);
-            var storageKey = BuildStorageKey(baseKey, varyKey);
-            var signature = BuildSignature(varyHeaders);
-
-            var mergedEntry = new CacheEntry(
-                key: storageKey,
-                statusCode: existing.StatusCode,
-                headers: mergedHeaders,
-                body: existing.Body,
-                cachedAtUtc: nowUtc,
-                expiresAtUtc: expiresAtUtc,
-                eTag: eTag,
-                lastModified: lastModified,
-                responseUrl: existing.ResponseUrl,
-                varyHeaders: varyHeaders,
-                varyKey: varyKey,
-                staleWhileRevalidate: cacheControl.StaleWhileRevalidate,
-                alwaysValidate: alwaysValidate,
-                noStaleReuse: noStaleReuse,
-                trailers: existing.Trailers).WithMonotonicAnchor(_utcNow(), _monotonicTimestamp());
-
-            return new PreparedCacheEntry(mergedEntry, signature);
+            // The merged fields go through the same decision and builder as a full response (#486): the storage rules
+            // and the Vary check read the conditional request as it was sent, request.Headers select the variant.
+            var effectiveHeaders = storageRequestHeaders ?? request.Headers;
+            return BuildEntryForStorage(
+                effectiveHeaders,
+                ReferenceEquals(effectiveHeaders, request.Headers) ? null : request.Headers,
+                existing.StatusCode,
+                mergedHeaders,
+                existing.Body,
+                existing.Trailers,
+                existing.ResponseUrl,
+                responseTimeUtc,
+                requestTimeUtc,
+                baseKey);
         }
 
         private async Task ServeCachedEntryAsync(
