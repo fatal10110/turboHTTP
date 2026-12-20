@@ -145,11 +145,19 @@ namespace TurboHTTP.Tests.Transport
                     pair.Server.Close();
 
                     await AssertEndsAsync(receive, "the receive never ended");
-                    if (await EndedWithoutFailureAsync(receive))
-                        return;
 
+                    // The hook cancels whatever the completion carries, so even an end of stream
+                    // loses to the cancellation (#1526).
                     var oce = await AssertCanceledAsync(receive);
                     Assert.AreEqual(cts.Token, oce.CancellationToken, "cancelled with the caller's token");
+                    if (oce.InnerException == null)
+                    {
+                        // Android IL2CPP (emulator, API 33): the peer's FIN arrives ahead of its RST,
+                        // so the receive ended with end of stream and there is no socket error to keep.
+                        TestContext.WriteLine("the peer's FIN arrived before its reset: no socket error to keep on this runtime");
+                        return;
+                    }
+
                     Assert.IsInstanceOf<SocketException>(oce.InnerException, "the socket error is kept as the cause");
                 }
                 finally
