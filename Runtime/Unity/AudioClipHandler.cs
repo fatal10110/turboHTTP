@@ -338,8 +338,10 @@ namespace TurboHTTP.Unity
 
             try
             {
-                var decoded = await decoder
-                    .DecodeAsync(GetBodyMemory(response.Body), cancellationToken)
+                // The registry's audio decode limiter enforces the routing policy's
+                // MaxAudioDecodeConcurrency inside the decode slot (#960).
+                var decoded = await DecoderRegistry
+                    .DecodeAudioAsync(decoder, GetBodyMemory(response.Body), cancellationToken)
                     .ConfigureAwait(false);
 
                 // Control lane: a full user lane must not fail a clip that is already decoded; the
