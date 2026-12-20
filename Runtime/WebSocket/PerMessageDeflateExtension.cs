@@ -251,22 +251,9 @@ namespace TurboHTTP.WebSocket
             {
                 throw;
             }
-            catch (InvalidDataException ex)
-            {
-                throw new WebSocketException(
-                    WebSocketError.DecompressionFailed,
-                    "Failed to decompress incoming message payload.",
-                    ex);
-            }
-            catch (IOException ex)
-            {
-                throw new WebSocketException(
-                    WebSocketError.DecompressionFailed,
-                    "Failed to decompress incoming message payload.",
-                    ex);
-            }
             catch (Exception ex)
             {
+                // One clause for every inflater failure (InvalidDataException, IOException and the rest, #1134).
                 throw new WebSocketException(
                     WebSocketError.DecompressionFailed,
                     "Failed to decompress incoming message payload.",

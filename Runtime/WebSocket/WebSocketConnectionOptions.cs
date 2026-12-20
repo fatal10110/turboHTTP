@@ -381,7 +381,7 @@ namespace TurboHTTP.WebSocket
                         continue;
 
                     string token = SubProtocols[i].Trim();
-                    if (!IsHeaderToken(token))
+                    if (!WebSocketExtensionOffer.IsValidToken(token))
                     {
                         throw new ArgumentException(
                             "Sub-protocol entry is not a valid HTTP token: " + token,
@@ -423,43 +423,6 @@ namespace TurboHTTP.WebSocket
                 throw new ArgumentException(
                     "RequireNegotiatedExtensions requires at least one ExtensionFactories entry.");
             }
-        }
-
-        private static bool IsHeaderToken(string token)
-        {
-            if (string.IsNullOrEmpty(token))
-                return false;
-
-            for (int i = 0; i < token.Length; i++)
-            {
-                char c = token[i];
-                if (c <= 32 || c >= 127)
-                    return false;
-
-                switch (c)
-                {
-                    case '(':
-                    case ')':
-                    case '<':
-                    case '>':
-                    case '@':
-                    case ',':
-                    case ';':
-                    case ':':
-                    case '\\':
-                    case '"':
-                    case '/':
-                    case '[':
-                    case ']':
-                    case '?':
-                    case '=':
-                    case '{':
-                    case '}':
-                        return false;
-                }
-            }
-
-            return true;
         }
     }
 }
