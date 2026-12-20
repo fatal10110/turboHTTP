@@ -357,7 +357,8 @@ namespace TurboHTTP.Transport.Http2
                 // Credit the local receive window BEFORE the WINDOW_UPDATE is written (RFC 9113 Section
                 // 6.9). The read loop runs concurrently with this consumer: once the frame is on the wire
                 // the peer may send DATA using the new credit, and the read loop must already count it.
-                // Withdrawn again when the frame was not sent.
+                // Withdrawn again when the frame was not sent (SendWindowUpdateAsync returned false
+                // because the connection is shutting down, or the write threw).
                 stream.AdjustRecvWindowSize(flowControlledLength);
                 bool sent;
                 try
@@ -505,7 +506,7 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         internal void ScanForStalledStreams(long nowTick)
         {
-            long stallTimeoutMs = Volatile.Read(ref _stallTimeoutMs);
+            long stallTimeoutMs = _stallTimeoutMs;
             foreach (var kvp in _activeStreams)
             {
                 var stream = kvp.Value;
@@ -550,7 +551,7 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         private bool FailConnectionIfSendStalled()
         {
-            long stallTimeoutMs = Volatile.Read(ref _stallTimeoutMs);
+            long stallTimeoutMs = _stallTimeoutMs;
             if (!_codec.IsWriteStalled(Http2MonotonicClock.GetTimestamp(), stallTimeoutMs))
                 return false;
 
@@ -569,7 +570,7 @@ namespace TurboHTTP.Transport.Http2
 
         private void TrimRecentlyResetStreams(long nowTick, bool enforceHardLimit)
         {
-            long stallTimeoutMs = Volatile.Read(ref _stallTimeoutMs);
+            long stallTimeoutMs = _stallTimeoutMs;
             foreach (var kvp in _recentlyResetStreams)
             {
                 if (!Http2MonotonicClock.HasElapsedMilliseconds(kvp.Value, nowTick, stallTimeoutMs))

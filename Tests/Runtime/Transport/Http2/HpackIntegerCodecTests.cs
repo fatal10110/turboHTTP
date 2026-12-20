@@ -13,7 +13,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         public void Encode_10_Prefix5_SingleByte()
         {
             var output = new List<byte>();
-            HpackIntegerCodec.Encode(10, 5, 0x00, output);
+            Http2TestConveniences.EncodeInteger(10, 5, 0x00, output);
             Assert.AreEqual(1, output.Count);
             Assert.AreEqual(0x0A, output[0]);
         }
@@ -22,7 +22,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         public void Encode_1337_Prefix5_ThreeBytes()
         {
             var output = new List<byte>();
-            HpackIntegerCodec.Encode(1337, 5, 0x00, output);
+            Http2TestConveniences.EncodeInteger(1337, 5, 0x00, output);
             Assert.AreEqual(3, output.Count);
             Assert.AreEqual(0x1F, output[0]);
             Assert.AreEqual(0x9A, output[1]);
@@ -33,7 +33,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         public void Encode_42_Prefix8_SingleByte()
         {
             var output = new List<byte>();
-            HpackIntegerCodec.Encode(42, 8, 0x00, output);
+            Http2TestConveniences.EncodeInteger(42, 8, 0x00, output);
             Assert.AreEqual(1, output.Count);
             Assert.AreEqual(0x2A, output[0]);
         }
@@ -79,7 +79,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         public void Encode_31_Prefix5_TwoBytes()
         {
             var output = new List<byte>();
-            HpackIntegerCodec.Encode(31, 5, 0x00, output);
+            Http2TestConveniences.EncodeInteger(31, 5, 0x00, output);
             Assert.AreEqual(2, output.Count);
             Assert.AreEqual(0x1F, output[0]);
             Assert.AreEqual(0x00, output[1]);
@@ -91,7 +91,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             // 5 continuation bytes (m would reach 35 > 28)
             var data = new byte[] { 0x1F, 0x80, 0x80, 0x80, 0x80, 0x80 };
             int offset = 0;
-            Assert.Throws<HpackDecodingException>(() => HpackIntegerCodec.Decode(data, ref offset, 5));
+            Assert.Throws<HpackDecodingException>(() => Http2TestConveniences.DecodeInteger(data, ref offset, 5));
         }
 
         [Test]
@@ -100,7 +100,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             // Continuation bit set but no more data
             var data = new byte[] { 0x1F, 0x80 };
             int offset = 0;
-            Assert.Throws<HpackDecodingException>(() => HpackIntegerCodec.Decode(data, ref offset, 5));
+            Assert.Throws<HpackDecodingException>(() => Http2TestConveniences.DecodeInteger(data, ref offset, 5));
         }
 
         [Test]
@@ -108,7 +108,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         {
             var data = new byte[] { 0x0A };
             int offset = 0;
-            HpackIntegerCodec.Decode(data, ref offset, 5);
+            Http2TestConveniences.DecodeInteger(data, ref offset, 5);
             Assert.AreEqual(1, offset);
         }
 
@@ -117,7 +117,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         {
             var data = new byte[] { 0x1F, 0x9A, 0x0A };
             int offset = 0;
-            int value = HpackIntegerCodec.Decode(data, ref offset, 5);
+            int value = Http2TestConveniences.DecodeInteger(data, ref offset, 5);
             Assert.AreEqual(1337, value);
             Assert.AreEqual(3, offset);
         }
@@ -127,7 +127,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         {
             var output = new List<byte>();
             // 0x80 prefix byte with 7-bit prefix, value 2
-            HpackIntegerCodec.Encode(2, 7, 0x80, output);
+            Http2TestConveniences.EncodeInteger(2, 7, 0x80, output);
             Assert.AreEqual(1, output.Count);
             Assert.AreEqual(0x82, output[0]); // 1000_0010
         }
@@ -135,10 +135,10 @@ namespace TurboHTTP.Tests.Transport.Http2
         private static void AssertRoundTrip(int value, int prefixBits)
         {
             var output = new List<byte>();
-            HpackIntegerCodec.Encode(value, prefixBits, 0x00, output);
+            Http2TestConveniences.EncodeInteger(value, prefixBits, 0x00, output);
 
             int offset = 0;
-            int decoded = HpackIntegerCodec.Decode(output.ToArray(), ref offset, prefixBits);
+            int decoded = Http2TestConveniences.DecodeInteger(output.ToArray(), ref offset, prefixBits);
             Assert.AreEqual(value, decoded, $"Round-trip failed for value={value}, prefix={prefixBits}");
             Assert.AreEqual(output.Count, offset);
         }

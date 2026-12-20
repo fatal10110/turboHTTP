@@ -5,7 +5,7 @@ using TurboHTTP.Core;
 namespace TurboHTTP.Transport.Http2
 {
     /// <summary>
-    /// HTTP/2 connection settings. RFC 7540 Section 6.5, 6.5.2.
+    /// HTTP/2 connection settings. RFC 9113 Sections 6.5, 6.5.2.
     /// Tracks server-sent settings. Provides serialization for client settings.
     /// </summary>
     internal class Http2Settings
@@ -41,7 +41,7 @@ namespace TurboHTTP.Transport.Http2
 
         /// <summary>
         /// Apply a single setting received from the server.
-        /// Validates per RFC 7540 Section 6.5.2.
+        /// Validates per RFC 9113 Section 6.5.2.
         /// </summary>
         public void Apply(Http2SettingId id, uint value)
         {
@@ -63,14 +63,14 @@ namespace TurboHTTP.Transport.Http2
                     break;
 
                 case Http2SettingId.InitialWindowSize:
-                    if (value > 2147483647)
+                    if (value > Http2Constants.MaxWindowSize)
                         throw new Http2ProtocolException(Http2ErrorCode.FlowControlError,
                             "INITIAL_WINDOW_SIZE exceeds maximum");
                     InitialWindowSize = (int)value;
                     break;
 
                 case Http2SettingId.MaxFrameSize:
-                    if (value < 16384 || value > 16777215)
+                    if (value < Http2Constants.MaxFrameSizeMin || value > Http2Constants.MaxFrameSizeMax)
                         throw new Http2ProtocolException(Http2ErrorCode.ProtocolError,
                             "MAX_FRAME_SIZE out of range");
                     MaxFrameSize = (int)value;
@@ -81,7 +81,7 @@ namespace TurboHTTP.Transport.Http2
                     break;
 
                 default:
-                    // Unknown settings MUST be ignored (RFC 7540 Section 6.5.2)
+                    // Unknown settings MUST be ignored (RFC 9113 Section 6.5.2)
                     break;
             }
         }
