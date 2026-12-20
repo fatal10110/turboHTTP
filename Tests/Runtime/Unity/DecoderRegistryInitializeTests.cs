@@ -146,8 +146,12 @@ namespace TurboHTTP.Tests.UnityModule
 
             decoder.Open();
 
-            Assert.IsTrue(SpinWait.SpinUntil(() => second.IsCompleted, Bound), "the second decode gets the freed slot");
-            Assert.AreEqual(TaskStatus.RanToCompletion, first.Status);
+            // Release hands the slot to the second decode on another thread, so it can complete
+            // before the first decode's own result is set: wait for both.
+            Assert.IsTrue(
+                SpinWait.SpinUntil(() => first.IsCompleted && second.IsCompleted, Bound),
+                "the second decode gets the freed slot");
+            Assert.AreEqual(TaskStatus.RanToCompletion, first.Status, first.Exception?.ToString());
             Assert.AreEqual(TaskStatus.RanToCompletion, second.Status, second.Exception?.ToString());
             Assert.AreEqual(2, decoder.Entered);
             Assert.AreEqual(1, DecoderRegistry.GetImageDecodeLimiter().CurrentCount, "both slots were returned");
