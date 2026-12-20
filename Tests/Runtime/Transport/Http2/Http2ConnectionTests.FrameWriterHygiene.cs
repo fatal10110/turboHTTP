@@ -57,18 +57,17 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token);
                 var serverCodec = new Http2FrameCodec(serverStream);
 
+                // The setup has read the client's SETTINGS ACK, but its writer may still hold _writeLock.
+                // Wait until the lock is free (and give it back), so Dispose's Wait(0) takes it and the
+                // GOAWAY is written. The stream close after it keeps the written bytes readable
+                // (TestDuplexStream.CompleteWriting appends the end marker after the queued chunks).
+                var writeLock = GetWriteLock(conn);
+                await writeLock.WaitAsync(cts.Token);
+                writeLock.Release();
+
                 conn.Dispose();
 
-                Http2Frame goAway;
-                try
-                {
-                    goAway = await serverCodec.ReadFrameAsync(16384, cts.Token);
-                }
-                catch (IOException)
-                {
-                    Assert.Inconclusive("the stream close won the race with the best-effort GOAWAY");
-                    return;
-                }
+                var goAway = await serverCodec.ReadFrameAsync(16384, cts.Token);
 
                 Assert.AreEqual(Http2FrameType.GoAway, goAway.Type);
                 Assert.AreEqual(0, goAway.StreamId);
