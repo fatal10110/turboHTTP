@@ -112,7 +112,7 @@ namespace TurboHTTP.Tests.Transport
         /// <summary>
         /// Holds the poll thread in a hook, then records any exception that escapes it as it ends.
         /// </summary>
-        private sealed class PollThreadWatch : IDisposable
+        internal sealed class PollThreadWatch : IDisposable
         {
             private readonly ManualResetEventSlim _held = new ManualResetEventSlim(false);
             private readonly ManualResetEventSlim _release = new ManualResetEventSlim(false);
