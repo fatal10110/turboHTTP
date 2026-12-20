@@ -283,13 +283,15 @@ namespace TurboHTTP.Core
             IReadOnlyList<IHttpInterceptor> interceptors)
         {
             // FollowRedirects/MaxRedirects only reach the request metadata; the RedirectInterceptor
-            // (Middleware module) acts on them. Without it a 3xx is returned as is (#64).
-            if (!options.FollowRedirects || InterceptorOrdering.Contains(interceptors, InterceptorRole.Redirect))
+            // (Middleware module) acts on them. Without it a 3xx is returned as is (#64). Only an explicit
+            // true asks for redirects: a default client (no Middleware, option left unset) logs nothing (#567).
+            if (options.ExplicitFollowRedirects != true ||
+                InterceptorOrdering.Contains(interceptors, InterceptorRole.Redirect))
                 return;
 
             TurboDiagnostics.LogOnce(
                 TurboDiagnostics.OnceFollowRedirectsWithoutInterceptor,
-                "[TurboHTTP] UHttpClientOptions.FollowRedirects is true but no RedirectInterceptor is configured, " +
+                "[TurboHTTP] UHttpClientOptions.FollowRedirects was set to true but no RedirectInterceptor is configured, " +
                 "so redirects are returned to the caller instead of followed. Add " +
                 "TurboHTTP.Middleware.RedirectInterceptor to UHttpClientOptions.Interceptors, or set " +
                 "FollowRedirects = false. This warning is shown once.");

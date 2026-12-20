@@ -33,12 +33,17 @@ namespace TurboHTTP.Middleware
 
         /// <summary>Creates the interceptor.</summary>
         /// <param name="automaticDecompression">
-        /// When false the interceptor passes requests and responses through unchanged.
+        /// When false the interceptor passes requests and responses through unchanged: it adds no
+        /// <c>Accept-Encoding</c> and a coded body reaches the caller undecoded, with its
+        /// <c>Content-Encoding</c> intact. The size limit does not apply then.
         /// </param>
         /// <param name="maxDecompressedBodySizeBytes">
         /// Maximum decoded body size in bytes (default 32 MB, sized for mobile memory budgets); must be &gt; 0.
-        /// A larger decoded body fails with a <see cref="UHttpException"/> once the limit is passed, and a
-        /// compressed body whose known length exceeds it is rejected before decoding.
+        /// A larger decoded body fails with a non-retryable <see cref="UHttpException"/>
+        /// (<see cref="UHttpErrorType.LimitExceeded"/>, the message names the limit) once the limit is passed,
+        /// and a compressed body whose known length exceeds it is rejected before decoding. The limit applies to
+        /// buffered and streaming responses alike and is independent of
+        /// <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>.
         /// </param>
         public DecompressionInterceptor(
             bool automaticDecompression = true,
