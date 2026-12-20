@@ -619,7 +619,6 @@ namespace TurboHTTP.Tests.Transport.Http1
         }
 
         [Test]
-        [Property(PoolLeakCheck.KnownLeakProperty, "#1556")] // two ByteArrayPool arrays stay outstanding
         public void HttpsViaProxy_PreparedTunnelWithH2Alpn_UsesTunneledHttp2AndFastPathReuse()
         {
             AssertAsync.Run(async () =>
@@ -1319,11 +1318,12 @@ namespace TurboHTTP.Tests.Transport.Http1
             int streamId,
             int statusCode)
         {
-            var encoder = new HpackEncoder();
-            var headerBlock = encoder.Encode(new List<(string, string)>
+            // EncodeHeaderBlock disposes its encoder: an undisposed HpackEncoder keeps its pooled output
+            // buffer outstanding, one per response (#1556).
+            var headerBlock = Http2CodecTestConveniences.EncodeHeaderBlock(new List<(string, string)>
             {
                 (":status", statusCode.ToString())
-            }).ToArray();
+            });
 
             return new Http2Frame
             {
