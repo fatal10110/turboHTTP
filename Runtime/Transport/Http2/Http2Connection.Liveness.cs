@@ -241,18 +241,8 @@ namespace TurboHTTP.Transport.Http2
             }
         }
 
-        private Task SendLivenessPingAsync(long payload)
-        {
-            return SendFrameWithPooledPayloadAsync(
-                Http2FrameType.Ping,
-                0,
-                8,
-                buffer =>
-                {
-                    for (int i = 0; i < 8; i++)
-                        buffer[i] = (byte)(payload >> (56 - (8 * i)));
-                });
-        }
+        private Task SendLivenessPingAsync(long payload) =>
+            SendControlFrameAsync(new QueuedControlFrame(Http2FrameType.Ping, Http2FrameFlags.None, 0, 8, payload));
 
         /// <summary>Read loop: a PING ACK completes the probe whose payload it echoes.</summary>
         private void OnPingAck(byte[] payload)

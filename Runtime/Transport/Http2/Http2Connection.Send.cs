@@ -135,15 +135,47 @@ namespace TurboHTTP.Transport.Http2
         }
 
         private void QueueRstStream(int streamId, Http2ErrorCode errorCode) =>
-            QueueControlFrame(new QueuedControlFrame(
-                Http2FrameType.RstStream, Http2FrameFlags.None, streamId, 4, (long)(uint)errorCode << 32));
+            QueueControlFrame(CreateRstStreamFrame(streamId, errorCode));
 
         private void QueueWindowUpdate(int streamId, int increment) =>
             QueueControlFrame(CreateWindowUpdateFrame(streamId, increment));
 
+        private static QueuedControlFrame CreateRstStreamFrame(int streamId, Http2ErrorCode errorCode) =>
+            new QueuedControlFrame(
+                Http2FrameType.RstStream, Http2FrameFlags.None, streamId, 4, (long)(uint)errorCode << 32);
+
         private static QueuedControlFrame CreateWindowUpdateFrame(int streamId, int increment) =>
             new QueuedControlFrame(
                 Http2FrameType.WindowUpdate, Http2FrameFlags.None, streamId, 4, (long)(increment & 0x7FFFFFFF) << 32);
+
+        // Client-initiated GOAWAY uses lastStreamId=0 (the first four bytes): server push is disabled.
+        private static QueuedControlFrame CreateGoAwayFrame(Http2ErrorCode errorCode) =>
+            new QueuedControlFrame(Http2FrameType.GoAway, Http2FrameFlags.None, 0, 8, (long)(uint)errorCode);
+
+        /// <summary>
+        /// The one writer of control frames (#695): WINDOW_UPDATE, RST_STREAM, PING and its ACK, the
+        /// SETTINGS ACK and GOAWAY, queued (<see cref="WriteQueuedControlFramesLockedAsync"/>) or written
+        /// directly (<see cref="SendControlFrameAsync"/>, <see cref="SendGoAwayAsync"/>,
+        /// <see cref="StartGoAwayOnDispose"/>). The caller holds <see cref="_writeLock"/>, which owns
+        /// <see cref="_controlFramePayload"/>: the struct's payload is encoded there, so no frame rents a
+        /// buffer or allocates a closure. Failure policy: <see cref="WriteFrameLockedAsync"/> (connection
+        /// token; a failed write fails the connection). The dispose GOAWAY (<paramref name="disposing"/>)
+        /// writes with <see cref="CancellationToken.None"/>, because Dispose cancelled the connection token
+        /// first, and leaves failing the streams to Dispose, which fails them with its own cause right
+        /// after (#693); the stream close that follows bounds the write.
+        /// </summary>
+        private Task WriteControlFrameLockedAsync(in QueuedControlFrame frame, bool flush = true, bool disposing = false)
+        {
+            var payload = _controlFramePayload;
+            for (int i = 0; i < frame.PayloadLength; i++)
+                payload[i] = (byte)(frame.Payload >> (56 - (8 * i)));
+
+            var memory = new ReadOnlyMemory<byte>(payload, 0, frame.PayloadLength);
+            if (disposing)
+                return _codec.WriteFrameAsync(frame.Type, frame.Flags, frame.StreamId, memory, CancellationToken.None);
+
+            return WriteFrameLockedAsync(frame.Type, frame.Flags, frame.StreamId, memory, flush);
+        }
 
         /// <summary>
         /// Queues <paramref name="frame"/> for the current or next <see cref="_writeLock"/> holder and
@@ -296,19 +328,9 @@ namespace TurboHTTP.Transport.Http2
                 if (frame.Type == Http2FrameType.Settings && (frame.Flags & Http2FrameFlags.Ack) != 0)
                     ApplyAcknowledgedSettingsLocked();
 
-                var payload = _controlFramePayload;
-                for (int i = 0; i < frame.PayloadLength; i++)
-                    payload[i] = (byte)(frame.Payload >> (56 - (8 * i)));
-
                 try
                 {
-                    await WriteFrameLockedAsync(
-                            frame.Type,
-                            frame.Flags,
-                            frame.StreamId,
-                            new ReadOnlyMemory<byte>(payload, 0, frame.PayloadLength),
-                            flush: last)
-                        .ConfigureAwait(false);
+                    await WriteControlFrameLockedAsync(frame, flush: last).ConfigureAwait(false);
                 }
                 catch (Exception)
                 {
@@ -951,14 +973,12 @@ namespace TurboHTTP.Transport.Http2
         private static UHttpException CreateInvalidRequestException(string message) =>
             new UHttpException(new UHttpError(UHttpErrorType.InvalidRequest, message));
 
-        // "host" is not sent as a field: a caller value already went into :authority (BuildRequestAuthority).
-        private static bool IsHttp2ForbiddenHeader(string name)
+        // RFC 9113 Section 8.2.2: the connection-specific fields are never sent; the list is shared with the
+        // response side (#701). "host" is not sent as a field either: a caller value already went into
+        // :authority (BuildRequestAuthority).
+        internal static bool IsHttp2ForbiddenHeader(string name)
         {
-            return string.Equals(name, "connection", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(name, "transfer-encoding", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(name, "keep-alive", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(name, "proxy-connection", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(name, "upgrade", StringComparison.OrdinalIgnoreCase)
+            return ResponseFieldValidator.IsConnectionSpecificField(name)
                 || string.Equals(name, "host", StringComparison.OrdinalIgnoreCase);
         }
     }

@@ -109,20 +109,35 @@ namespace TurboHTTP.Transport.Internal
             return HttpFieldSyntax.GetFieldValueRejectReason(name, value);
         }
 
-        // RFC 9113 Section 8.2.2. Names reaching here are lowercase tokens (HTTP/2 name rule).
-        private static bool IsConnectionSpecificField(string name)
+        // RFC 9113 Section 8.2.2: Connection and the fields RFC 9110 Section 7.6.1 lists as connection-specific.
+        private static readonly string[] s_connectionSpecificFields =
         {
-            switch (name)
+            "connection",
+            "keep-alive",
+            "proxy-connection",
+            "transfer-encoding",
+            "upgrade",
+        };
+
+        /// <summary>
+        /// True for a connection-specific field (RFC 9113 Section 8.2.2), compared case-insensitively: the
+        /// one list for HTTP/2 (#701). A response carrying one is malformed (<see cref="Validate"/>); a
+        /// request never sends one (<c>Http2Connection.IsHttp2ForbiddenHeader</c>). <c>te</c> is handled by
+        /// each side, since "trailers" is its one allowed value.
+        /// </summary>
+        internal static bool IsConnectionSpecificField(string name)
+        {
+            if (name == null)
+                return false;
+
+            var fields = s_connectionSpecificFields;
+            for (int i = 0; i < fields.Length; i++)
             {
-                case "connection":
-                case "keep-alive":
-                case "proxy-connection":
-                case "transfer-encoding":
-                case "upgrade":
+                if (string.Equals(name, fields[i], StringComparison.OrdinalIgnoreCase))
                     return true;
-                default:
-                    return false;
             }
+
+            return false;
         }
     }
 }
