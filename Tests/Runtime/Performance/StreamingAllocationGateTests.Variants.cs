@@ -53,8 +53,6 @@ namespace TurboHTTP.Tests.Performance
             var context = new RequestContext(request);
             var connection = new Http2Connection(
                 Stream.Null,
-                "phase22a.local",
-                443,
                 new Http2Options(),
                 new StreamingOptions
                 {

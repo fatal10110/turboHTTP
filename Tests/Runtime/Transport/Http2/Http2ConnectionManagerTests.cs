@@ -43,8 +43,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.AreNotSame(direct, tunnel);
                 Assert.AreSame(direct, manager.GetIfExists(OriginHost, OriginPort));
                 Assert.AreSame(tunnel, manager.GetIfExists(OriginHost, OriginPort, ProxyAHost, ProxyAPort));
-                Assert.AreEqual(OriginHost, tunnel.Host);
-                Assert.AreEqual(OriginPort, tunnel.Port);
+                // The connection keeps no host/port of its own (#1531): its identity is the manager key.
+                Assert.AreEqual($"{OriginHost}:{OriginPort}|via|{ProxyAHost}:{ProxyAPort}", tunnel.ManagerKey);
 
                 var keys = GetConnectionKeys(manager);
                 CollectionAssert.Contains(keys, $"{OriginHost}:{OriginPort}");
@@ -185,8 +185,6 @@ namespace TurboHTTP.Tests.Transport.Http2
             var tlsStream = new DisposeTrackingStream(tunnelStream);
             var connection = new Http2Connection(
                 tlsStream,
-                OriginHost,
-                OriginPort,
                 new Http2Options(),
                 new StreamingOptions());
 

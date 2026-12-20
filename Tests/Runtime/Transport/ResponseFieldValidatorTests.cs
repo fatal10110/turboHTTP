@@ -184,7 +184,7 @@ namespace TurboHTTP.Tests.Transport
         {
             using var cts = new CancellationTokenSource(15000);
             var duplex = new TestDuplexStream();
-            var conn = new Http2Connection(duplex.ClientStream, "test.example.com", 443,
+            var conn = new Http2Connection(duplex.ClientStream,
                 new Http2Options(), new StreamingOptions());
             try
             {

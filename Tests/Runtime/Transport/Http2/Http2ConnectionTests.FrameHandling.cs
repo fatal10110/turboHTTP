@@ -383,7 +383,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             AssertAsync.Run(async () =>
             {
                 var duplex = new TestDuplexStream();
-                var conn = new Http2Connection(duplex.ClientStream, "test.example.com", 443, new Http2Options(), new StreamingOptions());
+                var conn = new Http2Connection(duplex.ClientStream, new Http2Options(), new StreamingOptions());
                 var serverCodec = new Http2FrameCodec(duplex.ServerStream);
 
                 var initTask = conn.InitializeAsync(CancellationToken.None);

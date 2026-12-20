@@ -460,7 +460,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         {
             var duplex = new TestDuplexStream();
             using var conn = new Http2Connection(
-                duplex.ClientStream, "test.example.com", 443, new Http2Options(), new StreamingOptions());
+                duplex.ClientStream, new Http2Options(), new StreamingOptions());
             var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/lease"));
             var stream = Http2StreamPool.Rent(
                 5, request, NoOpHttpHandler.Instance, new RequestContext(request), 65535, 65535, conn);

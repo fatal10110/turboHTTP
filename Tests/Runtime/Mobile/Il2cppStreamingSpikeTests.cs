@@ -85,7 +85,7 @@ namespace TurboHTTP.Tests.Mobile
             AssertAsync.Run(async () =>
             {
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://spike.local/h2"));
-                var connection = new Http2Connection(Stream.Null, "spike.local", 443, new Http2Options(), new StreamingOptions());
+                var connection = new Http2Connection(Stream.Null, new Http2Options(), new StreamingOptions());
                 var stream = new Http2Stream();
                 stream.Initialize(1, request, NoOpHttpHandler.Instance, new RequestContext(request), 65535, 65535, connection);
                 var source = new Http2ResponseBodySource(connection, stream, 8, completed: false);

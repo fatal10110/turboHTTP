@@ -20,6 +20,7 @@ namespace TurboHTTP.Tests.WebSocket
             "TurboHTTP.WebSocket.ConnectionQuality",
             "TurboHTTP.WebSocket.IWebSocketClient",
             "TurboHTTP.WebSocket.IWebSocketExtension",
+            "TurboHTTP.WebSocket.IWebSocketLimitAwareExtension",
             "TurboHTTP.WebSocket.IWebSocketMessageSerializer`1",
             "TurboHTTP.WebSocket.IWebSocketTransport",
             "TurboHTTP.WebSocket.JsonWebSocketSerializer`1",

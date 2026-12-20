@@ -24,8 +24,6 @@ namespace TurboHTTP.Tests.Transport.Http2
             var duplex = new TestDuplexStream();
             var conn = new Http2Connection(
                 duplex.ClientStream,
-                "test.example.com",
-                443,
                 options ?? new Http2Options(), new StreamingOptions());
 
             var serverCodec = new Http2FrameCodec(duplex.ServerStream);
@@ -63,25 +61,6 @@ namespace TurboHTTP.Tests.Transport.Http2
             await serverTask;
 
             return (conn, duplex.ServerStream, duplex);
-        }
-
-        private static Http2Options CreateTestHttp2Options(
-            int? perStreamReceiveBufferBytes = null,
-            int? maxConnectionBufferedBytes = null,
-            int? stallTimeoutMilliseconds = null,
-            int? maintenanceIntervalMilliseconds = null)
-        {
-            var options = new Http2Options();
-            if (perStreamReceiveBufferBytes.HasValue)
-                options.TestPerStreamReceiveBufferBytesOverride = perStreamReceiveBufferBytes.Value;
-            if (maxConnectionBufferedBytes.HasValue)
-                options.TestMaxConnectionBufferedBytesOverride = maxConnectionBufferedBytes.Value;
-            if (stallTimeoutMilliseconds.HasValue)
-                options.TestStallTimeoutMillisecondsOverride = stallTimeoutMilliseconds.Value;
-            if (maintenanceIntervalMilliseconds.HasValue)
-                options.TestMaintenanceIntervalMillisecondsOverride = maintenanceIntervalMilliseconds.Value;
-
-            return options;
         }
 
         private Http2Frame BuildResponseHeadersFrame(int streamId, int statusCode, bool endStream = false)
@@ -457,7 +436,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 using var cts = new CancellationTokenSource(15000);
 
                 var duplex = new TestDuplexStream();
-                var conn = new Http2Connection(duplex.ClientStream, "test.example.com", 443, new Http2Options(), new StreamingOptions());
+                var conn = new Http2Connection(duplex.ClientStream, new Http2Options(), new StreamingOptions());
                 var serverCodec = new Http2FrameCodec(duplex.ServerStream);
 
                 // Initialize with a small initial window size (1024 bytes)
@@ -565,7 +544,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 using var cts = new CancellationTokenSource(15000);
 
                 var duplex = new TestDuplexStream();
-                var conn = new Http2Connection(duplex.ClientStream, "test.example.com", 443, new Http2Options(), new StreamingOptions());
+                var conn = new Http2Connection(duplex.ClientStream, new Http2Options(), new StreamingOptions());
                 var serverCodec = new Http2FrameCodec(duplex.ServerStream);
 
                 var serverInitTask = Task.Run(async () =>

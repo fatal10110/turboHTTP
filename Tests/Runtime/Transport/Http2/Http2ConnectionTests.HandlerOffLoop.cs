@@ -166,7 +166,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 using var cts = new CancellationTokenSource(15000);
                 var duplex = new TestDuplexStream();
                 using var conn = new Http2Connection(
-                    duplex.ClientStream, "test.example.com", 443, new Http2Options(), new StreamingOptions());
+                    duplex.ClientStream, new Http2Options(), new StreamingOptions());
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/race"));
 
                 // Fail queues OnResponseError; a Cancel right behind it (request token, timeout) usually

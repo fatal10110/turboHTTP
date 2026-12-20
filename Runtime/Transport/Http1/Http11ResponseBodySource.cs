@@ -71,6 +71,9 @@ namespace TurboHTTP.Transport.Http1
         private CancellationTokenSource _idleReadTokenSource;
         private CancellationToken _idleReadParentToken;
 
+        /// <summary>Size of the drain buffer: <see cref="StreamingOptions.DefaultStreamingReceiveBufferBytes"/>, 64 KiB without options (#637).</summary>
+        internal int DrainBufferBytes => _drainBufferBytes;
+
         /// <summary>
         /// A body whose connection is <paramref name="lease"/>: returned to the pool after a complete
         /// keep-alive message with no unread byte, disposed otherwise. Takes ownership of the head's
