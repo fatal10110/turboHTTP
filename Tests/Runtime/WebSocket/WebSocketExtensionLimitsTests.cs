@@ -122,6 +122,31 @@ namespace TurboHTTP.Tests.WebSocket
         }
 
         [Test]
+        public void ThrowingApplyMessageLimit_FailsTheConnect_AndDisposesEveryCreatedExtension()
+        {
+            var healthy = new RecordingLimitExtension();
+            var failing = new RecordingLimitExtension { ThrowOnApplyLimit = true };
+            var options = CreateOptions(() => healthy).WithExtension(() => failing);
+            using var peer = new InMemoryWebSocketPeer { HandshakeExtensionsHeader = ExtensionToken };
+            var connection = new WebSocketConnection();
+            try
+            {
+                AssertAsync.ThrowsInstanceOfAsync<Exception>(
+                    () => connection.ConnectAsync(TestUri, peer, options, CancellationToken.None));
+            }
+            finally
+            {
+                AssertAsync.Run(() => connection.DisposeAsync().AsTask());
+            }
+
+            Assert.IsTrue(healthy.Disposed.IsCompleted, "The extension created before the throw is disposed.");
+            Assert.IsTrue(failing.Disposed.IsCompleted, "The extension whose ApplyMessageLimit threw is disposed.");
+            Assert.AreEqual(0, healthy.ResetCount);
+            Assert.AreEqual(0, failing.ResetCount);
+            Assert.AreEqual(0, healthy.Snapshot().FindAll(e => e == "offers").Count, "No negotiation started.");
+        }
+
+        [Test]
         public void ExplicitDeflateLimitAboveTheConnectionLimit_IsLoweredToIt()
         {
             var options = new WebSocketConnectionOptions()
@@ -184,6 +209,8 @@ namespace TurboHTTP.Tests.WebSocket
 
             public bool ThrowOnReset { get; set; }
 
+            public bool ThrowOnApplyLimit { get; set; }
+
             public int AppliedLimit => Volatile.Read(ref _limit);
 
             public int LargestOutput => Volatile.Read(ref _largestOutput);
@@ -206,6 +233,8 @@ namespace TurboHTTP.Tests.WebSocket
             {
                 Record("limit");
                 Volatile.Write(ref _limit, maxMessageSize);
+                if (ThrowOnApplyLimit)
+                    throw new InvalidOperationException("ApplyMessageLimit failed.");
             }
 
             public IReadOnlyList<WebSocketExtensionOffer> BuildOffers()

@@ -26,7 +26,10 @@ namespace TurboHTTP.WebSocket
     /// 1009) or <see cref="WebSocketError.DecompressionFailed"/> (close code 1007) for a message the extension cannot
     /// process. An exception from <see cref="TransformOutbound"/> fails that send; a
     /// <see cref="WebSocketError.CompressionFailed"/> or <see cref="WebSocketError.ProtocolViolation"/> error, or an
-    /// exception other than <see cref="WebSocketException"/>, also aborts the connection.</para>
+    /// exception other than <see cref="WebSocketException"/>, <see cref="ArgumentException"/> or
+    /// <see cref="OperationCanceledException"/>, also aborts the connection. An <see cref="ArgumentException"/>, an
+    /// <see cref="OperationCanceledException"/> or a <see cref="WebSocketException"/> with any other error fails
+    /// only that send and leaves the connection open.</para>
     /// </remarks>
     public interface IWebSocketExtension : IDisposable
     {
@@ -95,7 +98,9 @@ namespace TurboHTTP.WebSocket
         /// <summary>
         /// Called once by the connection right after the factory created the extension, on the connecting thread,
         /// before <see cref="IWebSocketExtension.BuildOffers"/> and before either transform can run (the receive loop
-        /// has not started, so a plain field write is visible to it).
+        /// has not started, so a plain field write is visible to it). An exception thrown here fails the connect:
+        /// the connection disposes this instance and every extension already created for it, without
+        /// <see cref="IWebSocketExtension.Reset"/>.
         /// </summary>
         /// <param name="maxMessageSize">The connection's effective MaxMessageSize in bytes (positive): the largest
         /// message the connection accepts, so an inbound transform result larger than this fails the connection.</param>
