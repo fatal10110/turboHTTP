@@ -40,6 +40,12 @@ settings allow the merge call (committed in `.claude/settings.json`: `Bash(gh ap
 - Labels that `laneModels` reads: `docs`, `metadata`, `test-tagging` put a lane on the cheaper
   `sonnet` implementation model. Never label transport, TLS, HTTP/2, WebSocket or pooling lanes
   with them.
+- `tests` (the lane changes only `Tests/` and `Runtime/Testing/`) and `tooling` (only `Tools~/`
+  and `.github/`) also put a lane on `sonnet`, with `escalate`: a retried `failed` or `stalled`
+  lane runs on the session model. Leave them off a lane whose tests exercise a protocol stack
+  (an HTTP/2, WebSocket, TLS or transport harness), since such lanes find product defects
+  (v11-p6 h2-test-harness found #1565). Compare these lanes' rounds per PR in `lw metrics`
+  with the Opus lanes before widening the rule.
 - Concurrency: the Workflow tool caps concurrent agents per workflow at `min(16, CPUs - 2)`; a
   lane needs two, and lanewright's `slots` run arg defaults to 2 (one lane per worker). On the
   8-CPU dev box pass `slots: 6` (three lanes per workflow); the local gate's shadow build is
