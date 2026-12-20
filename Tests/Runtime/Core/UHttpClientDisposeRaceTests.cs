@@ -100,7 +100,7 @@ namespace TurboHTTP.Tests.Core
         }
 
         [Test]
-        public void DisposeWithRegistrationQueuedOnGate_QueuedCallFailsWithObjectDisposed()
+        public void DisposeWhileRegistrationInitializesDuringUnregisterShutdown_RegistrationFailsWithObjectDisposed()
         {
             AssertAsync.Run(async () =>
             {
@@ -113,10 +113,11 @@ namespace TurboHTTP.Tests.Core
                     var unregister = Task.Run(() => client.UnregisterPluginAsync(unregistering.Name));
                     await TestHelpers.AssertCompletesWithinAsync(unregistering.ShutdownEntered.Task, Timeout, "ShutdownAsync not entered");
 
-                    // Queued behind the lifecycle gate the unregistration holds while the plugin shuts down
-                    // (since #559 a registration no longer holds it during InitializeAsync).
+                    // Not queued: since #1507 the unregistration releases the lifecycle gate before the plugin
+                    // shuts down (as a registration does before InitializeAsync since #559).
                     var second = new GatedPlugin("second-" + i);
                     var secondRegister = client.RegisterPluginAsync(second);
+                    await TestHelpers.AssertCompletesWithinAsync(second.InitializeEntered.Task, Timeout, "second InitializeAsync not entered");
 
                     client.Dispose();
                     second.ReleaseInitialize();
@@ -125,7 +126,7 @@ namespace TurboHTTP.Tests.Core
                     Assert.IsNull(await CaptureAsync(unregister), "iteration " + i);
                     var secondError = await CaptureAsync(secondRegister);
                     Assert.IsInstanceOf<ObjectDisposedException>(secondError, "iteration " + i);
-                    Assert.AreEqual(0, second.InitializeCount, "a call queued before Dispose must not initialize");
+                    Assert.AreEqual(1, second.ShutdownCount, "an initialized registration that lost the race with Dispose is shut down");
                     Assert.AreEqual(0, client.GetRegisteredPlugins().Count, "iteration " + i);
                 }
             });
