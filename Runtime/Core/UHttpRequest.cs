@@ -465,7 +465,9 @@ namespace TurboHTTP.Core
         /// <summary>Sends this request through the client that created it and returns the response with a streaming body. The request is disposed afterwards.</summary>
         /// <remarks>
         /// The caller owns the returned response and must dispose it: disposing a response whose body has
-        /// not been read to the end aborts the transfer and discards the rest of the body. Trailers become
+        /// not been read to the end discards the rest of the body: the transport may drain a small remainder in
+        /// the background to keep the connection for reuse, otherwise it aborts the transfer (see
+        /// <see cref="UHttpStreamingResponse.Dispose"/>). Trailers become
         /// available through <see cref="UHttpStreamingResponse.GetTrailersAsync"/> once the body has been
         /// consumed.
         /// </remarks>

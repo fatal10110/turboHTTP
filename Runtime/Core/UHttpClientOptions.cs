@@ -36,7 +36,8 @@ namespace TurboHTTP.Core
         public string BaseUrl { get; set; }
 
         /// <summary>
-        /// Default timeout for requests. Defaults to <see cref="PlatformConfig.RecommendedTimeout"/>.
+        /// Default timeout for requests. Defaults to 30 seconds in the Editor and on desktop, and 45 seconds on
+        /// iOS and Android players.
         /// Can be overridden per-request via <see cref="UHttpRequest.WithTimeout(TimeSpan)"/>.
         /// For streaming responses the timeout ends when the response headers arrive; body reads are
         /// not bounded, so pass a <see cref="System.Threading.CancellationToken"/> to bound them.
