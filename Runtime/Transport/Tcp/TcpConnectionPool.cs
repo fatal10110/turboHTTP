@@ -510,7 +510,10 @@ namespace TurboHTTP.Transport.Tcp
         internal int MaxConnectionsPerProxy => _maxConnectionsPerProxy;
 
         /// <param name="maxConnectionsPerHost">
-        /// Maximum concurrent connections per host (default 6, matches browser convention). Through a proxy
+        /// Maximum concurrent connections per host. The default of 6 (the browser convention) applies only when
+        /// this constructor is called directly; the default pool the transport builds from
+        /// <c>ConnectionPoolOptions.MaxConnectionsPerHost</c> passes 16 in the Editor and on desktop, 8 on
+        /// iOS/Android players. Through a proxy
         /// it applies per pool key (per origin for CONNECT tunnels), and the proxy endpoint has a separate
         /// cap of 32 connections, or this value when it is larger (#851).
         /// </param>

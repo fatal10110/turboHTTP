@@ -52,11 +52,12 @@ namespace TurboHTTP.Core
         /// The original request that generated this response.
         /// </summary>
         /// <remarks>
-        /// For requests created via <see cref="UHttpClient.CreateRequest"/> (pooled requests),
-        /// this property is only valid while the response is alive (before <see cref="Dispose()"/>
-        /// is called). Accessing it after disposing the response returns a request object that
-        /// may have already been re-leased to a different caller with different state.
-        /// Do not cache this reference beyond the response lifetime.
+        /// Requests are not pooled or re-leased: a request object is never handed to another caller
+        /// after its send completes. The property is only usable while the response is alive: once
+        /// <see cref="Dispose()"/> has been called the getter throws <see cref="ObjectDisposedException"/>.
+        /// A request created via <see cref="UHttpClient.CreateRequest"/> is itself disposed when its
+        /// send completes (see <see cref="UHttpRequest"/>), so treat the returned reference as read-only
+        /// context for the response and do not mutate or re-send it.
         /// </remarks>
         public UHttpRequest Request
         {

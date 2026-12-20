@@ -45,7 +45,8 @@ namespace TurboHTTP.JSON
 
         /// <summary>
         /// Serialize the object to JSON and set as body.
-        /// Uses the registered JSON serializer (LiteJson by default).
+        /// Uses the registered JSON serializer (see <see cref="JsonSerializer.Default"/>:
+        /// LiteJson built in, the <c>JsonUtility</c>-backed serializer with TurboHTTP.Complete).
         /// Writes into a pooled buffer; intermediate allocations depend on the serializer:
         /// LiteJson bridges via its string path (one string + one temp byte[] — .NET Standard 2.1
         /// IL2CPP constraint). System.Text.Json writes directly with zero intermediate allocation.
