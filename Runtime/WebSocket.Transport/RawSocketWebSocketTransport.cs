@@ -57,11 +57,12 @@ namespace TurboHTTP.WebSocket.Transport
         /// Explicitly registers this transport as the default WebSocket transport factory.
         /// Not needed in normal usage: TurboHTTP's startup bootstrap (TurboHTTP.Complete) calls it
         /// at <c>RuntimeInitializeLoadType.SubsystemRegistration</c>. Call it at startup when that
-        /// assembly is excluded from the build.
+        /// assembly is excluded from the build. It sets only the built-in default: a factory the application
+        /// registered with <see cref="WebSocketTransportFactory.Register"/> keeps precedence (#1159).
         /// </summary>
         public static void EnsureRegistered()
         {
-            WebSocketTransportFactory.Register(
+            WebSocketTransportFactory.RegisterDefault(
                 tlsBackend => new RawSocketWebSocketTransport(tlsBackend));
         }
 
@@ -96,31 +97,17 @@ namespace TurboHTTP.WebSocket.Transport
             // #1157: the bypass rules are Core's (ProxyBypassMatcher), matched with the target port.
             bool useProxy = proxySettings.IsConfigured && !proxySettings.ShouldBypass(lookupHost, port);
 
-            string connectHost = useProxy ? GetProxyLookupHost(proxySettings.ProxyUri) : lookupHost;
+            string connectHost = useProxy ? WebSocketCleartextGuard.GetProxyLookupHost(proxySettings.ProxyUri) : lookupHost;
             int connectPort = useProxy
                 ? (proxySettings.ProxyUri.IsDefaultPort ? 80 : proxySettings.ProxyUri.Port)
                 : port;
 
             // #85: raw sockets are not covered by iOS App Transport Security or the Android
-            // cleartext policy, so the policy is applied here, before any DNS lookup or socket.
-            // An http:// proxy leg is cleartext even for a wss:// target (CONNECT and
-            // Proxy-Authorization travel unencrypted).
-            // The messages never contain the host (#309, #368).
-            if (!secure && !CleartextTrafficPolicy.IsPermitted(lookupHost, options.AllowCleartext))
-            {
-                throw new WebSocketException(
-                    WebSocketError.CleartextNotPermitted,
-                    "Cleartext ws:// connection is not permitted. Use wss://, or set " +
-                    "WebSocketConnectionOptions.AllowCleartext = true (the platform cleartext policy must also permit the host).");
-            }
-
-            if (useProxy && !CleartextTrafficPolicy.IsPermitted(connectHost, options.AllowCleartext))
-            {
-                throw new WebSocketException(
-                    WebSocketError.CleartextNotPermitted,
-                    "Cleartext connection to the http:// proxy is not permitted. Set " +
-                    "WebSocketConnectionOptions.AllowCleartext = true (the platform cleartext policy must also permit the host).");
-            }
+            // cleartext policy, so the policy is applied here, before any DNS lookup or socket, for callers
+            // that use this transport directly; WebSocketConnection applies the same check before calling
+            // any transport (#1140). An http:// proxy leg is cleartext even for a wss:// target (CONNECT and
+            // Proxy-Authorization travel unencrypted). The messages never contain the host (#309, #368).
+            WebSocketCleartextGuard.ThrowIfNotPermitted(secure, lookupHost, useProxy, connectHost, options.AllowCleartext);
 
             // The TLS provider before any DNS lookup or socket (#827, #934, #1349): a backend the build
             // lacks or this platform cannot use, or an options.TlsProvider that is not an ITlsProvider,
@@ -462,36 +449,9 @@ namespace TurboHTTP.WebSocket.Transport
             return await dnsTask.ConfigureAwait(false);
         }
 
-        /// <summary>
-        /// The host proxy bypass, the cleartext policy and DNS see (#368): an IPv6 literal without
-        /// brackets (as Unity Mono's <see cref="Uri.Host"/> returns it; .NET keeps the brackets),
-        /// otherwise the wire host (A-label for an IDN, an ASCII name or IPv4 literal unchanged).
-        /// </summary>
-        internal static string GetLookupHost(Uri uri, string wireHost)
-        {
-            if (uri.HostNameType == UriHostNameType.IPv6)
-                return StripBrackets(uri.Host);
-
-            return wireHost;
-        }
-
-        /// <summary>
-        /// The proxy's lookup host: its wire host like the target's, or <see cref="Uri.Host"/> when it
-        /// has none (the proxy URI is only checked for a non-blank host; DNS then fails as before).
-        /// </summary>
-        private static string GetProxyLookupHost(Uri proxyUri)
-        {
-            return WireHost.TryFromUri(proxyUri, out var proxyWireHost, out _)
-                ? GetLookupHost(proxyUri, proxyWireHost)
-                : StripBrackets(proxyUri.Host);
-        }
-
-        private static string StripBrackets(string host)
-        {
-            return host.Length > 2 && host[0] == '[' && host[host.Length - 1] == ']'
-                ? host.Substring(1, host.Length - 2)
-                : host;
-        }
+        /// <summary>The lookup host (#368), shared with the connection's cleartext check (<see cref="WebSocketCleartextGuard.GetLookupHost"/>).</summary>
+        internal static string GetLookupHost(Uri uri, string wireHost) =>
+            WebSocketCleartextGuard.GetLookupHost(uri, wireHost);
 
         private static string ValidateUri(Uri uri)
         {

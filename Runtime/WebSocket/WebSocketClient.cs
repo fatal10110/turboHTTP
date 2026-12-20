@@ -167,11 +167,33 @@ namespace TurboHTTP.WebSocket
         /// </summary>
         public Task ConnectAsync(Uri uri, CancellationToken ct = default)
         {
-            return ConnectAsync(uri, _boundOptions, ct);
+            // #1140: Create already cloned and validated the bound options, and nothing mutates them.
+            return ConnectCoreAsync(uri, _boundOptions, optionsFrozen: _boundOptions != null, ct);
         }
 
         /// <inheritdoc />
-        public async Task ConnectAsync(Uri uri, WebSocketConnectionOptions options, CancellationToken ct = default)
+        public Task ConnectAsync(Uri uri, WebSocketConnectionOptions options, CancellationToken ct = default)
+        {
+            return ConnectCoreAsync(uri, options, optionsFrozen: false, ct);
+        }
+
+        /// <summary>
+        /// Connects with <paramref name="options"/> as they are: the caller made them a validated private copy and
+        /// hands them over (the per-attempt options of a <see cref="ResilientWebSocketClient"/>, #1140).
+        /// </summary>
+        internal Task ConnectWithFrozenOptionsAsync(Uri uri, WebSocketConnectionOptions options, CancellationToken ct)
+        {
+            if (options == null)
+                throw new ArgumentNullException(nameof(options));
+
+            return ConnectCoreAsync(uri, options, optionsFrozen: true, ct);
+        }
+
+        private async Task ConnectCoreAsync(
+            Uri uri,
+            WebSocketConnectionOptions options,
+            bool optionsFrozen,
+            CancellationToken ct)
         {
             ThrowIfDisposed();
 
@@ -179,8 +201,12 @@ namespace TurboHTTP.WebSocket
             // any state change or any event.
             WebSocketConnection.ValidateConnectUri(uri);
 
-            options = options?.Clone() ?? new WebSocketConnectionOptions();
-            options.Validate();
+            // #1140: cloned and validated once, at the public entry point; the copy is passed down from here.
+            if (!optionsFrozen)
+            {
+                options = options?.Clone() ?? new WebSocketConnectionOptions();
+                options.Validate();
+            }
 
             if (options.ReconnectPolicy != null && options.ReconnectPolicy.Enabled)
             {
