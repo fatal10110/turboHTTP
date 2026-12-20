@@ -94,6 +94,18 @@ namespace TurboHTTP.Tests.JSON
             Assert.Throws<JsonSerializationException>(() => JsonUtilitySerializer.ScanJsonText(NestedArrays(65), false));
         }
 
+        [Test]
+        public void Scan_StrayClosers_DoNotRaiseTheLimit()
+        {
+            var ex = Assert.Throws<JsonSerializationException>(
+                () => JsonUtilitySerializer.ScanJsonText(new string(']', 10) + NestedArrays(65), false));
+            StringAssert.Contains("Maximum nesting depth (64) exceeded", ex.Message);
+
+            ex = Assert.Throws<JsonSerializationException>(
+                () => JsonUtilitySerializer.ScanJsonText(new string('}', 10) + NestedObjects(65), true));
+            StringAssert.Contains("Maximum nesting depth (64) exceeded", ex.Message);
+        }
+
         [TestCase("{\"x\":NaN}")]
         [TestCase("{\"x\":Infinity}")]
         [TestCase("{\"x\":-Infinity}")]

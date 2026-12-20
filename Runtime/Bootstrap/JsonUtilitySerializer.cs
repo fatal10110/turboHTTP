@@ -328,7 +328,9 @@ namespace TurboHTTP.JSON
                 }
                 else if (c == '}' || c == ']')
                 {
-                    depth--;
+                    // Clamped: stray closers must not buy extra levels for the nesting that follows.
+                    if (depth > 0)
+                        depth--;
                     i++;
                 }
                 else if (c == '-' || IsAsciiDigit(c))
