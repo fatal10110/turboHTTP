@@ -650,7 +650,7 @@ namespace TurboHTTP.Transport.Proxy
             }
         }
 
-        internal const string RedactedHeaderValue = "[REDACTED]";
+        internal const string RedactedHeaderValue = RedactionDefaults.Placeholder;
 
         /// <summary>
         /// Copies a failed CONNECT reply's header fields for the exception (#670): every field is kept

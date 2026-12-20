@@ -16,27 +16,86 @@ using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Testing
 {
+    /// <summary>What a <see cref="RecordReplayTransport"/> does with each request.</summary>
     public enum RecordReplayMode
     {
+        /// <summary>
+        /// Sends every request through the inner transport and records the redacted exchange in memory;
+        /// <see cref="RecordReplayTransport.SaveRecordings"/> (or dispose, with
+        /// <see cref="RecordReplayTransportOptions.AutoFlushOnDispose"/>) writes it to
+        /// <see cref="RecordReplayTransportOptions.RecordingPath"/>. Needs an inner transport.
+        /// </summary>
         Record,
+
+        /// <summary>
+        /// Answers requests from the recording at <see cref="RecordReplayTransportOptions.RecordingPath"/>
+        /// (loaded when the transport is constructed); each recorded entry is used once. A request with no
+        /// matching entry is handled by <see cref="RecordReplayTransportOptions.MismatchPolicy"/>. The inner
+        /// transport is optional and is used only as the Warn/Relaxed fallback.
+        /// </summary>
         Replay,
+
+        /// <summary>Sends every request through the inner transport and records nothing (the default).</summary>
         Passthrough
     }
 
+    /// <summary>What Replay mode does with a request that matches no recorded entry by its request key.</summary>
     public enum RecordReplayMismatchPolicy
     {
+        /// <summary>The request fails with a <see cref="UHttpException"/> naming the unmatched key (the default).</summary>
         Strict,
+
+        /// <summary>
+        /// The mismatch is logged through <see cref="RecordReplayTransportOptions.Logger"/> and the request is sent
+        /// through the inner transport. Without an inner transport the request fails as under
+        /// <see cref="Strict"/>, and the mismatch is still logged.
+        /// </summary>
         Warn,
+
+        /// <summary>
+        /// A request that misses the strict key may use an entry recorded for the same method and redacted URL
+        /// (headers and body ignored); that match is logged. Otherwise the request goes to the inner transport,
+        /// as under <see cref="Warn"/>, or, without one, fails as under <see cref="Strict"/> after a log line.
+        /// </summary>
         Relaxed
     }
 
+    /// <summary>
+    /// What a <see cref="RecordReplayTransport"/> redacts in recordings, match keys and log lines. The defaults
+    /// (<see cref="CreateDefault"/>) are the sensitive header, query-parameter and JSON field names TurboHTTP
+    /// shares with the Observability redaction policy and the HTTP Monitor. Redaction is on by default.
+    /// </summary>
+    /// <remarks>
+    /// The name sets are mutable; a transport copies the policy when it is constructed
+    /// (<see cref="RecordReplayTransportOptions.RedactionPolicy"/>).
+    /// </remarks>
     public sealed class RecordReplayRedactionPolicy
     {
-        public static readonly string DefaultRedactedValue = "[REDACTED]";
+        /// <summary>The default <see cref="RedactedValue"/>: <c>[REDACTED]</c>, the placeholder every module uses.</summary>
+        public static readonly string DefaultRedactedValue = RedactionDefaults.Placeholder;
 
+        /// <summary>
+        /// Header names whose values are replaced by <see cref="RedactedValue"/> (case-insensitive, exact name; see
+        /// also <see cref="MatchSensitiveHeaderPatterns"/>).
+        /// </summary>
         public HashSet<string> HeaderNames { get; }
+
+        /// <summary>
+        /// URL query parameter names whose values are replaced by <see cref="RedactedValue"/>; other parameters are
+        /// recorded as they are. Matching is format-insensitive (see <see cref="ShouldRedactQueryParameter"/>).
+        /// </summary>
         public HashSet<string> QueryParameterNames { get; }
+
+        /// <summary>
+        /// JSON body field names whose whole values are replaced by <see cref="RedactedValue"/> (also form fields).
+        /// Matching is format-insensitive (see <see cref="ShouldRedactJsonField"/>).
+        /// </summary>
         public HashSet<string> JsonBodyFieldNames { get; }
+
+        /// <summary>
+        /// The text that replaces a redacted value (default <see cref="DefaultRedactedValue"/>). A transport
+        /// uses <see cref="DefaultRedactedValue"/> when this is <c>null</c>.
+        /// </summary>
         public string RedactedValue { get; set; } = DefaultRedactedValue;
 
         /// <summary>
@@ -49,6 +108,13 @@ namespace TurboHTTP.Testing
         /// </summary>
         public bool MatchSensitiveHeaderPatterns { get; set; }
 
+        /// <summary>
+        /// Creates a policy. A <c>null</c> list takes the shared default names for that part; an explicit list
+        /// replaces the defaults (it does not add to them).
+        /// </summary>
+        /// <param name="headerNames">Sensitive header names (default: the shared header list and name pattern).</param>
+        /// <param name="queryParameterNames">Sensitive query parameter names (default: the shared list).</param>
+        /// <param name="jsonBodyFieldNames">Sensitive JSON/form body field names (default: the shared list).</param>
         public RecordReplayRedactionPolicy(
             IEnumerable<string> headerNames = null,
             IEnumerable<string> queryParameterNames = null,
@@ -59,18 +125,23 @@ namespace TurboHTTP.Testing
                 StringComparer.OrdinalIgnoreCase);
             MatchSensitiveHeaderPatterns = headerNames == null;
             QueryParameterNames = new HashSet<string>(
-                queryParameterNames ?? DefaultSensitiveQueryParameters,
+                queryParameterNames ?? RedactionDefaults.QueryParameterNames,
                 StringComparer.OrdinalIgnoreCase);
             JsonBodyFieldNames = new HashSet<string>(
-                jsonBodyFieldNames ?? DefaultSensitiveJsonFields,
+                jsonBodyFieldNames ?? RedactionDefaults.JsonFieldNames,
                 StringComparer.OrdinalIgnoreCase);
         }
 
+        /// <summary>Creates a policy with every default: the shared header, query-parameter and JSON field names.</summary>
         public static RecordReplayRedactionPolicy CreateDefault()
         {
             return new RecordReplayRedactionPolicy();
         }
 
+        /// <summary>
+        /// Whether a header's value is redacted: its name is in <see cref="HeaderNames"/> (case-insensitive) or,
+        /// with <see cref="MatchSensitiveHeaderPatterns"/>, matches the default credential name pattern.
+        /// </summary>
         public bool ShouldRedactHeader(string headerName)
         {
             if (string.IsNullOrWhiteSpace(headerName))
@@ -119,81 +190,35 @@ namespace TurboHTTP.Testing
             if (names.Contains(candidate))
                 return true;
 
-            var normalized = NormalizeFieldName(candidate);
+            var normalized = RedactionDefaults.NormalizeFieldName(candidate);
             foreach (var name in names)
             {
-                if (string.Equals(NormalizeFieldName(name), normalized, StringComparison.Ordinal))
+                if (string.Equals(RedactionDefaults.NormalizeFieldName(name), normalized, StringComparison.Ordinal))
                     return true;
             }
 
             return false;
         }
-
-        internal static string NormalizeFieldName(string name)
-        {
-            if (string.IsNullOrEmpty(name))
-                return string.Empty;
-
-            var builder = new StringBuilder(name.Length);
-            for (int i = 0; i < name.Length; i++)
-            {
-                var c = name[i];
-                if (c == '_' || c == '-' || c == '.' || c == ' ')
-                    continue;
-                builder.Append(char.ToLowerInvariant(c));
-            }
-
-            return builder.ToString();
-        }
-
-        private static readonly string[] DefaultSensitiveQueryParameters =
-        {
-            "api_key",
-            "apikey",
-            "key",
-            "token",
-            "access_token",
-            "refresh_token",
-            "id_token",
-            "client_secret",
-            "code",
-            "code_verifier",
-            "signature",
-            "sig",
-            "auth",
-            "password",
-            // Pre-signed URL credentials (AWS SigV4, Google Cloud Storage V4).
-            "X-Amz-Signature",
-            "X-Amz-Credential",
-            "X-Amz-Security-Token",
-            "X-Goog-Signature",
-            "X-Goog-Credential"
-        };
-
-        // OAuth 2.0 / OIDC names (RFC 6749 sections 4.1.3, 4.3.2, 5.1, 6; RFC 7636 section 4.5; OIDC
-        // id_token). Matching is format-insensitive, so "accessToken" also covers "access_token".
-        private static readonly string[] DefaultSensitiveJsonFields =
-        {
-            "password",
-            "token",
-            "access_token",
-            "refresh_token",
-            "id_token",
-            "client_secret",
-            "code",
-            "code_verifier",
-            "authorization",
-            "apiKey",
-            "secret",
-            "cookie"
-        };
     }
 
+    /// <summary>Settings of a <see cref="RecordReplayTransport"/>, read once by its constructor.</summary>
     public sealed class RecordReplayTransportOptions
     {
+        /// <summary>Whether the transport records, replays or passes requests through (default <see cref="RecordReplayMode.Passthrough"/>).</summary>
         public RecordReplayMode Mode { get; set; } = RecordReplayMode.Passthrough;
+
+        /// <summary>
+        /// The recording file: written by <see cref="RecordReplayMode.Record"/>, read by
+        /// <see cref="RecordReplayMode.Replay"/> (which throws when it does not exist). Required in both modes.
+        /// </summary>
         public string RecordingPath { get; set; }
+
+        /// <summary>
+        /// What <see cref="RecordReplayMode.Replay"/> does with a request no recorded entry matches (default
+        /// <see cref="RecordReplayMismatchPolicy.Strict"/>). Ignored by the other modes.
+        /// </summary>
         public RecordReplayMismatchPolicy MismatchPolicy { get; set; } = RecordReplayMismatchPolicy.Strict;
+
         /// <summary>
         /// What recordings redact (default: <see cref="RecordReplayRedactionPolicy.CreateDefault"/>). The transport
         /// copies the policy when it is constructed: later changes to its name sets or
@@ -202,8 +227,16 @@ namespace TurboHTTP.Testing
         /// <see cref="RecordReplayRedactionPolicy.DefaultRedactedValue"/>.
         /// </summary>
         public RecordReplayRedactionPolicy RedactionPolicy { get; set; } = RecordReplayRedactionPolicy.CreateDefault();
+
+        /// <summary>Whether disposing a <see cref="RecordReplayMode.Record"/> transport saves the recording (default <c>true</c>).</summary>
         public bool AutoFlushOnDispose { get; set; } = true;
+
+        /// <summary>
+        /// Receives diagnostic lines (replay mismatches, relaxed matches, bodies not compared). Lines carry only
+        /// redacted URLs and keys. <c>null</c> (the default) discards them.
+        /// </summary>
         public Action<string> Logger { get; set; }
+
         /// <summary>
         /// Request headers that enter the replay match key (default: Accept, Accept-Encoding, Content-Type,
         /// Content-Encoding). Naming a header that is excluded by default (Authorization, Cookie, ...) opts it
@@ -213,6 +246,12 @@ namespace TurboHTTP.Testing
         /// Opt in only high-entropy values (random bearer tokens), never passwords or short codes.
         /// </summary>
         public IEnumerable<string> MatchHeaderNames { get; set; }
+
+        /// <summary>
+        /// Request headers kept out of the replay match key, in addition to the default exclusions (volatile
+        /// headers such as Date and trace ids, and credentials such as Authorization and Cookie). An exclusion
+        /// wins over <see cref="MatchHeaderNames"/>.
+        /// </summary>
         public IEnumerable<string> ExcludedMatchHeaderNames { get; set; }
 
         /// <summary>
@@ -381,6 +420,11 @@ namespace TurboHTTP.Testing
             if (_mode == RecordReplayMode.Replay)
             {
                 LoadRecordings();
+                if (_innerTransport == null && _mismatchPolicy != RecordReplayMismatchPolicy.Strict)
+                {
+                    Log($"RecordReplay: MismatchPolicy={_mismatchPolicy} has no inner transport. " +
+                        "Unmatched requests fail as under Strict and are logged.");
+                }
             }
             else
             {
@@ -633,6 +677,13 @@ namespace TurboHTTP.Testing
             {
                 Log(mismatchMessage + " Falling back to inner transport due to Relaxed policy.");
                 fallbackToInner = true;
+            }
+            else if (_mismatchPolicy != RecordReplayMismatchPolicy.Strict)
+            {
+                // Warn/Relaxed without an inner transport (#1073): nothing to fall back to, so the request fails
+                // as under Strict, but the mismatch is still reported as the policy promises.
+                mismatchMessage += " " + NoInnerTransportNote;
+                Log(mismatchMessage);
             }
 
             return false;

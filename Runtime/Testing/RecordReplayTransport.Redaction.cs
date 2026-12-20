@@ -74,7 +74,7 @@ namespace TurboHTTP.Testing
             {
                 var normalized = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var name in names)
-                    normalized.Add(RecordReplayRedactionPolicy.NormalizeFieldName(name));
+                    normalized.Add(RedactionDefaults.NormalizeFieldName(name));
                 return normalized;
             }
 
@@ -85,7 +85,7 @@ namespace TurboHTTP.Testing
                     return false;
 
                 return names.Contains(candidate)
-                       || normalizedNames.Contains(RecordReplayRedactionPolicy.NormalizeFieldName(candidate));
+                       || normalizedNames.Contains(RedactionDefaults.NormalizeFieldName(candidate));
             }
         }
 
