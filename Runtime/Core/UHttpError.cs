@@ -138,11 +138,32 @@ namespace TurboHTTP.Core
             ResponseBody = responseBody;
         }
 
+        // RFC 9110 section 15.6: 500, 502, 503 and 504 describe conditions that can pass; 501, 505
+        // and 511 (RFC 6585) do not change on a retry (#513, #512). The one definition of the default
+        // retryable status set: IsRetryable and the Retry module's RetryPolicy default read it. Never
+        // mutated after initialization, so the policies share it.
+        internal static readonly int[] DefaultRetryableStatusCodes = { 500, 502, 503, 504 };
+
+        /// <summary>True when <paramref name="statusCode"/> is in the default retryable status set.</summary>
+        internal static bool IsDefaultRetryableStatus(int statusCode)
+        {
+            var codes = DefaultRetryableStatusCodes;
+            for (int i = 0; i < codes.Length; i++)
+            {
+                if (codes[i] == statusCode)
+                    return true;
+            }
+
+            return false;
+        }
+
         /// <summary>
         /// Returns true if this error is retryable.
-        /// Network errors and timeouts are typically retryable.
-        /// 4xx client errors are not retryable.
-        /// 5xx server errors may be retryable.
+        /// Network errors and timeouts are retryable. An <see cref="UHttpErrorType.HttpError"/> is
+        /// retryable only for 500, 502, 503 and 504, the default retryable status set of the Retry
+        /// module's <c>RetryPolicy.RetryableStatusCodes</c>: 501, 505 and 511 do not change on a retry
+        /// (RFC 9110 section 15.6), and 4xx client errors, 408 and 429 included, are not retryable here
+        /// (a retry policy may opt in to 408 and 429). Every other error type is not retryable.
         /// </summary>
         public bool IsRetryable()
         {
@@ -153,13 +174,8 @@ namespace TurboHTTP.Core
                     return true;
 
                 case UHttpErrorType.HttpError:
-                    // 5xx server errors are retryable, 4xx client errors are not
-                    if (StatusCode.HasValue)
-                    {
-                        int code = (int)StatusCode.Value;
-                        return code >= 500 && code < 600;
-                    }
-                    return false;
+                    // The default retryable status set (#512); without a status nothing is known.
+                    return StatusCode.HasValue && IsDefaultRetryableStatus((int)StatusCode.Value);
 
                 case UHttpErrorType.Cancelled:
                 case UHttpErrorType.CertificateError:

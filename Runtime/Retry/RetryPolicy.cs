@@ -13,11 +13,11 @@ namespace TurboHTTP.Retry
     /// </summary>
     public class RetryPolicy
     {
-        // RFC 9110 section 15.6: 500, 502, 503 and 504 describe conditions that can pass; 501, 505
-        // and 511 (RFC 6585) do not change on a retry (#513). The arrays are never mutated after
+        // The default set is Core's (UHttpError.DefaultRetryableStatusCodes: 500, 502, 503, 504), so
+        // UHttpError.IsRetryable and the policy agree (#512). The arrays are never mutated after
         // assignment, so copies share them safely. They stay above DefaultPolicy: static
         // initializers run in textual order.
-        private static readonly int[] DefaultRetryableStatusCodes = { 500, 502, 503, 504 };
+        private static readonly int[] DefaultRetryableStatusCodes = UHttpError.DefaultRetryableStatusCodes;
         private static readonly ReadOnlyCollection<int> DefaultRetryableStatusCodesView =
             Array.AsReadOnly(DefaultRetryableStatusCodes);
 
@@ -142,14 +142,16 @@ namespace TurboHTTP.Retry
         /// Response status codes that are retried. Default: 500, 502, 503 and 504. 501 Not Implemented,
         /// 505 HTTP Version Not Supported and 511 Network Authentication Required are not retried by
         /// default: they do not change on a retry (RFC 9110 section 15.6).
-        /// <para>Each code must be in the range 500-599; duplicates are ignored, and an empty collection
+        /// <para>Each code must be 408 Request Timeout, 429 Too Many Requests (RFC 6585 section 4; a
+        /// <c>Retry-After</c> header is honoured as for a 503) or in the range 500-599; 408 and 429 are
+        /// not in the default set. Duplicates are ignored, and an empty collection
         /// turns status-based retries off (network errors and timeouts are still retried). The setter
         /// copies the values, so later changes to the source collection have no effect. The set also
         /// applies to an <see cref="UHttpErrorType.HttpError"/> failure that carries a
         /// status code, such as a proxy's 5xx reply to CONNECT.</para>
         /// </summary>
         /// <exception cref="ArgumentNullException">The value is null.</exception>
-        /// <exception cref="ArgumentOutOfRangeException">A code is outside 500-599.</exception>
+        /// <exception cref="ArgumentOutOfRangeException">A code is not 408, 429 or in 500-599.</exception>
         public IReadOnlyCollection<int> RetryableStatusCodes
         {
             get => _retryableStatusCodesView;
@@ -161,12 +163,12 @@ namespace TurboHTTP.Retry
                 var codes = new List<int>(value.Count);
                 foreach (var code in value)
                 {
-                    if (code < 500 || code > 599)
+                    if (!IsAllowedRetryableStatus(code))
                     {
                         throw new ArgumentOutOfRangeException(
                             nameof(RetryableStatusCodes),
                             code,
-                            "Retryable status codes must be in the range 500-599.");
+                            "Retryable status codes must be 408, 429 or in the range 500-599.");
                     }
 
                     if (!codes.Contains(code))
@@ -199,6 +201,13 @@ namespace TurboHTTP.Retry
         /// No retry policy: disables all retries.
         /// </summary>
         public static RetryPolicy NoRetry => new RetryPolicy(NoRetryPolicy);
+
+        // 408 (RFC 9110 section 15.5.9) and 429 (RFC 6585 section 4) invite a later attempt; any 5xx
+        // may be listed. Other 1xx-4xx codes describe the request itself and are never retried (#512).
+        private static bool IsAllowedRetryableStatus(int code)
+        {
+            return code == 408 || code == 429 || (code >= 500 && code <= 599);
+        }
 
         /// <summary>True when a response with <paramref name="statusCode"/> is retried under this policy.</summary>
         internal bool IsRetryableStatus(int statusCode)
