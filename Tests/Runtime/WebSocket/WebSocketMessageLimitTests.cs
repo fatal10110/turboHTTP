@@ -72,20 +72,20 @@ namespace TurboHTTP.Tests.WebSocket
             var options = new WebSocketConnectionOptions();
 
             Assert.LessOrEqual(options.MaxFrameSize, options.MaxMessageSize);
-            Assert.LessOrEqual(options.FragmentationThreshold, options.MaxFrameSize);
+            Assert.AreEqual(options.MaxFrameSize, options.EffectiveMaxFrameSize);
             Assert.Greater(options.ReceiveQueueMaxBytes, 0);
             Assert.DoesNotThrow(options.Validate);
         }
 
         [Test]
-        public void Options_Validate_RejectsMaxFrameSizeAboveMaxMessageSize()
+        public void Options_Validate_ClampsMaxFrameSizeAboveMaxMessageSize()
         {
+            // #1143: lowering MaxMessageSize alone is valid; the frame limit follows it.
             var options = new WebSocketConnectionOptions { MaxMessageSize = 1024 * 1024 };
 
-            Assert.Throws<ArgumentException>(options.Validate);
-
-            options.MaxFrameSize = 1024 * 1024;
             Assert.DoesNotThrow(options.Validate);
+            Assert.AreEqual(WebSocketConstants.DefaultMaxFrameSize, options.MaxFrameSize);
+            Assert.AreEqual(1024 * 1024, options.EffectiveMaxFrameSize);
         }
 
         [Test]
