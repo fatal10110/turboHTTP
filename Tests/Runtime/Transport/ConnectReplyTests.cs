@@ -144,15 +144,89 @@ namespace TurboHTTP.Tests.Transport
             StringAssert.Contains("Invalid proxy CONNECT response header", ex.HttpError.Message);
         }
 
+        // ---- #1461: obs-fold in the CONNECT reply head (RFC 9112 section 5.2) ----
+
         [Test]
-        public void ObsFold_FailsWithNetworkError()
+        public void ObsFold_IsJoinedWithSpaceAndNeverCreatesAField()
         {
-            using var stream = Stream("HTTP/1.1 407 Auth\r\nX-A: first\r\n  folded\r\n\r\n");
+            using var stream = Stream(
+                "HTTP/1.1 407 Auth\r\nX-A: first\r\n  folded\r\n\tmore \r\n \r\nX-B: b\r\n\r\ntunnel");
+
+            var reply = Read(stream);
+
+            Assert.AreEqual(407, reply.StatusCode);
+            Assert.AreEqual("first folded more", reply.Headers.Get("X-A"));
+            Assert.AreEqual("b", reply.Headers.Get("X-B"));
+            Assert.AreEqual(2, reply.Headers.Count);
+            Assert.AreEqual("tunnel", Rest(stream));
+        }
+
+        [Test]
+        public void ObsFold_OfLastFieldIsJoinedBeforeTheBlankLine()
+        {
+            using var stream = Stream(
+                "HTTP/1.1 407 Auth\r\nProxy-Authenticate: Basic\r\n realm=\"proxy\"\r\n\r\n");
+
+            var reply = Read(stream);
+
+            Assert.AreEqual("Basic realm=\"proxy\"", reply.Headers.Get("Proxy-Authenticate"));
+            Assert.AreEqual(1, reply.Headers.Count);
+        }
+
+        [TestCase("HTTP/1.1 407 Auth\r\n folded\r\nX-A: a\r\n\r\n")]
+        [TestCase("HTTP/1.1 200 OK\r\n\tfolded\r\n\r\n")]
+        public void WhitespaceLedLineAfterStatusLine_FailsWithNetworkError(string reply)
+        {
+            using var stream = Stream(reply);
 
             var ex = ReadFails(stream);
 
             Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
-            StringAssert.Contains("obs-fold", ex.HttpError.Message);
+            StringAssert.Contains("Whitespace-led line", ex.HttpError.Message);
+        }
+
+        [Test]
+        public void ObsFold_ContinuationWithControlCharacter_FailsWithoutEchoingIt()
+        {
+            using var stream = Stream("HTTP/1.1 407 Auth\r\nX-A: first\r\n secret-\u0001-value\r\n\r\n");
+
+            var ex = ReadFails(stream);
+
+            Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+            StringAssert.Contains("Invalid proxy CONNECT response header", ex.HttpError.Message);
+            StringAssert.DoesNotContain("secret", ex.ToString());
+        }
+
+        [Test]
+        public void ObsFold_ContinuationBytesCountAgainstHeaderBlockCap()
+        {
+            // Every continuation line is under MaxLineBytes, but together they exceed the
+            // header-block cap: folding must not let a peer grow one field past it.
+            var sb = new StringBuilder("HTTP/1.1 407 Auth\r\nX-A: a\r\n");
+            var continuation = " " + new string('f', 1000) + "\r\n";
+            while (sb.Length <= ConnectReplyReader.MaxHeaderBytes)
+                sb.Append(continuation);
+            sb.Append("\r\n");
+            using var stream = Stream(sb.ToString());
+
+            var ex = ReadFails(stream);
+
+            Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+            StringAssert.Contains("header block exceeded", ex.HttpError.Message);
+            Assert.LessOrEqual(stream.Position, ConnectReplyReader.MaxHeaderBytes + 1);
+        }
+
+        [Test]
+        public void ObsFold_ContinuationLineCountsAgainstLineCap()
+        {
+            using var stream = Stream(
+                "HTTP/1.1 407 Auth\r\nX-A: a\r\n " + new string('f', ConnectReplyReader.MaxLineBytes) + "\r\n\r\n");
+
+            var ex = ReadFails(stream);
+
+            Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+            StringAssert.Contains("line exceeded", ex.HttpError.Message);
+            Assert.LessOrEqual(stream.Position, "HTTP/1.1 407 Auth\r\nX-A: a\r\n".Length + ConnectReplyReader.MaxLineBytes + 1);
         }
 
         [Test]
