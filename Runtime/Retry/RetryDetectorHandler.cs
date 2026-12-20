@@ -1,5 +1,4 @@
 using System;
-using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
@@ -184,13 +183,11 @@ namespace TurboHTTP.Retry
             return false;
         }
 
+        // RFC 9110 Section 5.6.7 HTTP-date only (the shared Core parser, #460): a lenient format such as
+        // "2030-01-01" is not a valid Retry-After and is ignored.
         private static bool TryParseHttpDate(string value, out DateTimeOffset date)
         {
-            return DateTimeOffset.TryParse(
-                value,
-                CultureInfo.InvariantCulture,
-                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
-                out date);
+            return HttpDate.TryParse(value, out date);
         }
 
         // Whole seconds TimeSpan can hold; a larger delay saturates to TimeSpan.MaxValue.

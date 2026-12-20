@@ -35,24 +35,11 @@ namespace TurboHTTP.Transport.Http2
         /// <summary>
         /// Sends a stream WINDOW_UPDATE under the connection token only. Returns false when it was not
         /// sent because the connection is shutting down or the stream closed for receive before the
-        /// write lock was taken (<see cref="SendFrameWithPooledPayloadAsync"/>); the caller then
-        /// withdraws the credit it applied.
+        /// write lock was taken (<see cref="SendControlFrameAsync"/>); the caller then withdraws the
+        /// credit it applied.
         /// </summary>
-        private Task<bool> SendStreamWindowUpdateAsync(int streamId, int increment)
-        {
-            return SendFrameWithPooledPayloadAsync(
-                Http2FrameType.WindowUpdate,
-                streamId,
-                4,
-                payload =>
-                {
-                    payload[0] = (byte)((increment >> 24) & 0x7F);
-                    payload[1] = (byte)((increment >> 16) & 0xFF);
-                    payload[2] = (byte)((increment >> 8) & 0xFF);
-                    payload[3] = (byte)(increment & 0xFF);
-                },
-                skipIfStreamClosedForReceive: true);
-        }
+        private Task<bool> SendStreamWindowUpdateAsync(int streamId, int increment) =>
+            SendControlFrameAsync(CreateWindowUpdateFrame(streamId, increment), skipIfStreamClosedForReceive: true);
 
         /// <summary>
         /// The read loop's GOAWAY before it fails the connection on a connection error (RFC 9113
@@ -68,22 +55,7 @@ namespace TurboHTTP.Transport.Http2
 
             try
             {
-                // Client-initiated GOAWAY uses lastStreamId=0: server push is disabled.
-                var payload = _controlFramePayload;
-                payload[0] = 0;
-                payload[1] = 0;
-                payload[2] = 0;
-                payload[3] = 0;
-                payload[4] = (byte)(((uint)errorCode >> 24) & 0xFF);
-                payload[5] = (byte)(((uint)errorCode >> 16) & 0xFF);
-                payload[6] = (byte)(((uint)errorCode >> 8) & 0xFF);
-                payload[7] = (byte)((uint)errorCode & 0xFF);
-                await WriteFrameLockedAsync(
-                        Http2FrameType.GoAway,
-                        Http2FrameFlags.None,
-                        0,
-                        new ReadOnlyMemory<byte>(payload, 0, 8))
-                    .ConfigureAwait(false);
+                await WriteControlFrameLockedAsync(CreateGoAwayFrame(errorCode)).ConfigureAwait(false);
             }
             finally
             {
@@ -91,28 +63,16 @@ namespace TurboHTTP.Transport.Http2
             }
         }
 
-        private async Task SendRstStreamAsync(int streamId, Http2ErrorCode errorCode)
-        {
-            await SendFrameWithPooledPayloadAsync(
-                Http2FrameType.RstStream,
-                streamId,
-                4,
-                payload =>
-                {
-                    payload[0] = (byte)(((uint)errorCode >> 24) & 0xFF);
-                    payload[1] = (byte)(((uint)errorCode >> 16) & 0xFF);
-                    payload[2] = (byte)(((uint)errorCode >> 8) & 0xFF);
-                    payload[3] = (byte)((uint)errorCode & 0xFF);
-                }).ConfigureAwait(false);
-        }
+        private Task SendRstStreamAsync(int streamId, Http2ErrorCode errorCode) =>
+            SendControlFrameAsync(CreateRstStreamFrame(streamId, errorCode));
 
         /// <summary>
-        /// Writes one connection-owned control frame. The lock wait and the write both use the
-        /// connection token only, never a caller's token: a control frame (WINDOW_UPDATE in
-        /// particular, RFC 9113 Section 6.9) is connection bookkeeping and must not be dropped because
-        /// a request or read was cancelled. Returns true once the frame is written and false when it
-        /// was not written because the connection is shutting down; other write failures fail the
-        /// connection and propagate.
+        /// Writes one connection-owned control frame through <see cref="WriteControlFrameLockedAsync"/>.
+        /// The lock wait and the write both use the connection token only, never a caller's token: a
+        /// control frame (WINDOW_UPDATE in particular, RFC 9113 Section 6.9) is connection bookkeeping and
+        /// must not be dropped because a request or read was cancelled. Returns true once the frame is
+        /// written and false when it was not written because the connection is shutting down; other write
+        /// failures fail the connection and propagate.
         /// With <paramref name="skipIfStreamClosedForReceive"/> the frame is also not written (false) when
         /// the stream is closed for receive once the lock is held (#1565). Every RST_STREAM the client
         /// sends is queued or written only after its stream left <see cref="_activeStreams"/>, and only a
@@ -121,32 +81,19 @@ namespace TurboHTTP.Transport.Http2
         /// WINDOW_UPDATE therefore never follows the client's own RST_STREAM for that stream (RFC 9113
         /// Section 5.1: a closed stream gets no frames but PRIORITY).
         /// </summary>
-        private async Task<bool> SendFrameWithPooledPayloadAsync(
-            Http2FrameType type,
-            int streamId,
-            int payloadLength,
-            Action<byte[]> fillPayload,
-            bool skipIfStreamClosedForReceive = false)
+        private async Task<bool> SendControlFrameAsync(QueuedControlFrame frame, bool skipIfStreamClosedForReceive = false)
         {
-            var payload = ByteArrayPool.Rent(payloadLength);
             try
             {
-                fillPayload?.Invoke(payload);
-
                 // _cts.Token is read inside the try: it throws ObjectDisposedException once the
                 // connection resources are released.
                 await _writeLock.WaitAsync(_cts.Token).ConfigureAwait(false);
                 try
                 {
-                    if (skipIfStreamClosedForReceive && IsStreamClosedForReceive(streamId))
+                    if (skipIfStreamClosedForReceive && IsStreamClosedForReceive(frame.StreamId))
                         return false;
 
-                    await WriteFrameLockedAsync(
-                            type,
-                            Http2FrameFlags.None,
-                            streamId,
-                            new ReadOnlyMemory<byte>(payload, 0, payloadLength))
-                        .ConfigureAwait(false);
+                    await WriteControlFrameLockedAsync(frame).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -164,10 +111,6 @@ namespace TurboHTTP.Transport.Http2
             {
                 // Connection is shutting down.
                 return false;
-            }
-            finally
-            {
-                ByteArrayPool.Return(payload);
             }
         }
 
@@ -799,8 +742,6 @@ namespace TurboHTTP.Transport.Http2
                 _stream?.Dispose();
         }
 
-        // GOAWAY(NO_ERROR, last stream 0) for Dispose: client streams only, push is disabled. Never written to.
-        private static readonly byte[] s_disposeGoAwayPayload = new byte[8];
         private static readonly Action<Task, object> s_afterDisposeGoAway = AfterDisposeGoAway;
 
         /// <summary>
@@ -826,13 +767,9 @@ namespace TurboHTTP.Transport.Http2
             Task write;
             try
             {
-                // Not _cts.Token: it is already cancelled. The stream close below bounds the write.
-                write = _codec.WriteFrameAsync(
-                    Http2FrameType.GoAway,
-                    Http2FrameFlags.None,
-                    0,
-                    s_disposeGoAwayPayload,
-                    CancellationToken.None);
+                // GOAWAY(NO_ERROR, last stream 0): client streams only, push is disabled. Not _cts.Token:
+                // it is already cancelled. The stream close below bounds the write.
+                write = WriteControlFrameLockedAsync(CreateGoAwayFrame(Http2ErrorCode.NoError), disposing: true);
             }
             catch
             {
