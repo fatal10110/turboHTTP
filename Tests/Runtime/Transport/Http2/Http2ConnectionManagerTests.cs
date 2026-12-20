@@ -14,7 +14,7 @@ using TurboHTTP.Transport.Http2;
 namespace TurboHTTP.Tests.Transport.Http2
 {
     [TestFixture]
-    public class Http2ConnectionManagerTests
+    public class Http2ConnectionManagerTests : PoolLeakCheckedFixture
     {
         private const string OriginHost = "api.example.com";
         private const int OriginPort = 443;

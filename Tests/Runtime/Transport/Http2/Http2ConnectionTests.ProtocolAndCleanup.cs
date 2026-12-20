@@ -382,7 +382,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var headersFrame = await serverCodec.ReadFrameAsync(16384, cts.Token);
                 int streamId = headersFrame.StreamId;
 
-                var encoder = new HpackEncoder();
+                using var encoder = new HpackEncoder();
                 byte[] headerBlock = encoder.Encode(
                     new List<(string, string)> { ("content-type", "text/plain") }).ToArray();
 
@@ -426,7 +426,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var headersFrame = await serverCodec.ReadFrameAsync(16384, cts.Token);
                 int streamId = headersFrame.StreamId;
 
-                var encoder = new HpackEncoder();
+                using var encoder = new HpackEncoder();
                 byte[] headerBlock = encoder.Encode(
                     new List<(string, string)> { (":status", "abc") }).ToArray();
 
@@ -471,7 +471,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var requestHeaders = await serverCodec.ReadFrameAsync(16384, cts.Token);
                 int streamId = requestHeaders.StreamId;
 
-                var encoder = new HpackEncoder();
+                using var encoder = new HpackEncoder();
                 byte[] headerBlock = encoder.Encode(
                     new List<(string, string)>
                     {
@@ -542,7 +542,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = bodyChunk.Length
                 }, cts.Token);
 
-                var trailerEncoder = new HpackEncoder();
+                using var trailerEncoder = new HpackEncoder();
                 var trailerBlock = trailerEncoder.Encode(new List<(string, string)>
                 {
                     ("grpc-status", "0")
@@ -586,7 +586,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     BuildResponseHeadersFrame(streamId, 200, endStream: false),
                     cts.Token);
 
-                var trailerEncoder = new HpackEncoder();
+                using var trailerEncoder = new HpackEncoder();
                 var trailerBlock = trailerEncoder.Encode(new List<(string, string)>
                 {
                     ("grpc-status", "0")

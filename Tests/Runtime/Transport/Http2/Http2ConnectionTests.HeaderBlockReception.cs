@@ -31,7 +31,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 using var requestCts = new CancellationTokenSource();
                 var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token);
                 var serverCodec = new Http2FrameCodec(serverStream);
-                var serverEncoder = new HpackEncoder();
+                using var serverEncoder = new HpackEncoder();
 
                 var requestA = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/a"));
                 var taskA = conn.SendRequestAsync(requestA, new RequestContext(requestA), requestCts.Token).AsTask();
@@ -79,7 +79,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 using var requestCts = new CancellationTokenSource();
                 var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token);
                 var serverCodec = new Http2FrameCodec(serverStream);
-                var serverEncoder = new HpackEncoder();
+                using var serverEncoder = new HpackEncoder();
 
                 var requestA = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/a"));
                 var taskA = conn.SendRequestAsync(requestA, new RequestContext(requestA), requestCts.Token).AsTask();
@@ -139,7 +139,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var (conn, serverStream, _) = await CreateInitializedConnectionAsync(
                     cts.Token, new Http2Options { EnablePush = true });
                 var serverCodec = new Http2FrameCodec(serverStream);
-                var serverEncoder = new HpackEncoder();
+                using var serverEncoder = new HpackEncoder();
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/a"));
                 var task = conn.SendRequestAsync(request, new RequestContext(request), cts.Token).AsTask();
@@ -258,7 +258,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 using var cts = new CancellationTokenSource(15000);
                 var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token);
                 var serverCodec = new Http2FrameCodec(serverStream);
-                var serverEncoder = new HpackEncoder();
+                using var serverEncoder = new HpackEncoder();
                 var requestDecoder = new HpackDecoder();
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/a"));

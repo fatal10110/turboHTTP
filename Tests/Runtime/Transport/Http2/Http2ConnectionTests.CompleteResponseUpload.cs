@@ -55,6 +55,9 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.AreEqual(0, GetActiveStreams(conn).Count, "the stream closed in both directions");
                 Assert.IsTrue(conn.IsAlive);
 
+                // The handler owns the body it kept; disposing it only now (the stream already closed) returns the
+                // stream's last lifetime reference (#894).
+                await handler.DisposeBodyAsync();
                 conn.Dispose();
             });
         }
@@ -101,11 +104,22 @@ namespace TurboHTTP.Tests.Transport.Http2
             });
         }
 
-        /// <summary>Records the status and the error and leaves the response body alone (no abort).</summary>
+        /// <summary>
+        /// Records the status and the error and leaves the response body alone (no abort) until the test disposes
+        /// it with <see cref="DisposeBodyAsync"/>.
+        /// </summary>
         private sealed class BodyKeepingHandler : IHttpHandler
         {
+            private IResponseBodySource _body;
+
             public int StatusCode { get; private set; }
             public UHttpException Error { get; private set; }
+
+            public ValueTask DisposeBodyAsync()
+            {
+                var body = Interlocked.Exchange(ref _body, null);
+                return body != null ? body.DisposeAsync() : default;
+            }
 
             public void OnRequestStart(UHttpRequest request, RequestContext context)
             {
@@ -115,6 +129,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 int statusCode, HttpHeaders headers, IResponseBodySource body, RequestContext context)
             {
                 StatusCode = statusCode;
+                _body = body;
                 return default;
             }
 

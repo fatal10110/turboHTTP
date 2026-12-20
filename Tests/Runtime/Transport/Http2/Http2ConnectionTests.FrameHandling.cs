@@ -445,7 +445,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var headersFrame = await serverCodec.ReadFrameAsync(16384, cts.Token);
                 int streamId = headersFrame.StreamId;
 
-                var encoder = new HpackEncoder();
+                using var encoder = new HpackEncoder();
                 var headerBlock = encoder.Encode(
                     new List<(string, string)> { (":status", "200") }).ToArray();
                 await serverCodec.WriteFrameAsync(new Http2Frame
@@ -493,7 +493,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var headersFrame = await serverCodec.ReadFrameAsync(16384, cts.Token);
                 int streamId = headersFrame.StreamId;
 
-                var encoder = new HpackEncoder();
+                using var encoder = new HpackEncoder();
                 var headerBlock = encoder.Encode(
                     new List<(string, string)> { (":status", "200") }).ToArray();
                 await serverCodec.WriteFrameAsync(new Http2Frame
@@ -581,7 +581,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var clientHeaders = await serverCodec.ReadFrameAsync(16384, cts.Token);
                 int streamId = clientHeaders.StreamId;
 
-                var encoder = new HpackEncoder();
+                using var encoder = new HpackEncoder();
                 var headerBlock = encoder.Encode(new List<(string, string)>
                 {
                     (":status", "200"),

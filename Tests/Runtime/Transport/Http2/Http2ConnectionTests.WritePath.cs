@@ -476,9 +476,10 @@ namespace TurboHTTP.Tests.Transport.Http2
         private async Task<(Http2Connection conn, Stream serverStream, GatedWriteStream gate)>
             CreateGatedConnectionAsync(CancellationToken ct, Http2Options options = null)
         {
-            var duplex = new TestDuplexStream();
+            var duplex = CreateDuplex();
             var gate = new GatedWriteStream(duplex.ClientStream);
             var conn = new Http2Connection(gate, "test.example.com", 443, options ?? new Http2Options(), new StreamingOptions());
+            _connectionScopes.Track(new Http2ConnectionScope(conn, duplex));
 
             var serverCodec = new Http2FrameCodec(duplex.ServerStream);
             var serverTask = Task.Run(async () =>

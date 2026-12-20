@@ -6,14 +6,17 @@ does not import this folder.
 
 | Target | Code under test | Input | Accepted failures |
 | --- | --- | --- | --- |
-| `h1-response` | `Http11ResponseParser.ParseAsync`: status line, fields, obs-fold, 1xx, framing, buffered chunked body and trailers (RFC 9112) | raw response to a GET | `IOException`, `FormatException`, `NotSupportedException`, alone or wrapped in `UHttpException` |
+| `h1-response` | `Http11ResponseParser.ParseAsync`: status line, fields, obs-fold, 1xx, framing, buffered chunked body and trailers (RFC 9112) | `[read size][raw response to a GET]` | `IOException`, `FormatException`, `NotSupportedException`, alone or wrapped in `UHttpException` |
 | `h1-chunked-body` | `Http11ResponseBodySource`: the streaming chunked decoder and trailers | `[read size][chunked body]` | same as above |
 | `hpack` | `HpackDecoder` + Huffman + integer codec + dynamic table (RFC 7541) | `[u16 len][block]...` on one decoder | `HpackDecodingException` |
-| `h2-frames` | `Http2FrameCodec.ReadFrameLeaseAsync`, `Http2Settings.ParsePayload`/`Apply` (RFC 9113 4.1, 4.2, 6.5) | server frame stream | `IOException` (EOF), `Http2ProtocolException` |
-| `h2-connection` | the whole `Http2Connection` read loop with a GET open on stream 1: HEADERS/CONTINUATION padding and priority, DATA padding, flow control, SETTINGS, PING, GOAWAY, RST_STREAM, PUSH_PROMISE | server frames after the preface | a dispatch or body failure whose root cause is `Http2ProtocolException`, `HpackDecodingException`, `IOException`, `UHttpException` or `OperationCanceledException` (the read loop closed the connection under a sender waiting for its window, `Http2Connection.Send.cs` `ThrowIfConnectionClosedForSend`); no completion within 10 s after EOF is a hang |
-| `ws-frames` | `WebSocketFrameReader` + `MessageAssembler` + permessage-deflate for RSV1 messages (RFC 6455 5.2-5.5, RFC 7692) | server frame stream | `WebSocketException`, `WebSocketProtocolException`, `IOException` |
+| `h2-frames` | `Http2FrameCodec.ReadFrameLeaseAsync`, `Http2Settings.ParsePayload`/`Apply` (RFC 9113 4.1, 4.2, 6.5) | `[read size][server frame stream]` | `IOException` (EOF), `Http2ProtocolException` |
+| `h2-connection` | the whole `Http2Connection` read loop with a GET open on stream 1: HEADERS/CONTINUATION padding and priority, DATA padding, flow control, SETTINGS, PING, GOAWAY, RST_STREAM, PUSH_PROMISE | `[read size][server frames after the preface]` (the preface reads are capped too) | a dispatch or body failure whose root cause is `Http2ProtocolException`, `HpackDecodingException`, `IOException`, `UHttpException` or `OperationCanceledException` (the read loop closed the connection under a sender waiting for its window, `Http2Connection.Send.cs` `ThrowIfConnectionClosedForSend`); no completion within 10 s after EOF is a hang |
+| `ws-frames` | `WebSocketFrameReader` + `MessageAssembler` + permessage-deflate for RSV1 messages (RFC 6455 5.2-5.5, RFC 7692) | `[read size][server frame stream]` | `WebSocketException`, `WebSocketProtocolException`, `IOException` |
 | `ws-inflate` | `PerMessageDeflateExtension.TransformInbound` (RFC 7692 7.2.2, bounded output) | `[u16 len][compressed message]...` | `WebSocketException` |
 | `json` | `JsonReader` (RFC 8259, depth cap 64) | UTF-8 text | `JsonParseException` |
+
+`[read size]` is one byte: every read the target makes returns at most `(byte % 64) + 1` bytes, so frame
+headers, length fields and status lines arrive split at every offset, as TCP may segment them (#890).
 
 Any other exception, a frame or message past its configured bound, more output than input where the
 format forbids it, a hang or a memory blow-up is a finding.

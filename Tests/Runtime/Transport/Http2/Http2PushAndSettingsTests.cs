@@ -83,7 +83,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 using var cts = new CancellationTokenSource(10000);
                 var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token);
                 var serverCodec = new Http2FrameCodec(serverStream);
-                var serverEncoder = new HpackEncoder();
+                using var serverEncoder = new HpackEncoder();
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/"));
                 var responseTask = conn.SendRequestAsync(request, new RequestContext(request), cts.Token).AsTask();
@@ -119,7 +119,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var (conn, serverStream, _) = await CreateInitializedConnectionAsync(
                     cts.Token, new Http2Options { EnablePush = true });
                 var serverCodec = new Http2FrameCodec(serverStream);
-                var serverEncoder = new HpackEncoder();
+                using var serverEncoder = new HpackEncoder();
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/a"));
                 var responseTask = conn.SendRequestAsync(request, new RequestContext(request), cts.Token).AsTask();
@@ -301,7 +301,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var options = new Http2Options { MaxHeaderListSize = 512 * 1024 };
                 var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token, options);
                 var serverCodec = new Http2FrameCodec(serverStream);
-                var serverEncoder = new HpackEncoder();
+                using var serverEncoder = new HpackEncoder();
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/big"));
                 var task = conn.SendRequestAsync(request, new RequestContext(request), cts.Token).AsTask();
@@ -333,7 +333,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 // Defaults: MaxHeaderListSize 64 KB advertised, hard limit 256 KB.
                 var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token);
                 var serverCodec = new Http2FrameCodec(serverStream);
-                var serverEncoder = new HpackEncoder();
+                using var serverEncoder = new HpackEncoder();
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/big"));
                 var task = conn.SendRequestAsync(request, new RequestContext(request), cts.Token).AsTask();

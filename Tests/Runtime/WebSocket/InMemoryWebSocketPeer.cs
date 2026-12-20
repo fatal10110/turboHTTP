@@ -18,6 +18,7 @@ namespace TurboHTTP.Tests.WebSocket
     internal sealed class InMemoryWebSocketPeer : IWebSocketTransport
     {
         private readonly Func<Stream, Stream> _wrapClientStream;
+        private readonly ReadSchedule _clientReads;
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
         private readonly SemaphoreSlim _writeLock = new SemaphoreSlim(1, 1);
         private readonly ConcurrentQueue<ReceivedFrame> _frames = new ConcurrentQueue<ReceivedFrame>();
@@ -32,9 +33,13 @@ namespace TurboHTTP.Tests.WebSocket
         private int _violations;
         private int _serverCloseSent;
 
-        public InMemoryWebSocketPeer(Func<Stream, Stream> wrapClientStream = null)
+        /// <param name="wrapClientStream">Wraps the client's end of the transport (e.g. to fail or gate its I/O).</param>
+        /// <param name="clientReads">Caps each client read, so a server frame (its header included) arrives in
+        /// several reads (#890); null: a read returns at most one server write.</param>
+        public InMemoryWebSocketPeer(Func<Stream, Stream> wrapClientStream = null, ReadSchedule clientReads = null)
         {
             _wrapClientStream = wrapClientStream;
+            _clientReads = clientReads;
         }
 
         /// <summary>Number of RFC 6455 section 5.4 framing violations seen from the client.</summary>
@@ -71,7 +76,7 @@ namespace TurboHTTP.Tests.WebSocket
             if (Interlocked.CompareExchange(ref _connected, 1, 0) != 0)
                 throw new InvalidOperationException("In-memory peer supports a single connection.");
 
-            var duplex = new TestDuplexStream();
+            var duplex = new TestDuplexStream(clientReads: _clientReads);
             _serverStream = duplex.ServerStream;
             _clientStream = _wrapClientStream != null
                 ? _wrapClientStream(duplex.ClientStream)

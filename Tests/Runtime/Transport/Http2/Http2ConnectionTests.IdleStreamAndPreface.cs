@@ -138,7 +138,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var (conn, serverStream, _) = await CreateInitializedConnectionAsync(
                     cts.Token, new Http2Options { EnablePush = true }); // push is opt-in (#520)
                 var serverCodec = new Http2FrameCodec(serverStream);
-                var serverEncoder = new HpackEncoder();
+                using var serverEncoder = new HpackEncoder();
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/a"));
                 var responseTask = conn.SendRequestAsync(request, new RequestContext(request), cts.Token).AsTask();
@@ -177,7 +177,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var (conn, serverStream, _) = await CreateInitializedConnectionAsync(
                     cts.Token, new Http2Options { EnablePush = true }); // push is opt-in (#520)
                 var serverCodec = new Http2FrameCodec(serverStream);
-                var serverEncoder = new HpackEncoder();
+                using var serverEncoder = new HpackEncoder();
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/a"));
                 var responseTask = conn.SendRequestAsync(request, new RequestContext(request), cts.Token).AsTask();
@@ -385,10 +385,10 @@ namespace TurboHTTP.Tests.Transport.Http2
                 default:
                     // PUSH_PROMISE on an idle associated stream, promising a legal id (2). Static-table-only
                     // field block, so the client's decoder state is irrelevant.
-                    var block = new HpackEncoder().Encode(new List<(string, string)>
+                    var block = Http2CodecTestConveniences.EncodeHeaderBlock(new List<(string, string)>
                     {
                         (":method", "GET"), (":scheme", "https"), (":path", "/")
-                    }).ToArray();
+                    });
                     var payload = new byte[4 + block.Length];
                     payload[3] = 2;
                     Array.Copy(block, 0, payload, 4, block.Length);

@@ -224,7 +224,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                         break;
                 }
 
-                byte[] headerBlock = new HpackEncoder().Encode(fields).ToArray();
+                byte[] headerBlock = Http2CodecTestConveniences.EncodeHeaderBlock(fields);
                 await serverCodec.WriteFrameAsync(new Http2Frame
                 {
                     Type = Http2FrameType.Headers,

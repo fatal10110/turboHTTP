@@ -61,16 +61,29 @@ namespace TurboHTTP.Tools.Fuzz
                 ["json"] = Json,
             };
 
+        /// <summary>
+        /// The per-read cap the first input byte picks (1..64) for the stream-fed targets (#890): every read of
+        /// the rest of the input returns at most this many bytes, so headers and frames split at every offset.
+        /// </summary>
+        internal static int ReadSize(byte first) => (first % 64) + 1;
+
+        /// <summary>Input: [read size][bytes]. The bytes after the first, each read capped at <see cref="ReadSize"/>.</summary>
+        private static Stream ReadLimited(byte[] data) =>
+            new ReadLimitedStream(new MemoryStream(data, 1, data.Length - 1, writable: false), ReadSize(data[0]));
+
         // --- HTTP/1.1 (RFC 9112) ---
 
         /// <summary>
         /// The whole buffered response path: status line, header fields (obs-fold, bare LF), 1xx
         /// interim responses, framing (Content-Length / Transfer-Encoding) and the buffered body with
-        /// chunked trailers. Input: the raw response bytes for a GET.
+        /// chunked trailers. Input: [read size][the raw response bytes for a GET].
         /// </summary>
         private static async Task H1ResponseAsync(byte[] data)
         {
-            using var stream = new MemoryStream(data, writable: false);
+            if (data.Length == 0)
+                return;
+
+            using var stream = ReadLimited(data);
             try
             {
                 var parsed = await Http11ResponseParser.ParseAsync(stream, HttpMethod.GET, CancellationToken.None)
@@ -104,7 +117,7 @@ namespace TurboHTTP.Tools.Fuzz
             if (data.Length == 0)
                 return;
 
-            int readSize = (data[0] % 64) + 1;
+            int readSize = ReadSize(data[0]);
             using var stream = new MemoryStream(data, 1, data.Length - 1, writable: false);
             using var head = new ParsedResponseHead(new Http11ResponseParser.BufferedStreamReader(stream))
             {
@@ -203,11 +216,14 @@ namespace TurboHTTP.Tools.Fuzz
 
         /// <summary>
         /// The frame codec (9-octet header, 24-bit length, reserved bit, SETTINGS_MAX_FRAME_SIZE) and
-        /// the SETTINGS payload parser with value validation. Input: a server frame stream.
+        /// the SETTINGS payload parser with value validation. Input: [read size][a server frame stream].
         /// </summary>
         private static async Task H2FramesAsync(byte[] data)
         {
-            using var stream = new MemoryStream(data, writable: false);
+            if (data.Length == 0)
+                return;
+
+            using var stream = ReadLimited(data);
             var codec = new Http2FrameCodec(stream);
             var settings = new Http2Settings();
             try
@@ -245,10 +261,14 @@ namespace TurboHTTP.Tools.Fuzz
         /// padding and flow control, SETTINGS, PING, GOAWAY, RST_STREAM, WINDOW_UPDATE, PUSH_PROMISE).
         /// The input ends in EOF, so every dispatch must finish; one that does not is a hang. A failure
         /// whose root cause is not a protocol, compression or I/O error is a finding.
+        /// Input: [read size][the server's frames]; every read the read loop makes is capped at the read size.
         /// </summary>
         private static async Task H2ConnectionAsync(byte[] data)
         {
-            var stream = new H2FuzzStream(data);
+            if (data.Length == 0)
+                return;
+
+            var stream = new H2FuzzStream(data, inputOffset: 1, maxRead: ReadSize(data[0]));
             var options = new Http2Options { PingInterval = TimeSpan.Zero };
             var connection = new Http2Connection(stream, "fuzz.test", 443, options, new StreamingOptions());
             var handler = new FuzzHttpHandler();
@@ -341,11 +361,14 @@ namespace TurboHTTP.Tools.Fuzz
         /// <summary>
         /// Server frames through the frame reader (opcodes, RSV bits, masking, 7/16/64-bit lengths,
         /// control-frame rules), the message assembler (fragmentation, interleaved control frames,
-        /// UTF-8) and permessage-deflate for RSV1 messages. Input: a server frame stream.
+        /// UTF-8) and permessage-deflate for RSV1 messages. Input: [read size][a server frame stream].
         /// </summary>
         private static async Task WsFramesAsync(byte[] data)
         {
-            using var stream = new MemoryStream(data, writable: false);
+            if (data.Length == 0)
+                return;
+
+            using var stream = ReadLimited(data);
             var reader = new WebSocketFrameReader(WsMaxFrameSize, allowedRsvMask: 0x40,
                 rejectMaskedServerFrames: true, maxMessageSize: WsMaxMessageSize);
             var assembler = new MessageAssembler(WsMaxMessageSize, WsMaxFragments);

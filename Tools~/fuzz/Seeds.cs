@@ -19,12 +19,12 @@ namespace TurboHTTP.Tools.Fuzz
         {
             return new SortedDictionary<string, List<(string, byte[])>>(StringComparer.Ordinal)
             {
-                ["h1-response"] = H1Response(),
+                ["h1-response"] = WithReadSizes(H1Response()),
                 ["h1-chunked-body"] = H1ChunkedBody(),
                 ["hpack"] = Hpack(),
-                ["h2-frames"] = H2Frames(),
-                ["h2-connection"] = H2Connection(),
-                ["ws-frames"] = WsFrames(),
+                ["h2-frames"] = WithReadSizes(H2Frames()),
+                ["h2-connection"] = WithReadSizes(H2Connection()),
+                ["ws-frames"] = WithReadSizes(WsFrames()),
                 ["ws-inflate"] = WsInflate(),
                 ["json"] = Json(),
             };
@@ -343,6 +343,20 @@ namespace TurboHTTP.Tools.Fuzz
             var result = new byte[count];
             Buffer.BlockCopy(data, offset, result, 0, count);
             return result;
+        }
+
+        // h1-response, h2-frames, h2-connection and ws-frames read their input through a stream that caps every
+        // read at (first byte % 64) + 1 bytes (Targets.ReadSize, #890). Each seed gets a leading read-size byte
+        // from this cycle (1, 2, 7 and 64 bytes per read), so the corpus splits frames at several offsets and
+        // still reads some inputs whole.
+        private static readonly byte[] ReadSizeCycle = { 0, 1, 6, 63 };
+
+        private static List<(string, byte[])> WithReadSizes(List<(string Name, byte[] Data)> seeds)
+        {
+            var prefixed = new List<(string, byte[])>(seeds.Count);
+            for (int i = 0; i < seeds.Count; i++)
+                prefixed.Add((seeds[i].Name, Concat(new[] { ReadSizeCycle[i % ReadSizeCycle.Length] }, seeds[i].Data)));
+            return prefixed;
         }
 
         private static byte[] Hex(string hex) => Convert.FromHexString(hex);

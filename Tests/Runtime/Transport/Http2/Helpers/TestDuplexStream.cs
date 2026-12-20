@@ -9,20 +9,37 @@ namespace TurboHTTP.Tests.Transport.Http2.Helpers
     /// <summary>
     /// A bidirectional in-memory stream pair for testing Http2Connection without real TCP.
     /// Writes on one side are readable on the other; a pending async read holds no thread.
+    /// By default a read returns at most one write; with a <see cref="ReadSchedule"/> each read also
+    /// stops at the schedule's next size, so a write (a frame header included) arrives in several reads,
+    /// as TCP may segment it (RFC 9113 section 4.1, #890).
     /// </summary>
     internal class TestDuplexStream
     {
+        private readonly BlockingStream _clientToServer;
+        private readonly BlockingStream _serverToClient;
+
         public Stream ClientStream { get; }
         public Stream ServerStream { get; }
 
-        public TestDuplexStream()
+        /// <param name="clientReads">Caps each read of <see cref="ClientStream"/> (what the server wrote); null: uncapped.</param>
+        /// <param name="serverReads">Caps each read of <see cref="ServerStream"/> (what the client wrote); null: uncapped.</param>
+        public TestDuplexStream(ReadSchedule clientReads = null, ReadSchedule serverReads = null)
         {
-            var clientToServer = new BlockingStream();
-            var serverToClient = new BlockingStream();
+            _clientToServer = new BlockingStream(serverReads);
+            _serverToClient = new BlockingStream(clientReads);
 
-            ClientStream = new DuplexStreamEndpoint(serverToClient, clientToServer);
-            ServerStream = new DuplexStreamEndpoint(clientToServer, serverToClient);
+            ClientStream = new DuplexStreamEndpoint(_serverToClient, _clientToServer);
+            ServerStream = new DuplexStreamEndpoint(_clientToServer, _serverToClient);
         }
+
+        /// <summary>Async reads of <see cref="ClientStream"/> waiting for data (e.g. a parked HTTP/2 read loop).</summary>
+        public int PendingClientReads => _serverToClient.PendingReads;
+
+        /// <summary>Async reads of <see cref="ServerStream"/> waiting for data.</summary>
+        public int PendingServerReads => _clientToServer.PendingReads;
+
+        /// <summary>Completes once no async read of <see cref="ClientStream"/> is waiting.</summary>
+        public Task WhenNoPendingClientReadAsync() => _serverToClient.WhenNoPendingReadAsync();
 
         /// <summary>
         /// One endpoint: reads from one BlockingStream, writes to another.
@@ -101,9 +118,32 @@ namespace TurboHTTP.Tests.Transport.Http2.Helpers
         private readonly ConcurrentQueue<byte[]> _chunks = new ConcurrentQueue<byte[]>();
         private readonly SemaphoreSlim _available = new SemaphoreSlim(0);
         private readonly object _gate = new object();
+        // Single reader, like _currentChunk: only the read path calls it.
+        private readonly ReadSchedule _readSchedule;
         private bool _completed;
         private byte[] _currentChunk;
         private int _currentOffset;
+        // Interlocked: async reads waiting on _available. _idle (under _gate) completes when it drops to zero.
+        private int _pendingReads;
+        private TaskCompletionSource<bool> _idle;
+
+        public BlockingStream(ReadSchedule readSchedule = null)
+        {
+            _readSchedule = readSchedule;
+        }
+
+        public int PendingReads => Volatile.Read(ref _pendingReads);
+
+        public Task WhenNoPendingReadAsync()
+        {
+            lock (_gate)
+            {
+                if (Volatile.Read(ref _pendingReads) == 0)
+                    return Task.CompletedTask;
+                _idle ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                return _idle.Task;
+            }
+        }
 
         public void Write(byte[] buffer, int offset, int count)
         {
@@ -148,8 +188,32 @@ namespace TurboHTTP.Tests.Transport.Http2.Helpers
         private async Task<int> ReadAsyncCore(byte[] buffer, int offset, int count,
             CancellationToken cancellationToken)
         {
-            await _available.WaitAsync(cancellationToken).ConfigureAwait(false);
+            Interlocked.Increment(ref _pendingReads);
+            try
+            {
+                await _available.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                if (Interlocked.Decrement(ref _pendingReads) == 0)
+                    SignalIdle();
+            }
+
             return TakeChunk(buffer, offset, count);
+        }
+
+        private void SignalIdle()
+        {
+            TaskCompletionSource<bool> idle;
+            lock (_gate)
+            {
+                // A read that started after the decrement keeps the waiters waiting for its own end.
+                if (Volatile.Read(ref _pendingReads) != 0 || _idle == null)
+                    return;
+                idle = _idle;
+                _idle = null;
+            }
+            idle.TrySetResult(true);
         }
 
         // Called after the semaphore granted one queued entry, so the dequeue always finds it.
@@ -174,6 +238,8 @@ namespace TurboHTTP.Tests.Transport.Http2.Helpers
         {
             int available = _currentChunk.Length - _currentOffset;
             int toCopy = Math.Min(available, count);
+            if (_readSchedule != null && toCopy > 0)
+                toCopy = Math.Min(toCopy, _readSchedule.Next());
             Array.Copy(_currentChunk, _currentOffset, buffer, offset, toCopy);
             _currentOffset += toCopy;
             return toCopy;

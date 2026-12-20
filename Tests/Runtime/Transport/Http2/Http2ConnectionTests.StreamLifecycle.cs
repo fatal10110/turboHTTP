@@ -208,9 +208,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var responseTask = conn.SendRequestAsync(request, new RequestContext(request), cts.Token).AsTask();
                 var headers = await ReadFrameMatchingAsync(serverCodec, f => f.Type == Http2FrameType.Headers, cts.Token);
 
-                var block = new HpackEncoder()
-                    .Encode(new List<(string, string)> { ("content-type", "text/plain") })
-                    .ToArray();
+                var block = Http2CodecTestConveniences.EncodeHeaderBlock(
+                    new List<(string, string)> { ("content-type", "text/plain") });
                 await serverCodec.WriteFrameAsync(new Http2Frame
                 {
                     Type = Http2FrameType.Headers,
