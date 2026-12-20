@@ -28,7 +28,9 @@ namespace TurboHTTP.JSON.Lite
     /// is ignored; input larger than <see cref="MaxInputBytes"/> (default
     /// <see cref="DefaultMaxInputBytes"/>, 16 MiB) is rejected before it is decoded or parsed, and a
     /// document with more than <see cref="MaxNodes"/> values (default <see cref="DefaultMaxNodes"/>)
-    /// is rejected while it is parsed.
+    /// is rejected while it is parsed. Fractions and exponents are read as <see cref="double"/>, or as
+    /// <see cref="decimal"/> for a <see cref="decimal"/> target and when <see cref="ReadFractionsAsDecimal"/>
+    /// is set.
     /// Timestamps keep their kind: <c>"...Z"</c> deserializes to a <see cref="DateTime"/> with
     /// <see cref="DateTimeKind.Utc"/>. Integers are exact across the whole
     /// <see cref="long"/>/<see cref="ulong"/> range; an integer target (<c>int</c>, <c>long</c>,
@@ -95,6 +97,24 @@ namespace TurboHTTP.JSON.Lite
         /// <param name="maxNodes">Largest number of values (containers and scalars) one document may hold.</param>
         /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxInputBytes"/> or <paramref name="maxNodes"/> is not positive.</exception>
         public LiteJsonSerializer(int maxInputBytes, int maxNodes)
+            : this(maxInputBytes, maxNodes, readFractionsAsDecimal: false)
+        {
+        }
+
+        /// <summary>
+        /// Creates a serializer with an input-size cap, a node budget and the number type used for
+        /// fractions. Register it with <see cref="JsonSerializer.SetDefault"/> to change what <c>AsJson</c>
+        /// uses.
+        /// </summary>
+        /// <param name="maxInputBytes">Largest accepted JSON input in UTF-8 bytes (BOM included).</param>
+        /// <param name="maxNodes">Largest number of values (containers and scalars) one document may hold.</param>
+        /// <param name="readFractionsAsDecimal">
+        /// <c>true</c> to read JSON numbers with a fraction or exponent as <see cref="decimal"/> (see
+        /// <see cref="ReadFractionsAsDecimal"/>); <c>false</c> (the default of the other constructors) to read
+        /// them as <see cref="double"/>.
+        /// </param>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxInputBytes"/> or <paramref name="maxNodes"/> is not positive.</exception>
+        public LiteJsonSerializer(int maxInputBytes, int maxNodes, bool readFractionsAsDecimal)
         {
             if (maxInputBytes <= 0)
                 throw new ArgumentOutOfRangeException(nameof(maxInputBytes), maxInputBytes, "Must be positive.");
@@ -102,7 +122,23 @@ namespace TurboHTTP.JSON.Lite
                 throw new ArgumentOutOfRangeException(nameof(maxNodes), maxNodes, "Must be positive.");
             MaxInputBytes = maxInputBytes;
             MaxNodes = maxNodes;
+            ReadFractionsAsDecimal = readFractionsAsDecimal;
         }
+
+        /// <summary>
+        /// When <c>true</c>, a JSON number with a fraction or an exponent (<c>12345678901234567.89</c>,
+        /// <c>1.5e3</c>) is read as <see cref="decimal"/>, exactly up to decimal's 28-29 significant digits,
+        /// instead of as <see cref="double"/>. A number decimal cannot hold (magnitude above
+        /// <see cref="decimal.MaxValue"/>, or non-zero but below decimal's smallest step 1e-28) is still read
+        /// as <see cref="double"/>. Integers without fraction or exponent stay <see cref="long"/> or
+        /// <see cref="ulong"/>; an integer outside that range becomes <see cref="decimal"/> too when decimal
+        /// holds it. This changes the CLR types inside <c>object</c>,
+        /// <c>Dictionary&lt;string, object&gt;</c> and <c>List&lt;object&gt;</c> results (fractions arrive
+        /// as <see cref="decimal"/>); typed targets convert from it with the usual range and integrality
+        /// rules. A <see cref="decimal"/> or <c>decimal?</c> target always reads its number this way,
+        /// whatever this setting. Default <c>false</c>. Immutable after construction.
+        /// </summary>
+        public bool ReadFractionsAsDecimal { get; }
 
         /// <summary>
         /// Largest JSON input this instance deserializes, in UTF-8 bytes. Larger input throws
@@ -202,7 +238,9 @@ namespace TurboHTTP.JSON.Lite
         {
             try
             {
-                var reader = new JsonReader(json, MaxNodes);
+                // A decimal target reads its fraction exactly instead of through double (#394).
+                bool readDecimal = ReadFractionsAsDecimal || type == typeof(decimal) || type == typeof(decimal?);
+                var reader = new JsonReader(json, MaxNodes, readDecimal);
                 var result = reader.Parse();
 
                 // If target type is object, return directly
@@ -383,7 +421,8 @@ namespace TurboHTTP.JSON.Lite
 
             if (value == null)
             {
-                if (default(T) == null)
+                // Type metadata, not default(T) == null: an enum or other value type never takes null.
+                if (!targetType.IsValueType && !targetType.IsEnum)
                     return default;
                 throw new JsonSerializationException(
                     $"Cannot convert null to value type '{typeof(T).Name}'");
@@ -391,21 +430,10 @@ namespace TurboHTTP.JSON.Lite
 
             if (value is T typedValue)
                 return typedValue;
-            if (value is long l)
-            {
-                var converted = ConvertInt64(l, targetType);
-                if (converted != null) return (T)converted;
-            }
-            if (value is ulong ul)
-            {
-                var converted = ConvertUInt64(ul, targetType);
-                if (converted != null) return (T)converted;
-            }
-            if (value is double d)
-            {
-                var converted = ConvertDouble(d, targetType);
-                if (converted != null) return (T)converted;
-            }
+
+            var number = ConvertNumber(value, targetType);
+            if (number != null)
+                return (T)number;
 
             // Handle dictionary to Dictionary<string, object>
             if (value is Dictionary<string, object> dict && typeof(T) == typeof(Dictionary<string, object>))
@@ -424,98 +452,154 @@ namespace TurboHTTP.JSON.Lite
                 "Use Dictionary<string, object> or register a custom serializer.");
         }
 
+        // Numeric conversions. Integer targets are range-checked with explicit comparisons against the
+        // target's limits and only then cast (unchecked), instead of relying on `checked` casts inside
+        // catch (OverflowException): the outcome is the same on every scripting backend, and a value
+        // outside the target's range can never be truncated into it (#1515). Each returns null when the
+        // target is not numeric.
 
-        private object ConvertInt64(long value, Type targetType)
+        private static object ConvertNumber(object value, Type targetType)
         {
-            try
+            return value switch
             {
-                checked
-                {
-                    if (targetType == typeof(int)) return (int)value;
-                    if (targetType == typeof(long)) return value;
-                    if (targetType == typeof(float)) return (float)value;
-                    if (targetType == typeof(double)) return (double)value;
-                    if (targetType == typeof(decimal)) return (decimal)value;
-                    if (targetType == typeof(byte)) return (byte)value;
-                    if (targetType == typeof(sbyte)) return (sbyte)value;
-                    if (targetType == typeof(short)) return (short)value;
-                    if (targetType == typeof(ushort)) return (ushort)value;
-                    if (targetType == typeof(uint)) return (uint)value;
-                    if (targetType == typeof(ulong)) return (ulong)value;
-                }
-            }
-            catch (OverflowException)
+                long l => ConvertInt64(l, targetType),
+                ulong ul => ConvertUInt64(ul, targetType),
+                double d => ConvertDouble(d, targetType),
+                decimal m => ConvertDecimal(m, targetType),
+                _ => null
+            };
+        }
+
+        private static object ConvertInt64(long value, Type targetType)
+        {
+            unchecked
             {
-                throw new JsonSerializationException(
-                    $"Value {value} overflows target type '{targetType.Name}'");
+                if (targetType == typeof(long)) return value;
+                if (targetType == typeof(int)) return (int)InRange(value, int.MinValue, int.MaxValue, targetType);
+                if (targetType == typeof(short)) return (short)InRange(value, short.MinValue, short.MaxValue, targetType);
+                if (targetType == typeof(sbyte)) return (sbyte)InRange(value, sbyte.MinValue, sbyte.MaxValue, targetType);
+                if (targetType == typeof(byte)) return (byte)InRange(value, 0, byte.MaxValue, targetType);
+                if (targetType == typeof(ushort)) return (ushort)InRange(value, 0, ushort.MaxValue, targetType);
+                if (targetType == typeof(uint)) return (uint)InRange(value, 0, uint.MaxValue, targetType);
+                if (targetType == typeof(ulong)) return (ulong)InRange(value, 0, long.MaxValue, targetType);
+                if (targetType == typeof(double)) return (double)value;
+                if (targetType == typeof(float)) return (float)value;
+                if (targetType == typeof(decimal)) return (decimal)value;
             }
 
             return null;
         }
 
-        private object ConvertUInt64(ulong value, Type targetType)
+        private static object ConvertUInt64(ulong value, Type targetType)
         {
-            try
+            unchecked
             {
-                checked
-                {
-                    if (targetType == typeof(uint)) return (uint)value;
-                    if (targetType == typeof(ulong)) return value;
-                    if (targetType == typeof(int)) return (int)value;
-                    if (targetType == typeof(long)) return (long)value;
-                    if (targetType == typeof(float)) return (float)value;
-                    if (targetType == typeof(double)) return (double)value;
-                    if (targetType == typeof(decimal)) return (decimal)value;
-                    if (targetType == typeof(byte)) return (byte)value;
-                    if (targetType == typeof(sbyte)) return (sbyte)value;
-                    if (targetType == typeof(short)) return (short)value;
-                    if (targetType == typeof(ushort)) return (ushort)value;
-                }
-            }
-            catch (OverflowException)
-            {
-                throw new JsonSerializationException(
-                    $"Value {value} overflows target type '{targetType.Name}'");
+                if (targetType == typeof(ulong)) return value;
+                if (targetType == typeof(long)) return (long)InRange(value, long.MaxValue, targetType);
+                if (targetType == typeof(uint)) return (uint)InRange(value, uint.MaxValue, targetType);
+                if (targetType == typeof(int)) return (int)InRange(value, int.MaxValue, targetType);
+                if (targetType == typeof(ushort)) return (ushort)InRange(value, ushort.MaxValue, targetType);
+                if (targetType == typeof(short)) return (short)InRange(value, (ulong)short.MaxValue, targetType);
+                if (targetType == typeof(byte)) return (byte)InRange(value, byte.MaxValue, targetType);
+                if (targetType == typeof(sbyte)) return (sbyte)InRange(value, (ulong)sbyte.MaxValue, targetType);
+                if (targetType == typeof(double)) return (double)value;
+                if (targetType == typeof(float)) return (float)value;
+                if (targetType == typeof(decimal)) return (decimal)value;
             }
 
             return null;
         }
 
-        private object ConvertDouble(double d, Type targetType)
+        // 2^63 and 2^64 as doubles: both exact, so [-2^63, 2^63) and [0, 2^64) are the long and ulong ranges.
+        private const double TwoPow63 = 9223372036854775808.0;
+        private const double TwoPow64 = 18446744073709551616.0;
+
+        private static object ConvertDouble(double d, Type targetType)
         {
+            if (targetType == typeof(double)) return d;
+            if (targetType == typeof(float)) return (float)d;
+            if (targetType == typeof(decimal))
+            {
+                try
+                {
+                    return (decimal)d;
+                }
+                catch (OverflowException)
+                {
+                    throw Overflow(d, targetType);
+                }
+            }
+
+            if (!IsIntegerType(targetType))
+                return null;
+
             // A fraction never truncates into an integer target (#1045): 1.9 is not 1. Integral values
             // written with a fraction or exponent (2.0, 1e2) are the same number (RFC 8259 section 6).
-            if (IsIntegerType(targetType) && Math.Truncate(d) != d)
+            if (Math.Truncate(d) != d)
+                throw NotAnInteger(d.ToString("R", CultureInfo.InvariantCulture), targetType);
+
+            // The reader never produces NaN or infinity, so d is a finite integral value here.
+            if (targetType == typeof(ulong))
             {
-                throw new JsonSerializationException(
-                    $"Value {d.ToString("R", CultureInfo.InvariantCulture)} is not an integer and cannot be " +
-                    $"converted to '{targetType.Name}' without losing its fraction.");
+                if (d >= 0 && d < TwoPow64)
+                    return unchecked((ulong)d);
+                throw Overflow(d, targetType);
             }
 
-            try
+            if (d >= -TwoPow63 && d < TwoPow63)
+                return ConvertInt64(unchecked((long)d), targetType);
+            throw Overflow(d, targetType);
+        }
+
+        // Only produced when decimal reading is on (ReadFractionsAsDecimal or a decimal target).
+        private static object ConvertDecimal(decimal m, Type targetType)
+        {
+            if (targetType == typeof(decimal)) return m;
+            if (targetType == typeof(double)) return (double)m;
+            if (targetType == typeof(float)) return (float)m;
+
+            if (!IsIntegerType(targetType))
+                return null;
+
+            if (decimal.Truncate(m) != m)
+                throw NotAnInteger(m.ToString(CultureInfo.InvariantCulture), targetType);
+
+            if (targetType == typeof(ulong))
             {
-                checked
-                {
-                    if (targetType == typeof(int)) return (int)d;
-                    if (targetType == typeof(long)) return (long)d;
-                    if (targetType == typeof(float)) return (float)d;
-                    if (targetType == typeof(double)) return d;
-                    if (targetType == typeof(decimal)) return (decimal)d;
-                    if (targetType == typeof(byte)) return (byte)d;
-                    if (targetType == typeof(sbyte)) return (sbyte)d;
-                    if (targetType == typeof(short)) return (short)d;
-                    if (targetType == typeof(ushort)) return (ushort)d;
-                    if (targetType == typeof(uint)) return (uint)d;
-                    if (targetType == typeof(ulong)) return (ulong)d;
-                }
-            }
-            catch (OverflowException)
-            {
-                throw new JsonSerializationException(
-                    $"Value {d} overflows target type '{targetType.Name}'");
+                if (m >= 0m && m <= ulong.MaxValue)
+                    return (ulong)m;
+                throw Overflow(m, targetType);
             }
 
-            return null;
+            if (m >= long.MinValue && m <= long.MaxValue)
+                return ConvertInt64((long)m, targetType);
+            throw Overflow(m, targetType);
+        }
+
+        private static long InRange(long value, long min, long max, Type targetType)
+        {
+            if (value < min || value > max)
+                throw Overflow(value, targetType);
+            return value;
+        }
+
+        private static ulong InRange(ulong value, ulong max, Type targetType)
+        {
+            if (value > max)
+                throw Overflow(value, targetType);
+            return value;
+        }
+
+        private static JsonSerializationException Overflow(IFormattable value, Type targetType)
+        {
+            return new JsonSerializationException(
+                $"Value {value.ToString(null, CultureInfo.InvariantCulture)} overflows target type '{targetType.Name}'");
+        }
+
+        private static JsonSerializationException NotAnInteger(string value, Type targetType)
+        {
+            return new JsonSerializationException(
+                $"Value {value} is not an integer and cannot be converted to '{targetType.Name}' without losing its fraction.");
         }
 
         private static bool IsIntegerType(Type type)
@@ -524,36 +608,43 @@ namespace TurboHTTP.JSON.Lite
                 || type == typeof(short) || type == typeof(ushort) || type == typeof(uint) || type == typeof(ulong);
         }
 
-        // An enum is read from a JSON number, the form JsonWriter writes: the value is converted to the
-        // underlying type with the same range and integral checks as a plain integer target, then boxed
-        // as the enum. Values without a named member are kept (C# enums allow them).
-        private object ConvertEnum(object value, Type enumType)
+        // An enum is read from a JSON number, the form JsonWriter writes. The number is converted to the
+        // underlying type with the same explicit range and integrality checks as a plain integer target, then
+        // boxed as the enum from its 64-bit pattern through Enum.ToObject(Type, long), so a value outside the
+        // underlying range is rejected instead of being truncated into the enum (#1515). Anything that is not
+        // a JSON number (string, bool, null, container) is rejected. Values without a named member are kept
+        // (C# enums allow them). No reflection over members: nothing a High stripping level removes.
+        private static object ConvertEnum(object value, Type enumType)
         {
             var underlying = Enum.GetUnderlyingType(enumType);
-            object number = value switch
-            {
-                long l => ConvertInt64(l, underlying),
-                ulong ul => ConvertUInt64(ul, underlying),
-                double d => ConvertDouble(d, underlying),
-                _ => null
-            };
+            object number = IsIntegerType(underlying) ? ConvertNumber(value, underlying) : null;
 
-            if (number == null)
+            long bits;
+            switch (number)
             {
-                throw new JsonSerializationException(
-                    $"Cannot convert '{value.GetType().Name}' to enum '{enumType.Name}': " +
-                    "LiteJsonSerializer reads enums from their numeric value.");
+                case int i: bits = i; break;
+                case long l: bits = l; break;
+                case short s: bits = s; break;
+                case sbyte sb: bits = sb; break;
+                case byte b: bits = b; break;
+                case ushort us: bits = us; break;
+                case uint ui: bits = ui; break;
+                case ulong ul: bits = unchecked((long)ul); break;
+                default:
+                    throw new JsonSerializationException(
+                        $"Cannot convert '{value?.GetType().Name ?? "null"}' to enum '{enumType.Name}': " +
+                        "LiteJsonSerializer reads enums from their numeric value.");
             }
 
-            return Enum.ToObject(enumType, number);
+            return Enum.ToObject(enumType, bits);
         }
 
         private object ConvertPrimitive(object value, Type targetType)
         {
-            // Null handling
+            // Null handling: only reference types and Nullable<T> take null (an enum is a value type).
             if (value == null)
             {
-                if (!targetType.IsValueType || Nullable.GetUnderlyingType(targetType) != null)
+                if (Nullable.GetUnderlyingType(targetType) != null || (!targetType.IsValueType && !targetType.IsEnum))
                     return null;
                 throw new JsonSerializationException(
                     $"Cannot convert null to value type '{targetType.Name}'");
@@ -563,31 +654,18 @@ namespace TurboHTTP.JSON.Lite
             if (underlying != null)
                 return ConvertPrimitive(value, underlying);
 
+            // Enums before IsAssignableFrom, so only ConvertEnum's checks decide (#1515). The reader never
+            // produces an enum; an exact match is a value ConvertEnum already made (the Nullable<enum> path).
+            if (targetType.IsEnum)
+                return value.GetType() == targetType ? value : ConvertEnum(value, targetType);
+
             // Direct type match
             if (targetType.IsAssignableFrom(value.GetType()))
                 return value;
 
-            if (targetType.IsEnum)
-                return ConvertEnum(value, targetType);
-
-            if (value is long l)
-            {
-                var converted = ConvertInt64(l, targetType);
-                if (converted != null) return converted;
-            }
-
-            if (value is ulong ul)
-            {
-                var converted = ConvertUInt64(ul, targetType);
-                if (converted != null) return converted;
-            }
-
-            // Numeric conversion from double (with overflow checking)
-            if (value is double d)
-            {
-                var converted = ConvertDouble(d, targetType);
-                if (converted != null) return converted;
-            }
+            var number = ConvertNumber(value, targetType);
+            if (number != null)
+                return number;
 
             // String to special types
             if (value is string s)

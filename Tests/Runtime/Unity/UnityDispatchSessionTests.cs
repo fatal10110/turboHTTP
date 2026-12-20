@@ -264,6 +264,10 @@ namespace TurboHTTP.Tests.UnityModule
         {
             var scheduler = TextureDecodeScheduler.Shared;
             TextureDecodeScheduler.ResetStaticState();
+
+            // With no SynchronizationContext each SetResult below runs the decode's finally inline,
+            // so the slot counts are read after it ran, not before a pool thread gets to it (#1510).
+            using var inline = new NoSynchronizationContextScope();
             var oldDecode = new TaskCompletionSource<Texture2D>();
             var newDecode = new TaskCompletionSource<Texture2D>();
             try
