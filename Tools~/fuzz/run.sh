@@ -60,7 +60,7 @@ build=(dotnet build "Tools~/fuzz/TurboHTTP.Fuzz.csproj" -c Release -nologo -v q)
 rm -rf "${out:?}/bin" "${out:?}/obj"
 "${build[@]}"
 if [ "$driver" = libfuzzer ]; then
-  for dll in TurboHTTP.Core TurboHTTP.Transport TurboHTTP.WebSocket TurboHTTP.JSON TurboHTTP.Middleware TurboHTTP.Cache; do
+  for dll in TurboHTTP.Core TurboHTTP.Transport TurboHTTP.WebSocket TurboHTTP.JSON TurboHTTP.Middleware TurboHTTP.Cache TurboHTTP.Unity; do
     sharpfuzz "$bin/$dll.dll"
   done
 fi

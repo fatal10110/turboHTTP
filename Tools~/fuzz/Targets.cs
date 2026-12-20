@@ -13,6 +13,7 @@ using TurboHTTP.Middleware;
 using TurboHTTP.Transport.Http1;
 using TurboHTTP.Transport.Http2;
 using TurboHTTP.Transport.Internal;
+using TurboHTTP.Unity.Decoders;
 using TurboHTTP.WebSocket;
 
 namespace TurboHTTP.Tools.Fuzz
@@ -68,6 +69,8 @@ namespace TurboHTTP.Tools.Fuzz
                 ["connect-reply"] = data => Sync.Run(() => ConnectReplyAsync(data)),
                 ["ws-handshake"] = data => Sync.Run(() => WsHandshakeAsync(data)),
                 ["inflate-layer"] = data => Sync.Run(() => InflateLayerAsync(data)),
+                ["wav"] = data => Sync.Run(() => PcmDecoderAsync(data, new WavPcmDecoder())),
+                ["aiff"] = data => Sync.Run(() => PcmDecoderAsync(data, new AiffPcmDecoder())),
             };
 
         /// <summary>
@@ -862,6 +865,40 @@ namespace TurboHTTP.Tools.Fuzz
 
             if (budget.WireBytes > data.Length - 1)
                 throw new FuzzFindingException($"charged {budget.WireBytes} wire bytes for a {data.Length - 1}-byte body");
+        }
+
+        /// <summary>
+        /// WavPcmDecoder and AiffPcmDecoder (#1560), the managed PCM decoders a downloaded audio body goes
+        /// through (RIFF WAVE fmt and data chunks, Apple AIFF 1.3 and AIFF-C COMM and SSND chunks). Input:
+        /// the raw file. The documented failure is the decoder's outer InvalidOperationException, which wraps
+        /// the decoder's own InvalidOperationException (a bounds check rejected the payload); an inner index,
+        /// overflow or argument fault is a finding (PcmDecoderBoundsTests asserts the same). A decoded result
+        /// must hold at least one byte of input per sample (the allocation is sized from the bytes present,
+        /// never from a header count), whole frames, a positive channel count and sample rate. The sample
+        /// range is not checked: IEEE float WAV passes the stored values through (#1615). DecodeAsync never touches
+        /// AudioClip, so the target needs no Unity runtime.
+        /// </summary>
+        private static async Task PcmDecoderAsync(byte[] data, IAudioDecoder decoder)
+        {
+            DecodedAudio audio;
+            try
+            {
+                audio = await decoder.DecodeAsync(data, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException ex)
+            {
+                if (ex.InnerException == null || ex.InnerException.GetType() != typeof(InvalidOperationException))
+                    throw new FuzzFindingException("the decoder failed with a fault other than its own bounds check", ex);
+                Expected(ex);
+                return;
+            }
+
+            if (audio.Channels < 1 || audio.SampleRate < 1)
+                throw new FuzzFindingException($"decoded {audio.Channels} channels at {audio.SampleRate} Hz");
+            if (audio.Samples.Length > data.Length)
+                throw new FuzzFindingException($"decoded {audio.Samples.Length} samples from {data.Length} bytes");
+            if (audio.Samples.Length % audio.Channels != 0 || audio.SampleFrames != audio.Samples.Length / audio.Channels)
+                throw new FuzzFindingException($"{audio.Samples.Length} samples are not whole frames of {audio.Channels} channels");
         }
 
         /// <summary>The input after <paramref name="offset"/> as ISO-8859-1 lines split at LF (a CR before it is kept).</summary>
