@@ -196,17 +196,6 @@ outside the ratchet: test projects build without analyzers and only their compil
 - Fixed an existing one: `--update-baseline` shrinks the file; commit it.
 - Vendored code (`Runtime/Transport/BouncyCastle/Lib/**`) is compiled (with `TURBOHTTP_BOUNCYCASTLE`) but never analyzed or formatted.
 
-### Public API baseline
-
-After the shadow build, `check.sh` lists every public and protected type and member of each shipping
-assembly (the `Runtime/` and `Editor/` asmdefs except the vendored `TurboHTTP.SecureProtocol`) from the
-editor-variant DLLs and fails on any difference from `Tools~/ci/api-baseline/<Assembly>.api.txt` (#620).
-
-- Intended API change: run `python3 "Tools~/ci/api_baseline.py" --update` after the shadow build, commit
-  the changed `.api.txt` files and name the change in the PR. A removed member or a changed signature
-  breaks callers (CLAUDE.md section 4, "Public API").
-- The Core type cap (`check_repo.py coreapi`, `core-public-types.txt`) still applies beside it.
-
 ### Adding files without Unity
 
 New `.cs`/`.md`/`.json` files and folders under Unity-imported paths need a `.meta`:

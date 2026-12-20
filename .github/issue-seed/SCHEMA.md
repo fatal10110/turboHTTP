@@ -27,6 +27,9 @@ plus `"body"`: GitHub markdown string.
   separately from the one-type rule: a phase issue carries `type:phase` alone or beside exactly one of the
   types above (e.g. `type:phase, type:enhancement`). Every other issue carries exactly one type label.
   `create_issues.py` rejects any other combination (also with `--dry-run`).
+- tracking: the milestone tracking issues that `create_issues.py` generates itself (`build_tracking`, not a seed
+  file) carry `tracking` and `priority:P1` and no `type:*` label; the one-type rule applies to seed-file issues.
+  Issues created by hand on GitHub are outside the script; their labels are normalised by hand.
 - area: `area:tls` `area:http1` `area:http2` `area:transport` `area:proxy` `area:websocket` `area:core` `area:cache` `area:auth` `area:retry` `area:files` `area:middleware` `area:observability` `area:unity` `area:mobile` `area:json` `area:ratelimit` `area:testing` `area:editor` `area:packaging` `area:docs` `area:ci`
 - priority: `priority:P0` (release blocker / critical) `priority:P1` (high) `priority:P2` (medium) `priority:P3` (low)
 - source (at most one): `source:review-2026-10` (finding from the 2026-10 review) `source:review-2026-11` (finding from the 2026-11 review, `Development~/docs/review-2026-11/`) `source:roadmap` (existing plan phase).
