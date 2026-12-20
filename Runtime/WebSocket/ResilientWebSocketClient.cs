@@ -71,7 +71,7 @@ namespace TurboHTTP.WebSocket
         // #1108: the metrics and health of the last connection, read by Metrics and Health between connections.
         // One immutable object published with Volatile.Write or Interlocked.CompareExchange: the two structs span
         // many words, and a plain field copy can tear when a child callback writes while another thread reads.
-        private LatestSnapshot _latest = LatestSnapshot.Initial;
+        private LatestSnapshot _latest = LatestSnapshot.CreateInitial();
 
         // #1554: one relay per subscribed child, so a callback knows which child raised it and every unsubscribe
         // removes the delegates its subscribe added. Guarded by _sync; at most the current child, a child being
@@ -245,7 +245,7 @@ namespace TurboHTTP.WebSocket
                     _nextReconnectAttempt = 1;
                     Volatile.Write(ref _sessionOpened, 0);
                     Volatile.Write(ref _lastDisconnect, null);
-                    Volatile.Write(ref _latest, LatestSnapshot.Initial);
+                    Volatile.Write(ref _latest, LatestSnapshot.CreateInitial());
                 }
 
                 // A connection that ended on its own leaves its unread messages readable (#1106); they belong to
@@ -1102,7 +1102,9 @@ namespace TurboHTTP.WebSocket
         /// one a replacement child published. The loop reads <c>_latest</c> before <c>_client</c>: a write of
         /// <c>_latest</c> that follows a swap of <c>_client</c> (ConnectAsync's reset with no child attached, the
         /// replacement's publish) makes the compare-exchange of a check that still saw the old child fail, and the
-        /// retry sees the swap. While a child is attached the getters read it, not the snapshot. A null
+        /// retry sees the swap. That holds because every write of <c>_latest</c> is a new instance
+        /// (<see cref="LatestSnapshot.CreateInitial"/> for resets), so a comparand can never match again after a
+        /// later write (no ABA). While a child is attached the getters read it, not the snapshot. A null
         /// <paramref name="source"/> skips the check.
         /// </remarks>
         private void PublishLatest(IWebSocketClient source, WebSocketMetrics? metrics)
@@ -1202,7 +1204,11 @@ namespace TurboHTTP.WebSocket
         /// </summary>
         private sealed class LatestSnapshot
         {
-            public static readonly LatestSnapshot Initial = new LatestSnapshot(default, WebSocketHealthSnapshot.Unknown);
+            /// <summary>
+            /// A new empty snapshot. Every write of <c>_latest</c> is a fresh instance (#1554): a shared reset object
+            /// would let a stale publish's compare-exchange succeed against a later reset (ABA).
+            /// </summary>
+            public static LatestSnapshot CreateInitial() => new LatestSnapshot(default, WebSocketHealthSnapshot.Unknown);
 
             public LatestSnapshot(WebSocketMetrics metrics, WebSocketHealthSnapshot health)
             {
