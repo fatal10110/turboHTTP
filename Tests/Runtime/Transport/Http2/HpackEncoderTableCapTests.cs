@@ -26,7 +26,6 @@ namespace TurboHTTP.Tests.Transport.Http2
             var decoder = new HpackDecoder();
 
             encoder.SetMaxDynamicTableSize(int.MaxValue);
-            decoder.SetMaxDynamicTableSize(int.MaxValue);
             var block = encoder.Encode(s_headers).ToArray();
 
             // 001 11111 + 4065 (size 4096, the cap), then indexed :method GET.
@@ -47,7 +46,6 @@ namespace TurboHTTP.Tests.Transport.Http2
             using var encoder = new HpackEncoder();
             var decoder = new HpackDecoder();
             encoder.SetMaxDynamicTableSize(int.MaxValue);
-            decoder.SetMaxDynamicTableSize(int.MaxValue);
             string value = new string('v', 100);
 
             for (int i = 0; i < 1000; i++)
@@ -66,7 +64,6 @@ namespace TurboHTTP.Tests.Transport.Http2
 
             encoder.SetMaxDynamicTableSize(0);
             encoder.SetMaxDynamicTableSize(int.MaxValue);
-            decoder.SetMaxDynamicTableSize(int.MaxValue);
             var block = encoder.Encode(s_headers).ToArray();
 
             // 001 00000 (size 0), then 001 11111 + 4065 (size 4096), then indexed :method GET.
@@ -81,7 +78,6 @@ namespace TurboHTTP.Tests.Transport.Http2
             var decoder = new HpackDecoder();
 
             encoder.SetMaxDynamicTableSize(256);
-            decoder.SetMaxDynamicTableSize(256);
             var block = encoder.Encode(s_headers).ToArray();
 
             // 001 11111 + 225 (size 256).
@@ -108,7 +104,6 @@ namespace TurboHTTP.Tests.Transport.Http2
             CollectionAssert.AreEqual(s_headers, Decode(decoder, block));
 
             encoder.SetMaxDynamicTableSize(65536);
-            decoder.SetMaxDynamicTableSize(65536);
             block = encoder.Encode(s_headers).ToArray();
             // The raised peer limit is answered with the cap again; the table keeps its entry.
             CollectionAssert.AreEqual(new byte[] { 0x3F, 0xE1, 0x07, 0x82, 0xBE }, block);

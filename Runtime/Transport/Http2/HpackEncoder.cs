@@ -281,7 +281,7 @@ namespace TurboHTTP.Transport.Http2
             }
         }
 
-        private static void EncodeInteger(int value, int prefixBits, byte prefixByte, PooledArrayBufferWriter output)
+        internal static void EncodeInteger(int value, int prefixBits, byte prefixByte, PooledArrayBufferWriter output)
         {
             int maxPrefix = (1 << prefixBits) - 1;
 

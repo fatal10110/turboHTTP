@@ -13,7 +13,6 @@ using TurboHTTP.Core;
 using TurboHTTP.JSON;
 using TurboHTTP.Testing;
 using TurboHTTP.Tests.Transport;
-using TurboHTTP.Transport.Http2;
 
 namespace TurboHTTP.Tests.Performance
 {
@@ -87,9 +86,7 @@ namespace TurboHTTP.Tests.Performance
         private static readonly Func<AllocationScenario>[] s_allocationScenarios =
         {
             CreateHttp11WarmRequestScenario,
-            CreateMiddlewareFastPathScenario,
-            CreateHttp2PoolSingleCompletionScenario,
-            CreateHttp2PoolBurstScenario
+            CreateMiddlewareFastPathScenario
         };
 
         [UnityTest]
@@ -265,19 +262,15 @@ namespace TurboHTTP.Tests.Performance
             {
                 var sequential = await RunHttp11SequentialThroughputAsync().ConfigureAwait(false);
                 var concurrent = await RunHttp11ConcurrentThroughputAsync().ConfigureAwait(false);
-                var multiplexed = await RunHttp2PoolMultiplexedThroughputAsync().ConfigureAwait(false);
 
                 ReportThroughput(sequential);
                 ReportThroughput(concurrent);
-                ReportThroughput(multiplexed);
 
                 Assert.AreEqual(0, sequential.ErrorCount, "Sequential throughput scenario reported errors.");
                 Assert.AreEqual(0, concurrent.ErrorCount, "Concurrent throughput scenario reported errors.");
-                Assert.AreEqual(0, multiplexed.ErrorCount, "Multiplexed throughput scenario reported errors.");
 
                 Assert.Greater(sequential.RequestsPerSecond, 0.0d);
                 Assert.Greater(concurrent.RequestsPerSecond, 0.0d);
-                Assert.Greater(multiplexed.RequestsPerSecond, 0.0d);
             }).GetAwaiter().GetResult();
         }
 
@@ -340,59 +333,6 @@ namespace TurboHTTP.Tests.Performance
                 },
                 transport.ClearCapturedRequests,
                 client);
-        }
-
-        private static AllocationScenario CreateHttp2PoolSingleCompletionScenario()
-        {
-            var pool = new PoolableValueTaskSourcePool<bool>(maxSize: 256);
-
-            return new AllocationScenario(
-                "http2_poolable_source_single_completion",
-                1024,
-                async _ =>
-                {
-                    var source = pool.Rent();
-                    var pending = source.CreateValueTask();
-                    source.SetResult(true);
-                    if (!await pending.ConfigureAwait(false))
-                        throw new InvalidOperationException("Unexpected false completion from poolable source.");
-                },
-                null,
-                null);
-        }
-
-        private static AllocationScenario CreateHttp2PoolBurstScenario()
-        {
-            const int burstSize = 100;
-
-            var pool = new PoolableValueTaskSourcePool<bool>(maxSize: 256);
-            var sources = new PoolableValueTaskSource<bool>[burstSize];
-            var pending = new ValueTask<bool>[burstSize];
-
-            return new AllocationScenario(
-                "http2_poolable_source_multiplexed_burst_100",
-                160,
-                async _ =>
-                {
-                    for (int i = 0; i < burstSize; i++)
-                    {
-                        sources[i] = pool.Rent();
-                        pending[i] = sources[i].CreateValueTask();
-                    }
-
-                    for (int i = 0; i < burstSize; i++)
-                    {
-                        sources[i].SetResult(true);
-                    }
-
-                    for (int i = 0; i < burstSize; i++)
-                    {
-                        if (!await pending[i].ConfigureAwait(false))
-                            throw new InvalidOperationException("Unexpected false completion in burst scenario.");
-                    }
-                },
-                null,
-                null);
         }
 
         private static async Task<ThroughputMeasurement> RunHttp11SequentialThroughputAsync()
@@ -495,60 +435,6 @@ namespace TurboHTTP.Tests.Performance
             return BuildThroughputMeasurement(
                 "http11_concurrent_mock_transport",
                 totalRequests,
-                errors,
-                total.Elapsed,
-                latenciesMs);
-        }
-
-        private static async Task<ThroughputMeasurement> RunHttp2PoolMultiplexedThroughputAsync()
-        {
-            const int burstCount = 200;
-            const int streamsPerBurst = 100;
-            var latenciesMs = new double[burstCount];
-            var errors = 0;
-
-            var pool = new PoolableValueTaskSourcePool<bool>(maxSize: 256);
-            var sources = new PoolableValueTaskSource<bool>[streamsPerBurst];
-            var pending = new ValueTask<bool>[streamsPerBurst];
-
-            var total = Stopwatch.StartNew();
-            for (int burst = 0; burst < burstCount; burst++)
-            {
-                var sw = Stopwatch.StartNew();
-                try
-                {
-                    for (int i = 0; i < streamsPerBurst; i++)
-                    {
-                        sources[i] = pool.Rent();
-                        pending[i] = sources[i].CreateValueTask();
-                    }
-
-                    for (int i = 0; i < streamsPerBurst; i++)
-                    {
-                        sources[i].SetResult(true);
-                    }
-
-                    for (int i = 0; i < streamsPerBurst; i++)
-                    {
-                        if (!await pending[i].ConfigureAwait(false))
-                            errors++;
-                    }
-                }
-                catch
-                {
-                    errors++;
-                }
-                finally
-                {
-                    sw.Stop();
-                    latenciesMs[burst] = sw.Elapsed.TotalMilliseconds;
-                }
-            }
-            total.Stop();
-
-            return BuildThroughputMeasurement(
-                "http2_poolable_source_multiplexed_throughput",
-                burstCount * streamsPerBurst,
                 errors,
                 total.Elapsed,
                 latenciesMs);

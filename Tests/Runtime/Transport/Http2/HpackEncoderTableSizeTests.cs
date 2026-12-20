@@ -30,7 +30,6 @@ namespace TurboHTTP.Tests.Transport.Http2
 
             encoder.SetMaxDynamicTableSize(0);
             encoder.SetMaxDynamicTableSize(4096);
-            decoder.SetMaxDynamicTableSize(4096);
 
             var block = encoder.Encode(s_headers).ToArray();
             // 001 00000 (size 0), then 001 11111 + 4065 (size 4096).

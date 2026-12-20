@@ -137,7 +137,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                     ProxyAPort,
                     cts.Token);
 
-                manager.Remove(OriginHost, OriginPort, ProxyAHost, ProxyAPort);
+                tunnel.Dispose();
+                manager.EvictIfUnusable(tunnel);
 
                 Assert.AreSame(direct, manager.GetIfExists(OriginHost, OriginPort));
                 Assert.IsNull(manager.GetIfExists(OriginHost, OriginPort, ProxyAHost, ProxyAPort));
@@ -367,7 +368,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.IsTrue(manager.HasConnection(OriginHost, OriginPort));
                 Assert.IsTrue(manager.HasConnection(OriginHost, OriginPort, ProxyAHost, ProxyAPort));
 
-                manager.Remove(OriginHost, OriginPort, ProxyAHost, ProxyAPort);
+                tunnel.Dispose();
+                manager.EvictIfUnusable(tunnel);
                 Assert.IsTrue(manager.HasConnection(OriginHost, OriginPort));
                 Assert.IsFalse(manager.HasConnection(OriginHost, OriginPort, ProxyAHost, ProxyAPort));
                 Assert.IsTrue(direct.IsAlive);

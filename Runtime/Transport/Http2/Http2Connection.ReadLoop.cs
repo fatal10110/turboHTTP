@@ -106,7 +106,7 @@ namespace TurboHTTP.Transport.Http2
             }
             catch (HpackDecodingException hdex)
             {
-                // RFC 7540 Section 4.3: HPACK decoding error is a connection error
+                // RFC 9113 Section 4.3: HPACK decoding error is a connection error
                 // of type COMPRESSION_ERROR. Send GOAWAY before failing streams.
                 var pex = new Http2ProtocolException(Http2ErrorCode.CompressionError,
                     hdex.Message);
@@ -187,7 +187,7 @@ namespace TurboHTTP.Transport.Http2
                 throw new Http2ProtocolException(Http2ErrorCode.ProtocolError,
                     "DATA frame on stream 0");
 
-            // Fix 8: Per RFC 7540 Section 6.1, the entire DATA frame payload including
+            // RFC 9113 Section 6.1: the entire DATA frame payload including
             // padding is included in flow control. Use frame.Length, not stripped payload length.
             int flowControlledLength = frame.Length;
 
@@ -266,7 +266,7 @@ namespace TurboHTTP.Transport.Http2
                     return;
                 }
 
-                // Validate stream-level flow control (Fix 1)
+                // Validate stream-level flow control (RFC 9113 Section 6.9.1)
                 if (flowControlledLength > stream.RecvWindowSize)
                     throw new Http2ProtocolException(Http2ErrorCode.FlowControlError,
                         $"DATA exceeds stream {frame.StreamId} receive window");
@@ -728,7 +728,7 @@ namespace TurboHTTP.Transport.Http2
             try
             {
 
-                // Enforce SETTINGS_MAX_HEADER_LIST_SIZE (RFC 7540 Section 6.5.2).
+                // Enforce SETTINGS_MAX_HEADER_LIST_SIZE (RFC 9113 Section 6.5.2).
                 // Header list size = sum of (name length + value length + 32) for each header.
                 int headerListSize = 0;
                 foreach (var (n, v) in decoded)
@@ -1040,8 +1040,8 @@ namespace TurboHTTP.Transport.Http2
 
         private void HandleSettingsFrame(Http2Frame frame)
         {
-            // Fix 7: Check stream ID BEFORE checking ACK flag.
-            // Per RFC 7540 Section 6.5, SETTINGS MUST be on stream 0 regardless of ACK.
+            // Check the stream ID BEFORE the ACK flag: per RFC 9113 Section 6.5, SETTINGS MUST be on
+            // stream 0 regardless of ACK.
             if (frame.StreamId != 0)
                 throw new Http2ProtocolException(Http2ErrorCode.ProtocolError,
                     "SETTINGS on non-zero stream");
@@ -1326,7 +1326,7 @@ namespace TurboHTTP.Transport.Http2
 
             if (increment == 0)
             {
-                // RFC 7540 Section 6.9: stream-level WINDOW_UPDATE with zero increment is
+                // RFC 9113 Section 6.9: stream-level WINDOW_UPDATE with zero increment is
                 // a stream error; connection-level (stream 0) is a connection error.
                 if (frame.StreamId == 0)
                 {

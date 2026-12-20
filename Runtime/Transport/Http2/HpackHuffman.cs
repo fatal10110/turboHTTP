@@ -331,19 +331,6 @@ namespace TurboHTTP.Transport.Http2
             node.Symbol = symbol;
         }
 
-        public static byte[] Encode(byte[] data)
-        {
-            return Encode(data, 0, data.Length);
-        }
-
-        public static byte[] Encode(byte[] data, int offset, int length)
-        {
-            int outputLength = GetEncodedLength(data, offset, length);
-            var output = new byte[outputLength];
-            EncodeCore(data, offset, length, output, 0);
-            return output;
-        }
-
         /// <summary>
         /// Encodes <paramref name="length"/> bytes starting at <paramref name="offset"/> in
         /// <paramref name="data"/> directly into <paramref name="destination"/> at
