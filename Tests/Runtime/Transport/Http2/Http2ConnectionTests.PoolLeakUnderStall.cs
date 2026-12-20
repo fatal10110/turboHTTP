@@ -208,7 +208,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             // finished disposing (its _cts already disposed); the reader got ObjectDisposedException
             // from CancellationTokenSource.Cancel instead of the connection's network error.
             var duplex = new TestDuplexStream();
-            var conn = new Http2Connection(duplex.ClientStream, "test.example.com", 443, new Http2Options(), new StreamingOptions());
+            var conn = new Http2Connection(duplex.ClientStream, new Http2Options(), new StreamingOptions());
             conn.Dispose(); // no background loop ran, so the resources (and _cts) are disposed synchronously
 
             var failAll = typeof(Http2Connection).GetMethod("FailAllStreams", BindingFlags.Instance | BindingFlags.NonPublic);

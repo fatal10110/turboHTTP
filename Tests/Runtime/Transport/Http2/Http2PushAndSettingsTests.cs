@@ -27,7 +27,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             {
                 using var cts = new CancellationTokenSource(10000);
                 var duplex = new TestDuplexStream();
-                using var conn = new Http2Connection(duplex.ClientStream, "test.example.com", 443,
+                using var conn = new Http2Connection(duplex.ClientStream,
                     new Http2Options(), new StreamingOptions());
                 var serverCodec = new Http2FrameCodec(duplex.ServerStream);
 

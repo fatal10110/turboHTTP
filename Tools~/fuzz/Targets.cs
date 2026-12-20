@@ -292,7 +292,7 @@ namespace TurboHTTP.Tools.Fuzz
 
             var stream = new H2FuzzStream(data, inputOffset: 1, maxRead: ReadSize(data[0]));
             var options = new Http2Options { PingInterval = TimeSpan.Zero };
-            var connection = new Http2Connection(stream, "fuzz.test", 443, options, new StreamingOptions());
+            var connection = new Http2Connection(stream, options, new StreamingOptions());
             var handler = new FuzzHttpHandler();
             try
             {

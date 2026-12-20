@@ -172,7 +172,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 using var cts = new CancellationTokenSource(10000);
                 var duplex = new TestDuplexStream();
                 var gate = new GatedWriteStream(duplex.ClientStream);
-                var conn = new Http2Connection(gate, "test.example.com", 443, new Http2Options(), new StreamingOptions());
+                var conn = new Http2Connection(gate, new Http2Options(), new StreamingOptions());
                 // The 24-byte connection preface write completes asynchronously.
                 var prefaceHeld = gate.BlockWrite(count => count == 24);
                 var serverTask = Task.Run(() => RunServerHandshakeAsync(duplex.ServerStream, cts.Token));

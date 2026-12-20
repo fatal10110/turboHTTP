@@ -184,7 +184,7 @@ namespace TurboHTTP.Tests.Transport.Http2.Adversarial
         private ScriptedHttp2Server(Http2Options options)
         {
             _duplex = new TestDuplexStream();
-            Client = new Http2Connection(_duplex.ClientStream, Authority, 443, options ?? new Http2Options(), new StreamingOptions());
+            Client = new Http2Connection(_duplex.ClientStream, options ?? new Http2Options(), new StreamingOptions());
             Codec = new Http2FrameCodec(_duplex.ServerStream);
         }
 
