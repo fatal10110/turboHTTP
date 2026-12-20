@@ -44,7 +44,10 @@ namespace TurboHTTP.Tests.Transport
                     var serverTask = ServeOneHttp11Async(listener, cts.Token);
 
                     using var transport = new RawSocketTransport();
-                    var request = new UHttpRequest(HttpMethod.GET, new Uri($"http://127.0.0.1:{port}/direct"))
+                    // Opted into cleartext like the other loopback fixtures: players default to no
+                    // cleartext (#85), which refused the request before it reached the wire (#1517).
+                    var request = TestHelpers.AllowLoopbackCleartext(
+                            new UHttpRequest(HttpMethod.GET, new Uri($"http://127.0.0.1:{port}/direct")))
                         .WithHeader("Proxy-Authorization", CallerProxyAuthorization)
                         .WithHeader("X-Kept", "yes");
 

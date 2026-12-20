@@ -80,11 +80,13 @@ namespace TurboHTTP.Tests.WebSocket
                         .ConfigureAwait(false);
 
                     // The same check as the WebSocketCloseStatus constructor: the whole reason must be encodable,
-                    // even the part the 123-byte limit would cut off.
+                    // even the part the 123-byte limit would cut off. The surrogate comes from a string
+                    // constructor call, not a literal: IL2CPP's string-literal encoding loses a lone surrogate,
+                    // and Roslyn folds a constant char in a concatenation into a literal (#1514).
                     AssertAsync.ThrowsAsync<ArgumentException>(
                         () => connection.CloseAsync(
                             WebSocketCloseCode.NormalClosure,
-                            new string('a', 200) + "\uD800",
+                            new string('a', 200) + new string((char)0xD800, 1),
                             CancellationToken.None));
                     Assert.AreEqual(WebSocketState.Open, connection.State);
                 }
