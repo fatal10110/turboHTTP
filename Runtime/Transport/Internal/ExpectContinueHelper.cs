@@ -51,14 +51,7 @@ namespace TurboHTTP.Transport.Internal
             if (headers == null || !headers.Contains("Expect"))
                 return false;
 
-            var values = headers.GetValues("Expect");
-            for (int i = 0; i < values.Count; i++)
-            {
-                if (HeaderValueContainsToken(values[i], "100-continue"))
-                    return true;
-            }
-
-            return false;
+            return HttpFieldList.ContainsToken(headers.GetValues("Expect"), "100-continue");
         }
 
         /// <summary>
@@ -72,55 +65,25 @@ namespace TurboHTTP.Transport.Internal
             if (headers == null || !headers.Contains("Expect"))
                 return false;
 
-            var tokenSpan = "100-continue".AsSpan();
             bool sawContinue = false;
-            var values = headers.GetValues("Expect");
-            for (int i = 0; i < values.Count; i++)
+            var members = new HttpFieldListTokenizer(headers.GetValues("Expect"));
+            while (members.MoveNext())
             {
-                var span = (values[i] ?? string.Empty).AsSpan();
-                while (true)
-                {
-                    int comma = span.IndexOf(',');
-                    var segment = HttpFieldSyntax.TrimOws(comma >= 0 ? span.Slice(0, comma) : span);
-                    if (segment.Length > 0)
-                    {
-                        if (!segment.Equals(tokenSpan, StringComparison.OrdinalIgnoreCase))
-                            return false;
-                        sawContinue = true;
-                    }
-
-                    if (comma < 0)
-                        break;
-
-                    span = span.Slice(comma + 1);
-                }
+                if (!members.Current.Equals("100-continue".AsSpan(), StringComparison.OrdinalIgnoreCase))
+                    return false;
+                sawContinue = true;
             }
 
             return sawContinue;
         }
 
+        /// <summary>
+        /// True when a member of the field list <paramref name="value"/> equals
+        /// <paramref name="token"/>, ASCII case-insensitively (<see cref="HttpFieldList.ContainsToken(string, string)"/>).
+        /// </summary>
         internal static bool HeaderValueContainsToken(string value, string token)
         {
-            if (string.IsNullOrWhiteSpace(value) || string.IsNullOrEmpty(token))
-                return false;
-
-            var span = value.AsSpan();
-            var tokenSpan = token.AsSpan();
-            while (span.Length > 0)
-            {
-                int comma = span.IndexOf(',');
-                var segment = comma >= 0 ? span.Slice(0, comma) : span;
-                segment = HttpFieldSyntax.TrimOws(segment);
-                if (segment.Equals(tokenSpan, StringComparison.OrdinalIgnoreCase))
-                    return true;
-
-                if (comma < 0)
-                    break;
-
-                span = span.Slice(comma + 1);
-            }
-
-            return false;
+            return HttpFieldList.ContainsToken(value, token);
         }
     }
 }

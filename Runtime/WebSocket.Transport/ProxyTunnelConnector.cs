@@ -1,7 +1,6 @@
 using System;
 using System.Globalization;
 using System.IO;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
@@ -61,7 +60,10 @@ namespace TurboHTTP.WebSocket.Transport
             // both cleartext opt-ins (#85, #1157). Without them a 407 is never answered.
             string proxyAuthorization = null;
             if (proxySettings.Credentials.HasValue && allowCleartextCredentials && proxySettings.AllowPlaintextProxyAuth)
-                proxyAuthorization = BuildBasicAuthorization(proxySettings.Credentials.Value);
+            {
+                var credentials = proxySettings.Credentials.Value;
+                proxyAuthorization = ProxyConnector.BuildBasicProxyAuthorization(credentials.Username, credentials.Password);
+            }
 
             ProxyConnector.ConnectNegotiation negotiation;
             try
@@ -88,6 +90,7 @@ namespace TurboHTTP.WebSocket.Transport
                 return null;
 
             var response = negotiation.Reply;
+            int status = response.StatusCode;
 
             // RFC 9110 section 9.3.6: any 2xx switches to tunnel mode right after the header
             // block. The shared reader stops there, so every following byte (including any the
@@ -95,60 +98,65 @@ namespace TurboHTTP.WebSocket.Transport
             if (response.IsTunnelEstablished)
                 return stream;
 
-            if (response.StatusCode == 407)
+            if (status == 407)
             {
                 if (!proxySettings.Credentials.HasValue)
                 {
-                    throw new WebSocketException(
+                    throw WebSocketException.ForProxyReply(
                         WebSocketError.ProxyAuthenticationRequired,
-                        "Proxy authentication is required (407) but no credentials were configured.");
+                        "Proxy authentication is required (407) but no credentials were configured.",
+                        status,
+                        ProxyConnector.RedactConnectReplyHeaders(response.Headers));
                 }
 
                 if (negotiation.AttemptedAuth)
                 {
-                    throw new WebSocketException(
+                    throw WebSocketException.ForProxyReply(
                         WebSocketError.ProxyTunnelFailed,
-                        "Proxy rejected CONNECT after Basic authentication.");
+                        "Proxy rejected CONNECT after Basic authentication.",
+                        status,
+                        ProxyConnector.RedactConnectReplyHeaders(response.Headers));
                 }
 
                 // RFC 9110 section 11.7.1: answer only a challenge the client supports. Basic
                 // credentials go out only when the proxy offers Basic (#85).
                 if (!AuthChallengeParser.OffersScheme(response.Headers.GetValues("Proxy-Authenticate"), "Basic"))
                 {
-                    throw new WebSocketException(
+                    throw WebSocketException.ForProxyReply(
                         WebSocketError.ProxyAuthenticationRequired,
                         "Proxy authentication is required (407) but the proxy does not offer the Basic scheme; " +
-                        "credentials were not sent.");
+                        "credentials were not sent.",
+                        status,
+                        ProxyConnector.RedactConnectReplyHeaders(response.Headers));
                 }
 
                 if (!allowCleartextCredentials)
                 {
-                    throw new WebSocketException(
+                    throw WebSocketException.ForProxyReply(
                         WebSocketError.CleartextNotPermitted,
                         "Proxy requires Basic authentication, which would send the credentials over a cleartext " +
-                        "proxy connection; credentials were not sent. Set WebSocketConnectionOptions.AllowCleartext = true to allow it.");
+                        "proxy connection; credentials were not sent. Set WebSocketConnectionOptions.AllowCleartext = true to allow it.",
+                        status,
+                        ProxyConnector.RedactConnectReplyHeaders(response.Headers));
                 }
 
                 // #1157: the same consent flag as the HTTP client (ProxySettings.AllowPlaintextProxyAuth).
                 if (!proxySettings.AllowPlaintextProxyAuth)
                 {
-                    throw new WebSocketException(
+                    throw WebSocketException.ForProxyReply(
                         WebSocketError.CleartextNotPermitted,
                         "Proxy requires Basic authentication, which would send the credentials over a cleartext " +
-                        "proxy connection; credentials were not sent. Set ProxySettings.AllowPlaintextProxyAuth = true to allow it.");
+                        "proxy connection; credentials were not sent. Set ProxySettings.AllowPlaintextProxyAuth = true to allow it.",
+                        status,
+                        ProxyConnector.RedactConnectReplyHeaders(response.Headers));
                 }
             }
 
-            throw new WebSocketException(
+            throw WebSocketException.ForProxyReply(
                 WebSocketError.ProxyTunnelFailed,
-                "Proxy CONNECT failed with status code " + response.StatusCode + ".");
-        }
-
-        private static string BuildBasicAuthorization(ProxyCredentials credentials)
-        {
-            string userPass = credentials.Username + ":" + credentials.Password;
-            string base64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(userPass));
-            return "Basic " + base64;
+                "Proxy CONNECT failed with status code " + status + ".",
+                status,
+                ProxyConnector.RedactConnectReplyHeaders(response.Headers));
         }
     }
 }

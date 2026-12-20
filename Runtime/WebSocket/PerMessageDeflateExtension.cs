@@ -16,7 +16,7 @@ namespace TurboHTTP.WebSocket
     /// so a server may keep its inflater across messages unless <c>client_no_context_takeover</c> is agreed.
     /// </summary>
     /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
-    public sealed class PerMessageDeflateExtension : IWebSocketExtension
+    public sealed class PerMessageDeflateExtension : IWebSocketLimitAwareExtension
     {
         private static readonly byte[] DeflateTail = new byte[] { 0x00, 0x00, 0xFF, 0xFF };
 
@@ -25,7 +25,7 @@ namespace TurboHTTP.WebSocket
         private static int s_flushIsNotSyncFlush;
 
         private readonly PerMessageDeflateOptions _options;
-        // Written only before the connection publishes the extension to its receive loop (ApplyConnectionMaxMessageSize).
+        // Written only before the connection publishes the extension to its receive loop (ApplyMessageLimit).
         private int _maxMessageSize;
 
         // True for instances created by WebSocketConnectionOptions.WithCompression: the connection sets the
@@ -42,7 +42,7 @@ namespace TurboHTTP.WebSocket
         /// </summary>
         internal bool ForceSyncFlushDeflater { get; set; }
 
-        /// <summary>Creates the RFC 7692 permessage-deflate extension (experimental). <paramref name="maxMessageSize"/> bounds each decompressed inbound message.</summary>
+        /// <summary>Creates the RFC 7692 permessage-deflate extension (experimental). <paramref name="maxMessageSize"/> bounds each decompressed inbound message; a connection with a smaller MaxMessageSize lowers it to that.</summary>
         public PerMessageDeflateExtension(
             PerMessageDeflateOptions options = null,
             int maxMessageSize = WebSocketConstants.DefaultMaxMessageSize)
@@ -74,13 +74,27 @@ namespace TurboHTTP.WebSocket
 
         /// <summary>
         /// Sets the decompression limit to the connection's effective <paramref name="maxMessageSize"/> for an
-        /// instance from <see cref="CreateWithConnectionLimit"/>; an explicitly constructed limit is kept. Called
-        /// while the connection is connecting, before the receive loop can use the extension.
+        /// instance from <see cref="CreateWithConnectionLimit"/> (#1141). An explicitly constructed limit is kept when
+        /// it is smaller and lowered to the connection's otherwise: the connection rejects any larger message anyway,
+        /// so inflating past its limit only costs memory (#1095). Called while the connection is connecting, before
+        /// the receive loop can use the extension.
         /// </summary>
         internal void ApplyConnectionMaxMessageSize(int maxMessageSize)
         {
-            if (_usesConnectionMaxMessageSize && maxMessageSize > 0)
+            if (maxMessageSize <= 0)
+                return;
+
+            if (_usesConnectionMaxMessageSize || maxMessageSize < _maxMessageSize)
                 _maxMessageSize = maxMessageSize;
+        }
+
+        /// <summary>
+        /// Receives the connection's MaxMessageSize, which bounds every decompressed inbound message from then on (an
+        /// explicitly constructed smaller limit is kept). The connection calls it while connecting.
+        /// </summary>
+        void IWebSocketLimitAwareExtension.ApplyMessageLimit(int maxMessageSize)
+        {
+            ApplyConnectionMaxMessageSize(maxMessageSize);
         }
 
         /// <inheritdoc />
@@ -262,6 +276,7 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <inheritdoc />
+        /// <remarks>No state is kept between messages, so there is nothing to clear.</remarks>
         public void Reset()
         {
             // No state is retained between messages: each outbound message gets a fresh encoder (its

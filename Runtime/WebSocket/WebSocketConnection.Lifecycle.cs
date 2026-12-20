@@ -261,9 +261,12 @@ namespace TurboHTTP.WebSocket
                 return;
 
             SafeDispose(Interlocked.Exchange(ref _frameWriter, null));
-            DisposeExtensions(Interlocked.Exchange(
+            // No send or receive holds a reference any more, so no transform runs: Reset, then Dispose (#1095).
+            var extensions = Interlocked.Exchange(
                 ref _activeExtensions,
-                (IReadOnlyList<IWebSocketExtension>)Array.Empty<IWebSocketExtension>()));
+                (IReadOnlyList<IWebSocketExtension>)Array.Empty<IWebSocketExtension>());
+            ResetExtensions(extensions);
+            DisposeExtensions(extensions);
             _messageAssembler?.Reset();
         }
 

@@ -33,6 +33,10 @@ namespace TurboHTTP.JSON
         private static readonly object _lock = new object();
         private static volatile IJsonSerializer _default = LiteJsonSerializer.Instance;
 
+        // The serializer the startup bootstrap installed (TurboHTTP.Complete's JsonUtilitySerializer),
+        // or null when it never ran. Written under _lock, read lock-free by HasCustomSerializer.
+        private static volatile IJsonSerializer _startupDefault;
+
         /// <summary>
         /// Get or set the default JSON serializer.
         /// </summary>
@@ -121,15 +125,44 @@ namespace TurboHTTP.JSON
         }
 
         /// <summary>
-        /// Check whether the default is anything other than the built-in <see cref="LiteJsonSerializer"/>.
+        /// Check whether the project registered its own serializer as the default.
         /// </summary>
         /// <returns>
-        /// True if a serializer other than <see cref="LiteJsonSerializer.Instance"/> is registered,
-        /// including the <c>JsonUtilitySerializer</c> that the startup bootstrap installs.
+        /// False while the default is the built-in <see cref="LiteJsonSerializer.Instance"/> or the
+        /// <c>JsonUtilitySerializer</c> that TurboHTTP's startup bootstrap (TurboHTTP.Complete) installs;
+        /// true for any other serializer set through <see cref="Default"/> or <see cref="SetDefault"/>.
         /// </returns>
+        /// <remarks>
+        /// Use it to decide whether to install your own serializer without replacing one another part of
+        /// the project registered. Before #1042 it also returned true for the bootstrap's
+        /// <c>JsonUtilitySerializer</c>; compare <see cref="Default"/> with
+        /// <c>JsonUtilitySerializer.Instance</c> to detect that serializer.
+        /// </remarks>
         public static bool HasCustomSerializer()
         {
-            return _default != LiteJsonSerializer.Instance;
+            var current = _default;
+            return current != LiteJsonSerializer.Instance && current != _startupDefault;
+        }
+
+        /// <summary>
+        /// Installs <paramref name="serializer"/> as the default when the default is still the built-in
+        /// <see cref="LiteJsonSerializer"/>, and records it as the startup default that
+        /// <see cref="HasCustomSerializer"/> does not count as user-supplied. The check and the write
+        /// happen under the registration lock, so a serializer set concurrently is never overwritten.
+        /// Called by the startup bootstrap in TurboHTTP.Complete.
+        /// </summary>
+        /// <returns>True when <paramref name="serializer"/> was installed.</returns>
+        internal static bool InstallStartupDefault(IJsonSerializer serializer)
+        {
+            if (serializer == null) throw new ArgumentNullException(nameof(serializer));
+            lock (_lock)
+            {
+                if (_default != LiteJsonSerializer.Instance)
+                    return false;
+                _startupDefault = serializer;
+                _default = serializer;
+                return true;
+            }
         }
     }
 }

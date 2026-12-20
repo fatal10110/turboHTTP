@@ -35,6 +35,8 @@ public interface TurboHTTP.WebSocket.IWebSocketExtension : System.IDisposable
   public byte RsvBitMask { get; }
   public string Name { get; }
   public void Reset()
+public interface TurboHTTP.WebSocket.IWebSocketLimitAwareExtension : System.IDisposable, TurboHTTP.WebSocket.IWebSocketExtension
+  public void ApplyMessageLimit(int maxMessageSize)
 public interface TurboHTTP.WebSocket.IWebSocketMessageSerializer<T>
   public System.ReadOnlyMemory<byte> Serialize(T message)
   public T Deserialize(TurboHTTP.WebSocket.WebSocketMessage raw)
@@ -46,7 +48,7 @@ public sealed class TurboHTTP.WebSocket.JsonWebSocketSerializer<T> : TurboHTTP.W
   public System.ReadOnlyMemory<byte> Serialize(T message)
   public T Deserialize(TurboHTTP.WebSocket.WebSocketMessage raw)
   public TurboHTTP.WebSocket.WebSocketOpcode MessageType { get; }
-public sealed class TurboHTTP.WebSocket.PerMessageDeflateExtension : System.IDisposable, TurboHTTP.WebSocket.IWebSocketExtension
+public sealed class TurboHTTP.WebSocket.PerMessageDeflateExtension : System.IDisposable, TurboHTTP.WebSocket.IWebSocketExtension, TurboHTTP.WebSocket.IWebSocketLimitAwareExtension
   public .ctor(TurboHTTP.WebSocket.PerMessageDeflateOptions options = default, int maxMessageSize = 4194304)
   public System.Buffers.IMemoryOwner<byte> TransformInbound(System.ReadOnlyMemory<byte> payload, TurboHTTP.WebSocket.WebSocketOpcode opcode, byte rsvBits)
   public System.Buffers.IMemoryOwner<byte> TransformOutbound(System.ReadOnlyMemory<byte> payload, TurboHTTP.WebSocket.WebSocketOpcode opcode, out byte rsvBits)
