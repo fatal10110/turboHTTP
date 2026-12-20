@@ -46,6 +46,7 @@ namespace TurboHTTP.JSON.Lite
 
         private readonly string _json;
         private readonly StringBuilder _stringBuffer;
+        private readonly bool _readFractionsAsDecimal;
         private int _position;
         private int _depth;
         private int _nodeCount;
@@ -68,8 +69,16 @@ namespace TurboHTTP.JSON.Lite
         /// <exception cref="ArgumentNullException"><paramref name="json"/> is null.</exception>
         /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxNodes"/> is not positive.</exception>
         public JsonReader(string json, int maxNodes)
+            : this(json, maxNodes, readFractionsAsDecimal: false)
+        {
+        }
+
+        // readFractionsAsDecimal: numbers with a fraction or exponent (and integers outside the 64-bit
+        // range) become decimal when decimal holds them, else double (LiteJsonSerializer.ReadFractionsAsDecimal, #394).
+        internal JsonReader(string json, int maxNodes, bool readFractionsAsDecimal)
         {
             _json = json ?? throw new ArgumentNullException(nameof(json));
+            _readFractionsAsDecimal = readFractionsAsDecimal;
             if (maxNodes <= 0)
                 throw new ArgumentOutOfRangeException(nameof(maxNodes), maxNodes, "Must be positive.");
             MaxNodes = maxNodes;
@@ -425,6 +434,9 @@ namespace TurboHTTP.JSON.Lite
                 // Outside the 64-bit range: fall through to double like other JSON implementations (#1040).
             }
 
+            if (_readFractionsAsDecimal && TryParseDecimal(numStr, out decimal m))
+                return m;
+
             // The grammar above already validated the token, so a failed parse (Mono, IL2CPP) or an
             // infinite result (.NET Core 3.0+) both mean the magnitude exceeds double.MaxValue.
             if (double.TryParse(numStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double result) &&
@@ -432,6 +444,28 @@ namespace TurboHTTP.JSON.Lite
                 return result;
 
             throw NumberOutOfRange(start, numStr.Length);
+        }
+
+        // Decimal reading (#394): the token is already grammar-checked. A magnitude above decimal.MaxValue
+        // fails the parse, and a non-zero value below decimal's smallest step (1e-28) would round to zero:
+        // both fall back to double, which holds them.
+        private static bool TryParseDecimal(string numStr, out decimal value)
+        {
+            if (!decimal.TryParse(numStr, NumberStyles.Float, CultureInfo.InvariantCulture, out value))
+                return false;
+            if (value != 0m)
+                return true;
+
+            for (int i = 0; i < numStr.Length; i++)
+            {
+                char c = numStr[i];
+                if (c == 'e' || c == 'E')
+                    break;
+                if (c >= '1' && c <= '9')
+                    return false;
+            }
+
+            return true;
         }
 
         private JsonParseException NumberOutOfRange(int start, int length)
