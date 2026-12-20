@@ -331,16 +331,18 @@ namespace TurboHTTP.Transport.Http2
             // 1. Write connection preface
             await _codec.WritePrefaceAsync(ct).ConfigureAwait(false);
 
-            // 2. Send initial SETTINGS frame
+            // 2. Send initial SETTINGS frame. Its payload does not fit a control frame's 8-byte struct, so it
+            // goes straight through the frame writer, with the same failure policy (#695). No lock: the
+            // read loop and every other writer start only after it.
             byte[] settingsPayload = _localSettings.SerializeClientSettings();
-            await _codec.WriteFrameAsync(new Http2Frame
-            {
-                Type = Http2FrameType.Settings,
-                Flags = Http2FrameFlags.None,
-                StreamId = 0,
-                Payload = settingsPayload,
-                Length = settingsPayload.Length
-            }, ct).ConfigureAwait(false);
+            await WriteFrameCoreAsync(
+                    Http2FrameType.Settings,
+                    Http2FrameFlags.None,
+                    0,
+                    settingsPayload,
+                    flush: true,
+                    initializeToken: ct)
+                .ConfigureAwait(false);
 
             // 3. Start background read loop
             _readLoopTask = Task.Run(() => ReadLoopAsync(_cts.Token));

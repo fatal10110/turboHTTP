@@ -238,15 +238,10 @@ namespace TurboHTTP.Transport.Http2
                 // body is still being sent) is a stream error of type STREAM_CLOSED.
                 if (stream.IsRemoteClosed)
                 {
-                    Interlocked.Add(ref _connectionRecvWindow, -flowControlledLength);
-                    QueueConnectionWindowUpdateIfNeeded();
-                    if (RemoveActiveStream(frame.StreamId, stream))
-                    {
-                        stream.Fail(new Http2ProtocolException(Http2ErrorCode.StreamClosed,
+                    RejectDataAndResetStream(stream, flowControlledLength, RejectedDataDebit.Connection,
+                        Http2ErrorCode.StreamClosed, RejectedDataFault.Stream,
+                        new Http2ProtocolException(Http2ErrorCode.StreamClosed,
                             $"DATA received after END_STREAM on stream {frame.StreamId}"));
-                        TrackRecentlyResetStream(frame.StreamId);
-                        QueueRstStream(frame.StreamId, Http2ErrorCode.StreamClosed);
-                    }
                     return;
                 }
 
@@ -254,15 +249,10 @@ namespace TurboHTTP.Transport.Http2
                 // DATA before HEADERS is a protocol error — send RST_STREAM.
                 if (!stream.HeadersReceived)
                 {
-                    Interlocked.Add(ref _connectionRecvWindow, -flowControlledLength);
-                    QueueConnectionWindowUpdateIfNeeded();
-                    if (RemoveActiveStream(frame.StreamId, stream))
-                    {
-                        stream.Fail(new Http2ProtocolException(Http2ErrorCode.ProtocolError,
+                    RejectDataAndResetStream(stream, flowControlledLength, RejectedDataDebit.Connection,
+                        Http2ErrorCode.ProtocolError, RejectedDataFault.Stream,
+                        new Http2ProtocolException(Http2ErrorCode.ProtocolError,
                             $"DATA received before HEADERS on stream {frame.StreamId}"));
-                        TrackRecentlyResetStream(frame.StreamId);
-                        QueueRstStream(frame.StreamId, Http2ErrorCode.ProtocolError);
-                    }
                     return;
                 }
 
@@ -276,18 +266,12 @@ namespace TurboHTTP.Transport.Http2
                 long maxBodySize = _localSettings.MaxResponseBodySize;
                 if (maxBodySize > 0 && stream.ResponseBodyLength + dataLength > maxBodySize)
                 {
-                    Interlocked.Add(ref _connectionRecvWindow, -flowControlledLength);
-                    stream.AdjustRecvWindowSize(-flowControlledLength);
-                    QueueConnectionWindowUpdateIfNeeded();
-                    if (RemoveActiveStream(frame.StreamId, stream))
-                    {
-                        // A local limit, not a network failure: LimitExceeded is never retried (#1442),
-                        // as on HTTP/1.1 and for buffered bodies.
-                        stream.FaultResponseBody(new UHttpException(new UHttpError(UHttpErrorType.LimitExceeded,
+                    // A local limit, not a network failure: LimitExceeded is never retried (#1442),
+                    // as on HTTP/1.1 and for buffered bodies.
+                    RejectDataAndResetStream(stream, flowControlledLength, RejectedDataDebit.ConnectionAndStream,
+                        Http2ErrorCode.Cancel, RejectedDataFault.ResponseBody,
+                        new UHttpException(new UHttpError(UHttpErrorType.LimitExceeded,
                             $"Response body exceeds maximum size limit ({maxBodySize} bytes)")));
-                        TrackRecentlyResetStream(frame.StreamId);
-                        QueueRstStream(frame.StreamId, Http2ErrorCode.Cancel);
-                    }
                     return;
                 }
 
@@ -295,11 +279,9 @@ namespace TurboHTTP.Transport.Http2
                 long expectedBodyLength = stream.ExpectedResponseBodyLength;
                 if (expectedBodyLength >= 0 && stream.ResponseBodyLength + dataLength > expectedBodyLength)
                 {
-                    Interlocked.Add(ref _connectionRecvWindow, -flowControlledLength);
-                    stream.AdjustRecvWindowSize(-flowControlledLength);
-                    QueueConnectionWindowUpdateIfNeeded();
-                    ResetMalformedResponse(stream,
-                        $"DATA exceeds content-length {expectedBodyLength}");
+                    RejectDataAndResetStream(stream, flowControlledLength, RejectedDataDebit.ConnectionAndStream,
+                        Http2ErrorCode.ProtocolError, RejectedDataFault.Stream,
+                        MalformedResponseError($"DATA exceeds content-length {expectedBodyLength}"));
                     return;
                 }
 
@@ -342,14 +324,11 @@ namespace TurboHTTP.Transport.Http2
 
                 if (enqueueResult == Http2ResponseBodyEnqueueResult.BufferFull)
                 {
-                    if (RemoveActiveStream(frame.StreamId, stream))
-                    {
-                        stream.FaultResponseBody(new UHttpException(new UHttpError(
+                    RejectDataAndResetStream(stream, flowControlledLength, RejectedDataDebit.None,
+                        Http2ErrorCode.Cancel, RejectedDataFault.ResponseBody,
+                        new UHttpException(new UHttpError(
                             UHttpErrorType.NetworkError,
                             $"HTTP/2 response body exceeded the per-stream receive buffer ({PerStreamReceiveBufferBytes} bytes).")));
-                        TrackRecentlyResetStream(frame.StreamId);
-                        QueueRstStream(frame.StreamId, Http2ErrorCode.Cancel);
-                    }
                     return;
                 }
 
@@ -357,14 +336,11 @@ namespace TurboHTTP.Transport.Http2
                 {
                     // RFC 9113 Section 10.5: a flood of tiny DATA frames the reader is not consuming is
                     // abusive; only this stream is reset, with ENHANCE_YOUR_CALM (#723).
-                    if (RemoveActiveStream(frame.StreamId, stream))
-                    {
-                        stream.FaultResponseBody(new UHttpException(new UHttpError(
+                    RejectDataAndResetStream(stream, flowControlledLength, RejectedDataDebit.None,
+                        Http2ErrorCode.EnhanceYourCalm, RejectedDataFault.ResponseBody,
+                        new UHttpException(new UHttpError(
                             UHttpErrorType.NetworkError,
                             $"HTTP/2 peer sent more than {Http2ResponseBodySource.MaxUnconsumedTinyDataFrames} tiny DATA frames that were not yet read; the stream was reset (ENHANCE_YOUR_CALM).")));
-                        TrackRecentlyResetStream(frame.StreamId);
-                        QueueRstStream(frame.StreamId, Http2ErrorCode.EnhanceYourCalm);
-                    }
                     return;
                 }
 
@@ -383,8 +359,10 @@ namespace TurboHTTP.Transport.Http2
                     // RFC 9113 Section 8.1.1: fewer DATA bytes than the content-length is malformed.
                     if (expectedBodyLength >= 0 && stream.ResponseBodyLength != expectedBodyLength)
                     {
-                        ResetMalformedResponse(stream,
-                            $"DATA total {stream.ResponseBodyLength} does not match content-length {expectedBodyLength}");
+                        RejectDataAndResetStream(stream, flowControlledLength, RejectedDataDebit.None,
+                            Http2ErrorCode.ProtocolError, RejectedDataFault.Stream,
+                            MalformedResponseError(
+                                $"DATA total {stream.ResponseBodyLength} does not match content-length {expectedBodyLength}"));
                         return;
                     }
 
@@ -420,23 +398,66 @@ namespace TurboHTTP.Transport.Http2
             return false;
         }
 
-        /// <summary>
-        /// RFC 9113 Section 8.1.1: a malformed response is a stream error of type PROTOCOL_ERROR. Fails
-        /// the request or faults the response body, and resets the stream if it is still active.
-        /// </summary>
-        private void ResetMalformedResponse(Http2Stream stream, string reason)
+        /// <summary>How <see cref="RejectDataAndResetStream"/> accounts the rejected frame's length.</summary>
+        private enum RejectedDataDebit
         {
+            /// <summary>Already debited from both windows: the frame reached the body source.</summary>
+            None,
+
+            /// <summary>Connection window only: rejected before the stream window was checked.</summary>
+            Connection,
+
+            /// <summary>Connection and stream windows.</summary>
+            ConnectionAndStream,
+        }
+
+        /// <summary>How <see cref="RejectDataAndResetStream"/> reports the rejection to the stream's owner.</summary>
+        private enum RejectedDataFault
+        {
+            /// <summary><see cref="Http2Stream.Fail"/>: the request, or the response body once it started.</summary>
+            Stream,
+
+            /// <summary><see cref="Http2Stream.FaultResponseBody"/>: the response body only.</summary>
+            ResponseBody,
+        }
+
+        /// <summary>
+        /// The one reject-DATA-and-reset sequence of <see cref="HandleDataFrame"/> (#695). The rejected
+        /// frame still counts against flow control (RFC 9113 Section 6.9), so its length is debited as
+        /// <paramref name="debit"/> says and a connection WINDOW_UPDATE is queued when one is due. Only the
+        /// caller that removes the stream from the active map fails it with <paramref name="error"/> and
+        /// resets it with <paramref name="resetCode"/>, so a stream is never reset twice.
+        /// </summary>
+        private void RejectDataAndResetStream(
+            Http2Stream stream,
+            int flowControlledLength,
+            RejectedDataDebit debit,
+            Http2ErrorCode resetCode,
+            RejectedDataFault fault,
+            Exception error)
+        {
+            if (debit != RejectedDataDebit.None)
+            {
+                Interlocked.Add(ref _connectionRecvWindow, -flowControlledLength);
+                if (debit == RejectedDataDebit.ConnectionAndStream)
+                    stream.AdjustRecvWindowSize(-flowControlledLength);
+                QueueConnectionWindowUpdateIfNeeded();
+            }
+
             int streamId = stream.StreamId;
             if (!RemoveActiveStream(streamId, stream))
                 return;
 
-            stream.Fail(MalformedResponseError(reason));
+            if (fault == RejectedDataFault.ResponseBody)
+                stream.FaultResponseBody(error);
+            else
+                stream.Fail(error);
             TrackRecentlyResetStream(streamId);
-            QueueRstStream(streamId, Http2ErrorCode.ProtocolError);
+            QueueRstStream(streamId, resetCode);
         }
 
         /// <summary>
-        /// Synchronous header-path counterpart of <see cref="ResetMalformedResponse"/>: the stream is
+        /// Header-path counterpart of <see cref="RejectDataAndResetStream"/>: the stream is
         /// failed now (which stops its upload before the reset is written) and the RST_STREAM is queued
         /// for <see cref="FlushPendingStreamReset"/>.
         /// </summary>
