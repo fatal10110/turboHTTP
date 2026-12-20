@@ -38,7 +38,11 @@ namespace TurboHTTP.Core
         /// <see cref="UHttpRequest.Metadata"/>. Setting credentials without an
         /// <see cref="Address"/> fails <see cref="Validate"/>, and so does a user name that Basic
         /// authentication cannot send (RFC 7617 section 2: it contains <c>':'</c>, or either part
-        /// contains a control character).
+        /// contains a control character). The check and the <c>Proxy-Authorization</c> header both use
+        /// the <see cref="NetworkCredential.UserName"/> and <see cref="NetworkCredential.Password"/> values
+        /// the credential returns, never the strings passed to its constructor; check those yourself if
+        /// the runtime's <see cref="NetworkCredential"/> might change them. Credentials read from an
+        /// environment variable are checked as decoded strings before they become a credential.
         /// </summary>
         public NetworkCredential Credentials { get; set; }
 
@@ -115,8 +119,8 @@ namespace TurboHTTP.Core
         /// <exception cref="ArgumentException"><see cref="Credentials"/> are set without an
         /// <see cref="Address"/>; the address is not <c>http://</c> or carries user information; or the
         /// credentials cannot be sent as Basic (RFC 7617 section 2: a user name with <c>':'</c>, or a
-        /// control character in either part). The message never contains the address or the
-        /// credentials.</exception>
+        /// control character in either part, as <see cref="Credentials"/> returns them). The message never
+        /// contains the address or the credentials.</exception>
         public void Validate()
         {
             if (Address == null)

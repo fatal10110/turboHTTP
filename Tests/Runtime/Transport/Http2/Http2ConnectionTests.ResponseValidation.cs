@@ -95,11 +95,17 @@ namespace TurboHTTP.Tests.Transport.Http2
 
         [TestCase(":path", ":path")]
         [TestCase(":x\r\ny", ":x??y")]
-        [TestCase(":é\u0000", ":??")]
         [TestCase("", "")]
         public void DescribePeerFieldName_KeepsOnlyVisibleAscii(string name, string expected)
         {
             Assert.AreEqual(expected, Http2Connection.DescribePeerFieldName(name));
+        }
+
+        [Test]
+        public void DescribePeerFieldName_NonAsciiAndTrailingNul_AreReplaced()
+        {
+            // Built at run time: IL2CPP drops a trailing NUL from a [TestCase] string (#1514, #321).
+            Assert.AreEqual(":??", Http2Connection.DescribePeerFieldName(":é" + (char)0));
         }
 
         [Test]

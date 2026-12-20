@@ -1,6 +1,7 @@
 using System;
 using System.Net;
 using System.Net.Sockets;
+using System.Text.RegularExpressions;
 using NUnit.Framework;
 using TurboHTTP.Core;
 
@@ -23,7 +24,8 @@ namespace TurboHTTP.Tests.Core
             Assert.That(text, Does.Contain(typeof(UHttpException).FullName + ": connect failed"));
             Assert.That(text, Does.Contain(typeof(SocketException).FullName));
             Assert.That(text, Does.Contain(nameof(ThrowWrapped)));
-            Assert.That(text, Does.Contain("   at "));
+            // A stack frame line: .NET indents it with three spaces, Mono and IL2CPP with two (#1513).
+            Assert.IsTrue(Regex.IsMatch(text, @"\n[ \t]+at "), "no stack frame line in: " + text);
         }
 
         [Test]
