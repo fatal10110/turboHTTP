@@ -20,8 +20,8 @@ namespace TurboHTTP.Middleware
         private const int PartialContentStatusCode = 206;
 
         private readonly IHttpHandler _inner;
+        // The one size limit (#773): it caps the decoded body and, through the budget, the compressed input too.
         private readonly long _maxDecompressedBodySizeBytes;
-        private readonly long _maxCompressedBodySizeBytes;
         private readonly long _maxIntermediateBytes;
         private readonly CancellationToken _cancellationToken;
 
@@ -42,7 +42,10 @@ namespace TurboHTTP.Middleware
         }
 
         /// <param name="inner">The next handler.</param>
-        /// <param name="maxDecompressedBodySizeBytes">Decoded-size limit; also caps the compressed input.</param>
+        /// <param name="maxDecompressedBodySizeBytes">
+        /// Decoded-size limit. The same value caps the compressed input (a known Content-Length is checked before
+        /// decoding); there is no separate compressed-size setting.
+        /// </param>
         /// <param name="cancellationToken">
         /// The dispatch token, observed while a buffered body is decoded inside <see cref="OnResponseStartAsync"/>.
         /// </param>
@@ -61,7 +64,6 @@ namespace TurboHTTP.Middleware
             }
 
             _maxDecompressedBodySizeBytes = maxDecompressedBodySizeBytes;
-            _maxCompressedBodySizeBytes = maxDecompressedBodySizeBytes;
             // #774: the inner layers of a chain may together inflate MaxContentCodings times the decoded limit, room
             // for every inner layer of an allowed chain even when a coding grows its input (incompressible data).
             _maxIntermediateBytes = maxDecompressedBodySizeBytes > long.MaxValue / MaxContentCodings
@@ -111,13 +113,13 @@ namespace TurboHTTP.Middleware
                 return;
             }
 
-            if (body.Length.HasValue && body.Length.Value > _maxCompressedBodySizeBytes)
+            if (body.Length.HasValue && body.Length.Value > _maxDecompressedBodySizeBytes)
             {
                 body.Abort();
                 _inner.OnResponseError(
                     CreateDecompressionError(
                         new DecompressionLimitException(
-                            $"Compressed response body exceeded the maximum size ({_maxCompressedBodySizeBytes} bytes).")),
+                            $"Compressed response body exceeded the maximum size ({_maxDecompressedBodySizeBytes} bytes).")),
                     context);
                 return;
             }
@@ -230,7 +232,7 @@ namespace TurboHTTP.Middleware
 
         private DecompressionBudget CreateBudget(CancellationToken cancellationToken)
         {
-            return new DecompressionBudget(_maxCompressedBodySizeBytes, _maxIntermediateBytes, cancellationToken);
+            return new DecompressionBudget(_maxDecompressedBodySizeBytes, _maxIntermediateBytes, cancellationToken);
         }
 
         /// <summary>

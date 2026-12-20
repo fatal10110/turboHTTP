@@ -84,7 +84,7 @@ namespace TurboHTTP.Observability
 
             _log(GetLogPrefix() + builder);
             if (_logLevel >= LoggingInterceptor.LogLevel.Detailed && _logBody)
-                _responseContentType = headers?.Get("Content-Type");
+                _responseContentType = headers?.GetCombined("Content-Type");
 
             var finalizeOnReturn = true;
             var bodyToForward = body;

@@ -121,13 +121,18 @@ namespace TurboHTTP.Core
         public bool AllowCleartext { get; set; } = CleartextTrafficPolicy.DefaultAllowCleartext;
 
         /// <summary>
-        /// Whether to follow HTTP redirects automatically (default <c>true</c>). Applied by
+        /// Whether to follow HTTP redirects automatically (default <c>true</c>). Applied only by
         /// <c>TurboHTTP.Middleware.RedirectInterceptor</c>, which must be in <see cref="Interceptors"/>:
-        /// without it a 3xx response is returned to the caller and the client writes a one-time
-        /// diagnostic warning. Set it to <c>false</c> to opt out (and silence the warning).
+        /// without it nothing follows redirects and a 3xx response is returned to the caller, whatever
+        /// this option says.
         /// <para>
         /// Only a value that was assigned reaches the requests: while it is left unset, the client
         /// writes no redirect policy and the interceptor's own constructor default applies (#806).
+        /// </para>
+        /// <para>
+        /// A client that sets this option to <c>true</c> explicitly but has no redirect interceptor writes a
+        /// one-time diagnostic warning, because the setting has no effect. A default client (option left
+        /// unset, no interceptor) logs nothing and returns 3xx responses as they are (#567).
         /// </para>
         /// </summary>
         public bool FollowRedirects
@@ -138,8 +143,9 @@ namespace TurboHTTP.Core
 
         /// <summary>
         /// Maximum number of redirects to follow (default 10). Applied by
-        /// <c>TurboHTTP.Middleware.RedirectInterceptor</c>; see <see cref="FollowRedirects"/>.
-        /// While it is left unset, the interceptor's own <c>defaultMaxRedirects</c> applies.
+        /// <c>TurboHTTP.Middleware.RedirectInterceptor</c> only; without it this option has no effect and
+        /// a 3xx response is returned to the caller (see <see cref="FollowRedirects"/>). While it is left
+        /// unset, the interceptor's own <c>defaultMaxRedirects</c> applies. Setting it never logs a warning.
         /// </summary>
         public int MaxRedirects
         {
@@ -176,6 +182,15 @@ namespace TurboHTTP.Core
         /// (<see cref="UHttpClient.SendStreamingAsync"/>) are not capped by this option, because their
         /// bytes do not accumulate in memory; <see cref="Http2Options.MaxResponseBodySize"/> is an
         /// optional transport cap for every HTTP/2 response.
+        /// <para>
+        /// A decoding interceptor applies its own size cap, independent of this option and to streaming
+        /// responses too: <c>TurboHTTP.Middleware.DecompressionInterceptor</c> fails a gzip or deflate body
+        /// whose decoded size (or known compressed length) passes its <c>maxDecompressedBodySizeBytes</c>
+        /// constructor argument, 32 MB by default, with a non-retryable
+        /// <see cref="UHttpErrorType.LimitExceeded"/> naming that limit. A streamed body fails mid-read, after
+        /// the bytes below the cap were delivered. Raising this option does not raise that cap: pass a larger
+        /// value to the interceptor's constructor (#773).
+        /// </para>
         /// </summary>
         /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
         public long MaxBufferedResponseBodySize
