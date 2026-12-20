@@ -19,6 +19,15 @@ namespace TurboHTTP.JSON.Lite
         private int _indent;
         private int _depth;
 
+        /// <summary>
+        /// Create a writer.
+        /// </summary>
+        /// <param name="prettyPrint">
+        /// When true, objects and arrays are written one member per line with two-space indentation and
+        /// <c>": "</c> after each key; when false (the default) the output is compact. The serializer
+        /// (<see cref="LiteJsonSerializer"/>) always writes compact JSON and never sets this; it applies
+        /// only to a writer constructed directly.
+        /// </param>
         public JsonWriter(bool prettyPrint = false)
         {
             _sb = new StringBuilder(256);
