@@ -153,6 +153,12 @@ namespace TurboHTTP.Transport.Tcp
         /// </summary>
         internal Action TestHookBeforeReceiveCopy { get; set; }
 
+        /// <summary>
+        /// Test hook: runs on the awaiting thread once a send chunk ended with a result, before the
+        /// channel checks the caller's token, so a test can cancel it there (#1526).
+        /// </summary>
+        internal Action TestHookSendResult { get; set; }
+
         /// <summary>True once <see cref="Dispose"/> returned the pooled buffers (test hook, #168).</summary>
         internal bool BuffersReleased => Volatile.Read(ref _buffersReleased) != 0;
 
@@ -243,6 +249,10 @@ namespace TurboHTTP.Transport.Tcp
                 // the pool before this copy out of it (#847).
                 holdsFlag = true;
                 TestHookBeforeReceiveCopy?.Invoke();
+                // Cancellation wins over a result too (#1526): the registration disposed the channel,
+                // and the OS result can arrive before that dispose fails the receive (the shutdown
+                // ends it with end of stream, or the peer's bytes were already there).
+                ThrowIfResultLostToCancellation(ct);
                 if (bytesRead > 0)
                     Buffer.BlockCopy(_recvBuffer, 0, buffer, offset, bytesRead);
 
@@ -321,6 +331,9 @@ namespace TurboHTTP.Transport.Tcp
                     }
 
                     int sent = await _sendSource.AsValueTask().ConfigureAwait(false);
+                    TestHookSendResult?.Invoke();
+                    // The last chunk's result has no later loop check: cancellation wins here (#1526).
+                    ThrowIfResultLostToCancellation(ct);
                     offset += sent;
                     remaining -= sent;
                 }
@@ -568,5 +581,17 @@ namespace TurboHTTP.Transport.Tcp
         /// </summary>
         private static bool IsCancellationRace(Exception ex, CancellationToken ct) =>
             ct.IsCancellationRequested && !(ex is OperationCanceledException oce && oce.CancellationToken == ct);
+
+        /// <summary>
+        /// Cancellation wins over a result as well (#1526): once <paramref name="ct"/> is cancelled its
+        /// registration disposed the channel, so an operation whose result arrived first still throws
+        /// <see cref="OperationCanceledException"/> with that token. Thrown inside the operation's
+        /// try, so its finally still clears the in-flight flag and releases.
+        /// </summary>
+        private static void ThrowIfResultLostToCancellation(CancellationToken ct)
+        {
+            if (ct.IsCancellationRequested)
+                throw new OperationCanceledException("Socket I/O was cancelled.", ct);
+        }
     }
 }
