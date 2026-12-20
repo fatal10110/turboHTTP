@@ -626,7 +626,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             int streamId,
             Dictionary<string, string> trailers)
         {
-            var encoder = new HpackEncoder();
+            using var encoder = new HpackEncoder();
             var headerList = new List<(string, string)>();
             foreach (var trailer in trailers)
                 headerList.Add((trailer.Key, trailer.Value));

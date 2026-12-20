@@ -8,7 +8,7 @@ using TurboHTTP.Core;
 namespace TurboHTTP.Tests.Cache
 {
     [TestFixture]
-    public partial class CacheInterceptorTests
+    public partial class CacheInterceptorTests : PoolLeakCheckedFixture
     {
         private static async Task WaitUntilAsync(
             Func<Task<bool>> predicate,

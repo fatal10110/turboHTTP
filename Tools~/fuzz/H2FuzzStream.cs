@@ -9,8 +9,9 @@ namespace TurboHTTP.Tools.Fuzz
     /// <summary>
     /// The server side of the h2-connection target. Reads return a fixed server preface (an empty
     /// SETTINGS frame and a SETTINGS ACK), then wait until the client has written its first HEADERS
-    /// frame (stream 1 is open), then return the fuzz input, then EOF. Writes are parsed only far
-    /// enough to spot that HEADERS frame and are otherwise discarded.
+    /// frame (stream 1 is open), then return the fuzz input, then EOF. Every read returns at most
+    /// the target's read size (#890), so the preface and the input frames split across reads. Writes
+    /// are parsed only far enough to spot that HEADERS frame and are otherwise discarded.
     /// </summary>
     /// <remarks>
     /// One reader (the connection's read loop) touches the read position; writes arrive under the
@@ -28,6 +29,7 @@ namespace TurboHTTP.Tools.Fuzz
         private const byte HeadersFrameType = 0x01;
 
         private readonly byte[] _input;
+        private readonly int _maxRead;
         private readonly TaskCompletionSource<bool> _gate =
             new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly object _writeLock = new object();
@@ -40,9 +42,16 @@ namespace TurboHTTP.Tools.Fuzz
         private int _frameHeaderFill;
         private int _payloadRemaining;
 
-        public H2FuzzStream(byte[] input)
+        /// <param name="input">The fuzz input; the server's frames start at <paramref name="inputOffset"/>.</param>
+        /// <param name="inputOffset">Bytes of <paramref name="input"/> before the frames (the read-size byte).</param>
+        /// <param name="maxRead">The most bytes one read returns (at least 1).</param>
+        public H2FuzzStream(byte[] input, int inputOffset, int maxRead)
         {
+            if (maxRead < 1)
+                throw new ArgumentOutOfRangeException(nameof(maxRead), maxRead, "At least one byte per read.");
             _input = input;
+            _inputPos = inputOffset;
+            _maxRead = maxRead;
         }
 
         public void OpenGate() => _gate.TrySetResult(true);
@@ -61,6 +70,8 @@ namespace TurboHTTP.Tools.Fuzz
         {
             if (buffer.Length == 0)
                 return 0;
+            if (buffer.Length > _maxRead)
+                buffer = buffer.Slice(0, _maxRead);
 
             if (_prefacePos < ServerPreface.Length)
             {

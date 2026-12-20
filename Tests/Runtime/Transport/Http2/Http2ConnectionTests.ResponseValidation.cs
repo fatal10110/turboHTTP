@@ -231,7 +231,7 @@ namespace TurboHTTP.Tests.Transport.Http2
 
         private static Http2Frame BuildFieldsFrame(int streamId, List<(string, string)> fields, bool endStream)
         {
-            byte[] block = new HpackEncoder().Encode(fields).ToArray();
+            byte[] block = Http2CodecTestConveniences.EncodeHeaderBlock(fields);
             return new Http2Frame
             {
                 Type = Http2FrameType.Headers,

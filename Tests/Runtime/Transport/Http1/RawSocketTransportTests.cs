@@ -19,7 +19,7 @@ using TurboHTTP.Transport.Tcp;
 namespace TurboHTTP.Tests.Transport.Http1
 {
     [TestFixture]
-    public partial class RawSocketTransportTests
+    public partial class RawSocketTransportTests : PoolLeakCheckedFixture
     {
         private sealed class HttpServer : IDisposable
         {

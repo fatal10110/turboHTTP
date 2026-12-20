@@ -44,6 +44,16 @@ namespace TurboHTTP.Tests
             }
         }
 
+        /// <summary>
+        /// Encodes <paramref name="fields"/> with a fresh <see cref="HpackEncoder"/> into an array the caller may
+        /// keep, and disposes the encoder, whose output buffer is pooled (an undisposed one stays outstanding, #894).
+        /// </summary>
+        public static byte[] EncodeHeaderBlock(IReadOnlyList<(string Name, string Value)> fields)
+        {
+            using (var encoder = new HpackEncoder())
+                return encoder.Encode(fields).ToArray();
+        }
+
         /// <summary>Decodes a header block into a new list (the transport decodes into a reused one).</summary>
         public static List<(string Name, string Value)> Decode(
             this HpackDecoder decoder,

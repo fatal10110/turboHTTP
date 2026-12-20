@@ -19,24 +19,35 @@ namespace TurboHTTP.Tests.Transport.Http2
     [TestFixture]
     public partial class Http2ConnectionTests
     {
+        // The connections the running test created; the [TearDown] in Http2ConnectionTests.LeakCheck.cs disposes them (#889).
+        private readonly Http2ConnectionScopeTracker _connectionScopes = new Http2ConnectionScopeTracker();
+
+        /// <summary>
+        /// The duplex every fixture helper connects through. The split-read fixtures
+        /// (Http2ConnectionSplitReadTests.cs) override it to cap the client's reads (#890).
+        /// </summary>
+        private protected virtual TestDuplexStream CreateDuplex() => new TestDuplexStream();
+
         /// <summary>
         /// Helper: create a duplex stream, start a simulated server that sends SETTINGS + SETTINGS ACK,
-        /// and return an initialized Http2Connection.
+        /// and return an initialized Http2Connection. The scope is disposed by the fixture's [TearDown] on
+        /// every path (a failed assertion included); a test may also dispose it, or the connection, itself.
         /// </summary>
-        private async Task<(Http2Connection conn, Stream serverStream, TestDuplexStream duplex)>
+        private async Task<Http2ConnectionScope>
             CreateInitializedConnectionAsync(
                 CancellationToken ct = default,
                 Http2Options options = null,
                 StreamingOptions streamingOptions = null,
                 Func<Stream, Stream> wrapClientStream = null)
         {
-            var duplex = new TestDuplexStream();
+            var duplex = CreateDuplex();
             var conn = new Http2Connection(
                 wrapClientStream != null ? wrapClientStream(duplex.ClientStream) : duplex.ClientStream,
                 "test.example.com",
                 443,
                 options ?? new Http2Options(),
                 streamingOptions ?? new StreamingOptions());
+            var scope = _connectionScopes.Track(new Http2ConnectionScope(conn, duplex));
 
             var serverCodec = new Http2FrameCodec(duplex.ServerStream);
             var serverTask = Task.Run(async () =>
@@ -76,7 +87,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             await conn.InitializeAsync(ct);
             await serverTask;
 
-            return (conn, duplex.ServerStream, duplex);
+            return scope;
         }
 
         private static async Task AssertNoFrameWithinAsync(
@@ -260,7 +271,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             Dictionary<string, string> headers = null,
             bool endStream = false)
         {
-            var encoder = new HpackEncoder();
+            using var encoder = new HpackEncoder();
             var headerList = new List<(string, string)>
             {
                 (":status", statusCode.ToString())

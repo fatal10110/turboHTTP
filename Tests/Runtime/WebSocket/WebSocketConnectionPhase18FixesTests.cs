@@ -11,7 +11,7 @@ using TurboHTTP.WebSocket;
 namespace TurboHTTP.Tests.WebSocket
 {
     [TestFixture]
-    public sealed class WebSocketConnectionPhase18FixesTests
+    public sealed class WebSocketConnectionPhase18FixesTests : PoolLeakCheckedFixture
     {
         [Test]
         public void Abort_BeforeConnect_TransitionsToClosed()

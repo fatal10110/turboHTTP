@@ -8,7 +8,7 @@ using TurboHTTP.WebSocket;
 namespace TurboHTTP.Tests.WebSocket
 {
     [TestFixture]
-    public sealed class WebSocketConnectionTests
+    public sealed class WebSocketConnectionTests : PoolLeakCheckedFixture
     {
         [Test]
         public void StateMachine_ConnectThenClose_TransitionsDeterministically()

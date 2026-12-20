@@ -13,7 +13,7 @@ using TurboHTTP.Testing;
 
 namespace TurboHTTP.Tests.Middleware
 {
-    public class DecompressionInterceptorTests
+    public class DecompressionInterceptorTests : PoolLeakCheckedFixture
     {
         [Test]
         public void GzipResponse_IsDecompressed_AndEncodingHeadersRemoved()

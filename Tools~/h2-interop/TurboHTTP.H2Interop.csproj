@@ -33,6 +33,7 @@
   <ItemGroup>
     <Compile Include="$(RepoRoot)Tests/Runtime/Transport/Http2/Adversarial/*.cs" Link="Adversarial/%(Filename)%(Extension)" />
     <Compile Include="$(RepoRoot)Tests/Runtime/Transport/Http2/Helpers/TestDuplexStream.cs" Link="Adversarial/TestDuplexStream.cs" />
+    <Compile Include="$(RepoRoot)Tests/Runtime/Transport/Http2/Helpers/ReadSchedule.cs" Link="Adversarial/ReadSchedule.cs" />
     <Compile Include="$(RepoRoot)Tests/Runtime/Transport/Http2/Helpers/Http2CodecTestConveniences.cs" Link="Adversarial/Http2CodecTestConveniences.cs" />
     <Compile Include="$(RepoRoot)Tools~/tls-interop/TestPki.cs" Link="TestPki.cs" />
   </ItemGroup>

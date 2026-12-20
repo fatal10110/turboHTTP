@@ -228,7 +228,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         [Test]
         public void HpackEncoder_EncodeAfterDispose_ThrowsConnectionClosedAndRentsNoBuffer()
         {
-            var encoder = new HpackEncoder();
+            using var encoder = new HpackEncoder();
             var headers = new List<(string Name, string Value)> { (":method", "GET"), (":path", "/") };
             encoder.Encode(headers);
             encoder.Dispose();

@@ -23,7 +23,7 @@ using TurboHTTP.Transport.Tls;
 namespace TurboHTTP.Tests.Transport.Http1
 {
     [TestFixture]
-    public partial class RawSocketTransportProxyTunnelTests
+    public partial class RawSocketTransportProxyTunnelTests : PoolLeakCheckedFixture
     {
         private sealed class ConnectProxyServer : IDisposable
         {
@@ -658,6 +658,7 @@ namespace TurboHTTP.Tests.Transport.Http1
         }
 
         [Test]
+        [Property(PoolLeakCheck.KnownLeakProperty, "#1556")] // two ByteArrayPool arrays stay outstanding
         public void HttpsViaProxy_PreparedTunnelWithH2Alpn_UsesTunneledHttp2AndFastPathReuse()
         {
             AssertAsync.Run(async () =>
