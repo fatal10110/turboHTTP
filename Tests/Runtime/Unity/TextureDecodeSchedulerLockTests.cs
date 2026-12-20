@@ -12,6 +12,10 @@ namespace TurboHTTP.Tests.UnityModule
     /// <summary>
     /// <see cref="TextureDecodeScheduler"/> starts decode delegates outside its lock and drains a
     /// backlog of synchronously finishing decodes in a loop, not one stack level per item (#1001).
+    /// Each test runs with no <see cref="SynchronizationContext"/>, so completing a test-owned decode
+    /// runs the scheduler's continuation inline on the test thread; under Unity's main-thread context
+    /// the runtime queues it to the thread pool instead (#1510, see
+    /// <see cref="TextureDecodeSchedulerContextTests"/> for that path).
     /// </summary>
     public class TextureDecodeSchedulerLockTests
     {
@@ -26,8 +30,9 @@ namespace TurboHTTP.Tests.UnityModule
             Assert.AreEqual(0, before.ActiveWorkers, "no decode is running before the test");
             Assert.AreEqual(0, before.QueueDepth, "no decode is queued before the test");
 
-            // Completed by the test thread; its continuation (the running decode's finally, which
-            // starts the backlog) runs inline on this thread.
+            // Completed by the test thread; with no SynchronizationContext its continuation (the
+            // running decode's finally, which starts the backlog) runs inline on this thread.
+            using var inline = new NoSynchronizationContextScope();
             var blocker = new TaskCompletionSource<Texture2D>();
             var frameCounts = new List<int>(Backlog);
             var gateHeld = 0;
@@ -95,6 +100,8 @@ namespace TurboHTTP.Tests.UnityModule
             var saved = scheduler.GetOptions();
             Assert.AreEqual(0, scheduler.GetMetrics().ActiveWorkers, "no decode is running before the test");
 
+            // The completions below run the scheduler's continuations inline on this thread.
+            using var inline = new NoSynchronizationContextScope();
             var blocker = new TaskCompletionSource<Texture2D>();
             var second = new TaskCompletionSource<Texture2D>();
             var gateHeld = -1;

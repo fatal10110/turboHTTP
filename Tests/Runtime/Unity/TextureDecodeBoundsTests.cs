@@ -38,7 +38,7 @@ namespace TurboHTTP.Tests.UnityModule
         {
             var response = CreateResponse(CreatePngHeader(16384, 16384), "image/png");
 
-            var ex = Assert.Throws<InvalidOperationException>(() => response.AsTexture2D());
+            var ex = Assert.Throws<TextureDecodeLimitException>(() => response.AsTexture2D());
 
             StringAssert.Contains("MaxPixels", ex.Message);
             StringAssert.DoesNotContain("LoadImage", ex.Message);
@@ -49,7 +49,7 @@ namespace TurboHTTP.Tests.UnityModule
         {
             var response = CreateResponse(CreateJpegHeader(8192, 8192, fillBytes: 1), "image/jpeg");
 
-            var ex = Assert.Throws<InvalidOperationException>(() => response.AsTexture2D());
+            var ex = Assert.Throws<TextureDecodeLimitException>(() => response.AsTexture2D());
 
             StringAssert.Contains("MaxPixels", ex.Message);
             StringAssert.DoesNotContain("LoadImage", ex.Message);
