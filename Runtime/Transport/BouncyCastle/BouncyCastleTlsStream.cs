@@ -128,7 +128,11 @@ namespace TurboHTTP.Transport.BouncyCastle
         /// stream is disposed (after a best-effort send of a locally raised fatal alert) and the
         /// BouncyCastle exception propagates unchanged for the provider to classify.
         /// </summary>
-        internal async Task HandshakeAsync(TlsClient client, CancellationToken ct)
+        /// <remarks>
+        /// Takes no token: the provider cancels by disposing the inner stream, so a cancel never
+        /// leaves a half-written record (#936).
+        /// </remarks>
+        internal async Task HandshakeAsync(TlsClient client)
         {
             try
             {
@@ -151,7 +155,7 @@ namespace TurboHTTP.Transport.BouncyCastle
                         }
                     }
 
-                    int read = await _inner.ReadAsync(_readBuffer, 0, _readBuffer.Length, ct)
+                    int read = await _inner.ReadAsync(_readBuffer, 0, _readBuffer.Length, CancellationToken.None)
                         .ConfigureAwait(false);
                     if (read <= 0)
                     {

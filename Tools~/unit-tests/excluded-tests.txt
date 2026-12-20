@@ -7,6 +7,3 @@
 TurboHTTP.Tests.WebSocket.WebSocketSerializationTests.JsonSerializer_RoundTrip_WorksForComplexObject
 TurboHTTP.Tests.WebSocket.JsonWebSocketSerializerBridgeTests.RoundTrip_SerializableDto_WithJsonUtilitySerializer
 TurboHTTP.Tests.Testing.MockWithJsonBodyJsonUtilityTests.MalformedJson_SerializableDto_IsNoMatch
-
-# #1250: stalls for its 60 s bound on .NET 8 with the thread pool clamped (passes on Mono).
-TurboHTTP.Tests.Transport.Tls.BouncyCastleHandshakeThreadPoolTests.ConcurrentHandshakes_OverSaea_WithClampedThreadPool_CompleteWithoutBlockingIo
