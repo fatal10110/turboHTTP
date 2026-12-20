@@ -32,9 +32,21 @@ namespace TurboHTTP.Transport.Proxy
         /// </summary>
         internal const int MaxProxyChallengeDrainBytes = 64 * 1024;
 
+        /// <summary>
+        /// Most forward-proxy Basic records kept (#829). A key comes from configuration (proxy endpoint
+        /// and credential), never from a peer; a full set is cleared, which only costs one challenge.
+        /// </summary>
+        internal const int MaxForwardBasicAuthRecords = 32;
+
         private readonly TcpConnectionPool _pool;
         private readonly TlsBackend _tlsBackend;
         private readonly bool _http2ThroughConnectTunnels;
+
+        // #829: forward-proxy protection spaces (proxy endpoint x credential, BuildForwardProxyAuthKey)
+        // whose Basic challenge was answered successfully. Shared by every concurrent request of this
+        // transport; owned by _forwardBasicAuthLock.
+        private readonly object _forwardBasicAuthLock = new object();
+        private readonly HashSet<string> _forwardBasicAuth = new HashSet<string>(StringComparer.Ordinal);
 
         internal ProxyConnector(TcpConnectionPool pool, TlsBackend tlsBackend, bool http2ThroughConnectTunnels)
         {
@@ -104,6 +116,47 @@ namespace TurboHTTP.Transport.Proxy
             return BuildForwardProxyPoolKey(proxyHost, proxyPort) +
                 "|" +
                 TcpConnectionPool.BuildConnectionKey(targetHost, targetPort, false);
+        }
+
+        /// <summary>
+        /// The key of a forward-proxy Basic record (#829):
+        /// <c>forward-auth|[cred@]proxyHost:proxyPort:</c>, with the credential discriminator of
+        /// <see cref="BuildTunnelProxyKeyHost"/>, so a record never lets other credentials (or none) go
+        /// out preemptively. Never contains the user name or the password.
+        /// </summary>
+        internal static string BuildForwardProxyAuthKey(string proxyHost, int proxyPort, ProxySettings proxy)
+        {
+            return "forward-auth|" +
+                TcpConnectionPool.BuildConnectionKey(BuildTunnelProxyKeyHost(proxyHost, proxy), proxyPort, false);
+        }
+
+        /// <summary>
+        /// True when a Basic challenge of the proxy behind <paramref name="key"/>
+        /// (<see cref="BuildForwardProxyAuthKey"/>) was answered successfully with its credential, so
+        /// forwarded requests send <c>Proxy-Authorization</c> preemptively (RFC 7617 section 2.2, #829).
+        /// </summary>
+        internal bool HasForwardBasicAuth(string key)
+        {
+            lock (_forwardBasicAuthLock)
+                return _forwardBasicAuth.Contains(key);
+        }
+
+        /// <summary>Records that the Basic credential behind <paramref name="key"/> was accepted (#829).</summary>
+        internal void RememberForwardBasicAuth(string key)
+        {
+            lock (_forwardBasicAuthLock)
+            {
+                if (!_forwardBasicAuth.Contains(key) && _forwardBasicAuth.Count >= MaxForwardBasicAuthRecords)
+                    _forwardBasicAuth.Clear();
+                _forwardBasicAuth.Add(key);
+            }
+        }
+
+        /// <summary>Drops the record behind <paramref name="key"/>: the proxy answered its credential with a 407 (#829).</summary>
+        internal void ForgetForwardBasicAuth(string key)
+        {
+            lock (_forwardBasicAuthLock)
+                _forwardBasicAuth.Remove(key);
         }
 
         /// <summary>
@@ -402,7 +455,8 @@ namespace TurboHTTP.Transport.Proxy
         }
 
         /// <summary>
-        /// Sends CONNECT on <paramref name="proxyStream"/> and wraps the tunnel in TLS. A Basic 407
+        /// Sends CONNECT on <paramref name="proxyStream"/> through the shared
+        /// <see cref="NegotiateConnectAsync"/> (#1088) and wraps the tunnel in TLS. A Basic 407
         /// is answered once with credentials on the same stream when the reply is safely framed
         /// (<see cref="ConnectReply.CanRetryOnSameConnection"/>); otherwise the method returns
         /// <c>null</c> and the caller retries with <paramref name="includeAuth"/> on a fresh
@@ -430,52 +484,154 @@ namespace TurboHTTP.Transport.Proxy
             ITlsProvider tlsProvider = null)
         {
             var authority = BuildAuthority(targetHost, targetPort);
-            var attemptedAuth = includeAuth;
 
+            // RFC 9110 section 11.7.1 / RFC 7617 section 4: Basic goes out on the cleartext proxy leg
+            // only with credentials and the AllowPlaintextProxyAuth opt-in.
+            var proxyAuthorization = proxy != null && proxy.AllowPlaintextProxyAuth
+                ? BuildProxyAuthorizationHeaderValue(proxy)
+                : null;
+            var negotiation = await NegotiateConnectAsync(proxyStream, authority, proxyAuthorization, includeAuth, ct)
+                .ConfigureAwait(false);
+            if (negotiation.NeedsReconnect)
+                return null;
+
+            var response = negotiation.Reply;
+            var attemptedAuth = negotiation.AttemptedAuth;
+
+            // RFC 9110 section 9.3.6: any 2xx switches to tunnel mode right after the header block;
+            // Content-Length / Transfer-Encoding in a 2xx reply are ignored (#44).
+            if (response.IsTunnelEstablished)
+            {
+                tlsProvider ??= TlsProviderSelector.ResolveProvider(_tlsBackend);
+                // HTTP/2 is offered inside the tunnel only when enabled (#103); RFC 9113 section 3.2
+                // selects h2 over TLS only through ALPN.
+                var tlsResult = await tlsProvider.WrapAsync(
+                    proxyStream,
+                    targetHost,
+                    ConnectTunnelAlpnProtocols,
+                    ct).ConfigureAwait(false);
+
+                MarkSslStreamViableIfAuto(_tlsBackend, tlsProvider);
+                return tlsResult;
+            }
+
+            var offersBasic = response.StatusCode == 407 &&
+                AuthChallengeParser.OffersScheme(response.Headers.GetValues("Proxy-Authenticate"), "Basic");
+
+            if (response.StatusCode == 407)
+            {
+                // Distinguish the two failure modes so operators can diagnose correctly:
+                //   - Credentials supplied but AllowPlaintextProxyAuth is disabled → retry was
+                //     never attempted; tell the caller how to enable it.
+                //   - Credentials were submitted (attemptedAuth = true) but rejected by the proxy.
+                //   - No credentials were configured at all.
+                //   - The proxy does not offer the Basic scheme, so credentials were not sent.
+                string reason;
+                if (proxy?.Credentials != null && !attemptedAuth && !offersBasic)
+                    reason = "the proxy does not offer the Basic scheme, so credentials were not sent";
+                else if (proxy?.Credentials != null && !proxy.AllowPlaintextProxyAuth)
+                    reason = "credentials were supplied but AllowPlaintextProxyAuth is disabled";
+                else
+                    reason = "credentials were not provided or were rejected";
+
+                throw new UHttpException(new UHttpError(
+                    UHttpErrorType.InvalidRequest,
+                    $"Proxy authentication required (407); {reason}.",
+                    null,
+                    (HttpStatusCode)407,
+                    RedactConnectReplyHeaders(response.Headers)));
+            }
+
+            // RFC 9110 section 15: a 4xx is the client's to fix (not retryable), a 5xx may pass
+            // (retryable); see the remarks (#670).
+            throw new UHttpException(new UHttpError(
+                UHttpErrorType.HttpError,
+                $"CONNECT tunnel failed with status {response.StatusCode}.",
+                null,
+                (HttpStatusCode)response.StatusCode,
+                RedactConnectReplyHeaders(response.Headers)));
+        }
+
+        /// <summary>
+        /// The outcome of <see cref="NegotiateConnectAsync"/> on one proxy connection (#1088).
+        /// </summary>
+        internal readonly struct ConnectNegotiation
+        {
+            internal ConnectNegotiation(ConnectReply reply, bool attemptedAuth, bool needsReconnect)
+            {
+                Reply = reply;
+                AttemptedAuth = attemptedAuth;
+                NeedsReconnect = needsReconnect;
+            }
+
+            /// <summary>The final CONNECT reply: a 2xx opened the tunnel, anything else is the caller's to map.</summary>
+            public ConnectReply Reply { get; }
+
+            /// <summary>True when the CONNECT that drew <see cref="Reply"/> carried Proxy-Authorization.</summary>
+            public bool AttemptedAuth { get; }
+
+            /// <summary>
+            /// True when <see cref="Reply"/> is a Basic 407 the caller may answer, but not on this
+            /// connection (#229): the caller drops the connection and negotiates again on a new one with
+            /// <c>includeAuth</c>.
+            /// </summary>
+            public bool NeedsReconnect { get; }
+        }
+
+        /// <summary>
+        /// The one CONNECT exchange of both HTTP/1.1 stacks, the HTTP transport's HTTPS tunnel and the
+        /// WebSocket proxy tunnel (#1088). Sends CONNECT <paramref name="authority"/> on
+        /// <paramref name="proxyStream"/> (RFC 9110 section 9.3.6) and reads the final reply with
+        /// <see cref="ConnectReplyReader"/>, which stops at the end of the header block, so a 2xx leaves
+        /// the tunnel's first bytes on the stream. A Basic 407 (RFC 9110 section 11.7.1, RFC 7617; only
+        /// when the proxy offers Basic, #85) is answered once with <paramref name="proxyAuthorization"/>:
+        /// on the same connection when the reply is safely framed
+        /// (<see cref="ConnectReply.CanRetryOnSameConnection"/>, body drained), otherwise the result asks
+        /// for a reconnect. Every other reply is returned for the caller to map to its error model.
+        /// </summary>
+        /// <param name="proxyStream">The cleartext connection to the proxy; never disposed here.</param>
+        /// <param name="authority">The authority-form target, <c>host:port</c>.</param>
+        /// <param name="proxyAuthorization">
+        /// The <c>Proxy-Authorization</c> value the caller's policy allows on this leg (credentials and
+        /// the cleartext opt-in), or null: a 407 is then never answered. Never logged.
+        /// </param>
+        /// <param name="includeAuth">Send <paramref name="proxyAuthorization"/> with the first CONNECT (the reconnect after a non-reusable 407).</param>
+        /// <param name="ct">Cancels the exchange.</param>
+        /// <exception cref="UHttpException">
+        /// <see cref="UHttpErrorType.NetworkError"/> for a malformed reply or a body that cannot be drained.
+        /// </exception>
+        internal static async Task<ConnectNegotiation> NegotiateConnectAsync(
+            Stream proxyStream,
+            string authority,
+            string proxyAuthorization,
+            bool includeAuth,
+            CancellationToken ct)
+        {
+            if (proxyStream == null)
+                throw new ArgumentNullException(nameof(proxyStream));
+
+            var attemptedAuth = includeAuth;
             while (true)
             {
-                var connectRequest = BuildConnectRequest(authority, proxy, attemptedAuth);
+                var connectRequest = BuildConnectRequest(authority, attemptedAuth ? proxyAuthorization : null);
                 var buffer = Encoding.ASCII.GetBytes(connectRequest);
                 await proxyStream.WriteAsync(buffer, 0, buffer.Length, ct).ConfigureAwait(false);
                 await proxyStream.FlushAsync(ct).ConfigureAwait(false);
 
-                // The reader stops at the end of the header block, so the tunnel's first bytes
-                // stay on the stream for the TLS handshake.
                 var response = await ConnectReplyReader.ReadAsync(proxyStream, ct).ConfigureAwait(false);
-
-                // RFC 9110 section 9.3.6: any 2xx switches to tunnel mode right after the header
-                // block; Content-Length / Transfer-Encoding in a 2xx reply are ignored (#44).
                 if (response.IsTunnelEstablished)
-                {
-                    tlsProvider ??= TlsProviderSelector.ResolveProvider(_tlsBackend);
-                    // HTTP/2 is offered inside the tunnel only when enabled (#103); RFC 9113
-                    // section 3.2 selects h2 over TLS only through ALPN.
-                    var tlsResult = await tlsProvider.WrapAsync(
-                        proxyStream,
-                        targetHost,
-                        ConnectTunnelAlpnProtocols,
-                        ct).ConfigureAwait(false);
-
-                    MarkSslStreamViableIfAuto(_tlsBackend, tlsProvider);
-                    return tlsResult;
-                }
-
-                // RFC 9110 section 11.7.1 / RFC 7617: Basic credentials answer only a Basic
-                // challenge (#85). The proxy leg itself already passed the cleartext policy.
-                var offersBasic = response.StatusCode == 407 &&
-                    AuthChallengeParser.OffersScheme(response.Headers.GetValues("Proxy-Authenticate"), "Basic");
+                    return new ConnectNegotiation(response, attemptedAuth, needsReconnect: false);
 
                 if (response.StatusCode == 407 &&
                     !attemptedAuth &&
-                    offersBasic &&
-                    proxy?.Credentials != null &&
-                    proxy.AllowPlaintextProxyAuth)
+                    !string.IsNullOrEmpty(proxyAuthorization) &&
+                    AuthChallengeParser.OffersScheme(response.Headers.GetValues("Proxy-Authenticate"), "Basic"))
                 {
-                    // RFC 9112 sections 6.3 and 9.6: a 407 that closes the connection, has no
-                    // framing, or carries both Transfer-Encoding and Content-Length cannot be
-                    // followed by another CONNECT on this connection.
+                    // RFC 9112 sections 6.3 and 9.6: a 407 that closes the connection, has no framing,
+                    // or carries both Transfer-Encoding and Content-Length cannot be followed by another
+                    // CONNECT on this connection.
                     if (!response.CanRetryOnSameConnection)
-                        return null;
+                        return new ConnectNegotiation(response, attemptedAuth, needsReconnect: true);
 
                     // Consume the 407 body so the retried CONNECT reads its own reply.
                     await ConnectReplyReader.DrainBodyAsync(proxyStream, response, ct).ConfigureAwait(false);
@@ -483,38 +639,7 @@ namespace TurboHTTP.Transport.Proxy
                     continue;
                 }
 
-                if (response.StatusCode == 407)
-                {
-                    // Distinguish the two failure modes so operators can diagnose correctly:
-                    //   - Credentials supplied but AllowPlaintextProxyAuth is disabled → retry was
-                    //     never attempted; tell the caller how to enable it.
-                    //   - Credentials were submitted (attemptedAuth = true) but rejected by the proxy.
-                    //   - No credentials were configured at all.
-                    //   - The proxy does not offer the Basic scheme, so credentials were not sent.
-                    string reason;
-                    if (proxy?.Credentials != null && !attemptedAuth && !offersBasic)
-                        reason = "the proxy does not offer the Basic scheme, so credentials were not sent";
-                    else if (proxy?.Credentials != null && !proxy.AllowPlaintextProxyAuth)
-                        reason = "credentials were supplied but AllowPlaintextProxyAuth is disabled";
-                    else
-                        reason = "credentials were not provided or were rejected";
-
-                    throw new UHttpException(new UHttpError(
-                        UHttpErrorType.InvalidRequest,
-                        $"Proxy authentication required (407); {reason}.",
-                        null,
-                        (HttpStatusCode)407,
-                        RedactConnectReplyHeaders(response.Headers)));
-                }
-
-                // RFC 9110 section 15: a 4xx is the client's to fix (not retryable), a 5xx may pass
-                // (retryable); see the remarks (#670).
-                throw new UHttpException(new UHttpError(
-                    UHttpErrorType.HttpError,
-                    $"CONNECT tunnel failed with status {response.StatusCode}.",
-                    null,
-                    (HttpStatusCode)response.StatusCode,
-                    RedactConnectReplyHeaders(response.Headers)));
+                return new ConnectNegotiation(response, attemptedAuth, needsReconnect: false);
             }
         }
 
@@ -618,10 +743,9 @@ namespace TurboHTTP.Transport.Proxy
             }
         }
 
-        private static string BuildConnectRequest(
-            string authority,
-            ProxySettings proxy,
-            bool includeAuth)
+        // RFC 9112 section 9.3: HTTP/1.1 connections persist by default; keep-alive only states the
+        // intent so the 407 retry can reuse the connection. One request shape for both stacks (#1088).
+        private static string BuildConnectRequest(string authority, string proxyAuthorization)
         {
             var sb = new StringBuilder(256);
             sb.Append("CONNECT ");
@@ -632,15 +756,11 @@ namespace TurboHTTP.Transport.Proxy
             sb.Append("\r\n");
             sb.Append("Connection: keep-alive\r\n");
 
-            if (includeAuth)
+            if (!string.IsNullOrEmpty(proxyAuthorization))
             {
-                var auth = BuildProxyAuthorizationHeaderValue(proxy);
-                if (!string.IsNullOrEmpty(auth))
-                {
-                    sb.Append("Proxy-Authorization: ");
-                    sb.Append(auth);
-                    sb.Append("\r\n");
-                }
+                sb.Append("Proxy-Authorization: ");
+                sb.Append(proxyAuthorization);
+                sb.Append("\r\n");
             }
 
             sb.Append("\r\n");

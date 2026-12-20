@@ -929,12 +929,26 @@ namespace TurboHTTP.Transport
 
                 // RFC 9110 section 11.7.1 / RFC 7617: the forwarded request goes out without
                 // credentials; Basic answers a Basic 407 challenge once, and only when the body can
-                // be sent again (#236).
-                var answerBasicChallenge = proxy.Credentials != null &&
-                    proxy.AllowPlaintextProxyAuth &&
+                // be sent again (#236). Once a challenge of this proxy was answered successfully with
+                // this credential, later requests send it preemptively (RFC 7617 section 2.2, #829), so
+                // they are not sent twice and a non-replayable body goes through; a 407 to such a
+                // request drops the record. Proxy-Authorization stays on this hop (RFC 9110 section 11.7.2).
+                var canSendBasic = proxy.Credentials != null && proxy.AllowPlaintextProxyAuth;
+                var basicAuthKey = canSendBasic
+                    ? ProxyConnector.BuildForwardProxyAuthKey(proxyHost, proxyPort, proxy)
+                    : null;
+                var preemptiveBasic = basicAuthKey != null && _proxyConnector.HasForwardBasicAuth(basicAuthKey);
+                var answerBasicChallenge = canSendBasic &&
+                    !preemptiveBasic &&
                     request.Content.Replayability != RequestBodyReplayability.NonReplayable;
-                var forwardedRequest = ProxyConnector.PrepareHttpProxyForwardRequest(request, proxy, includeCredentials: false);
-                var delivered = await DispatchProxyHttp11WithRetryAsync(
+                var forwardedRequest = ProxyConnector.PrepareHttpProxyForwardRequest(
+                    request,
+                    proxy,
+                    includeCredentials: preemptiveBasic);
+                if (preemptiveBasic)
+                    context.RecordEvent("TransportProxyAuthPreemptive");
+
+                var outcome = await DispatchProxyHttp11WithRetryAsync(
                         proxyHost,
                         proxyPort,
                         forwardPoolKey,
@@ -950,12 +964,20 @@ namespace TurboHTTP.Transport
                         callerToken,
                         interceptBasicProxyChallenge: answerBasicChallenge)
                     .ConfigureAwait(false);
-                if (delivered)
+                if (preemptiveBasic)
+                {
+                    // The proxy rejected the remembered credential: later requests start without it.
+                    if (outcome == LeaseDispatchResult.ProxyAuthenticationRequiredDelivered)
+                        _proxyConnector.ForgetForwardBasicAuth(basicAuthKey);
+                    return;
+                }
+
+                if (ReachedHandler(outcome))
                     return;
 
                 context.RecordEvent("TransportProxyAuthRetry");
                 var authenticatedRequest = ProxyConnector.PrepareHttpProxyForwardRequest(request, proxy, includeCredentials: true);
-                await DispatchProxyHttp11WithRetryAsync(
+                var authenticatedOutcome = await DispatchProxyHttp11WithRetryAsync(
                         proxyHost,
                         proxyPort,
                         forwardPoolKey,
@@ -970,6 +992,10 @@ namespace TurboHTTP.Transport
                         ct,
                         callerToken)
                     .ConfigureAwait(false);
+
+                // A response other than 407 accepted the credential for this proxy (#829).
+                if (authenticatedOutcome == LeaseDispatchResult.ResponseDelivered)
+                    _proxyConnector.RememberForwardBasicAuth(basicAuthKey);
                 return;
             }
 
@@ -1155,12 +1181,12 @@ namespace TurboHTTP.Transport
         /// <summary>
         /// Dispatches an HTTP/1.1 request through the proxy, retrying once on a new proxy connection
         /// when a reused one turns out stale (<see cref="DispatchHttp11WithStaleRetryAsync"/>). Returns
-        /// <c>true</c> once the response reached <paramref name="handler"/>; returns <c>false</c> only
-        /// when <paramref name="interceptBasicProxyChallenge"/> is set and the proxy answered with a
+        /// how the response ended (<see cref="ReachedHandler"/>): a proxy-challenge result only when
+        /// <paramref name="interceptBasicProxyChallenge"/> is set and the proxy answered with a
         /// Basic 407, which was consumed (connection pooled or closed) without reaching the handler.
         /// <paramref name="preparedLease"/>, when given, is owned by this call from its start.
         /// </summary>
-        private async Task<bool> DispatchProxyHttp11WithRetryAsync(
+        private async Task<LeaseDispatchResult> DispatchProxyHttp11WithRetryAsync(
             string proxyHost,
             int proxyPort,
             string poolKeyOverride,
@@ -1213,11 +1239,11 @@ namespace TurboHTTP.Transport
         /// replayed (RFC 9112 section 9.3.1, RFC 9110 section 9.2.2), it is sent once more on a new
         /// connection from <paramref name="route"/>; that retry is not armed (#821) and is not retried
         /// again. Owns <paramref name="lease"/> and the retry lease: each is disposed, pooled or handed
-        /// to the response body exactly once. Returns <c>true</c> once the response reached
-        /// <paramref name="handler"/>; <c>false</c> only for a Basic 407 consumed under
-        /// <paramref name="interceptBasicProxyChallenge"/>.
+        /// to the response body exactly once. Returns a delivered result once the response reached
+        /// <paramref name="handler"/> (<see cref="ReachedHandler"/>); a proxy-challenge result only for a
+        /// Basic 407 consumed under <paramref name="interceptBasicProxyChallenge"/>.
         /// </summary>
-        private async Task<bool> DispatchHttp11WithStaleRetryAsync(
+        private async Task<LeaseDispatchResult> DispatchHttp11WithStaleRetryAsync(
             Http11RetryRoute route,
             ConnectionLease lease,
             UHttpRequest dispatchRequest,
@@ -1297,7 +1323,7 @@ namespace TurboHTTP.Transport
                             ct,
                             callerToken)
                         .ConfigureAwait(false);
-                    return true;
+                    return LeaseDispatchResult.ResponseDelivered;
                 }
 
                 // Not armed (#821) and not retried again. The request is replayable (the filter above
@@ -1460,6 +1486,12 @@ namespace TurboHTTP.Transport
             /// <summary>The response reached the handler; its body source owns the lease.</summary>
             ResponseDelivered,
 
+            /// <summary>
+            /// A 407 response reached the handler (its body source owns the lease): the proxy did not
+            /// accept the credentials the request carried, if any (#829).
+            /// </summary>
+            ProxyAuthenticationRequiredDelivered,
+
             /// <summary>A Basic 407 was consumed and its body drained; the lease can be pooled.</summary>
             ProxyChallengeDrained,
 
@@ -1468,24 +1500,32 @@ namespace TurboHTTP.Transport
         }
 
         /// <summary>
-        /// Settles the lease after <see cref="DispatchOnLeaseAsync"/> returned. Returns <c>true</c>
-        /// when the response was delivered (the body source owns the lease); otherwise pools or
-        /// destroys the lease and returns <c>false</c>.
+        /// Settles the lease after <see cref="DispatchOnLeaseAsync"/> returned and returns
+        /// <paramref name="result"/>: a delivered response leaves the lease to its body source; a
+        /// consumed proxy challenge pools or destroys it.
         /// </summary>
-        private static bool CompleteLeaseDispatch(ConnectionLease lease, LeaseDispatchResult result)
+        private static LeaseDispatchResult CompleteLeaseDispatch(ConnectionLease lease, LeaseDispatchResult result)
         {
             switch (result)
             {
                 case LeaseDispatchResult.ResponseDelivered:
-                    return true;
+                case LeaseDispatchResult.ProxyAuthenticationRequiredDelivered:
+                    break;
                 case LeaseDispatchResult.ProxyChallengeDrained:
                     lease.ReturnToPool();
-                    return false;
+                    break;
                 default:
                     lease.Dispose();
-                    return false;
+                    break;
             }
+
+            return result;
         }
+
+        /// <summary>True when the response reached the handler (its body source owns the lease).</summary>
+        private static bool ReachedHandler(LeaseDispatchResult result) =>
+            result == LeaseDispatchResult.ResponseDelivered ||
+            result == LeaseDispatchResult.ProxyAuthenticationRequiredDelivered;
 
         private async Task<LeaseDispatchResult> DispatchOnLeaseAsync(
             ConnectionLease lease,
@@ -1565,6 +1605,7 @@ namespace TurboHTTP.Transport
                 TransportBehaviorFlags.StreamingResponseRequested,
                 false);
             var transportBodyReadToken = streamingResponse ? CancellationToken.None : ct;
+            var proxyAuthenticationRequired = (int)head.StatusCode == 407;
 
             await EmitParsedResponseHeadAsync(
                     head,
@@ -1579,7 +1620,9 @@ namespace TurboHTTP.Transport
                 .ConfigureAwait(false);
 
             context.RecordEvent("TransportComplete");
-            return LeaseDispatchResult.ResponseDelivered;
+            return proxyAuthenticationRequired
+                ? LeaseDispatchResult.ProxyAuthenticationRequiredDelivered
+                : LeaseDispatchResult.ResponseDelivered;
         }
 
         private static async Task<bool> DispatchOnStreamAsync(
