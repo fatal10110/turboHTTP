@@ -525,9 +525,10 @@ namespace TurboHTTP.Unity.WebSocket
 
         /// <summary>
         /// Dispatches a lifecycle callback (connected, closed, disconnected) to the main thread. It takes the
-        /// user lane so it stays ordered after the messages already queued; when user-lane backpressure
-        /// rejects or evicts it, it is re-dispatched on the control lane, which never drops (#90).
-        /// The callback runs at most once.
+        /// user lane so it stays ordered after the messages already queued; where user-lane backpressure
+        /// would reject, evict or shed it, the dispatcher keeps it in its lifecycle lane, still after the
+        /// messages queued before it and before the ones queued after it, so it is never dropped (#90) and
+        /// never overtakes an earlier message (#1478). The callback runs at most once.
         /// </summary>
         internal static void DispatchLifecycle(Action action, string callbackName)
         {
@@ -544,7 +545,9 @@ namespace TurboHTTP.Unity.WebSocket
             Task dispatchTask;
             try
             {
-                dispatchTask = MainThreadDispatcher.ExecuteInOrderAsync(item.RunAction);
+                dispatchTask = item.IsLifecycle
+                    ? MainThreadDispatcher.ExecuteLifecycleInOrderAsync(item.RunAction)
+                    : MainThreadDispatcher.ExecuteInOrderAsync(item.RunAction);
             }
             catch (Exception ex)
             {
@@ -688,7 +691,7 @@ namespace TurboHTTP.Unity.WebSocket
             /// <summary>Messages, metrics, quality, reconnect: dropped under backpressure.</summary>
             Droppable = 0,
 
-            /// <summary>Connected/closed: falls back to the control lane, never dropped.</summary>
+            /// <summary>Connected/closed: kept in order by the dispatcher's lifecycle lane, never dropped.</summary>
             Lifecycle = 1,
 
             /// <summary>Error: falls back to the control lane up to <see cref="MaxPendingErrorFallbacks"/>.</summary>
@@ -728,6 +731,8 @@ namespace TurboHTTP.Unity.WebSocket
 
             public Action RunAction { get; }
 
+            public bool IsLifecycle => _kind == DispatchKind.Lifecycle;
+
             private bool Started => Volatile.Read(ref _started) != 0;
 
             private void Run()
@@ -750,6 +755,8 @@ namespace TurboHTTP.Unity.WebSocket
                 {
                     if (_kind == DispatchKind.Lifecycle)
                     {
+                        // Backpressure no longer rejects lifecycle work (the dispatcher's lifecycle lane
+                        // takes it, #1478); a typed rejection reaching here still must not drop it.
                         DispatchOnControlLane(this);
                         return;
                     }

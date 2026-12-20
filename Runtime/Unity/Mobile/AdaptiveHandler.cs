@@ -1,5 +1,4 @@
 using System;
-using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
@@ -7,17 +6,18 @@ using TurboHTTP.Core;
 namespace TurboHTTP.Unity.Mobile
 {
     /// <summary>
-    /// Records one <see cref="NetworkQualitySample"/> per request. Latency is the time to the response
-    /// head; <see cref="NetworkQualitySample.BytesTransferred"/> is the request body length plus the
-    /// response body bytes the consumer took, as this handler sees them (decoded when a decompression
-    /// interceptor runs inside the adaptive one, which is the canonical order). A buffered body is
-    /// counted at the head; any other body (multi-segment decoded or streamed) is counted as it is
-    /// read, detached or drained, and the sample is recorded when the body completes (#261).
+    /// Records one <see cref="NetworkQualitySample"/> per request, at the response head: latency is the
+    /// time to the head, and the response body is forwarded to the inner handler as it is, never wrapped
+    /// (the detector reads only latency, timeout and success, #975). The sample's
+    /// <see cref="NetworkQualitySample.TotalDurationMs"/> is therefore the latency, and
+    /// <see cref="NetworkQualitySample.BytesTransferred"/> is the request body length plus a body
+    /// already buffered in one segment at the head (0 for any other body).
     /// A response with a status line is a successful sample whatever its status (4xx and 5xx are
-    /// normal responses, not network failures, and so is an inner handler that throws after the head).
-    /// Only a <see cref="UHttpErrorType.Timeout"/> or <see cref="UHttpErrorType.NetworkError"/>
-    /// records an unsuccessful sample; any other error type (invalid request, certificate or TLS
-    /// negotiation failure, unknown) records no sample at all.
+    /// normal responses, not network failures), and whatever happens after the head: an inner handler
+    /// that throws, or an error reported after the head, adds no second sample.
+    /// Only a <see cref="UHttpErrorType.Timeout"/> or <see cref="UHttpErrorType.NetworkError"/> before
+    /// the head records an unsuccessful sample; any other error type (invalid request, certificate or
+    /// TLS negotiation failure, unknown) records no sample at all.
     /// </summary>
     internal sealed class AdaptiveHandler : IHttpHandler
     {
@@ -26,9 +26,7 @@ namespace TurboHTTP.Unity.Mobile
         private readonly long _requestBytes;
         private readonly TimeSpan _started;
 
-        private long _responseBytes;
-        private long _latencyTicks;
-        private long _headTimestamp;
+        // 1 once the request's one sample slot is taken (recorded, or claimed without a sample).
         private int _sampleRecorded;
 
         internal AdaptiveHandler(
@@ -48,93 +46,63 @@ namespace TurboHTTP.Unity.Mobile
             _inner.OnRequestStart(request, context);
         }
 
-        public async ValueTask OnResponseStartAsync(
+        public ValueTask OnResponseStartAsync(
             int statusCode,
             HttpHeaders headers,
             IResponseBodySource body,
             RequestContext context)
         {
-            Interlocked.Exchange(ref _latencyTicks, (context.Elapsed - _started).Ticks);
-            Interlocked.Exchange(ref _headTimestamp, Stopwatch.GetTimestamp());
+            long responseBytes = 0;
+            if (body != null && body.TryGetBufferedData(out var buffered))
+                responseBytes = buffered.Length;
 
-            var forwarded = body;
-            if (body != null)
-            {
-                if (body.TryGetBufferedData(out var buffered) && !buffered.IsEmpty)
-                    Interlocked.Add(ref _responseBytes, buffered.Length);
-                else
-                    forwarded = new CountingResponseBodySource(body, OnBodyComplete);
-            }
-
-            try
-            {
-                await _inner.OnResponseStartAsync(statusCode, headers, forwarded, context).ConfigureAwait(false);
-            }
-            catch
-            {
-                // The status line arrived, so the network delivered a response: the inner
-                // handler's own failure (a decoder, the consumer) is not network evidence.
-                RecordSample(wasTimeout: false, wasTransportFailure: false, wasSuccess: true);
-                throw;
-            }
-
-            if (ReferenceEquals(forwarded, body))
-                RecordSample(wasTimeout: false, wasTransportFailure: false, wasSuccess: true);
+            // The status line arrived, so the network delivered a response: recorded before the inner
+            // handler runs, whose own failure (a decoder, the consumer) is not network evidence.
+            RecordSample(context, wasTimeout: false, wasTransportFailure: false, wasSuccess: true, responseBytes);
+            return _inner.OnResponseStartAsync(statusCode, headers, body, context);
         }
 
         public void OnResponseError(UHttpException error, RequestContext context)
         {
-            if (Interlocked.Read(ref _headTimestamp) == 0)
-                Interlocked.Exchange(ref _latencyTicks, (context.Elapsed - _started).Ticks);
-
             var errorType = error?.HttpError?.Type ?? UHttpErrorType.Unknown;
             if (errorType == UHttpErrorType.Timeout || errorType == UHttpErrorType.NetworkError)
             {
                 RecordSample(
+                    context,
                     wasTimeout: errorType == UHttpErrorType.Timeout,
                     wasTransportFailure: errorType == UHttpErrorType.NetworkError,
-                    wasSuccess: false);
+                    wasSuccess: false,
+                    responseBytes: 0);
             }
             else
             {
                 // Not network evidence (a request the transport rejected locally, a certificate or
                 // TLS negotiation failure, a handler or unexpected failure): claim the request's
-                // sample slot without a sample, so a later body completion cannot add one either.
+                // sample slot without a sample.
                 Interlocked.Exchange(ref _sampleRecorded, 1);
             }
 
             _inner.OnResponseError(error, context);
         }
 
-        private void OnBodyComplete(long bodyBytes)
-        {
-            Interlocked.Add(ref _responseBytes, bodyBytes);
-            RecordSample(wasTimeout: false, wasTransportFailure: false, wasSuccess: true);
-        }
-
-        // One sample per request: a body that completes after an error, or an error after a
-        // buffered head, does not add a second one.
-        private void RecordSample(bool wasTimeout, bool wasTransportFailure, bool wasSuccess)
+        // One sample per request: an error after the head, or a second error, does not add another.
+        private void RecordSample(
+            RequestContext context,
+            bool wasTimeout,
+            bool wasTransportFailure,
+            bool wasSuccess,
+            long responseBytes)
         {
             if (Interlocked.Exchange(ref _sampleRecorded, 1) != 0)
                 return;
 
-            var latencyMs = TimeSpan.FromTicks(Interlocked.Read(ref _latencyTicks)).TotalMilliseconds;
-            var totalMs = latencyMs;
-            var headTimestamp = Interlocked.Read(ref _headTimestamp);
-            if (headTimestamp != 0)
-            {
-                var bodyTicks = Stopwatch.GetTimestamp() - headTimestamp;
-                if (bodyTicks > 0)
-                    totalMs += bodyTicks * 1000d / Stopwatch.Frequency;
-            }
-
+            var latencyMs = (context.Elapsed - _started).TotalMilliseconds;
             _detector.AddSample(new NetworkQualitySample(
                 latencyMs: latencyMs,
-                totalDurationMs: totalMs,
+                totalDurationMs: latencyMs,
                 wasTimeout: wasTimeout,
                 wasTransportFailure: wasTransportFailure,
-                bytesTransferred: _requestBytes + Interlocked.Read(ref _responseBytes),
+                bytesTransferred: _requestBytes + responseBytes,
                 wasSuccess: wasSuccess));
         }
     }
