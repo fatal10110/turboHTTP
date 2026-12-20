@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Text;
@@ -17,6 +18,41 @@ namespace TurboHTTP.Cache
     public sealed class CachePolicy
     {
         private long _maxCacheableResponseBodyBytes = 8L * 1024 * 1024;
+        // The storage this policy created as its default, or null for a snapshot (#472). Owned by the first
+        // interceptor built from this policy while it is still the policy's Storage (_createdStorageClaimed, Interlocked).
+        private readonly MemoryCacheStorage _createdStorage;
+        private int _createdStorageClaimed;
+
+        /// <summary>
+        /// Initializes a policy with the defaults, including a new <see cref="MemoryCacheStorage"/> as
+        /// <see cref="Storage"/>.
+        /// </summary>
+        public CachePolicy()
+        {
+            _createdStorage = new MemoryCacheStorage();
+            Storage = _createdStorage;
+        }
+
+        // Snapshot taken by CacheInterceptor (#472): every setting copied, the storage captured as it is now.
+        private CachePolicy(CachePolicy source)
+        {
+            EnableCache = source.EnableCache;
+            CacheHeadRequests = source.CacheHeadRequests;
+            EnableRevalidation = source.EnableRevalidation;
+            DoNotCacheWithoutFreshness = source.DoNotCacheWithoutFreshness;
+            EnableHeuristicFreshness = source.EnableHeuristicFreshness;
+            HeuristicFreshnessLifetime = source.HeuristicFreshnessLifetime;
+            AllowPrivateResponses = source.AllowPrivateResponses;
+            AllowCacheForAuthorizedRequests = source.AllowCacheForAuthorizedRequests;
+            AllowSetCookieResponses = source.AllowSetCookieResponses;
+            AllowVaryCookie = source.AllowVaryCookie;
+            AllowVaryAuthorization = source.AllowVaryAuthorization;
+            InvalidateOnUnsafeMethods = source.InvalidateOnUnsafeMethods;
+            _maxCacheableResponseBodyBytes = source._maxCacheableResponseBodyBytes;
+            Storage = source.Storage;
+            PartitionKeyProvider = source.PartitionKeyProvider;
+            AddXCacheHeader = source.AddXCacheHeader;
+        }
 
         /// <summary> Gets or sets whether caching is enabled. Default true. </summary>
         public bool EnableCache { get; set; } = true;
@@ -25,7 +61,8 @@ namespace TurboHTTP.Cache
         /// <summary> Gets or sets whether to revalidate stale entries. Default true. </summary>
         public bool EnableRevalidation { get; set; } = true;
         /// <summary>
-        /// Gets or sets whether a response without explicit freshness (<c>max-age</c>, <c>s-maxage</c>, <c>Expires</c>) and
+        /// Gets or sets whether a response without explicit freshness (<c>max-age</c>, <c>Expires</c>; <c>s-maxage</c> applies
+        /// only to shared caches and is ignored) and
         /// without a heuristic lifetime (<see cref="EnableHeuristicFreshness"/>) is not stored. Default true. A response
         /// with <c>no-cache</c>/<c>must-revalidate</c> and a validator is stored regardless and revalidated before every
         /// use. With this false such a response is stored only if it has a validator (<c>ETag</c> or
@@ -70,8 +107,23 @@ namespace TurboHTTP.Cache
                 _maxCacheableResponseBodyBytes = value;
             }
         }
-        /// <summary> Gets or sets the storage backend. Defaults to in-memory storage. </summary>
-        public ICacheStorage Storage { get; set; } = new MemoryCacheStorage();
+        /// <summary> Gets or sets the storage backend. Defaults to a <see cref="MemoryCacheStorage"/> this policy creates. </summary>
+        /// <remarks>
+        /// A storage you assign is owned by you: no <see cref="CacheInterceptor"/> disposes it, and one storage can be
+        /// shared by several interceptors. The default storage the policy created is owned by the first
+        /// <see cref="CacheInterceptor"/> constructed from this policy and is disposed with it; another interceptor
+        /// built from the same policy shares that storage without owning it, so assign a storage of your own to share
+        /// one across interceptors with independent lifetimes.
+        /// </remarks>
+        public ICacheStorage Storage { get; set; }
+        /// <summary>
+        /// Gets or sets whether a response served by the cache gets an <c>X-Cache</c> header field with its provenance:
+        /// <c>HIT</c>, <c>STALE</c> (served while revalidating in the background), <c>REVALIDATED</c> or <c>MISS</c>
+        /// (the <c>504</c> answer to <c>only-if-cached</c>). Default true. An <c>X-Cache</c> field the stored response
+        /// already carries (set by the origin or a CDN) is never replaced. The provenance is also recorded in the request
+        /// context under <see cref="CacheInterceptor.ProvenanceStateKey"/>, whatever this property says.
+        /// </summary>
+        public bool AddXCacheHeader { get; set; } = true;
         /// <summary>
         /// Gets or sets a delegate that returns the cache partition of a request, for example the signed-in user's or
         /// account's id. Default null: every request shares one partition.
@@ -94,6 +146,19 @@ namespace TurboHTTP.Cache
         /// </para>
         /// </remarks>
         public Func<UHttpRequest, string> PartitionKeyProvider { get; set; }
+
+        internal CachePolicy Snapshot()
+        {
+            return new CachePolicy(this);
+        }
+
+        // True once, for the first caller, when storage is the one this policy created (#472).
+        internal bool TryClaimCreatedStorage(ICacheStorage storage)
+        {
+            return _createdStorage != null
+                   && ReferenceEquals(storage, _createdStorage)
+                   && Interlocked.CompareExchange(ref _createdStorageClaimed, 1, 0) == 0;
+        }
     }
 
     /// <summary>
@@ -125,6 +190,14 @@ namespace TurboHTTP.Cache
     /// </remarks>
     public sealed partial class CacheInterceptor : IHttpInterceptor, IDisposable, IAsyncDisposable, IInterceptorRole
     {
+        /// <summary>
+        /// The <see cref="RequestContext"/> state key under which the interceptor records, as a string, the provenance
+        /// of a response it answers itself: <c>HIT</c>, <c>STALE</c>, <c>REVALIDATED</c> or <c>MISS</c> (the <c>504</c>
+        /// answer to <c>only-if-cached</c>). Absent when the response came from the network. Read it with
+        /// <c>context.GetState&lt;string&gt;(CacheInterceptor.ProvenanceStateKey)</c>.
+        /// </summary>
+        public const string ProvenanceStateKey = "TurboHTTP.Cache.Provenance";
+
         // Pipeline ordering role, checked by UHttpClient (#55).
         InterceptorRole IInterceptorRole.Role => InterceptorRole.Cache;
 
@@ -224,6 +297,9 @@ namespace TurboHTTP.Cache
             static () => new SegmentedBufferStreamingCacheAccumulator();
         // Clock for freshness and age (lookup, store, 304 merge, served Age). Replaced only by tests.
         private Func<DateTime> _utcNow = static () => DateTime.UtcNow;
+        // Monotonic clock (Stopwatch ticks) for the resident time of entries this process stored (#471). Replaced only
+        // by tests.
+        private Func<long> _monotonicTimestamp = static () => Stopwatch.GetTimestamp();
         private int _disposed;
 
         private sealed class VariantBucket
@@ -344,13 +420,11 @@ namespace TurboHTTP.Cache
         {
             public readonly CacheEntry Entry;
             public readonly string StorageKey;
-            public readonly string Signature;
 
-            public CacheLookupResult(CacheEntry entry, string storageKey, string signature)
+            public CacheLookupResult(CacheEntry entry, string storageKey)
             {
                 Entry = entry;
                 StorageKey = storageKey;
-                Signature = signature;
             }
         }
 
@@ -373,10 +447,8 @@ namespace TurboHTTP.Cache
             public readonly bool Private;
             public readonly bool Public;
             public readonly bool MustRevalidate;
-            public readonly TimeSpan? SharedMaxAge;
-            // A present s-maxage / max-age whose (first) value is not delta-seconds: the response is stale (#458).
-            public readonly bool SharedMaxAgeInvalid;
             public readonly TimeSpan? MaxAge;
+            // A present max-age whose (first) value is not delta-seconds: the response is stale (#458).
             public readonly bool MaxAgeInvalid;
             public readonly TimeSpan? StaleWhileRevalidate;
             // Request-only directives (RFC 9111 sections 5.2.1.3 and 5.2.1.7, #474).
@@ -389,8 +461,6 @@ namespace TurboHTTP.Cache
                 bool @private,
                 bool @public,
                 bool mustRevalidate,
-                TimeSpan? sharedMaxAge,
-                bool sharedMaxAgeInvalid,
                 TimeSpan? maxAge,
                 bool maxAgeInvalid,
                 TimeSpan? staleWhileRevalidate,
@@ -402,8 +472,6 @@ namespace TurboHTTP.Cache
                 Private = @private;
                 Public = @public;
                 MustRevalidate = mustRevalidate;
-                SharedMaxAge = sharedMaxAge;
-                SharedMaxAgeInvalid = sharedMaxAgeInvalid;
                 MaxAge = maxAge;
                 MaxAgeInvalid = maxAgeInvalid;
                 StaleWhileRevalidate = staleWhileRevalidate;
@@ -415,19 +483,39 @@ namespace TurboHTTP.Cache
         /// <summary>
         /// Initializes a new instance of the <see cref="CacheInterceptor"/> with an optional policy.
         /// </summary>
+        /// <remarks>
+        /// The policy is copied: changing it afterwards does not change this interceptor. The storage is captured once;
+        /// this interceptor disposes it only when it is the default storage the policy created and no other
+        /// interceptor built from the policy claimed it first (see <see cref="CachePolicy.Storage"/>).
+        /// </remarks>
+        /// <exception cref="ArgumentNullException"><see cref="CachePolicy.Storage"/> is null.</exception>
+        /// <exception cref="ArgumentOutOfRangeException"><see cref="CachePolicy.HeuristicFreshnessLifetime"/> is negative.</exception>
         public CacheInterceptor(CachePolicy policy = null)
-            : this(policy ?? new CachePolicy(), ownsStorage: policy == null)
+            : this(policy ?? new CachePolicy(), ownsStorage: false)
         {
         }
 
-        // ownsStorage: the interceptor disposes the storage. Only the public constructor's default policy and tests set it.
+        // ownsStorage: the interceptor disposes the storage whoever created it (tests). Otherwise it owns only the
+        // storage the policy created itself, claimed once per policy (#472).
         internal CacheInterceptor(CachePolicy policy, bool ownsStorage)
         {
-            _policy = policy ?? throw new ArgumentNullException(nameof(policy));
-            _ownsStorage = ownsStorage;
+            if (policy == null)
+                throw new ArgumentNullException(nameof(policy));
 
-            if (_policy.Storage == null)
+            // Validated on the snapshot, so a concurrent change to the caller's policy cannot slip past the checks.
+            var snapshot = policy.Snapshot();
+            if (snapshot.Storage == null)
                 throw new ArgumentNullException(nameof(policy), "CachePolicy.Storage cannot be null.");
+            if (snapshot.HeuristicFreshnessLifetime < TimeSpan.Zero)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(policy),
+                    snapshot.HeuristicFreshnessLifetime,
+                    "CachePolicy.HeuristicFreshnessLifetime must not be negative.");
+            }
+
+            _policy = snapshot;
+            _ownsStorage = policy.TryClaimCreatedStorage(snapshot.Storage) || ownsStorage;
 
             _backgroundWorkToken = _backgroundWorkCancellation.Token;
             // Every live bucket holds at least one storage entry, so the storage entry limit bounds
@@ -483,7 +571,7 @@ namespace TurboHTTP.Cache
                 var lookup = await TryLookupAsync(request, baseKey, cancellationToken).ConfigureAwait(false);
                 if (lookup.Entry != null)
                 {
-                    var nowUtc = _utcNow();
+                    var nowUtc = GetEntryNowUtc(lookup.Entry);
                     if (forceRevalidation)
                     {
                         if (!onlyIfCached && _policy.EnableRevalidation && lookup.Entry.CanRevalidate())
@@ -580,7 +668,7 @@ namespace TurboHTTP.Cache
 
                 await next(
                     request,
-                    new CacheStoringHandler(handler, this, request, baseKey, context),
+                    new CacheStoringHandler(handler, this, request, baseKey),
                     context,
                     cancellationToken).ConfigureAwait(false);
             };
@@ -660,7 +748,7 @@ namespace TurboHTTP.Cache
 
             await next(
                 request,
-                new CacheStoringHandler(handler, this, request, baseKey, context),
+                new CacheStoringHandler(handler, this, request, baseKey),
                 context,
                 cancellationToken).ConfigureAwait(false);
         }
@@ -905,7 +993,7 @@ namespace TurboHTTP.Cache
                 }
 
                 if (selected.Entry == null || IsMoreRecent(entry, selected.Entry))
-                    selected = new CacheLookupResult(entry, storageKey, signature);
+                    selected = new CacheLookupResult(entry, storageKey);
             }
         }
 
@@ -923,22 +1011,6 @@ namespace TurboHTTP.Cache
                 return candidateDate > currentDate;
 
             return candidate.CachedAtUtc > current.CachedAtUtc;
-        }
-
-        private PreparedCacheEntry PrepareEntryForStorage(UHttpRequest request, UHttpResponse response, string baseKey)
-        {
-            return PrepareEntryForStorage(
-                request.Uri,
-                request.Headers,
-                response.StatusCode,
-                response.Headers,
-                SnapshotBodyForCache(response.Body),
-                response.Trailers,
-                responseTimeUtc: null,
-                requestTimeUtc: null,
-                response.Request?.Uri ?? request.Uri,
-                baseKey,
-                lookupRequestHeaders: null);
         }
 
         private PreparedCacheEntry PrepareEntryForStorage(
@@ -985,7 +1057,7 @@ namespace TurboHTTP.Cache
             EnsureDateHeader(responseHeadersForStorage, nowUtc);
             if (responseTimeUtc.HasValue)
                 ApplyResponseDelay(responseHeadersForStorage, requestTimeUtc, responseTimeUtc.Value);
-            var expiresAtUtc = ResolveExpiry(nowUtc, responseCacheControl, responseHeadersForStorage, isSharedCache: false);
+            var expiresAtUtc = ResolveExpiry(nowUtc, responseCacheControl, responseHeadersForStorage);
             var eTag = responseHeadersForStorage.Get("ETag");
             var lastModified = responseHeadersForStorage.Get("Last-Modified");
             // no-cache validates before every reuse (RFC 9111 section 5.2.2.4); must-revalidate only forbids stale reuse
@@ -1035,7 +1107,7 @@ namespace TurboHTTP.Cache
                 staleWhileRevalidate: responseCacheControl.StaleWhileRevalidate,
                 alwaysValidate: alwaysValidate,
                 noStaleReuse: noStaleReuse,
-                trailers: trailers);
+                trailers: trailers).WithMonotonicAnchor(_utcNow(), _monotonicTimestamp());
 
             return new PreparedCacheEntry(entry, signature);
         }
@@ -1197,7 +1269,7 @@ namespace TurboHTTP.Cache
             var nowUtc = responseTimeUtc;
             EnsureDateHeader(mergedHeaders, nowUtc);
             ApplyResponseDelay(mergedHeaders, requestTimeUtc, nowUtc);
-            var expiresAtUtc = ResolveExpiry(nowUtc, cacheControl, mergedHeaders, isSharedCache: false);
+            var expiresAtUtc = ResolveExpiry(nowUtc, cacheControl, mergedHeaders);
             var eTag = mergedHeaders.Get("ETag");
             var lastModified = mergedHeaders.Get("Last-Modified");
             var alwaysValidate = cacheControl.NoCache || pragmaNoCache;
@@ -1236,7 +1308,7 @@ namespace TurboHTTP.Cache
                 staleWhileRevalidate: cacheControl.StaleWhileRevalidate,
                 alwaysValidate: alwaysValidate,
                 noStaleReuse: noStaleReuse,
-                trailers: existing.Trailers);
+                trailers: existing.Trailers).WithMonotonicAnchor(_utcNow(), _monotonicTimestamp());
 
             return new PreparedCacheEntry(mergedEntry, signature);
         }
@@ -1250,9 +1322,9 @@ namespace TurboHTTP.Cache
             IReadOnlyList<string> responseSetCookies = null)
         {
             var headers = entry.Headers.Clone();
-            var ageSeconds = ComputeCurrentAgeSeconds(entry, _utcNow());
+            var ageSeconds = ComputeCurrentAgeSeconds(entry, GetEntryNowUtc(entry));
             headers.Set("Age", ageSeconds.ToString(CultureInfo.InvariantCulture));
-            headers.Set("X-Cache", provenance);
+            ReportProvenance(headers, context, provenance);
 
             // A revalidating 304's own Set-Cookie belongs to this response only (never merged into storage when the
             // policy refuses Set-Cookie responses).
@@ -1275,17 +1347,26 @@ namespace TurboHTTP.Cache
 
         // RFC 9111 section 5.2.1.7: only-if-cached without a usable stored response is answered with 504 (Gateway
         // Timeout), a normal response (CLAUDE.md section 3), with the handler lifecycle of a network response.
-        private static async Task ServeGatewayTimeoutAsync(IHttpHandler handler, UHttpRequest request, RequestContext context)
+        private async Task ServeGatewayTimeoutAsync(IHttpHandler handler, UHttpRequest request, RequestContext context)
         {
             var headers = new HttpHeaders();
             headers.Set("Content-Length", "0");
-            headers.Set("X-Cache", "MISS");
+            ReportProvenance(headers, context, "MISS");
             handler.OnRequestStart(request, context);
             await handler.OnResponseStartAsync(
                 (int)HttpStatusCode.GatewayTimeout,
                 headers,
                 new BufferedResponseBodySource(ReadOnlyMemory<byte>.Empty),
                 context).ConfigureAwait(false);
+        }
+
+        // #489: the provenance of a response the cache answers itself always goes to the request context; the X-Cache
+        // field only when the policy asks for it and never over one the stored response carries (an origin's or a CDN's).
+        private void ReportProvenance(HttpHeaders headers, RequestContext context, string provenance)
+        {
+            context.SetState(ProvenanceStateKey, provenance);
+            if (_policy.AddXCacheHeader && !headers.Contains("X-Cache"))
+                headers.Set("X-Cache", provenance);
         }
 
         // RFC 9111 sections 5.2.1.1 and 5.2.1.3 (#474): a fresh entry still answers only a request whose max-age admits
@@ -1374,19 +1455,11 @@ namespace TurboHTTP.Cache
                    || method == HttpMethod.DELETE;
         }
 
-        private static ReadOnlyMemory<byte> SnapshotBodyForCache(ReadOnlySequence<byte> source)
-        {
-            if (source.IsEmpty)
-                return ReadOnlyMemory<byte>.Empty;
-
-            return source.ToArray();
-        }
-
         /// <summary>
         /// Cancels background work (stores, stale-while-revalidate revalidations, invalidations) and returns without
         /// waiting for it. A storage this interceptor created is disposed once that work has finished, or after
         /// 5 seconds if it has not; use <see cref="DisposeAsync"/> to wait for that.
-        /// A storage supplied through <see cref="CachePolicy.Storage"/> is owned by the caller and is not disposed.
+        /// A storage the caller assigned to <see cref="CachePolicy.Storage"/> is owned by the caller and is not disposed.
         /// </summary>
         public void Dispose()
         {
@@ -1400,8 +1473,9 @@ namespace TurboHTTP.Cache
         /// <summary>
         /// Cancels background work (stores, stale-while-revalidate revalidations, invalidations) and completes once
         /// that work has finished, or after 5 seconds if it has not, and a storage this
-        /// interceptor created has been disposed. A storage supplied through <see cref="CachePolicy.Storage"/> is
-        /// owned by the caller: dispose it after this completes so no background store reaches a disposed storage.
+        /// interceptor owns (the default storage its policy created) has been disposed. A storage the caller assigned to
+        /// <see cref="CachePolicy.Storage"/> is owned by the caller: dispose it after this completes so no background
+        /// store reaches a disposed storage.
         /// Calling it again, or after <see cref="Dispose"/>, returns the same completion.
         /// </summary>
         /// <returns>A task that completes when the interceptor has finished disposing.</returns>
@@ -1633,7 +1707,7 @@ namespace TurboHTTP.Cache
             CacheEntry existingEntry,
             CancellationToken cancellationToken)
         {
-            return QueueMutationAndWaitAsync(
+            return QueueMutationAsync(
                 baseKey,
                 static (owner, key, token, state) =>
                 {
@@ -1657,7 +1731,7 @@ namespace TurboHTTP.Cache
             CacheEntry expectedEntry,
             CancellationToken cancellationToken)
         {
-            return QueueMutationAndWaitAsync(
+            return QueueMutationAsync(
                 baseKey,
                 static (owner, key, token, state) =>
                 {
@@ -1871,15 +1945,6 @@ namespace TurboHTTP.Cache
                     TurboDiagnostics.Log("[TurboHTTP][Cache] Invalidation removal failed", ex);
                 }
             }
-        }
-
-        private Task QueueMutationAndWaitAsync(
-            string baseKey,
-            Func<CacheInterceptor, string, CancellationToken, object, Task> mutation,
-            CancellationToken cancellationToken,
-            object state = null)
-        {
-            return QueueMutationAsync(baseKey, mutation, cancellationToken, state);
         }
 
         private Task QueueMutationAsync(
@@ -2162,6 +2227,37 @@ namespace TurboHTTP.Cache
         internal DateTime GetUtcNow()
         {
             return _utcNow();
+        }
+
+        /// <summary>Test seam: the monotonic clock, in <see cref="Stopwatch"/> ticks, that ages stored entries.</summary>
+        internal Func<long> MonotonicTimestampProvider
+        {
+            get => _monotonicTimestamp;
+            set => _monotonicTimestamp = value ?? throw new ArgumentNullException(nameof(value));
+        }
+
+        // RFC 9111 section 4.2.3 (#471): "now" for the age and freshness of entry. resident_time = now - response_time,
+        // and for an entry this process built the elapsed time is also measured on the monotonic clock from its anchor;
+        // the later of the two "now"s is used. Moving the wall clock back therefore neither extends freshness nor lowers
+        // Age, and a monotonic clock that stops while the device is suspended (it does on some platforms) does not either,
+        // because wall time still ages the entry. An entry without an anchor (rebuilt by a custom or persistent storage)
+        // ages by the wall clock alone. Date/Expires arithmetic stays on the wall clock (ResolveExpiry).
+        private DateTime GetEntryNowUtc(CacheEntry entry)
+        {
+            var wallNowUtc = _utcNow();
+            if (!entry.HasMonotonicAnchor)
+                return wallNowUtc;
+
+            var elapsedTimestamp = _monotonicTimestamp() - entry.MonotonicAnchorTimestamp;
+            var elapsed = TimeSpan.Zero;
+            if (elapsedTimestamp > 0)
+            {
+                var elapsedTicks = elapsedTimestamp * ((double)TimeSpan.TicksPerSecond / Stopwatch.Frequency);
+                elapsed = elapsedTicks >= TimeSpan.MaxValue.Ticks ? TimeSpan.MaxValue : TimeSpan.FromTicks((long)elapsedTicks);
+            }
+
+            var monotonicNowUtc = CacheDeltaSeconds.AddClamped(entry.MonotonicAnchorUtc, elapsed);
+            return monotonicNowUtc > wallNowUtc ? monotonicNowUtc : wallNowUtc;
         }
 
         internal IStreamingCacheAccumulator CreateStreamingAccumulator()

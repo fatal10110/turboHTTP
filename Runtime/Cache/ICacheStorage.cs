@@ -12,8 +12,8 @@ namespace TurboHTTP.Cache
     /// <para><b>Ownership:</b> a <see cref="CacheEntry"/> passed to <see cref="SetAsync"/> or returned from
     /// <see cref="GetAsync"/> must not be shared mutably with the other side. Clone with
     /// <see cref="CacheEntry.Clone"/> on the way in and out (<see cref="MemoryCacheStorage"/> does both), or
-    /// store immutable data. A storage the caller passes in is owned by the caller; the interceptor disposes
-    /// only a storage it created.</para>
+    /// store immutable data. A storage the caller assigns to <see cref="CachePolicy.Storage"/> is owned by the
+    /// caller; an interceptor disposes only the default storage its policy created.</para>
     /// <para><b>Expiry:</b> the storage does not evict by freshness. A stale entry that has a validator is kept for
     /// conditional revalidation (RFC 9111 section 4.3); the interceptor decides freshness and removes entries it can
     /// no longer use. Storages evict only to honour their own bounds.</para>
@@ -51,13 +51,5 @@ namespace TurboHTTP.Cache
         /// Gets total estimated cache size in bytes.
         /// </summary>
         Task<long> GetSizeAsync(CancellationToken cancellationToken = default);
-    }
-
-    /// <summary>
-    /// Forward-compatibility note: stream-oriented caches can be introduced later via
-    /// an adapter interface without breaking this v1 byte[] snapshot contract.
-    /// </summary>
-    internal static class CacheStorageCompatibilityNotes
-    {
     }
 }

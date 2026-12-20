@@ -154,7 +154,7 @@ namespace TurboHTTP.Cache
             }
 
             // Built after the response arrived: request_time is the conditional request's send time.
-            var storingHandler = new CacheStoringHandler(handler, this, request, baseKey, context, requestTimeUtc);
+            var storingHandler = new CacheStoringHandler(handler, this, request, baseKey, requestTimeUtc);
             storingHandler.OnRequestStart(request, context);
             // The caller's lifecycle starts with the original request; the storage guards use the conditional
             // request as it was sent (#495) and nothing is stored when it went to another target (#494).
