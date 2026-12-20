@@ -2,7 +2,6 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Runtime.CompilerServices;
@@ -640,105 +639,57 @@ namespace TurboHTTP.Transport.Http1
         private static TransferCodingKind ClassifyTransferEncoding(IReadOnlyList<string> values)
         {
             int chunkedCount = 0;
-            for (int i = 0; i < values.Count; i++)
+            var codings = new HttpFieldListTokenizer(values);
+            while (codings.MoveNext())
             {
-                var span = values[i].AsSpan();
-                while (true)
-                {
-                    int comma = span.IndexOf(',');
-                    var token = HttpFieldSyntax.TrimOws(comma >= 0 ? span.Slice(0, comma) : span);
-                    if (!token.IsEmpty &&
-                        !token.Equals("identity".AsSpan(), StringComparison.OrdinalIgnoreCase))
-                    {
-                        if (!token.Equals("chunked".AsSpan(), StringComparison.OrdinalIgnoreCase))
-                            return TransferCodingKind.Unsupported;
+                var token = codings.Current;
+                if (token.Equals("identity".AsSpan(), StringComparison.OrdinalIgnoreCase))
+                    continue;
 
-                        // Chunked applied more than once is invalid (RFC 9112 Section 6.1).
-                        if (++chunkedCount > 1)
-                            return TransferCodingKind.Unsupported;
-                    }
+                if (!token.Equals("chunked".AsSpan(), StringComparison.OrdinalIgnoreCase))
+                    return TransferCodingKind.Unsupported;
 
-                    if (comma < 0)
-                        break;
-
-                    span = span.Slice(comma + 1);
-                }
+                // Chunked applied more than once is invalid (RFC 9112 Section 6.1).
+                if (++chunkedCount > 1)
+                    return TransferCodingKind.Unsupported;
             }
 
             return chunkedCount == 1 ? TransferCodingKind.Chunked : TransferCodingKind.IdentityOnly;
         }
 
+        // The one Content-Length rule of this parser, the CONNECT reply reader and the WebSocket
+        // handshake error body (#1376): every member of every line, identical values are one length
+        // (RFC 9110 Section 8.6), anything else is unrecoverable framing (RFC 9112 Section 6.3 rule 5).
         private static bool TryGetValidatedContentLength(HttpHeaders headers, out long contentLength)
         {
-            contentLength = 0;
-            var contentLengthStr = headers.Get("Content-Length");
-            if (contentLengthStr == null)
-                return false;
-
-            var clValues = headers.GetValues("Content-Length");
-            if (clValues.Count > 1)
+            switch (HttpFieldList.ParseContentLength(headers.GetValues("Content-Length"), out contentLength))
             {
-                for (int i = 1; i < clValues.Count; i++)
-                {
-                    // Values are already SP/HTAB-trimmed by ParseResponseHeaderLine.
-                    if (!string.Equals(clValues[i], clValues[0], StringComparison.Ordinal))
-                        throw Http11ResponseException.Malformed("Conflicting Content-Length values");
-                }
+                case ContentLengthParseResult.Absent:
+                    contentLength = 0;
+                    return false;
+                case ContentLengthParseResult.Valid:
+                    // No size cap here: the head also frames streamed bodies, which never accumulate. The
+                    // buffered paths below cap what they collect.
+                    return true;
+                case ContentLengthParseResult.Conflicting:
+                    throw Http11ResponseException.Malformed("Conflicting Content-Length values");
+                default:
+                    throw Http11ResponseException.Malformed("Invalid Content-Length value");
             }
-
-            if (!long.TryParse(contentLengthStr, NumberStyles.None,
-                CultureInfo.InvariantCulture, out contentLength))
-            {
-                throw Http11ResponseException.Malformed("Invalid Content-Length value");
-            }
-
-            if (contentLength < 0)
-                throw Http11ResponseException.Malformed("Negative Content-Length");
-
-            // No size cap here: the head also frames streamed bodies, which never accumulate. The
-            // buffered paths below cap what they collect.
-
-            return true;
         }
 
         private static bool IsKeepAlive(string httpVersion, HttpHeaders headers)
         {
             bool sawKeepAliveToken = false;
-            var connectionValues = headers.GetValues("Connection");
-            for (int i = 0; i < connectionValues.Count; i++)
+            var options = new HttpFieldListTokenizer(headers.GetValues("Connection"));
+            while (options.MoveNext())
             {
-                var value = connectionValues[i];
-                if (string.IsNullOrWhiteSpace(value))
-                    continue;
+                var token = options.Current;
+                if (token.Equals("close".AsSpan(), StringComparison.OrdinalIgnoreCase))
+                    return false;
 
-                var span = value.AsSpan();
-                while (span.Length > 0)
-                {
-                    int comma = span.IndexOf(',');
-                    var token = comma >= 0
-                        ? HttpFieldSyntax.TrimOws(span.Slice(0, comma))
-                        : HttpFieldSyntax.TrimOws(span);
-
-                    if (!token.IsEmpty)
-                    {
-                        if (MemoryExtensions.Equals(
-                            token,
-                            "close".AsSpan(),
-                            StringComparison.OrdinalIgnoreCase))
-                            return false;
-
-                        if (MemoryExtensions.Equals(
-                            token,
-                            "keep-alive".AsSpan(),
-                            StringComparison.OrdinalIgnoreCase))
-                            sawKeepAliveToken = true;
-                    }
-
-                    if (comma < 0)
-                        break;
-
-                    span = span.Slice(comma + 1);
-                }
+                if (token.Equals("keep-alive".AsSpan(), StringComparison.OrdinalIgnoreCase))
+                    sawKeepAliveToken = true;
             }
 
             if (sawKeepAliveToken)

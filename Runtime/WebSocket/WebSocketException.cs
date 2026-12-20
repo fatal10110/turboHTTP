@@ -54,7 +54,7 @@ namespace TurboHTTP.WebSocket
             string message,
             Exception innerException,
             int? handshakeStatusCode)
-            : this(error, message, innerException, null, null, handshakeStatusCode)
+            : this(error, message, innerException, null, null, handshakeStatusCode, null, null)
         {
         }
 
@@ -65,17 +65,58 @@ namespace TurboHTTP.WebSocket
             WebSocketCloseCode? closeCode,
             string closeReason,
             int? handshakeStatusCode)
+            : this(error, message, innerException, closeCode, closeReason, handshakeStatusCode, null, null)
+        {
+        }
+
+        private WebSocketException(
+            WebSocketError error,
+            string message,
+            Exception innerException,
+            WebSocketCloseCode? closeCode,
+            string closeReason,
+            int? handshakeStatusCode,
+            int? proxyStatusCode,
+            HttpHeaders proxyResponseHeaders)
             : base(new UHttpError(
-                MapErrorType(error, handshakeStatusCode),
+                MapErrorType(error, handshakeStatusCode, proxyStatusCode),
                 message,
                 innerException,
-                handshakeStatusCode.HasValue ? (HttpStatusCode)handshakeStatusCode.Value : (HttpStatusCode?)null))
+                ToStatusCode(handshakeStatusCode ?? proxyStatusCode),
+                proxyResponseHeaders))
         {
             Error = error;
             CloseCode = closeCode;
             CloseReason = closeReason;
             HandshakeStatusCode = handshakeStatusCode;
+            ProxyStatusCode = proxyStatusCode;
         }
+
+        /// <summary>
+        /// A proxy that answered CONNECT with a final non-2xx reply (RFC 9110 section 9.3.6): the status
+        /// is the <see cref="UHttpError.StatusCode"/> and <paramref name="redactedHeaders"/> (a copy with
+        /// credential-bearing values already redacted) the <see cref="UHttpError.ResponseHeaders"/>, as
+        /// the HTTP transport reports a failed tunnel (#622, #670). For
+        /// <see cref="WebSocketError.ProxyTunnelFailed"/> the status makes the error type
+        /// <see cref="UHttpErrorType.HttpError"/>: only a 5xx is retryable.
+        /// </summary>
+        internal static WebSocketException ForProxyReply(
+            WebSocketError error,
+            string message,
+            int proxyStatusCode,
+            HttpHeaders redactedHeaders)
+        {
+            return new WebSocketException(error, message, null, null, null, null, proxyStatusCode, redactedHeaders);
+        }
+
+        private static HttpStatusCode? ToStatusCode(int? status) =>
+            status.HasValue ? (HttpStatusCode)status.Value : (HttpStatusCode?)null;
+
+        /// <summary>
+        /// The status of the proxy's final non-2xx CONNECT reply when the proxy tunnel failed on one
+        /// (also <see cref="UHttpError.StatusCode"/>), or null.
+        /// </summary>
+        internal int? ProxyStatusCode { get; }
 
         /// <summary> Gets the specific WebSocket error categorization. </summary>
         public WebSocketError Error { get; }
@@ -107,8 +148,9 @@ namespace TurboHTTP.WebSocket
         /// same rule as <see cref="UHttpError.IsRetryable"/>: dropped connections, network and proxy
         /// failures, DNS failures and timeouts are retryable; certificate failures, invalid requests and
         /// protocol violations are not. A rejected opening handshake is retryable only for 5xx, matching
-        /// <see cref="UHttpError.IsRetryable"/> for <see cref="UHttpErrorType.HttpError"/>. A 408 or 429
-        /// rejection is not retryable here but is not permanent either (see
+        /// <see cref="UHttpError.IsRetryable"/> for <see cref="UHttpErrorType.HttpError"/>, and so is a proxy
+        /// tunnel that failed on the proxy's non-2xx CONNECT reply (<see cref="UHttpError.StatusCode"/>
+        /// set). A 408 or 429 rejection is not retryable here but is not permanent either (see
         /// <see cref="IsPermanentConnectFailure"/>), so the resilient client still reconnects after one.
         /// </summary>
         public bool IsRetryable()
@@ -120,10 +162,15 @@ namespace TurboHTTP.WebSocket
                 case WebSocketError.SendFailed:
                 case WebSocketError.ReceiveFailed:
                 case WebSocketError.ProxyConnectionFailed:
-                case WebSocketError.ProxyTunnelFailed:
                 case WebSocketError.Timeout:
                 case WebSocketError.DnsResolutionFailed:
                     return true;
+
+                case WebSocketError.ProxyTunnelFailed:
+                    // The proxy's CONNECT status, when it sent one, decides as for the HTTP transport
+                    // (UHttpError.IsRetryable for HttpError): only a 5xx may pass (#622).
+                    return !ProxyStatusCode.HasValue ||
+                        (ProxyStatusCode.Value >= 500 && ProxyStatusCode.Value < 600);
 
                 case WebSocketError.HandshakeFailed:
                     return HandshakeStatusCode.HasValue &&
@@ -159,7 +206,7 @@ namespace TurboHTTP.WebSocket
         /// cleartext policy refusal, a 407 from the proxy, a 3xx answer to the opening handshake (redirects
         /// are not followed, RFC 6455 section 4.1, so the same URI gets the same answer, #1107), a 4xx
         /// rejection other than 408 and 429 (RFC 9110 section 15.5.9, RFC 6585 section 4: the server may
-        /// accept a later attempt), and a TLS handshake that failed for a reason other than the certificate
+        /// accept a later attempt), the same 4xx answer from the proxy to CONNECT, and a TLS handshake that failed for a reason other than the certificate
         /// (<see cref="WebSocketError.HandshakeFailed"/> with no status, caused by an
         /// <see cref="AuthenticationException"/>: no shared protocol version or cipher suite, an
         /// unrecognized server name, no usable platform TLS; RFC 8446 section 6.2, #1349). Everything
@@ -188,6 +235,13 @@ namespace TurboHTTP.WebSocket
 
                     return status >= 400 && status < 500 && !IsTransientHandshakeStatus(status);
 
+                case WebSocketError.ProxyTunnelFailed:
+                    // The proxy's 4xx answer to CONNECT (other than 408 and 429) repeats on every
+                    // attempt, as a 4xx handshake rejection does (#622).
+                    return ProxyStatusCode.HasValue &&
+                        ProxyStatusCode.Value >= 400 && ProxyStatusCode.Value < 500 &&
+                        !IsTransientHandshakeStatus(ProxyStatusCode.Value);
+
                 default:
                     return false;
             }
@@ -196,10 +250,14 @@ namespace TurboHTTP.WebSocket
         private static bool IsTransientHandshakeStatus(int status) =>
             status == 408 || status == 429 || (status >= 500 && status < 600);
 
-        private static UHttpErrorType MapErrorType(WebSocketError error, int? handshakeStatusCode)
+        private static UHttpErrorType MapErrorType(WebSocketError error, int? handshakeStatusCode, int? proxyStatusCode)
         {
             switch (error)
             {
+                case WebSocketError.ProxyTunnelFailed when proxyStatusCode.HasValue:
+                    // The HTTP transport's mapping of a failed CONNECT reply (ProxyConnector, #670).
+                    return UHttpErrorType.HttpError;
+
                 case WebSocketError.HandshakeFailed:
                     return handshakeStatusCode >= 400 && handshakeStatusCode < 600
                         ? UHttpErrorType.HttpError
