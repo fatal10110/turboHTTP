@@ -132,8 +132,37 @@ namespace TurboHTTP.Tests.Core
                     () => client.RegisterPluginAsync(plugin));
 
                 StringAssert.Contains("CacheInterceptor", error.Message);
+                StringAssert.Contains("InterceptorPlacement.Outermost", error.Message, "the rejection says how to move it (#562)");
                 Assert.AreEqual(0, client.GetRegisteredPlugins().Count);
                 Assert.AreEqual(1, plugin.ShutdownCount, "an initialized but rejected plugin must be shut down");
+            });
+        }
+
+        [Test]
+        public void PluginContributingAuthOutermost_OutsideBaseCache_IsAccepted_AndCacheSeesAuthorization()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var transport = CacheableTransport();
+                using var client = CreateClient(
+                    transport,
+                    new CacheInterceptor(new CachePolicy { AllowCacheForAuthorizedRequests = false }));
+                // #562: the same contribution as above, placed outside the configured cache.
+                var plugin = new ContributingPlugin(
+                    "auth-plugin",
+                    new AuthInterceptor(new StaticTokenProvider("secret-token")),
+                    PluginCapabilities.MutateRequests | PluginCapabilities.MutateResponses,
+                    InterceptorPlacement.Outermost);
+
+                await client.RegisterPluginAsync(plugin);
+                using (var first = await client.Get("https://example.test/me").SendBufferedAsync())
+                    Assert.AreEqual(HttpStatusCode.OK, first.StatusCode);
+                using (var second = await client.Get("https://example.test/me").SendBufferedAsync())
+                    Assert.AreEqual(HttpStatusCode.OK, second.StatusCode);
+
+                Assert.AreEqual(1, client.GetRegisteredPlugins().Count);
+                // The cache saw the plugin's Authorization header and never served the per-user response.
+                Assert.AreEqual(2, transport.RequestCount);
             });
         }
 
@@ -179,13 +208,19 @@ namespace TurboHTTP.Tests.Core
         private sealed class ContributingPlugin : IHttpPlugin
         {
             private readonly IHttpInterceptor _interceptor;
+            private readonly InterceptorPlacement _placement;
             private int _shutdownCount;
 
-            public ContributingPlugin(string name, IHttpInterceptor interceptor, PluginCapabilities capabilities)
+            public ContributingPlugin(
+                string name,
+                IHttpInterceptor interceptor,
+                PluginCapabilities capabilities,
+                InterceptorPlacement placement = InterceptorPlacement.Innermost)
             {
                 Name = name;
                 _interceptor = interceptor;
                 Capabilities = capabilities;
+                _placement = placement;
             }
 
             public string Name { get; }
@@ -195,7 +230,7 @@ namespace TurboHTTP.Tests.Core
 
             public ValueTask InitializeAsync(PluginContext context, CancellationToken cancellationToken)
             {
-                context.RegisterInterceptor(_interceptor);
+                context.RegisterInterceptor(_interceptor, _placement);
                 return default;
             }
 
