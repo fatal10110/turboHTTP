@@ -278,7 +278,7 @@ namespace TurboHTTP.Auth
             var authorization = context.GetState<string>(_returnHopStateKey);
             var bound = context.GetState<Uri>(_originStateKey);
             if (authorization == null || bound == null ||
-                !IsSameOrigin(bound, uri) ||
+                !HttpOrigin.IsSameOrigin(bound, uri) ||
                 !IsAllowedOrigin(uri) ||
                 !IsProtectedTarget(uri) ||
                 IsSkipRequested(hopRequest) ||
@@ -368,7 +368,7 @@ namespace TurboHTTP.Auth
 
             for (int i = 0; i < allowed.Length; i++)
             {
-                if (IsSameOrigin(allowed[i], uri))
+                if (HttpOrigin.IsSameOrigin(allowed[i], uri))
                     return true;
             }
 
@@ -401,13 +401,6 @@ namespace TurboHTTP.Auth
             return snapshot;
         }
 
-        private static bool IsSameOrigin(Uri a, Uri b)
-        {
-            return string.Equals(a.Scheme, b.Scheme, StringComparison.OrdinalIgnoreCase) &&
-                   string.Equals(a.Host, b.Host, StringComparison.OrdinalIgnoreCase) &&
-                   a.Port == b.Port;
-        }
-
         /// <summary>
         /// Records the origin of the first request seen for <paramref name="context"/> and reports
         /// whether <paramref name="request"/> targets that origin (scheme, host, port). Hops of one
@@ -426,7 +419,7 @@ namespace TurboHTTP.Auth
                 return true;
             }
 
-            return IsSameOrigin(bound, uri);
+            return HttpOrigin.IsSameOrigin(bound, uri);
         }
 
         private string BuildAuthorizationValue(string token)
@@ -511,7 +504,7 @@ namespace TurboHTTP.Auth
                     !responseUri.IsAbsoluteUri || !_tokenOrigin.IsAbsoluteUri)
                     return true;
 
-                return IsSameOrigin(_tokenOrigin, responseUri);
+                return HttpOrigin.IsSameOrigin(_tokenOrigin, responseUri);
             }
         }
     }
