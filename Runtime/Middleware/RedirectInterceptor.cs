@@ -345,11 +345,11 @@ namespace TurboHTTP.Middleware
                    crossSite;
         }
 
+        // The shared Core comparison (#800). A null or relative URI has no origin, so it counts as
+        // cross-origin and the hop drops the origin-bound headers.
         internal static bool IsCrossOrigin(Uri from, Uri to)
         {
-            return !string.Equals(from.Scheme, to.Scheme, StringComparison.OrdinalIgnoreCase)
-                   || !string.Equals(from.Host, to.Host, StringComparison.OrdinalIgnoreCase)
-                   || from.Port != to.Port;
+            return !HttpOrigin.IsSameOrigin(from, to);
         }
 
         internal static bool IsHttpsToHttpDowngrade(Uri from, Uri to)

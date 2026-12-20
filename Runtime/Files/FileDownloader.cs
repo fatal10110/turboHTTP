@@ -686,17 +686,19 @@ namespace TurboHTTP.Files
                 return null;
             }
 
-            return lastModified;
+            // The validator is sent back as If-Range, and a sender MUST generate an HTTP-date as
+            // IMF-fixdate (RFC 9110 Section 5.6.7): an IMF-fixdate (the only format with a comma
+            // after the three-letter day name) is echoed as received, an obsolete format is rewritten.
+            return lastModified[3] == ','
+                ? lastModified
+                : lastModifiedAt.UtcDateTime.ToString("r", CultureInfo.InvariantCulture);
         }
 
+        // RFC 9110 Section 5.6.7 HTTP-date: IMF-fixdate and the two obsolete formats (the shared Core
+        // parser, #460).
         private static bool TryParseHttpDate(string value, out DateTimeOffset result)
         {
-            return DateTimeOffset.TryParseExact(
-                value,
-                "r",
-                CultureInfo.InvariantCulture,
-                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
-                out result);
+            return HttpDate.TryParse(value, out result);
         }
 
         private static bool IsSafeValidator(string value)

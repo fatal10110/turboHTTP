@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Net;
 using System.Text;
 using TurboHTTP.Core;
+using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Cache
 {
@@ -237,23 +238,11 @@ namespace TurboHTTP.Cache
             headers.Set("Date", receivedAtUtc.ToString("r", CultureInfo.InvariantCulture));
         }
 
+        // RFC 9110 Section 5.6.7 HTTP-date only (the shared Core parser, #460): anything else, such as
+        // "2030-01-01", is invalid, so an Expires carrying it is already expired (RFC 9111 Section 5.3).
         internal static bool TryParseHttpDate(string value, out DateTime utc)
         {
-            utc = default;
-            if (string.IsNullOrWhiteSpace(value))
-                return false;
-
-            if (!DateTime.TryParse(
-                value.Trim(),
-                CultureInfo.InvariantCulture,
-                DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal,
-                out var parsed))
-            {
-                return false;
-            }
-
-            utc = DateTime.SpecifyKind(parsed, DateTimeKind.Utc);
-            return true;
+            return HttpDate.TryParseUtc(value, out utc);
         }
 
         // Peer-controlled lifetimes (Expires far from Date, huge max-age) must not overflow DateTime.
@@ -312,7 +301,7 @@ namespace TurboHTTP.Cache
                 if (!Uri.TryCreate(requestUri, value.Trim(), out var resolved))
                     continue;
 
-                if (!IsSameAuthority(requestUri, resolved))
+                if (!HttpOrigin.IsSameOrigin(requestUri, resolved))
                     continue;
 
                 AddInvalidationTarget(results, seen, resolved);
@@ -329,16 +318,6 @@ namespace TurboHTTP.Cache
                 return;
 
             results.Add(uri);
-        }
-
-        private static bool IsSameAuthority(Uri left, Uri right)
-        {
-            if (left == null || right == null || !left.IsAbsoluteUri || !right.IsAbsoluteUri)
-                return false;
-
-            return string.Equals(left.Scheme, right.Scheme, StringComparison.OrdinalIgnoreCase)
-                   && string.Equals(left.Host, right.Host, StringComparison.OrdinalIgnoreCase)
-                   && left.Port == right.Port;
         }
 
         private static void StripHopByHopHeaders(HttpHeaders headers)
