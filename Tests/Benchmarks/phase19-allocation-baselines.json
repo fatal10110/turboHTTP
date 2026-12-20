@@ -22,22 +22,6 @@
       "observedMinBytesPerOperation": 25240,
       "observedMaxBytesPerOperation": 25240,
       "notes": "Request path with 8 synchronous fast-path middleware, each cloning the request. Rounds 25240-25267 B/op in every run."
-    },
-    {
-      "name": "http2_poolable_source_single_completion",
-      "maxBytesPerOperation": 16,
-      "minSamples": 1024,
-      "observedMinBytesPerOperation": 0,
-      "observedMaxBytesPerOperation": 0,
-      "notes": "Poolable IValueTaskSource single completion hot-path proxy. Rounds 0 B/op in every run."
-    },
-    {
-      "name": "http2_poolable_source_multiplexed_burst_100",
-      "maxBytesPerOperation": 16,
-      "minSamples": 160,
-      "observedMinBytesPerOperation": 0,
-      "observedMaxBytesPerOperation": 0,
-      "notes": "Poolable IValueTaskSource burst completion proxy for multiplexed streams (one operation is a burst of 100). Rounds 0 B/op in every run."
     }
   ]
 }

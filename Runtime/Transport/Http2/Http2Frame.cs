@@ -3,7 +3,7 @@ using System;
 namespace TurboHTTP.Transport.Http2
 {
     /// <summary>
-    /// HTTP/2 frame types. RFC 7540 Section 6.
+    /// HTTP/2 frame types. RFC 9113 Section 6.
     /// </summary>
     internal enum Http2FrameType : byte
     {
@@ -20,7 +20,7 @@ namespace TurboHTTP.Transport.Http2
     }
 
     /// <summary>
-    /// HTTP/2 frame flags. RFC 7540 Section 6.
+    /// HTTP/2 frame flags. RFC 9113 Section 6.
     /// EndStream and Ack share the same bit value (0x1) — they apply to different frame types.
     /// </summary>
     [Flags]
@@ -35,7 +35,7 @@ namespace TurboHTTP.Transport.Http2
     }
 
     /// <summary>
-    /// HTTP/2 error codes. RFC 7540 Section 7.
+    /// HTTP/2 error codes. RFC 9113 Section 7.
     /// </summary>
     internal enum Http2ErrorCode : uint
     {
@@ -56,7 +56,7 @@ namespace TurboHTTP.Transport.Http2
     }
 
     /// <summary>
-    /// HTTP/2 settings identifiers. RFC 7540 Section 6.5.2.
+    /// HTTP/2 settings identifiers. RFC 9113 Section 6.5.2.
     /// </summary>
     internal enum Http2SettingId : ushort
     {
@@ -69,7 +69,7 @@ namespace TurboHTTP.Transport.Http2
     }
 
     /// <summary>
-    /// Represents a single HTTP/2 frame (9-byte header + payload). RFC 7540 Section 4.1.
+    /// Represents a single HTTP/2 frame (9-byte header + payload). RFC 9113 Section 4.1.
     /// </summary>
     internal class Http2Frame
     {
@@ -92,7 +92,7 @@ namespace TurboHTTP.Transport.Http2
     }
 
     /// <summary>
-    /// HTTP/2 protocol constants. RFC 7540 Sections 4, 6.5.2.
+    /// HTTP/2 protocol constants. RFC 9113 Sections 4.1, 6.5.2, 6.9.1.
     /// </summary>
     internal static class Http2Constants
     {
@@ -107,7 +107,7 @@ namespace TurboHTTP.Transport.Http2
 
         /// <summary>
         /// The HTTP/2 connection preface: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
-        /// Must be sent by the client before any frames. RFC 7540 Section 3.5.
+        /// Must be sent by the client before any frames. RFC 9113 Section 3.4.
         /// </summary>
         public static readonly byte[] ConnectionPreface = System.Text.Encoding.ASCII.GetBytes(
             "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");

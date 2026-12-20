@@ -24,7 +24,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         public void RoundTrip_EmptyString()
         {
             var data = Encoding.ASCII.GetBytes("");
-            var encoded = HpackHuffman.Encode(data);
+            var encoded = Http2TestConveniences.HuffmanEncode(data);
             Assert.AreEqual(0, encoded.Length);
             var decoded = HpackHuffman.Decode(encoded, 0, encoded.Length);
             Assert.AreEqual(0, decoded.Length);
@@ -35,7 +35,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         {
             var data = Enumerable.Range(32, 95).Select(i => (byte)i).ToArray();
 
-            var encoded = HpackHuffman.Encode(data);
+            var encoded = Http2TestConveniences.HuffmanEncode(data);
             var decoded = HpackHuffman.Decode(encoded, 0, encoded.Length);
             Assert.AreEqual(data, decoded);
         }
@@ -45,7 +45,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         {
             // RFC 7541 C.4.1: "www.example.com" → f1e3c2e5f23a6ba0ab90f4ff
             var data = Encoding.ASCII.GetBytes("www.example.com");
-            var encoded = HpackHuffman.Encode(data);
+            var encoded = Http2TestConveniences.HuffmanEncode(data);
             var expected = HexToBytes("f1e3c2e5f23a6ba0ab90f4ff");
             Assert.AreEqual(expected, encoded);
         }
@@ -55,7 +55,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         {
             // RFC 7541 C.4.2: "no-cache" → a8eb10649cbf
             var data = Encoding.ASCII.GetBytes("no-cache");
-            var encoded = HpackHuffman.Encode(data);
+            var encoded = Http2TestConveniences.HuffmanEncode(data);
             var expected = HexToBytes("a8eb10649cbf");
             Assert.AreEqual(expected, encoded);
         }
@@ -65,7 +65,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         {
             // RFC 7541 C.4.3: "custom-key" → 25a849e95ba97d7f
             var data = Encoding.ASCII.GetBytes("custom-key");
-            var encoded = HpackHuffman.Encode(data);
+            var encoded = Http2TestConveniences.HuffmanEncode(data);
             var expected = HexToBytes("25a849e95ba97d7f");
             Assert.AreEqual(expected, encoded);
         }
@@ -75,7 +75,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         {
             // RFC 7541 C.4.3: "custom-value" → 25a849e95bb8e8b4bf
             var data = Encoding.ASCII.GetBytes("custom-value");
-            var encoded = HpackHuffman.Encode(data);
+            var encoded = Http2TestConveniences.HuffmanEncode(data);
             var expected = HexToBytes("25a849e95bb8e8b4bf");
             Assert.AreEqual(expected, encoded);
         }
@@ -86,7 +86,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             // Encode a string whose total bits isn't a multiple of 8.
             // The last byte should be padded with 1-bits.
             var data = Encoding.ASCII.GetBytes("a"); // 'a' = 5 bits (code 0x3)
-            var encoded = HpackHuffman.Encode(data);
+            var encoded = Http2TestConveniences.HuffmanEncode(data);
             // 5 bits + 3 padding bits → 1 byte
             // Binary: 00011_111 = 0x1F
             Assert.AreEqual(1, encoded.Length);
@@ -98,7 +98,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         {
             var data = Encoding.ASCII.GetBytes("www.example.com");
             int predicted = HpackHuffman.GetEncodedLength(data, 0, data.Length);
-            var encoded = HpackHuffman.Encode(data, 0, data.Length);
+            var encoded = Http2TestConveniences.HuffmanEncode(data, 0, data.Length);
             Assert.AreEqual(predicted, encoded.Length);
         }
 
@@ -116,7 +116,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         private static void AssertRoundTrip(string s)
         {
             var data = Encoding.ASCII.GetBytes(s);
-            var encoded = HpackHuffman.Encode(data);
+            var encoded = Http2TestConveniences.HuffmanEncode(data);
             var decoded = HpackHuffman.Decode(encoded, 0, encoded.Length);
             Assert.AreEqual(data, decoded, $"Round-trip failed for '{s}'");
         }

@@ -106,25 +106,6 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// Get an existing alive h2 connection for this origin through a CONNECT proxy tunnel, or null
-        /// (as the direct overload). Fast path — no async.
-        /// </summary>
-        public Http2Connection GetIfExists(
-            string originHost,
-            int originPort,
-            string proxyHost,
-            int proxyPort)
-        {
-            if (Volatile.Read(ref _disposed) != 0)
-                return null;
-
-            var connection = SelectConnection(
-                BuildTunnelKey(originHost, originPort, proxyHost, proxyPort),
-                out bool openAnother);
-            return openAnother ? null : connection;
-        }
-
-        /// <summary>
         /// As <see cref="GetIfExists(string, int, out ExtraDialClaim)"/>, for an origin reached through a
         /// CONNECT proxy tunnel.
         /// </summary>
@@ -626,44 +607,6 @@ namespace TurboHTTP.Transport.Http2
                 RemoveExactAndRetire(key, connection);
             else if (!connection.IsAlive)
                 connection.Dispose();
-        }
-
-        /// <summary>
-        /// Remove and dispose whatever connections are registered for this host:port (key-based; tests and
-        /// diagnostics only, dispatch failures use <see cref="EvictIfUnusable"/>).
-        /// </summary>
-        public void Remove(string host, int port)
-        {
-            if (Volatile.Read(ref _disposed) != 0)
-                return;
-
-            string key = $"{host}:{port}";
-            if (_connections.TryRemove(key, out var connections))
-            {
-                foreach (var conn in connections)
-                    conn.Dispose();
-            }
-        }
-
-        /// <summary>
-        /// Remove and dispose whatever tunneled connections are registered for this key (key-based; tests
-        /// and diagnostics only, dispatch failures use <see cref="EvictIfUnusable"/>).
-        /// </summary>
-        public void Remove(
-            string originHost,
-            int originPort,
-            string proxyHost,
-            int proxyPort)
-        {
-            if (Volatile.Read(ref _disposed) != 0)
-                return;
-
-            string key = BuildTunnelKey(originHost, originPort, proxyHost, proxyPort);
-            if (_connections.TryRemove(key, out var connections))
-            {
-                foreach (var conn in connections)
-                    conn.Dispose();
-            }
         }
 
         public void Dispose()

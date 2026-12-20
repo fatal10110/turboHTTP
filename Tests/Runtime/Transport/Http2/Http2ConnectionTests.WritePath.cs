@@ -460,9 +460,6 @@ namespace TurboHTTP.Tests.Transport.Http2
                         serverCodec, BuildSettingsPayload(Http2SettingId.HeaderTableSize, 4096), cts.Token);
                 }
 
-                // The decoder now requires a size update at the start of the next block.
-                decoder.SetMaxDynamicTableSize(4096);
-
                 var block = await ExchangeProbeRequestAsync(conn, serverCodec, decoder, "/two", cts.Token);
                 // RFC 7541 Section 4.2 / 6.3: size update 0 (001 00000), then 4096 (001 11111, 4065).
                 CollectionAssert.AreEqual(new byte[] { 0x20, 0x3F, 0xE1, 0x1F }, block.Take(4).ToArray());
@@ -481,7 +478,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         {
             var duplex = new TestDuplexStream();
             var gate = new GatedWriteStream(duplex.ClientStream);
-            var conn = new Http2Connection(gate, "test.example.com", 443, options ?? new Http2Options());
+            var conn = new Http2Connection(gate, "test.example.com", 443, options ?? new Http2Options(), new StreamingOptions());
 
             var serverCodec = new Http2FrameCodec(duplex.ServerStream);
             var serverTask = Task.Run(async () =>

@@ -8,19 +8,10 @@ using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Transport.Http2
 {
-    internal enum Http2StreamState
-    {
-        Idle,
-        Open,
-        HalfClosedLocal,
-        HalfClosedRemote,
-        Closed
-    }
-
     /// <summary>
     /// Represents a single HTTP/2 request/response exchange on a multiplexed connection.
     /// </summary>
-    internal sealed class Http2Stream : IDisposable, IValueTaskSource
+    internal sealed class Http2Stream : IValueTaskSource
     {
         private struct VoidResult
         {
@@ -61,7 +52,6 @@ namespace TurboHTTP.Transport.Http2
         /// OnResponseError for one attempt (#728).
         /// </summary>
         private int _outcome;
-        private int _handlerFaulted;
         private int _completionSignaled;
         private int _lifetimeRefCount;
         // Incremented by every Initialize: a completion signal raised for one rental is dropped when the
@@ -71,7 +61,6 @@ namespace TurboHTTP.Transport.Http2
         private int _responseErrorQueued;
         private Exception _pendingResponseError;
         private long _responseBodyLength;
-        private long? _responseContentLength;
         private long _expectedResponseBodyLength = -1;
         private int _closeFlags;
         private int _requestBodyAborted;
@@ -96,29 +85,9 @@ namespace TurboHTTP.Transport.Http2
             _disposed = 1;
         }
 
-        public Http2Stream(
-            int streamId,
-            UHttpRequest request,
-            IHttpHandler handler,
-            RequestContext context,
-            int initialSendWindowSize,
-            int initialRecvWindowSize)
-            : this()
-        {
-            Initialize(
-                streamId,
-                request,
-                handler,
-                context,
-                initialSendWindowSize,
-                initialRecvWindowSize,
-                null);
-        }
-
         public int StreamId => _streamId;
         public UHttpRequest Request => _request;
         public RequestContext Context => _context;
-        public Http2StreamState State { get; set; }
         public long ResponseBodyLength => Interlocked.Read(ref _responseBodyLength);
         public int ResponseBodyCapacity => ResponseBodySource?.BufferCapacity ?? 0;
 
@@ -130,7 +99,6 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         public int InterimResponseCount { get; set; }
         public bool ResponseStarted => Volatile.Read(ref _outcome) == OutcomeResponseStarted;
-        public bool HasHandlerFault => Volatile.Read(ref _handlerFaulted) != 0;
         /// <summary>
         /// True once the request body must not be sent any further: the peer reset the stream, the stream
         /// failed or was cancelled, the handler faulted, the response body was abandoned or faulted, or the
@@ -205,14 +173,12 @@ namespace TurboHTTP.Transport.Http2
             _connection = connection;
             _statusCode = 0;
             _headers = null;
-            _responseContentLength = null;
             Interlocked.Exchange(ref _expectedResponseBodyLength, -1);
             Interlocked.Exchange(ref _closeFlags, 0);
             Interlocked.Exchange(ref _requestBodyAborted, 0);
             ResponseBodySource = null;
             HeadersReceived = false;
             InterimResponseCount = 0;
-            State = Http2StreamState.Idle;
             _requestCancellationToken = default;
             _callerCancellationToken = default;
             _lifetimeCancellationToken = default;
@@ -224,7 +190,6 @@ namespace TurboHTTP.Transport.Http2
                 _cancellationRegistration = default;
                 _cancellationRegistrationReleased = false;
             }
-            Interlocked.Exchange(ref _handlerFaulted, 0);
             Interlocked.Exchange(ref _outcome, OutcomePending);
             Interlocked.Exchange(ref _completionSignaled, 0);
             Interlocked.Exchange(ref _responseErrorQueued, 0);
@@ -251,21 +216,18 @@ namespace TurboHTTP.Transport.Http2
             _connection = null;
             _statusCode = 0;
             _headers = null;
-            _responseContentLength = null;
             Interlocked.Exchange(ref _expectedResponseBodyLength, -1);
             Interlocked.Exchange(ref _closeFlags, 0);
             Interlocked.Exchange(ref _requestBodyAborted, 0);
             ResponseBodySource = null;
             HeadersReceived = false;
             InterimResponseCount = 0;
-            State = Http2StreamState.Idle;
             _requestCancellationToken = default;
             _callerCancellationToken = default;
             _lifetimeCancellationToken = default;
             _sendWindowSize = 0;
             _recvWindowSize = 0;
             TryCancelExpectContinueWait();
-            Interlocked.Exchange(ref _handlerFaulted, 0);
             Interlocked.Exchange(ref _outcome, OutcomePending);
             Interlocked.Exchange(ref _completionSignaled, 0);
             Interlocked.Exchange(ref _responseErrorQueued, 0);
@@ -301,7 +263,6 @@ namespace TurboHTTP.Transport.Http2
             HeadersReceived = true;
             _statusCode = statusCode;
             _headers = headers ?? new HttpHeaders();
-            _responseContentLength = contentLength;
             // RFC 9110 Section 6.4.1, RFC 9113 Section 8.1.1 (#729): a HEAD, 204 or 304 response has no
             // content whatever its content-length says, so any DATA byte makes it malformed.
             Interlocked.Exchange(
@@ -355,7 +316,6 @@ namespace TurboHTTP.Transport.Http2
         public bool MarkLocalClosed()
         {
             int previous = OrCloseFlags(LocalClosedFlag);
-            UpdateStateFromCloseFlags(previous | LocalClosedFlag);
             return (previous & LocalClosedFlag) == 0 && (previous & RemoteClosedFlag) != 0;
         }
 
@@ -370,7 +330,6 @@ namespace TurboHTTP.Transport.Http2
         {
             AbortRequestBody();
             int previous = OrCloseFlags(LocalClosedFlag | AbandonPendingFlag);
-            UpdateStateFromCloseFlags(previous | LocalClosedFlag);
             return (previous & LocalClosedFlag) == 0 && (previous & RemoteClosedFlag) != 0;
         }
 
@@ -384,7 +343,6 @@ namespace TurboHTTP.Transport.Http2
         public bool MarkRemoteClosed(out bool resetNoError)
         {
             int previous = OrCloseFlags(RemoteClosedFlag);
-            UpdateStateFromCloseFlags(previous | RemoteClosedFlag);
             bool closedBoth = (previous & RemoteClosedFlag) == 0 && (previous & LocalClosedFlag) != 0;
             resetNoError = closedBoth && (previous & AbandonPendingFlag) != 0;
 
@@ -601,7 +559,6 @@ namespace TurboHTTP.Transport.Http2
                 return;
             }
 
-            State = Http2StreamState.Closed;
             TrySetException(new OperationCanceledException(cancellationToken));
         }
 
@@ -658,8 +615,6 @@ namespace TurboHTTP.Transport.Http2
                 return;
             }
 
-            State = Http2StreamState.Closed;
-
             // A replayable failure before the response started is not delivered to the handler: the
             // dispatch rethrows it, and RawSocketTransport either replays the request or reports it
             // through OnResponseError itself, so the handler sees exactly one outcome.
@@ -680,21 +635,6 @@ namespace TurboHTTP.Transport.Http2
             _pendingResponseError = normalizedException;
             Interlocked.Increment(ref _lifetimeRefCount);
             ThreadPool.QueueUserWorkItem(s_invokeResponseError, this);
-        }
-
-        public void Dispose()
-        {
-            if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0)
-                return;
-
-            ReleaseCancellationRegistration();
-            _handler = TurboHTTP.Transport.NullHandler.Instance;
-            _request = null;
-            _context = null;
-            _headers = null;
-            _responseContentLength = null;
-            ResponseBodySource = null;
-            TryCancelExpectContinueWait();
         }
 
         void IValueTaskSource.GetResult(short token) => _completionSource.GetResult(token);
@@ -737,7 +677,6 @@ namespace TurboHTTP.Transport.Http2
             }
             catch (Exception ex)
             {
-                Interlocked.Exchange(ref _handlerFaulted, 1);
                 AbortRequestBody();
 
                 // Signalled before the body source is aborted; the reference held here keeps the stream
@@ -903,17 +842,6 @@ namespace TurboHTTP.Transport.Http2
                 if (Interlocked.CompareExchange(ref _closeFlags, current | flags, current) == current)
                     return current;
             }
-        }
-
-        private void UpdateStateFromCloseFlags(int flags)
-        {
-            bool local = (flags & LocalClosedFlag) != 0;
-            bool remote = (flags & RemoteClosedFlag) != 0;
-            State = local && remote
-                ? Http2StreamState.Closed
-                : local
-                    ? Http2StreamState.HalfClosedLocal
-                    : remote ? Http2StreamState.HalfClosedRemote : Http2StreamState.Open;
         }
 
         private void TryFailExpectContinueWait(Exception exception)

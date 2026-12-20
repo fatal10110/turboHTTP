@@ -5,7 +5,7 @@ CA1310|Runtime/Core/ProxySettings.cs|if (hostPart.StartsWith("*."))
 CA1310|Runtime/Core/ProxySettings.cs|if (hostPart.StartsWith("."))
 CA1310|Runtime/Core/UHttpClient.cs|var baseUri = new Uri(baseUrl.EndsWith("/") ? baseUrl : baseUrl + "/");
 CA1310|Runtime/Transport/BouncyCastle/TurboTlsAuthentication.cs|if (pattern.StartsWith("*."))
-CA2012|Runtime/Core/ResponseBodyStream.cs|return ReadCoreAsync(new Memory<byte>(buffer, offset, count), CancellationToken.None)
+CA2012|Runtime/Core/ResponseBodyStream.cs|? ReadCoreAsync(buffer, CancellationToken.None)
 CA2016|Runtime/Transport/Http2/Http2Connection.cs|_keepAliveTask = Task.Run(() => KeepAliveLoopAsync(_cts.Token));
 CA2016|Runtime/Transport/Http2/Http2Connection.cs|_maintenanceTask = Task.Run(() => MaintenanceLoopAsync(_cts.Token));
 CA2016|Runtime/Transport/Http2/Http2Connection.cs|_readLoopTask = Task.Run(() => ReadLoopAsync(_cts.Token));
@@ -25,8 +25,9 @@ RS0030|Runtime/Core/IL2CPPCompatibility.cs|var result = Task.Run(async () =>
 # plain cancellation from a typed one (a canceled Task exposes no exception otherwise); never blocks.
 RS0030|Runtime/Core/Pipeline/BufferedDispatchBridge.cs|task.GetAwaiter().GetResult();
 RS0030|Runtime/Core/Pipeline/StreamingDispatchBridge.cs|task.GetAwaiter().GetResult();
-# ResponseBodyStream.Read: synchronous Stream.Read override bridging to ReadAsync.
-RS0030|Runtime/Core/ResponseBodyStream.cs|return ReadCoreAsync(new Memory<byte>(buffer, offset, count), CancellationToken.None)
+# ResponseBodyStream.ReadSynchronously: the synchronous Stream.Read/Read(Span) bridge to ReadAsync. With a
+# SynchronizationContext or a non-default TaskScheduler current it starts the read on the thread pool first (#555).
+RS0030|Runtime/Core/ResponseBodyStream.cs|return pending.GetAwaiter().GetResult();
 # PollSelectStream/SaeaStream: synchronous Stream.Read/Write overrides. The transport's own paths are async; only the
 # synchronous Read/Write/Dispose (close_notify) of BouncyCastleTlsStream reach them, never its handshake (#169,
 # BouncyCastleHandshakeThreadPoolTests asserts no sync I/O there).
