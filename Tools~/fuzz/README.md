@@ -6,7 +6,7 @@ does not import this folder.
 
 | Target | Code under test | Input | Accepted failures |
 | --- | --- | --- | --- |
-| `h1-response` | `Http11ResponseParser.ParseAsync`: status line, fields, obs-fold, 1xx, framing, buffered chunked body and trailers (RFC 9112) | raw response to a GET | `IOException`, `FormatException`, `NotSupportedException`, alone or wrapped in `UHttpException` |
+| `h1-response` | `Http11ResponseParser.ParseAsync`: status line, fields, obs-fold, 1xx, framing, buffered chunked body and trailers (RFC 9112) | `[method][raw response]`, the first byte picks GET, POST, PUT, DELETE, PATCH, HEAD or OPTIONS | `IOException`, `FormatException`, `NotSupportedException`, alone or wrapped in `UHttpException` |
 | `h1-chunked-body` | `Http11ResponseBodySource`: the streaming chunked decoder and trailers | `[read size][chunked body]` | same as above |
 | `hpack` | `HpackDecoder` + Huffman + integer codec + dynamic table (RFC 7541) | `[u16 len][block]...` on one decoder | `HpackDecodingException` |
 | `h2-frames` | `Http2FrameCodec.ReadFrameLeaseAsync`, `Http2Settings.ParsePayload`/`Apply` (RFC 9113 4.1, 4.2, 6.5) | server frame stream | `IOException` (EOF), `Http2ProtocolException` |
@@ -14,6 +14,12 @@ does not import this folder.
 | `ws-frames` | `WebSocketFrameReader` + `MessageAssembler` + permessage-deflate for RSV1 messages (RFC 6455 5.2-5.5, RFC 7692) | server frame stream | `WebSocketException`, `WebSocketProtocolException`, `IOException` |
 | `ws-inflate` | `PerMessageDeflateExtension.TransformInbound` (RFC 7692 7.2.2, bounded output) | `[u16 len][compressed message]...` | `WebSocketException` |
 | `json` | `JsonReader` (RFC 8259, depth cap 64) | UTF-8 text | `JsonParseException` |
+| `set-cookie` | `CookieJar.StoreFromSetCookieHeaders` and `GetCookieHeader`: attributes, Domain and Path rules, Expires, Max-Age, prefixes, SameSite (RFC 6265 5.2-5.4) | `[origin selector][Set-Cookie values, LF separated]` | none; a Cookie header with CR, LF or NUL, or a cookie sent to `other.test`, is a finding |
+| `cache-headers` | `CacheInterceptor.ParseCacheControl`, `ParseAgeSeconds`, `TryParseHttpDate`, `ResolveExpiry`, `TryResolveVary`, `BuildVaryKey` and the variant signature (RFC 9111 4.1, 4.2, 5.1-5.3) | header lines `name: value`, LF separated | none; a delta-seconds value outside 0..2^31, a Vary list that is not distinct and sorted, a signature that does not round-trip or a vary-key part other than `~` or a hash is a finding |
+| `auth-challenge` | `AuthChallengeParser.OffersScheme` (RFC 9110 11.1, 11.6.1, 11.7.1) | `[scheme][field values]`, LF separated | none; a case-dependent answer or a match on values without the scheme is a finding |
+| `connect-reply` | `ConnectReplyReader.ReadAsync` and the reply's framing and reuse answers (RFC 9110 9.3.6) | raw CONNECT reply | `UHttpException`; an interim status as the final reply is a finding |
+| `ws-handshake` | `WebSocketHandshakeValidator.ValidateAsync` for the RFC 6455 4.2.2 example key, sub-protocols `chat`, `superchat` (RFC 6455 4.1, 4.2.2) | raw handshake response | none (failures are results); a non-101 success, an unoffered sub-protocol or an error body past 1 KiB is a finding |
+| `inflate-layer` | `InflateLayerStream`: gzip members and header flags, CRC32/ISIZE, zlib and Adler-32, raw DEFLATE (RFC 9110 8.4.1, RFC 1950-1952) | `[mode][body]`: bit 0 gzip, bit 1 wire layer, bit 2 async reads, bits 3-6 log2 read size | `InvalidDataException`, `IOException` |
 
 Any other exception, a frame or message past its configured bound, more output than input where the
 format forbids it, a hang or a memory blow-up is a finding.
@@ -47,7 +53,13 @@ under `.build/fuzz/artifacts/<target>/`.
 
 `.github/workflows/fuzz.yml` runs the libfuzzer driver, one job per target: on pull requests that
 touch a parser, up to 1M executions or 10 minutes per target; weekly and on manual dispatch, the
-dispatch budget (default 1M executions, 1 hour per target).
+dispatch budget (default 1M executions, 1 hour per target). Pull requests use seed 1; the weekly and
+manual runs use the workflow run number as the seed (`fuzz seed: N` in the log), so each run explores a
+different mutation sequence. The work corpus `.build/fuzz/work/<target>` persists through
+`actions/cache`: every run restores the newest corpus saved for its target (key prefix
+`fuzz-corpus-<target>-`; a pull request reads the default branch's), and the weekly and manual runs save
+theirs under a new key, so the next one starts from it (`work corpus ...: N inputs` in the log). Inputs
+worth keeping for every run still go into `corpus/<target>/` as committed files.
 
 ## Corpus
 
@@ -67,6 +79,17 @@ replays it.
    take an inline input) and the input to the corpus.
 
 The Unity Test Runner side is `Tests/Runtime/{Transport/ParserFuzzRegressionTests,
-WebSocket/WebSocketFuzzRegressionTests, JSON/JsonFuzzRegressionTests}.cs`: the same mutator
-(`Tests/Runtime/SeededMutator.cs`) with a fixed seed over inline seeds, a few thousand inputs per
-target, so the Unity runtime checks the same oracles the harness does.
+Transport/ConnectReplyFuzzRegressionTests, WebSocket/WebSocketFuzzRegressionTests,
+WebSocket/WebSocketHandshakeFuzzRegressionTests, JSON/JsonFuzzRegressionTests,
+Middleware/CookieFuzzRegressionTests, Middleware/InflateLayerFuzzRegressionTests,
+Cache/CacheHeaderFuzzRegressionTests, Core/AuthChallengeFuzzRegressionTests}.cs`: a fixed seed over
+inline seeds, a few thousand inputs per target, so the Unity runtime checks the same oracles the
+harness does.
+
+Both sides use one mutator source, `Tests/Runtime/SeededMutator.cs` (#886): the Unity tests compile it
+in `TurboHTTP.Tests.Runtime`, and `TurboHTTP.Fuzz.csproj` links the same file (`Compile Include`) for
+the mutate driver. Its NUnit helpers (`RunAsync`, `Ascii`, `Hex`, `Lines`) live in
+`Tests/Runtime/SeededMutator.Runner.cs`, which the harness does not compile, so keep `SeededMutator.cs`
+free of NUnit and Unity references. `Tests/Runtime/SeededMutatorGoldenTests.cs` pins its output for
+fixed seeds: a change to the generator, the edits or the token list changes every seeded input, so
+update the golden values with it.
