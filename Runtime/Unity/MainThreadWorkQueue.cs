@@ -226,8 +226,9 @@ namespace TurboHTTP.Unity
         // would have rejected, evicted or shed: it is never dropped, and it runs only after every user
         // item queued before it and before the user items queued after it (#1478). Owned by _gate. It
         // holds no ordinary user work, so the user queue itself never grows past its capacity; each
-        // producer bounds its own lifecycle work (one item per lifecycle event).
-        private readonly Queue<LifecycleEntry> _lifecycleQueue = new Queue<LifecycleEntry>();
+        // producer bounds its own lifecycle work (one item per lifecycle event). Kept sorted by barrier,
+        // oldest first, so the head is always the next lifecycle entry in queue order.
+        private readonly LinkedList<LifecycleEntry> _lifecycleQueue = new LinkedList<LifecycleEntry>();
         // Callers waiting for user-queue space under the Wait policy, oldest first. Owned by _gate. A
         // waiter that times out or is canceled removes its own node (#973), so Count is the number of
         // live waiters that MaxPendingWaiters bounds.
@@ -477,9 +478,10 @@ namespace TurboHTTP.Unity
                 // A lifecycle entry runs once the user items queued before it are gone (the user queue
                 // cannot be empty while it waits; the second test only keeps it from being stranded).
                 if (_lifecycleQueue.Count > 0 &&
-                    (_lifecycleQueue.Peek().Barrier <= _userRemoved || _userQueue.Count == 0))
+                    (_lifecycleQueue.First.Value.Barrier <= _userRemoved || _userQueue.Count == 0))
                 {
-                    var lifecycle = _lifecycleQueue.Dequeue().Entry;
+                    var lifecycle = _lifecycleQueue.First.Value.Entry;
+                    _lifecycleQueue.RemoveFirst();
                     _dequeuedItems++;
                     dequeuedItem = new MainThreadDequeuedWorkItem(
                         lifecycle.WorkItem,
@@ -565,7 +567,8 @@ namespace TurboHTTP.Unity
 
                 while (_lifecycleQueue.Count > 0)
                 {
-                    pendingWork.Add(_lifecycleQueue.Dequeue().Entry);
+                    pendingWork.Add(_lifecycleQueue.First.Value.Entry);
+                    _lifecycleQueue.RemoveFirst();
                 }
 
                 while (_userQueue.Count > 0)
@@ -709,18 +712,30 @@ namespace TurboHTTP.Unity
         // A lifecycle item the full user lane turned away waits behind every user item queued so far.
         private void EnqueueLifecycleBehindUserWork_NoLock(IMainThreadDispatchWorkItem workItem)
         {
-            _lifecycleQueue.Enqueue(new LifecycleEntry(
+            _lifecycleQueue.AddLast(new LifecycleEntry(
                 new QueueEntry(workItem, MainThreadDispatcherWorkKind.User, StopwatchTimestamp.Now, isLifecycle: true),
                 barrier: _userEnqueued));
             _enqueuedItems++;
         }
 
-        // A lifecycle entry evicted from the head of the user queue: every user item queued before it is
-        // already gone, so it runs next, ahead of the user items queued after it. Already counted as
-        // enqueued.
+        // A lifecycle entry just evicted from the head of the user queue (DequeueUser_NoLock already
+        // counted it, so it held user index _userRemoved - 1): every user item queued before it is gone,
+        // so it runs ahead of the user items queued after it. It goes after the lane entries queued
+        // before it (barrier < _userRemoved) and before those queued after it (barrier >= _userRemoved),
+        // which keeps the lane in queue order (#1478). Already counted as enqueued.
         private void MoveToLifecycleLane_NoLock(QueueEntry entry)
         {
-            _lifecycleQueue.Enqueue(new LifecycleEntry(entry, barrier: _userRemoved));
+            var lifecycle = new LifecycleEntry(entry, barrier: _userRemoved);
+            for (var node = _lifecycleQueue.First; node != null; node = node.Next)
+            {
+                if (node.Value.Barrier >= _userRemoved)
+                {
+                    _lifecycleQueue.AddBefore(node, lifecycle);
+                    return;
+                }
+            }
+
+            _lifecycleQueue.AddLast(lifecycle);
         }
 
         private void EnsureAcceptingWork_NoLock()

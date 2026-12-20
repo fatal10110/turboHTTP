@@ -155,6 +155,67 @@ namespace TurboHTTP.Tests.UnityModule
             }
         }
 
+        // An evicted lifecycle entry must not land behind a lane entry queued after it: here
+        // "closed" is already in the lifecycle lane when shedding evicts "connected".
+        [Test]
+        public void LowMemoryShed_EvictedLifecycle_RunsBeforeLaneEntryQueuedAfterIt()
+        {
+            var settings = Settings(MainThreadBackpressurePolicy.Reject);
+            settings.UserQueueCapacity = 2;
+            var queue = new MainThreadWorkQueue(settings);
+            var log = new List<string>();
+            try
+            {
+                EnqueueConnectedMessageClosed(queue, log);
+
+                var shed = queue.DropUserWork(
+                    new MainThreadDispatchRejectedException(MainThreadDispatchRejectionReason.LowMemory, "low memory"),
+                    maxDrop: 1);
+
+                Assert.AreEqual(0, shed, "the lifecycle item is moved, not shed");
+                Drain(queue);
+                CollectionAssert.AreEqual(new[] { "connected", "m1", "closed" }, log);
+            }
+            finally
+            {
+                queue.FailAll(new OperationCanceledException("test end"));
+            }
+        }
+
+        [Test]
+        public void ReconfigureShrink_EvictedLifecycle_RunsBeforeLaneEntryQueuedAfterIt()
+        {
+            var settings = Settings(MainThreadBackpressurePolicy.Reject);
+            settings.UserQueueCapacity = 2;
+            var queue = new MainThreadWorkQueue(settings);
+            var log = new List<string>();
+            try
+            {
+                EnqueueConnectedMessageClosed(queue, log);
+
+                queue.Reconfigure(Settings(MainThreadBackpressurePolicy.Reject));
+
+                Drain(queue);
+                CollectionAssert.AreEqual(new[] { "connected", "m1", "closed" }, log);
+            }
+            finally
+            {
+                queue.FailAll(new OperationCanceledException("test end"));
+            }
+        }
+
+        // Capacity 2: "connected" (lifecycle) and "m1" fill the user lane, so "closed" (lifecycle) goes
+        // to the lifecycle lane behind both.
+        private static void EnqueueConnectedMessageClosed(MainThreadWorkQueue queue, List<string> log)
+        {
+            Assert.IsTrue(queue.EnqueueAsync(new Recording("connected", log), User, default, lifecycle: true)
+                .IsCompletedSuccessfully);
+            Assert.IsTrue(queue.EnqueueAsync(new Recording("m1", log), User, default).IsCompletedSuccessfully);
+            Assert.IsTrue(queue.EnqueueAsync(new Recording("closed", log), User, default, lifecycle: true)
+                .IsCompletedSuccessfully);
+            Assert.AreEqual(2, queue.SnapshotMetrics().UserQueueDepth);
+        }
+
         [Test]
         public void FailAll_FailsWaitingLifecycleWork()
         {

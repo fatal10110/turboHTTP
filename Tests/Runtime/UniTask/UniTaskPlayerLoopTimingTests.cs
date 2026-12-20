@@ -29,7 +29,7 @@ namespace TurboHTTP.Tests.UniTaskAdapter
         public IEnumerator AsUniTask_StartedOnWorker_ResumesOnMainThread_ForEveryTiming()
         {
             if (!Application.isPlaying)
-                Assert.Ignore("PlayerLoopTiming phases run only in Play Mode.");
+                Assert.Ignore("[env] PlayerLoopTiming phases run only in Play Mode.");
 
             var mainThread = Thread.CurrentThread.ManagedThreadId;
             var wrongThread = new List<string>();
