@@ -37,7 +37,11 @@ namespace TurboHTTP.Tests.UnityModule
                 MaxPixels = 4
             };
 
-            Assert.Throws<InvalidOperationException>(() => response.AsTexture2D(options));
+            // Exact type: a limit violation is TextureDecodeLimitException, which keeps
+            // InvalidOperationException as its base for callers (#995, #1510).
+            var ex = Assert.Throws<TextureDecodeLimitException>(() => response.AsTexture2D(options));
+            Assert.IsInstanceOf<InvalidOperationException>(ex);
+            StringAssert.Contains("MaxPixels", ex.Message);
         }
 
         [UnityTest]
