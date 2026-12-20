@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Local quality gate. CI runs the same steps (.github/workflows/ci.yml).
 #
-#   Tools~/ci/check.sh            fast: repo invariants, format, shadow build incl. Tests/ (editor variant)
+#   Tools~/ci/check.sh            fast: repo invariants, format, shadow build incl. Tests/ (editor variant),
+#                                 the member-level public API baseline of every shipping assembly (#620)
 #   Tools~/ci/check.sh --full     also iOS/Android shadow builds, the compile-only define variants (with the
 #                                 opt-in test defines, #898; without the package's opt-in defines, #870),
 #                                 the fuzz corpus replay (#880), workflow/shell/python linters
@@ -13,12 +14,12 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 2
 
-full=0; fix=0; shadow_args=()
+full=0; fix=0; shadow_args=(); api_args=()
 for a in "$@"; do
   case "$a" in
     --full) full=1 ;;
     --fix) fix=1 ;;
-    --no-unitask) shadow_args+=(--no-unitask) ;;
+    --no-unitask) shadow_args+=(--no-unitask); api_args+=(--no-unitask) ;;
     *) echo "usage: $0 [--full] [--fix] [--no-unitask]" >&2; exit 2 ;;
   esac
 done
@@ -45,6 +46,12 @@ fi
 shadow_ok=1
 python3 "Tools~/ci/shadow_build.py" --variant "$variant" ${shadow_args[@]+"${shadow_args[@]}"} || { shadow_ok=0; fail "shadow build"; }
 
+step "public API baseline (#620)"
+if [ "$shadow_ok" = 1 ]; then
+  python3 "Tools~/ci/api_baseline.py" ${api_args[@]+"${api_args[@]}"} \
+    || fail "public API baseline (intended change: python3 Tools~/ci/api_baseline.py --update, commit, name it in the PR)"
+else echo "skip: the shadow build failed"; fi
+
 if [ "$full" = 1 ]; then
   # The required parser gate (#880): every committed seed of every target replays against the editor DLLs
   # just built. fuzz.yml's coverage-guided run is path-filtered, so it cannot be a required check; it stays advisory.
@@ -70,8 +77,11 @@ if [ "$full" = 1 ]; then
   python3 "Tools~/ci/test_test_determinism_checks.py" -q || fail "swallowedassert and delayassert invariant test"
   python3 "Tools~/ci/test_unity_modules.py" -q || fail "package.json built-in module check test"
   python3 "Tools~/ci/test_unitask_pin.py" -q || fail "UniTask pin gate test"
+  python3 "Tools~/ci/test_api_baseline.py" -q || fail "public API baseline gate test"
+  python3 "Tools~/autobahn/test_check_report.py" -q || fail "Autobahn report gate test"
   python3 "Tools~/unity/test_platform_matrix.py" -q || fail "Unity platform matrix tool test"
   python3 "Tools~/unity/test_summarize_heartbeats.py" -q || fail "device heartbeat stall summarizer test"
+  python3 .github/issue-seed/test_create_issues.py -q || fail "issue seed script test"
   python3 .github/issue-seed/create_issues.py --dry-run >/dev/null || fail "issue seed validation"
 fi
 

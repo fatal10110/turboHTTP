@@ -2,10 +2,17 @@
 """Seed GitHub labels, milestones, projects and issues from .github/issue-seed/issues/.
 
 Idempotent: re-running skips labels/milestones/projects/issues that already exist.
-Issues are matched by the hidden `<!-- seed-key: KEY -->` marker in their body.
+Issues are matched by the hidden `<!-- seed-key: KEY -->` marker in their body (every issue of the
+repository, open and closed, read through the paginated REST API). A seed issue whose key matches no
+issue is not created when an open issue has the same title: the script reports it and exits 1, so an
+issue created by hand (or whose marker was lost) is never duplicated (#191).
+
+Validation (also --dry-run): known milestone, labels from LABELS, a priority label, at most one
+source label, and exactly one type (SCHEMA.md: `type:phase` counts separately).
 
 Usage:
-  python3 .github/issue-seed/create_issues.py --dry-run
+  python3 .github/issue-seed/create_issues.py --dry-run         validate and list, no GitHub calls
+  python3 .github/issue-seed/create_issues.py --plan [--repo R] read-only: what a run would create
   python3 .github/issue-seed/create_issues.py
   python3 .github/issue-seed/create_issues.py --only TLS-01 H2-01
 """
@@ -20,6 +27,10 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+STATE_PATH = os.path.join(HERE, "created.json")
+SEED_KEY = re.compile(r"<!-- seed-key: (\S+) -->")
+# A roadmap phase marker, not a kind of work: a phase issue carries it beside at most one other type:* label.
+PHASE_LABEL = "type:phase"
 
 MILESTONES = {
     "v1.0-alpha: Release blockers":
@@ -115,11 +126,22 @@ def parse_md(path):
     return issues
 
 
-def load_issues():
+def type_label_error(labels):
+    """Why the labels break the one-type rule (SCHEMA.md "Labels"), or None."""
+    types = [l for l in labels if l.startswith("type:")]
+    work = [t for t in types if t != PHASE_LABEL]
+    if len(work) == 1 or (not work and PHASE_LABEL in types):
+        return None
+    return (f"needs exactly one type:* label ({PHASE_LABEL} counts separately and may sit beside one), "
+            f"has {', '.join(types) or 'none'}")
+
+
+def load_issues(directory=None):
     issues = []
-    for path in sorted(glob.glob(os.path.join(HERE, "issues", "*"))):
+    for path in sorted(glob.glob(os.path.join(directory or os.path.join(HERE, "issues"), "*"))):
         if path.endswith(".json"):
-            items = json.load(open(path, encoding="utf-8"))
+            with open(path, encoding="utf-8") as fh:
+                items = json.load(fh)
         elif path.endswith(".md"):
             items = parse_md(path)
         else:
@@ -144,6 +166,11 @@ def load_issues():
                 errors.append(f"{where}: unknown label {lbl!r}")
         if not any(l.startswith("priority:") for l in it.get("labels", [])):
             errors.append(f"{where}: no priority label")
+        type_error = type_label_error(it.get("labels", []))
+        if type_error:
+            errors.append(f"{where}: {type_error}")
+        if len([l for l in it.get("labels", []) if l.startswith("source:")]) > 1:
+            errors.append(f"{where}: more than one source:* label")
         for p in it.get("projects", []):
             if p not in PROJECTS:
                 errors.append(f"{where}: unknown project {p!r}")
@@ -170,6 +197,38 @@ def marker(key):
     return f"<!-- seed-key: {key} -->"
 
 
+def existing_issues(repo):
+    """Every issue of the repository (open and closed, no pull requests): number, url, title, state, body.
+    REST with pagination, so there is no upper limit on the number of issues."""
+    out = run(["gh", "api", "--paginate", f"repos/{repo}/issues?state=all&per_page=100", "--jq",
+               ".[] | select(.pull_request == null) | {number, url: .html_url, title, state, body}"])
+    return [json.loads(line) for line in out.splitlines() if line.strip()]
+
+
+def plan(issues, existing):
+    """Matches seed issues to existing ones. Returns (key_to_issue, create, refused): the existing issue of
+    every seed key found, the seed issues to create, and {key: number} of those not created because an open
+    issue without their marker has the same title."""
+    key_to_issue, open_titles = {}, {}
+    for e in existing:
+        body = e.get("body") or ""
+        m = SEED_KEY.search(body)
+        if m and m.group(1) not in key_to_issue:
+            key_to_issue[m.group(1)] = {"number": e["number"], "url": e["url"], "unresolved": "[[" in body}
+        if (e.get("state") or "").lower() == "open":
+            open_titles.setdefault((e.get("title") or "").strip(), e["number"])
+    create, refused = [], {}
+    for it in issues:
+        if it["key"] in key_to_issue:
+            continue
+        same = open_titles.get(it["title"].strip())
+        if same is not None:
+            refused[it["key"]] = same
+        else:
+            create.append(it)
+    return key_to_issue, create, refused
+
+
 def build_tracking(issues):
     """One tracking issue per milestone, body filled after children exist."""
     tracking = []
@@ -191,14 +250,15 @@ def build_tracking(issues):
     return tracking
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--dry-run", action="store_true", help="validate and list; no GitHub calls")
+    ap.add_argument("--plan", action="store_true", help="read-only: match against GitHub, print what a run would create")
     ap.add_argument("--repo", help="owner/name (default: current gh repo)")
     ap.add_argument("--only", nargs="*", help="only create these keys")
     ap.add_argument("--skip-projects", action="store_true")
     ap.add_argument("--delay", type=float, default=2.0, help="seconds between issue creations")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     issues = load_issues()
     issues += build_tracking(issues)
@@ -220,10 +280,21 @@ def main():
     if args.dry_run:
         for it in issues:
             print(f"  {it['key']:<14} {it['milestone'][:10]:<10} {it['title']}")
-        return
+        return 0
 
     repo = args.repo or gh_json(["repo", "view", "--json", "nameWithOwner"])["nameWithOwner"]
     owner = repo.split("/")[0]
+
+    if args.plan:
+        existing = existing_issues(repo)
+        key_to_issue, create, refused = plan(issues, existing)
+        print(f"plan for {repo}: {len(existing)} existing issue(s); {len(issues) - len(create) - len(refused)} "
+              f"seed issue(s) found by seed-key, {len(create)} to create, {len(refused)} refused (same open title)")
+        for it in create:
+            print(f"  create {it['key']:<14} {it['title']}")
+        for key, number in refused.items():
+            print(f"  refuse {key:<14} open #{number} has the same title")
+        return 1 if refused else 0
 
     print("labels...")
     for name, (color, desc) in LABELS.items():
@@ -253,16 +324,12 @@ def main():
             project_numbers[title] = existing[title]
 
     print("existing issues...")
-    existing_issues = gh_json(["issue", "list", "--repo", repo, "--state", "all", "--limit", "2000",
-                               "--json", "number,url,body"])
-    key_to_issue = {}
-    for e in existing_issues:
-        m = re.search(r"<!-- seed-key: (\S+) -->", e.get("body") or "")
-        if m:
-            key_to_issue[m.group(1)] = {"number": e["number"], "url": e["url"],
-                                        "unresolved": "[[" in (e.get("body") or "")}
+    key_to_issue, _, refused = plan(issues, existing_issues(repo))
+    for key, number in refused.items():
+        print(f"  refuse {key}: open #{number} has the same title but no seed-key {key}; add "
+              f"'{marker(key)}' to its body (or retitle one of them) and rerun", file=sys.stderr)
 
-    state_path = os.path.join(HERE, "created.json")
+    state_path = STATE_PATH
     created = json.load(open(state_path)) if os.path.exists(state_path) else {}
 
     def body_text(it):
@@ -270,6 +337,8 @@ def main():
 
     for it in issues:
         key = it["key"]
+        if key in refused:
+            continue
         if key in key_to_issue:
             print(f"  skip {key} (#{key_to_issue[key]['number']})")
         else:
@@ -297,7 +366,7 @@ def main():
     print("resolving [[KEY]] cross-references...")
     for it in issues:
         # Only touch bodies that still carry unresolved refs, so manual edits survive re-runs.
-        if "[[" not in it["body"] or not key_to_issue[it["key"]].get("unresolved"):
+        if it["key"] not in key_to_issue or "[[" not in it["body"] or not key_to_issue[it["key"]].get("unresolved"):
             continue
 
         def repl(m):
@@ -314,8 +383,10 @@ def main():
         finally:
             os.unlink(body_file)
 
-    print(f"done: {len(issues)} issues; state in {state_path}")
+    print(f"done: {len(issues)} issues; state in {state_path}"
+          + (f"; {len(refused)} refused (same open title)" if refused else ""))
+    return 1 if refused else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -1,5 +1,5 @@
 {
-  "_comment": "Autobahn fuzzingserver cases with a documented non-OK result (#217). \"behavior\"/\"behaviorClose\" is one result or a list of the results the case may produce (timing-dependent cases). check_report.py fails the gate when any other case is not OK/INFORMATIONAL or a listed case produces a result not listed for it. See README.md.",
+  "_comment": "Autobahn fuzzingserver cases with a documented non-OK result (#217). \"behavior\"/\"behaviorClose\" is one result or a list of the results the case may produce (timing-dependent cases). check_report.py fails the gate when any other case is not OK/INFORMATIONAL or a listed case produces a result not listed for it. An optional \"harness\" (one outcome or a list: completed, timeout, handshake-failed) allows a harness outcome other than completed for the case (#900); none is listed today. See README.md.",
   "cases": {
     "3.2": {
       "behavior": [
