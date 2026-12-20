@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for the asmdef settings and native plugin gate invariants of check_repo.py (#877).
+"""Tests for the asmdef settings, native plugin gate and namespace invariants of check_repo.py (#877, #866, #809).
 
 PR CI has no Unity license, so Tests/Editor/ModuleAutoReferenceTests.cs and
 BackgroundPluginPackagingTests.cs never run there; check_repo.py mirrors them. Each test copies the
@@ -114,6 +114,20 @@ class AsmdefSettingsTests(Fixture):
         self.assertReported(errors, "TurboHTTP.JSON", "autoReferenced: true")
         self.assertReported(errors, "TurboHTTP.Testing", "autoReferenced: false")
 
+    def test_feature_modules_losing_no_engine_references_fail(self):
+        # With the flag true, Unity and the shadow build compile these modules without UnityEngine, so an
+        # engine call fails the build; check_asmdef keeps the flag from being turned back off (#866).
+        for module in ("Auth", "Cache", "Files", "Middleware", "RateLimit", "Retry", "Testing"):
+            with self.subTest(module=module):
+                path = f"Runtime/{module}/TurboHTTP.{module}.asmdef"
+                self.assertTrue(json.loads(read(os.path.join(self.tmp, path), "utf-8-sig"))["noEngineReferences"], path)
+                self.edit_asmdef(path, noEngineReferences=False)
+                self.assertReported(self.asmdef_errors(), f"TurboHTTP.{module} must keep noEngineReferences: true")
+                self.edit_asmdef(path, noEngineReferences=None)  # Unity's default is false
+                self.assertReported(self.asmdef_errors(), f"TurboHTTP.{module} must keep noEngineReferences: true")
+                self.edit_asmdef(path, noEngineReferences=True)
+        self.assertEqual([], self.asmdef_errors())
+
     def test_platform_excludes_are_pinned(self):
         self.edit_asmdef("Runtime/Transport/TurboHTTP.Transport.asmdef", excludePlatforms=[])
         self.assertReported(self.asmdef_errors(), "TurboHTTP.Transport ", "excludePlatforms ['WebGL']")
@@ -192,6 +206,77 @@ class SamplesListedTests(Fixture):
         errors = [e for e in self.check.check_docs([f for f in self.files if f.startswith("Samples~/")])
                   if re.search(r"Samples~/99-Unlisted", e)]
         self.assertReported(errors, "Samples~/99-Unlisted", "package.json does not list it")
+
+
+class NamespaceTests(unittest.TestCase):
+    """check_namespaces over a scratch copy of every asmdef and the Runtime/ and Editor/ C# files (#809)."""
+
+    HAPPY_EYEBALLS = "Runtime/Core/HappyEyeballsOptions.cs"
+
+    def setUp(self):
+        warnings.simplefilter("ignore", ResourceWarning)
+        self.check = load_check_repo()
+        real_root = self.check.ROOT
+        self.files = [f for f in self.check.tracked()
+                      if f.endswith(".asmdef") or (f.startswith(("Runtime/", "Editor/")) and f.endswith(".cs")
+                                                   and not f.startswith("Runtime/Transport/BouncyCastle/Lib/"))]
+        self.tmp = tempfile.mkdtemp(prefix="check-repo-namespace-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        for f in self.files:
+            os.makedirs(os.path.dirname(os.path.join(self.tmp, f)), exist_ok=True)
+            shutil.copyfile(os.path.join(real_root, f), os.path.join(self.tmp, f))
+        self.check.ROOT = self.tmp
+
+    def write(self, path, text):
+        full = os.path.join(self.tmp, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w", encoding="utf-8") as f:
+            f.write(text)
+        if path not in self.files:
+            self.files.append(path)
+
+    def errors(self):
+        return self.check.check_namespaces(self.files)
+
+    def test_repository_passes_with_the_allow_listed_happy_eyeballs_options(self):
+        self.assertIn("namespace TurboHTTP.Transport.Connection", read(os.path.join(self.tmp, self.HAPPY_EYEBALLS)))
+        self.assertEqual([], self.errors())
+
+    def test_namespace_of_another_module_fails(self):
+        self.write("Runtime/Cache/Stray.cs", "namespace TurboHTTP.Retry\n{\n    internal sealed class Stray { }\n}\n")
+        errors = self.errors()
+        self.assertEqual(1, len(errors), errors)
+        self.assertIn("Runtime/Cache/Stray.cs:1: namespace TurboHTTP.Retry is not TurboHTTP.Cache", errors[0])
+
+    def test_prefix_without_a_dot_is_not_a_child(self):
+        self.write("Runtime/Core/Stray.cs", "namespace TurboHTTP.CoreExtras\n{\n}\n")
+        self.assertTrue([e for e in self.errors() if "namespace TurboHTTP.CoreExtras is not TurboHTTP.Core" in e])
+
+    def test_child_namespace_passes(self):
+        self.write("Runtime/Transport/Http2/Extra.cs", "namespace TurboHTTP.Transport.Http2.Extra\n{\n}\n")
+        self.assertEqual([], self.errors())
+
+    def test_allow_list_entry_covers_only_its_file(self):
+        # The same Transport namespace in another Core file is still rejected.
+        self.write("Runtime/Core/Stray.cs", "namespace TurboHTTP.Transport.Connection\n{\n}\n")
+        errors = self.errors()
+        self.assertEqual(1, len(errors), errors)
+        self.assertIn("Runtime/Core/Stray.cs:1", errors[0])
+
+    def test_stale_allow_list_entry_fails(self):
+        # Once HappyEyeballsOptions moves to TurboHTTP.Core (#1607), its entry must go too.
+        text = read(os.path.join(self.tmp, self.HAPPY_EYEBALLS))
+        self.write(self.HAPPY_EYEBALLS, text.replace("namespace TurboHTTP.Transport.Connection", "namespace TurboHTTP.Core", 1))
+        errors = self.errors()
+        self.assertEqual(1, len(errors), errors)
+        self.assertIn(f"NAMESPACE_EXCEPTIONS lists {self.HAPPY_EYEBALLS}", errors[0])
+
+    def test_file_outside_every_assembly_fails(self):
+        # Runtime/TurboHTTP.Complete.asmdef owns every Runtime/ folder without an asmdef of its own.
+        self.write("Runtime/Loose.cs", "namespace TurboHTTP.Loose\n{\n}\n")
+        self.assertTrue([e for e in self.errors() if "Runtime/Loose.cs:1: namespace TurboHTTP.Loose is not TurboHTTP.Complete" in e])
+        self.files.remove(COMPLETE)
+        self.assertTrue([e for e in self.errors() if "Runtime/Loose.cs is in no assembly" in e])
 
 
 if __name__ == "__main__":
