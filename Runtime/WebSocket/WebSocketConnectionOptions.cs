@@ -11,10 +11,19 @@ namespace TurboHTTP.WebSocket
     public sealed class WebSocketConnectionOptions
     {
         /// <summary>
-        /// Maximum payload size of a single received frame. Default is 4 MB. Must be at most
-        /// <see cref="MaxMessageSize"/>; a larger frame fails the connection with close code 1009.
+        /// Maximum payload size of a single received frame. Default is 4 MB. A larger frame fails the
+        /// connection with close code 1009. The limit applied is the smaller of this value and
+        /// <see cref="MaxMessageSize"/> (a frame cannot exceed its message), so lowering
+        /// <see cref="MaxMessageSize"/> alone also lowers the frame limit. It bounds received frames only;
+        /// <see cref="FragmentationThreshold"/> sizes the frames this client sends.
         /// </summary>
         public int MaxFrameSize { get; set; } = WebSocketConstants.DefaultMaxFrameSize;
+
+        /// <summary>
+        /// The received-frame limit the connection applies: <see cref="MaxFrameSize"/> clamped to
+        /// <see cref="MaxMessageSize"/> (#1143).
+        /// </summary>
+        internal int EffectiveMaxFrameSize => Math.Min(MaxFrameSize, MaxMessageSize);
 
         /// <summary>
         /// Maximum total size of a received message, single-frame or reassembled, and of its decompressed
@@ -32,7 +41,12 @@ namespace TurboHTTP.WebSocket
         /// </summary>
         public int MaxFragmentCount { get; set; } = WebSocketConstants.DefaultMaxFragmentCount;
 
-        /// <summary> Frame payload size at which automatic fragmentation triggers. </summary>
+        /// <summary>
+        /// Largest frame payload this client sends, default 64 KB: an outbound message (after compression)
+        /// larger than this is sent as fragments of at most this size (RFC 6455 section 5.4 leaves the
+        /// fragment size to the sender). It is independent of <see cref="MaxFrameSize"/>, which bounds
+        /// received frames only.
+        /// </summary>
         public int FragmentationThreshold { get; set; } = WebSocketConstants.DefaultFragmentationThreshold;
 
         /// <summary>
@@ -360,13 +374,9 @@ namespace TurboHTTP.WebSocket
                 throw new ArgumentOutOfRangeException(nameof(ConnectTimeout), "Must be >= 0 or Timeout.InfiniteTimeSpan.");
             ThrowIfAboveTimerLimit(ConnectTimeout, nameof(ConnectTimeout), " Use Timeout.InfiniteTimeSpan for no limit.");
 
-            if (FragmentationThreshold > MaxFrameSize)
-                throw new ArgumentException("FragmentationThreshold must be <= MaxFrameSize.");
-
-            if (MaxFrameSize > MaxMessageSize)
-                throw new ArgumentException("MaxFrameSize must be <= MaxMessageSize.");
-
-            long maxMessageByFragments = (long)MaxFrameSize * MaxFragmentCount;
+            // FragmentationThreshold sizes outbound frames and MaxFrameSize bounds inbound ones, so they are not
+            // compared; a MaxFrameSize above MaxMessageSize is clamped, not rejected (#1143).
+            long maxMessageByFragments = (long)EffectiveMaxFrameSize * MaxFragmentCount;
             if (MaxMessageSize > maxMessageByFragments)
                 throw new ArgumentException("MaxMessageSize must be <= MaxFrameSize * MaxFragmentCount.");
 

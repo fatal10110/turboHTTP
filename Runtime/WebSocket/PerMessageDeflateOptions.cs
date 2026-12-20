@@ -11,7 +11,10 @@ namespace TurboHTTP.WebSocket
         /// <summary>
         /// Creates permessage-deflate options.
         /// </summary>
-        /// <param name="compressionLevel">Outbound compression level, 0 (none) to 9 (best).</param>
+        /// <param name="compressionLevel">
+        /// Outbound compression level, 0 (none) to 9 (best). The effort buckets differ by encoder; see
+        /// <see cref="CompressionLevel"/>.
+        /// </param>
         /// <param name="clientMaxWindowBits">
         /// Must be 15. Outbound compression always uses a 15-bit window, so a smaller client window cannot be
         /// honoured and <c>client_max_window_bits</c> is never offered (RFC 7692 section 7.1.2.2).
@@ -81,7 +84,20 @@ namespace TurboHTTP.WebSocket
             CompressionThreshold = compressionThreshold;
         }
 
-        /// <summary>Outbound compression level, 0 to 9.</summary>
+        /// <summary>
+        /// Outbound compression level, 0 to 9. Each message is compressed by one of two encoders, which group
+        /// the levels into different effort buckets:
+        /// <list type="bullet">
+        /// <item><description><c>DeflateStream</c> (used when the message may end with a final block, or the
+        /// runtime's flush is a sync flush): 0 = <c>NoCompression</c>, 1-3 = <c>Fastest</c>,
+        /// 4-9 = <c>Optimal</c>.</description></item>
+        /// <item><description>The managed sync-flush encoder (used with context takeover where
+        /// <c>DeflateStream.Flush</c> cannot end a message without a final block, e.g. Unity Mono):
+        /// 0 = stored blocks only; otherwise fixed-Huffman matching with a match-chain length of 8 for 1-3,
+        /// 32 for 4-6 and 128 for 7-9.</description></item>
+        /// </list>
+        /// The same level can therefore mean different effort depending on the encoder a message takes.
+        /// </summary>
         public int CompressionLevel { get; }
 
         /// <summary>Always 15: the outbound window size; never offered to the server.</summary>

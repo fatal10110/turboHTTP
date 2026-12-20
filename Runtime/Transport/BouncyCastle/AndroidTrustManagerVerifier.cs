@@ -37,12 +37,18 @@ namespace TurboHTTP.Transport.BouncyCastle
         private static IntPtr s_extensions;  // global reference; written once under Gate
         private static int s_registered;
 
-        /// <summary>Registers the bridge into <see cref="ServerCertificateVerifier"/> once.</summary>
+        /// <summary>
+        /// Registers the bridge into <see cref="ServerCertificateVerifier"/> once. Fails closed
+        /// (#924): when another verifier already holds the platform slot it throws, stays
+        /// unregistered and throws again on every later call, so the handshake that calls it aborts
+        /// instead of trusting a verifier other than the Android trust manager.
+        /// </summary>
+        /// <exception cref="InvalidOperationException">A different platform verifier is installed.</exception>
         internal static void EnsureRegistered()
         {
             if (Volatile.Read(ref s_registered) != 0)
                 return;
-            ServerCertificateVerifier.RegisterPlatformVerifier(Verify);
+            ServerCertificateVerifier.RequirePlatformVerifier(Verify);
             Volatile.Write(ref s_registered, 1);
         }
 
