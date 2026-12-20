@@ -18,8 +18,10 @@ namespace TurboHTTP.WebSocket
     /// <para>One worker at a time drains the slots, started by the post that finds it idle and owned here
     /// (<see cref="WorkerTask"/>); when both slots are drained it ends. <see cref="Stop"/> (the connection's
     /// finalization) drops the pending values and refuses later posts; the worker checks it under the lock
-    /// before each raise, so no raise starts after <see cref="Stop"/> returned. A raise already running
-    /// finishes on the worker; it is not awaited, so a handler that never returns cannot block a close.</para>
+    /// when it takes a value, so nothing posted after <see cref="Stop"/> and nothing still pending at
+    /// <see cref="Stop"/> is raised. A value the worker had already taken before <see cref="Stop"/> may still
+    /// be raised once (the raise runs outside the lock), and a raise already running finishes on the worker;
+    /// neither is awaited, so a handler that never returns cannot block a close.</para>
     /// </remarks>
     internal sealed class WebSocketDiagnosticsDispatcher
     {

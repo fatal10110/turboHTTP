@@ -48,8 +48,9 @@ namespace TurboHTTP.WebSocket
         /// Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).
         /// The socket clients raise it on a background diagnostics worker, never on the receive loop, so a slow
         /// handler delays no frame read or Pong reply (#1480); one handler runs at a time, snapshots arrive in the
-        /// order they were taken (newer ones replace those still pending while a handler runs), and none is
-        /// raised after the connection closed.
+        /// order they were taken (newer ones replace those still pending while a handler runs), and none posted
+        /// after close or still pending at close is raised (one the worker had already taken may still be raised
+        /// once).
         /// </remarks>
         event Action<WebSocketMetrics> OnMetricsUpdated;
 

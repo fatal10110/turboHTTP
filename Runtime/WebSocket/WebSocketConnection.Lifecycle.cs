@@ -143,7 +143,8 @@ namespace TurboHTTP.WebSocket
             if (Interlocked.CompareExchange(ref _finalized, 1, 0) != 0)
                 return;
 
-            // #1480: pending diagnostics are dropped and no raise starts from here on.
+            // #1480: pending diagnostics are dropped and later posts refused; a value the worker already took
+            // may still be raised once.
             _diagnostics.Stop();
 
             // RFC 6455 section 7.1.5 (#1127): once a valid Close frame was received its status is the connection

@@ -145,15 +145,17 @@ namespace TurboHTTP.WebSocket
         /// Raised on a dispatcher worker, never on the receive loop, the keep-alive loop or the sending thread, so a
         /// slow handler delays no frame read, Pong reply or send (#1480). One handler runs at a time; while it runs,
         /// newer snapshots replace older pending ones (handlers see snapshots in the order they were taken, possibly
-        /// with some skipped). No raise starts after the connection closed.
+        /// with some skipped). Nothing posted after close, and nothing still pending at close, is raised; a snapshot
+        /// the worker had already taken when the connection closed may still be raised once.
         /// </remarks>
         public event Action<WebSocketConnection, WebSocketMetrics> MetricsUpdated;
 
         /// <summary>Raised when the health monitor's connection quality changes.</summary>
         /// <remarks>
         /// Raised on the same dispatcher worker as <see cref="MetricsUpdated"/>, one handler at a time; a change that
-        /// is superseded while a handler runs is coalesced into the newest quality. No raise starts after the
-        /// connection closed.
+        /// is superseded while a handler runs is coalesced into the newest quality. Nothing posted after close, and
+        /// nothing still pending at close, is raised; a quality the worker had already taken when the connection
+        /// closed may still be raised once.
         /// </remarks>
         public event Action<WebSocketConnection, ConnectionQuality> ConnectionQualityChanged;
 
