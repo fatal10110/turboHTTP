@@ -37,6 +37,7 @@ namespace TurboHTTP.Observability
         private readonly IResponseBodySource _inner;
         private readonly Action<ReadOnlyMemory<byte>> _onChunkRead;
         private readonly Action<ObservedResponseBodyCompletion> _onDispose;
+        private readonly Action _onAbort;
 
         // Serialises the chunk and dispose callbacks (#1062). The handlers' callbacks share pooled capture and
         // preview buffers that the dispose callback returns, so a chunk callback must never run while (or
@@ -54,11 +55,13 @@ namespace TurboHTTP.Observability
         internal ObservedResponseBodySource(
             IResponseBodySource inner,
             Action<ReadOnlyMemory<byte>> onChunkRead,
-            Action<ObservedResponseBodyCompletion> onDispose)
+            Action<ObservedResponseBodyCompletion> onDispose,
+            Action onAbort = null)
         {
             _inner = inner ?? throw new ArgumentNullException(nameof(inner));
             _onChunkRead = onChunkRead;
             _onDispose = onDispose;
+            _onAbort = onAbort;
         }
 
         public long? Length => _inner.Length;
@@ -133,7 +136,14 @@ namespace TurboHTTP.Observability
             if (Interlocked.Exchange(ref _aborted, 1) != 0)
                 return;
 
-            _inner.Abort();
+            try
+            {
+                _inner.Abort();
+            }
+            finally
+            {
+                InvokeAbortCallback();
+            }
         }
 
         public async ValueTask<HttpHeaders> GetTrailersAsync(CancellationToken ct)
@@ -209,6 +219,27 @@ namespace TurboHTTP.Observability
                     return;
 
                 onChunkRead(chunk);
+            }
+        }
+
+        // Runs once, on the first Abort. A dropped streamed response reaches Abort from its finalizer
+        // (UHttpStreamingResponse.AbortDroppedBody, #583) and never disposes this source, so an observer
+        // holding shared state (the Monitor's in-flight capture reservation, #1055) releases it here. It may
+        // run on the finalizer thread, so it must not throw.
+        private void InvokeAbortCallback()
+        {
+            var onAbort = _onAbort;
+            if (onAbort == null)
+                return;
+
+            try
+            {
+                onAbort();
+            }
+            catch (Exception)
+            {
+                // An observer must never change the abort outcome, and an exception on the finalizer thread
+                // would end the process.
             }
         }
 

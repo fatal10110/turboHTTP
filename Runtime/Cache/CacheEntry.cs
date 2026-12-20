@@ -67,6 +67,32 @@ namespace TurboHTTP.Cache
         /// <summary> Gets the length of the response body. </summary>
         public int BodyLength => Body.Length;
 
+        // RFC 9111 section 4.2.3 (#471): the wall-clock time and the monotonic (Stopwatch) timestamp read together when
+        // this process built the entry, so its resident time can be measured on a clock the user cannot move back.
+        // Set only before the entry is shared (written by the builder, copied by Clone and by MemoryCacheStorage);
+        // absent on an entry a custom or persistent storage rebuilt through a public constructor, which then ages
+        // by the wall clock alone.
+        internal bool HasMonotonicAnchor { get; private set; }
+        internal DateTime MonotonicAnchorUtc { get; private set; }
+        internal long MonotonicAnchorTimestamp { get; private set; }
+
+        // Records the anchor on a newly built entry, before it is shared. Returns this entry.
+        internal CacheEntry WithMonotonicAnchor(DateTime anchorUtc, long anchorTimestamp)
+        {
+            HasMonotonicAnchor = true;
+            MonotonicAnchorUtc = EnsureUtc(anchorUtc);
+            MonotonicAnchorTimestamp = anchorTimestamp;
+            return this;
+        }
+
+        // Copies source's anchor, if any, onto a newly built copy of it, before it is shared. Returns this entry.
+        internal CacheEntry WithMonotonicAnchorOf(CacheEntry source)
+        {
+            return source != null && source.HasMonotonicAnchor
+                ? WithMonotonicAnchor(source.MonotonicAnchorUtc, source.MonotonicAnchorTimestamp)
+                : this;
+        }
+
         /// <summary> Initializes a new instance of the <see cref="CacheEntry"/> class without trailer fields. </summary>
         public CacheEntry(
             string key,
@@ -262,7 +288,7 @@ namespace TurboHTTP.Cache
                 staleWhileRevalidate: StaleWhileRevalidate,
                 alwaysValidate: AlwaysValidate,
                 noStaleReuse: NoStaleReuse,
-                trailers: Trailers);
+                trailers: Trailers).WithMonotonicAnchorOf(this);
         }
 
         private static DateTime EnsureUtc(DateTime value)

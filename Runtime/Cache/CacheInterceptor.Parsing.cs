@@ -21,7 +21,6 @@ namespace TurboHTTP.Cache
             bool @public = false;
             bool mustRevalidate = false;
             bool onlyIfCached = false;
-            var sharedMaxAge = default(DeltaDirective);
             var maxAge = default(DeltaDirective);
             var staleWhileRevalidate = default(DeltaDirective);
             var minFresh = default(DeltaDirective);
@@ -52,9 +51,8 @@ namespace TurboHTTP.Cache
                         else if (string.Equals(name, "only-if-cached", StringComparison.OrdinalIgnoreCase))
                             onlyIfCached = true;
                         // RFC 9111 section 1.2.2: delta-seconds saturate at 2^31 instead of overflowing; RFC 5861
-                        // section 3 makes the stale-while-revalidate window delta-seconds too.
-                        else if (string.Equals(name, "s-maxage", StringComparison.OrdinalIgnoreCase))
-                            sharedMaxAge.Read(argument);
+                        // section 3 makes the stale-while-revalidate window delta-seconds too. s-maxage is not read:
+                        // it applies only to shared caches (section 5.2.2.10) and this cache is a private one.
                         else if (string.Equals(name, "max-age", StringComparison.OrdinalIgnoreCase))
                             maxAge.Read(argument);
                         else if (string.Equals(name, "stale-while-revalidate", StringComparison.OrdinalIgnoreCase))
@@ -71,8 +69,6 @@ namespace TurboHTTP.Cache
                 @private,
                 @public,
                 mustRevalidate,
-                sharedMaxAge.Value,
-                sharedMaxAge.Invalid,
                 maxAge.Value,
                 maxAge.Invalid,
                 staleWhileRevalidate.Value,
@@ -192,26 +188,14 @@ namespace TurboHTTP.Cache
         private static DateTime? ResolveExpiry(
             DateTime nowUtc,
             CacheControlDirectives cacheControl,
-            HttpHeaders headers,
-            bool isSharedCache)
+            HttpHeaders headers)
         {
-            // RFC 9111 Section 5.2.2.10: s-maxage applies only to shared caches. Section 4.2.1: a present but invalid
-            // lifetime directive makes the response stale; it never falls back to Expires (#458).
-            TimeSpan? freshnessLifetime;
-            if (isSharedCache && (cacheControl.SharedMaxAge.HasValue || cacheControl.SharedMaxAgeInvalid))
-            {
-                if (cacheControl.SharedMaxAgeInvalid)
-                    return nowUtc.AddSeconds(-1);
+            // RFC 9111 Section 5.2.2.10: s-maxage applies only to shared caches, so this private cache ignores it.
+            // Section 4.2.1: a present but invalid max-age makes the response stale; it never falls back to Expires (#458).
+            if (cacheControl.MaxAgeInvalid)
+                return nowUtc.AddSeconds(-1);
 
-                freshnessLifetime = cacheControl.SharedMaxAge;
-            }
-            else
-            {
-                if (cacheControl.MaxAgeInvalid)
-                    return nowUtc.AddSeconds(-1);
-
-                freshnessLifetime = cacheControl.MaxAge;
-            }
+            var freshnessLifetime = cacheControl.MaxAge;
 
             if (!freshnessLifetime.HasValue)
             {
