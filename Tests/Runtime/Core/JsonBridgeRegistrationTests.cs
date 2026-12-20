@@ -145,10 +145,14 @@ namespace TurboHTTP.Tests.Core
                     await oauth.Client.GetValidTokenAsync(Key, NewRefreshRequest(), CancellationToken.None);
                     Assert.Fail("Token parsing without TurboHTTP.JSON must fail.");
                 }
-                catch (InvalidOperationException ex)
+                catch (OAuthException ex)
                 {
-                    StringAssert.Contains("TurboHTTP.JSON", ex.Message);
-                    StringAssert.Contains("OAuth token parsing", ex.Message);
+                    // #1448 types token-response failures as OAuthException; the bridge's error, which
+                    // names the missing module, stays the inner exception (#1513).
+                    var inner = ex.InnerException as InvalidOperationException;
+                    Assert.IsNotNull(inner, "the missing-module error is the inner exception: " + ex);
+                    StringAssert.Contains("TurboHTTP.JSON", inner.Message);
+                    StringAssert.Contains("OAuth token parsing", inner.Message);
                 }
             });
         }
