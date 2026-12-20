@@ -166,7 +166,6 @@ namespace TurboHTTP.Tests.Files
 
         [TestCase("text/plain\r")]
         [TestCase("text/plain\nX-Evil: 1")]
-        [TestCase("text/plain\0")]
         [TestCase("text/plain\u007f")]
         [TestCase("text/plain;\tcharset=utf-8")]
         [TestCase("text/plaïn")]
@@ -188,6 +187,18 @@ namespace TurboHTTP.Tests.Files
 
             var ex = Assert.Throws<ArgumentException>(
                 () => builder.AddFile("f", "a.txt", new byte[] { 65 }, contentType));
+            Assert.AreEqual("contentType", ex.ParamName);
+        }
+
+        [Test]
+        public void AddFile_ContentTypeWithTrailingNul_Throws()
+        {
+            // Not a [TestCase] argument: IL2CPP drops a trailing NUL from an attribute string, which left
+            // the valid "text/plain"; a NUL in a method-body literal survives (#1514, #321).
+            var builder = new MultipartFormDataBuilder();
+
+            var ex = Assert.Throws<ArgumentException>(
+                () => builder.AddFile("f", "a.txt", new byte[] { 65 }, "text/plain" + (char)0));
             Assert.AreEqual("contentType", ex.ParamName);
         }
 

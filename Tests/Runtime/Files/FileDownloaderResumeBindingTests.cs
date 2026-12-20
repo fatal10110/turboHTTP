@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
@@ -396,27 +395,41 @@ namespace TurboHTTP.Tests.Files
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
                 TestRequirements.IgnoreEnvironment("Creating a symbolic link needs Developer Mode or elevation on Windows.");
 
-            Process process;
+            // symlink(2) through libc, not Process.Start("ln"): Android players have no ln to start (#1519).
+            int result;
             try
             {
-                process = Process.Start(new ProcessStartInfo("ln")
-                {
-                    Arguments = "-s \"" + target + "\" \"" + link + "\"",
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                });
+                result = PosixSymlink.Create(target, link);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is DllNotFoundException || ex is EntryPointNotFoundException)
             {
-                TestRequirements.IgnoreEnvironment("ln is not available: " + ex.Message);
+                TestRequirements.IgnoreEnvironment("symlink(2) is not reachable through libc: " + ex.Message);
                 return;
             }
 
-            using (process)
+            Assert.AreEqual(0, result, "symlink(2) failed, errno " + Marshal.GetLastWin32Error());
+        }
+
+        private static class PosixSymlink
+        {
+            // Glibc's "libc.so" is a linker script, so Linux falls back to the versioned name.
+            internal static int Create(string target, string link)
             {
-                process.WaitForExit();
-                Assert.AreEqual(0, process.ExitCode, "ln -s failed");
+                try
+                {
+                    return SymlinkLibc(target, link);
+                }
+                catch (DllNotFoundException)
+                {
+                    return SymlinkLibc6(target, link);
+                }
             }
+
+            [DllImport("libc", EntryPoint = "symlink", SetLastError = true, CharSet = CharSet.Ansi, BestFitMapping = false, ThrowOnUnmappableChar = true)]
+            private static extern int SymlinkLibc(string target, string linkPath);
+
+            [DllImport("libc.so.6", EntryPoint = "symlink", SetLastError = true, CharSet = CharSet.Ansi, BestFitMapping = false, ThrowOnUnmappableChar = true)]
+            private static extern int SymlinkLibc6(string target, string linkPath);
         }
 
         private static byte[] Gzip(byte[] data)

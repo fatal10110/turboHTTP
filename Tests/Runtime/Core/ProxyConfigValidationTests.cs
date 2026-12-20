@@ -87,7 +87,6 @@ namespace TurboHTTP.Tests.Core
 
         [TestCase("corp:alice", "pass")]
         [TestCase("alice\r\nX-Injected: 1", "pass")]
-        [TestCase("alice", "pa\u0000ss")]
         [TestCase("alice", "pa\u007Fss")]
         public void Validate_CredentialsBasicCannotSend_ThrowsWithoutEchoingThem(string user, string password)
         {
@@ -103,6 +102,68 @@ namespace TurboHTTP.Tests.Core
             Assert.AreEqual("Credentials", ex.ParamName);
             StringAssert.Contains("RFC 7617", ex.Message);
             StringAssert.DoesNotContain("alice", ex.ToString());
+        }
+
+        // ---- #1513: NUL cases of the #1089 rule, in method bodies rather than [TestCase] arguments
+        // (IL2CPP drops a trailing NUL from an attribute string; a method-body literal keeps it, #1514) ----
+
+        private const char Nul = (char)0;
+
+        [Test]
+        public void CanSend_NulInEitherPart_IsRefused()
+        {
+            Assert.IsFalse(ProxyBasicCredentials.CanSend("alice", "pa" + Nul + "ss"), "NUL in the password");
+            Assert.IsFalse(ProxyBasicCredentials.CanSend("al" + Nul + "ice", "pass"), "NUL in the user name");
+            Assert.IsFalse(ProxyBasicCredentials.CanSend("alice", "pass" + Nul), "trailing NUL");
+            Assert.IsTrue(ProxyBasicCredentials.CanSend("alice", "pass"));
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void Validate_NulInCredentials_ThrowsWithoutEchoingThem(bool inUserName)
+        {
+            var user = inUserName ? "al" + Nul + "ice" : "alice";
+            var password = inUserName ? "pass" : "pa" + Nul + "ss";
+            var credential = new NetworkCredential(user, password);
+
+            // Validate checks what NetworkCredential returns, which is also what the proxy hop sends: TurboHTTP
+            // never sees the strings given to its constructor. If this runtime's NetworkCredential changed
+            // them, the check below would test other values, so that is reported first (#1513).
+            Assert.AreEqual(user, credential.UserName, "NetworkCredential changed a user name with a NUL");
+            Assert.AreEqual(password, credential.Password, "NetworkCredential changed a password with a NUL");
+
+            var settings = new ProxySettings
+            {
+                Address = new Uri("http://proxy-1513.example:3128"),
+                Credentials = credential,
+                AllowPlaintextProxyAuth = true
+            };
+
+            var ex = Assert.Throws<ArgumentException>(() => settings.Validate());
+
+            Assert.AreEqual("Credentials", ex.ParamName);
+            StringAssert.Contains("RFC 7617", ex.Message);
+            StringAssert.DoesNotContain("alice", ex.ToString());
+            StringAssert.DoesNotContain("al" + Nul + "ice", ex.ToString());
+        }
+
+        [Test]
+        public void EnvironmentProxy_PercentEncodedNulInUserInfo_IsRejectedBeforeNetworkCredential()
+        {
+            // The variable's userinfo is percent-decoded and checked as raw strings before TurboHTTP builds a
+            // NetworkCredential from it, so a %00 never reaches the proxy hop.
+            WithEnvironment("HTTP_PROXY", "http://env-user:env-secret%00-1513@proxy-1513.example:3128", () =>
+            {
+                var ex = Assert.Throws<UHttpException>(() => ProxyEnvironmentResolver.Resolve(
+                    new Uri("http://api-1513.example/x"),
+                    new ProxySettings { AllowPlaintextProxyAuth = true }));
+
+                Assert.AreEqual(UHttpErrorType.InvalidRequest, ex.HttpError.Type);
+                StringAssert.Contains("HTTP_PROXY", ex.Message);
+                StringAssert.Contains("RFC 7617", ex.Message);
+                StringAssert.DoesNotContain("env-secret", ex.ToString());
+                StringAssert.DoesNotContain("env-user", ex.ToString());
+            });
         }
 
         // ---- #551 ----

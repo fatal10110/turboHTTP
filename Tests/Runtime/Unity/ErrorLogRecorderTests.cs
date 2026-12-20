@@ -10,17 +10,19 @@ namespace TurboHTTP.Tests.UnityModule
         [Test]
         public void InfoLineFromAnotherThread_InsideTheWindow_IsNotAnError()
         {
+            // Created and disposed on the test (main) thread: Unity registers a log callback only from the
+            // main thread (#1513); AssertAsync.Run runs its delegate on a worker.
+            using var errors = new ErrorLogRecorder();
+
             AssertAsync.Run(async () =>
             {
-                using var errors = new ErrorLogRecorder();
-
                 // The shape of the device runner's heartbeat, logged off the main thread like the runner's.
                 // logMessageReceivedThreaded runs on the logging thread, so it has run once Task.Run completed.
                 await Task.Run(() => Debug.Log("TURBOHTTP_DEVICE_HEARTBEAT n=1 up_s=1 test=ErrorLogRecorderTests")).ConfigureAwait(false);
-
-                Assert.GreaterOrEqual(errors.ObservedCount, 1, "the recorder saw the line, so the window was open");
-                errors.AssertNone("a [Log] line is not an error");
             });
+
+            Assert.GreaterOrEqual(errors.ObservedCount, 1, "the recorder saw the line, so the window was open");
+            errors.AssertNone("a [Log] line is not an error");
         }
 
         [Test]

@@ -542,6 +542,26 @@ namespace TurboHTTP.Unity
             Action action,
             CancellationToken cancellationToken = default)
         {
+            return ExecuteInOrderCoreAsync(action, cancellationToken, lifecycle: false);
+        }
+
+        /// <summary>
+        /// <see cref="ExecuteInOrderAsync"/> for lifecycle callbacks that backpressure must never drop
+        /// (#90) nor reorder (#1478): where the user lane's policy would reject, evict or shed the work,
+        /// it waits in the queue's lifecycle lane and runs after every user item queued before it and
+        /// before the user items queued after it. The user lane's capacity is unchanged; the caller bounds
+        /// its lifecycle work (one item per lifecycle event).
+        /// </summary>
+        internal static Task ExecuteLifecycleInOrderAsync(Action action)
+        {
+            return ExecuteInOrderCoreAsync(action, CancellationToken.None, lifecycle: true);
+        }
+
+        private static Task ExecuteInOrderCoreAsync(
+            Action action,
+            CancellationToken cancellationToken,
+            bool lifecycle)
+        {
             if (action == null) throw new ArgumentNullException(nameof(action));
             if (cancellationToken.IsCancellationRequested)
                 return Task.FromCanceled(cancellationToken);
@@ -567,7 +587,7 @@ namespace TurboHTTP.Unity
             if (unavailable != null)
                 return Task.FromException(unavailable);
 
-            return ExecuteQueuedAsync(action, cancellationToken, MainThreadDispatcherWorkKind.User);
+            return ExecuteQueuedAsync(action, cancellationToken, MainThreadDispatcherWorkKind.User, lifecycle);
         }
 
         /// <summary>
@@ -754,7 +774,8 @@ namespace TurboHTTP.Unity
         private static async Task ExecuteQueuedAsync(
             Action action,
             CancellationToken cancellationToken,
-            MainThreadDispatcherWorkKind workKind)
+            MainThreadDispatcherWorkKind workKind,
+            bool lifecycle = false)
         {
             var tcs = new TaskCompletionSource<bool>(
                 TaskCreationOptions.RunContinuationsAsynchronously);
@@ -801,7 +822,7 @@ namespace TurboHTTP.Unity
 
             try
             {
-                await WorkQueue.EnqueueAsync(workItem, workKind, cancellationToken).ConfigureAwait(false);
+                await WorkQueue.EnqueueAsync(workItem, workKind, cancellationToken, lifecycle).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {

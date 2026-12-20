@@ -13,10 +13,10 @@ namespace TurboHTTP.UniTask
         private static int _defaultPlayerLoopTiming = (int)PlayerLoopTiming.Update;
 
         /// <summary>
-        /// Player-loop timing the adapters yield to before returning a response when the call passes none.
-        /// The default, <see cref="PlayerLoopTiming.Update"/>, adds no yield: the result is returned where the
-        /// response await resumed, which is the main thread only when the call started on the main thread.
-        /// Any other value resumes on the main thread in that player-loop phase, from any calling thread.
+        /// Player-loop timing the adapters return a response in when the call passes none. Every value
+        /// resumes on the main thread, from any calling thread. The default, <see cref="PlayerLoopTiming.Update"/>,
+        /// adds no yield when the response await already resumed on the main thread (a call started there);
+        /// from a worker thread it yields to Update like any other timing.
         /// </summary>
         public static PlayerLoopTiming DefaultPlayerLoopTiming
         {
