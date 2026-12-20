@@ -7,6 +7,9 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
+using TurboHTTP.Core;
+using TurboHTTP.Tests.Transport;
+using TurboHTTP.Tests.Transport.Tls;
 using TurboHTTP.WebSocket;
 using TurboHTTP.WebSocket.Transport;
 
@@ -104,6 +107,50 @@ namespace TurboHTTP.Tests.WebSocket
                 Assert.IsInstanceOf<WebSocketException>(ex);
                 Assert.AreEqual(WebSocketError.ProxyAuthenticationRequired, ((WebSocketException)ex).Error);
                 Assert.AreEqual(1, proxy.AcceptCount);
+            });
+        }
+
+        [Test]
+        public void Wss_ProxyAuth407WithConnectionClose_ReconnectsWithCredentials()
+        {
+            AssertAsync.Run(async () =>
+            {
+                // The issue's wss:// case end to end: the reconnect happens before the TLS handshake,
+                // which then runs inside the authenticated tunnel. BouncyCastle carries the committed
+                // localhost test certificate, as in WebSocketBouncyCastleTlsTests.
+                TestRequirements.RequireBouncyCastle();
+                using var certificate = LocalTlsTestServer.TryCreateLocalhostCertificate();
+                if (certificate == null)
+                    TestRequirements.IgnoreEnvironment("The committed test certificate (TestLocalhostCertificate) could not be loaded in this runtime.");
+
+                using var server = new WebSocketTestServer(new WebSocketTestServerOptions
+                {
+                    ServerCertificate = certificate
+                });
+                using var proxy = new WebSocketTestProxyServer(
+                    username: "user",
+                    password: "pass",
+                    authChallengeConnectionClose: true);
+                await using var client = new WebSocketClient(new RawSocketWebSocketTransport());
+
+                var options = new WebSocketConnectionOptions
+                {
+                    AllowCleartext = true,
+                    TlsBackend = TlsBackend.BouncyCastle,
+                    HandshakeTimeout = TimeSpan.FromSeconds(10),
+                    PingInterval = TimeSpan.Zero,
+                    ProxySettings = new WebSocketProxySettings(
+                        new Uri("http://127.0.0.1:" + proxy.Port),
+                        new ProxyCredentials("user", "pass"))
+                };
+
+                await client.ConnectAsync(server.CreateSecureUri("/wss-proxy-auth-close"), options, CancellationToken.None)
+                    .ConfigureAwait(false);
+                await client.SendAsync("wss-ok", CancellationToken.None).ConfigureAwait(false);
+                using var message = await client.ReceiveAsync(CancellationToken.None).ConfigureAwait(false);
+
+                Assert.AreEqual("wss-ok", message.Text);
+                Assert.AreEqual(1, proxy.AuthenticatedConnectCount);
             });
         }
 
