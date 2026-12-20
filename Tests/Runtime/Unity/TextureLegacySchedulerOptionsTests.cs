@@ -1,0 +1,63 @@
+#pragma warning disable CS0618 // exercises the obsolete TextureOptions scheduler members (#997)
+using System.Text.RegularExpressions;
+using NUnit.Framework;
+using TurboHTTP.Unity;
+using UnityEngine;
+using UnityEngine.TestTools;
+
+namespace TurboHTTP.Tests.UnityModule
+{
+    /// <summary>
+    /// The obsolete per-request <see cref="TextureOptions.MaxConcurrentDecodes"/> and
+    /// <see cref="TextureOptions.MaxQueuedDecodes"/> keep seeding the shared scheduler while it has
+    /// its defaults, and a later request with different values is no longer ignored silently (#997).
+    /// </summary>
+    public class TextureLegacySchedulerOptionsTests
+    {
+        [SetUp]
+        public void SetUp()
+        {
+            TextureDecodeScheduler.ResetStaticState();
+            Texture2DHandler.ResetStaticState();
+        }
+
+        [TearDown]
+        public void TearDown()
+        {
+            TextureDecodeScheduler.ResetStaticState();
+            Texture2DHandler.ResetStaticState();
+        }
+
+        [Test]
+        public void ApplyLegacySchedulerOptions_SecondRequestWithDifferentValues_WarnsThatItIsNotApplied()
+        {
+            LogAssert.Expect(LogType.Warning, new Regex("legacy scheduler controls"));
+            Texture2DHandler.ApplyLegacySchedulerOptions(new TextureOptions { MaxConcurrentDecodes = 3 });
+            Assert.AreEqual(3, TextureDecodeScheduler.Shared.GetOptions().MaxConcurrentDecodes, "the first request seeds the scheduler");
+
+            LogAssert.Expect(
+                LogType.Warning,
+                new Regex(@"MaxConcurrentDecodes=5 and MaxQueuedDecodes=128 were not applied.*MaxConcurrentDecodes=3"));
+            Texture2DHandler.ApplyLegacySchedulerOptions(new TextureOptions { MaxConcurrentDecodes = 5 });
+
+            Assert.AreEqual(3, TextureDecodeScheduler.Shared.GetOptions().MaxConcurrentDecodes, "behavior is kept: first caller wins");
+            LogAssert.NoUnexpectedReceived();
+        }
+
+        [Test]
+        public void ApplyLegacySchedulerOptions_SameIgnoredValuesRepeated_WarnsOnce()
+        {
+            LogAssert.Expect(LogType.Warning, new Regex("legacy scheduler controls"));
+            Texture2DHandler.ApplyLegacySchedulerOptions(new TextureOptions { MaxConcurrentDecodes = 3 });
+
+            LogAssert.Expect(LogType.Warning, new Regex("MaxConcurrentDecodes=5 and MaxQueuedDecodes=128 were not applied"));
+            Texture2DHandler.ApplyLegacySchedulerOptions(new TextureOptions { MaxConcurrentDecodes = 5 });
+            Texture2DHandler.ApplyLegacySchedulerOptions(new TextureOptions { MaxConcurrentDecodes = 5 });
+
+            // Equal to the active configuration: applied already, nothing to warn about.
+            Texture2DHandler.ApplyLegacySchedulerOptions(new TextureOptions { MaxConcurrentDecodes = 3 });
+
+            LogAssert.NoUnexpectedReceived();
+        }
+    }
+}

@@ -1,3 +1,4 @@
+#pragma warning disable CS0618 // exercises the obsolete TextureOptions members, which keep their behavior (#997)
 using System;
 using System.Net;
 using NUnit.Framework;

@@ -63,6 +63,8 @@ public sealed class TurboHTTP.Unity.Decoders.DecoderRegistryBuilder
   public .ctor()
   public TurboHTTP.Unity.Decoders.DecoderRegistryBuilder AddAudioDecoder(TurboHTTP.Unity.Decoders.IAudioDecoder decoder)
   public TurboHTTP.Unity.Decoders.DecoderRegistryBuilder AddImageDecoder(TurboHTTP.Unity.Decoders.IImageDecoder decoder)
+  public TurboHTTP.Unity.Decoders.DecoderRegistryBuilder SetMaxAudioDecodeConcurrency(int maxConcurrency)
+  public TurboHTTP.Unity.Decoders.DecoderRegistryBuilder SetMaxImageDecodeConcurrency(int maxConcurrency)
 public sealed class TurboHTTP.Unity.Decoders.DecoderRoutingPolicy
   public .ctor()
   public TurboHTTP.Unity.Decoders.DecoderRoutingPolicy Clone()
@@ -327,10 +329,12 @@ public sealed class TurboHTTP.Unity.TextureDecodeSchedulerOptions
   public int MaxQueuedDecodes { get; set; }
   public void Validate()
 public sealed class TurboHTTP.Unity.TextureOptions
+  [Obsolete] public System.Nullable<long> MaxSourceBytes { get; set; }
+  [Obsolete] public int MaxConcurrentDecodes { get; set; }
+  [Obsolete] public int MaxQueuedDecodes { get; set; }
   public .ctor()
   public System.Nullable<long> MaxBodyBytes { get; set; }
   public System.Nullable<long> MaxPixels { get; set; }
-  public System.Nullable<long> MaxSourceBytes { get; set; }
   public UnityEngine.TextureFormat Format { get; set; }
   public bool EnableThreadedDecode { get; set; }
   public bool Linear { get; set; }
@@ -340,8 +344,6 @@ public sealed class TurboHTTP.Unity.TextureOptions
   public bool WarmupManagedDecoders { get; set; }
   public const long DefaultMaxPixels = 16777216
   public const long DefaultMaxSourceBytes = 67108864
-  public int MaxConcurrentDecodes { get; set; }
-  public int MaxQueuedDecodes { get; set; }
   public int ThreadedDecodeMinBytes { get; set; }
   public int ThreadedDecodeMinPixels { get; set; }
 public sealed class TurboHTTP.Unity.UnityAtomicWriteOptions
