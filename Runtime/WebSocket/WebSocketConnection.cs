@@ -338,7 +338,10 @@ namespace TurboHTTP.WebSocket
                     "ConnectAsync requires the connection to be in None state. Current state: " + State + ".");
             }
 
-            options = options?.Clone() ?? new WebSocketConnectionOptions();
+            // #1140: the options are a private copy the caller made once at its public entry point
+            // (WebSocketClient, ResilientWebSocketClient: the connection is internal), so they are not cloned
+            // again here; they are still validated for direct callers (tests).
+            options = options ?? new WebSocketConnectionOptions();
             options.Validate();
 
             _transport = transport;
@@ -364,8 +367,13 @@ namespace TurboHTTP.WebSocket
                 // #309: a host without a wire form (Host header, CONNECT authority) fails the
                 // handshake before any transport, built-in or custom, opens a socket. The message
                 // does not contain the host.
-                if (!WireHost.TryFromUri(uri, out _, out var hostError))
+                if (!WireHost.TryFromUri(uri, out var wireHost, out var hostError))
                     throw new WebSocketException(WebSocketError.HandshakeFailed, hostError);
+
+                // #1140: the cleartext policy (#85) holds for every transport, built-in or custom: a ws://
+                // target or an http:// proxy leg the options or the platform refuse fails here, before
+                // the transport is called (CleartextNotPermitted, not retryable).
+                WebSocketCleartextGuard.ThrowIfNotPermitted(uri, wireHost, options);
 
                 using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(ct, lifecycleToken);
                 handshakeCts.CancelAfter(options.HandshakeTimeout);
