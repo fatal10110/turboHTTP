@@ -440,7 +440,7 @@ namespace TurboHTTP.Cache
             }
         }
 
-        private readonly struct CacheControlDirectives
+        internal readonly struct CacheControlDirectives
         {
             public readonly bool NoStore;
             public readonly bool NoCache;

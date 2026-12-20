@@ -1,0 +1,2 @@
+Basic
+Digest realm="a", qop="auth", Basic realm="b"

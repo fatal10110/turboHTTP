@@ -1,0 +1,3 @@
+Digest
+Basic realm=a
+Digest nonce="n", realm="r"

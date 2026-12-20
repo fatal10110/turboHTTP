@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Security.Cryptography;
 using System.Threading;
+using TurboHTTP.Tests;
 
 namespace TurboHTTP.Tools.Fuzz
 {
@@ -160,7 +161,7 @@ namespace TurboHTTP.Tools.Fuzz
             }
 
             Directory.CreateDirectory(artifacts);
-            var mutator = new Mutator(seed);
+            var mutator = new SeededMutator(seed);
             var signatures = new Dictionary<string, int>(StringComparer.Ordinal);
             using var watchdog = new Watchdog(name, timeoutMs, memoryMb, artifacts);
             var clock = Stopwatch.StartNew();

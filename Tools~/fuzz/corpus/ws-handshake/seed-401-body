@@ -1,0 +1,5 @@
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Basic realm="ws"
+Content-Length: 5
+
+nope!

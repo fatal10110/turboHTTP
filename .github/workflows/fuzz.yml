@@ -20,6 +20,14 @@ on:
       - "Runtime/Core/HttpHeaders*.cs"
       - "Runtime/WebSocket/**"
       - "Runtime/JSON/**"
+      # The set-cookie, inflate-layer and cache-headers targets (#901).
+      - "Runtime/Middleware/CookieJar*.cs"
+      - "Runtime/Middleware/InflateLayerStream.cs"
+      - "Runtime/Middleware/DecompressionBudget.cs"
+      # Parsing.cs (freshness), Variants.cs (Vary) and CacheInterceptor.cs (CacheControlDirectives, MaxVaryHeaders).
+      - "Runtime/Cache/CacheInterceptor*.cs"
+      - "Runtime/Cache/CacheDeltaSeconds.cs"
+      - "Tests/Runtime/SeededMutator.cs"
       - ".github/workflows/fuzz.yml"
   schedule:
     - cron: "23 4 * * 1"
@@ -54,7 +62,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [h1-response, h1-chunked-body, hpack, h2-frames, h2-connection, ws-frames, ws-inflate, json]
+        target: [h1-response, h1-chunked-body, hpack, h2-frames, h2-connection, ws-frames, ws-inflate, json,
+          set-cookie, cache-headers, auth-challenge, connect-reply, ws-handshake, inflate-layer]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -91,12 +100,34 @@ jobs:
           clang -O2 -fsanitize=fuzzer libfuzzer-dotnet.cc -o libfuzzer-dotnet
           echo "LIBFUZZER_DOTNET=$PWD/libfuzzer-dotnet" >> "$GITHUB_ENV"
 
+      # The libFuzzer work corpus (.build/fuzz/work/<target>) carries over between runs (#902): every run
+      # restores the newest one saved for its target (a pull request reads the default branch's), and the
+      # weekly and manual runs save theirs under a new key, so each one starts where the last one stopped.
+      - name: Restore the work corpus
+        uses: actions/cache/restore@v6
+        with:
+          path: .build/fuzz/work/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+
       - name: Fuzz ${{ matrix.target }}
         env:
           TARGET: ${{ matrix.target }}
           RUNS: ${{ github.event_name == 'workflow_dispatch' && inputs.runs || '1000000' }}
           SECONDS_BUDGET: ${{ github.event_name == 'pull_request' && '600' || (github.event_name == 'workflow_dispatch' && inputs.seconds || '3600') }}
-        run: '"Tools~/fuzz/run.sh" --driver libfuzzer --target "$TARGET" --runs "$RUNS" --time "$SECONDS_BUDGET"'
+          # Pull requests keep seed 1 (reproducible); the weekly and manual runs take the run number, so each
+          # one explores a different mutation sequence. run.sh prints the seed it uses (#902).
+          SEED: ${{ github.event_name == 'pull_request' && '1' || github.run_number }}
+        run: |
+          echo "fuzz seed: $SEED"
+          "Tools~/fuzz/run.sh" --driver libfuzzer --target "$TARGET" --runs "$RUNS" --time "$SECONDS_BUDGET" --seed "$SEED"
+
+      - name: Save the work corpus
+        if: always() && github.event_name != 'pull_request'
+        uses: actions/cache/save@v6
+        with:
+          path: .build/fuzz/work/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - uses: actions/upload-artifact@v7
         if: always()

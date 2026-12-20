@@ -1,0 +1,8 @@
+HTTP/1.1 407 Auth
+X-A: first
+  folded
+	more 
+ 
+X-B: b
+
+tunnel

@@ -17,3 +17,5 @@ using System.Runtime.CompilerServices;
 [assembly: InternalsVisibleTo("TurboHTTP.Tests.Runtime")]
 // The soak and lossy-network harness (Tools~/soak, not shipped): pool counters (#114).
 [assembly: InternalsVisibleTo("TurboHTTP.Soak")]
+// The parser fuzz harness (Tools~/fuzz, not shipped): the auth-challenge target (#901).
+[assembly: InternalsVisibleTo("TurboHTTP.Fuzz")]

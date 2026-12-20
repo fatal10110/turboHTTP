@@ -27,26 +27,38 @@ namespace TurboHTTP.Tools.Fuzz
                 ["ws-frames"] = WsFrames(),
                 ["ws-inflate"] = WsInflate(),
                 ["json"] = Json(),
+                ["set-cookie"] = SetCookie(),
+                ["cache-headers"] = CacheHeaders(),
+                ["auth-challenge"] = AuthChallenge(),
+                ["connect-reply"] = ConnectReply(),
+                ["ws-handshake"] = WsHandshake(),
+                ["inflate-layer"] = InflateLayer(),
             };
         }
 
-        private static List<(string, byte[])> H1Response() => Ascii(
-            ("content-length", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain\r\n\r\nhello"),
-            ("chunked-trailers", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Trailer\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-Trailer: t\r\n\r\n"),
-            ("100-continue", "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
-            ("103-then-404", "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 404 Not Found\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 4\r\n\r\nnope"),
-            ("obs-fold", "HTTP/1.1 200 OK\r\nX-Folded: a\r\n b\r\nContent-Length: 0\r\n\r\n"),
-            ("bare-lf", "HTTP/1.1 200 OK\nContent-Length: 3\n\nabc"),
-            ("204-with-length", "HTTP/1.1 204 No Content\r\nContent-Length: 10\r\n\r\n"),
-            ("304", "HTTP/1.1 304 Not Modified\r\nETag: \"x\"\r\nContent-Length: 7\r\n\r\n"),
-            ("read-to-end", "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nread to end body"),
-            ("te-gzip-chunked", "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"),
-            ("duplicate-content-length", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello"),
-            ("te-and-content-length", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n3\r\nabc\r\n0\r\n\r\n"),
-            ("upper-hex-chunk", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n"),
-            ("101", "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"),
-            ("empty-reason", "HTTP/1.1 500 \r\nContent-Length: 1\r\n\r\nx"),
-            ("keep-alive-http10", "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nhi"));
+        // [method][raw response]: the first byte indexes Targets.H1Methods (0 GET, 1 POST, 5 HEAD).
+        private static List<(string, byte[])> H1Response() => Prefixed(
+            ("content-length", 0, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain\r\n\r\nhello"),
+            ("head-content-length", 5, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"),
+            ("head-chunked", 5, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"),
+            ("post-201", 1, "HTTP/1.1 201 Created\r\nLocation: /r/1\r\nContent-Length: 2\r\n\r\nok"),
+            ("options-no-body", 6, "HTTP/1.1 204 No Content\r\nAllow: GET, HEAD\r\n\r\n"),
+            ("delete-read-to-end", 3, "HTTP/1.0 200 OK\r\n\r\ngone"),
+            ("chunked-trailers", 0, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Trailer\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-Trailer: t\r\n\r\n"),
+            ("100-continue", 0, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+            ("103-then-404", 0, "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 404 Not Found\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 4\r\n\r\nnope"),
+            ("obs-fold", 0, "HTTP/1.1 200 OK\r\nX-Folded: a\r\n b\r\nContent-Length: 0\r\n\r\n"),
+            ("bare-lf", 0, "HTTP/1.1 200 OK\nContent-Length: 3\n\nabc"),
+            ("204-with-length", 0, "HTTP/1.1 204 No Content\r\nContent-Length: 10\r\n\r\n"),
+            ("304", 0, "HTTP/1.1 304 Not Modified\r\nETag: \"x\"\r\nContent-Length: 7\r\n\r\n"),
+            ("read-to-end", 0, "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nread to end body"),
+            ("te-gzip-chunked", 0, "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"),
+            ("duplicate-content-length", 0, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello"),
+            ("te-and-content-length", 0, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n3\r\nabc\r\n0\r\n\r\n"),
+            ("upper-hex-chunk", 0, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n"),
+            ("101", 0, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"),
+            ("empty-reason", 0, "HTTP/1.1 500 \r\nContent-Length: 1\r\n\r\nx"),
+            ("keep-alive-http10", 0, "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nhi"));
 
         private static List<(string, byte[])> H1ChunkedBody()
         {
@@ -321,6 +333,148 @@ namespace TurboHTTP.Tools.Fuzz
         {
             (byte)(id >> 8), (byte)id, (byte)(value >> 24), (byte)(value >> 16), (byte)(value >> 8), (byte)value,
         };
+
+        // [origin selector][Set-Cookie values separated by LF]: Targets.CookieOrigins, 0 is
+        // https://www.example.com/a/b/c. Values from Tests/Runtime/Middleware/CookieJar*Tests.cs and RFC 6265.
+        private static List<(string, byte[])> SetCookie() => Prefixed(
+            ("simple", 0, "sid=1; Path=/"),
+            ("replace", 0, "a=1; Path=/\nb=2; Path=/\na=3; Path=/"),
+            ("max-age-delete", 0, "a=1; Path=/\nb=2; Path=/\na=; Path=/; Max-Age=0\na=4; Path=/"),
+            ("empty-domain", 0, "sid=1; Path=/; Domain=example.com; Domain="),
+            ("last-domain-wins", 0, "sid=1; Path=/; Domain=other.test; Domain=example.com"),
+            ("foreign-domain", 0, "sid=1; Path=/; Domain=example.com; Domain=other.test"),
+            ("expires-secure-httponly", 0, "id=a3fWa; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Secure; HttpOnly\nid2=b; Expires=Thu, 01 Jan 2099 00:00:00 GMT"),
+            ("samesite-path", 0, "lang=en-US; Max-Age=3600; SameSite=Lax; Path=/a\nx=1; SameSite=Strict; Path=/a/b/\ny=2; SameSite=None; Secure"),
+            ("prefixes", 0, "__Host-x=1; Secure; Path=/\n__Secure-y=2; Secure; Domain=example.com\n__Host-z=3; Path=/; Domain=www.example.com"),
+            ("max-age-forms", 0, "m1=1; Max-Age=+5\nm2=1; Max-Age=-1\nm3=1; Max-Age=99999999999999999999\nm4=1; Max-Age=1.5\nm5=1; max-age=60"),
+            ("quoted-and-control", 0, "q=\"quoted value\"; Path=/\nc=a\u0001b; Path=/\nnovalue\n=bare"),
+            ("cleartext-origin", 1, "s=1; Secure\nh=2; HttpOnly; Path=/; Domain=.example.com"),
+            ("subdomain", 2, "d=1; Domain=example.com; Path=/\ne=2; Domain=www.example.com\nf=3; Domain=com"),
+            ("ip-host", 3, "ip=1; Domain=192.0.2.1\nip2=2; Domain=0.2.1; Path=/x"),
+            ("localhost", 4, "l=1; Domain=localhost; Path=/\nport=2; Path=/"));
+
+        // Header field lines separated by LF. Cases from Tests/Runtime/Cache (CacheFreshnessClampTests, the
+        // CacheInterceptorTests parts, the Vary tests) and the HTTP-date forms of RFC 9110 Section 5.6.7.
+        private static List<(string, byte[])> CacheHeaders() => Ascii(
+            ("max-age-date", "Cache-Control: max-age=60\nDate: Thu, 01 Jan 2026 00:00:00 GMT"),
+            ("quoted-field-names", "Cache-Control: no-cache=\"set-cookie, max-age=600\", max-age=5"),
+            ("saturating-deltas", "Cache-Control: max-age=99999999999999999999, stale-while-revalidate=2147483649\nAge: 99999999999999999999"),
+            ("quoted-max-age-age", "Cache-Control: max-age=\"60\", stale-while-revalidate=30, private\nAge: 10"),
+            ("duplicate-lines", "Cache-Control: max-age=60, max-age=0\nCache-Control: no-store"),
+            ("invalid-max-age", "Cache-Control: max-age=abc, max-age=10\nExpires: Thu, 01 Jan 2026 01:00:00 GMT"),
+            ("expires-date", "Expires: Thu, 01 Jan 2026 01:00:00 GMT\nDate: Thu, 01 Jan 2026 00:00:00 GMT\nAge: 600"),
+            ("expires-zero", "Expires: 0\nDate: Thu, 01 Jan 2026 00:00:00 GMT"),
+            ("obsolete-date-forms", "Expires: Sunday, 06-Nov-94 08:49:37 GMT\nDate: Sun Nov  6 08:49:37 1994"),
+            ("date-range-ends", "Expires: Fri, 31 Dec 9999 23:59:59 GMT\nDate: Mon, 01 Jan 0001 00:00:00 GMT"),
+            ("request-directives", "Cache-Control: min-fresh=10, only-if-cached, s-maxage=5, must-revalidate, public, no-cache"),
+            ("negative-age", "Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\nAge: -1\nAge: 5\nCache-Control: max-age=-1"),
+            ("vary", "Vary: Accept-Encoding, accept-language\nVary: X-Api-Key, accept-encoding\nX-Api-Key: secret-api-key-value-1234\nAccept-Encoding: gzip"),
+            ("vary-wildcard", "Vary: Accept, *\nCache-Control: max-age=60"),
+            ("vary-many", "Vary: a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z, aa, bb, cc, dd, ee, ff, gg"));
+
+        // [scheme to look for][field values], separated by LF. RFC 9110 Section 11.6.1 examples and the
+        // challenge shapes the proxy tests use (Tests/Runtime/Transport/Proxy*).
+        private static List<(string, byte[])> AuthChallenge() => Ascii(
+            ("basic", "Basic\nBasic realm=\"simple\""),
+            ("rfc9110-newauth", "Basic\nNewauth realm=\"apps\", type=1, title=\"Login to \\\"apps\\\"\", Basic realm=\"simple\""),
+            ("digest-then-basic", "Basic\nDigest realm=\"a\", qop=\"auth\", Basic realm=\"b\""),
+            ("quoted-comma", "Basic\nDigest realm=\"x, Basic\", qop=auth"),
+            ("bearer-params", "Bearer\nBearer realm=\"example\", error=\"invalid_token\", error_description=\"expired\""),
+            ("token68", "Negotiate\nNegotiate YIIBhgYGKwYBBQUCoIIBejCCAXagGDAWBgkqhkiG9xIBAgIGCSqGSIb3EgECAg=="),
+            ("case", "basic\nBASIC realm=x"),
+            ("prefix-and-param-name", "Basic\nBasicX realm=\"a\"\nrealm=Basic, basic=\"x\""),
+            ("empty-elements", "Basic\n, , Basic\n\n"),
+            ("several-values", "Digest\nBasic realm=a\nDigest nonce=\"n\", realm=\"r\""));
+
+        // Raw CONNECT replies, from Tests/Runtime/Transport/ConnectReplyTests.cs and the proxy tests.
+        private static List<(string, byte[])> ConnectReply() => Ascii(
+            ("established", "HTTP/1.1 200 Connection Established\r\n\r\nTUNNEL"),
+            ("early-hints", "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 200 Connection Established\r\n\r\nTUNNEL"),
+            ("101", "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\nrest"),
+            ("100-then-200", "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n"),
+            ("obs-fold-407", "HTTP/1.1 407 Auth\r\nX-A: first\r\n  folded\r\n\tmore \r\n \r\nX-B: b\r\n\r\ntunnel"),
+            ("407-content-length", "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy\"\r\nContent-Length: 4\r\n\r\nnope"),
+            ("407-http10-keep-alive", "HTTP/1.0 407 Proxy Authentication Required\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n"),
+            ("content-length-list", "HTTP/1.1 407 X\r\nContent-Length: 5, 5\r\nContent-Length: 5\r\n\r\nhello"),
+            ("conflicting-lengths", "HTTP/1.1 407 X\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!"),
+            ("chunked", "HTTP/1.1 407 X\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"),
+            ("close", "HTTP/1.1 502 Bad Gateway\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n"),
+            ("bare-lf", "HTTP/1.1 200 OK\nVia: 1.1 proxy\n\n"));
+
+        // Server handshake responses for the RFC 6455 Section 4.2.2 example key (accept
+        // s3pPLMBiTxaQ9kYGzzVZhOxYgmo=), offered sub-protocols chat and superchat. Shapes from
+        // Tests/Runtime/WebSocket/WebSocketHandshakeHeadTests.cs and WebSocketFrameAndHandshakeEdgeTests.cs.
+        private static List<(string, byte[])> WsHandshake()
+        {
+            const string Ok = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzVZhOxYgmo=\r\n";
+            return Ascii(
+                ("accept", Ok + "\r\n"),
+                ("sub-protocol", Ok + "Sec-WebSocket-Protocol: chat\r\n\r\n"),
+                ("unoffered-sub-protocol", Ok + "Sec-WebSocket-Protocol: other\r\n\r\n"),
+                ("extensions-then-frame", Ok + "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover\r\n\r\n\u0081\u0002hi"),
+                ("interim", "HTTP/1.1 100 Continue\r\n\r\n" + Ok + "\r\n"),
+                ("token-lists", "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket, foo\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept:  s3pPLMBiTxaQ9kYGzzVZhOxYgmo= \r\n\r\n"),
+                ("obs-fold", Ok + "X-Info: a\r\n folded: b\r\n\r\n"),
+                ("wrong-accept", "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong\r\n\r\n"),
+                ("401-body", "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"ws\"\r\nContent-Length: 5\r\n\r\nnope!"),
+                ("403-chunked", "HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"),
+                ("truncated", "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"));
+        }
+
+        // [mode][body]: mode bit 0 gzip, bit 1 wire layer, bit 2 async reads, bits 3-6 log2 of the read size.
+        // Bodies built like Tests/Runtime/Middleware/DecompressionZlibAndMultiMemberTests.cs and
+        // InflateLayerStreamBoundaryTests.cs do: gzip, zlib, raw DEFLATE, multi-member, header flags, damage.
+        private static List<(string, byte[])> InflateLayer()
+        {
+            var text = Encoding.ASCII.GetBytes("hello hello hello, compressed body " + new string('x', 200));
+            var gzip = Compress(text, s => new GZipStream(s, CompressionLevel.Optimal, leaveOpen: true));
+            var zlib = Compress(text, s => new ZLibStream(s, CompressionLevel.Optimal, leaveOpen: true));
+            var raw = Compress(text, s => new DeflateStream(s, CompressionLevel.Optimal, leaveOpen: true));
+            var empty = Compress(Array.Empty<byte>(), s => new GZipStream(s, CompressionLevel.Optimal, leaveOpen: true));
+
+            // RFC 1952 Section 2.3: FEXTRA (xlen 2), FNAME and FCOMMENT before the same DEFLATE data and trailer.
+            var flagged = Concat(
+                Hex("1f8b081c00000000" + "00ff"), Hex("0200" + "abcd"), Encoding.ASCII.GetBytes("name.txt\0comment\0"),
+                Slice(gzip, 10, gzip.Length - 10));
+            var corruptTrailer = (byte[])gzip.Clone();
+            corruptTrailer[corruptTrailer.Length - 5] ^= 0x01;
+
+            byte Mode(bool isGzip, bool wire, bool isAsync, int log2) =>
+                (byte)((isGzip ? 1 : 0) | (wire ? 2 : 0) | (isAsync ? 4 : 0) | (log2 << 3));
+
+            return new List<(string, byte[])>
+            {
+                ("gzip", Concat(new[] { Mode(true, true, true, 12) }, gzip)),
+                ("gzip-sync-1-byte-reads", Concat(new[] { Mode(true, false, false, 0) }, gzip)),
+                ("gzip-multi-member", Concat(new[] { Mode(true, true, false, 6) }, gzip, gzip)),
+                ("gzip-header-flags", Concat(new[] { Mode(true, false, true, 4) }, flagged)),
+                ("gzip-empty-member", Concat(new[] { Mode(true, true, true, 9) }, empty)),
+                ("gzip-trailing-bytes", Concat(new[] { Mode(true, true, true, 8) }, gzip, Hex("0000"))),
+                ("gzip-corrupt-trailer", Concat(new[] { Mode(true, true, false, 10) }, corruptTrailer)),
+                ("gzip-truncated", Concat(new[] { Mode(true, true, true, 5) }, Slice(gzip, 0, gzip.Length / 2))),
+                ("zlib", Concat(new[] { Mode(false, true, true, 12) }, zlib)),
+                ("zlib-small-reads", Concat(new[] { Mode(false, false, false, 1) }, zlib)),
+                ("raw-deflate", Concat(new[] { Mode(false, true, true, 7) }, raw)),
+                ("raw-deflate-trailing", Concat(new[] { Mode(false, true, false, 3) }, raw, Hex("deadbeef"))),
+                ("empty", new[] { Mode(true, true, true, 0) }),
+            };
+        }
+
+        private static byte[] Compress(byte[] data, Func<Stream, Stream> encoder)
+        {
+            using var output = new MemoryStream();
+            using (var stream = encoder(output))
+                stream.Write(data, 0, data.Length);
+            return output.ToArray();
+        }
+
+        private static List<(string, byte[])> Prefixed(params (string Name, byte Prefix, string Text)[] items)
+        {
+            var list = new List<(string, byte[])>();
+            foreach (var (name, prefix, text) in items)
+                list.Add((name, Concat(new[] { prefix }, Encoding.Latin1.GetBytes(text))));
+            return list;
+        }
 
         private static List<(string, byte[])> Ascii(params (string Name, string Text)[] items)
         {
