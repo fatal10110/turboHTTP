@@ -246,14 +246,25 @@ namespace TurboHTTP.Transport.Tls
             => platform == VerifierPlatform.Linux ? LinuxUnsupportedDetail : NoVerifierDetail;
 
         /// <summary>
-        /// Installs the native verifier for this platform once; later calls are ignored. Returns
-        /// whether <paramref name="verifier"/> was installed.
+        /// Installs the native verifier for this platform once (first wins). Returns whether
+        /// <paramref name="verifier"/> is the installed one: true when this call installed it or an
+        /// equal delegate was installed before; false when a different verifier holds the slot,
+        /// which the caller must treat as a failure (#924).
         /// </summary>
         internal static bool RegisterPlatformVerifier(PlatformCertificateVerifier verifier)
+            => InstallPlatformVerifier(ref s_platformVerifier, verifier);
+
+        /// <summary>
+        /// <see cref="RegisterPlatformVerifier"/> on an explicit slot, so tests drive it without the
+        /// process-wide verifier.
+        /// </summary>
+        internal static bool InstallPlatformVerifier(
+            ref PlatformCertificateVerifier slot, PlatformCertificateVerifier verifier)
         {
             if (verifier == null)
                 throw new ArgumentNullException(nameof(verifier));
-            return Interlocked.CompareExchange(ref s_platformVerifier, verifier, null) == null;
+            var installed = Interlocked.CompareExchange(ref slot, verifier, null);
+            return installed == null || installed.Equals(verifier);
         }
 
         /// <summary>

@@ -20,8 +20,12 @@ namespace TurboHTTP.Transport.Tls
     /// <para>Every handle (stores, certificate context, engine, chain context) is released once in
     /// <c>finally</c>. Compiled on every platform (the import resolves on first call), installed
     /// only on Windows.</para>
+    /// <para>No unsafe code (#860): byte arrays and blittable structs go to crypt32 through the
+    /// P/Invoke marshaller (pinned for the call), the pointers nested inside a parameter struct are
+    /// a pinned <see cref="GCHandle"/> or unmanaged memory freed in <c>finally</c>, and crypt32's
+    /// output is read with <see cref="Marshal"/>.</para>
     /// </remarks>
-    internal static unsafe class WindowsCertificateVerifier
+    internal static class WindowsCertificateVerifier
     {
         private const string Crypt32 = "crypt32.dll";
 
@@ -101,7 +105,10 @@ namespace TurboHTTP.Transport.Tls
 
                 for (int i = 0; i < chainDer.Length; i++)
                 {
-                    if (!AddCertificate(extraStore, chainDer[i], i == 0 ? &leaf : null))
+                    bool added = i == 0
+                        ? AddCertificate(extraStore, chainDer[i], out leaf)
+                        : AddCertificate(extraStore, chainDer[i]);
+                    if (!added)
                         return Fail(CertificateVerificationStatus.Invalid, "malformed certificate in chain");
                 }
 
@@ -113,18 +120,18 @@ namespace TurboHTTP.Transport.Tls
                         return Fail(CertificateVerificationStatus.Invalid, "crypt32: could not open a memory store");
                     foreach (var anchor in testAnchors)
                     {
-                        if (!AddCertificate(anchorStore, anchor, null))
+                        if (!AddCertificate(anchorStore, anchor))
                             return Fail(CertificateVerificationStatus.Invalid, "malformed test anchor");
                     }
 
                     var config = new CERT_CHAIN_ENGINE_CONFIG
                     {
-                        cbSize = (uint)sizeof(CERT_CHAIN_ENGINE_CONFIG),
+                        cbSize = (uint)Marshal.SizeOf<CERT_CHAIN_ENGINE_CONFIG>(),
                         dwFlags = CertChainCacheOnlyUrlRetrieval,
                         dwUrlRetrievalTimeout = timeoutMs,
                         hExclusiveRoot = anchorStore,
                     };
-                    if (CertCreateCertificateChainEngine(&config, out engine) == 0 || engine == IntPtr.Zero)
+                    if (CertCreateCertificateChainEngine(ref config, out engine) == 0 || engine == IntPtr.Zero)
                     {
                         engine = IntPtr.Zero;
                         return Fail(CertificateVerificationStatus.Invalid, "crypt32: could not create the test-anchor chain engine");
@@ -133,54 +140,75 @@ namespace TurboHTTP.Transport.Tls
 
                 long fileTime = verificationTimeUtc.ToUniversalTime().ToFileTimeUtc();
                 bool built;
-                fixed (byte* oid = ServerAuthOidAnsi)
+                // The OID string and the one-entry array pointing at it stay pinned for the call.
+                var oid = GCHandle.Alloc(ServerAuthOidAnsi, GCHandleType.Pinned);
+                var usage = default(GCHandle);
+                try
                 {
-                    IntPtr usage = (IntPtr)oid;
+                    usage = GCHandle.Alloc(new[] { oid.AddrOfPinnedObject() }, GCHandleType.Pinned);
                     var para = new CERT_CHAIN_PARA
                     {
-                        cbSize = (uint)sizeof(CERT_CHAIN_PARA),
+                        cbSize = (uint)Marshal.SizeOf<CERT_CHAIN_PARA>(),
                         dwUrlRetrievalTimeout = timeoutMs,
                     };
                     para.RequestedUsage.dwType = UsageMatchTypeAnd;
                     para.RequestedUsage.Usage.cUsageIdentifier = 1;
-                    para.RequestedUsage.Usage.rgpszUsageIdentifier = (IntPtr)(&usage);
+                    para.RequestedUsage.Usage.rgpszUsageIdentifier = usage.AddrOfPinnedObject();
 
-                    built = CertGetCertificateChain(engine, leaf, &fileTime, extraStore, &para, ChainFlags,
+                    built = CertGetCertificateChain(engine, leaf, ref fileTime, extraStore, ref para, ChainFlags,
                         IntPtr.Zero, out chain) != 0 && chain != IntPtr.Zero;
+                }
+                finally
+                {
+                    if (usage.IsAllocated)
+                        usage.Free();
+                    oid.Free();
                 }
 
                 if (!built)
                     return Map(false, 0, false, 0, null);
 
-                var context = (CERT_CHAIN_CONTEXT*)chain.ToPointer();
-                uint errorStatus = context->TrustStatus.dwErrorStatus;
+                uint errorStatus = Marshal.PtrToStructure<CERT_CHAIN_CONTEXT>(chain).TrustStatus.dwErrorStatus;
                 if (PathErrors(errorStatus) != 0)
                     return Map(true, errorStatus, false, 0, null);
 
                 bool policyEvaluated;
                 uint policyError;
-                fixed (char* serverName = host)
+                // The server name and the SSL extra parameters live in unmanaged memory for the call.
+                IntPtr serverName = IntPtr.Zero;
+                IntPtr sslPara = IntPtr.Zero;
+                try
                 {
+                    serverName = Marshal.StringToHGlobalUni(host);
                     var ssl = new SSL_EXTRA_CERT_CHAIN_POLICY_PARA
                     {
-                        cbSize = (uint)sizeof(SSL_EXTRA_CERT_CHAIN_POLICY_PARA),
+                        cbSize = (uint)Marshal.SizeOf<SSL_EXTRA_CERT_CHAIN_POLICY_PARA>(),
                         dwAuthType = AuthTypeServer,
                         fdwChecks = 0,
-                        pwszServerName = (IntPtr)serverName,
+                        pwszServerName = serverName,
                     };
+                    sslPara = Marshal.AllocHGlobal(Marshal.SizeOf<SSL_EXTRA_CERT_CHAIN_POLICY_PARA>());
+                    Marshal.StructureToPtr(ssl, sslPara, false);
                     var policyPara = new CERT_CHAIN_POLICY_PARA
                     {
-                        cbSize = (uint)sizeof(CERT_CHAIN_POLICY_PARA),
+                        cbSize = (uint)Marshal.SizeOf<CERT_CHAIN_POLICY_PARA>(),
                         // Revocation is off by decision; nothing else is relaxed.
                         dwFlags = CertChainPolicyIgnoreAllRevUnknownFlags,
-                        pvExtraPolicyPara = (IntPtr)(&ssl),
+                        pvExtraPolicyPara = sslPara,
                     };
-                    var status = new CERT_CHAIN_POLICY_STATUS { cbSize = (uint)sizeof(CERT_CHAIN_POLICY_STATUS) };
-                    policyEvaluated = CertVerifyCertificateChainPolicy(CertChainPolicySsl, chain, &policyPara, &status) != 0;
+                    var status = new CERT_CHAIN_POLICY_STATUS { cbSize = (uint)Marshal.SizeOf<CERT_CHAIN_POLICY_STATUS>() };
+                    policyEvaluated = CertVerifyCertificateChainPolicy(CertChainPolicySsl, chain, ref policyPara, ref status) != 0;
                     policyError = status.dwError;
                 }
+                finally
+                {
+                    if (sslPara != IntPtr.Zero)
+                        Marshal.FreeHGlobal(sslPara);
+                    if (serverName != IntPtr.Zero)
+                        Marshal.FreeHGlobal(serverName);
+                }
 
-                byte[][] path = policyEvaluated && policyError == 0 ? ReadPath(context) : null;
+                byte[][] path = policyEvaluated && policyError == 0 ? ReadPath(chain) : null;
                 return Map(true, errorStatus, policyEvaluated, policyError, path);
             }
             finally
@@ -252,41 +280,62 @@ namespace TurboHTTP.Transport.Tls
         private static uint PathErrors(uint errorStatus)
             => errorStatus & ~(TrustRevocationStatusUnknown | TrustIsOfflineRevocation);
 
-        private static bool AddCertificate(IntPtr store, byte[] der, IntPtr* context)
+        private static bool AddCertificate(IntPtr store, byte[] der)
         {
             if (der == null || der.Length == 0 || der.Length > MaxCertificateBytes)
                 return false;
-            fixed (byte* encoded = der)
-            {
-                return CertAddEncodedCertificateToStore(store, X509AsnEncoding | Pkcs7AsnEncoding, encoded,
-                    (uint)der.Length, CertStoreAddAlways, context) != 0;
-            }
+            return CertAddEncodedCertificateToStore(store, X509AsnEncoding | Pkcs7AsnEncoding, der,
+                (uint)der.Length, CertStoreAddAlways, IntPtr.Zero) != 0;
         }
 
-        // The path of the single simple chain, leaf first, root last. Throws FormatException on any
-        // inconsistency; the runner turns that into a rejection.
-        private static byte[][] ReadPath(CERT_CHAIN_CONTEXT* context)
+        // As above, also returning the store's copy of the certificate (the caller frees it).
+        private static bool AddCertificate(IntPtr store, byte[] der, out IntPtr context)
         {
-            if (context->cChain != 1 || context->rgpChain == IntPtr.Zero)
+            context = IntPtr.Zero;
+            if (der == null || der.Length == 0 || der.Length > MaxCertificateBytes)
+                return false;
+            IntPtr added = IntPtr.Zero;
+            bool ok = CertAddEncodedCertificateToStoreWithContext(store, X509AsnEncoding | Pkcs7AsnEncoding, der,
+                (uint)der.Length, CertStoreAddAlways, ref added) != 0;
+            context = added;
+            return ok;
+        }
+
+        // The path of the single simple chain, leaf first, root last, read from a CERT_CHAIN_CONTEXT.
+        // Throws FormatException on any inconsistency; the runner turns that into a rejection.
+        // Internal so tests check the wincrypt.h layouts on a hand-built context on any OS.
+        internal static byte[][] ReadPath(IntPtr chainContext)
+        {
+            if (chainContext == IntPtr.Zero)
+                throw new FormatException("crypt32 returned no chain context");
+            var context = Marshal.PtrToStructure<CERT_CHAIN_CONTEXT>(chainContext);
+            if (context.cChain != 1 || context.rgpChain == IntPtr.Zero)
                 throw new FormatException("crypt32 returned no single certificate path");
 
-            var simple = ((CERT_SIMPLE_CHAIN**)context->rgpChain.ToPointer())[0];
-            if (simple == null || simple->rgpElement == IntPtr.Zero
-                || simple->cElement == 0 || simple->cElement > PlatformVerifierRunner.MaxPathLength)
+            IntPtr simplePtr = Marshal.ReadIntPtr(context.rgpChain);
+            if (simplePtr == IntPtr.Zero)
+                throw new FormatException("crypt32 path length out of range");
+            var simple = Marshal.PtrToStructure<CERT_SIMPLE_CHAIN>(simplePtr);
+            if (simple.rgpElement == IntPtr.Zero
+                || simple.cElement == 0 || simple.cElement > PlatformVerifierRunner.MaxPathLength)
                 throw new FormatException("crypt32 path length out of range");
 
-            var elements = (CERT_CHAIN_ELEMENT**)simple->rgpElement.ToPointer();
-            var path = new byte[simple->cElement][];
+            var path = new byte[simple.cElement][];
             for (int i = 0; i < path.Length; i++)
             {
-                var element = elements[i];
-                var cert = element != null ? (CERT_CONTEXT*)element->pCertContext.ToPointer() : null;
-                if (cert == null || cert->pbCertEncoded == IntPtr.Zero
-                    || cert->cbCertEncoded == 0 || cert->cbCertEncoded > MaxCertificateBytes)
+                IntPtr element = Marshal.ReadIntPtr(simple.rgpElement, i * IntPtr.Size);
+                IntPtr certPtr = element != IntPtr.Zero
+                    ? Marshal.PtrToStructure<CERT_CHAIN_ELEMENT>(element).pCertContext
+                    : IntPtr.Zero;
+                if (certPtr == IntPtr.Zero)
+                    throw new FormatException("crypt32 path certificate out of range");
+                var cert = Marshal.PtrToStructure<CERT_CONTEXT>(certPtr);
+                if (cert.pbCertEncoded == IntPtr.Zero
+                    || cert.cbCertEncoded == 0 || cert.cbCertEncoded > MaxCertificateBytes)
                     throw new FormatException("crypt32 path certificate out of range");
 
-                path[i] = new byte[cert->cbCertEncoded];
-                Marshal.Copy(cert->pbCertEncoded, path[i], 0, path[i].Length);
+                path[i] = new byte[cert.cbCertEncoded];
+                Marshal.Copy(cert.pbCertEncoded, path[i], 0, path[i].Length);
             }
 
             return path;
@@ -419,25 +468,29 @@ namespace TurboHTTP.Transport.Tls
 
         [DllImport(Crypt32, ExactSpelling = true)]
         private static extern int CertAddEncodedCertificateToStore(
-            IntPtr store, uint encodingType, byte* encoded, uint encodedLength, uint addDisposition, IntPtr* context);
+            IntPtr store, uint encodingType, byte[] encoded, uint encodedLength, uint addDisposition, IntPtr context);
+
+        [DllImport(Crypt32, EntryPoint = "CertAddEncodedCertificateToStore", ExactSpelling = true)]
+        private static extern int CertAddEncodedCertificateToStoreWithContext(
+            IntPtr store, uint encodingType, byte[] encoded, uint encodedLength, uint addDisposition, ref IntPtr context);
 
         [DllImport(Crypt32, ExactSpelling = true)]
         private static extern int CertFreeCertificateContext(IntPtr context);
 
         [DllImport(Crypt32, ExactSpelling = true)]
-        private static extern int CertCreateCertificateChainEngine(CERT_CHAIN_ENGINE_CONFIG* config, out IntPtr engine);
+        private static extern int CertCreateCertificateChainEngine(ref CERT_CHAIN_ENGINE_CONFIG config, out IntPtr engine);
 
         [DllImport(Crypt32, ExactSpelling = true)]
         private static extern void CertFreeCertificateChainEngine(IntPtr engine);
 
         [DllImport(Crypt32, ExactSpelling = true)]
         private static extern int CertGetCertificateChain(
-            IntPtr engine, IntPtr certContext, long* time, IntPtr additionalStore, CERT_CHAIN_PARA* para,
+            IntPtr engine, IntPtr certContext, ref long time, IntPtr additionalStore, ref CERT_CHAIN_PARA para,
             uint flags, IntPtr reserved, out IntPtr chainContext);
 
         [DllImport(Crypt32, ExactSpelling = true)]
         private static extern int CertVerifyCertificateChainPolicy(
-            IntPtr policyOid, IntPtr chainContext, CERT_CHAIN_POLICY_PARA* para, CERT_CHAIN_POLICY_STATUS* status);
+            IntPtr policyOid, IntPtr chainContext, ref CERT_CHAIN_POLICY_PARA para, ref CERT_CHAIN_POLICY_STATUS status);
 
         [DllImport(Crypt32, ExactSpelling = true)]
         private static extern void CertFreeCertificateChain(IntPtr chainContext);
