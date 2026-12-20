@@ -82,9 +82,13 @@ namespace TurboHTTP.Tests.WebSocket
                 await client.ConnectAsync(TestUri, CreateOptions(maxRetries: 3), CancellationToken.None)
                     .ConfigureAwait(false);
 
-                // A lone surrogate has no UTF-8 form: the code passes, the child's CloseAsync throws.
+                // A lone surrogate has no UTF-8 form: the code passes, the child's CloseAsync throws. It is built
+                // at run time, not written as a literal: IL2CPP's string-literal encoding loses a lone surrogate,
+                // so a "\uD800" literal arrives as an encodable reason and the child close succeeds (#1514, #1516).
+                string loneSurrogate = new string((char)0xD800, 1);
+                Assert.IsTrue(char.IsHighSurrogate(loneSurrogate[0]), "The reason lost its lone surrogate.");
                 var error = await CaptureAsync(() =>
-                    client.CloseAsync(WebSocketCloseCode.NormalClosure, "\uD800", CancellationToken.None))
+                    client.CloseAsync(WebSocketCloseCode.NormalClosure, loneSurrogate, CancellationToken.None))
                     .ConfigureAwait(false);
                 Assert.IsInstanceOf<ArgumentException>(error);
 
