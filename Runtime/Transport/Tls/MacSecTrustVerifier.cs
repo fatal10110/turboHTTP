@@ -23,8 +23,10 @@ namespace TurboHTTP.Transport.Tls
     /// <para>Every Core Foundation object created here is released exactly once in
     /// <c>finally</c>. Compiled on every platform (imports resolve on first call), installed only on
     /// macOS. Needs validation on a Mac (needs-device-validation).</para>
+    /// <para>No unsafe code (#860): byte strings, DER buffers and the certificate array go to the
+    /// frameworks as managed arrays, which the P/Invoke marshaller pins for the call.</para>
     /// </remarks>
-    internal static unsafe class MacSecTrustVerifier
+    internal static class MacSecTrustVerifier
     {
         private const string SecurityLibrary = "/System/Library/Frameworks/Security.framework/Security";
         private const string CoreFoundationLibrary = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
@@ -95,8 +97,7 @@ namespace TurboHTTP.Transport.Tls
 
             IntPtr hostName;
             var hostBytes = Encoding.UTF8.GetBytes(host + "\0");
-            fixed (byte* hostPtr = hostBytes)
-                hostName = CFStringCreateWithCString(IntPtr.Zero, hostPtr, CFStringEncodingUtf8);
+            hostName = CFStringCreateWithCString(IntPtr.Zero, hostBytes, CFStringEncodingUtf8);
             if (hostName == IntPtr.Zero)
                 return AppleTrustVerifier.ResultInvalid;
             owned.Add(hostName);
@@ -160,16 +161,12 @@ namespace TurboHTTP.Transport.Tls
             if (cached != IntPtr.Zero)
                 return cached;
 
-            IntPtr handle;
-            fixed (byte* pathPtr = CoreFoundationPath)
-                handle = dlopen(pathPtr, RtldLazy);
+            IntPtr handle = dlopen(CoreFoundationPath, RtldLazy);
             if (handle == IntPtr.Zero)
                 return IntPtr.Zero;
 
             // CoreFoundation stays loaded for the life of the process; the handle is not closed.
-            IntPtr symbol;
-            fixed (byte* namePtr = ArrayCallBacksSymbol)
-                symbol = dlsym(handle, namePtr);
+            IntPtr symbol = dlsym(handle, ArrayCallBacksSymbol);
             if (symbol != IntPtr.Zero)
                 Volatile.Write(ref s_arrayCallBacks, symbol);
             return symbol;
@@ -185,9 +182,7 @@ namespace TurboHTTP.Transport.Tls
                 if (der == null || der.Length == 0 || der.Length > MaxCertificateBytes)
                     return IntPtr.Zero;
 
-                IntPtr data;
-                fixed (byte* bytes = der)
-                    data = CFDataCreate(IntPtr.Zero, bytes, (IntPtr)der.Length);
+                IntPtr data = CFDataCreate(IntPtr.Zero, der, (IntPtr)der.Length);
                 if (data == IntPtr.Zero)
                     return IntPtr.Zero;
                 owned.Add(data);
@@ -199,9 +194,7 @@ namespace TurboHTTP.Transport.Tls
                 certificates[i] = certificate;
             }
 
-            IntPtr array;
-            fixed (IntPtr* values = certificates)
-                array = CFArrayCreate(IntPtr.Zero, values, (IntPtr)certificates.Length, callBacks);
+            IntPtr array = CFArrayCreate(IntPtr.Zero, certificates, (IntPtr)certificates.Length, callBacks);
             if (array != IntPtr.Zero)
                 owned.Add(array);
             return array;
@@ -273,16 +266,16 @@ namespace TurboHTTP.Transport.Tls
         }
 
         [DllImport(SystemLibrary)]
-        private static extern IntPtr dlopen(byte* path, int mode);
+        private static extern IntPtr dlopen(byte[] path, int mode);
 
         [DllImport(SystemLibrary)]
-        private static extern IntPtr dlsym(IntPtr handle, byte* symbol);
+        private static extern IntPtr dlsym(IntPtr handle, byte[] symbol);
 
         [DllImport(CoreFoundationLibrary)]
         private static extern void CFRelease(IntPtr cf);
 
         [DllImport(CoreFoundationLibrary)]
-        private static extern IntPtr CFDataCreate(IntPtr allocator, byte* bytes, IntPtr length);
+        private static extern IntPtr CFDataCreate(IntPtr allocator, byte[] bytes, IntPtr length);
 
         [DllImport(CoreFoundationLibrary)]
         private static extern IntPtr CFDataGetLength(IntPtr data);
@@ -291,7 +284,7 @@ namespace TurboHTTP.Transport.Tls
         private static extern IntPtr CFDataGetBytePtr(IntPtr data);
 
         [DllImport(CoreFoundationLibrary)]
-        private static extern IntPtr CFArrayCreate(IntPtr allocator, IntPtr* values, IntPtr count, IntPtr callBacks);
+        private static extern IntPtr CFArrayCreate(IntPtr allocator, IntPtr[] values, IntPtr count, IntPtr callBacks);
 
         [DllImport(CoreFoundationLibrary)]
         private static extern IntPtr CFArrayGetCount(IntPtr array);
@@ -300,7 +293,7 @@ namespace TurboHTTP.Transport.Tls
         private static extern IntPtr CFArrayGetValueAtIndex(IntPtr array, IntPtr index);
 
         [DllImport(CoreFoundationLibrary)]
-        private static extern IntPtr CFStringCreateWithCString(IntPtr allocator, byte* cString, uint encoding);
+        private static extern IntPtr CFStringCreateWithCString(IntPtr allocator, byte[] cString, uint encoding);
 
         [DllImport(CoreFoundationLibrary)]
         private static extern IntPtr CFDateCreate(IntPtr allocator, double absoluteTime);
