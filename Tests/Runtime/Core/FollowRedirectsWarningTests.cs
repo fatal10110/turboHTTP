@@ -12,9 +12,10 @@ using TurboHTTP.Testing;
 namespace TurboHTTP.Tests.Core
 {
     /// <summary>
-    /// Regression tests for #64: FollowRedirects is acted on only by the Middleware module's
+    /// Regression tests for #64 and #567: FollowRedirects is acted on only by the Middleware module's
     /// RedirectInterceptor. With the module's interceptor configured redirects are followed and
-    /// nothing is logged; without it the client warns once through the diagnostic sink.
+    /// nothing is logged; without it a client that set FollowRedirects = true explicitly warns once
+    /// through the diagnostic sink, and a default client logs nothing.
     /// </summary>
     [TestFixture]
     public class FollowRedirectsWarningTests
@@ -40,17 +41,33 @@ namespace TurboHTTP.Tests.Core
         }
 
         [Test]
-        public void ModuleAbsent_DefaultOptions_WarnOnceAndReturnTheRedirect()
+        public void ModuleAbsent_DefaultOptions_DoesNotWarnAndReturnsTheRedirect()
         {
             AssertAsync.Run(async () =>
             {
+                // #567: a default client (FollowRedirects left unset) asked for nothing, so it logs nothing.
                 using (var client = CreateClient(null))
                 using (var response = await client.Get("https://example.test/start").SendBufferedAsync())
                 {
                     Assert.AreEqual(HttpStatusCode.Found, response.StatusCode, "nothing follows the redirect");
                 }
 
-                using (CreateClient(null))
+                Assert.AreEqual(0, CountRedirectWarnings(), "a default client logs no redirect warning");
+            });
+        }
+
+        [Test]
+        public void ModuleAbsent_FollowRedirectsSetExplicitly_WarnsOnceAndReturnsTheRedirect()
+        {
+            AssertAsync.Run(async () =>
+            {
+                using (var client = CreateClient(null, followRedirects: true))
+                using (var response = await client.Get("https://example.test/start").SendBufferedAsync())
+                {
+                    Assert.AreEqual(HttpStatusCode.Found, response.StatusCode, "nothing follows the redirect");
+                }
+
+                using (CreateClient(null, followRedirects: true))
                 {
                 }
 
@@ -102,7 +119,7 @@ namespace TurboHTTP.Tests.Core
             }
         }
 
-        private static UHttpClient CreateClient(IHttpInterceptor redirect)
+        private static UHttpClient CreateClient(IHttpInterceptor redirect, bool? followRedirects = null)
         {
             var transport = new MockTransport((req, ctx, ct) =>
             {
@@ -119,6 +136,8 @@ namespace TurboHTTP.Tests.Core
             });
 
             var options = new UHttpClientOptions { Transport = transport, DisposeTransport = true };
+            if (followRedirects.HasValue)
+                options.FollowRedirects = followRedirects.Value;
             if (redirect != null)
                 options.Interceptors.Add(redirect);
             return new UHttpClient(options);
