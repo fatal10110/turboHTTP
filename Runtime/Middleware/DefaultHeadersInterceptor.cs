@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
+using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Middleware
 {
@@ -132,7 +133,7 @@ namespace TurboHTTP.Middleware
                 return true;
             }
 
-            return !RedirectInterceptor.IsCrossOrigin(bound, uri);
+            return HttpOrigin.IsSameOrigin(bound, uri);
         }
     }
 }
