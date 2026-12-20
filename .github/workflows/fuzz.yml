@@ -24,7 +24,8 @@ on:
       - "Runtime/Middleware/CookieJar*.cs"
       - "Runtime/Middleware/InflateLayerStream.cs"
       - "Runtime/Middleware/DecompressionBudget.cs"
-      - "Runtime/Cache/CacheInterceptor.Parsing.cs"
+      # Parsing.cs (freshness), Variants.cs (Vary) and CacheInterceptor.cs (CacheControlDirectives, MaxVaryHeaders).
+      - "Runtime/Cache/CacheInterceptor*.cs"
       - "Runtime/Cache/CacheDeltaSeconds.cs"
       - "Tests/Runtime/SeededMutator.cs"
       - ".github/workflows/fuzz.yml"

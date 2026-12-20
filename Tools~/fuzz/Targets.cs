@@ -604,7 +604,7 @@ namespace TurboHTTP.Tools.Fuzz
                 return false;
             foreach (char c in text)
             {
-                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+                if (!Uri.IsHexDigit(c))
                     return false;
             }
 

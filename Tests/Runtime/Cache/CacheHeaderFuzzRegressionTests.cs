@@ -69,20 +69,61 @@ namespace TurboHTTP.Tests.Cache
                 CacheInterceptor.ResolveExpiry(Now, directives, headers);
                 CacheInterceptor.ResolveExpiry(DateTime.MaxValue.AddDays(-1), directives, headers);
                 CacheInterceptor.ResolveExpiry(DateTime.MinValue.AddDays(1), directives, headers);
-                if (CacheInterceptor.TryParseHttpDate(headers.Get("Expires"), out var expires))
-                    Assert.AreEqual(DateTimeKind.Utc, expires.Kind);
+                foreach (var name in new[] { "Date", "Expires", "Last-Modified" })
+                {
+                    if (CacheInterceptor.TryParseHttpDate(headers.Get(name), out var utc))
+                        Assert.AreEqual(DateTimeKind.Utc, utc.Kind, name + " kind");
+                }
 
                 if (CacheInterceptor.TryResolveVary(headers, out var names, out bool wildcard) && !wildcard)
-                {
-                    Assert.LessOrEqual(names.Length, 32);
-                    CollectionAssert.AreEqual(names, CacheInterceptor.ParseSignature(CacheInterceptor.BuildSignature(names)));
-                    var key = CacheInterceptor.BuildVaryKey(headers, names);
-                    if (names.Length > 0)
-                        StringAssert.EndsWith(";", key);
-                }
+                    AssertVary(headers, names);
 
                 return Task.CompletedTask;
             }));
+        }
+
+        // The same structure check as CheckVary in Tools~/fuzz/Targets.cs: distinct lower-case names in ordinal
+        // order, a signature that round-trips, and a key of "name=part;" per name whose part is "~" or the 32 hex
+        // digits of a hash, never a request value verbatim (#465).
+        private static void AssertVary(HttpHeaders headers, string[] names)
+        {
+            Assert.LessOrEqual(names.Length, 32);
+            for (int i = 0; i < names.Length; i++)
+            {
+                Assert.IsTrue(names[i].Length > 0 && names[i] == names[i].ToLowerInvariant(), "Vary name is empty or not lower-case");
+                if (i > 0)
+                    Assert.Less(string.CompareOrdinal(names[i - 1], names[i]), 0, "Vary names are not distinct and ordinal sorted");
+            }
+
+            CollectionAssert.AreEqual(names, CacheInterceptor.ParseSignature(CacheInterceptor.BuildSignature(names)));
+
+            var key = CacheInterceptor.BuildVaryKey(headers, names);
+            int at = 0;
+            foreach (var name in names)
+            {
+                Assert.AreEqual(0, string.CompareOrdinal(key, at, name + "=", 0, name.Length + 1), "vary key does not list the names in order");
+                at += name.Length + 1;
+                int end = key.IndexOf(';', at);
+                Assert.GreaterOrEqual(end, 0, "vary key part is not terminated by ';'");
+                string part = key.Substring(at, end - at);
+                Assert.IsTrue(part == "~" || IsHex(part, 32), "vary key part of " + part.Length + " chars is neither '~' nor a hash");
+                at = end + 1;
+            }
+
+            Assert.AreEqual(key.Length, at, "vary key has bytes after the last part");
+        }
+
+        private static bool IsHex(string text, int length)
+        {
+            if (text.Length != length)
+                return false;
+            foreach (char c in text)
+            {
+                if (!Uri.IsHexDigit(c))
+                    return false;
+            }
+
+            return true;
         }
 
         private static void AssertDelta(TimeSpan? delta)
