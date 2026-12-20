@@ -1,5 +1,5 @@
 using System;
-using TurboHTTP.Core.Internal;
+using TurboHTTP.Core;
 
 namespace TurboHTTP.Observability
 {
@@ -13,6 +13,8 @@ namespace TurboHTTP.Observability
     /// Unity. Messages name exception types only, never exception text, URLs or header values.
     /// The sink is reset to the default whenever Unity enters Play Mode, so install a custom sink
     /// from a <c>BeforeSceneLoad</c> (or later) initializer.
+    /// This type forwards to <see cref="UHttpDiagnostics"/> in Core, which works without the
+    /// Observability module; both install the same sink.
     /// </remarks>
     public static class TurboHttpDiagnostics
     {
@@ -24,7 +26,7 @@ namespace TurboHTTP.Observability
         /// <param name="sink">Receives each diagnostic message, or <c>null</c> to discard them.</param>
         public static void SetSink(Action<string> sink)
         {
-            TurboDiagnostics.SetSink(sink);
+            UHttpDiagnostics.SetSink(sink);
         }
 
         /// <summary>
@@ -32,7 +34,7 @@ namespace TurboHTTP.Observability
         /// </summary>
         public static void ResetSink()
         {
-            TurboDiagnostics.ResetSink();
+            UHttpDiagnostics.ResetSink();
         }
     }
 }

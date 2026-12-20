@@ -337,6 +337,9 @@ public class TurboHTTP.Core.UHttpClientOptions
   public int MaxRedirects { get; set; }
   public long MaxBufferedResponseBodySize { get; set; }
   public string BaseUrl { get; set; }
+public static class TurboHTTP.Core.UHttpDiagnostics
+  public static void ResetSink()
+  public static void SetSink(System.Action<string> sink)
 public class TurboHTTP.Core.UHttpError
   public .ctor(TurboHTTP.Core.UHttpErrorType type, string message, System.Exception innerException = default, System.Nullable<System.Net.HttpStatusCode> statusCode = default)
   public .ctor(TurboHTTP.Core.UHttpErrorType type, string message, System.Exception innerException, System.Nullable<System.Net.HttpStatusCode> statusCode, TurboHTTP.Core.HttpHeaders responseHeaders)
