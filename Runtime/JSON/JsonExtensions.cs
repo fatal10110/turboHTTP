@@ -7,7 +7,8 @@ namespace TurboHTTP.JSON
 {
     /// <summary>
     /// Extension methods for JSON serialization/deserialization on responses and client.
-    /// Uses the registered <see cref="JsonSerializer"/> (LiteJson by default).
+    /// Uses the registered <see cref="JsonSerializer"/> (the built-in LiteJson serializer,
+    /// or the <c>JsonUtility</c>-backed one when TurboHTTP.Complete is in the build, unless you set your own).
     /// </summary>
     public static class JsonExtensions
     {
@@ -22,7 +23,8 @@ namespace TurboHTTP.JSON
         /// <exception cref="JsonSerializationException">Deserialization failed</exception>
         /// <exception cref="NotSupportedException">
         /// The default serializer cannot map <typeparamref name="T"/> (the engine-free LiteJson default
-        /// reads only object/Dictionary/List/scalars); the message names the alternatives.
+        /// reads only object/Dictionary/List/scalars; the <c>JsonUtility</c>-backed default of
+        /// TurboHTTP.Complete follows <c>JsonUtility</c> rules for custom types); the message names the alternatives.
         /// </exception>
         public static T AsJson<T>(this UHttpResponse response)
         {

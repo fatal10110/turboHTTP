@@ -51,8 +51,10 @@ namespace TurboHTTP.Core
         public static TimeSpan RecommendedTimeout => TimeSpan.FromSeconds(RecommendedTimeoutSeconds);
 
         /// <summary>
-        /// Recommended maximum concurrent requests: 8 on iOS/Android players, 16 in the Editor and
-        /// on desktop. Constrained on mobile to reduce thread/socket contention and battery usage.
+        /// Recommended maximum concurrency: 8 on iOS/Android players, 16 in the Editor and on desktop.
+        /// Constrained on mobile to reduce thread/socket contention and battery usage. It is also the
+        /// default of <see cref="ConnectionPoolOptions.MaxConnectionsPerHost"/>, so it caps concurrent
+        /// connections per host, not only requests overall.
         /// </summary>
         public static int RecommendedMaxConcurrency => RecommendedConcurrency;
 

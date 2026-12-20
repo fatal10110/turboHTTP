@@ -59,10 +59,15 @@ namespace TurboHTTP.Core
         public HttpHeaders DefaultHeaders { get; set; } = new HttpHeaders();
 
         /// <summary>
-        /// Transport implementation to use. When null, falls back to
-        /// <see cref="HttpTransportFactory.Default"/>.
+        /// Transport implementation to use. When null, the client picks one of two transports.
         /// </summary>
         /// <remarks>
+        /// When <see cref="TlsBackend"/>, <see cref="ConnectionPool"/>, <see cref="Http2"/> or
+        /// <see cref="Streaming"/> has been set to a non-default value, the client creates its own
+        /// transport from those options through <see cref="HttpTransportFactory"/> and disposes it
+        /// with the client. Otherwise it uses the process-wide shared
+        /// <see cref="HttpTransportFactory.Default"/>, resolved on every dispatch, which the client
+        /// never disposes.
         /// Supported values in 1.0 are TurboHTTP's own transports: a <c>RawSocketTransport</c>
         /// (TurboHTTP.Transport) and the TurboHTTP.Testing transports (<c>MockTransport</c>,
         /// <c>MockHttpServer.CreateTransport()</c>, <c>RecordReplayTransport</c>). Third-party
@@ -73,8 +78,10 @@ namespace TurboHTTP.Core
 
         /// <summary>
         /// Interceptor pipeline components, outermost first: index 0 sees the request first and the
-        /// response last. Built-in interceptors contributed from enabled client options
-        /// (for example background networking or adaptive behavior) are prepended ahead of this list.
+        /// response last. The client adds nothing in front of this list on its own: only plugin
+        /// interceptors registered with <see cref="InterceptorPlacement.Outermost"/> run before it and
+        /// <see cref="InterceptorPlacement.Innermost"/> ones after it, and the Editor appends its
+        /// request monitor while Play Mode is active (when TurboHTTP.Observability is present).
         /// The client rejects orders known to be unsafe with <see cref="System.ArgumentException"/>:
         /// a cache interceptor outside an auth interceptor, or a concurrency interceptor outside a
         /// retry interceptor (canonical order: Documentation~/Modules/Interceptors.md).

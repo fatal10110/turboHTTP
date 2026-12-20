@@ -462,7 +462,13 @@ namespace TurboHTTP.Core
             }
         }
 
-        /// <summary>Sends this request through the client that created it and returns the response with a streaming body; the caller disposes the response. The request is disposed afterwards.</summary>
+        /// <summary>Sends this request through the client that created it and returns the response with a streaming body. The request is disposed afterwards.</summary>
+        /// <remarks>
+        /// The caller owns the returned response and must dispose it: disposing a response whose body has
+        /// not been read to the end aborts the transfer and discards the rest of the body. Trailers become
+        /// available through <see cref="UHttpStreamingResponse.GetTrailersAsync"/> once the body has been
+        /// consumed.
+        /// </remarks>
         /// <exception cref="InvalidOperationException">The request is not associated with a client.</exception>
         public async ValueTask<UHttpStreamingResponse> SendStreamingAsync(CancellationToken cancellationToken = default)
         {
