@@ -478,7 +478,7 @@ namespace TurboHTTP.Transport.Proxy
         /// a 407 the client cannot answer is a non-retryable <see cref="UHttpErrorType.InvalidRequest"/>
         /// (the proxy credentials or their policy must change); every other status is
         /// <see cref="UHttpErrorType.HttpError"/>, so <see cref="UHttpError.IsRetryable"/> is false for
-        /// 4xx and true for 5xx. Interim 1xx heads are skipped by <see cref="ConnectReplyReader"/>; a
+        /// 4xx and true only for 500, 502, 503 and 504 (#512). Interim 1xx heads are skipped by <see cref="ConnectReplyReader"/>; a
         /// malformed reply is a <see cref="UHttpErrorType.NetworkError"/>.
         /// </remarks>
         internal async Task<TlsResult> EstablishConnectTunnelAsync(
@@ -549,8 +549,8 @@ namespace TurboHTTP.Transport.Proxy
                     RedactConnectReplyHeaders(response.Headers)));
             }
 
-            // RFC 9110 section 15: a 4xx is the client's to fix (not retryable), a 5xx may pass
-            // (retryable); see the remarks (#670).
+            // RFC 9110 section 15: a 4xx is the client's to fix (not retryable); of the 5xx only
+            // 500, 502, 503 and 504 may pass (retryable, #512); see the remarks (#670).
             throw new UHttpException(new UHttpError(
                 UHttpErrorType.HttpError,
                 $"CONNECT tunnel failed with status {response.StatusCode}.",
