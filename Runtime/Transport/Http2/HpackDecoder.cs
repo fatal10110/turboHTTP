@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.ComponentModel;
 using System.Runtime.InteropServices;
 using TurboHTTP.Transport.Internal;
 
@@ -14,8 +13,7 @@ namespace TurboHTTP.Transport.Http2
     {
         private readonly HpackDynamicTable _dynamicTable;
         private readonly int _maxDecodedHeaderBytes;
-        private int _maxTableSizeFromSettings;
-        private bool _expectingSizeUpdate;
+        private readonly int _maxTableSizeFromSettings;
 
         /// <summary>
         /// Maximum total decoded header bytes per header block (names + values).
@@ -37,35 +35,6 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// Decode HPACK binary data into a list of headers.
-        /// Allocates a new <see cref="List{T}"/> on each call; hot paths should prefer
-        /// the Decode overload that accepts a caller-supplied output list.
-        /// Returns pseudo-headers mixed with regular headers — the caller
-        /// separates :status from the rest.
-        /// All bounds checks use headerBlockEnd (offset + length), NOT data.Length.
-        /// </summary>
-        [EditorBrowsable(EditorBrowsableState.Never)]
-        public List<(string Name, string Value)> Decode(byte[] data, int offset, int length)
-        {
-            var headers = new List<(string Name, string Value)>();
-            Decode(data, offset, length, headers);
-            return headers;
-        }
-
-        /// <summary>
-        /// Decode HPACK binary data from a <see cref="ReadOnlyMemory{T}"/> payload.
-        /// Allocates a new <see cref="List{T}"/> on each call; hot paths should prefer
-        /// the Decode overload that accepts a caller-supplied output list.
-        /// </summary>
-        [EditorBrowsable(EditorBrowsableState.Never)]
-        public List<(string Name, string Value)> Decode(ReadOnlyMemory<byte> data, int offset, int length)
-        {
-            var headers = new List<(string Name, string Value)>();
-            Decode(data, offset, length, headers);
-            return headers;
-        }
-
-        /// <summary>
         /// Decode HPACK binary data into a caller-supplied header list.
         /// The output list is cleared before decoded headers are appended.
         /// </summary>
@@ -84,7 +53,6 @@ namespace TurboHTTP.Transport.Http2
 
             int end = offset + length;
             bool seenHeaderField = false;
-            bool sawSizeUpdate = false;
             long totalDecodedBytes = 0;
 
             while (offset < end)
@@ -114,7 +82,7 @@ namespace TurboHTTP.Transport.Http2
                 }
                 else if ((b & 0xE0) == 0x20)
                 {
-                    // Fix 6: Enforce size-update ordering per RFC 7541 Section 4.2.
+                    // Enforce size-update ordering per RFC 7541 Section 4.2.
                     // Dynamic table size updates MUST occur at the beginning of the
                     // first header block following a change. They MUST NOT appear
                     // after a header field representation has been decoded.
@@ -122,7 +90,6 @@ namespace TurboHTTP.Transport.Http2
                         throw new HpackDecodingException(
                             "Dynamic table size update after header field (COMPRESSION_ERROR)");
                     DecodeDynamicTableSizeUpdate(data, ref offset, end);
-                    sawSizeUpdate = true;
                 }
                 else
                 {
@@ -139,16 +106,6 @@ namespace TurboHTTP.Transport.Http2
                             $"Decoded header block exceeds {_maxDecodedHeaderBytes} bytes (decompression bomb protection)");
                 }
             }
-
-            // RFC 7541 Section 4.2: If the decoder receives a change to the maximum
-            // dynamic table size via SETTINGS, the peer MUST emit a size update as
-            // the first instruction in the next header block. If it doesn't, the
-            // header block is invalid (COMPRESSION_ERROR).
-            if (_expectingSizeUpdate && !sawSizeUpdate)
-                throw new HpackDecodingException(
-                    "Expected dynamic table size update after SETTINGS change (COMPRESSION_ERROR)");
-            if (sawSizeUpdate)
-                _expectingSizeUpdate = false;
 
         }
 
@@ -173,16 +130,6 @@ namespace TurboHTTP.Transport.Http2
 
             var copy = data.Slice(offset, length).ToArray();
             Decode(copy, 0, copy.Length, headers);
-        }
-
-        /// <summary>
-        /// Update the decoder's max dynamic table size limit.
-        /// Called when we send SETTINGS_HEADER_TABLE_SIZE to the server.
-        /// </summary>
-        public void SetMaxDynamicTableSize(int newSize)
-        {
-            _maxTableSizeFromSettings = newSize;
-            _expectingSizeUpdate = true;
         }
 
         private void DecodeIndexedHeaderField(byte[] data, ref int offset, int headerBlockEnd,
@@ -241,7 +188,6 @@ namespace TurboHTTP.Transport.Http2
                     $"Dynamic table size update {newSize} exceeds SETTINGS limit {_maxTableSizeFromSettings}");
 
             _dynamicTable.SetMaxSize(newSize);
-            _expectingSizeUpdate = false;
         }
 
         private void DecodeLiteralHeader(

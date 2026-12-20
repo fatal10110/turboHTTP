@@ -26,7 +26,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 duplex.ClientStream,
                 "test.example.com",
                 443,
-                options ?? new Http2Options());
+                options ?? new Http2Options(), new StreamingOptions());
 
             var serverCodec = new Http2FrameCodec(duplex.ServerStream);
             var serverTask = Task.Run(async () =>
@@ -446,7 +446,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             {
                 // Verify Http2Stream.WindowSize uses Interlocked [GPT-6]
                 var testRequest = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/"));
-                var stream = new Http2Stream(
+                var stream = Http2TestConveniences.CreateStream(
                     1,
                     testRequest,
                     NoOpHttpHandler.Instance,
@@ -470,7 +470,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 stream.RecvWindowSize -= 100;
                 Assert.AreEqual(65435, stream.RecvWindowSize);
 
-                stream.Dispose();
+                stream.PrepareForPool();
             });
         }
 
@@ -483,7 +483,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 using var cts = new CancellationTokenSource(15000);
 
                 var duplex = new TestDuplexStream();
-                var conn = new Http2Connection(duplex.ClientStream, "test.example.com", 443);
+                var conn = new Http2Connection(duplex.ClientStream, "test.example.com", 443, new Http2Options(), new StreamingOptions());
                 var serverCodec = new Http2FrameCodec(duplex.ServerStream);
 
                 // Initialize with a small initial window size (1024 bytes)
@@ -591,7 +591,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 using var cts = new CancellationTokenSource(15000);
 
                 var duplex = new TestDuplexStream();
-                var conn = new Http2Connection(duplex.ClientStream, "test.example.com", 443);
+                var conn = new Http2Connection(duplex.ClientStream, "test.example.com", 443, new Http2Options(), new StreamingOptions());
                 var serverCodec = new Http2FrameCodec(duplex.ServerStream);
 
                 var serverInitTask = Task.Run(async () =>

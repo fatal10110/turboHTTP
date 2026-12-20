@@ -33,7 +33,7 @@ namespace TurboHTTP.Transport.Http2
     }
 
     /// <summary>
-    /// Reads and writes HTTP/2 frames from/to a stream. RFC 7540 Section 4.1.
+    /// Reads and writes HTTP/2 frames from/to a stream. RFC 9113 Section 4.1.
     /// NOT thread-safe — callers must serialize access (write lock for writes,
     /// single read loop for reads).
     /// </summary>
@@ -54,7 +54,8 @@ namespace TurboHTTP.Transport.Http2
         // Http2MonotonicClock timestamp of the last progress of the frame write in flight (set before
         // each header, payload-slice and flush write), 0 while no frame write is in flight. Written by
         // the single writer (serialized by the connection's _writeLock), read by the connection's
-        // maintenance loop: Volatile on both sides (ARM64 / 32-bit IL2CPP memory model).
+        // maintenance loop: Interlocked on both sides, because a 64-bit Volatile access is not atomic
+        // on 32-bit IL2CPP targets (ARMv7) and a torn read would report a false send stall.
         private long _writeProgressTimestamp;
 
         public Http2FrameCodec(Stream stream)
@@ -70,7 +71,7 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         internal bool IsWriteStalled(long nowTimestamp, long timeoutMilliseconds)
         {
-            long lastProgress = Volatile.Read(ref _writeProgressTimestamp);
+            long lastProgress = Interlocked.Read(ref _writeProgressTimestamp);
             return lastProgress != 0 &&
                    Http2MonotonicClock.HasElapsedMilliseconds(lastProgress, nowTimestamp, timeoutMilliseconds);
         }
@@ -78,33 +79,7 @@ namespace TurboHTTP.Transport.Http2
         private void MarkWriteProgress()
         {
             long now = Http2MonotonicClock.GetTimestamp();
-            Volatile.Write(ref _writeProgressTimestamp, now == 0 ? 1 : now);
-        }
-
-        /// <summary>
-        /// Read a single HTTP/2 frame from the stream.
-        /// Uses reusable header buffer and materializes exact-size payload for compatibility.
-        /// </summary>
-        public async Task<Http2Frame> ReadFrameAsync(int maxFrameSize, CancellationToken ct)
-        {
-            using (var frameLease = await ReadFrameLeaseAsync(maxFrameSize, ct).ConfigureAwait(false))
-            {
-                var frame = frameLease.Frame;
-                if (frame.Length == 0)
-                    return frame;
-
-                // Compatibility API: materialize exact-size payload for callers that keep frames around.
-                var payload = new byte[frame.Length];
-                Buffer.BlockCopy(frame.Payload, 0, payload, 0, frame.Length);
-                return new Http2Frame
-                {
-                    Length = frame.Length,
-                    Type = frame.Type,
-                    Flags = frame.Flags,
-                    StreamId = frame.StreamId,
-                    Payload = payload
-                };
-            }
+            Interlocked.Exchange(ref _writeProgressTimestamp, now == 0 ? 1 : now);
         }
 
         /// <summary>
@@ -238,12 +213,12 @@ namespace TurboHTTP.Transport.Http2
             }
             finally
             {
-                Volatile.Write(ref _writeProgressTimestamp, 0);
+                Interlocked.Exchange(ref _writeProgressTimestamp, 0);
             }
         }
 
         /// <summary>
-        /// Write the HTTP/2 connection preface. RFC 7540 Section 3.5.
+        /// Write the HTTP/2 connection preface. RFC 9113 Section 3.4.
         /// </summary>
         public async Task WritePrefaceAsync(CancellationToken ct)
         {

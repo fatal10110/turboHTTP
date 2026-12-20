@@ -16,7 +16,7 @@ namespace TurboHTTP.Transport.Http2
     /// <summary>
     /// Manages a single HTTP/2 connection: initialization, request sending with HPACK headers + DATA,
     /// background frame reading/dispatch, flow control, stream multiplexing, and shutdown.
-    /// RFC 7540 Sections 3.5, 4, 5, 6, 8.
+    /// RFC 9113 Sections 3.4, 4, 5, 6, 8.
     /// </summary>
     internal partial class Http2Connection : IDisposable
     {
@@ -61,7 +61,7 @@ namespace TurboHTTP.Transport.Http2
         private int _nextStreamId = 1;
 
         // Settings
-        private readonly Http2Settings _localSettings = new Http2Settings();
+        private readonly Http2Settings _localSettings;
         private readonly Http2Settings _remoteSettings = new Http2Settings();
         // Largest inbound frame accepted (RFC 9113 Section 4.2). The protocol default until the peer
         // ACKs our SETTINGS, then _localSettings.MaxFrameSize (Section 6.5.3: a value applies once
@@ -129,7 +129,9 @@ namespace TurboHTTP.Transport.Http2
         // without the lock (AcceptsNewStreams). A failed or disposed connection is _cts-cancelled instead.
         private volatile bool _goawayReceived;
         private int _lastGoawayStreamId; // guarded by _streamCreateLock
-        private uint _goawayErrorCode; // guarded by _streamCreateLock
+        // Written by the read loop under _streamCreateLock with Volatile.Write; read with Volatile.Read,
+        // with or without the lock, for the admission failure message.
+        private uint _goawayErrorCode;
         private volatile bool _streamIdsExhausted;
         private int _drainCloseStarted;
         private int _disposed;
@@ -180,7 +182,7 @@ namespace TurboHTTP.Transport.Http2
         private readonly TimeSpan _maintenanceInterval;
         private readonly int _expectContinueTimeoutMs;
         private readonly int _streamingResponseIdleTimeoutMs;
-        private long _stallTimeoutMs;
+        private readonly long _stallTimeoutMs; // set once in the constructor
         private readonly ConcurrentDictionary<int, long> _recentlyResetStreams =
             new ConcurrentDictionary<int, long>();
         private int _streamDisposed;
@@ -188,7 +190,7 @@ namespace TurboHTTP.Transport.Http2
         internal int PerStreamReceiveBufferBytes => _perStreamReceiveBufferBytes;
         internal int StreamingSendBufferBytes => _streamingSendBufferBytes;
         internal int MaxConnectionBufferedBytes => _maxConnectionBufferedBytes;
-        internal long StallTimeoutMilliseconds => Volatile.Read(ref _stallTimeoutMs);
+        internal long StallTimeoutMilliseconds => _stallTimeoutMs;
 
         /// <summary><see cref="StreamingOptions.StreamingResponseIdleTimeoutMs"/> of this connection (0: off, #1227).</summary>
         internal int StreamingResponseIdleTimeoutMs => _streamingResponseIdleTimeoutMs;
@@ -239,7 +241,6 @@ namespace TurboHTTP.Transport.Http2
             _hpackDecoder = new HpackDecoder(maxDecodedHeaderBytes: _maxHeaderBlockBytes);
             _schemeHeader = "https";
             _localSettings = new Http2Settings(options);
-            _localSettings.Apply(Http2SettingId.EnablePush, options.EnablePush ? 1u : 0u);
             _streamingSendBufferBytes = streamingOptions.DefaultStreamingSendBufferBytes;
             _perStreamReceiveBufferBytes = options.TestPerStreamReceiveBufferBytesOverride > 0
                 ? options.TestPerStreamReceiveBufferBytesOverride
@@ -267,18 +268,6 @@ namespace TurboHTTP.Transport.Http2
             _lastInboundTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
             _settingsAckSource = new ResettableValueTaskSource<bool>();
             _settingsAckSource.PrepareForUse();
-        }
-
-        // Backward-compatible constructor that uses default HTTP/2 and streaming options.
-        public Http2Connection(Stream stream, string host, int port)
-            : this(stream, host, port, new Http2Options(), new StreamingOptions())
-        {
-        }
-
-        // Backward-compatible constructor that uses default streaming options.
-        public Http2Connection(Stream stream, string host, int port, Http2Options options)
-            : this(stream, host, port, options, new StreamingOptions())
-        {
         }
 
         /// <summary>
@@ -489,8 +478,6 @@ namespace TurboHTTP.Transport.Http2
 
                     var headerBlock = _hpackEncoder.Encode(_headerListScratch);
 
-                    // Set before the write: no response frame can be processed before HEADERS are out.
-                    stream.State = Http2StreamState.Open;
                     await SendHeadersAsync(streamId, headerBlock, endStream: !hasBody)
                         .ConfigureAwait(false);
                     requestHeadersSent = true;

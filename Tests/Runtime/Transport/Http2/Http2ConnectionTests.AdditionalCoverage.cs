@@ -23,7 +23,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             {
                 using var cts = new CancellationTokenSource(10000);
                 var duplex = new TestDuplexStream();
-                var conn = new Http2Connection(duplex.ClientStream, "test.example.com", 443);
+                var conn = new Http2Connection(duplex.ClientStream, "test.example.com", 443, new Http2Options(), new StreamingOptions());
                 var serverCodec = new Http2FrameCodec(duplex.ServerStream);
 
                 var initTask = conn.InitializeAsync(cts.Token);
@@ -586,7 +586,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 using var cts = new CancellationTokenSource(10000);
                 var duplex = new TestDuplexStream();
                 var trackedStream = new DisposeTrackingStream(duplex.ClientStream);
-                var conn = new Http2Connection(trackedStream, "test.example.com", 443);
+                var conn = new Http2Connection(trackedStream, "test.example.com", 443, new Http2Options(), new StreamingOptions());
                 var serverCodec = new Http2FrameCodec(duplex.ServerStream);
 
                 var serverTask = Task.Run(async () =>

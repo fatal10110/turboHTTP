@@ -24,7 +24,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             {
                 var duplex = new TestDuplexStream();
 
-                var conn = new Http2Connection(duplex.ClientStream, "test.example.com", 443);
+                var conn = new Http2Connection(duplex.ClientStream, "test.example.com", 443, new Http2Options(), new StreamingOptions());
                 var initTask = conn.InitializeAsync(CancellationToken.None);
 
                 var preface = new byte[24];
@@ -71,7 +71,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             AssertAsync.Run(async () =>
             {
                 var duplex = new TestDuplexStream();
-                var conn = new Http2Connection(duplex.ClientStream, "test.example.com", 443);
+                var conn = new Http2Connection(duplex.ClientStream, "test.example.com", 443, new Http2Options(), new StreamingOptions());
                 var initTask = conn.InitializeAsync(CancellationToken.None);
 
                 var preface = new byte[24];
@@ -122,7 +122,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             AssertAsync.Run(async () =>
             {
                 var duplex = new TestDuplexStream();
-                var conn = new Http2Connection(duplex.ClientStream, "test.example.com", 443);
+                var conn = new Http2Connection(duplex.ClientStream, "test.example.com", 443, new Http2Options(), new StreamingOptions());
                 var initTask = conn.InitializeAsync(CancellationToken.None);
 
                 var preface = new byte[24];

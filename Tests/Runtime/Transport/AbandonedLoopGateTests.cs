@@ -4,6 +4,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
+using TurboHTTP.Core;
 using TurboHTTP.Core.Internal;
 using TurboHTTP.Tests.WebSocket;
 using TurboHTTP.Transport.Http2;
@@ -62,7 +63,7 @@ namespace TurboHTTP.Tests.Transport
             var stream = new AbandonedReadStream(ServerSettings, ServerSettingsAck);
             AbandonedSocketIoTests.RunOrderingTest(stream, async () =>
             {
-                var connection = new Http2Connection(stream, "test.example.com", 443);
+                var connection = new Http2Connection(stream, "test.example.com", 443, new Http2Options(), new StreamingOptions());
                 await connection.InitializeAsync(CancellationToken.None);
                 await AbandonedSocketIoTests.AssertCompletesAsync(
                     stream.ReadPending,

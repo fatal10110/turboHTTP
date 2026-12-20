@@ -83,7 +83,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 using var cts = new CancellationTokenSource(10000);
                 var options = new Http2Options { MaxConcurrentStreams = 7, MaxFrameSize = 32768 };
                 var duplex = new TestDuplexStream();
-                var conn = new Http2Connection(duplex.ClientStream, "test.example.com", 443, options);
+                var conn = new Http2Connection(duplex.ClientStream, "test.example.com", 443, options, new StreamingOptions());
                 try
                 {
                     var initTask = conn.InitializeAsync(cts.Token);
@@ -116,7 +116,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 using var cts = new CancellationTokenSource(10000);
                 var duplex = new TestDuplexStream();
                 var conn = new Http2Connection(
-                    duplex.ClientStream, "test.example.com", 443, new Http2Options { MaxFrameSize = 32768 });
+                    duplex.ClientStream, "test.example.com", 443, new Http2Options { MaxFrameSize = 32768 }, new StreamingOptions());
                 try
                 {
                     var initTask = conn.InitializeAsync(cts.Token);
@@ -157,7 +157,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 using var cts = new CancellationTokenSource(10000);
                 var duplex = new TestDuplexStream();
                 var conn = new Http2Connection(
-                    duplex.ClientStream, "test.example.com", 443, new Http2Options { MaxFrameSize = 32768 });
+                    duplex.ClientStream, "test.example.com", 443, new Http2Options { MaxFrameSize = 32768 }, new StreamingOptions());
                 try
                 {
                     var initTask = conn.InitializeAsync(cts.Token);

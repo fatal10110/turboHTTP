@@ -151,7 +151,7 @@ namespace TurboHTTP.Tests.Transport.Http2
 
             var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/detach"));
             var context = new RequestContext(request);
-            var stream = new Http2Stream(
+            var stream = Http2TestConveniences.CreateStream(
                 1,
                 request,
                 NoOpHttpHandler.Instance,
@@ -195,7 +195,7 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/detach-read"));
                 var context = new RequestContext(request);
-                var stream = new Http2Stream(
+                var stream = Http2TestConveniences.CreateStream(
                     1,
                     request,
                     NoOpHttpHandler.Instance,
@@ -235,7 +235,7 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/faulted-drain"));
                 var context = new RequestContext(request);
-                var stream = new Http2Stream(
+                var stream = Http2TestConveniences.CreateStream(
                     1,
                     request,
                     NoOpHttpHandler.Instance,
@@ -307,7 +307,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 CancellationToken ct = default)
         {
             var duplex = new TestDuplexStream();
-            var conn = new Http2Connection(duplex.ClientStream, "test.example.com", 443);
+            var conn = new Http2Connection(duplex.ClientStream, "test.example.com", 443, new Http2Options(), new StreamingOptions());
 
             var serverCodec = new Http2FrameCodec(duplex.ServerStream);
             var serverTask = Task.Run(async () =>

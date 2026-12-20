@@ -145,7 +145,6 @@ namespace TurboHTTP.Tests.Transport.Http2
 
             // Change table size
             encoder.SetMaxDynamicTableSize(1024);
-            decoder.SetMaxDynamicTableSize(1024);
 
             var headers = new List<(string, string)> { (":method", "GET") };
             var encoded = encoder.Encode(headers);
@@ -163,7 +162,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             // Craft a dynamic table size update for 8192 (exceeds default 4096)
             // 001xxxxx prefix, 5-bit integer
             var output = new List<byte>();
-            HpackIntegerCodec.Encode(8192, 5, 0x20, output);
+            Http2TestConveniences.EncodeInteger(8192, 5, 0x20, output);
             var data = output.ToArray();
 
             Assert.Throws<HpackDecodingException>(() => decoder.Decode(data, 0, data.Length));
@@ -254,7 +253,7 @@ namespace TurboHTTP.Tests.Transport.Http2
 
             // Then: a dynamic table size update (001xxxxx prefix)
             // Size = 1024 = 0x20 | (1024 encoded as 5-bit prefix integer)
-            HpackIntegerCodec.Encode(1024, 5, 0x20, data);
+            Http2TestConveniences.EncodeInteger(1024, 5, 0x20, data);
 
             var encoded = data.ToArray();
             Assert.Throws<HpackDecodingException>(() => decoder.Decode(encoded, 0, encoded.Length));
@@ -263,7 +262,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         [Test]
         public void Decode_IntegerBoundsRespectHeaderBlockEnd()
         {
-            // Fix 4: HpackIntegerCodec.Decode should use headerBlockEnd, not data.Length.
+            // HpackIntegerCodec.Decode must bound reads by headerBlockEnd, not data.Length.
             // Place valid HPACK data at the start of a larger buffer, but pass a shorter length.
             var decoder = new HpackDecoder();
             var encoder = new HpackEncoder();
@@ -288,36 +287,15 @@ namespace TurboHTTP.Tests.Transport.Http2
         }
 
         [Test]
-        public void Decode_ExpectsSizeUpdateAfterSettingsChange_ThrowsIfMissing()
+        public void Decode_SizeUpdateBeforeFirstField_Succeeds()
         {
-            // After calling SetMaxDynamicTableSize, the decoder expects a size update
-            // as the first instruction in the next header block (RFC 7541 Section 4.2).
+            // RFC 7541 Section 4.2: a dynamic table size update at the start of a header block,
+            // within the SETTINGS limit, is accepted.
             var decoder = new HpackDecoder();
-            decoder.SetMaxDynamicTableSize(2048);
-
-            // Build a header block WITHOUT a size update — just a header field
-            var data = new List<byte>();
-            data.Add(0x40); // literal with incremental indexing, name index 0
-            data.Add(0x01); // name length = 1
-            data.Add(0x78); // 'x'
-            data.Add(0x01); // value length = 1
-            data.Add(0x79); // 'y'
-
-            var encoded = data.ToArray();
-            Assert.Throws<HpackDecodingException>(() => decoder.Decode(encoded, 0, encoded.Length));
-        }
-
-        [Test]
-        public void Decode_SizeUpdateAfterSettingsChange_Succeeds()
-        {
-            // After calling SetMaxDynamicTableSize, providing a size update before
-            // any header fields should work fine.
-            var decoder = new HpackDecoder();
-            decoder.SetMaxDynamicTableSize(2048);
 
             var data = new List<byte>();
             // Dynamic table size update to 2048
-            HpackIntegerCodec.Encode(2048, 5, 0x20, data);
+            Http2TestConveniences.EncodeInteger(2048, 5, 0x20, data);
             // Then a header field
             data.Add(0x40); // literal with incremental indexing, name index 0
             data.Add(0x01); // name length = 1

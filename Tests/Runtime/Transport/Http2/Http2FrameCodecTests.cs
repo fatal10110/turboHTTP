@@ -1,5 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Runtime.CompilerServices;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -380,6 +383,101 @@ namespace TurboHTTP.Tests.Transport.Http2
                 FlushCount++;
                 return base.FlushAsync(cancellationToken);
             }
+        }
+    }
+
+    /// <summary>
+    /// #719: a 64-bit field of the HTTP/2 transport is read and written through Interlocked, never
+    /// Volatile. Volatile.Read/Write(ref long) is not guaranteed atomic on 32-bit IL2CPP targets (ARMv7),
+    /// so a torn read of, for example, the codec's write-progress timestamp could report a false send
+    /// stall and fail a healthy connection. Scans the transport sources this test was compiled with.
+    /// </summary>
+    [TestFixture]
+    public class Http2LongFieldAtomicityTests
+    {
+        // A field declaration: at least one modifier (locals have none), then a 64-bit type and one or more
+        // declarators (name, optional initializer), ending in ;. "=>" is an expression-bodied member, not a field.
+        private static readonly Regex s_longField = new Regex(
+            @"^\s*(?:(?:private|internal|public|protected|static|readonly|volatile)\s+)+" +
+            @"(?:long|ulong|double|(?:System\.)?(?:Int64|UInt64|Double))\s+" +
+            @"(?<name>\w+)(?:\s*=(?!>)[^,;]*)?(?:\s*,\s*(?<name>\w+)(?:\s*=(?!>)[^,;]*)?)*\s*;",
+            RegexOptions.Multiline);
+
+        private static readonly Regex s_volatileAccess = new Regex(
+            @"Volatile\.(?:Read|Write)\(\s*ref\s+(?:\w+\.)*(\w+)");
+
+        [Test]
+        public void Http2Sources_AccessNoLongFieldThroughVolatile()
+        {
+            string[] files = Directory.GetFiles(ResolveHttp2SourceDirectory(), "*.cs");
+            var longFields = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string file in files)
+                CollectLongFields(File.ReadAllText(file), longFields);
+
+            Assert.IsTrue(longFields.Contains("_writeProgressTimestamp"), "the scan must see the codec's long field");
+
+            var violations = new List<string>();
+            foreach (string file in files)
+                FindVolatileLongAccess(Path.GetFileName(file), File.ReadAllLines(file), longFields, violations);
+
+            Assert.IsEmpty(violations, "use Interlocked.Read/Exchange for 64-bit fields:\n" + string.Join("\n", violations));
+        }
+
+        [Test]
+        public void Scan_FlagsVolatileAccessToALongField()
+        {
+            // The shape #719 fixed: a long field written and read with Volatile.
+            const string source =
+                "        private long _writeProgressTimestamp;\n" +
+                "        private int _count;\n" +
+                "        private static ulong _sent, _received = 0;\n" +
+                "        internal double _rate = 1.5;\n" +
+                "        internal long Elapsed => Volatile.Read(ref _writeProgressTimestamp);\n" +
+                "            Volatile.Write(ref _writeProgressTimestamp, 0);\n" +
+                "            long local = Volatile.Read(ref _count);\n";
+            var longFields = new HashSet<string>(StringComparer.Ordinal);
+            CollectLongFields(source, longFields);
+            CollectionAssert.AreEquivalent(new[] { "_writeProgressTimestamp", "_sent", "_received", "_rate" }, longFields);
+
+            var violations = new List<string>();
+            FindVolatileLongAccess("sample.cs", source.Split('\n'), longFields, violations);
+            Assert.AreEqual(2, violations.Count, string.Join("\n", violations));
+        }
+
+        private static void CollectLongFields(string source, HashSet<string> longFields)
+        {
+            foreach (Match match in s_longField.Matches(source))
+            {
+                foreach (Capture name in match.Groups["name"].Captures)
+                    longFields.Add(name.Value);
+            }
+        }
+
+        private static void FindVolatileLongAccess(
+            string fileName,
+            string[] lines,
+            HashSet<string> longFields,
+            List<string> violations)
+        {
+            for (int i = 0; i < lines.Length; i++)
+            {
+                foreach (Match match in s_volatileAccess.Matches(lines[i]))
+                {
+                    if (longFields.Contains(match.Groups[1].Value))
+                        violations.Add(fileName + ":" + (i + 1) + ": " + lines[i].Trim());
+                }
+            }
+        }
+
+        private static string ResolveHttp2SourceDirectory([CallerFilePath] string thisFile = "")
+        {
+            // Tests/Runtime/Transport/Http2/<this file> -> the package root.
+            string testDirectory = Path.GetDirectoryName(thisFile) ?? string.Empty;
+            string directory = Path.GetFullPath(
+                Path.Combine(testDirectory, "..", "..", "..", "..", "Runtime", "Transport", "Http2"));
+            if (!Directory.Exists(directory))
+                TestRequirements.IgnoreEnvironment("The transport sources are not on disk (player build): " + directory);
+            return directory;
         }
     }
 }

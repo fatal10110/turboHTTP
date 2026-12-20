@@ -922,6 +922,11 @@ namespace TurboHTTP.Transport
             {
                 context.RecordEvent("TransportProxyConnecting");
 
+                // Forwarded connections pool apart from direct connections to the proxy host and are
+                // shared by every origin; each origin counts against its own per-host permit and all
+                // count against the proxy endpoint cap shared with tunnels (#1504).
+                var forwardPoolKey = ProxyConnector.BuildForwardProxyPoolKey(proxyHost, proxyPort);
+
                 // RFC 9110 section 11.7.1 / RFC 7617: the forwarded request goes out without
                 // credentials; Basic answers a Basic 407 challenge once, and only when the body can
                 // be sent again (#236).
@@ -932,10 +937,10 @@ namespace TurboHTTP.Transport
                 var delivered = await DispatchProxyHttp11WithRetryAsync(
                         proxyHost,
                         proxyPort,
-                        poolKeyOverride: null,
+                        forwardPoolKey,
                         establishTunnel: false,
-                        targetHost: null,
-                        targetPort: 0,
+                        targetHost: host,
+                        targetPort: port,
                         proxy,
                         forwardedRequest,
                         request,
@@ -953,10 +958,10 @@ namespace TurboHTTP.Transport
                 await DispatchProxyHttp11WithRetryAsync(
                         proxyHost,
                         proxyPort,
-                        poolKeyOverride: null,
+                        forwardPoolKey,
                         establishTunnel: false,
-                        targetHost: null,
-                        targetPort: 0,
+                        targetHost: host,
+                        targetPort: port,
                         proxy,
                         authenticatedRequest,
                         request,

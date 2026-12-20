@@ -10,8 +10,9 @@ namespace TurboHTTP.Transport.Http2
     /// (rented per block and returned at END_HEADERS), so an idle slot never retains a grown buffer.
     /// </summary>
     /// <remarks>
-    /// Pool capacity (128) provides headroom above the HTTP/2 default
-    /// <c>SETTINGS_MAX_CONCURRENT_STREAMS</c> limit (100). Memory per idle slot is
+    /// Pool capacity (128) provides headroom above 100 concurrent streams, the smallest
+    /// <c>SETTINGS_MAX_CONCURRENT_STREAMS</c> RFC 9113 Section 6.5.2 recommends a peer advertise (the
+    /// initial value is unlimited). Memory per idle slot is
     /// minimal: the stream object fields (~200 bytes).
     /// </remarks>
     internal static class Http2StreamPool
@@ -41,8 +42,8 @@ namespace TurboHTTP.Transport.Http2
 
         /// <summary>
         /// Returns a stream to the pool. The pool's reset delegate calls
-        /// <see cref="Http2Stream.PrepareForPool"/> which clears per-request references
-        /// and returns the pooled body buffer (if any) to <see cref="System.Buffers.ArrayPool{T}"/>.
+        /// <see cref="Http2Stream.PrepareForPool"/>, which clears the per-request references and
+        /// state; a pooled stream holds no buffer.
         /// </summary>
         public static void Return(Http2Stream stream) => s_pool.Return(stream);
 
