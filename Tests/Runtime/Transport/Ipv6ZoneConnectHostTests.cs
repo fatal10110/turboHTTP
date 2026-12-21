@@ -47,6 +47,7 @@ namespace TurboHTTP.Tests.Transport
         [TestCase("http://[fe80::1%2511]/", "fe80::1", "fe80::1%11")]
         [TestCase("http://[fe80::1%25eth0.100]/", "fe80::1", "fe80::1%eth0.100")]
         [TestCase("http://[fe80::1%25a%2Fb]/", "fe80::1", "fe80::1")]
+        [TestCase("http://[fe80::1%25]/", "fe80::1", "fe80::1")]
         [TestCase("http://[2001:db8::1]:8443/", "2001:db8::1", "2001:db8::1")]
         [TestCase("http://[::1]/", "::1", "::1")]
         [TestCase("http://192.0.2.1/", "192.0.2.1", "192.0.2.1")]

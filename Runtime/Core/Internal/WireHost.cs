@@ -141,8 +141,13 @@ namespace TurboHTTP.Core.Internal
 
             int end = host[host.Length - 1] == ']' ? host.Length - 1 : host.Length;
             string zone;
-            if (string.CompareOrdinal(host, percent, "%25", 0, 3) == 0 && percent + 3 < end)
+            if (string.CompareOrdinal(host, percent, "%25", 0, 3) == 0)
             {
+                // "%25" is the delimiter (RFC 6874 Section 2, ZoneID = 1*(...)): nothing after it is no zone,
+                // never the zone "25". Section 4's bare-'%' leniency covers only a '%' without two hex digits.
+                if (percent + 3 >= end)
+                    return null;
+
                 try
                 {
                     zone = Uri.UnescapeDataString(host.Substring(percent + 3, end - percent - 3));
