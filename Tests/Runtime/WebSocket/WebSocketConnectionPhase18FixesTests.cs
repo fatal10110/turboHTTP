@@ -71,13 +71,13 @@ namespace TurboHTTP.Tests.WebSocket
                 {
                     HandshakeTimeout = TimeSpan.FromSeconds(2),
                     CloseHandshakeTimeout = TimeSpan.FromMilliseconds(500),
-                    PingInterval = TimeSpan.FromMilliseconds(25),
-                    PongTimeout = TimeSpan.FromMilliseconds(45),
+                    PingInterval = TimeSpan.FromSeconds(1),
+                    PongTimeout = TimeSpan.FromSeconds(3),
                     IdleTimeout = TimeSpan.Zero
                 };
 
                 var connection = new WebSocketConnection();
-                using var transport = new LoopbackWebSocketTransport(TimeSpan.FromMilliseconds(10));
+                using var transport = new LoopbackWebSocketTransport(TimeSpan.Zero, pongsToSignal: 2);
 
                 try
                 {
@@ -87,8 +87,11 @@ namespace TurboHTTP.Tests.WebSocket
                         options,
                         CancellationToken.None).ConfigureAwait(false);
 
-                    // delay-ok: measurement window, the connection stays open across several keep-alive intervals
-                    await Task.Delay(TimeSpan.FromMilliseconds(180)).ConfigureAwait(false);
+                    // Two answered pings: the keep-alive loop completed a full ping/pong cycle and sent the
+                    // next ping, so the first pong was accepted. The bound only turns a hang into a failure.
+                    var signalled = await Task.WhenAny(transport.PongsSent, Task.Delay(TimeSpan.FromSeconds(30)))
+                        .ConfigureAwait(false);
+                    Assert.AreSame(transport.PongsSent, signalled, "The server did not answer two keep-alive pings.");
 
                     Assert.AreEqual(WebSocketState.Open, connection.State);
                     Assert.IsNull(connection.TerminalError);
@@ -121,6 +124,9 @@ namespace TurboHTTP.Tests.WebSocket
         private sealed class LoopbackWebSocketTransport : IWebSocketTransport
         {
             private readonly TimeSpan _pongDelay;
+            private readonly int _pongsToSignal;
+            private readonly TaskCompletionSource<bool> _pongsSent =
+                new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             private readonly CancellationTokenSource _serverCts = new CancellationTokenSource();
 
             private Stream _clientStream;
@@ -129,10 +135,14 @@ namespace TurboHTTP.Tests.WebSocket
             private int _connected;
             private int _disposed;
 
-            public LoopbackWebSocketTransport(TimeSpan pongDelay)
+            public LoopbackWebSocketTransport(TimeSpan pongDelay, int pongsToSignal = 0)
             {
                 _pongDelay = pongDelay;
+                _pongsToSignal = pongsToSignal;
             }
+
+            /// <summary>Completes once the server has written <c>pongsToSignal</c> Pong frames.</summary>
+            public Task PongsSent => _pongsSent.Task;
 
             public Task<Stream> ConnectAsync(Uri uri, WebSocketConnectionOptions options, CancellationToken ct)
             {
@@ -166,7 +176,7 @@ namespace TurboHTTP.Tests.WebSocket
                 _serverCts.Dispose();
             }
 
-            private static async Task RunServerAsync(Stream stream, TimeSpan pongDelay, CancellationToken ct)
+            private async Task RunServerAsync(Stream stream, TimeSpan pongDelay, CancellationToken ct)
             {
                 string requestHeaders = await ReadHandshakeRequestAsync(stream, ct).ConfigureAwait(false);
                 string clientKey = ExtractHeaderValue(requestHeaders, "Sec-WebSocket-Key");
@@ -184,6 +194,7 @@ namespace TurboHTTP.Tests.WebSocket
                 await stream.FlushAsync(ct).ConfigureAwait(false);
 
                 var reader = new WebSocketFrameReader(rejectMaskedServerFrames: false);
+                int pongsWritten = 0;
 
                 while (!ct.IsCancellationRequested)
                 {
@@ -203,6 +214,8 @@ namespace TurboHTTP.Tests.WebSocket
 
                             await WriteServerFrameAsync(stream, WebSocketOpcode.Pong, frame.Payload, ct)
                                 .ConfigureAwait(false);
+                            if (_pongsToSignal > 0 && ++pongsWritten >= _pongsToSignal)
+                                _pongsSent.TrySetResult(true);
                             continue;
                         }
 
