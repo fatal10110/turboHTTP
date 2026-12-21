@@ -85,8 +85,10 @@ namespace TurboHTTP.WebSocket.Transport
 
             // #368: proxy bypass, the cleartext policy and DNS use the wire host (A-label for an IDN,
             // RFC 5890 Section 2.3.2.1; lookups use the A-label, RFC 5891 Section 5) without IPv6
-            // brackets. The TLS server name keeps Uri.Host: the TLS providers normalise it (TlsHostName).
-            string host = uri.Host;
+            // brackets or zone id. The TLS server name keeps Uri.Host, which the TLS providers normalise
+            // (TlsHostName), but an IPv6 literal goes to them bare and without its zone, as in the HTTP
+            // transport: the zone is local to this host (RFC 6874 Section 2, #1621).
+            string host = WireHost.WithoutZone(WireHost.StripBrackets(uri.Host));
             string lookupHost = GetLookupHost(uri, wireHost);
             bool secure = string.Equals(uri.Scheme, "wss", StringComparison.OrdinalIgnoreCase);
             int port = uri.IsDefaultPort
@@ -97,7 +99,10 @@ namespace TurboHTTP.WebSocket.Transport
             // #1157: the bypass rules are Core's (ProxyBypassMatcher), matched with the target port.
             bool useProxy = proxySettings.IsConfigured && !proxySettings.ShouldBypass(lookupHost, port);
 
-            string connectHost = useProxy ? WebSocketCleartextGuard.GetProxyLookupHost(proxySettings.ProxyUri) : lookupHost;
+            // #1621: only a direct dial keeps the zone id of a scoped IPv6 literal, as the HTTP transport (#825).
+            string connectHost = useProxy
+                ? WebSocketCleartextGuard.GetProxyLookupHost(proxySettings.ProxyUri)
+                : WireHost.ConnectHost(uri, lookupHost);
             int connectPort = useProxy
                 ? (proxySettings.ProxyUri.IsDefaultPort ? 80 : proxySettings.ProxyUri.Port)
                 : port;
