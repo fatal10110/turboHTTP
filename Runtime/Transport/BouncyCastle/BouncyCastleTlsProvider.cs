@@ -210,8 +210,9 @@ namespace TurboHTTP.Transport.BouncyCastle
 
             try
             {
-                // Cancellation works through the registration in WrapAsync (inner dispose); no
-                // token is passed down so a cancel never leaves a half-written record.
+                // Cancellation and the deadline work through the abandon race in WrapCoreAsync,
+                // whose catch disposes the inner stream; no token is passed down, so a cancel
+                // never leaves a half-written record.
                 await secureStream.HandshakeAsync(client).ConfigureAwait(false);
             }
             catch (Exception ex)
