@@ -457,7 +457,7 @@ namespace TurboHTTP.Tests.WebSocket
         private static WebSocketConnectionOptions CreateOptions(int maxRetries)
         {
             var delay = TimeSpan.FromMilliseconds(1);
-            var options = new WebSocketConnectionOptions { PingInterval = TimeSpan.Zero };
+            var options = new WebSocketConnectionOptions { PingInterval = TimeSpan.Zero }.AllowLoopbackCleartext();
             return options.WithReconnection(new WebSocketReconnectPolicy(
                 maxRetries: maxRetries,
                 initialDelay: delay,

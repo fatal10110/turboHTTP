@@ -68,7 +68,8 @@ namespace TurboHTTP.Tests.WebSocket
         {
             AssertAsync.Run(async () =>
             {
-                using var http = new UHttpClient(new UHttpClientOptions { Transport = new MockTransport() });
+                using var http = new UHttpClient(
+                    new UHttpClientOptions { Transport = new MockTransport() }.AllowLoopbackCleartext());
 
                 using var client = await http.WebSocket(TestUri).ConfigureAwait(false);
 

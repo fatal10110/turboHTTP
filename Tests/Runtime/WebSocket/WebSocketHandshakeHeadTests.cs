@@ -178,7 +178,8 @@ namespace TurboHTTP.Tests.WebSocket
         public void Connect_NineKiBHead_FailsAtTheDefaultLimit()
         {
             var error = AssertAsync.ThrowsAsync<WebSocketException>(
-                () => ConnectWithPaddedHeadAsync(new WebSocketConnectionOptions { PingInterval = TimeSpan.Zero }));
+                () => ConnectWithPaddedHeadAsync(
+                    new WebSocketConnectionOptions { PingInterval = TimeSpan.Zero }.AllowLoopbackCleartext()));
             Assert.AreEqual(WebSocketError.HandshakeFailed, error.Error);
             StringAssert.Contains("8192", error.Message);
         }
@@ -192,7 +193,7 @@ namespace TurboHTTP.Tests.WebSocket
                 {
                     PingInterval = TimeSpan.Zero,
                     MaxHandshakeHeaderBytes = 16 * 1024
-                };
+                }.AllowLoopbackCleartext();
 
                 var state = await ConnectWithPaddedHeadAsync(options).ConfigureAwait(false);
                 Assert.AreEqual(WebSocketState.Open, state);

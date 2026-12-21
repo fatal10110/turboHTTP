@@ -55,7 +55,7 @@ namespace TurboHTTP.Tests.UnityModule
                 PingInterval = PingInterval,
                 PongTimeout = PongTimeout,
                 IdleTimeout = TimeSpan.Zero
-            };
+            }.AllowLoopbackCleartext();
 
             var peer = new InMemoryWebSocketPeer { AnswerPings = false };
             var connection = new WebSocketConnection();

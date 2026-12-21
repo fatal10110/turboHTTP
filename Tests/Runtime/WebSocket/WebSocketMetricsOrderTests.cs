@@ -145,7 +145,7 @@ namespace TurboHTTP.Tests.WebSocket
                 CloseHandshakeTimeout = TimeSpan.FromSeconds(2),
                 PingInterval = TimeSpan.Zero,
                 IdleTimeout = TimeSpan.Zero
-            };
+            }.AllowLoopbackCleartext();
         }
 
         private static async Task WaitUntilAsync(Func<bool> predicate, string message)
