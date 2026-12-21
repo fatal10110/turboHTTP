@@ -312,9 +312,14 @@ namespace TurboHTTP.Transport.Http2
                     if (enqueueResult == Http2ResponseBodyEnqueueResult.Accepted &&
                         flowControlledLength > 0 && !IsStreamClosedForReceive(frame.StreamId))
                     {
+                        // An off-loop reset can still close the stream after this check; the drain checks
+                        // again under the write lock and drops the frame then (#1572).
+                        Volatile.Read(ref TestHookBeforePaddingWindowUpdate)?.Invoke(frame.StreamId);
+
                         // Credit the window before advertising it (RFC 9113 Section 6.9). A queued frame is
-                        // dropped only when the connection fails, so the credit is never observed by a live
-                        // stream.
+                        // dropped only when the connection fails or the stream is closed for receive by the
+                        // time it is written, so the credit is never observed by a stream that still
+                        // receives DATA.
                         stream.AdjustRecvWindowSize(flowControlledLength);
                         QueueWindowUpdate(frame.StreamId, flowControlledLength);
                     }
