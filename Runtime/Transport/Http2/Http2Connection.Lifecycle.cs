@@ -355,6 +355,14 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         internal Func<int, Task> TestHookBeforeStreamWindowUpdate;
 
+        /// <summary>
+        /// Test seam (#1572): called synchronously on the read loop with the stream id after its
+        /// closed-for-receive check for a padding-only DATA frame and before that frame's stream
+        /// WINDOW_UPDATE is queued, so a test can reset the stream in that gap. The read loop never waits,
+        /// so the hook must not block. Always null outside tests.
+        /// </summary>
+        internal Action<int> TestHookBeforePaddingWindowUpdate;
+
         internal async Task AbortStreamFromBodySourceAsync(Http2Stream stream)
         {
             if (stream == null)

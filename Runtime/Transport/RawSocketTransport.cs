@@ -526,7 +526,8 @@ namespace TurboHTTP.Transport
             // #378: the cleartext policy, the connection pool / HTTP/2 keys, DNS and TLS use the lookup
             // host: the wire host (A-label for an IDN, RFC 5891 Section 5) with an IPv6 literal bare.
             // The TLS providers normalize it like Uri.Host before (TlsHostName.ToTargetHost), so the
-            // server name and the certificate reference identity are unchanged.
+            // server name and the certificate reference identity are unchanged. A direct connection
+            // dials the connect host below instead (#825).
             var host = WireHost.LookupHost(request.Uri, wireHost);
             var port = request.Uri.Port;
             var secure = string.Equals(scheme, "https", StringComparison.OrdinalIgnoreCase);
@@ -560,6 +561,12 @@ namespace TurboHTTP.Transport
             // serializer and the HTTP/2 send path keep their checks as a backstop.
             ValidateRequestBeforeConnect(request, secure);
 
+            // #825: a direct connection keeps the zone id of a scoped IPv6 literal (RFC 6874 Section 2)
+            // in the pool / HTTP/2 keys and DNS, so fe80::1%en0 and fe80::1%en1 are separate peers and
+            // the address resolves with its scope id; the pool hands TLS the zone-free host. Through a
+            // proxy the proxy dials the target, so the zone (local to this host) is dropped there.
+            var dialHost = proxy == null ? WireHost.ConnectHost(request.Uri, host) : host;
+
             // 3. Record transport start
             context.RecordEvent("TransportStart");
             RecordOmittedRequestTrailers(request, context);
@@ -580,7 +587,7 @@ namespace TurboHTTP.Transport
                             dispatchRequest,
                             handler,
                             context,
-                            host,
+                            dialHost,
                             port,
                             secure,
                             proxy,

@@ -45,6 +45,35 @@ namespace TurboHTTP.Tests
         }
 
         /// <summary>
+        /// Writes <paramref name="frame"/>'s first <see cref="Http2Frame.Length"/> payload bytes through the
+        /// transport's typed overload (the transport writes payloads it already holds as memory).
+        /// </summary>
+        public static async Task WriteFrameAsync(
+            this Http2FrameCodec codec,
+            Http2Frame frame,
+            CancellationToken ct,
+            bool flush = true)
+        {
+            if (frame == null)
+                throw new ArgumentNullException(nameof(frame));
+            if (frame.Length < 0)
+                throw new ArgumentOutOfRangeException(nameof(frame), frame.Length, "Frame length must be non-negative.");
+
+            var payload = frame.Payload ?? Array.Empty<byte>();
+            if (frame.Length > payload.Length)
+                throw new ArgumentException("Frame length exceeds payload buffer length.", nameof(frame));
+
+            await codec.WriteFrameAsync(
+                    frame.Type,
+                    frame.Flags,
+                    frame.StreamId,
+                    new ReadOnlyMemory<byte>(payload, 0, frame.Length),
+                    ct,
+                    flush)
+                .ConfigureAwait(false);
+        }
+
+        /// <summary>
         /// Encodes <paramref name="fields"/> with a fresh <see cref="HpackEncoder"/> into an array the caller may
         /// keep, and disposes the encoder, whose output buffer is pooled (an undisposed one stays outstanding, #894).
         /// </summary>
@@ -73,9 +102,8 @@ namespace TurboHTTP.Tests
             int offset,
             int length)
         {
-            var headers = new List<(string Name, string Value)>();
-            decoder.Decode(data, offset, length, headers);
-            return headers;
+            byte[] block = data.Slice(offset, length).ToArray();
+            return decoder.Decode(block, 0, block.Length);
         }
     }
 }

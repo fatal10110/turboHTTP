@@ -769,7 +769,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.IsNotNull(perStreamCapacityProperty);
                 Assert.AreEqual(
                     (int)perStreamCapacityProperty.GetValue(conn),
-                    stream.ResponseBodyCapacity);
+                    stream.ResponseBodySource?.BufferCapacity ?? 0);
 
                 var bodyBytes = System.Text.Encoding.UTF8.GetBytes("ok");
                 await serverCodec.WriteFrameAsync(new Http2Frame
