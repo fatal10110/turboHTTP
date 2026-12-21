@@ -94,7 +94,8 @@ namespace TurboHTTP.Tests.Editor
         [Test]
         public void Gate_IncludesTheAndroidLibOnlyWhenTheActiveTargetDefinesIt()
         {
-            // The test project does not define it, so this normally checks the "left out" case.
+            // The test project does not define it, so this normally checks the "left out" case. Outside a
+            // build only Player Settings count; a build's extra defines: BackgroundPluginGateMismatchTests.
             var group = BuildPipeline.GetBuildTargetGroup(EditorUserBuildSettings.activeBuildTarget);
             var defined = TurboHttpBackgroundPluginGate.IsDefined(PlayerSettings.GetScriptingDefineSymbols(NamedBuildTarget.FromBuildTargetGroup(group)));
 
