@@ -53,6 +53,11 @@ namespace TurboHTTP.WebSocket
         /// call rejected for its arguments, its options or the client's state starts no attempt and raises nothing.
         /// </para>
         /// <para>
+        /// An attempt may raise none when another <c>ConnectAsync</c> replaces it before this event is raised, such as
+        /// one made from an <see cref="OnError"/> handler, or when the client is disposed during the attempt.
+        /// Reconnect from this event, not from <see cref="OnError"/>.
+        /// </para>
+        /// <para>
         /// A handler may call <c>ConnectAsync</c> to reconnect: a failed attempt never nests inside the handler that
         /// started it, however fast it fails. It should not block on the returned task, it should limit or delay its
         /// attempts, and the events of the new attempt may be raised on another thread before the handler returns.
