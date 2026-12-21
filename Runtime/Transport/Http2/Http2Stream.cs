@@ -89,7 +89,6 @@ namespace TurboHTTP.Transport.Http2
         public UHttpRequest Request => _request;
         public RequestContext Context => _context;
         public long ResponseBodyLength => Interlocked.Read(ref _responseBodyLength);
-        public int ResponseBodyCapacity => ResponseBodySource?.BufferCapacity ?? 0;
 
         public bool HeadersReceived { get; set; }
 

@@ -303,7 +303,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         [TestCase("x-inner-space", "a b")]
         public void GetMalformedResponseFieldReason_ValidField_ReturnsNull(string name, string value)
         {
-            Assert.IsNull(Http2Connection.GetMalformedResponseFieldReason(name, value));
+            Assert.IsNull(Http2TestConveniences.GetMalformedResponseFieldReason(name, value));
         }
 
         private static async Task WriteFieldBlockAsync(
