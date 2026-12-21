@@ -47,7 +47,8 @@ jobs:
           path: .tools/unity-managed
           key: unity-managed-tests-${{ steps.unity.outputs.version }}
 
-      # shadow_build.py: the opt-in define variant restores System.Text.Json (DEFINE_PACKAGES, #898).
+      # shadow_build.py: the opt-in define variant restores System.Text.Json (DEFINE_PACKAGES, #898); it also
+      # builds TurboHTTP.JSON.SystemTextJson and its tests (REQUIRED_ASSEMBLIES).
       - name: Cache NuGet packages
         uses: actions/cache@v6
         with:

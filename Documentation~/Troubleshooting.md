@@ -38,7 +38,7 @@ See [Transport](Modules/Transport.md#tls-failures) for how each TLS failure maps
 
 **Symptom:** a request through an HTTP proxy fails with `HttpError` and the proxy's `StatusCode` (for example 403 or 502), or with `InvalidRequest` and `StatusCode` 407.
 
-**Cause:** a failed CONNECT is an error, not a response (it was `NetworkError` before). 407 is `InvalidRequest` when the client cannot answer the challenge: no credentials, no `Basic` offer, or `AllowPlaintextProxyAuth` is off. Any other non-2xx is `HttpError`: a 4xx is not retryable, a 5xx is.
+**Cause:** a failed CONNECT is an error, not a response (it was `NetworkError` before). 407 is `InvalidRequest` when the client cannot answer the challenge: no credentials, no `Basic` offer, or `AllowPlaintextProxyAuth` is off. Any other non-2xx is `HttpError`: retryable only for 500, 502, 503 and 504.
 
 **Solutions:** read `UHttpError.ResponseHeaders` (a redacted copy of the proxy's reply headers, for example `Retry-After`), check the proxy credentials and `NO_PROXY`/`BypassList`, and see [Transport](Modules/Transport.md#proxies).
 

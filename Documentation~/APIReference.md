@@ -122,7 +122,8 @@ A buffered response. It is `IDisposable`: dispose it when you are done with the 
 | Method | Description |
 | :--- | :--- |
 | `GetBodyAsString()` / `GetBodyAsString(Encoding)` | Get the body as a string. The parameterless overload **always decodes UTF-8** and ignores the `charset` of the content type; both overloads return `null` for an empty body |
-| `GetContentEncoding()` | The `Encoding` named by the `charset` parameter of `Content-Type` (UTF-8 if absent or unknown); use it as `response.GetBodyAsString(response.GetContentEncoding())` for non-UTF-8 bodies. The parameter name is case-insensitive, a quoted value works, the first `charset` parameter wins, and look-alikes such as `x-charset` or `charset=` inside another parameter's quoted value are ignored |
+| `GetCharsetEncoding()` / `TryGetCharsetEncoding(out Encoding)` | The `Encoding` named by the `charset` parameter of `Content-Type`: UTF-8 when no charset is named, and `null` (`false` for the `Try` form) when the named charset cannot be decoded. Check for `null` before decoding: `var encoding = response.GetCharsetEncoding(); if (encoding != null) text = response.GetBodyAsString(encoding);`. ISO-8859-1 aliases and `windows-1252` always resolve; other code pages such as `shift_jis` need the I18N assemblies in players. The result is cached per response. The parameter name is case-insensitive, a quoted value works, the first `charset` parameter wins, and look-alikes such as `x-charset` or `charset=` inside another parameter's quoted value are ignored |
+| `GetContentEncoding()` | Obsolete: use `GetCharsetEncoding()`. It keeps the UTF-8 fallback for an unknown charset and reports it once |
 | `EnsureSuccessStatusCode()` | Throw `UHttpException` if the status is not 2xx |
 | `AsJson<T>()` | Deserialize the body as JSON (`TurboHTTP.JSON`) |
 | `AsTexture2D()` | Decode the body as a texture (`TurboHTTP.Unity`) |
@@ -232,7 +233,7 @@ Every JSON helper (`AsJson<T>`, `TryAsJson`, `WithJsonBody`, `GetJsonAsync`/`Pos
   `LiteJsonSerializer.DefaultMaxNodes`, 1,000,000; containers and scalars count, keys do not), and
   more fail with `JsonSerializationException` while parsing. Raise or lower it, and the input-size cap,
   with `new LiteJsonSerializer(maxInputBytes, maxNodes)` registered through `JsonSerializer.SetDefault`;
-  `new JsonReader(json, maxNodes)` covers direct reader use. `JsonUtilitySerializer` throws
+  `new JsonReader(json, maxNodes)` covers direct reader use. Object member names are hashed with a per-process randomized ordinal comparer, so a crafted key set cannot force hash collisions (hash flooding). `JsonUtilitySerializer` throws
   `JsonSerializationException` for a type it does not support, with a `NotSupportedException` as inner exception.
   Untyped results read a number with a fraction or an exponent as `double`. With
   `new LiteJsonSerializer(maxInputBytes, maxNodes, readFractionsAsDecimal: true)` (`ReadFractionsAsDecimal`
@@ -336,7 +337,7 @@ The client disposes these interceptors only when `DisposeInterceptors` is `true`
 
 Disposing the transport (or a client that owns it) while a response is in flight is `NetworkError`, never `Timeout`; `Timeout` is raised only when a timeout expired.
 
-A failed proxy CONNECT is an error, not a response. A 407 the client cannot answer is `InvalidRequest` with `StatusCode` 407; any other non-2xx reply is `HttpError` with the proxy's `StatusCode` (a 4xx is not retryable, a 5xx is retryable); before, these were `NetworkError`. `UHttpError.ResponseHeaders` holds a copy of the proxy's reply headers (for example `Retry-After`) with credential-bearing values replaced by `[REDACTED]`. The client accepts up to 10 interim 1xx responses before the CONNECT reply.
+A failed proxy CONNECT is an error, not a response. A 407 the client cannot answer is `InvalidRequest` with `StatusCode` 407; any other non-2xx reply is `HttpError` with the proxy's `StatusCode` (not retryable, except 500, 502, 503 and 504, which are); before, these were `NetworkError`. `UHttpError.ResponseHeaders` holds a copy of the proxy's reply headers (for example `Retry-After`) with credential-bearing values replaced by `[REDACTED]`. The client accepts up to 10 interim 1xx responses before the CONNECT reply.
 
 `UHttpException.ToString()` prints the structured `[Type] (HTTP n) Message` line, then the inner exception and the stack trace.
 
@@ -388,7 +389,9 @@ Resume rules, in addition to the above:
 *   With `EnableResume` the request asks for `Accept-Encoding: identity`. A content-coded body that the server sends anyway is saved as sent, and `DecompressionInterceptor` does not decode resumable downloads.
 *   A partial resumes only when the URL string is the same as the one that started it. Rotating signed URLs (a new signature or expiry each time) restart from scratch; see #1498.
 *   A `206` must repeat the stored `ETag` or `Last-Modified`, otherwise the download restarts. A resumed transfer that fails (other than by cancellation or timeout) also restarts the next time, and sidecar files written by older versions are not resumed.
-*   `FileDownloader.BasePath` confines writes to a directory: a path that escapes it, lexically or through a symbolic link, junction or other reparse point below the base, is rejected. The base directory itself may be a link. On iOS paths are compared case-sensitively.
+*   `DownloadOptions.FlushToDisk` (default `true`) flushes the finished `.part` file to stable storage (fsync or `FlushFileBuffers`) before the commit rename, so a power loss after the rename does not leave a destination without its data. It does not make the rename's directory entry or the validator sidecar durable, and it costs one synchronous disk sync per completed download, which can take tens of milliseconds on mobile storage. Set it to `false` to skip the sync.
+*   One download per destination at a time in a process: a second `DownloadFileAsync` to the same destination, or to its `.part` or `.part.validator` path, throws `IOException` before it sends a request. The check is static, so it also covers other `FileDownloader` instances and clients in the process, but not other processes and not aliases through symbolic or hard links.
+*   `FileDownloader.BasePath` confines writes to a directory: a path that escapes it, lexically or through a symbolic link, junction or other reparse point below the base, is rejected. The base directory itself may be a link. On iOS paths are compared case-sensitively. The check runs before the request and again after the `.part` file is open, before the first body byte is written; a new partial and its sidecar are created exclusively (a link planted at their path is replaced, never written through). A swap of the open itself, or of a directory below the base after the checks, cannot be closed on `netstandard2.1`, so keep the base in storage that only your application writes.
 
 ### Multipart Uploads
 
