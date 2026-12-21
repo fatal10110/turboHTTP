@@ -178,11 +178,14 @@ Failures, by issue:
   - **Other failures before the crash:**
     - New on Android: #1645 (windows-1252), #1643 (link race) and the #1519 symlink tests.
     - Still failing: #1515 (probe), #1518/#1263 (allocation gates), #1513, #1511 and #1486.
-- **Filtered retries, no results:** the retries excluded the crashing test with a negative-lookahead `--filter`.
-  - **API 33:** the player's main thread never started a test (`main_ms` about 2400 s after 40 minutes).
+- **Filtered retries, no results; cause not known:** the retries excluded the crashing test with a
+  negative-lookahead `--filter`.
+  - **API 33:** the player never started a test (`main_ms` about 2400 s after 40 minutes). The stall dump shows
+    `UnityMain` idle in `Looper.pollOnce`: the player loop was not running.
   - **API 23:** the guest stopped answering `adb shell` twice.
-  - **API 26:** a `com.android.systemui` crash dialog kept the player out of the foreground.
-  - The runner waited without a bound on the frozen guest. Those runs were stopped by hand.
+  - **API 26:** a `com.android.systemui` crash dialog kept the player out of the foreground. That dialog also
+    appeared on 2026-12-19.
+  - The runner waited without a bound and those runs were stopped by hand (#1658).
 - **Player smoke on API 33, all PASS:**
   - **`--bouncycastle --network --suspend`:** 15 PASS, 4 SKIP.
     - h2 rows: download 2 MiB in 2145 ms, upload 1 MiB in 1256 ms, 100 streams in 395 ms, cancel in 2319 ms.
@@ -191,4 +194,6 @@ Failures, by issue:
   - **`--background`:** the `TurboHttpBackgroundWorker` class, the WorkManager classes and its manifest entries are in
     the APK.
 
-Not run: the phone (suite and smoke). It was not visible to Windows over USB for the whole session.
+Not run:
+- **API 36:** its unfiltered level was replaced by the filtered retry, which never reached it.
+- **The phone (suite and smoke):** Windows did not see it on USB for the whole session.
