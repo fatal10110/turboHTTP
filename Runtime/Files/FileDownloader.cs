@@ -266,9 +266,11 @@ namespace TurboHTTP.Files
         /// the partial onto the destination (on POSIX a rename replaces a link there instead of
         /// writing through it). A residual
         /// race remains, because netstandard2.1 has no no-follow or directory-relative open: a
-        /// directory below the base swapped for a link between the second check and a later file
-        /// operation, or a resumed <c>.part</c> swapped for a link and back around the open, is
-        /// followed. Code that can change the base directory concurrently with a download can
+        /// directory below the base swapped for a link after the first check is followed by the
+        /// file operations before the second check (creating the destination directory, deleting
+        /// the old <c>.part</c> and validator sidecar, and creating the empty <c>.part</c>), and one
+        /// swapped after the second check by every later file operation; the second check stops only the body writes and the commit. A resumed
+        /// <c>.part</c> swapped for a link and back around the open is also followed. Code that can change the base directory concurrently with a download can
         /// therefore redirect it; keep the base in storage only the application writes.</para>
         /// </summary>
         public string BasePath { get; set; }
@@ -699,7 +701,11 @@ namespace TurboHTTP.Files
             FileMode fileMode;
             if (existingSize > 0)
             {
-                fileMode = FileMode.Append;
+                // The resumed partial must already exist: FileMode.Open never creates, so a
+                // dangling link planted at the .part path since the first check fails the open
+                // instead of creating its target outside BasePath (#1497). Appending starts at
+                // the end (seek below), as FileMode.Append would.
+                fileMode = FileMode.Open;
             }
             else
             {
@@ -734,6 +740,9 @@ namespace TurboHTTP.Files
                         throw;
                     }
                 }
+
+                if (existingSize > 0)
+                    fileStream.Seek(0, SeekOrigin.End);
 
                 if (existingSize == 0)
                 {

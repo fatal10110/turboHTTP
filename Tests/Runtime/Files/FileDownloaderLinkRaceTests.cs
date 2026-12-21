@@ -119,6 +119,35 @@ namespace TurboHTTP.Tests.Files
         }
 
         [Test]
+        public void ResumedPartial_ReplacedByADanglingLinkAfterTheCheck_CreatesNothingOutside()
+        {
+            var dest = Path.Combine(_basePath, "e.bin");
+            var part = dest + FileDownloader.PartFileSuffix;
+            var target = Path.Combine(_outside, "created.bin");
+            File.WriteAllBytes(part, new byte[] { 1, 2, 3, 4, 5 });
+            File.WriteAllText(dest + FileDownloader.ValidatorFileSuffix, FileDownloader.CreateValidatorRecord("\"v1\"", Url));
+
+            var headers = new HttpHeaders();
+            headers.Set("ETag", "\"v1\"");
+            headers.Set("Content-Range", "bytes 5-9/10");
+            headers.Set("Content-Length", "5");
+            var downloader = CreateDownloader(() =>
+                {
+                    File.Delete(part);
+                    FileDownloaderResumeBindingTests.CreateSymlinkOrIgnore(target, part);
+                },
+                HttpStatusCode.PartialContent,
+                headers,
+                new byte[] { 6, 7, 8, 9, 10 });
+
+            // The open of the resumed partial never creates: the dangling link fails it.
+            AssertAsync.ThrowsAsync<FileNotFoundException>(() => downloader.DownloadFileAsync(Url, dest));
+
+            Assert.IsFalse(File.Exists(target), "the link target outside BasePath was not created");
+            Assert.IsFalse(File.Exists(dest));
+        }
+
+        [Test]
         public void Directory_LinkedOutsideAfterTheCheck_IsRefusedWithNoBodyWrittenOutside()
         {
             var dest = Path.Combine(_basePath, "skins", "d.bin");
