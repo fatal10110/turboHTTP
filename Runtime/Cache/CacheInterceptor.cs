@@ -126,11 +126,15 @@ namespace TurboHTTP.Cache
         /// </summary>
         /// <remarks>
         /// <para>
-        /// Beyond the bound the least recently used URI leaves the index and its <c>Vary</c> variants (not its unvaried
-        /// response) are removed from <see cref="Storage"/>, so no variant stays in storage that unsafe-method
-        /// invalidation (RFC 9111 section 4.4) could not reach. Set it to the entry limit of a custom
-        /// <see cref="ICacheStorage"/>, or of a storage that decorates a <see cref="MemoryCacheStorage"/>, so the index
-        /// removes nothing that storage would still keep. Each tracked URI costs a small in-memory record.
+        /// Beyond the bound the least recently used URI leaves the index. With an explicit value, or with a
+        /// <see cref="MemoryCacheStorage"/> assigned as <see cref="Storage"/>, its <c>Vary</c> variants (not its unvaried
+        /// response) are also removed from <see cref="Storage"/>, so no variant stays in storage that unsafe-method
+        /// invalidation (RFC 9111 section 4.4) could not reach. With the automatic value and any other
+        /// <see cref="ICacheStorage"/>, the eviction removes nothing from storage: the URI's variants stay, and
+        /// lookups and invalidation reach them through the variant record the interceptor keeps in storage
+        /// (only a variant the record may not list, after a failed record read or write, is removed). Set an explicit
+        /// value to bound what a custom storage keeps, for example the entry limit of a storage that decorates a
+        /// <see cref="MemoryCacheStorage"/>. Each tracked URI costs a small in-memory record.
         /// </para>
         /// <para>Read once, when a <see cref="CacheInterceptor"/> is constructed from this policy.</para>
         /// </remarks>
@@ -298,6 +302,12 @@ namespace TurboHTTP.Cache
         private readonly Dictionary<string, VariantBucket> _variantIndex = new Dictionary<string, VariantBucket>(StringComparer.Ordinal);
         private readonly LinkedList<string> _variantLru = new LinkedList<string>();
         private int _variantIndexCapacity;
+        // True under the automatic bound with a storage that is not a MemoryCacheStorage (#1593): an evicted bucket
+        // leaves the index only, and its variants and record stay in storage.
+        private bool _variantEvictionIndexOnly;
+        // Base keys whose mutation is running. With index-only eviction they are never the victim, so a mutation's
+        // bucket outlives its record load, register and record write (#1387, #1593).
+        private readonly HashSet<string> _mutatingBaseKeys = new HashSet<string>(StringComparer.Ordinal);
         private int _maxVariantsPerBaseKey = DefaultMaxVariantsPerBaseKey;
         // Guards _pendingMutations only. A mutation is queued under it and started after it is released (#493): no
         // interceptor lock is held across an ICacheStorage call.
@@ -355,6 +365,9 @@ namespace TurboHTTP.Cache
             // True once the persisted variant record was loaded into this bucket (#470); until then the record
             // is neither trusted to be complete nor rewritten.
             public bool RecordSynced;
+            // True while the last record write of this bucket failed (#462): the record may miss a variant the bucket
+            // lists, so an index-only eviction removes the bucket's variants instead of leaving them untracked (#1593).
+            public bool RecordStale;
         }
 
         private sealed class PendingMutationState
@@ -565,6 +578,13 @@ namespace TurboHTTP.Cache
             // The policy's bound when set (#473). Otherwise every live bucket holds at least one storage entry, so
             // the entry limit of a MemoryCacheStorage bounds the live index; storages with no known limit get a fixed cap.
             _variantIndexCapacity = ResolveVariantIndexCapacity(_policy);
+            _variantEvictionIndexOnly = IsVariantEvictionIndexOnly(_policy);
+        }
+
+        // Automatic bound with a storage whose limits the interceptor cannot know: the index never removes from it (#1593).
+        internal static bool IsVariantEvictionIndexOnly(CachePolicy policy)
+        {
+            return policy.VariantIndexCapacity == 0 && !(policy.Storage is MemoryCacheStorage);
         }
 
         // CachePolicy.VariantIndexCapacity, 0 meaning automatic (#473).
@@ -758,6 +778,21 @@ namespace TurboHTTP.Cache
                 cancellationToken);
         }
 
+        // RFC 9110 section 5.6.7: a sender generates IMF-fixdate, so a stored RFC 850 or asctime Last-Modified is
+        // re-formatted (#1590). One that is not an HTTP-date is not sent: the origin would ignore it (section 13.1.3).
+        // The same rule as FileDownloader.SelectStrongValidator for If-Range (#460).
+        internal static bool TryFormatIfModifiedSince(string lastModified, out string ifModifiedSince)
+        {
+            if (TryParseHttpDate(lastModified, out var utc))
+            {
+                ifModifiedSince = utc.ToString("r", CultureInfo.InvariantCulture);
+                return true;
+            }
+
+            ifModifiedSince = null;
+            return false;
+        }
+
         private async Task RevalidateAsync(
             UHttpRequest request,
             IHttpHandler handler,
@@ -775,8 +810,8 @@ namespace TurboHTTP.Cache
             var conditionalHeaders = request.Headers.Clone();
             if (!string.IsNullOrEmpty(lookup.Entry.ETag))
                 conditionalHeaders.Set("If-None-Match", lookup.Entry.ETag);
-            if (!string.IsNullOrEmpty(lookup.Entry.LastModified))
-                conditionalHeaders.Set("If-Modified-Since", lookup.Entry.LastModified);
+            if (TryFormatIfModifiedSince(lookup.Entry.LastModified, out var ifModifiedSince))
+                conditionalHeaders.Set("If-Modified-Since", ifModifiedSince);
 
             var conditionalRequest = request
                 .CopyWithSharedContent()
@@ -2146,7 +2181,16 @@ namespace TurboHTTP.Cache
                 cancellationToken.ThrowIfCancellationRequested();
             }
 
-            await mutation(this, baseKey, cancellationToken, state).ConfigureAwait(false);
+            var pinned = PinMutatingBaseKey(baseKey);
+            try
+            {
+                await mutation(this, baseKey, cancellationToken, state).ConfigureAwait(false);
+            }
+            finally
+            {
+                if (pinned)
+                    UnpinMutatingBaseKey(baseKey);
+            }
         }
 
         private void ClearPendingMutation(string baseKey, Task completedTask)
