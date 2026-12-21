@@ -62,6 +62,26 @@ namespace TurboHTTP.Unity.Mobile
     {
         public bool Enable { get; set; }
         public int MaxQueuedRequests { get; set; } = 256;
+
+        /// <summary>
+        /// How close to the end of the platform's background budget a running request is cancelled
+        /// and queued for replay, before the platform expires its background scope. Default 2 seconds.
+        /// </summary>
+        /// <remarks>
+        /// <para>Applies only when <see cref="QueueOnAppPause"/> is <see langword="true"/>. While a
+        /// request runs, the interceptor reads the scope's
+        /// <see cref="IBackgroundExecutionScope.RemainingBudget"/> on the thread pool when the request
+        /// starts and then every half grace period (at least every 100 ms, at most every second); once the budget is
+        /// above zero and below this value, it cancels the request and queues it as an expired one
+        /// (counted in <see cref="BackgroundNetworkingInterceptor.Expired"/>). An unknown budget
+        /// (<see cref="TimeSpan.MaxValue"/>, the iOS foreground reading) or a failed read never
+        /// triggers it. Zero or a negative value turns it off: only the platform expiry then queues a
+        /// request.</para>
+        /// <para>A request whose scope the platform expired is queued whatever budget a later read
+        /// reports. Keep the value below the platform budget: on Android a scope reports the whole
+        /// <c>AndroidBackgroundWorkConfig.BackgroundBudgetMilliseconds</c> in the foreground, so a
+        /// grace period above it queues every request.</para>
+        /// </remarks>
         public TimeSpan GracePeriodBeforeQueue { get; set; } = TimeSpan.FromSeconds(2);
         public bool QueueOnAppPause { get; set; } = true;
 
