@@ -29,14 +29,15 @@ namespace TurboHTTP.Tests.Cache
         [TestCase("2026-12-01T00:00:00Z")]
         public void CacheInterceptor_Revalidation_OmitsIfModifiedSinceForInvalidLastModified(string lastModified)
         {
-            var sent = RevalidateWithLastModified(lastModified);
+            // The ETag makes the entry revalidatable: this Last-Modified alone is not a validator (#1631).
+            var sent = RevalidateWithLastModified(lastModified, eTag: "\"v1\"");
 
             Assert.IsNull(sent);
         }
 
-        // Primes an entry (no-cache, so every reuse revalidates) with only a Last-Modified validator and returns the
-        // If-Modified-Since of the revalidation request.
-        private static string RevalidateWithLastModified(string lastModified)
+        // Primes an entry (no-cache, so every reuse revalidates) with a Last-Modified and an optional ETag, and
+        // returns the If-Modified-Since of the revalidation request.
+        private static string RevalidateWithLastModified(string lastModified, string eTag = null)
         {
             return Task.Run(async () =>
             {
@@ -53,6 +54,8 @@ namespace TurboHTTP.Tests.Cache
                     var headers = new HttpHeaders();
                     headers.Set("Cache-Control", "no-cache");
                     headers.Set("Last-Modified", lastModified);
+                    if (eTag != null)
+                        headers.Set("ETag", eTag);
                     return Task.FromResult(new UHttpResponse(
                         HttpStatusCode.OK,
                         headers,

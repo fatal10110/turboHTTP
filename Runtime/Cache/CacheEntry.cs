@@ -241,11 +241,21 @@ namespace TurboHTTP.Cache
         }
 
         /// <summary>
-        /// Returns true if this entry has validator headers suitable for conditional requests.
+        /// Returns true if this entry has a validator for a conditional request: a non-empty <see cref="ETag"/>, or a
+        /// <see cref="LastModified"/> that is an HTTP-date (RFC 9110 section 5.6.7: IMF-fixdate, or the obsolete RFC 850
+        /// and asctime forms). Any other <see cref="LastModified"/> is not a validator: an origin ignores it (section
+        /// 13.1.3), so it is never sent.
         /// </summary>
         public bool CanRevalidate()
         {
-            return !string.IsNullOrEmpty(ETag) || !string.IsNullOrEmpty(LastModified);
+            return HasValidator(ETag, LastModified);
+        }
+
+        // The rule of CanRevalidate for fields that are not an entry yet (the store decision). The Last-Modified part is
+        // the rule of CacheInterceptor.TryFormatIfModifiedSince, so a true result always yields a conditional request.
+        internal static bool HasValidator(string eTag, string lastModified)
+        {
+            return !string.IsNullOrEmpty(eTag) || CacheInterceptor.TryParseHttpDate(lastModified, out _);
         }
 
         /// <summary>
