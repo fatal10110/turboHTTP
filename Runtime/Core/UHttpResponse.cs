@@ -540,10 +540,16 @@ namespace TurboHTTP.Core
         private sealed class SingleByteCharsetEncoding : Encoding
         {
             // windows-1252 bytes 0x80-0x9F (the WHATWG and Windows table; the five unassigned bytes keep their C1 code
-            // point). Every other byte is the ISO-8859-1 code point of the same value.
-            private const string Windows1252High =
-                "\u20AC\u0081\u201A\u0192\u201E\u2026\u2020\u2021\u02C6\u2030\u0160\u2039\u0152\u008D\u017D\u008F"
-                + "\u0090\u2018\u2019\u201C\u201D\u2022\u2013\u2014\u02DC\u2122\u0161\u203A\u0153\u009D\u017E\u0178";
+            // point). Every other byte is the ISO-8859-1 code point of the same value. Numeric values, not a string:
+            // a Win64 IL2CPP player lost the high byte of these code points (#1645). Declared before the instances that
+            // use it, because static fields initialize in textual order.
+            private static readonly ushort[] Windows1252High =
+            {
+                0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+                0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+                0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+                0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178
+            };
 
             private static readonly SingleByteCharsetEncoding Latin1 =
                 new SingleByteCharsetEncoding(28591, "iso-8859-1", "Western European (ISO)", null);
@@ -553,9 +559,9 @@ namespace TurboHTTP.Core
 
             private readonly string _webName;
             private readonly string _encodingName;
-            private readonly string _high;
+            private readonly ushort[] _high;
 
-            private SingleByteCharsetEncoding(int codePage, string webName, string encodingName, string high)
+            private SingleByteCharsetEncoding(int codePage, string webName, string encodingName, ushort[] high)
                 : base(codePage)
             {
                 _webName = webName;
@@ -623,8 +629,12 @@ namespace TurboHTTP.Core
                 CheckOutput(chars, charIndex, byteCount, nameof(chars));
                 for (var i = 0; i < byteCount; i++)
                 {
-                    var b = bytes[byteIndex + i];
-                    chars[charIndex + i] = _high != null && b >= 0x80 && b < 0xA0 ? _high[b - 0x80] : (char)b;
+                    // An int local and an if, not `cond ? high[...] : (char)b`: that merges a 16-bit and an 8-bit value on
+                    // the IL stack, the other suspect for the high byte an IL2CPP player lost (#1645).
+                    int value = bytes[byteIndex + i];
+                    if (_high != null && value >= 0x80 && value < 0xA0)
+                        value = _high[value - 0x80];
+                    chars[charIndex + i] = (char)value;
                 }
 
                 return byteCount;
@@ -646,14 +656,20 @@ namespace TurboHTTP.Core
 
             private byte ToByte(char c)
             {
-                if (_high == null)
-                    return c <= '\u00FF' ? (byte)c : (byte)'?';
+                int value = c;
+                if (value <= 0xFF && (_high == null || value < 0x80 || value >= 0xA0))
+                    return (byte)value;
 
-                if (c < '\u0080' || (c >= '\u00A0' && c <= '\u00FF'))
-                    return (byte)c;
+                if (_high != null)
+                {
+                    for (var i = 0; i < _high.Length; i++)
+                    {
+                        if (_high[i] == value)
+                            return (byte)(0x80 + i);
+                    }
+                }
 
-                var index = _high.IndexOf(c);
-                return index >= 0 ? (byte)(0x80 + index) : (byte)'?';
+                return (byte)'?';
             }
 
             private static void CheckRange<T>(T[] array, int index, int count, string name)
