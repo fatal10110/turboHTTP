@@ -402,11 +402,12 @@ public abstract class TurboHTTP.Core.UHttpRequestBody : System.IDisposable
   public abstract bool TryGetBufferedData(out System.ReadOnlyMemory<byte> data)
   public void Dispose()
 public class TurboHTTP.Core.UHttpResponse : System.IDisposable
+  [Obsolete] public System.Text.Encoding GetContentEncoding()
   protected override void Finalize()
   public .ctor(System.Net.HttpStatusCode statusCode, TurboHTTP.Core.HttpHeaders headers, System.ReadOnlyMemory<byte> body, System.TimeSpan elapsedTime, TurboHTTP.Core.UHttpRequest request, TurboHTTP.Core.UHttpError error = default, bool bodyFromPool = false, TurboHTTP.Core.HttpHeaders trailers = default)
   public System.Buffers.ReadOnlySequence<byte> Body { get; }
   public System.Net.HttpStatusCode StatusCode { get; }
-  public System.Text.Encoding GetContentEncoding()
+  public System.Text.Encoding GetCharsetEncoding()
   public System.TimeSpan ElapsedTime { get; }
   public TurboHTTP.Core.HttpHeaders Headers { get; }
   public TurboHTTP.Core.HttpHeaders Trailers { get; }
@@ -414,6 +415,7 @@ public class TurboHTTP.Core.UHttpResponse : System.IDisposable
   public TurboHTTP.Core.UHttpRequest Request { get; }
   public bool IsError { get; }
   public bool IsSuccessStatusCode { get; }
+  public bool TryGetCharsetEncoding(out System.Text.Encoding encoding)
   public override string ToString()
   public string GetBodyAsString()
   public string GetBodyAsString(System.Text.Encoding encoding)

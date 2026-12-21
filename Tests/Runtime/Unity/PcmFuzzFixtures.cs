@@ -21,8 +21,8 @@ namespace TurboHTTP.Tests.UnityModule
         /// <summary>
         /// The only failure is the decoder's outer InvalidOperationException wrapping its own
         /// InvalidOperationException (a bounds check); a decoded result holds a positive channel count and
-        /// sample rate, whole frames and no more samples than input bytes. The sample range is not checked
-        /// (IEEE float WAV passes stored values through).
+        /// sample rate, whole frames and no more samples than input bytes, and every sample is finite and within
+        /// [-1, 1] (IEEE float WAV normalizes NaN, infinities and out-of-range values, #1615).
         /// </summary>
         public static async Task AssertDecoderOracle(IAudioDecoder decoder, byte[] data)
         {
@@ -44,6 +44,12 @@ namespace TurboHTTP.Tests.UnityModule
             Assert.LessOrEqual(audio.Samples.Length, data.Length, "more samples than input bytes");
             Assert.AreEqual(0, audio.Samples.Length % audio.Channels, "not whole frames");
             Assert.AreEqual(audio.Samples.Length / audio.Channels, audio.SampleFrames);
+            for (var i = 0; i < audio.Samples.Length; i++)
+            {
+                var sample = audio.Samples[i];
+                if (float.IsNaN(sample) || float.IsInfinity(sample) || sample < -1f || sample > 1f)
+                    Assert.Fail($"sample {i} is {sample}, outside the finite range [-1, 1]");
+            }
         }
 
         public static byte[] Chunk(string id, byte[] body, bool bigEndian, int? declaredSize = null)

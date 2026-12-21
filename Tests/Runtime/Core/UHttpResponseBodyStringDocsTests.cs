@@ -30,7 +30,10 @@ namespace TurboHTTP.Tests.Core
             using var response = Create(headers, latin1.GetBytes("café"));
 
             Assert.That(response.GetBodyAsString(), Does.Contain("�"));
+#pragma warning disable CS0618 // APIReference.md still documents GetContentEncoding (#581 renamed it)
             Assert.AreEqual("café", response.GetBodyAsString(response.GetContentEncoding()));
+#pragma warning restore CS0618
+            Assert.AreEqual("café", response.GetBodyAsString(response.GetCharsetEncoding()));
         }
 
         [Test]

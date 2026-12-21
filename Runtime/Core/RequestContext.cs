@@ -37,7 +37,13 @@ namespace TurboHTTP.Core
     /// </summary>
     public class RequestContext
     {
-        private readonly Stopwatch _stopwatch;
+        // The clock (#554): Stopwatch is not thread-safe and its 64-bit fields tear on 32-bit IL2CPP, so the context
+        // keeps raw Stopwatch timestamps instead. _clock holds the latest timestamp handed out (>= 0) while the clock
+        // runs, and ~stopTimestamp (< 0) once it is stopped; it only moves through Interlocked, so every reader on any
+        // thread sees a non-decreasing elapsed time that never passes the stopped value.
+        private static readonly double TimeSpanTicksPerTimestamp = (double)TimeSpan.TicksPerSecond / Stopwatch.Frequency;
+        private readonly long _startTimestamp;
+        private long _clock;
         private readonly List<TimelineEvent> _timeline;
         private readonly Dictionary<string, object> _state;
         private readonly object _lock = new object();
@@ -92,14 +98,19 @@ namespace TurboHTTP.Core
         /// <summary>
         /// Time elapsed since request started.
         /// </summary>
-        public TimeSpan Elapsed => _stopwatch.Elapsed;
+        /// <remarks>
+        /// It stops growing once the context is stopped (<see cref="Stop"/>, or the end of the response). Safe to read
+        /// from any thread: concurrent reads and a concurrent stop never see a smaller value than an earlier read.
+        /// </remarks>
+        public TimeSpan Elapsed => ToElapsed(Advance(stop: false));
 
         /// <summary>Creates the context of <paramref name="request"/> and starts its clock.</summary>
         /// <exception cref="ArgumentNullException"><paramref name="request"/> is null.</exception>
         public RequestContext(UHttpRequest request)
         {
             _request = request ?? throw new ArgumentNullException(nameof(request));
-            _stopwatch = Stopwatch.StartNew();
+            _startTimestamp = Stopwatch.GetTimestamp();
+            _clock = _startTimestamp;
             _timeline = new List<TimelineEvent>();
             _state = new Dictionary<string, object>();
             _timelineSnapshot = Array.Empty<TimelineEvent>();
@@ -119,7 +130,7 @@ namespace TurboHTTP.Core
         /// </summary>
         public void RecordEvent(string eventName, Dictionary<string, object> data = null)
         {
-            var evt = new TimelineEvent(eventName, _stopwatch.Elapsed, data);
+            var evt = new TimelineEvent(eventName, Elapsed, data);
             lock (_lock)
             {
                 _timeline.Add(evt);
@@ -164,26 +175,52 @@ namespace TurboHTTP.Core
         }
 
         /// <summary>
-        /// Stop the stopwatch and return total elapsed time.
+        /// Stop the clock and return total elapsed time. Later calls return the same value.
         /// </summary>
         public TimeSpan Stop()
         {
-            _stopwatch.Stop();
-            return _stopwatch.Elapsed;
+            return ToElapsed(Advance(stop: true));
         }
 
         /// <summary>
-        /// Stops the stopwatch and clears timeline and state, at most once. A streaming send hands the
+        /// Moves the clock to now (never backwards) and returns the timestamp it shows. With <paramref name="stop"/>
+        /// the clock is frozen at that timestamp; a stopped clock keeps returning its stop timestamp.
+        /// </summary>
+        private long Advance(bool stop)
+        {
+            while (true)
+            {
+                var current = Interlocked.Read(ref _clock);
+                if (current < 0)
+                    return ~current;
+
+                var now = Stopwatch.GetTimestamp();
+                if (now < current)
+                    now = current;
+
+                var next = stop ? ~now : now;
+                if (Interlocked.CompareExchange(ref _clock, next, current) == current)
+                    return now;
+            }
+        }
+
+        private TimeSpan ToElapsed(long timestamp)
+        {
+            return new TimeSpan((long)((timestamp - _startTimestamp) * TimeSpanTicksPerTimestamp));
+        }
+
+        /// <summary>
+        /// Stops the clock and clears timeline and state, at most once. A streaming send hands the
         /// context to its <see cref="UHttpStreamingResponse"/> and calls this when the response is
         /// disposed, so handlers that complete at body end (logging, metrics, monitor) still read a
-        /// running stopwatch and the request state (#70).
+        /// running clock and the request state (#70).
         /// </summary>
         internal void CompleteAfterResponse()
         {
             if (Interlocked.Exchange(ref _completed, 1) != 0)
                 return;
 
-            _stopwatch.Stop();
+            Advance(stop: true);
             Clear();
         }
 

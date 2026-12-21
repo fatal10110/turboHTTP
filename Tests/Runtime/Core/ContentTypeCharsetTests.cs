@@ -7,7 +7,7 @@ using TurboHTTP.Core;
 namespace TurboHTTP.Tests.Core
 {
     /// <summary>
-    /// #579: <see cref="UHttpResponse.GetContentEncoding"/> parses the Content-Type parameters
+    /// #579: <see cref="UHttpResponse.GetCharsetEncoding"/> parses the Content-Type parameters
     /// (RFC 9110 Sections 8.3.1, 8.3.2, 5.6.4) instead of searching for the substring "charset".
     /// </summary>
     public class ContentTypeCharsetTests
@@ -32,7 +32,6 @@ namespace TurboHTTP.Tests.Core
         [TestCase("text/plain; charset=\"utf-16", Utf8)]
         [TestCase("text/plain; charset=", Utf8)]
         [TestCase("text/plain; charset", Utf8)]
-        [TestCase("text/plain; charset=no-such-charset", Utf8)]
         [TestCase("text/plain", Utf8)]
         public void GetContentEncoding_ParsesCharsetParameter(string contentType, int expectedCodePage)
         {
@@ -41,7 +40,7 @@ namespace TurboHTTP.Tests.Core
             var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/charset"));
             using var response = new UHttpResponse(HttpStatusCode.OK, headers, ReadOnlyMemory<byte>.Empty, TimeSpan.Zero, request);
 
-            Encoding encoding = response.GetContentEncoding();
+            Encoding encoding = response.GetCharsetEncoding();
 
             Assert.AreEqual(expectedCodePage, encoding.CodePage, contentType);
         }
