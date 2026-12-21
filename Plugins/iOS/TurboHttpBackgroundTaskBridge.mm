@@ -161,7 +161,8 @@ extern "C" void turbohttp_end_background_task(int cookie)
 extern "C" double turbohttp_background_time_remaining(void)
 {
     // backgroundTimeRemaining is main-thread only. The managed side reads it only through
-    // IBackgroundExecutionScope.RemainingBudget before expiry (never on the request path).
+    // IBackgroundExecutionScope.RemainingBudget before expiry: the GracePeriodBeforeQueue poll reads
+    // it on the thread pool, once when a request starts and then at most once a second (#988).
     __block double remainingSeconds = -1.0;
     dispatch_block_t read = ^
     {

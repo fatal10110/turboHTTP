@@ -16,7 +16,8 @@ namespace TurboHTTP.Unity.Mobile.Android
         /// <summary>The app is paused and its background budget is spent.</summary>
         bool IsExpired { get; }
 
-        /// <summary>The budget left: the full budget in the foreground, zero once expired.</summary>
+        /// <summary>The budget left while paused, zero once expired; <see cref="TimeSpan.MaxValue"/>
+        /// (unknown) in the foreground, where no budget runs down.</summary>
         TimeSpan RemainingBudget { get; }
 
         /// <summary>
@@ -108,7 +109,6 @@ namespace TurboHTTP.Unity.Mobile.Android
     {
         private readonly object _gate = new object();
         private readonly long _budgetTicks;
-        private readonly int _budgetMilliseconds;
         private readonly Action<bool> _onPauseChanged;
         private readonly TimerCallback _onBudgetElapsed;
 
@@ -121,8 +121,7 @@ namespace TurboHTTP.Unity.Mobile.Android
 
         internal AndroidPauseExpirySignal(int budgetMilliseconds)
         {
-            _budgetMilliseconds = Math.Max(0, budgetMilliseconds);
-            _budgetTicks = (long)(_budgetMilliseconds * (double)Stopwatch.Frequency / 1000d);
+            _budgetTicks = (long)(Math.Max(0, budgetMilliseconds) * (double)Stopwatch.Frequency / 1000d);
             _onPauseChanged = OnPauseChanged;
             _onBudgetElapsed = OnBudgetElapsed;
         }
@@ -172,9 +171,11 @@ namespace TurboHTTP.Unity.Mobile.Android
         {
             get
             {
-                // Whole configured milliseconds: exact on every runtime, millisecond resolution by design.
+                // The foreground has no countdown: the budget starts at the pause. Unknown, not the
+                // configured budget, so the interceptor's grace period never reads a foreground scope
+                // as nearly spent (#988).
                 if (!AndroidAppPauseSource.TryGetPauseStart(out var pausedAt))
-                    return TimeSpan.FromMilliseconds(_budgetMilliseconds);
+                    return TimeSpan.MaxValue;
 
                 // Tick precise: TimeSpan.FromSeconds(double) rounds to whole milliseconds on Unity's Mono
                 // runtime (#1557). left is at most the configured budget, so the cast cannot overflow.

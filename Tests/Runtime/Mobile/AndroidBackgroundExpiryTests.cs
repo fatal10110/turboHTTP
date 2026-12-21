@@ -148,7 +148,7 @@ namespace TurboHTTP.Tests.Mobile
             signal.ExpiryChanged += () => raised++;
 
             Assert.IsFalse(signal.IsExpired);
-            Assert.AreEqual(TimeSpan.Zero, signal.RemainingBudget);
+            Assert.AreEqual(TimeSpan.MaxValue, signal.RemainingBudget, "no budget runs down in the foreground");
 
             AndroidAppPauseSource.Report(true);
             Assert.IsTrue(signal.IsExpired);
@@ -166,7 +166,7 @@ namespace TurboHTTP.Tests.Mobile
             var raised = 0;
             signal.ExpiryChanged += () => raised++;
 
-            Assert.AreEqual(TimeSpan.FromHours(1), signal.RemainingBudget, "the foreground budget is the whole budget");
+            Assert.AreEqual(TimeSpan.MaxValue, signal.RemainingBudget, "the foreground budget is unknown, not the whole budget");
 
             AndroidAppPauseSource.Report(true);
             Assert.IsFalse(signal.IsExpired);
