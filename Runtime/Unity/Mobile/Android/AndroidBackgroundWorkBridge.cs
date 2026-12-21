@@ -89,14 +89,15 @@ namespace TurboHTTP.Unity.Mobile.Android
             if (expirySignal != null)
                 _expiry = new CancellationTokenSource();
 
-            ClearOrphanedDeferredWork(_plugin);
+            ClearOrphanedDeferredWork(_plugin, _config.PluginClassName);
         }
 
         // A cold start clears the jobs a dead process queued: the plugin's first initialization in
         // the process cancels all tagged deferred work, and every enqueue initializes first, so no
         // job of this process is enqueued before that cancel (#940). An unavailable plugin is
-        // retried by the next call that needs it.
-        private static void ClearOrphanedDeferredWork(IAndroidBackgroundPlugin plugin)
+        // retried by the next call that needs it. The first failure in the process is logged once, so
+        // a player built without the Java plugin (#939) does not fail silently.
+        private static void ClearOrphanedDeferredWork(IAndroidBackgroundPlugin plugin, string pluginClassName)
         {
             if (plugin == null)
                 return;
@@ -105,10 +106,39 @@ namespace TurboHTTP.Unity.Mobile.Android
             {
                 plugin.EnsureInitialized();
             }
-            catch
+            catch (Exception ex)
             {
                 // Plugin unavailable: requests keep foreground semantics until it initializes.
+                WarnPluginUnavailableOnce(pluginClassName, ex);
             }
+        }
+
+        // 0 until the first plugin-unavailable warning of the process; set with Interlocked.
+        private static int s_pluginUnavailableWarned;
+
+        /// <summary>
+        /// Logs, once per process, that the Java plugin could not be initialized; <see langword="true"/>
+        /// when this call logged. The message names the plugin class and the exception type and message
+        /// (from JNI, no request data).
+        /// </summary>
+        internal static bool WarnPluginUnavailableOnce(string pluginClassName, Exception exception)
+        {
+            if (Interlocked.Exchange(ref s_pluginUnavailableWarned, 1) != 0)
+                return false;
+
+            UnityEngine.Debug.LogWarning(
+                "[TurboHTTP] Background networking is unavailable: the Android plugin class '" + pluginClassName +
+                "' could not be initialized (" + exception.GetType().Name + ": " + exception.Message + "). " +
+                "Requests keep foreground semantics. Check that the player build includes " +
+                "Plugins/Android/TurboHttpBackground.androidlib, which the TURBOHTTP_BACKGROUND_NETWORKING " +
+                "define opts into.");
+            return true;
+        }
+
+        /// <summary>Re-arms <see cref="WarnPluginUnavailableOnce"/> (tests only).</summary>
+        internal static void ResetPluginUnavailableWarningForTests()
+        {
+            Interlocked.Exchange(ref s_pluginUnavailableWarned, 0);
         }
 
         /// <inheritdoc />

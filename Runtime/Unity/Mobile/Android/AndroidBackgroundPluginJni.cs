@@ -63,7 +63,8 @@ namespace TurboHTTP.Unity.Mobile.Android
 
     /// <summary>
     /// JNI implementation, compiled only into Android players built with <c>TURBOHTTP_BACKGROUND_NETWORKING</c>
-    /// (the same define constraint that includes the .androidlib, so the Java class is always present).
+    /// (the same defines the Editor plugin gate keys the .androidlib on, so the Java class is present; a
+    /// missing class is logged once by <see cref="AndroidBackgroundWorkBridge"/>).
     /// It assumes an attached thread: <see cref="Create"/> wraps it in
     /// <see cref="AndroidBackgroundPluginOnJniThread"/>, and nothing calls it directly.
     /// </summary>
