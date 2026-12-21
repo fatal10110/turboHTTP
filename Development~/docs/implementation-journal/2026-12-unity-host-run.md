@@ -112,3 +112,55 @@ the complete run and is timing-dependent.
 - **fail:** editor-playmode, standalone-windows, standalone-linux, android-il2cpp-arm64 and
   android-il2cpp-x86_64-emulator. The certification metrics pass on every row.
 - standalone-macos and ios-il2cpp: needs-device-validation. webgl: policy-disabled.
+
+## 2026-12-21: Editor, Windows and Linux run (main 9be530c3)
+
+This was the first full run since 2026-12-19. Since then, 80 commits had merged, and the suite grew from 5976 to 7615
+PlayMode tests. One Unity process at a time.
+
+| Run | Total | Passed | Failed | Skipped | Skip gate |
+| --- | --- | --- | --- | --- | --- |
+| EditMode | 133 | 132 | 1 | 0 | pass |
+| PlayMode | 7615 | 7593 | 7 | 15 | **fail**: 10 counted, baseline 3 |
+| ExternalNetwork | 55 | 42 | 0 | 13 | filtered |
+| UniTask adapters | 14 | 13 | 1 | 0 | filtered |
+| Win64 Mono test player | 7611 | 7583 | 11 | 17 | **fail**: 12 counted, baseline 5 |
+| Win64 IL2CPP test player (High) | 7611 | 7580 | 14 | 17 | **fail**: 12 counted, baseline 5 |
+| Linux Mono test player (WSL2, incremental GC off) | 7611 | 7568 | 9 | 34 | no baseline |
+
+Failures, by issue:
+
+| Issue | Tests | Editor | Win64 Mono | Win64 IL2CPP | Linux Mono |
+| --- | --- | --- | --- | --- | --- |
+| #1642 (new) | EditMode `HttpMonitorWindowDetailsPanelTests` TearDown: `Close()` on a window never shown (#1546) | fail | - | - | - |
+| #1643 (new) | 5 `FileDownloaderLinkRaceTests` (#1629): the `[env]` skip is thrown inside the request and fails the test | fail | fail | fail | pass |
+| #1644 (new) | UniTask `Initialization` (and `LastInitialization`) timing returns off the main thread from a worker call; 4 of 4 runs | fail | - | - | - |
+| #1645 (new) | windows-1252 0x80-0x9F decode to the low byte of the code point (#1635) | pass | pass | fail | pass |
+| #1646 (new) | HTTP/2 early final with body: one `ByteArrayPool` array outstanding, 3 variants | pass | pass | pass | fail |
+| #1518, #1263 | HTTP/2 allocation gates: 2 read and 2 upload (the upload gates' first player run) | pass | fail | fail | fail |
+| #1515 | the probe `Probe_CheckedByteConversion_ThrowsOverflow(-1L)`: IL2CPP throws no `OverflowException` | pass | pass | fail | pass |
+| #1513 | proxy NUL password | fail | fail | fail | fail |
+| #1511 | `OneShotOverTls_RecordsWithoutPlaintext_UploadFullBody` | fail | fail | fail | fail |
+| #1324 | interceptor dispose order | pass | pass | fail | pass |
+
+- **Allocation gates:** Win64 Mono reads 443 bytes/read against 416 (419 on 2026-12-19) and uploads 433-434 against 416.
+  Win64 IL2CPP reads 468 against 432 (436) and uploads 474-475 against 448.
+- **No longer failing:** compared with 2026-12-19, #1510, #1512, #1514, #1516, #1521, #1522 and three of the four
+  #1513 tests passed.
+- **Skip gate:** the two new `Http2StreamedUpload_DotNet_AllocatesNothingPerDataFrame` `[env]` skips (#1263) add 2 to
+  every target. The rest are the 2026-12-19 set: #1519 symlinks and 255-byte names, the SslStream IP-literal SNI
+  limitation and the Linux-only verifier test.
+- **Player smoke, all PASS:** win64-mono; win64-mono `--stripping High --network`; win64-il2cpp; win64-il2cpp
+  `--bouncycastle --network` (h2 rows: download 2 MiB in 1542 ms, upload 1 MiB in 810 ms, 100 streams in 113 ms, cancel
+  in 1566 ms).
+- **Linux player:** one launch, no GC crash, with incremental GC off (#423, #436).
+
+`platform_matrix.py --fresh --gate` over the day's full-suite files exits 1:
+- **fail:** editor-editmode, editor-playmode, standalone-windows and standalone-linux. The certification metrics pass on
+  every row.
+- **not-run:** android-il2cpp-x86_64-emulator.
+- **needs-device-validation:** android-il2cpp-arm64, standalone-macos and ios-il2cpp.
+- **policy-disabled:** webgl.
+
+Not run: Android. The phone was not connected, and the emulator levels waited on a decision about an emulator left
+running from 2026-12-19.
