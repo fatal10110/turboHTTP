@@ -201,7 +201,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = bodyBytes.Length
                 }, cts.Token);
 
-                var response = await responseTask;
+                using var response = await responseTask;
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
                 Assert.AreEqual("Hello, HTTP/2!", response.GetBodyAsString());
 
