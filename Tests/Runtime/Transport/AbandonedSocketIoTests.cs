@@ -240,9 +240,8 @@ namespace TurboHTTP.Tests.Transport
                         CloseHandshakeTimeout = TimeSpan.FromMilliseconds(500),
                         PingInterval = TimeSpan.Zero,
                         PongTimeout = TimeSpan.FromMilliseconds(200),
-                        ReceiveQueueCapacity = 4,
-                        AllowCleartext = true
-                    },
+                        ReceiveQueueCapacity = 4
+                    }.AllowLoopbackCleartext(),
                     cts.Token);
                 await AssertCompletesAsync(stream.ReadPending, "the upgrade response read never started");
                 cts.Cancel();

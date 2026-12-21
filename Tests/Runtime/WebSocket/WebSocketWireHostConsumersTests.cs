@@ -204,10 +204,9 @@ namespace TurboHTTP.Tests.WebSocket
                 await using var client = new WebSocketClient(transport);
                 var options = new WebSocketConnectionOptions
                 {
-                    AllowCleartext = true,
                     HandshakeTimeout = TimeSpan.FromSeconds(10),
                     PingInterval = TimeSpan.Zero
-                };
+                }.AllowLoopbackCleartext();
 
                 await client.ConnectAsync(
                     new Uri("ws://münchen.localhost:" + server.Port + "/echo"),

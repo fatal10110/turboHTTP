@@ -218,7 +218,7 @@ namespace TurboHTTP.Tests.WebSocket
                 PingInterval = TimeSpan.Zero,
                 PongTimeout = TimeSpan.FromMilliseconds(200),
                 ReceiveQueueCapacity = 32
-            };
+            }.AllowLoopbackCleartext();
         }
 
         private static async Task<T> WaitWithTimeout<T>(Task<T> task, TimeSpan timeout, string errorMessage)

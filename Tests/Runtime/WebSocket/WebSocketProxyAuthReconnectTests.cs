@@ -135,14 +135,13 @@ namespace TurboHTTP.Tests.WebSocket
 
                 var options = new WebSocketConnectionOptions
                 {
-                    AllowCleartext = true,
                     TlsBackend = TlsBackend.BouncyCastle,
                     HandshakeTimeout = TimeSpan.FromSeconds(10),
                     PingInterval = TimeSpan.Zero,
                     ProxySettings = new WebSocketProxySettings(
                         new Uri("http://127.0.0.1:" + proxy.Port),
                         new ProxyCredentials("user", "pass"))
-                };
+                }.AllowLoopbackCleartext();
 
                 await client.ConnectAsync(server.CreateSecureUri("/wss-proxy-auth-close"), options, CancellationToken.None)
                     .ConfigureAwait(false);
@@ -161,11 +160,10 @@ namespace TurboHTTP.Tests.WebSocket
             var proxyUri = new Uri("http://127.0.0.1:" + proxyPort);
             return new WebSocketConnectionOptions
             {
-                AllowCleartext = true,
                 ProxySettings = withCredentials
                     ? new WebSocketProxySettings(proxyUri, new ProxyCredentials("user", "pass"))
                     : new WebSocketProxySettings(proxyUri)
-            };
+            }.AllowLoopbackCleartext();
         }
 
         private static async Task<Exception> CaptureAsync(Task<Stream> connect)

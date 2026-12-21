@@ -31,7 +31,7 @@ namespace TurboHTTP.Tests.WebSocket
             AssertAsync.Run(async () =>
             {
                 using var transport = new PeerPerConnectTransport(DeflateResponse);
-                var options = new WebSocketConnectionOptions()
+                var options = new WebSocketConnectionOptions().AllowLoopbackCleartext()
                     .WithRequiredCompression()
                     .WithReconnection(new WebSocketReconnectPolicy(
                         maxRetries: 3,
@@ -76,7 +76,7 @@ namespace TurboHTTP.Tests.WebSocket
             {
                 using var transport = new PeerPerConnectTransport(DeflateResponse);
                 await using var client = WebSocketClient.Create(
-                    new WebSocketConnectionOptions().WithRequiredCompression(),
+                    new WebSocketConnectionOptions().AllowLoopbackCleartext().WithRequiredCompression(),
                     transport);
                 Assert.IsInstanceOf<WebSocketClient>(client);
 
@@ -96,13 +96,15 @@ namespace TurboHTTP.Tests.WebSocket
             {
                 using var transport = new PeerPerConnectTransport(DeflateResponse);
                 await using var client = WebSocketClient.Create(
-                    new WebSocketConnectionOptions().WithRequiredCompression(),
+                    new WebSocketConnectionOptions().AllowLoopbackCleartext().WithRequiredCompression(),
                     transport);
 
                 // Options passed to ConnectAsync win: no compression offered, so the deflate answer is rejected.
                 var error = AssertAsync.ThrowsAsync<WebSocketException>(async () =>
-                    await client.ConnectAsync(TestUri, new WebSocketConnectionOptions(), CancellationToken.None)
+                    await client.ConnectAsync(
+                            TestUri, new WebSocketConnectionOptions().AllowLoopbackCleartext(), CancellationToken.None)
                         .ConfigureAwait(false));
+                Assert.AreEqual(WebSocketError.ExtensionNegotiationFailed, error.Error, error.ToString());
                 Assert.AreNotEqual(WebSocketState.Open, client.State, error.Message);
             });
         }

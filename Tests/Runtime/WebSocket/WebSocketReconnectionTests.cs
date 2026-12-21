@@ -104,7 +104,7 @@ namespace TurboHTTP.Tests.WebSocket
                     HandshakeTimeout = TimeSpan.FromSeconds(2),
                     CloseHandshakeTimeout = TimeSpan.FromMilliseconds(500),
                     PingInterval = TimeSpan.Zero
-                }.WithReconnection(new WebSocketReconnectPolicy(
+                }.AllowLoopbackCleartext().WithReconnection(new WebSocketReconnectPolicy(
                     maxRetries: -1,
                     initialDelay: TimeSpan.FromMilliseconds(500),
                     maxDelay: TimeSpan.FromMilliseconds(500),
@@ -216,7 +216,7 @@ namespace TurboHTTP.Tests.WebSocket
                 PingInterval = TimeSpan.Zero,
                 PongTimeout = TimeSpan.FromMilliseconds(200),
                 ReceiveQueueCapacity = 32
-            }.WithReconnection(new WebSocketReconnectPolicy(
+            }.AllowLoopbackCleartext().WithReconnection(new WebSocketReconnectPolicy(
                 maxRetries: maxRetries,
                 initialDelay: TimeSpan.FromMilliseconds(25),
                 maxDelay: TimeSpan.FromMilliseconds(100),

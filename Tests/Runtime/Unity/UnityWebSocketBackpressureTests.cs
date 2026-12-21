@@ -52,7 +52,7 @@ namespace TurboHTTP.Tests.UnityModule
                     PingInterval = TimeSpan.Zero,
                     IdleTimeout = TimeSpan.Zero,
                     ReceiveQueueCapacity = 4
-                };
+                }.AllowLoopbackCleartext();
 
                 var connect = bridge.ConnectAsync(new Uri("ws://localhost/unity-backpressure"), options, CancellationToken.None);
                 yield return WaitForTask(connect, 10f, "connect");

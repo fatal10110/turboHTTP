@@ -84,7 +84,7 @@ namespace TurboHTTP.Tests.WebSocket
                 MetricsUpdateMessageInterval = 1,
                 MetricsUpdateInterval = TimeSpan.FromMilliseconds(50),
                 EnableHealthMonitoring = true
-            };
+            }.AllowLoopbackCleartext();
         }
 
         private static async Task<T> WaitWithTimeout<T>(Task<T> task, TimeSpan timeout, string errorMessage)

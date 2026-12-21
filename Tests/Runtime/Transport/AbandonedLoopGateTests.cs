@@ -147,9 +147,8 @@ namespace TurboHTTP.Tests.Transport
                 CloseHandshakeTimeout = closeHandshakeTimeout,
                 PingInterval = TimeSpan.Zero,
                 PongTimeout = TimeSpan.FromMilliseconds(200),
-                ReceiveQueueCapacity = 4,
-                AllowCleartext = true
-            };
+                ReceiveQueueCapacity = 4
+            }.AllowLoopbackCleartext();
 
         /// <summary>Queues the 101 reply when <paramref name="written"/> is the upgrade request.</summary>
         private static bool AnswerUpgrade(AbandonedReadStream stream, string written)

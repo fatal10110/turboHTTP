@@ -149,7 +149,7 @@ namespace TurboHTTP.Tests.WebSocket
         [Test]
         public void ExplicitDeflateLimitAboveTheConnectionLimit_IsLoweredToIt()
         {
-            var options = new WebSocketConnectionOptions()
+            var options = new WebSocketConnectionOptions().AllowLoopbackCleartext()
                 .WithExtension(() => new PerMessageDeflateExtension(null, maxMessageSize: 1024 * 1024));
             options.MaxMessageSize = Limit;
             options.MaxFrameSize = Limit;
@@ -180,7 +180,7 @@ namespace TurboHTTP.Tests.WebSocket
                 MaxMessageSize = Limit,
                 MaxFrameSize = Limit,
                 FragmentationThreshold = Limit
-            };
+            }.AllowLoopbackCleartext();
             return options.WithExtension(factory);
         }
 

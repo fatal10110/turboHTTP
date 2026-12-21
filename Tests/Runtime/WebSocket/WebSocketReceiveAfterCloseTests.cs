@@ -35,7 +35,8 @@ namespace TurboHTTP.Tests.WebSocket
                 var closed = new TaskCompletionSource<WebSocketCloseCode>(TaskCreationOptions.RunContinuationsAsynchronously);
                 client.OnClosed += (code, _) => closed.TrySetResult(code);
 
-                await client.ConnectAsync(TestUri, new WebSocketConnectionOptions(), CancellationToken.None)
+                await client.ConnectAsync(
+                        TestUri, new WebSocketConnectionOptions().AllowLoopbackCleartext(), CancellationToken.None)
                     .ConfigureAwait(false);
                 await peer.SendRawAsync(MessagesThenClose).ConfigureAwait(false);
 
