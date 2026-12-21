@@ -30,6 +30,10 @@ namespace TurboHTTP.Transport
     public sealed class RawSocketTransport : IHttpTransport
     {
         private readonly TcpConnectionPool _pool;
+
+        /// <summary>The connection pool this transport dispatches through (test seam, #808).</summary>
+        internal TcpConnectionPool Pool => _pool;
+
         private readonly Http11StaleRetryPolicy _staleRetryPolicy;
         private readonly Http2ConnectionManager _h2Manager;
 
@@ -50,7 +54,8 @@ namespace TurboHTTP.Transport
         /// <summary>
         /// Backward-compatible constructor signature retained for binary compatibility.
         /// </summary>
-        /// <param name="pool">Connection pool; null creates one. The transport disposes the pool it uses.</param>
+        /// <param name="pool">Connection pool; null creates one capped at 16 connections per host in the
+        /// Editor and on desktop, 8 on iOS/Android players (#808). The transport disposes the pool it uses.</param>
         /// <param name="tlsBackend">TLS backend of the pool created when <paramref name="pool"/> is null.
         /// A pool you pass keeps the backend it was built with, for direct and CONNECT tunnel handshakes alike (#918).</param>
         public RawSocketTransport(TcpConnectionPool pool = null, TlsBackend tlsBackend = TlsBackend.Auto)
@@ -79,7 +84,8 @@ namespace TurboHTTP.Transport
         /// Creates a transport with explicit HTTP/2 and streaming options. Both option objects are
         /// copied, so later changes to the instances you pass have no effect.
         /// </summary>
-        /// <param name="pool">Connection pool; null creates one. The transport disposes the pool it uses.</param>
+        /// <param name="pool">Connection pool; null creates one capped at 16 connections per host in the
+        /// Editor and on desktop, 8 on iOS/Android players (#808). The transport disposes the pool it uses.</param>
         /// <param name="tlsBackend">TLS backend of the pool created when <paramref name="pool"/> is null.
         /// A pool you pass keeps the backend it was built with, for direct and CONNECT tunnel handshakes alike (#918).</param>
         /// <param name="http2Options">HTTP/2 settings; must not be null.</param>
@@ -101,7 +107,7 @@ namespace TurboHTTP.Transport
             }
 
             _pool = pool ?? new TcpConnectionPool(
-                maxConnectionsPerHost: PlatformConfig.RecommendedMaxConcurrency,
+                maxConnectionsPerHost: PlatformConfig.RecommendedMaxConnectionsPerHost,
                 tlsBackend: tlsBackend);
             _staleRetryPolicy = new Http11StaleRetryPolicy(_pool.ReusedConnectionFirstByteTimeout);
             _streamingOptions = streamingOptions.Clone();
