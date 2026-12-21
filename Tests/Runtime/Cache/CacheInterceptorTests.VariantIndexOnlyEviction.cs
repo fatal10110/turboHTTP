@@ -226,6 +226,60 @@ namespace TurboHTTP.Tests.Cache
             }).GetAwaiter().GetResult();
         }
 
+        // A mutation that registers a variant and throws before its record write (here: the removal of the variant
+        // the per-key bound evicted fails) leaves the record without the new variant. The bucket counts as stale, so
+        // its index-only eviction removes that variant instead of leaving it beyond invalidation (RFC 9111 4.4).
+        [Test]
+        public void CacheInterceptor_VariantIndex_IndexOnlyEviction_RemovesVariantRegisteredBeforeAFailedRecordWrite()
+        {
+            Task.Run(async () =>
+            {
+                using var inner = new MemoryCacheStorage(maxEntries: 100);
+                using var storage = new GatedRemoveCountingStorage(inner);
+                var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
+                middleware.SetAutomaticVariantIndexCapacity(2);
+                middleware.MaxVariantsPerBaseKey = 1;
+                var transport = CreateVaryAcceptTransport();
+                var pipeline = new TestInterceptorPipeline(new[] { middleware }, transport);
+                try
+                {
+                    await SendVaryRequestAsync(pipeline, "/a", "text/plain");
+                    await DrainVariantCapacityAsync(middleware, "/a text/plain");
+                    storage.FailNextVariantRemove("GET " + VaryOrigin + "/a|");
+                    await SendVaryRequestAsync(pipeline, "/a", "application/json");
+                    await DrainVariantCapacityAsync(middleware, "/a application/json");
+
+                    var firstVariant = storage.FailedRemoveKey;
+                    Assert.IsNotNull(firstVariant, "The per-key eviction of the first /a variant did not run.");
+                    Assert.AreEqual(3, await storage.GetCountAsync(), "/a: both variants and the record listing the first.");
+
+                    foreach (var path in new[] { "/b", "/c" })
+                    {
+                        await SendVaryRequestAsync(pipeline, path, "text/plain");
+                        await DrainVariantCapacityAsync(middleware, path);
+                    }
+
+                    var removed = storage.RemovedKeys;
+                    Assert.AreEqual(2, removed.Count, string.Join(", ", removed));
+                    Assert.AreEqual(firstVariant, removed[0]);
+                    StringAssert.StartsWith("GET " + VaryOrigin + "/a|", removed[1]);
+                    Assert.AreNotEqual(firstVariant, removed[1]);
+                    Assert.IsFalse(CacheInterceptor.IsVariantRecordKey(removed[1]));
+                    Assert.AreEqual(6, await storage.GetCountAsync(), "/a: the first variant and its record; /b, /c: two each.");
+
+                    // RFC 9111 section 4.4: the record still lists the first variant, so invalidation reaches it.
+                    var post = new UHttpRequest(HttpMethod.POST, new Uri(VaryOrigin + "/a"));
+                    await pipeline.ExecuteAsync(post, new RequestContext(post));
+                    await DrainVariantCapacityAsync(middleware, "POST /a");
+                    Assert.AreEqual(4, await storage.GetCountAsync(), "Only /b and /c stay.");
+                }
+                finally
+                {
+                    middleware.Dispose();
+                }
+            }).GetAwaiter().GetResult();
+        }
+
         private static async Task SendVaryRequestAsync(TestInterceptorPipeline pipeline, string path, string accept)
         {
             var request = new UHttpRequest(HttpMethod.GET, new Uri(VaryOrigin + path));
@@ -234,7 +288,8 @@ namespace TurboHTTP.Tests.Cache
         }
 
         // A custom storage over a MemoryCacheStorage: records every removed key, can hold the next SetAsync of a
-        // Vary variant under a key prefix until released, and can fail SetAsync of one record key.
+        // Vary variant under a key prefix until released, can fail SetAsync of one record key, and can fail the next
+        // RemoveAsync of a variant under a key prefix.
         private sealed class GatedRemoveCountingStorage : ICacheStorage, IDisposable
         {
             private readonly MemoryCacheStorage _inner;
@@ -244,6 +299,8 @@ namespace TurboHTTP.Tests.Cache
             private string _heldPrefix;
             private string _heldKey;
             private string _failingRecordKey;
+            private string _failRemovePrefix;
+            private string _failedRemoveKey;
 
             internal GatedRemoveCountingStorage(MemoryCacheStorage inner)
             {
@@ -271,6 +328,14 @@ namespace TurboHTTP.Tests.Cache
             internal void ReleaseHeldSet()
             {
                 _release.TrySetResult(null);
+            }
+
+            internal string FailedRemoveKey => Volatile.Read(ref _failedRemoveKey);
+
+            // Fails the next RemoveAsync of a non-record key under the prefix (after recording it as removed).
+            internal void FailNextVariantRemove(string prefix)
+            {
+                Volatile.Write(ref _failRemovePrefix, prefix);
             }
 
             internal void FailRecordSet(string recordKey)
@@ -303,6 +368,16 @@ namespace TurboHTTP.Tests.Cache
                 lock (_removedKeys)
                 {
                     _removedKeys.Add(key);
+                }
+
+                var failPrefix = Volatile.Read(ref _failRemovePrefix);
+                if (failPrefix != null
+                    && key.StartsWith(failPrefix, StringComparison.Ordinal)
+                    && !CacheInterceptor.IsVariantRecordKey(key)
+                    && Interlocked.CompareExchange(ref _failRemovePrefix, null, failPrefix) == failPrefix)
+                {
+                    Volatile.Write(ref _failedRemoveKey, key);
+                    throw new IOException("Simulated variant removal failure.");
                 }
 
                 return _inner.RemoveAsync(key, cancellationToken);

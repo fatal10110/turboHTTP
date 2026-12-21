@@ -365,8 +365,9 @@ namespace TurboHTTP.Cache
             // True once the persisted variant record was loaded into this bucket (#470); until then the record
             // is neither trusted to be complete nor rewritten.
             public bool RecordSynced;
-            // True while the last record write of this bucket failed (#462): the record may miss a variant the bucket
-            // lists, so an index-only eviction removes the bucket's variants instead of leaving them untracked (#1593).
+            // True from a Vary register until the record write that follows it succeeds, and while the last record
+            // write of this bucket failed (#462): the record may miss a variant the bucket lists, so an index-only
+            // eviction removes the bucket's variants instead of leaving them untracked (#1593).
             public bool RecordStale;
         }
 

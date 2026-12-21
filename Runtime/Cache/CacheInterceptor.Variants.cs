@@ -408,6 +408,11 @@ namespace TurboHTTP.Cache
 
                 SetStorageKeySignatureUnsafe(bucket, storageKey, signature ?? string.Empty);
 
+                // The record misses this variant until the mutation's record write succeeds (its finally clears the
+                // mark); a mutation that throws before that write must not leave the bucket looking synced (#1593).
+                if (bucket.RecordSynced && !string.IsNullOrEmpty(signature))
+                    bucket.RecordStale = true;
+
                 // Each register adds at most one variant, so one eviction keeps the per-key bound. The
                 // just-registered variant is the most recent one and never the victim.
                 if (bucket.VariedKeyOrder.Count > _maxVariantsPerBaseKey)
