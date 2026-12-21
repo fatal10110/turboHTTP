@@ -113,7 +113,7 @@ the complete run and is timing-dependent.
   android-il2cpp-x86_64-emulator. The certification metrics pass on every row.
 - standalone-macos and ios-il2cpp: needs-device-validation. webgl: policy-disabled.
 
-## 2026-12-21: Editor, Windows and Linux run (main 9be530c3)
+## 2026-12-21: Editor, Windows, Linux and Android emulator run (main 9be530c3)
 
 This was the first full run since 2026-12-19. Since then, 80 commits had merged, and the suite grew from 5976 to 7615
 PlayMode tests. One Unity process at a time.
@@ -134,7 +134,7 @@ Failures, by issue:
 | --- | --- | --- | --- | --- | --- |
 | #1642 (new) | EditMode `HttpMonitorWindowDetailsPanelTests` TearDown: `Close()` on a window never shown (#1546) | fail | - | - | - |
 | #1643 (new) | 5 `FileDownloaderLinkRaceTests` (#1629): the `[env]` skip is thrown inside the request and fails the test | fail | fail | fail | pass |
-| #1644 (new) | UniTask `Initialization` (and `LastInitialization`) timing returns off the main thread from a worker call; 4 of 4 runs | fail | - | - | - |
+| #1644 (new) | UniTask `Initialization` (and `LastInitialization`) timing returns off the main thread from a worker call, 4 of 4 runs; the adapter or a race in the test | fail | - | - | - |
 | #1645 (new) | windows-1252 0x80-0x9F decode to the low byte of the code point (#1635) | pass | pass | fail | pass |
 | #1646 (new) | HTTP/2 early final with body: one `ByteArrayPool` array outstanding, 3 variants | pass | pass | pass | fail |
 | #1518, #1263 | HTTP/2 allocation gates: 2 read and 2 upload (the upload gates' first player run) | pass | fail | fail | fail |
@@ -145,8 +145,8 @@ Failures, by issue:
 
 - **Allocation gates:** Win64 Mono reads 443 bytes/read against 416 (419 on 2026-12-19) and uploads 433-434 against 416.
   Win64 IL2CPP reads 468 against 432 (436) and uploads 474-475 against 448.
-- **No longer failing:** compared with 2026-12-19, #1510, #1512, #1514, #1516, #1521, #1522 and three of the four
-  #1513 tests passed.
+- **No longer failing in the Editor, Win64 and Linux:** compared with 2026-12-19, #1510, #1512, #1514, #1516, #1521,
+  #1522 and three of the four #1513 tests passed. Android did not complete a run, so those issues stay open for it.
 - **Skip gate:** the two new `Http2StreamedUpload_DotNet_AllocatesNothingPerDataFrame` `[env]` skips (#1263) add 2 to
   every target. The rest are the 2026-12-19 set: #1519 symlinks and 255-byte names, the SslStream IP-literal SNI
   limitation and the Linux-only verifier test.
@@ -158,9 +158,37 @@ Failures, by issue:
 `platform_matrix.py --fresh --gate` over the day's full-suite files exits 1:
 - **fail:** editor-editmode, editor-playmode, standalone-windows and standalone-linux. The certification metrics pass on
   every row.
-- **not-run:** android-il2cpp-x86_64-emulator.
+- **not-run:** android-il2cpp-x86_64-emulator (every level crashed before writing results, #1648).
 - **needs-device-validation:** android-il2cpp-arm64, standalone-macos and ios-il2cpp.
 - **policy-disabled:** webgl.
 
-Not run: Android. The phone was not connected, and the emulator levels waited on a decision about an emulator left
-running from 2026-12-19.
+### Android emulators
+
+- **Full suite, crashed:** `run-emulator-tests.sh --api 23,26,29,33 --jobs 1` (x86_64 `default` images, IL2CPP,
+  Stripping High). Every level crashed about 7 minutes in, during the WebSocket fixtures, and produced no results.
+  - **The crash (#1648):** the test player ends with a stack overflow on an IL2CPP thread-pool thread in
+    `WebSocketClientReconnectTests.ReconnectFromOnClosed_NewConnectionReceivesMessages`. API 26, 29 and 33 left a
+    tombstone; API 23 died at the same test. The tombstone, symbolized with the build's `libil2cpp.dbg.so`, repeats
+    `ConnectCoreAsync` -> `CleanupAfterFailedConnectAsync` -> `RaiseClosedFromConnection` -> the test's `OnClosed`
+    handler -> `ConnectAsync`. A connect that fails synchronously raises `OnClosed` before `ConnectAsync` returns,
+    so a handler that reconnects recurses without bound.
+  - **WebSocket failures before the crash (#1649):** 33 WebSocket tests on every level. They connect to `ws://`
+    without `AllowCleartext`, which defaults to false on mobile players and is enforced before any transport since
+    #1571. The failure messages were not captured (the device callback logs names only).
+  - **Other failures before the crash:**
+    - New on Android: #1645 (windows-1252), #1643 (link race) and the #1519 symlink tests.
+    - Still failing: #1515 (probe), #1518/#1263 (allocation gates), #1513, #1511 and #1486.
+- **Filtered retries, no results:** the retries excluded the crashing test with a negative-lookahead `--filter`.
+  - **API 33:** the player's main thread never started a test (`main_ms` about 2400 s after 40 minutes).
+  - **API 23:** the guest stopped answering `adb shell` twice.
+  - **API 26:** a `com.android.systemui` crash dialog kept the player out of the foreground.
+  - The runner waited without a bound on the frozen guest. Those runs were stopped by hand.
+- **Player smoke on API 33, all PASS:**
+  - **`--bouncycastle --network --suspend`:** 15 PASS, 4 SKIP.
+    - h2 rows: download 2 MiB in 2145 ms, upload 1 MiB in 1256 ms, 100 streams in 395 ms, cancel in 2319 ms.
+    - `ws-suspend-resume`: `background=11.4s max-ping-gap=10.1s`, ping in flight at the pause, `resume-signal=yes`,
+      state Open with a working echo.
+  - **`--background`:** the `TurboHttpBackgroundWorker` class, the WorkManager classes and its manifest entries are in
+    the APK.
+
+Not run: the phone (suite and smoke). It was not visible to Windows over USB for the whole session.
