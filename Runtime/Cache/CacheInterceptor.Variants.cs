@@ -240,7 +240,10 @@ namespace TurboHTTP.Cache
             }
         }
 
-        /// <summary>Variant index bound. Test hook: set before the first request.</summary>
+        /// <summary>
+        /// Variant index bound. Test hook: set before the first request. Like an explicit
+        /// <see cref="CachePolicy.VariantIndexCapacity"/>, an eviction then also removes the bucket's variants from storage.
+        /// </summary>
         internal int VariantIndexCapacity
         {
             get
@@ -258,7 +261,61 @@ namespace TurboHTTP.Cache
                 lock (_indexLock)
                 {
                     _variantIndexCapacity = value;
+                    _variantEvictionIndexOnly = false;
                 }
+            }
+        }
+
+        /// <summary>True when an evicted bucket leaves the index only (#1593). For tests.</summary>
+        internal bool VariantEvictionIndexOnly
+        {
+            get
+            {
+                lock (_indexLock)
+                {
+                    return _variantEvictionIndexOnly;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Test hook, before the first request: a smaller automatic bound, with the eviction mode the automatic
+        /// <see cref="CachePolicy.VariantIndexCapacity"/> resolves for this storage (index-only unless it is a
+        /// <see cref="MemoryCacheStorage"/>).
+        /// </summary>
+        internal void SetAutomaticVariantIndexCapacity(int capacity)
+        {
+            if (capacity <= 0)
+                throw new ArgumentOutOfRangeException(nameof(capacity), capacity, "Must be greater than 0.");
+
+            lock (_indexLock)
+            {
+                _variantIndexCapacity = capacity;
+                _variantEvictionIndexOnly = !(_policy.Storage is MemoryCacheStorage);
+            }
+        }
+
+        // Called by RunQueuedMutationAsync around every mutation. With index-only eviction a running mutation's bucket is
+        // never the victim: nothing removes its variants from storage, so a bucket dropped between the record load and
+        // the record write would make that write list the new bucket only and hide the older variants (#1387, #1593).
+        private bool PinMutatingBaseKey(string baseKey)
+        {
+            lock (_indexLock)
+            {
+                if (!_variantEvictionIndexOnly)
+                    return false;
+
+                // Mutations of one base key are serialized, so at most one of them is running.
+                _mutatingBaseKeys.Add(baseKey);
+                return true;
+            }
+        }
+
+        private void UnpinMutatingBaseKey(string baseKey)
+        {
+            lock (_indexLock)
+            {
+                _mutatingBaseKeys.Remove(baseKey);
             }
         }
 
@@ -331,6 +388,8 @@ namespace TurboHTTP.Cache
         // removal keeps the record while a bucket exists, so once it runs storage holds what the new bucket lists.
         // With recordSynced the new bucket mirrors the record and the caller rewrites it; left unsynced, the record
         // would never list the variant just stored, hiding it after a restart (#470).
+        // An index-only eviction removes nothing, so it never takes the bucket of a running mutation (PinMutatingBaseKey);
+        // there the bucket is re-created only after a lookup unregistered all of its keys, which storage no longer holds.
         private string RegisterStoredVariant(
             string baseKey,
             string signature,
@@ -338,8 +397,7 @@ namespace TurboHTTP.Cache
             bool recordSynced,
             out bool recreated)
         {
-            string evictedBaseKey = null;
-            string[] evictedStorageKeys = null;
+            List<EvictedBucket> evictedBuckets;
             string evictedVariant = null;
             lock (_indexLock)
             {
@@ -350,19 +408,22 @@ namespace TurboHTTP.Cache
 
                 SetStorageKeySignatureUnsafe(bucket, storageKey, signature ?? string.Empty);
 
+                // The record misses this variant until the mutation's record write succeeds (its finally clears the
+                // mark); a mutation that throws before that write must not leave the bucket looking synced (#1593).
+                if (bucket.RecordSynced && !string.IsNullOrEmpty(signature))
+                    bucket.RecordStale = true;
+
                 // Each register adds at most one variant, so one eviction keeps the per-key bound. The
                 // just-registered variant is the most recent one and never the victim.
                 if (bucket.VariedKeyOrder.Count > _maxVariantsPerBaseKey)
                     evictedVariant = EvictOldestVariantUnsafe(bucket);
 
-                // Each register adds at most one bucket, so one eviction keeps the bound. The
-                // just-registered bucket is the most recent one and never the victim.
-                if (_variantIndex.Count > _variantIndexCapacity)
-                    evictedStorageKeys = EvictLeastRecentBucketUnsafe(out evictedBaseKey);
+                // The just-registered bucket is the most recent one and never the victim.
+                evictedBuckets = EvictBucketsOverCapacityUnsafe();
             }
 
-            if (evictedStorageKeys != null)
-                QueueEvictedVariantRemoval(evictedBaseKey, evictedStorageKeys);
+            if (evictedBuckets != null)
+                QueueEvictedVariantRemovals(evictedBuckets);
 
             return evictedVariant;
         }
@@ -458,15 +519,67 @@ namespace TurboHTTP.Cache
             }
         }
 
-        // Drops the least recently used bucket. Returns the storage keys that only the index can
-        // reach (Vary variants), or null. The no-Vary key is looked up and invalidated without the
-        // index, so it stays in storage.
-        private string[] EvictLeastRecentBucketUnsafe(out string baseKey)
+        // A bucket evicted with variants to remove from storage; the state of its removal mutation.
+        private sealed class EvictedBucket
+        {
+            public readonly string BaseKey;
+            public readonly string[] StorageKeys;
+            // False for an index-only eviction: the record still lists the variants storage keeps (#1593).
+            public readonly bool RemoveRecord;
+
+            public EvictedBucket(string baseKey, string[] storageKeys, bool removeRecord)
+            {
+                BaseKey = baseKey;
+                StorageKeys = storageKeys;
+                RemoveRecord = removeRecord;
+            }
+        }
+
+        // Evicts least recently used buckets while the index is over its bound (each register or record load adds at
+        // most one bucket, so normally one). Returns the evictions whose variants must leave storage, or null.
+        private List<EvictedBucket> EvictBucketsOverCapacityUnsafe()
+        {
+            List<EvictedBucket> evicted = null;
+            while (_variantIndex.Count > _variantIndexCapacity)
+            {
+                if (!TryEvictLeastRecentBucketUnsafe(out var baseKey, out var storageKeys))
+                    break;
+
+                if (storageKeys != null)
+                    (evicted ??= new List<EvictedBucket>()).Add(new EvictedBucket(baseKey, storageKeys, !_variantEvictionIndexOnly));
+            }
+
+            return evicted;
+        }
+
+        // Drops the least recently used bucket. storageKeys gets the keys to remove from storage: the ones only the
+        // index can reach (Vary variants), or null. The no-Vary key is looked up and invalidated without the index, so
+        // it stays in storage. An index-only eviction (#1593) skips the buckets of running mutations (false when every
+        // bucket is one: the index stays over its bound until a later register) and removes nothing when the record
+        // lists the bucket's variants; lookups and invalidation read the record while no bucket exists (#470). A bucket
+        // whose record read or last write failed may list variants the record misses, so those still leave storage
+        // (RFC 9111 section 4.4), and the record stays for the variants it lists.
+        private bool TryEvictLeastRecentBucketUnsafe(out string baseKey, out string[] storageKeys)
         {
             var node = _variantLru.First;
+            if (_variantEvictionIndexOnly)
+            {
+                while (node != null && _mutatingBaseKeys.Contains(node.Value))
+                    node = node.Next;
+            }
+
+            storageKeys = null;
+            if (node == null)
+            {
+                baseKey = null;
+                return false;
+            }
+
             baseKey = node.Value;
             var bucket = _variantIndex[baseKey];
             RemoveVariantBucketUnsafe(baseKey, bucket);
+            if (_variantEvictionIndexOnly && bucket.RecordSynced && !bucket.RecordStale)
+                return true;
 
             var unvariedKey = BuildStorageKey(baseKey, string.Empty);
             List<string> varied = null;
@@ -478,27 +591,35 @@ namespace TurboHTTP.Cache
                 (varied ??= new List<string>()).Add(key);
             }
 
-            return varied?.ToArray();
+            storageKeys = varied?.ToArray();
+            return true;
         }
 
-        // A Vary entry the index no longer tracks would be invisible to unsafe-method invalidation
-        // (RFC 9111 section 4.4) and could be served again once its signature is re-registered, so
-        // it is removed from storage. Runs as a mutation of its base key, after any in-flight store.
-        private void QueueEvictedVariantRemoval(string baseKey, string[] storageKeys)
+        // A Vary entry the index no longer tracks (and no record lists) would be invisible to unsafe-method
+        // invalidation (RFC 9111 section 4.4) and could be served again once its signature is re-registered, so it is
+        // removed from storage. Runs as a mutation of its base key, after any in-flight store.
+        private void QueueEvictedVariantRemovals(List<EvictedBucket> evictedBuckets)
         {
-            QueueBackgroundWork(
-                QueueMutationAsync(
-                    baseKey,
-                    static (owner, key, token, state) =>
-                        owner.RemoveEvictedVariantsCoreAsync(key, (string[])state, token),
-                    _backgroundWorkToken,
-                    storageKeys),
-                "variant index eviction");
+            for (int i = 0; i < evictedBuckets.Count; i++)
+            {
+                QueueBackgroundWork(
+                    QueueMutationAsync(
+                        evictedBuckets[i].BaseKey,
+                        static (owner, key, token, state) =>
+                        {
+                            var evicted = (EvictedBucket)state;
+                            return owner.RemoveEvictedVariantsCoreAsync(key, evicted.StorageKeys, evicted.RemoveRecord, token);
+                        },
+                        _backgroundWorkToken,
+                        evictedBuckets[i]),
+                    "variant index eviction");
+            }
         }
 
         private async Task RemoveEvictedVariantsCoreAsync(
             string baseKey,
             string[] storageKeys,
+            bool removeRecord,
             CancellationToken cancellationToken)
         {
             // QueueMutationAsync starts mutations inline on the queuing thread, here the store that evicted the bucket;
@@ -515,7 +636,7 @@ namespace TurboHTTP.Cache
             }
 
             // A bucket re-created since the eviction was loaded from the record and owns it now (#470).
-            if (!HasVariantBucket(baseKey))
+            if (removeRecord && !HasVariantBucket(baseKey))
                 await _policy.Storage.RemoveAsync(BuildVariantRecordKey(baseKey), cancellationToken).ConfigureAwait(false);
         }
 
@@ -724,8 +845,7 @@ namespace TurboHTTP.Cache
             }
 
             List<string> evictedVariants = null;
-            string[] evictedBucketKeys = null;
-            string evictedBaseKey = null;
+            List<EvictedBucket> evictedBuckets;
             lock (_indexLock)
             {
                 var bucket = GetOrAddVariantBucketUnsafe(baseKey);
@@ -747,12 +867,11 @@ namespace TurboHTTP.Cache
                     (evictedVariants ??= new List<string>()).Add(EvictOldestVariantUnsafe(bucket));
 
                 // The bucket was just touched or added, so it is the most recent one and never the victim.
-                if (_variantIndex.Count > _variantIndexCapacity)
-                    evictedBucketKeys = EvictLeastRecentBucketUnsafe(out evictedBaseKey);
+                evictedBuckets = EvictBucketsOverCapacityUnsafe();
             }
 
-            if (evictedBucketKeys != null)
-                QueueEvictedVariantRemoval(evictedBaseKey, evictedBucketKeys);
+            if (evictedBuckets != null)
+                QueueEvictedVariantRemovals(evictedBuckets);
 
             if (evictedVariants != null)
             {
@@ -768,7 +887,9 @@ namespace TurboHTTP.Cache
         // Runs inside a mutation of baseKey whose EnsureVariantRecordLoadedAsync returned true. Rewrites the record
         // from the bucket's Vary variants, or removes it when there are none. Like the evicted-variant removal it
         // runs on the background token: a record that missed a stored variant would hide it from invalidation after
-        // a restart. Best-effort (#462): a failure is logged.
+        // a restart. Best-effort (#462): a failure is logged and marks the bucket's record stale (#1593).
+        // No bucket means no variant is left to list: the mutation's bucket can only have been dropped by a lookup that
+        // found none of its keys in storage, or, under the removal-based bound, by an eviction that removes them.
         private async Task WriteVariantRecordAsync(string baseKey)
         {
             List<RecordedVariant> variants = null;
@@ -794,6 +915,7 @@ namespace TurboHTTP.Cache
             }
 
             var recordKey = BuildVariantRecordKey(baseKey);
+            var written = false;
             try
             {
                 if (variants == null)
@@ -806,10 +928,26 @@ namespace TurboHTTP.Cache
                         .SetAsync(recordKey, BuildVariantRecord(baseKey, variants), _backgroundWorkToken)
                         .ConfigureAwait(false);
                 }
+
+                written = true;
             }
             catch (Exception ex) when (!IsCallerCancellation(ex, _backgroundWorkToken))
             {
                 TurboDiagnostics.Log("[TurboHTTP][Cache] Variant record update failed", ex);
+            }
+            finally
+            {
+                // A failed or cancelled write may leave the record behind the bucket.
+                MarkVariantRecordStale(baseKey, stale: !written);
+            }
+        }
+
+        private void MarkVariantRecordStale(string baseKey, bool stale)
+        {
+            lock (_indexLock)
+            {
+                if (_variantIndex.TryGetValue(baseKey, out var bucket))
+                    bucket.RecordStale = stale;
             }
         }
 
