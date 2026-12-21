@@ -149,6 +149,8 @@ Device behaviour (the Android JNI policy, iOS players) is pending physical-devic
 #### iOS versions
 v1.0 was validated on current iOS only: an iPhone on iOS 27.0.1 and the iOS 26.4 simulator. Older iOS versions are **not verified** in v1.0. (iOS 15.0 is only the deployment target of TurboHTTP's own test builds; it is not a stated minimum for the package.) The oldest-supported-iOS run is #1302 (v1.1). If your app supports older iOS versions, test TurboHTTP on the oldest one before release.
 
+**BouncyCastle certificate verification on Apple platforms** calls `SecTrustEvaluateWithError`, which needs macOS 10.14 or iOS 12 or later. On an older OS every server certificate is rejected with "SecTrustEvaluateWithError is unavailable on this OS" (#921). Unity 2022.3's own minimums (macOS 10.14, iOS 12) already meet this.
+
 #### Background Networking (experimental, opt-in)
 `options.UseBackgroundNetworking()` holds a `UIApplication` background task while each request runs
 and queues replayable requests that iOS expires (see
@@ -185,6 +187,11 @@ With the Android Player Settings define `TURBOHTTP_BACKGROUND_NETWORKING`, the b
 `Plugins/Android/TurboHttpBackground.androidlib`, a Gradle library that declares its own
 `androidx.work:work-runtime` dependency (no Gradle template edits; WorkManager's manifest entries are
 merged only then). `options.UseBackgroundNetworking()` then holds an in-process guard per request.
+**Supported editors (Android).** Unity 2022.3 (AGP 7.1.2 up to 2022.3.37f1, AGP 7.4.2 from 2022.3.38f1) and
+Unity 6000.x (AGP 8.x and 9.x). The `TurboHttpBackground.androidlib` module declares its `namespace` and uses a
+`lint {}` block, which every AGP these editors ship (7.1.2 and later) provides; the manifest `package` keeps the
+same value. Android player builds with `TURBOHTTP_BACKGROUND_NETWORKING` on these editors are pending device
+validation (#266, #865).
 When the app has been paused for `AndroidBackgroundWorkConfig.BackgroundBudgetMilliseconds`
 (default 5000; Android has no `backgroundTimeRemaining`, so the budget is yours to choose) the
 scopes expire: in-flight requests are cancelled, a request that is safe to replay (an idempotent method, or one marked with `request.WithNonIdempotentBackgroundReplay()`, with a replayable body)
@@ -206,8 +213,11 @@ disposed, not when the request is dequeued. The WorkManager behaviour needs devi
 
 #### Background networking opt-in
 1. Add `TURBOHTTP_BACKGROUND_NETWORKING` to **Player Settings > Other Settings > Scripting Define
-   Symbols** for each target (iOS, Android). Defines passed only through
-   `BuildPlayerOptions.extraScriptingDefines` are not seen by the plugin gate; use Player Settings.
+   Symbols** for each target (iOS, Android). The define may also come from
+   `BuildPlayerOptions.extraScriptingDefines`: the plugin gate reads the defines the build uses, not only
+   Player Settings. A build whose bridges and plugins disagree fails with a message naming the define and the
+   plugin. On Android, a player without the Java
+   plugin logs one warning when the bridge is created.
 2. Call `options.UseBackgroundNetworking()` on the client options.
 
 #### Replaying queued requests

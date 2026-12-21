@@ -25,7 +25,7 @@ If a request fails with "No transport factory configured", the transport registr
 | `TURBOHTTP_BOUNCYCASTLE` | Compiles the bundled BouncyCastle TLS provider (needed for ALPN and HTTP/2 on Unity's runtime). Opt-in. |
 | `TURBOHTTP_BACKGROUND_NETWORKING` | Enables the experimental background networking bridges (see [Unity](Unity.md), "Mobile networking"). |
 | `TURBOHTTP_UNITASK` | Set automatically by the UniTask modules when UniTask is installed. |
-| `TURBOHTTP_USE_SYSTEM_TEXT_JSON` | Adds the `WithJsonBody<T>(value, System.Text.Json.JsonSerializerOptions)` overload (the project must provide `System.Text.Json`). |
+| `TURBOHTTP_USE_SYSTEM_TEXT_JSON` | Opt-in `System.Text.Json` adapter: compiles the `TurboHTTP.JSON.SystemTextJson` assembly (`SystemTextJsonSerializer`) and adds the `WithJsonBody<T>(value, System.Text.Json.JsonSerializerOptions)` overload (the project must provide `System.Text.Json`). See [System.Text.Json adapter](#systemtextjson-adapter). |
 | `TURBOHTTP_POOL_DIAGNOSTICS` | Adds allocation stack traces to `PooledBuffer<T>`'s `ObjectDisposedException` and makes a double `Dispose` throw `InvalidOperationException` (`DEBUG` alone enables neither). |
 | `TURBOHTTP_VERBOSE_DIAGNOSTICS` | Logs the selected socket I/O mode to the diagnostic sink (success-path information, compiled out by default). |
 | `TURBOHTTP_NO_PUBLIC_SUFFIX_LIST` | Leaves the bundled Public Suffix List (`TurboHTTP.PublicSuffix`, about 45 KB compressed) out of the build; the cookie jar then uses a small built-in list of common suffixes (see [Interceptors](Interceptors.md#redirect-adjacent-interceptors)). |
@@ -34,6 +34,15 @@ If a request fails with "No transport factory configured", the transport registr
 | `TURBOHTTP_NLAYER` | Enables the NLayer (MP3) audio decoder adapter. |
 
 The managed decoder adapters behind the last three defines are stubs today: without a working provider `CanDecode` is false, and the Unity built-in decode path is used on the main thread (tracked in #158). To decode a format yourself, register an `IImageDecoder` or `IAudioDecoder` at startup, before the first decode (`DecoderRegistry.Initialize(b => b.AddImageDecoder(...))`, or `RegisterImageDecoder` / `RegisterAudioDecoder`); registration throws once the registry is sealed by the first decode, and `DecoderRegistry.Initialize` throws `InvalidOperationException` once the registry has bootstrapped, including the lazy bootstrap on the first managed decode or warmup: call it once at startup. Off-main-thread texture decoding also needs `TextureOptions.EnableThreadedDecode = true`.
+
+### System.Text.Json adapter
+
+`LiteJsonSerializer` is the default and needs no setup. `System.Text.Json` is an opt-in adapter in its own assembly, `TurboHTTP.JSON.SystemTextJson` (it references `TurboHTTP.JSON`, is engine-free and ships `SystemTextJsonSerializer`). It compiles only when the project provides `System.Text.Json` and one of these holds:
+
+- the UPM package `org.nuget.system.text.json` 8.0.0 or newer (for example from UnityNuGet) is installed, which sets the define for the assembly itself; or
+- you add `System.Text.Json.dll` and its dependencies to the project and define `TURBOHTTP_USE_SYSTEM_TEXT_JSON` in Player Settings.
+
+Nothing registers it. Install it at startup with `JsonSerializer.SetDefault(new SystemTextJsonSerializer(options))` (namespace `TurboHTTP.JSON.SystemTextJson`). On IL2CPP, pass options whose `TypeInfoResolver` is a source-generated `JsonSerializerContext` that covers every type you send or receive: without one, `System.Text.Json` uses reflection, which managed stripping can remove. Parse failures surface as `JsonSerializationException`, so `TryAsJson` returns false for them as with the other serializers.
 
 ## Reference tables
 

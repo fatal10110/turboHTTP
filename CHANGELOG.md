@@ -32,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `RetryPolicy.RetryableStatusCodes` accepts 408 and 429. `UHttpError.IsRetryable()` is true for an
   `HttpError` only with 500, 502, 503 or 504.
 - A `WebSocketException` for a failed proxy CONNECT carries `HttpError.StatusCode` and redacted
-  `HttpError.ResponseHeaders`. `IsRetryable()` is then true only for 5xx, and a 4xx other than 408 and 429
+  `HttpError.ResponseHeaders`. `IsRetryable()` is then true only for 500, 502, 503 or 504 (also for a handshake rejection), and a 4xx other than 408 and 429
   stops `ResilientWebSocketClient` reconnects. A CONNECT 407 body over 64 KB is no longer drained: the
   authenticated CONNECT uses a new proxy connection.
 - HTTP/1.1 accepts `Content-Length: N, N` with identical values as one length, ignores empty list members
@@ -50,6 +50,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a `JsonSerializationException`. `JsonSerializer.HasCustomSerializer()` is false for the startup
   `JsonUtilitySerializer`.
 - `TurboHTTP.Transport` and every other assembly leave `allowUnsafeCode` off.
+- `UHttpResponse.TryGetCharsetEncoding(out Encoding)` and `GetCharsetEncoding()` return `false` or `null`
+  for a `charset` this runtime cannot decode, and UTF-8 when none is named. `GetContentEncoding()` is
+  obsolete. ISO-8859-1 aliases and windows-1252 always decode; other code pages need the I18N assemblies
+  in players.
+- `PerMessageDeflateOptions.CompressionLevel` uses one scheme for both outbound encoders: 0 is stored, 1-3
+  fastest, 4-9 optimal.
+- LiteJson hashes object member names with a per-process randomized comparer.
+- `FileDownloader` flushes the finished `.part` file to disk before the commit rename (`DownloadOptions.FlushToDisk`,
+  default on), refuses a second download to the same destination in the process with `IOException`, and
+  creates new partials and sidecars exclusively. `BasePath` is checked again after the partial is open.
+- The Android audio temp directory is `Context.getCacheDir()/TurboHTTP/audio` instead of the external
+  `Application.temporaryCachePath`. Float WAV samples decode into [-1, 1], with NaN and infinity as 0.
+- The background plugin gate follows the defines the build uses, including `BuildPlayerOptions.extraScriptingDefines`, and a
+  build whose bridges and plugins disagree fails naming the define. Android logs once when the Java plugin is missing.
+  Android background networking supports Unity 2022.3 (AGP 7.1.2 and 7.4.2) and Unity 6000 (AGP 8.x and 9.x).
+- BouncyCastle certificate verification on Apple platforms needs macOS 10.14 or iOS 12 or later.
 
 ### Added
 - `PluginContext.RegisterInterceptor(IHttpInterceptor, InterceptorPlacement)` and `InterceptorPlacement`.
@@ -65,6 +81,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `RequestQueue<T>(int capacity)`, `Capacity` and `TryEnqueue` in `TurboHTTP.RateLimit`.
 - `DecoderRegistryBuilder.SetMaxImageDecodeConcurrency` and `SetMaxAudioDecodeConcurrency` bound managed
   decodes.
+- `TurboHTTP.JSON.SystemTextJson`: an opt-in assembly with `SystemTextJsonSerializer`, compiled only with
+  `TURBOHTTP_USE_SYSTEM_TEXT_JSON` or the UPM package `org.nuget.system.text.json` 8.0.0 or newer, and
+  registered with `JsonSerializer.SetDefault`. `TurboHTTP.JSON` keeps only the `WithJsonBody(options)` overload.
+- `BackgroundNetworkingPolicy.GracePeriodBeforeQueue` (default 2 s) queues a replayable request shortly before the
+  platform expires its background budget.
+- `PlatformConfig.RecommendedMaxConnectionsPerHost` (16, or 8 on iOS and Android players) is the default of
+  `ConnectionPoolOptions.MaxConnectionsPerHost`.
 
 ### Fixed
 - `PooledBuffer<T>.Memory` throws `ObjectDisposedException` after `Dispose` in release builds.

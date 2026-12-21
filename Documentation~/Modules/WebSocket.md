@@ -277,7 +277,7 @@ do: `Timeout` (the handshake or connect timeout expired; `UHttpErrorType.Timeout
 (the server certificate was rejected; `UHttpErrorType.CertificateError`), `DnsResolutionFailed`,
 `InvalidRequest` (for example an invalid custom header or a missing TLS backend), and `HandshakeFailed` with the server's
 status in `HandshakeStatusCode` and `HttpError.StatusCode`. `IsRetryable()` follows the HTTP error model.
-A failed proxy CONNECT (`ProxyTunnelFailed`) also carries the proxy's `HttpError.StatusCode` and a redacted copy of its reply headers in `HttpError.ResponseHeaders`; `IsRetryable()` is then true only for a 5xx status, and a 4xx from the proxy other than 408 and 429 stops `ResilientWebSocketClient` reconnects (as a 4xx handshake rejection does; 408 and 429 do not). A CONNECT 407 body over 64 KB is not drained: the authenticated CONNECT goes out on a new proxy connection.
+A failed proxy CONNECT (`ProxyTunnelFailed`) also carries the proxy's `HttpError.StatusCode` and a redacted copy of its reply headers in `HttpError.ResponseHeaders`; `IsRetryable()` is then true only for 500, 502, 503 and 504 (the same rule applies to a handshake rejection), and a 4xx from the proxy other than 408 and 429 stops `ResilientWebSocketClient` reconnects (as a 4xx handshake rejection does; 408 and 429 do not). A CONNECT 407 body over 64 KB is not drained: the authenticated CONNECT goes out on a new proxy connection.
 The resilient client stops reconnecting on failures that repeat on every attempt: a rejected certificate,
 an invalid request, a cleartext refusal, a 407 from the proxy, a 3xx handshake answer (redirects are not
 followed; the target is in `WebSocketException.HandshakeLocation`) and a 4xx handshake rejection other than
@@ -363,7 +363,7 @@ expected to behave the same), a built-in managed encoder with fixed Huffman code
 messages instead; its ratio is somewhat lower than `DeflateStream`'s. Incoming messages are always
 decompressed.
 
-`PerMessageDeflateOptions.CompressionLevel` (0 to 9) groups the levels into different effort buckets per encoder. `DeflateStream` maps 0 to no compression, 1-3 to `Fastest` and 4-9 to `Optimal`. The managed sync-flush encoder maps 0 to stored blocks only, and 1-3, 4-6 and 7-9 to a match-chain length of 8, 32 and 128. The same level can therefore mean different effort depending on the encoder a message takes (#1580 tracks unifying them).
+`PerMessageDeflateOptions.CompressionLevel` (0 to 9) uses one scheme for both outbound encoders: 0 means no compression (stored blocks), 1-3 means fastest (a match-chain length of 8 on the managed sync-flush encoder) and 4-9 means optimal (a chain of 32). The same level therefore means the same effort whichever encoder a message takes.
 
 The handshake fails (`WebSocketError.ExtensionNegotiationFailed`, close code 1002) whenever the server
 selects an extension the client did not offer, selects one twice, or uses parameters the client
