@@ -80,9 +80,9 @@ namespace TurboHTTP.Tests.Platform
 
             var configuredMax = (int)maxConnectionsField.GetValue(pool);
             Assert.AreEqual(
-                PlatformConfig.RecommendedMaxConcurrency,
+                PlatformConfig.RecommendedMaxConnectionsPerHost,
                 configuredMax,
-                "RawSocketTransport should apply platform concurrency recommendation.");
+                "RawSocketTransport should apply the platform per-host connection recommendation.");
         }
 
         [Test]

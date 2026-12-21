@@ -20,11 +20,13 @@ namespace TurboHTTP.Core
         // Mobile: higher tolerance for poor connectivity; conservative concurrency to preserve resources.
         private const int RecommendedTimeoutSeconds = 45;
         private const int RecommendedConcurrency = 8;
+        private const int RecommendedConnectionsPerHost = 8;
         private const int RecommendedIdleSeconds = MobileConnectionIdleTimeoutSeconds;
 #else
         // Desktop/Editor: standard stable connection assumption; higher concurrency allowed.
         private const int RecommendedTimeoutSeconds = 30;
         private const int RecommendedConcurrency = 16;
+        private const int RecommendedConnectionsPerHost = 16;
         private const int RecommendedIdleSeconds = DesktopConnectionIdleTimeoutSeconds;
 #endif
 
@@ -52,11 +54,20 @@ namespace TurboHTTP.Core
 
         /// <summary>
         /// Recommended maximum concurrency: 8 on iOS/Android players, 16 in the Editor and on desktop.
-        /// Constrained on mobile to reduce thread/socket contention and battery usage. It is also the
-        /// default of <see cref="ConnectionPoolOptions.MaxConnectionsPerHost"/>, so it caps concurrent
-        /// connections per host, not only requests overall.
+        /// Constrained on mobile to reduce thread/socket contention and battery usage. No pool default is
+        /// taken from it: the per-host connection cap has its own value,
+        /// <see cref="RecommendedMaxConnectionsPerHost"/> (#808).
         /// </summary>
         public static int RecommendedMaxConcurrency => RecommendedConcurrency;
+
+        /// <summary>
+        /// Recommended maximum of concurrent connections to one host: 8 on iOS/Android players, 16 in the
+        /// Editor and on desktop. The default of <see cref="ConnectionPoolOptions.MaxConnectionsPerHost"/>
+        /// and of the pool a <c>RawSocketTransport</c> builds when none is passed in (#808). It is a
+        /// separate value from <see cref="RecommendedMaxConcurrency"/>, so either can change without the
+        /// other; today both are equal.
+        /// </summary>
+        public static int RecommendedMaxConnectionsPerHost => RecommendedConnectionsPerHost;
 
         /// <summary>
         /// Recommended idle timeout of pooled connections: 45 s on iOS/Android players, 120 s in
@@ -86,6 +97,7 @@ namespace TurboHTTP.Core
         {
             Debug.Log($"[TurboHTTP] Initializing on {PlatformInfo.GetPlatformDescription()}\n" +
                       $"Defaults: Timeout={RecommendedTimeout.TotalSeconds}s, Concurrency={RecommendedMaxConcurrency}, " +
+                      $"MaxConnectionsPerHost={RecommendedMaxConnectionsPerHost}, " +
                       $"HTTP/2={SupportsHttp2}, CustomCertValidation={SupportsCustomCertValidation}");
         }
     }

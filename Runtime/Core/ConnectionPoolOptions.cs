@@ -54,7 +54,7 @@ namespace TurboHTTP.Core
         /// <summary>Default <see cref="ConnectTimeout"/>: 10 seconds.</summary>
         internal static readonly TimeSpan DefaultConnectTimeout = TimeSpan.FromSeconds(10);
 
-        private int _maxConnectionsPerHost = PlatformConfig.RecommendedMaxConcurrency;
+        private int _maxConnectionsPerHost = PlatformConfig.RecommendedMaxConnectionsPerHost;
         private TimeSpan _connectionIdleTimeout = PlatformConfig.RecommendedConnectionIdleTimeout;
         private TimeSpan _reusedConnectionFirstByteTimeout = PlatformConfig.DefaultReusedConnectionFirstByteTimeout;
         private int _dnsTimeoutMs = 10000;
@@ -67,8 +67,9 @@ namespace TurboHTTP.Core
         private bool _explicitlySet;
 
         /// <summary>
-        /// Maximum concurrent connections per host. Defaults to platform recommendation
-        /// (16 in the Editor and on desktop, 8 on iOS/Android players).
+        /// Maximum concurrent connections per host. Defaults to the platform's per-host recommendation
+        /// (16 in the Editor and on desktop, 8 on iOS/Android players), a value of its own, separate from
+        /// the recommended request concurrency (#808).
         /// </summary>
         public int MaxConnectionsPerHost
         {
