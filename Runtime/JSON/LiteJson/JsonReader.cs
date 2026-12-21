@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace TurboHTTP.JSON.Lite
@@ -31,6 +32,13 @@ namespace TurboHTTP.JSON.Lite
     /// numbers, literals; object keys are not counted) to <see cref="MaxNodes"/>, default
     /// <see cref="DefaultMaxNodes"/>, so a small document cannot allocate an unbounded number of
     /// containers (RFC 8259 section 9 lets parsers limit size and nesting).</para>
+    /// <para>Returned objects are ordinary <see cref="Dictionary{TKey,TValue}"/> instances with
+    /// ordinal name equality whose comparer hashes names with SipHash-2-4 under a random per-process
+    /// key, so a document cannot be built in advance to make every name collide (hash flooding,
+    /// #1037) and inserting members stays expected constant time each. Every member value counts
+    /// toward <see cref="MaxNodes"/>, which bounds the members of all objects together. Duplicate
+    /// names keep the last value (RFC 8259 section 4 lets names repeat; their behavior is
+    /// implementation-defined), and enumeration order stays insertion order.</para>
     /// </remarks>
     public sealed class JsonReader
     {
@@ -185,7 +193,7 @@ namespace TurboHTTP.JSON.Lite
         private Dictionary<string, object> ReadObject()
         {
             Expect('{');
-            var dict = new Dictionary<string, object>();
+            var dict = new Dictionary<string, object>(KeyComparer.Instance);
             SkipWhitespace();
 
             if (Peek() == '}')
@@ -532,6 +540,117 @@ namespace TurboHTTP.JSON.Lite
             if (_position >= _json.Length || _json[_position] != expected)
                 throw new JsonParseException($"Expected '{expected}' at position {_position}");
             _position++;
+        }
+
+        /// <summary>
+        /// Ordinal string comparer whose hash is SipHash-2-4 (Aumasson and Bernstein) over the UTF-16LE
+        /// code units under a 128-bit key drawn once per process, so object names cannot be chosen in
+        /// advance to collide (#1037). Mono and IL2CPP do not randomize <see cref="string.GetHashCode()"/>.
+        /// Immutable after the type initializer, so it is shared by every reader on every thread.
+        /// </summary>
+        private sealed class KeyComparer : IEqualityComparer<string>
+        {
+            internal static readonly KeyComparer Instance = CreateWithRandomKey();
+
+            private readonly ulong _k0;
+            private readonly ulong _k1;
+
+            private KeyComparer(ulong k0, ulong k1)
+            {
+                _k0 = k0;
+                _k1 = k1;
+            }
+
+            public bool Equals(string x, string y) => string.Equals(x, y, StringComparison.Ordinal);
+
+            public int GetHashCode(string obj)
+            {
+                if (obj == null)
+                    throw new ArgumentNullException(nameof(obj));
+
+                ulong v0 = _k0 ^ 0x736f6d6570736575UL;
+                ulong v1 = _k1 ^ 0x646f72616e646f6dUL;
+                ulong v2 = _k0 ^ 0x6c7967656e657261UL;
+                ulong v3 = _k1 ^ 0x7465646279746573UL;
+
+                int length = obj.Length;
+                int blockEnd = length & ~3;
+                int i = 0;
+                for (; i < blockEnd; i += 4)
+                {
+                    // Four UTF-16 code units are one little-endian 64-bit message word.
+                    ulong m = obj[i]
+                        | ((ulong)obj[i + 1] << 16)
+                        | ((ulong)obj[i + 2] << 32)
+                        | ((ulong)obj[i + 3] << 48);
+                    v3 ^= m;
+                    SipRound(ref v0, ref v1, ref v2, ref v3);
+                    SipRound(ref v0, ref v1, ref v2, ref v3);
+                    v0 ^= m;
+                }
+
+                // Last word: the remaining code units and the message length in bytes, mod 256, in the top byte.
+                ulong last = (ulong)(byte)(length * 2) << 56;
+                for (int shift = 0; i < length; i++, shift += 16)
+                    last |= (ulong)obj[i] << shift;
+
+                v3 ^= last;
+                SipRound(ref v0, ref v1, ref v2, ref v3);
+                SipRound(ref v0, ref v1, ref v2, ref v3);
+                v0 ^= last;
+
+                v2 ^= 0xff;
+                SipRound(ref v0, ref v1, ref v2, ref v3);
+                SipRound(ref v0, ref v1, ref v2, ref v3);
+                SipRound(ref v0, ref v1, ref v2, ref v3);
+                SipRound(ref v0, ref v1, ref v2, ref v3);
+
+                ulong h = v0 ^ v1 ^ v2 ^ v3;
+                return (int)h ^ (int)(h >> 32);
+            }
+
+            private static void SipRound(ref ulong v0, ref ulong v1, ref ulong v2, ref ulong v3)
+            {
+                v0 += v1;
+                v1 = RotateLeft(v1, 13);
+                v1 ^= v0;
+                v0 = RotateLeft(v0, 32);
+                v2 += v3;
+                v3 = RotateLeft(v3, 16);
+                v3 ^= v2;
+                v0 += v3;
+                v3 = RotateLeft(v3, 21);
+                v3 ^= v0;
+                v2 += v1;
+                v1 = RotateLeft(v1, 17);
+                v1 ^= v2;
+                v2 = RotateLeft(v2, 32);
+            }
+
+            private static ulong RotateLeft(ulong value, int bits) => (value << bits) | (value >> (64 - bits));
+
+            private static KeyComparer CreateWithRandomKey()
+            {
+                var key = new byte[16];
+                try
+                {
+                    using (var rng = RandomNumberGenerator.Create())
+                    {
+                        rng.GetBytes(key);
+                    }
+                }
+                catch (Exception)
+                {
+                    // The module also builds for players without a system RNG (WebGL); a failing type
+                    // initializer would break every object parse, so fall back to a clock-derived key
+                    // that a remote peer still cannot know in advance.
+                    return new KeyComparer(
+                        (ulong)System.Diagnostics.Stopwatch.GetTimestamp() ^ (ulong)DateTime.UtcNow.Ticks,
+                        ((ulong)(uint)Environment.TickCount << 32) ^ (ulong)(uint)new object().GetHashCode());
+                }
+
+                return new KeyComparer(BitConverter.ToUInt64(key, 0), BitConverter.ToUInt64(key, 8));
+            }
         }
     }
 

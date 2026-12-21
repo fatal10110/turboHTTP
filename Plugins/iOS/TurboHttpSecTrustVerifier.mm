@@ -32,6 +32,7 @@ enum
     kTurboTrustNotTimeValid = 2,
     kTurboTrustInvalid = 3,
     kTurboTrustBridgeError = 4,
+    kTurboTrustUnsupportedOs = 5,  // no SecTrustEvaluateWithError (before iOS 12); a rejection (#921)
 };
 
 // PlatformVerifierRunner.MaxPathLength (11) with headroom; the C# side enforces the real bound.
@@ -209,8 +210,14 @@ namespace
             return kTurboTrustBridgeError;
         }
 
+        // Guarded like SecTrustCopyCertificateChain: below iOS 12 the weak-linked symbol is NULL, and
+        // the deprecated SecTrustEvaluate is not used as a fallback; the chain is rejected (#921).
         CFErrorRef errorRef = NULL;
-        bool trusted = SecTrustEvaluateWithError((SecTrustRef)trust.ref, &errorRef);
+        bool trusted = false;
+        if (@available(iOS 12.0, macOS 10.14, tvOS 12.0, *))
+            trusted = SecTrustEvaluateWithError((SecTrustRef)trust.ref, &errorRef);
+        else
+            return kTurboTrustUnsupportedOs;
         CFHolder error(errorRef);
         if (!trusted)
             return MapEvaluationError(errorRef, outStatus);

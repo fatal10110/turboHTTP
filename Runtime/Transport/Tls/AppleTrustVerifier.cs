@@ -31,6 +31,17 @@ namespace TurboHTTP.Transport.Tls
         internal const int ResultNotTimeValid = 2;
         internal const int ResultInvalid = 3;
         internal const int ResultBridgeError = 4;
+        /// <summary>
+        /// The OS lacks <c>SecTrustEvaluateWithError</c> (before macOS 10.14 / iOS 12): rejected with
+        /// <see cref="CertificateVerificationStatus.NoVerifier"/> and <see cref="UnsupportedOsDetail"/>,
+        /// never evaluated through the deprecated <c>SecTrustEvaluate</c> (#921).
+        /// </summary>
+        internal const int ResultUnsupportedOs = 5;
+
+        /// <summary>Detail of the <see cref="ResultUnsupportedOs"/> rejection.</summary>
+        internal const string UnsupportedOsDetail =
+            "SecTrust: SecTrustEvaluateWithError is unavailable on this OS; certificate verification for " +
+            "TlsBackend.BouncyCastle needs macOS 10.14 or iOS 12 or later, so every server certificate is rejected here";
 
 #if UNITY_IOS && !UNITY_EDITOR
         private static readonly DateTime UnixEpoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
@@ -133,6 +144,8 @@ namespace TurboHTTP.Transport.Tls
                     return Fail(CertificateVerificationStatus.NotTimeValid, "SecTrust: outside the validity period", osStatus);
                 case ResultInvalid:
                     return Fail(CertificateVerificationStatus.Invalid, "SecTrust: evaluation failed", osStatus);
+                case ResultUnsupportedOs:
+                    return Fail(CertificateVerificationStatus.NoVerifier, UnsupportedOsDetail, osStatus);
                 case ResultNotSet:
                     return Fail(CertificateVerificationStatus.Invalid, "SecTrust bridge returned no result", osStatus);
                 default:
