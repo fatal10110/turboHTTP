@@ -179,8 +179,9 @@ namespace TurboHTTP.Tests.Transport.Http1
                 {
                     await ReadHeadAsync(socket);
                     // Stands in for a TLS 1.3 session ticket: bytes on the socket that the TLS stream
-                    // consumes without producing plaintext.
-                    await SendAsciiAsync(socket, new string('\0', ticketBytes));
+                    // consumes without producing plaintext. A byte array, not new string('\0', n): under the
+                    // Boehm GC (Unity) that string holds leftover heap text instead of NULs (#1511).
+                    await SendBytesAsync(socket, new byte[ticketBytes]);
                     ticketSent.TrySetResult(true);
                     await DrainAsync(socket, bodyBytes);
                     await SendAsciiAsync(socket, Ok);
@@ -412,9 +413,11 @@ namespace TurboHTTP.Tests.Transport.Http1
             return total;
         }
 
-        private static async Task SendAsciiAsync(Socket socket, string text)
+        private static Task SendAsciiAsync(Socket socket, string text) =>
+            SendBytesAsync(socket, Encoding.ASCII.GetBytes(text));
+
+        private static async Task SendBytesAsync(Socket socket, byte[] bytes)
         {
-            var bytes = Encoding.ASCII.GetBytes(text);
             int sent = 0;
             while (sent < bytes.Length)
                 sent += await socket.SendAsync(new ArraySegment<byte>(bytes, sent, bytes.Length - sent), SocketFlags.None);
