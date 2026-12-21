@@ -8,10 +8,11 @@ apply plugin: 'com.android.library'
 def unityAndroid = (project.parent != null && project.parent.hasProperty('android')) ? project.parent.android : null
 
 android {
-    // AGP 8 and later (Unity 6000.x) require the namespace in the module build file; the namespace DSL exists
-    // from AGP 7.3. Unity 2022.3 up to 2022.3.37f1 ships AGP 7.1.2, which has no namespace property and takes
-    // the package attribute of AndroidManifest.xml, so that attribute stays with the same value (#865).
-    // check_repo.py ("native") keeps the two in sync.
+    // AGP 8 and later (Unity 6000.x) require the namespace in the module build file (#865). Every AGP that
+    // Unity 2022.3 and 6000.x ship (7.1.2 and later) has the namespace property and prefers it over the
+    // manifest package; the guard only matters for AGP lines older than 7.x. The package attribute of
+    // AndroidManifest.xml keeps the same value: the manifest merger only warns when it equals the namespace
+    // and fails when it differs, and check_repo.py ("native") keeps the two in sync.
     if (project.android.hasProperty('namespace')) {
         namespace 'com.turbohttp.background'
     }
@@ -33,9 +34,9 @@ android {
         }
     }
 
-    // lint {} replaces the deprecated lintOptions {} on current AGP lines (Unity 6000.0.79f1 and later ship
-    // AGP 9). An AGP line without the lint property still takes lintOptions; Groovy resolves the DSL name of
-    // a branch only when that branch runs.
+    // lint {} replaces the deprecated lintOptions {} (Unity 6000.0.79f1 and later ship AGP 9). Every AGP that
+    // Unity 2022.3 and 6000.x ship (7.1.2 and later) has the lint property, so lintOptions only serves AGP
+    // lines older than 7.x; Groovy resolves the DSL name of a branch only when that branch runs.
     if (project.android.hasProperty('lint')) {
         lint {
             abortOnError false
