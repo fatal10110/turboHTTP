@@ -9,6 +9,7 @@ using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
+using TurboHTTP.Core.Internal;
 using TurboHTTP.Transport.Connection;
 using TurboHTTP.Transport.Tls;
 
@@ -624,15 +625,18 @@ namespace TurboHTTP.Transport.Tcp
         /// <summary>
         /// Test-only constructor: <paramref name="dnsResolver"/> replaces
         /// <see cref="Dns.GetHostAddressesAsync(string)"/> (the DNS timeout still applies). Localhost
-        /// names never reach it (RFC 6761 Section 6.3).
+        /// names never reach it (RFC 6761 Section 6.3). A non-null <paramref name="tlsProviderResolver"/>
+        /// replaces <see cref="TlsProviderSelector"/> as in the TLS test-only constructor.
         /// </summary>
         internal TcpConnectionPool(
             TlsBackend tlsBackend,
             TimeSpan? dnsTimeout,
-            Func<string, Task<IPAddress[]>> dnsResolver)
+            Func<string, Task<IPAddress[]>> dnsResolver,
+            Func<TlsBackend, ITlsProvider> tlsProviderResolver = null)
             : this(tlsBackend: tlsBackend, dnsTimeout: dnsTimeout)
         {
             _dnsResolver = dnsResolver ?? throw new ArgumentNullException(nameof(dnsResolver));
+            _tlsProviderResolver = tlsProviderResolver;
         }
 
         /// <summary>
@@ -1264,8 +1268,10 @@ namespace TurboHTTP.Transport.Tcp
                 try
                 {
                     // The SslStream provider records its own viability diagnostics (#935).
+                    // The zone id of a scoped IPv6 literal (#825) is local to this host: never a
+                    // server name or certificate reference identity (RFC 6874 Section 2).
                     var tlsResult = await tlsProvider.WrapAsync(
-                        stream, host, AlpnProtocols.H2AndHttp11, ct).ConfigureAwait(false);
+                        stream, WireHost.WithoutZone(host), AlpnProtocols.H2AndHttp11, ct).ConfigureAwait(false);
 
                     stream = tlsResult.SecureStream;
                     negotiatedAlpn = tlsResult.NegotiatedAlpn;

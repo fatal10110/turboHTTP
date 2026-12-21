@@ -66,7 +66,8 @@ namespace TurboHTTP.Core.Internal
         /// Section 2.3.2.1; lookups use the A-label, RFC 5891 Section 5; ASCII names and IPv4
         /// literals unchanged), but an IPv6 literal without brackets (RFC 3986 Section 3.2.2: the
         /// brackets belong to URI text; Unity Mono's <see cref="Uri.Host"/> already drops them, .NET
-        /// keeps them). A host without a wire form (callers that have not validated it, such as a
+        /// keeps them) and without a zone id (RFC 6874 Section 2; only <see cref="ConnectHost"/> keeps
+        /// it, #825). A host without a wire form (callers that have not validated it, such as a
         /// proxy address) falls back to <see cref="Uri.Host"/>.
         /// </summary>
         internal static string LookupHost(Uri uri)
@@ -74,7 +75,7 @@ namespace TurboHTTP.Core.Internal
             if (uri == null) throw new ArgumentNullException(nameof(uri));
 
             if (uri.HostNameType == UriHostNameType.IPv6)
-                return StripBrackets(uri.Host);
+                return WithoutZone(StripBrackets(uri.Host));
 
             return TryFromUri(uri, out var wireHost, out _) ? wireHost : uri.Host;
         }
@@ -87,7 +88,87 @@ namespace TurboHTTP.Core.Internal
         {
             if (uri == null) throw new ArgumentNullException(nameof(uri));
 
-            return uri.HostNameType == UriHostNameType.IPv6 ? StripBrackets(uri.Host) : wireHost;
+            return uri.HostNameType == UriHostNameType.IPv6 ? WithoutZone(StripBrackets(uri.Host)) : wireHost;
+        }
+
+        /// <summary>
+        /// The host a direct connection resolves and dials (#825): <paramref name="lookupHost"/>
+        /// (<see cref="LookupHost(Uri, string)"/>), plus the zone id of a scoped IPv6 literal
+        /// (RFC 6874 Section 2: <c>http://[fe80::1%25en0]/</c> dials <c>fe80::1%en0</c>), which
+        /// <c>Dns.GetHostAddressesAsync</c> parses into the address's scope id. The
+        /// zone is local to this host: the wire host (Host, :authority, CONNECT), the TLS reference
+        /// identity, the cleartext policy and proxy bypass matching never see it. A zone that is not
+        /// 1-64 RFC 3986 unreserved characters is dropped (the address is dialled without a scope).
+        /// </summary>
+        internal static string ConnectHost(Uri uri, string lookupHost)
+        {
+            if (uri == null) throw new ArgumentNullException(nameof(uri));
+
+            if (uri.HostNameType != UriHostNameType.IPv6 || string.IsNullOrEmpty(lookupHost))
+                return lookupHost;
+
+            // .NET keeps the zone only in DnsSafeHost (still percent-encoded: "fe80::1%25en0"); Unity
+            // Mono's Uri has differed from .NET before, so Host is the fallback.
+            var zone = ZoneIdOf(uri.DnsSafeHost) ?? ZoneIdOf(uri.Host);
+            return zone == null ? lookupHost : lookupHost + "%" + zone;
+        }
+
+        /// <summary>
+        /// An IPv6 literal (a host containing ':') without its zone id: <c>"fe80::1%en0"</c> becomes
+        /// <c>"fe80::1"</c>; anything else unchanged.
+        /// </summary>
+        internal static string WithoutZone(string host)
+        {
+            if (host == null || host.IndexOf(':') < 0)
+                return host;
+
+            int zone = host.IndexOf('%');
+            return zone < 0 ? host : host.Substring(0, zone);
+        }
+
+        private const int MaxZoneIdLength = 64;
+
+        // The decoded zone id of a host string as Uri returns it, with or without brackets, or null.
+        // RFC 6874 Section 2 writes the delimiter "%25"; Section 4 lets a parser accept a bare '%'.
+        private static string ZoneIdOf(string host)
+        {
+            if (host == null || host.IndexOf(':') < 0)
+                return null;
+
+            int percent = host.IndexOf('%');
+            if (percent < 0)
+                return null;
+
+            int end = host[host.Length - 1] == ']' ? host.Length - 1 : host.Length;
+            string zone;
+            if (string.CompareOrdinal(host, percent, "%25", 0, 3) == 0 && percent + 3 < end)
+            {
+                try
+                {
+                    zone = Uri.UnescapeDataString(host.Substring(percent + 3, end - percent - 3));
+                }
+                catch (UriFormatException)
+                {
+                    return null;
+                }
+            }
+            else
+            {
+                zone = host.Substring(percent + 1, end - percent - 1);
+            }
+
+            if (zone.Length == 0 || zone.Length > MaxZoneIdLength)
+                return null;
+
+            foreach (var c in zone)
+            {
+                bool unreserved = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                                  c == '-' || c == '.' || c == '_' || c == '~';
+                if (!unreserved)
+                    return null;
+            }
+
+            return zone;
         }
 
         /// <summary>
