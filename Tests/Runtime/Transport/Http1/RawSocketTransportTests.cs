@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -84,6 +83,22 @@ namespace TurboHTTP.Tests.Transport.Http1
                     _clients.Clear();
                 }
             }
+        }
+
+        /// <summary>
+        /// A one-shot gate a scripted server awaits. The test releases it explicitly, and Dispose
+        /// releases it so a handler still parked on it never outlives the test (#887).
+        /// </summary>
+        private sealed class TestGate : IDisposable
+        {
+            private readonly TaskCompletionSource<bool> _tcs =
+                new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public Task Task => _tcs.Task;
+
+            public void Release() => _tcs.TrySetResult(true);
+
+            public void Dispose() => Release();
         }
 
         private sealed class FailingStream : Stream
@@ -1635,6 +1650,12 @@ namespace TurboHTTP.Tests.Transport.Http1
         {
             AssertAsync.Run(async () =>
             {
+                // The timeout must cover connect and head (seconds, so a loaded machine still gets the
+                // head in time) and then elapse while the server withholds the body. The server sends
+                // the body only when the test releases the gate, after the timeout has had to expire.
+                var requestTimeout = TimeSpan.FromSeconds(2);
+                using var bodyGate = new TestGate();
+
                 using var server = new HttpServer(async (client, _) =>
                 {
                     using var stream = client.GetStream();
@@ -1644,7 +1665,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                         stream,
                         "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n");
 
-                    await Task.Delay(TimeSpan.FromMilliseconds(250));
+                    await bodyGate.Task;
                     await stream.WriteAsync(Encoding.ASCII.GetBytes("Hello"), 0, 5);
                     await stream.FlushAsync();
                     client.Close();
@@ -1658,8 +1679,13 @@ namespace TurboHTTP.Tests.Transport.Http1
                 });
 
                 await using var response = await client.Get($"http://127.0.0.1:{server.Port}/timeout")
-                    .WithTimeout(TimeSpan.FromMilliseconds(100))
+                    .WithTimeout(requestTimeout)
                     .SendStreamingAsync();
+
+                // delay-ok: the request timeout started before the head arrived, so a delay of the full
+                // timeout started after it is guaranteed to outlive it; the body is still withheld
+                await Task.Delay(requestTimeout + TimeSpan.FromMilliseconds(500));
+                bodyGate.Release();
 
                 var buffer = new byte[5];
                 var read = await response.Body.ReadAsync(buffer, 0, buffer.Length);
@@ -1674,6 +1700,10 @@ namespace TurboHTTP.Tests.Transport.Http1
         {
             AssertAsync.Run(async () =>
             {
+                // The server never sends the body (it parks on the gate until the test ends), so only
+                // the request timeout can end the buffered read.
+                using var bodyGate = new TestGate();
+
                 using var server = new HttpServer(async (client, _) =>
                 {
                     using var stream = client.GetStream();
@@ -1683,9 +1713,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                         stream,
                         "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n");
 
-                    await Task.Delay(TimeSpan.FromMilliseconds(250));
-                    await stream.WriteAsync(Encoding.ASCII.GetBytes("Hello"), 0, 5);
-                    await stream.FlushAsync();
+                    await bodyGate.Task;
                     client.Close();
                 });
 
@@ -1698,7 +1726,7 @@ namespace TurboHTTP.Tests.Transport.Http1
 
                 var ex = AssertAsync.ThrowsAsync<UHttpException>(async () =>
                     await client.Get($"http://127.0.0.1:{server.Port}/timeout")
-                        .WithTimeout(TimeSpan.FromMilliseconds(100))
+                        .WithTimeout(TimeSpan.FromSeconds(1))
                         .SendBufferedAsync());
 
                 Assert.AreEqual(UHttpErrorType.Timeout, ex.HttpError.Type);
@@ -1710,6 +1738,10 @@ namespace TurboHTTP.Tests.Transport.Http1
         {
             AssertAsync.Run(async () =>
             {
+                // The server never sends the remaining "ello" (it parks on the gate until the test
+                // ends), so a dispose that drains the body cannot complete.
+                using var restGate = new TestGate();
+
                 using var server = new HttpServer(async (client, index) =>
                 {
                     using var stream = client.GetStream();
@@ -1723,19 +1755,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                         await stream.WriteAsync(Encoding.ASCII.GetBytes("H"), 0, 1);
                         await stream.FlushAsync();
 
-                        await Task.Delay(TimeSpan.FromMilliseconds(500));
-                        try
-                        {
-                            await stream.WriteAsync(Encoding.ASCII.GetBytes("ello"), 0, 4);
-                            await stream.FlushAsync();
-                        }
-                        catch (IOException)
-                        {
-                        }
-                        catch (SocketException)
-                        {
-                        }
-
+                        await restGate.Task;
                         client.Close();
                         return;
                     }
@@ -1760,11 +1780,12 @@ namespace TurboHTTP.Tests.Transport.Http1
                     var read = await response.Body.ReadAsync(buffer, 0, 1);
                     Assert.AreEqual(1, read);
 
-                    var stopwatch = Stopwatch.StartNew();
-                    await response.DisposeAsync();
-                    stopwatch.Stop();
-
-                    Assert.Less(stopwatch.Elapsed, TimeSpan.FromMilliseconds(1000));
+                    // A draining dispose waits for the withheld "ello" and never completes; the bound
+                    // only turns that hang into a clean failure, a skipping dispose returns at once.
+                    var dispose = response.DisposeAsync().AsTask();
+                    var finished = await Task.WhenAny(dispose, Task.Delay(TimeSpan.FromSeconds(20)));
+                    Assert.AreSame(dispose, finished, "DisposeAsync drained the unsent body instead of closing the connection.");
+                    await dispose;
                 }
 
                 using var followUp = await client.Get($"http://127.0.0.1:{server.Port}/second").SendBufferedAsync();
@@ -1781,7 +1802,11 @@ namespace TurboHTTP.Tests.Transport.Http1
             AssertAsync.Run(async () =>
             {
                 string sameConnectionFollowUp = null;
+                var serverSawEnd = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
+                // The server withholds the body and then waits for whatever arrives next on the
+                // connection: EOF (the client closed it) ends the wait at once, a reused connection
+                // would deliver the follow-up request line instead.
                 using var server = new HttpServer(async (client, index) =>
                 {
                     using var stream = client.GetStream();
@@ -1795,11 +1820,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                                 stream,
                                 "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n");
 
-                            await Task.Delay(TimeSpan.FromMilliseconds(250));
-                            await stream.WriteAsync(Encoding.ASCII.GetBytes("Hello"), 0, 5);
-                            await stream.FlushAsync();
-
-                            var followUp = await TryReadRequestStartAndHeadersAsync(stream, TimeSpan.FromMilliseconds(300));
+                            var followUp = await TryReadRequestStartAndHeadersAsync(stream, TimeSpan.FromSeconds(20));
                             sameConnectionFollowUp = followUp?.RequestLine;
                         }
                         catch (IOException)
@@ -1810,6 +1831,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                         }
                         finally
                         {
+                            serverSawEnd.TrySetResult(true);
                             client.Close();
                         }
 
@@ -1832,15 +1854,22 @@ namespace TurboHTTP.Tests.Transport.Http1
 
                 await using (var response = await client.Get($"http://127.0.0.1:{server.Port}/cancel").SendStreamingAsync())
                 {
-                    using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+                    using var cts = new CancellationTokenSource();
                     var buffer = new byte[5];
 
+                    var pendingRead = response.Body.ReadAsync(buffer, 0, buffer.Length, cts.Token);
+                    cts.Cancel();
+
                     var ex = AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(async () =>
-                        await response.Body.ReadAsync(buffer, 0, buffer.Length, cts.Token));
+                        await pendingRead);
 
                     Assert.AreEqual(cts.Token, ex.CancellationToken);
                     await response.DisposeAsync();
                 }
+
+                // The server must have seen the connection end (not a reused request) before the check.
+                var seen = await Task.WhenAny(serverSawEnd.Task, Task.Delay(TimeSpan.FromSeconds(20)));
+                Assert.AreSame(serverSawEnd.Task, seen, "The server never saw the cancelled connection end.");
 
                 using var followUp = await client.Get($"http://127.0.0.1:{server.Port}/second").SendBufferedAsync();
 
