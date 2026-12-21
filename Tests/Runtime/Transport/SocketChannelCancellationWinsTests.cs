@@ -14,7 +14,9 @@ namespace TurboHTTP.Tests.Transport
     /// (PollSelect's poll thread met the socket the cancellation had shut down but not yet closed).
     /// The caller's cancellation must still win. Each test makes the channel's own socket call fail,
     /// and cancels the token from a hook that runs after that failure and before it completes the
-    /// operation.
+    /// operation. #1616: cancellation wins over a PollSelect result as well, as it does for SAEA
+    /// since #1526 (SaeaCancelledResultTests): the poll thread can complete the operation after the
+    /// registration began the dispose.
     /// </summary>
     [TestFixture]
     public class SocketChannelCancellationWinsTests
@@ -159,6 +161,76 @@ namespace TurboHTTP.Tests.Transport
                     }
 
                     Assert.IsInstanceOf<SocketException>(oce.InnerException, "the socket error is kept as the cause");
+                }
+                finally
+                {
+                    channel.Dispose();
+                }
+            });
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void ReceiveAsync_PollThreadCompletesAfterCancelBeganTheDispose_CompletesCanceledWithTheCallersToken(bool endOfStream)
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var pair = await LoopbackPair.CreateAsync();
+                var channel = new PollSelectSocketChannel(pair.Client);
+                using var cts = new CancellationTokenSource();
+                try
+                {
+                    // Runs on the poll thread once its receive read the peer's bytes (or end of
+                    // stream) and before it completes the receive: the registration begins the
+                    // dispose inline, and the receive is still completed with that result (#1616).
+                    channel.TestHookReceiveServiced = () => cts.Cancel();
+                    var buffer = new byte[16];
+                    var receive = channel.ReceiveAsync(buffer, 0, buffer.Length, cts.Token).AsTask();
+                    Assert.IsFalse(receive.IsCompleted, "nothing was sent: the receive is pending");
+
+                    if (endOfStream)
+                        pair.Server.Shutdown(SocketShutdown.Send);
+                    else
+                        pair.Server.Send(new byte[] { 1, 2, 3, 4 });
+
+                    await AssertEndsAsync(receive, "the receive never ended");
+                    var oce = await AssertCanceledAsync(receive);
+                    Assert.AreEqual(cts.Token, oce.CancellationToken, "cancelled with the caller's token");
+                    Assert.Throws<ObjectDisposedException>(
+                        () => channel.ReceiveAsync(new byte[1], 0, 1, CancellationToken.None),
+                        "the cancellation disposed the channel the result came from");
+                }
+                finally
+                {
+                    channel.Dispose();
+                }
+            });
+        }
+
+        [Test]
+        public void SendAsync_PollThreadCompletesAfterCancelBeganTheDispose_CompletesCanceledWithTheCallersToken()
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var pair = await LoopbackPair.CreateAsync();
+                var channel = new PollSelectSocketChannel(pair.Client);
+                using var cts = new CancellationTokenSource();
+                try
+                {
+                    // Runs on the poll thread once the queued send wrote its last byte and before it
+                    // completes the send: the registration begins the dispose inline (#1616).
+                    channel.TestHookSendServiced = () => cts.Cancel();
+
+                    // Not array-backed: the send is queued for the poll thread instead of sent inline.
+                    using var payload = new NonArrayMemory(16);
+                    var send = channel.SendAsync(payload.Memory, cts.Token).AsTask();
+
+                    await AssertEndsAsync(send, "the send never ended");
+                    var oce = await AssertCanceledAsync(send);
+                    Assert.AreEqual(cts.Token, oce.CancellationToken, "cancelled with the caller's token");
+                    Assert.Throws<ObjectDisposedException>(
+                        () => channel.ReceiveAsync(new byte[1], 0, 1, CancellationToken.None),
+                        "the cancellation disposed the channel the result came from");
                 }
                 finally
                 {
