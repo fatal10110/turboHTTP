@@ -28,6 +28,9 @@ namespace TurboHTTP.Core.Internal
         /// <summary>Once-flag: a SAEA channel leaked its buffers because a completion never fired (#168).</summary>
         internal const int OnceSaeaDisposeDrainTimeout = 1 << 4;
 
+        /// <summary>Once-flag: a response named a charset the runtime has no encoding for (#580, #581).</summary>
+        internal const int OnceUnsupportedCharset = 1 << 5;
+
         private static readonly Action<string> DefaultSink = WriteDefault;
 
         private static Action<string> _sink = DefaultSink;
