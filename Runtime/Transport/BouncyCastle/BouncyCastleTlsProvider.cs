@@ -65,7 +65,10 @@ namespace TurboHTTP.Transport.BouncyCastle
         /// </para>
         /// <para>
         /// Cancellation disposes <paramref name="innerStream"/>, which normally fails any pending
-        /// I/O, and surfaces as <see cref="OperationCanceledException"/>. On any failure, including
+        /// I/O, and surfaces as <see cref="OperationCanceledException"/>. The dispose runs after the
+        /// abandon race, never inside a token callback: a socket stream's Dispose
+        /// may wait for in-flight completions, and the thread that calls
+        /// <see cref="CancellationTokenSource.Cancel()"/> (often the main thread) must not run it (#905). On any failure, including
         /// the argument checks, the inner stream is disposed (ITlsProvider ownership rule, #933). The call does not wait for the handshake to notice the dispose: Mono
         /// and IL2CPP may never end a pending read after its stream was disposed (#344), so the
         /// handshake is raced against the token and the deadline and abandoned when either fires.
@@ -125,13 +128,15 @@ namespace TurboHTTP.Transport.BouncyCastle
 
             ct.ThrowIfCancellationRequested();
 
-            // Disposing the inner stream fails a pending read/write inside the handshake, both on
-            // cancellation and at the handshake deadline.
+            // On cancellation or at the deadline the abandon race below ends the wait, and the catch
+            // disposes the inner stream, which fails a pending read/write inside the handshake. No
+            // token callback disposes it (#905): a callback runs on the thread that calls Cancel()
+            // (the caller's, often the main thread, or the deadline timer), and a socket stream's
+            // Dispose may block there waiting for in-flight completions (SAEA, poll/select). The race's
+            // signal completes asynchronously, so the catch never runs inside Cancel().
             using var deadline = new CancellationTokenSource();
             // Fires on either; the catch below tells them apart (caller cancel first).
             using var abandon = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
-            var cancelRegistration = ct.Register(DisposeStream, innerStream);
-            var deadlineRegistration = deadline.Token.Register(DisposeStream, innerStream);
 
             TlsResult result;
             try
@@ -144,9 +149,10 @@ namespace TurboHTTP.Transport.BouncyCastle
                     () => HandshakeAsync(innerStream, host, alpnProtocols),
                     CancellationToken.None);
 
-                // The dispose above may never end the pending read on Mono and IL2CPP (#344): do
-                // not wait for the handshake to notice it. An abandoned handshake is observed (a
-                // late fault never goes unobserved) and its result, if any, is discarded.
+                // The dispose in the catch may never end the pending read on Mono and IL2CPP (#344):
+                // do not wait for the handshake to notice it. An abandoned handshake is observed (a
+                // late fault never goes unobserved), its result, if any, is discarded, and the inner
+                // stream is disposed again (idempotent) once it ends.
                 result = await AbandonableTask.WaitAsync(handshake, abandon.Token, innerStream)
                     .ConfigureAwait(false);
             }
@@ -154,25 +160,20 @@ namespace TurboHTTP.Transport.BouncyCastle
             {
                 // One clause: under IL2CPP an exception thrown by an earlier clause of a filtered try is
                 // caught by a later one, which turned a caller cancel into a timeout (#320).
-                // The registration's dispose may not have run yet when the race was abandoned.
+                // The first dispose on the cancel and deadline paths: it fails the abandoned
+                // handshake's pending I/O (WrapAsync's catch and the abandoned handshake's observer
+                // repeat it; Dispose is idempotent).
                 DisposeStream(innerStream);
                 if (ct.IsCancellationRequested)
                     throw new OperationCanceledException("TLS handshake was canceled.", ct);
 
                 throw CreateHandshakeTimeout(ex);
             }
-            finally
-            {
-                // Dispose waits for a callback that is already running, so after this no callback
-                // can dispose the inner stream behind the checks below.
-                cancelRegistration.Dispose();
-                deadlineRegistration.Dispose();
-            }
 
             if (ct.IsCancellationRequested)
             {
-                // Canceled after the handshake finished: the registration may already have
-                // disposed the inner stream, so the result is unusable.
+                // Canceled after the handshake finished: the caller gave up, so the result is
+                // discarded (disposing it disposes the inner stream).
                 result.SecureStream.Dispose();
                 throw new OperationCanceledException("TLS handshake was canceled.", ct);
             }

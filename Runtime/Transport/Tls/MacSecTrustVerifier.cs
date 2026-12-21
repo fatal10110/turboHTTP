@@ -23,6 +23,8 @@ namespace TurboHTTP.Transport.Tls
     /// <para>Every Core Foundation object created here is released exactly once in
     /// <c>finally</c>. Compiled on every platform (imports resolve on first call), installed only on
     /// macOS. Needs validation on a Mac (needs-device-validation).</para>
+    /// <para>Needs macOS 10.14 (<c>SecTrustEvaluateWithError</c>); on an older OS every chain is
+    /// rejected with <see cref="AppleTrustVerifier.UnsupportedOsDetail"/> (#921).</para>
     /// <para>No unsafe code (#860): byte strings, DER buffers and the certificate array go to the
     /// frameworks as managed arrays, which the P/Invoke marshaller pins for the call.</para>
     /// </remarks>
@@ -40,6 +42,8 @@ namespace TurboHTTP.Transport.Tls
         private static readonly DateTime UnixEpoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         private static readonly byte[] CoreFoundationPath = Encoding.ASCII.GetBytes(CoreFoundationLibrary + "\0");
         private static readonly byte[] ArrayCallBacksSymbol = Encoding.ASCII.GetBytes("kCFTypeArrayCallBacks\0");
+
+        private static readonly EvaluateWithErrorFunction s_evaluateWithError = EvaluateWithError;
 
         // &kCFTypeArrayCallBacks, resolved once; a race resolves the same address twice.
         private static IntPtr s_arrayCallBacks;
@@ -140,7 +144,41 @@ namespace TurboHTTP.Transport.Tls
                     return AppleTrustVerifier.ResultBridgeError;
             }
 
-            byte trusted = SecTrustEvaluateWithError(trust, out IntPtr error);
+            int code = EvaluateTrust(trust, s_evaluateWithError, owned, ref osStatus);
+            if (code != AppleTrustVerifier.ResultTrusted)
+                return code;
+
+            path = ReadPath(trust, owned);
+            return path != null ? AppleTrustVerifier.ResultTrusted : AppleTrustVerifier.ResultBridgeError;
+        }
+
+        /// <summary>The shape of <c>SecTrustEvaluateWithError</c>; a seam for the missing-symbol tests (#921).</summary>
+        internal delegate byte EvaluateWithErrorFunction(IntPtr trust, out IntPtr error);
+
+        /// <summary>
+        /// Runs the trust evaluation through <paramref name="evaluate"/> and maps it to an
+        /// <see cref="AppleTrustVerifier"/> result code: <see cref="AppleTrustVerifier.ResultTrusted"/>
+        /// only when the evaluation returned exactly true, the mapped evaluation error otherwise. An OS
+        /// without the entry point (before macOS 10.14, #921) is
+        /// <see cref="AppleTrustVerifier.ResultUnsupportedOs"/>, a rejection: the deprecated
+        /// <c>SecTrustEvaluate</c> is not used as a fallback. A returned CFError joins
+        /// <paramref name="owned"/>.
+        /// </summary>
+        internal static int EvaluateTrust(
+            IntPtr trust, EvaluateWithErrorFunction evaluate, List<IntPtr> owned, ref int osStatus)
+        {
+            byte trusted;
+            IntPtr error;
+            try
+            {
+                trusted = evaluate(trust, out error);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                osStatus = 0;
+                return AppleTrustVerifier.ResultUnsupportedOs;
+            }
+
             if (error != IntPtr.Zero)
                 owned.Add(error);
             if (trusted != 1)
@@ -151,9 +189,12 @@ namespace TurboHTTP.Transport.Tls
             }
 
             osStatus = 0;
-            path = ReadPath(trust, owned);
-            return path != null ? AppleTrustVerifier.ResultTrusted : AppleTrustVerifier.ResultBridgeError;
+            return AppleTrustVerifier.ResultTrusted;
         }
+
+        // A managed wrapper, so the delegate never targets the extern itself.
+        private static byte EvaluateWithError(IntPtr trust, out IntPtr error)
+            => SecTrustEvaluateWithError(trust, out error);
 
         private static IntPtr ArrayCallBacks()
         {
