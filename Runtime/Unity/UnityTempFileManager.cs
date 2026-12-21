@@ -679,8 +679,10 @@ namespace TurboHTTP.Unity
 
         private static string s_rootPath;
 
-        // Application.temporaryCachePath is main-thread only, but files are reserved from the
-        // continuation of a network read, which runs on a worker; the path is read once up front.
+        // The platform paths are main-thread only (Application.temporaryCachePath; the Android
+        // Context is reached through the activity), but files are reserved from the continuation
+        // of a network read, which runs on a worker; the path is resolved once up front on the main
+        // thread, where AndroidJniThread runs the JNI work inline.
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
         private static void CacheRootPath()
         {
@@ -700,7 +702,56 @@ namespace TurboHTTP.Unity
 
         private static string ReadRootPath()
         {
-            return Path.Combine(Application.temporaryCachePath, RootFolderName, AudioFolderName);
+            return ResolveRootPath(UnityTempRootPlatform.Instance);
+        }
+
+        /// <summary>
+        /// Resolves the temp audio root, <c>&lt;base&gt;/TurboHTTP/audio</c> (#1007). On an Android
+        /// player the base is the app-internal cache directory, <c>Context.getCacheDir()</c>
+        /// (<c>/data/user/&lt;user&gt;/&lt;package&gt;/cache</c>): no other app can read or replace
+        /// files there at any API level. <c>Application.temporaryCachePath</c> is not used on Android
+        /// because Unity maps it to the external app cache
+        /// (<c>/storage/emulated/0/Android/data/&lt;package&gt;/cache</c>) when external storage is
+        /// available, and on API 29 and lower (before scoped storage is enforced) any app holding
+        /// the storage permissions can read and write that directory. If the internal directory
+        /// cannot be resolved (a JNI failure, no activity), the root falls back to
+        /// <c>Application.temporaryCachePath</c> with a warning, so audio downloads keep working.
+        /// Every other platform, and the Editor with the Android target, uses
+        /// <c>Application.temporaryCachePath</c>. Main thread only.
+        /// </summary>
+        internal static string ResolveRootPath(ITempRootPlatform platform)
+        {
+            if (platform == null)
+                throw new ArgumentNullException(nameof(platform));
+
+            string baseDirectory = null;
+            if (platform.IsAndroidPlayer)
+            {
+                string failure = null;
+                try
+                {
+                    baseDirectory = platform.GetAndroidInternalCacheDirectory();
+                    if (string.IsNullOrEmpty(baseDirectory))
+                        failure = "no directory returned";
+                }
+                catch (Exception ex)
+                {
+                    baseDirectory = null;
+                    failure = ex.GetType().Name;
+                }
+
+                if (failure != null)
+                {
+                    Debug.LogWarning(
+                        "[TurboHTTP] Could not resolve the Android app-internal cache directory (" + failure +
+                        "); audio temp files fall back to Application.temporaryCachePath.");
+                }
+            }
+
+            if (string.IsNullOrEmpty(baseDirectory))
+                baseDirectory = platform.GetTemporaryCachePath();
+
+            return Path.Combine(baseDirectory, RootFolderName, AudioFolderName);
         }
 
         private readonly struct DeleteWorkItem
@@ -714,6 +765,70 @@ namespace TurboHTTP.Unity
             public string Path { get; }
             public int Attempt { get; }
         }
+    }
+
+    /// <summary>
+    /// The platform directories <see cref="UnityTempFileManager.ResolveRootPath"/> chooses between
+    /// (#1007); injected so the choice is testable off-device. Members are read on the Unity main
+    /// thread.
+    /// </summary>
+    internal interface ITempRootPlatform
+    {
+        /// <summary>True in an Android player (never in the Editor).</summary>
+        bool IsAndroidPlayer { get; }
+
+        /// <summary>
+        /// The absolute path of <c>Context.getCacheDir()</c>, the app-internal cache directory, or
+        /// null when it is unavailable. May throw on a JNI failure.
+        /// </summary>
+        string GetAndroidInternalCacheDirectory();
+
+        /// <summary><c>Application.temporaryCachePath</c>.</summary>
+        string GetTemporaryCachePath();
+    }
+
+    /// <summary>
+    /// The real <see cref="ITempRootPlatform"/>: Unity's paths, and on Android players the
+    /// activity's <c>getCacheDir()</c> queried through <see cref="Mobile.Android.AndroidJniThread"/>
+    /// (inline on the main thread, which Unity keeps attached to the Java VM).
+    /// </summary>
+    internal sealed class UnityTempRootPlatform : ITempRootPlatform
+    {
+        internal static readonly UnityTempRootPlatform Instance = new UnityTempRootPlatform();
+
+        private UnityTempRootPlatform()
+        {
+        }
+
+#if UNITY_ANDROID && !UNITY_EDITOR
+        public bool IsAndroidPlayer => true;
+
+        public string GetAndroidInternalCacheDirectory()
+        {
+            string path = null;
+            Mobile.Android.AndroidJniThread.Shared.Invoke(() =>
+            {
+                using var unityPlayer = new AndroidJavaClass("com.unity3d.player.UnityPlayer");
+                using var activity = unityPlayer.GetStatic<AndroidJavaObject>("currentActivity");
+                if (activity == null)
+                    return false;
+
+                using var cacheDir = activity.Call<AndroidJavaObject>("getCacheDir");
+                if (cacheDir == null)
+                    return false;
+
+                path = cacheDir.Call<string>("getAbsolutePath");
+                return true;
+            });
+            return path;
+        }
+#else
+        public bool IsAndroidPlayer => false;
+
+        public string GetAndroidInternalCacheDirectory() => null;
+#endif
+
+        public string GetTemporaryCachePath() => Application.temporaryCachePath;
     }
 
     internal enum TempSessionOwnerState

@@ -874,9 +874,9 @@ namespace TurboHTTP.Tools.Fuzz
         /// the decoder's own InvalidOperationException (a bounds check rejected the payload); an inner index,
         /// overflow or argument fault is a finding (PcmDecoderBoundsTests asserts the same). A decoded result
         /// must hold at least one byte of input per sample (the allocation is sized from the bytes present,
-        /// never from a header count), whole frames, a positive channel count and sample rate. The sample
-        /// range is not checked: IEEE float WAV passes the stored values through (#1615). DecodeAsync never touches
-        /// AudioClip, so the target needs no Unity runtime.
+        /// never from a header count), whole frames, a positive channel count and sample rate, and every sample
+        /// finite and within [-1, 1] (IEEE float WAV maps NaN and infinities to 0 and clamps the rest, #1615).
+        /// DecodeAsync never touches AudioClip, so the target needs no Unity runtime.
         /// </summary>
         private static async Task PcmDecoderAsync(byte[] data, IAudioDecoder decoder)
         {
@@ -899,6 +899,12 @@ namespace TurboHTTP.Tools.Fuzz
                 throw new FuzzFindingException($"decoded {audio.Samples.Length} samples from {data.Length} bytes");
             if (audio.Samples.Length % audio.Channels != 0 || audio.SampleFrames != audio.Samples.Length / audio.Channels)
                 throw new FuzzFindingException($"{audio.Samples.Length} samples are not whole frames of {audio.Channels} channels");
+            for (int i = 0; i < audio.Samples.Length; i++)
+            {
+                float sample = audio.Samples[i];
+                if (float.IsNaN(sample) || float.IsInfinity(sample) || sample < -1f || sample > 1f)
+                    throw new FuzzFindingException($"sample {i} is {sample}, outside the finite range [-1, 1]");
+            }
         }
 
         /// <summary>The input after <paramref name="offset"/> as ISO-8859-1 lines split at LF (a CR before it is kept).</summary>

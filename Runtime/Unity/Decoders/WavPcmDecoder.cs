@@ -9,6 +9,11 @@ namespace TurboHTTP.Unity.Decoders
     /// <summary>
     /// Managed WAV PCM/float decoder.
     /// </summary>
+    /// <remarks>
+    /// Every decoded sample is finite and within [-1, 1]. For 32-bit IEEE float files, NaN and
+    /// infinite samples decode as 0 and finite samples beyond full scale are clamped to -1 or 1
+    /// (#1615).
+    /// </remarks>
     public sealed class WavPcmDecoder : IAudioDecoder
     {
         public string Id => "wav-pcm";
@@ -183,6 +188,15 @@ namespace TurboHTTP.Unity.Decoders
             }
         }
 
+        /// <summary>
+        /// Reads one 32-bit IEEE float sample (WAVE_FORMAT_IEEE_FLOAT) and normalizes it to
+        /// [-1, 1], the range the PCM paths and <see cref="AiffPcmDecoder"/> always produce (#1615).
+        /// The stored values are peer-controlled and go on to <c>AudioClip.SetData</c> and the
+        /// mixer: NaN and positive or negative infinity become 0 (silence, since a NaN would
+        /// propagate through the mixer's filters), and finite values beyond [-1, 1] are clamped to
+        /// -1 or 1 (float headroom above full scale is not kept, so the result clips as it would on
+        /// output).
+        /// </summary>
         private static float ReadFloatSample(ReadOnlySpan<byte> wav, int offset, int bitsPerSample)
         {
             if (bitsPerSample != 32)
@@ -191,17 +205,36 @@ namespace TurboHTTP.Unity.Decoders
                     "IEEE float WAV currently supports only 32-bit samples.");
             }
 
+            float value;
             if (BitConverter.IsLittleEndian)
             {
-                return MemoryMarshal.Read<float>(wav.Slice(offset, 4));
+                value = MemoryMarshal.Read<float>(wav.Slice(offset, 4));
+            }
+            else
+            {
+                Span<byte> reversed = stackalloc byte[4];
+                reversed[0] = wav[offset + 3];
+                reversed[1] = wav[offset + 2];
+                reversed[2] = wav[offset + 1];
+                reversed[3] = wav[offset + 0];
+                value = MemoryMarshal.Read<float>(reversed);
             }
 
-            Span<byte> reversed = stackalloc byte[4];
-            reversed[0] = wav[offset + 3];
-            reversed[1] = wav[offset + 2];
-            reversed[2] = wav[offset + 1];
-            reversed[3] = wav[offset + 0];
-            return MemoryMarshal.Read<float>(reversed);
+            return NormalizeFloatSample(value);
+        }
+
+        /// <summary>
+        /// Maps NaN and infinities to 0 and clamps finite values to [-1, 1] (#1615).
+        /// </summary>
+        internal static float NormalizeFloatSample(float value)
+        {
+            if (float.IsNaN(value) || float.IsInfinity(value))
+                return 0f;
+            if (value > 1f)
+                return 1f;
+            if (value < -1f)
+                return -1f;
+            return value;
         }
 
         private static bool MatchAscii(ReadOnlySpan<byte> bytes, int offset, string expected)
