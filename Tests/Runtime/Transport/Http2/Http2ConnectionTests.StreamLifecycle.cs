@@ -154,7 +154,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await AssertNoFrameWithinAsync(serverCodec, TimeSpan.FromMilliseconds(150));
 
                 await serverCodec.WriteFrameAsync(BuildDataFrame(headers.StreamId, "nope", endStream: true), cts.Token);
-                var response = await WithWatchdogResult(responseTask, cts.Token);
+                using var response = await WithWatchdogResult(responseTask, cts.Token);
                 Assert.AreEqual((HttpStatusCode)417, response.StatusCode);
                 Assert.AreEqual("nope", response.GetBodyAsString());
 
@@ -405,7 +405,7 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                     // The response was complete before the stream error and stands; the upload stops after
                     // the held write without a second RST_STREAM or more DATA.
-                    var response = await WithWatchdogResult(responseTask, cts.Token);
+                    using var response = await WithWatchdogResult(responseTask, cts.Token);
                     Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
                     Assert.AreEqual("ok", response.GetBodyAsString());
                     await AssertNoFrameWithinAsync(serverCodec, TimeSpan.FromMilliseconds(100));
