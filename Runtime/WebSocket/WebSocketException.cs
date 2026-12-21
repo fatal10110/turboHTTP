@@ -98,7 +98,7 @@ namespace TurboHTTP.WebSocket
         /// credential-bearing values already redacted) the <see cref="UHttpError.ResponseHeaders"/>, as
         /// the HTTP transport reports a failed tunnel (#622, #670). For
         /// <see cref="WebSocketError.ProxyTunnelFailed"/> the status makes the error type
-        /// <see cref="UHttpErrorType.HttpError"/>: only a 5xx is retryable.
+        /// <see cref="UHttpErrorType.HttpError"/>: only 500, 502, 503 and 504 are retryable.
         /// </summary>
         internal static WebSocketException ForProxyReply(
             WebSocketError error,
@@ -147,11 +147,14 @@ namespace TurboHTTP.WebSocket
         /// Determines if the error represents a potentially transient state that can be retried, by the
         /// same rule as <see cref="UHttpError.IsRetryable"/>: dropped connections, network and proxy
         /// failures, DNS failures and timeouts are retryable; certificate failures, invalid requests and
-        /// protocol violations are not. A rejected opening handshake is retryable only for 5xx, matching
-        /// <see cref="UHttpError.IsRetryable"/> for <see cref="UHttpErrorType.HttpError"/>, and so is a proxy
-        /// tunnel that failed on the proxy's non-2xx CONNECT reply (<see cref="UHttpError.StatusCode"/>
-        /// set). A 408 or 429 rejection is not retryable here but is not permanent either (see
-        /// <see cref="IsPermanentConnectFailure"/>), so the resilient client still reconnects after one.
+        /// protocol violations are not. A rejected opening handshake is retryable only for 500, 502, 503 and
+        /// 504, the default retryable status set of <see cref="UHttpError.IsRetryable"/> for
+        /// <see cref="UHttpErrorType.HttpError"/> (RFC 9110 section 15.6: 501 and 505 do not change on a
+        /// retry; RFC 6585 section 6: 511), and so is a proxy tunnel that failed on the proxy's non-2xx
+        /// CONNECT reply (<see cref="UHttpError.StatusCode"/> set). A 408, 429, 501, 505, 511 or other
+        /// 5xx rejection is not retryable here but is not permanent either (see
+        /// <see cref="IsPermanentConnectFailure"/>), so the resilient client still reconnects after one,
+        /// with its backoff and attempt limit.
         /// </summary>
         public bool IsRetryable()
         {
@@ -168,13 +171,14 @@ namespace TurboHTTP.WebSocket
 
                 case WebSocketError.ProxyTunnelFailed:
                     // The proxy's CONNECT status, when it sent one, decides as for the HTTP transport
-                    // (UHttpError.IsRetryable for HttpError): only a 5xx may pass (#622).
+                    // (UHttpError.IsRetryable for HttpError): only the default retryable set may pass
+                    // (#622, #512, #1610).
                     return !ProxyStatusCode.HasValue ||
-                        (ProxyStatusCode.Value >= 500 && ProxyStatusCode.Value < 600);
+                        UHttpError.IsDefaultRetryableStatus(ProxyStatusCode.Value);
 
                 case WebSocketError.HandshakeFailed:
                     return HandshakeStatusCode.HasValue &&
-                        HandshakeStatusCode.Value >= 500 && HandshakeStatusCode.Value < 600;
+                        UHttpError.IsDefaultRetryableStatus(HandshakeStatusCode.Value);
 
                 case WebSocketError.InvalidFrame:
                 case WebSocketError.FrameTooLarge:

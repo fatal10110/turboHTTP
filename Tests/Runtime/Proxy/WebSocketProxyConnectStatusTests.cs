@@ -16,7 +16,8 @@ namespace TurboHTTP.Tests.Proxy
     /// #622: a WebSocket proxy tunnel that fails on the proxy's non-2xx CONNECT reply (RFC 9110
     /// section 9.3.6) keeps the proxy status and a redacted copy of the reply headers in its
     /// <see cref="UHttpError"/>, as the HTTP transport does (#670), with the same classification:
-    /// a 4xx is not retryable, a 5xx is.
+    /// a 4xx is not retryable, and of the 5xx statuses only the default retryable set (500, 502, 503, 504;
+    /// RFC 9110 section 15.6, #512, #1610) is. 501, 505 and 511 are neither retryable nor permanent.
     /// </summary>
     [TestFixture]
     public sealed class WebSocketProxyConnectStatusTests
@@ -26,8 +27,13 @@ namespace TurboHTTP.Tests.Proxy
         [TestCase(302, false, false)]
         [TestCase(403, false, true)]
         [TestCase(429, false, false)]
+        [TestCase(500, true, false)]
+        [TestCase(501, false, false)]
         [TestCase(502, true, false)]
         [TestCase(503, true, false)]
+        [TestCase(504, true, false)]
+        [TestCase(505, false, false)]
+        [TestCase(511, false, false)]
         public void NonSuccessConnectReply_KeepsStatusAndHeaders_WithHttpClassification(
             int status, bool retryable, bool permanent)
         {
