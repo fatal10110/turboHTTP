@@ -155,6 +155,22 @@ class ApiBaselineTest(unittest.TestCase):
                          ["TurboHTTP.Core", "TurboHTTP.Editor", "TurboHTTP.UniTask"])
         self.assertEqual(api_baseline.shipping_assemblies(root, no_unitask=True), ["TurboHTTP.Core", "TurboHTTP.Editor"])
 
+    def test_opt_in_assemblies_read_from_their_variant(self):
+        root = tempfile.mkdtemp(dir=self.tmp.name)
+        for path, data in [("Runtime/Core/A.asmdef", {"name": "TurboHTTP.Core"}),
+                           ("Runtime/JSON.SystemTextJson/J.asmdef",
+                            {"name": "TurboHTTP.JSON.SystemTextJson", "defineConstraints": ["TURBOHTTP_USE_SYSTEM_TEXT_JSON"]}),
+                           ("Tests/Runtime/JSON/SystemTextJson/T.asmdef",
+                            {"name": "TurboHTTP.Tests.JSON.SystemTextJson",
+                             "defineConstraints": ["UNITY_INCLUDE_TESTS", "TURBOHTTP_USE_SYSTEM_TEXT_JSON"]})]:
+            os.makedirs(os.path.dirname(os.path.join(root, path)), exist_ok=True)
+            with open(os.path.join(root, path), "w") as fh:
+                json.dump(data, fh)
+        self.assertEqual(api_baseline.opt_in_assemblies(root),
+                         {"TurboHTTP.JSON.SystemTextJson": api_baseline.OPT_IN_BINS["TURBOHTTP_USE_SYSTEM_TEXT_JSON"]})
+        self.assertIn("editor-opt-in", api_baseline.OPT_IN_BINS["TURBOHTTP_USE_SYSTEM_TEXT_JSON"])
+        self.assertIn("TurboHTTP.JSON.SystemTextJson", api_baseline.opt_in_assemblies())
+
     def test_committed_baseline_covers_every_shipping_assembly(self):
         names = api_baseline.shipping_assemblies()
         files = {f[:-len(api_baseline.SUFFIX)] for f in os.listdir(api_baseline.BASELINE_DIR)

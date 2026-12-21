@@ -159,27 +159,6 @@ namespace TurboHTTP.Tests.Core
             Assert.IsTrue(bufferedBody.Length > 0);
         }
 
-#if TURBOHTTP_USE_SYSTEM_TEXT_JSON
-        [Test]
-        public void RequestBuilder_WithJsonBody_WithOptions_AcceptsJsonSerializerOptions()
-        {
-            var options = new System.Text.Json.JsonSerializerOptions
-            {
-                WriteIndented = false
-            };
-
-            using var client = new UHttpClient();
-            var request = client.Post("http://example.com/")
-                .WithJsonBody(new { Name = "Test" }, options);
-
-            Assert.AreEqual("application/json", request.Headers.Get("Content-Type"));
-            Assert.IsNotNull(request.Content);
-            Assert.IsFalse(request.Content.IsEmpty);
-            Assert.IsTrue(request.TryGetBufferedContent(out var bufferedBody));
-            Assert.IsTrue(bufferedBody.Length > 0);
-        }
-#endif
-
         [Test]
         public void RequestBuilder_WithTimeout_OverridesDefault()
         {

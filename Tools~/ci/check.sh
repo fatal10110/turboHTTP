@@ -47,6 +47,8 @@ shadow_ok=1
 python3 "Tools~/ci/shadow_build.py" --variant "$variant" ${shadow_args[@]+"${shadow_args[@]}"} || { shadow_ok=0; fail "shadow build"; }
 
 step "public API baseline (#620)"
+# --full built the compile-only variants: also check the assemblies only they compile (#1036).
+if [ "$full" = 1 ]; then api_args+=(--opt-in); fi
 if [ "$shadow_ok" = 1 ]; then
   python3 "Tools~/ci/api_baseline.py" ${api_args[@]+"${api_args[@]}"} \
     || fail "public API baseline (intended change: python3 Tools~/ci/api_baseline.py --update, commit, name it in the PR)"

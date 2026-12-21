@@ -15,6 +15,8 @@ Tests/, Samples~ and the documentation snippets are not shipped API.
   api_baseline.py --update        rewrite the baseline from the build: commit the files and name the API
                                   change in the PR (a removed member or a changed signature breaks callers)
   api_baseline.py --no-unitask    the shadow build ran with --no-unitask: skip the UniTask adapters
+  api_baseline.py --opt-in        also check the assemblies only a compile-only variant builds (OPT_IN_BINS), from
+                                  that variant's output (check.sh --full builds it and passes this; #1036)
 
 The Core public type gate (check_repo.py coreapi, the #77 type cap) stays in force beside this one.
 """
@@ -33,6 +35,11 @@ LISTER_SOURCE = os.path.join(ROOT, "Tools~", "ci", "api-lister", "ApiLister.cs")
 LISTER_OUT = os.path.join(ROOT, ".build", "api-lister")
 SHIPPING_DIRS = ("Runtime", "Editor")
 VENDORED = ("Runtime/Transport/BouncyCastle/Lib/",)
+# Shipping assemblies the editor variant does not compile, by the define constraint that a compile-only variant of
+# shadow_build.py (DEFINE_VARIANTS) adds: their API is read from that variant's output with --opt-in (#1036).
+OPT_IN_BINS = {
+    "TURBOHTTP_USE_SYSTEM_TEXT_JSON": os.path.join(ROOT, ".build", "shadow", "editor-opt-in", "bin", "Debug", "netstandard2.1"),
+}
 SUFFIX = ".api.txt"
 MAX_DIFF_LINES = 80
 HEADER = ("# Public API of {name} (types and their public/protected members), from the editor shadow build.\n"
@@ -58,7 +65,22 @@ PROJECT = """<Project Sdk="Microsoft.NET.Sdk">
 
 def shipping_assemblies(root=ROOT, no_unitask=False):
     """Assembly names of the shipping asmdefs (Runtime/, Editor/; vendored code and ~ folders excluded)."""
-    names = []
+    return sorted(shipping_asmdefs(root, no_unitask))
+
+
+def opt_in_assemblies(root=ROOT):
+    """{assembly name: output directory} of the shipping assemblies only a compile-only variant builds."""
+    found = {}
+    for name, data in shipping_asmdefs(root).items():
+        define = next((d for d in data.get("defineConstraints") or [] if d in OPT_IN_BINS), None)
+        if define:
+            found[name] = OPT_IN_BINS[define]
+    return found
+
+
+def shipping_asmdefs(root=ROOT, no_unitask=False):
+    """{assembly name: asmdef data} behind shipping_assemblies."""
+    found = {}
     for base in SHIPPING_DIRS:
         for dirpath, dirnames, filenames in os.walk(os.path.join(root, base)):
             dirnames[:] = [d for d in dirnames if not d.endswith("~") and not d.startswith(".")]
@@ -72,8 +94,8 @@ def shipping_assemblies(root=ROOT, no_unitask=False):
                     data = json.load(fh)
                 if no_unitask and "TURBOHTTP_UNITASK" in data.get("defineConstraints", []):
                     continue
-                names.append(data["name"])
-    return sorted(names)
+                found[data["name"]] = data
+    return found
 
 
 def build_lister(out=LISTER_OUT, source=LISTER_SOURCE):
@@ -167,10 +189,22 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     ap.add_argument("--update", action="store_true", help="rewrite the baseline files from the build")
     ap.add_argument("--no-unitask", action="store_true", help="skip the UniTask adapters (not built)")
+    ap.add_argument("--opt-in", action="store_true",
+                    help="also check the assemblies only a compile-only shadow-build variant builds (check.sh --full)")
     args = ap.parse_args(argv)
-    names = shipping_assemblies(no_unitask=args.no_unitask)
-    skipped = sorted(set(shipping_assemblies()) - set(names))
-    problems = run(names, BIN, BASELINE_DIR, args.update, skipped)
+    everything = shipping_assemblies()
+    opt_in = opt_in_assemblies()
+    selected = shipping_assemblies(no_unitask=args.no_unitask)
+    groups = [([n for n in selected if n not in opt_in], BIN)]
+    if args.opt_in:
+        groups += [([n for n in selected if opt_in.get(n) == d], d) for d in sorted(set(opt_in.values()))]
+    names = [n for group, _ in groups for n in group]
+    skipped = sorted(set(everything) - set(names))
+    problems = []
+    for group, bin_dir in groups:
+        # Each group checks the baseline files of the other shipping assemblies as skipped, not stale.
+        problems += run(group, bin_dir, BASELINE_DIR, args.update, sorted(set(everything) - set(group)))
+    problems = list(dict.fromkeys(problems))
     for p in problems:
         print(p)
     verb = "updated" if args.update else "checked"

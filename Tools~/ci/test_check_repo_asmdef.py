@@ -22,6 +22,7 @@ SECURE_PROTOCOL = "Runtime/Transport/BouncyCastle/Lib/TurboHTTP.SecureProtocol.a
 COMPLETE = "Runtime/TurboHTTP.Complete.asmdef"
 TESTS_RUNTIME = "Tests/Runtime/TurboHTTP.Tests.Runtime.asmdef"
 UNITASK = "Runtime/UniTask/TurboHTTP.UniTask.asmdef"
+SYSTEM_TEXT_JSON = "Runtime/JSON.SystemTextJson/TurboHTTP.JSON.SystemTextJson.asmdef"
 JSON_ASMDEF = "Runtime/JSON/TurboHTTP.JSON.asmdef"
 TESTING = "Runtime/Testing/TurboHTTP.Testing.asmdef"
 ANDROIDLIB = "Plugins/Android/TurboHttpBackground.androidlib"
@@ -162,6 +163,19 @@ class AsmdefSettingsTests(Fixture):
     def test_unitask_constraint_needs_its_version_define(self):
         self.edit_asmdef(UNITASK, versionDefines=[])
         self.assertReported(self.asmdef_errors(), "TurboHTTP.UniTask ", "versionDefines", "com.cysharp.unitask")
+
+    def test_system_text_json_constraint_needs_its_version_define(self):
+        self.edit_asmdef(SYSTEM_TEXT_JSON, versionDefines=[])
+        self.assertReported(self.asmdef_errors(), "TurboHTTP.JSON.SystemTextJson ", "versionDefines",
+                            "org.nuget.system.text.json")
+
+    def test_system_text_json_adapter_stays_opt_in_and_off_other_modules(self):
+        # Without its define constraint the adapter would compile in every project, which has no System.Text.Json.
+        self.edit_asmdef(SYSTEM_TEXT_JSON, defineConstraints=[])
+        self.assertReported(self.asmdef_errors(), "TurboHTTP.JSON.SystemTextJson", "defineConstraints")
+        self.edit_asmdef(SYSTEM_TEXT_JSON, defineConstraints=["TURBOHTTP_USE_SYSTEM_TEXT_JSON"],
+                         references=["TurboHTTP.JSON", "TurboHTTP.Transport"])
+        self.assertReported(self.asmdef_errors(), "TurboHTTP.JSON.SystemTextJson", "TurboHTTP.Transport")
 
 
 class PluginGateTests(Fixture):

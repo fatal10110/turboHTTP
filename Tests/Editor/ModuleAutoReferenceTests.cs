@@ -62,6 +62,7 @@ namespace TurboHTTP.Tests.Editor
         [TestCase("Unity.WebSocket/TurboHTTP.Unity.WebSocket.asmdef")]
         [TestCase("UniTask/TurboHTTP.UniTask.asmdef")]
         [TestCase("UniTask.WebSocket/TurboHTTP.UniTask.WebSocket.asmdef")]
+        [TestCase("JSON.SystemTextJson/TurboHTTP.JSON.SystemTextJson.asmdef")]
         public void UserFacingModule_IsVisibleToAssemblyCSharp(string relativePath)
         {
             Assert.That(Read(relativePath).autoReferenced, Is.True, relativePath);
@@ -112,6 +113,20 @@ namespace TurboHTTP.Tests.Editor
             Assert.That(fields.versionDefines[0].name, Is.EqualTo("com.cysharp.unitask"), relativePath);
             Assert.That(fields.versionDefines[0].expression, Is.EqualTo("2.0.0"), relativePath);
             Assert.That(fields.versionDefines[0].define, Is.EqualTo("TURBOHTTP_UNITASK"), relativePath);
+        }
+
+        [Test]
+        public void SystemTextJsonAdapter_CompilesOnlyWithItsDefineOrPackage()
+        {
+            // Unity 2022.3 ships no System.Text.Json: the adapter compiles only with the scripting define
+            // or the UnityNuGet package org.nuget.system.text.json (#1036), and depends only on JSON.
+            var fields = Read("JSON.SystemTextJson/TurboHTTP.JSON.SystemTextJson.asmdef");
+            Assert.That(fields.references, Is.EquivalentTo(new[] { "TurboHTTP.JSON" }));
+            Assert.That(fields.defineConstraints, Is.EquivalentTo(new[] { "TURBOHTTP_USE_SYSTEM_TEXT_JSON" }));
+            Assert.That(fields.versionDefines, Has.Length.EqualTo(1));
+            Assert.That(fields.versionDefines[0].name, Is.EqualTo("org.nuget.system.text.json"));
+            Assert.That(fields.versionDefines[0].expression, Is.EqualTo("8.0.0"));
+            Assert.That(fields.versionDefines[0].define, Is.EqualTo("TURBOHTTP_USE_SYSTEM_TEXT_JSON"));
         }
 
         private AsmdefFields Read(string relativePath)

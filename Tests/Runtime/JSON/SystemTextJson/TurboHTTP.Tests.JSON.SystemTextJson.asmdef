@@ -1,0 +1,29 @@
+{
+  "name": "TurboHTTP.Tests.JSON.SystemTextJson",
+  "rootNamespace": "TurboHTTP.Tests.JSON.SystemTextJson",
+  "references": [
+    "TurboHTTP.Core",
+    "TurboHTTP.JSON",
+    "TurboHTTP.JSON.SystemTextJson",
+    "UnityEngine.TestRunner",
+    "UnityEditor.TestRunner"
+  ],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": true,
+  "precompiledReferences": [
+    "nunit.framework.dll",
+    "System.Text.Json.dll"
+  ],
+  "autoReferenced": false,
+  "defineConstraints": ["UNITY_INCLUDE_TESTS", "TURBOHTTP_USE_SYSTEM_TEXT_JSON"],
+  "versionDefines": [
+    {
+      "name": "org.nuget.system.text.json",
+      "expression": "8.0.0",
+      "define": "TURBOHTTP_USE_SYSTEM_TEXT_JSON"
+    }
+  ],
+  "noEngineReferences": false
+}
