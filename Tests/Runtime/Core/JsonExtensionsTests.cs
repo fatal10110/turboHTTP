@@ -132,7 +132,8 @@ namespace TurboHTTP.Tests.Core
             Assert.IsNull(response.GetBodyAsString(Encoding.UTF8));
         }
 
-        // --- GetContentEncoding ---
+        // --- GetContentEncoding (obsolete since #581; its UTF-8 fallback is kept) ---
+#pragma warning disable CS0618
 
         [Test]
         public void GetContentEncoding_WithCharset_ReturnsEncoding()
@@ -179,6 +180,7 @@ namespace TurboHTTP.Tests.Core
 
             Assert.AreEqual(Encoding.UTF8, encoding);
         }
+#pragma warning restore CS0618
 
         // --- JSON round-trip via WithJsonBody + AsJson ---
 
