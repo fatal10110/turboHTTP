@@ -38,11 +38,10 @@ namespace TurboHTTP.Core
         /// <see cref="UHttpRequest.Metadata"/>. Setting credentials without an
         /// <see cref="Address"/> fails <see cref="Validate"/>, and so does a user name that Basic
         /// authentication cannot send (RFC 7617 section 2: it contains <c>':'</c>, or either part
-        /// contains a control character). The check and the <c>Proxy-Authorization</c> header both use
-        /// the <see cref="NetworkCredential.UserName"/> and <see cref="NetworkCredential.Password"/> values
-        /// the credential returns, never the strings passed to its constructor; check those yourself if
-        /// the runtime's <see cref="NetworkCredential"/> might change them. Credentials read from an
-        /// environment variable are checked as decoded strings before they become a credential.
+        /// contains a control character). Unity's <see cref="NetworkCredential.Password"/> returns a
+        /// password only up to its first NUL; <see cref="Validate"/> detects that and fails too, so a
+        /// shortened password is never sent. Credentials read from an environment variable are checked
+        /// as decoded strings before they become a credential.
         /// </summary>
         public NetworkCredential Credentials { get; set; }
 
@@ -103,14 +102,23 @@ namespace TurboHTTP.Core
             return new ProxySettings
             {
                 Address = Address,
-                Credentials = Credentials != null
-                    ? new NetworkCredential(Credentials.UserName, Credentials.Password, Credentials.Domain)
-                    : null,
+                Credentials = CloneCredentials(Credentials),
                 BypassList = BypassList != null ? BypassList.ToArray() : Array.Empty<string>(),
                 UseEnvironmentVariables = UseEnvironmentVariables,
                 AllowHttpProxyFallbackForHttps = AllowHttpProxyFallbackForHttps,
                 AllowPlaintextProxyAuth = AllowPlaintextProxyAuth
             };
+        }
+
+        // #1513: copies SecurePassword, because Password can be cut at a NUL. A copy made from the cut value
+        // would pass Validate(), and the client validates its own copy.
+        private static NetworkCredential CloneCredentials(NetworkCredential credentials)
+        {
+            if (credentials == null)
+                return null;
+
+            using var password = credentials.SecurePassword;
+            return new NetworkCredential(credentials.UserName, password, credentials.Domain);
         }
 
         /// <summary>
@@ -119,8 +127,8 @@ namespace TurboHTTP.Core
         /// <exception cref="ArgumentException"><see cref="Credentials"/> are set without an
         /// <see cref="Address"/>; the address is not <c>http://</c> or carries user information; or the
         /// credentials cannot be sent as Basic (RFC 7617 section 2: a user name with <c>':'</c>, or a
-        /// control character in either part, as <see cref="Credentials"/> returns them). The message never
-        /// contains the address or the credentials.</exception>
+        /// control character in either part). The message never contains the address or the
+        /// credentials.</exception>
         public void Validate()
         {
             if (Address == null)
@@ -152,7 +160,7 @@ namespace TurboHTTP.Core
 
             // #1089: Basic sends base64(user-id ":" password), so a ':' in the user-id would split into
             // other credentials, and neither part may carry a control character (RFC 7617 section 2).
-            if (Credentials != null && !ProxyBasicCredentials.CanSend(Credentials.UserName, Credentials.Password))
+            if (Credentials != null && !ProxyBasicCredentials.CanSend(Credentials))
             {
                 throw new ArgumentException(
                     "The proxy credentials cannot be sent with Basic authentication (RFC 7617 section 2: " +
@@ -804,6 +812,22 @@ namespace TurboHTTP.Core
             if (userName != null && userName.IndexOf(':') >= 0)
                 return false;
             return !ContainsControlCharacter(userName) && !ContainsControlCharacter(password);
+        }
+
+        /// <summary>
+        /// <see cref="CanSend(string, string)"/> for a credential the caller built. Mono and IL2CPP return
+        /// <see cref="NetworkCredential.Password"/> only up to its first NUL, but the stored
+        /// <see cref="NetworkCredential.SecurePassword"/> keeps its full length, so a different length means
+        /// the password contains a NUL that the returned value hides (#1513).
+        /// </summary>
+        internal static bool CanSend(NetworkCredential credentials)
+        {
+            var password = credentials.Password;
+            if (!CanSend(credentials.UserName, password))
+                return false;
+
+            using var stored = credentials.SecurePassword;
+            return stored.Length == (password?.Length ?? 0);
         }
 
         private static bool ContainsControlCharacter(string value)
