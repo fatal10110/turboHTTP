@@ -64,7 +64,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Application.temporaryCachePath`. Float WAV samples decode into [-1, 1], with NaN and infinity as 0.
 - The background plugin gate follows the defines the build uses, including `BuildPlayerOptions.extraScriptingDefines`, and a
   build whose bridges and plugins disagree fails naming the define. Android logs once when the Java plugin is missing.
-  Android background networking supports Unity 2022.3 (AGP 7.1.2 and 7.4.2) and Unity 6000 (AGP 8.x and 9.x).
+  The Android background plugin declares the Gradle `namespace` and `lint {}` block that Unity 2022.3 (AGP 7.1.2 and 7.4.2) and
+  Unity 6000 (AGP 8.x and 9.x) need; player builds are pending device validation (#266, #865).
 - BouncyCastle certificate verification on Apple platforms needs macOS 10.14 or iOS 12 or later.
 
 ### Added
