@@ -103,8 +103,15 @@ namespace TurboHTTP.JSON
 #if TURBOHTTP_USE_SYSTEM_TEXT_JSON
         /// <summary>
         /// Serialize using System.Text.Json with custom options.
-        /// Only available when TURBOHTTP_USE_SYSTEM_TEXT_JSON is defined.
+        /// Only available when TURBOHTTP_USE_SYSTEM_TEXT_JSON is defined in the project's scripting
+        /// defines (the org.nuget.system.text.json package's versionDefines entry enables only the
+        /// TurboHTTP.JSON.SystemTextJson adapter, not this overload).
         /// </summary>
+        /// <remarks>
+        /// Compiled in CI by the shadow build's editor-opt-in variant. To use System.Text.Json for every
+        /// JSON call instead, register <c>TurboHTTP.JSON.SystemTextJson.SystemTextJsonSerializer</c>
+        /// with <see cref="JsonSerializer.SetDefault"/>.
+        /// </remarks>
         public static UHttpRequest WithJsonBody<T>(this UHttpRequest request, T value, System.Text.Json.JsonSerializerOptions options)
         {
             ValidateRequest(request);

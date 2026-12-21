@@ -1,0 +1,24 @@
+{
+  "name": "TurboHTTP.JSON.SystemTextJson",
+  "rootNamespace": "TurboHTTP.JSON.SystemTextJson",
+  "references": [
+    "TurboHTTP.JSON"
+  ],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [
+    "TURBOHTTP_USE_SYSTEM_TEXT_JSON"
+  ],
+  "versionDefines": [
+    {
+      "name": "org.nuget.system.text.json",
+      "expression": "8.0.0",
+      "define": "TURBOHTTP_USE_SYSTEM_TEXT_JSON"
+    }
+  ],
+  "noEngineReferences": true
+}

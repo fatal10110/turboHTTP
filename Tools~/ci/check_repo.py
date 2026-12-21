@@ -70,6 +70,8 @@ ALLOWED_REFS = {
     "TurboHTTP.WebSocket.Transport": {"TurboHTTP.Core", "TurboHTTP.WebSocket", "TurboHTTP.Transport"},
     "TurboHTTP.Unity.WebSocket": {"TurboHTTP.Core", "TurboHTTP.WebSocket", "TurboHTTP.Unity"},
     "TurboHTTP.UniTask": {"TurboHTTP.Core", "UniTask"},
+    # The opt-in System.Text.Json IJsonSerializer adapter (#1036); it sees System.Text.Json.dll as an auto-referenced plugin.
+    "TurboHTTP.JSON.SystemTextJson": {"TurboHTTP.Core", "TurboHTTP.JSON"},
     "TurboHTTP.UniTask.WebSocket": {"TurboHTTP.Core", "TurboHTTP.WebSocket", "UniTask"},  # split out of TurboHTTP.UniTask (#116)
     "TurboHTTP.Editor": {"TurboHTTP.Core", "TurboHTTP.Observability"},
     # The bundled Public Suffix List registers its matcher with the cookie jar at startup; Middleware never
@@ -79,6 +81,7 @@ ALLOWED_REFS = {
     "TurboHTTP.Tests.Runtime": None,
     "TurboHTTP.Tests.Editor": None,
     "TurboHTTP.Tests.UniTask": None,  # compiled only with com.cysharp.unitask installed
+    "TurboHTTP.Tests.JSON.SystemTextJson": None,  # compiled only with TURBOHTTP_USE_SYSTEM_TEXT_JSON (#1036)
     # The player smoke's HTTP/2 rows (Tools~/unity/player-smoke/H2Rows, never shipped), #1210.
     "TurboHTTP.PlayerSmoke.H2": {"TurboHTTP.Core", "TurboHTTP.Transport"},
 }
@@ -115,6 +118,7 @@ ASMDEF_EXPECTED = {
     "TurboHTTP.Cache": (True, [], [], []),
     "TurboHTTP.Files": (True, [], [], []),
     "TurboHTTP.JSON": (True, [], [], []),
+    "TurboHTTP.JSON.SystemTextJson": (True, ["TURBOHTTP_USE_SYSTEM_TEXT_JSON"], [], []),  # opt-in adapter (#1036)
     "TurboHTTP.Middleware": (True, [], [], []),
     "TurboHTTP.PublicSuffix": (False, ["!TURBOHTTP_NO_PUBLIC_SUFFIX_LIST"], [], []),  # on by default, opt-out define (#772)
     "TurboHTTP.Observability": (True, [], [], []),
@@ -126,13 +130,17 @@ ASMDEF_EXPECTED = {
     "TurboHTTP.Tests.Editor": (False, ["UNITY_INCLUDE_TESTS"], ["Editor"], []),
     "TurboHTTP.Tests.Runtime": (False, ["UNITY_INCLUDE_TESTS"], [], _WEBGL),
     "TurboHTTP.Tests.UniTask": (False, ["UNITY_INCLUDE_TESTS", "TURBOHTTP_UNITASK"], [], _WEBGL),
+    "TurboHTTP.Tests.JSON.SystemTextJson": (False, ["UNITY_INCLUDE_TESTS", "TURBOHTTP_USE_SYSTEM_TEXT_JSON"], [], []),
 }
 # A define constraint a package's versionDefines must supply, or the assembly never compiles.
-VERSION_DEFINES = {"TURBOHTTP_UNITASK": ("com.cysharp.unitask", "2.0.0")}
+# TURBOHTTP_USE_SYSTEM_TEXT_JSON: the UnityNuGet registry publishes the System.Text.Json NuGet package as the UPM
+# package org.nuget.system.text.json; a project that adds the DLL by hand sets the define itself (#1036).
+VERSION_DEFINES = {"TURBOHTTP_UNITASK": ("com.cysharp.unitask", "2.0.0"),
+                   "TURBOHTTP_USE_SYSTEM_TEXT_JSON": ("org.nuget.system.text.json", "8.0.0")}
 UNSAFE_ALLOWED = {"TurboHTTP.Transport"}
 # Assemblies that compile without UnityEngine/UnityEditor (the non-Unity harnesses under Tools~ load them on plain .NET).
 # Core, Observability, Unity and the Unity/UniTask adapters use the engine and are not listed (#866).
-ENGINE_FREE = {"TurboHTTP.Transport", "TurboHTTP.SecureProtocol", "TurboHTTP.JSON", "TurboHTTP.WebSocket", "TurboHTTP.WebSocket.Transport",
+ENGINE_FREE = {"TurboHTTP.Transport", "TurboHTTP.SecureProtocol", "TurboHTTP.JSON", "TurboHTTP.JSON.SystemTextJson", "TurboHTTP.WebSocket", "TurboHTTP.WebSocket.Transport",
                "TurboHTTP.Auth", "TurboHTTP.Cache", "TurboHTTP.Files", "TurboHTTP.Middleware", "TurboHTTP.RateLimit",
                "TurboHTTP.Retry", "TurboHTTP.Testing"}
 # Shipped code (Runtime/, Editor/) whose namespace is neither its owning assembly's name nor a child of it (#809).
