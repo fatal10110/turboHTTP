@@ -300,21 +300,37 @@ namespace TurboHTTP.Transport.Http2
         /// <summary>
         /// Writes the queued control frames in queue order while the caller holds
         /// <see cref="_writeLock"/>, flushing after the last. A failed connection drops them: a write
-        /// failure has already failed it (<see cref="WriteFrameLockedAsync"/>). Never throws.
+        /// failure has already failed it (<see cref="WriteFrameLockedAsync"/>). A stream WINDOW_UPDATE
+        /// whose stream is closed for receive is dropped (<see cref="DropClosedStreamWindowUpdatesAtQueueHead"/>,
+        /// #1572). Never throws.
         /// </summary>
         private async Task WriteQueuedControlFramesLockedAsync()
         {
+            // True once the frame at the queue head passed the closed-stream check in this hold. It is not
+            // checked again: the frame written before it (flush: false) is then always followed by a
+            // written frame, so the last frame written flushes. The check stays valid for the whole hold,
+            // because a RST_STREAM is written only by a lock holder.
+            bool headChecked = false;
             while (true)
             {
                 QueuedControlFrame frame;
                 bool last;
                 lock (_controlFrameQueue)
                 {
+                    if (!headChecked)
+                        DropClosedStreamWindowUpdatesAtQueueHead();
+
                     if (_controlFrameQueue.Count == 0)
+                    {
+                        Volatile.Write(ref _queuedControlFrameCount, 0);
                         return;
+                    }
 
                     frame = _controlFrameQueue.Dequeue();
+                    DropClosedStreamWindowUpdatesAtQueueHead();
                     last = _controlFrameQueue.Count == 0;
+                    // A frame queued after this point is a new, unchecked head.
+                    headChecked = !last;
                     Volatile.Write(ref _queuedControlFrameCount, _controlFrameQueue.Count);
                 }
 
@@ -346,6 +362,34 @@ namespace TurboHTTP.Transport.Http2
             {
                 _controlFrameQueue.Clear();
                 Volatile.Write(ref _queuedControlFrameCount, 0);
+            }
+        }
+
+        /// <summary>
+        /// Drops the stream WINDOW_UPDATE frames at the queue head whose stream is closed for receive
+        /// (#1572). The read loop checks the stream before it queues one, but an off-loop reset (request
+        /// cancellation, body-source abort, upload abandon) can remove the stream before the frame is
+        /// queued and write its RST_STREAM while it holds <see cref="_writeLock"/>; that holder drains the
+        /// queue on release, after the RST_STREAM. Every RST_STREAM the client sends is queued or written
+        /// only after its stream left <see cref="_activeStreams"/>, and only a lock holder writes frames,
+        /// so this check under the lock sees every reset already on the wire, as in
+        /// <see cref="SendControlFrameAsync"/> (#1565): a stream WINDOW_UPDATE never follows the client's
+        /// own RST_STREAM for that stream (RFC 9113 Section 5.1). The credit the read loop gave the closed
+        /// stream is not withdrawn: that stream receives no more DATA. The caller holds
+        /// <see cref="_writeLock"/> and the <see cref="_controlFrameQueue"/> lock.
+        /// </summary>
+        private void DropClosedStreamWindowUpdatesAtQueueHead()
+        {
+            while (_controlFrameQueue.Count != 0)
+            {
+                var head = _controlFrameQueue.Peek();
+                if (head.Type != Http2FrameType.WindowUpdate || head.StreamId == 0 ||
+                    !IsStreamClosedForReceive(head.StreamId))
+                {
+                    return;
+                }
+
+                _controlFrameQueue.Dequeue();
             }
         }
 
