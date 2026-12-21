@@ -66,16 +66,11 @@ namespace TurboHTTP.WebSocket
 
         /// <summary>
         /// The host proxy bypass, the cleartext policy and DNS see (#368): an IPv6 literal without
-        /// brackets (as Unity Mono's <see cref="Uri.Host"/> returns it; .NET keeps the brackets),
+        /// brackets (as Unity Mono's <see cref="Uri.Host"/> returns it; .NET keeps the brackets) and
+        /// without a zone id (#1621; only <see cref="WireHost.ConnectHost"/> adds it, for a direct dial),
         /// otherwise the wire host (A-label for an IDN, an ASCII name or IPv4 literal unchanged).
         /// </summary>
-        internal static string GetLookupHost(Uri uri, string wireHost)
-        {
-            if (uri.HostNameType == UriHostNameType.IPv6)
-                return StripBrackets(uri.Host);
-
-            return wireHost;
-        }
+        internal static string GetLookupHost(Uri uri, string wireHost) => WireHost.LookupHost(uri, wireHost);
 
         /// <summary>
         /// The proxy's lookup host: its wire host like the target's, or <see cref="Uri.Host"/> when it
