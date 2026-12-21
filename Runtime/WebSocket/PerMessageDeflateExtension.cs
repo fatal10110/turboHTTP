@@ -480,7 +480,14 @@ namespace TurboHTTP.WebSocket
             return false;
         }
 
-        private static CompressionLevel MapCompressionLevel(int level)
+        /// <summary>
+        /// The one bucket scheme of <see cref="PerMessageDeflateOptions.CompressionLevel"/> for both outbound
+        /// encoders (#1580): 0 = <see cref="CompressionLevel.NoCompression"/>, 1-3 =
+        /// <see cref="CompressionLevel.Fastest"/>, 4-9 = <see cref="CompressionLevel.Optimal"/>.
+        /// <see cref="DeflateStream"/> takes the bucket as is; the managed sync-flush encoder turns it into
+        /// stored blocks or a match-chain length (<see cref="SyncFlushDeflater.MaxChainLength"/>).
+        /// </summary>
+        internal static CompressionLevel MapCompressionLevel(int level)
         {
             if (level <= 0)
                 return CompressionLevel.NoCompression;

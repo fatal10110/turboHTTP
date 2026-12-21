@@ -54,6 +54,39 @@ namespace TurboHTTP.Tests.WebSocket
             CollectionAssert.AreEqual(expected.ToArray(), Inflate(wire.ToArray()));
         }
 
+        // #1580: both outbound encoders group the levels into one scheme, 0 / 1-3 / 4-9.
+        [TestCase(0, CompressionLevel.NoCompression, 0)]
+        [TestCase(1, CompressionLevel.Fastest, 8)]
+        [TestCase(2, CompressionLevel.Fastest, 8)]
+        [TestCase(3, CompressionLevel.Fastest, 8)]
+        [TestCase(4, CompressionLevel.Optimal, 32)]
+        [TestCase(5, CompressionLevel.Optimal, 32)]
+        [TestCase(6, CompressionLevel.Optimal, 32)]
+        [TestCase(7, CompressionLevel.Optimal, 32)]
+        [TestCase(8, CompressionLevel.Optimal, 32)]
+        [TestCase(9, CompressionLevel.Optimal, 32)]
+        public void CompressionLevel_BothEncodersShareOneBucketScheme(
+            int level, CompressionLevel deflateStreamLevel, int managedChainLength)
+        {
+            Assert.AreEqual(deflateStreamLevel, PerMessageDeflateExtension.MapCompressionLevel(level), "DeflateStream bucket");
+            Assert.AreEqual(managedChainLength, SyncFlushDeflater.MaxChainLength(level), "Managed encoder bucket");
+        }
+
+        [TestCase(1, 3)]
+        [TestCase(4, 9)]
+        [TestCase(6, 7)]
+        public void Compress_LevelsInOneBucket_GiveTheSameOutput(int low, int high)
+        {
+            // Words from a seven-word vocabulary repeat the same three-byte prefixes thousands of times, so
+            // the match-chain length the level picks decides which matches the encoder finds.
+            byte[] message = RepeatAcrossWindow();
+
+            using var lowOutput = SyncFlushDeflater.Compress(message, low);
+            using var highOutput = SyncFlushDeflater.Compress(message, high);
+
+            CollectionAssert.AreEqual(lowOutput.Memory.ToArray(), highOutput.Memory.ToArray());
+        }
+
         [Test]
         public void Compress_EmptyMessage_IsTheSingleFlushByte()
         {

@@ -10,6 +10,7 @@ public class TurboHTTP.Files.DownloadOptions
   public .ctor()
   public System.IProgress<TurboHTTP.Files.DownloadProgress> Progress { get; set; }
   public bool EnableResume { get; set; }
+  public bool FlushToDisk { get; set; }
   public long MaxBytes { get; set; }
   public string ExpectedMd5 { get; set; }
   public string ExpectedSha256 { get; set; }
