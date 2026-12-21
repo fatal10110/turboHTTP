@@ -763,11 +763,19 @@ namespace TurboHTTP.Transport.Tcp
         // Cancellation wins (#415): once the caller's token is cancelled, any failure of the
         // operation is reported as that cancellation. The registration disposes the socket, and
         // the poll thread can meet it half torn down (shut down, not yet closed), so the error it
-        // reports is not always an abort.
+        // reports is not always an abort. It wins over a result too (#1616, as SAEA since #1526):
+        // the poll thread can complete the operation after the registration began the dispose
+        // (bytes or the peer's end of stream already read, the last byte already written), and the
+        // caller must not see that result from a channel its cancellation disposed.
         private static async ValueTask<int> WrapWithCancellationCleanup(
             ValueTask<int> task, CancellationTokenRegistration reg, CancellationToken ct)
         {
-            try { return await task.ConfigureAwait(false); }
+            try
+            {
+                int received = await task.ConfigureAwait(false);
+                ThrowIfResultLostToCancellation(ct);
+                return received;
+            }
             catch (Exception ex) when (IsLostToCancellation(ex, ct))
             {
                 throw new OperationCanceledException("Socket I/O was cancelled.", ex, ct);
@@ -778,12 +786,27 @@ namespace TurboHTTP.Transport.Tcp
         private static async ValueTask WrapSendWithCancellationCleanup(
             ValueTask task, CancellationTokenRegistration reg, CancellationToken ct)
         {
-            try { await task.ConfigureAwait(false); }
+            try
+            {
+                await task.ConfigureAwait(false);
+                ThrowIfResultLostToCancellation(ct);
+            }
             catch (Exception ex) when (IsLostToCancellation(ex, ct))
             {
                 throw new OperationCanceledException("Socket I/O was cancelled.", ex, ct);
             }
             finally { reg.Dispose(); }
+        }
+
+        /// <summary>
+        /// Cancellation wins over a result (#1616): thrown inside the wrapper's try, so its finally
+        /// still disposes the registration. The exception carries <paramref name="ct"/>, so the
+        /// wrapper's filter lets it pass unchanged.
+        /// </summary>
+        private static void ThrowIfResultLostToCancellation(CancellationToken ct)
+        {
+            if (ct.IsCancellationRequested)
+                throw new OperationCanceledException("Socket I/O was cancelled.", ct);
         }
 
         private static bool IsLostToCancellation(Exception ex, CancellationToken ct) =>
