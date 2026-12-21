@@ -32,14 +32,13 @@ namespace TurboHTTP.JSON.Lite
     /// numbers, literals; object keys are not counted) to <see cref="MaxNodes"/>, default
     /// <see cref="DefaultMaxNodes"/>, so a small document cannot allocate an unbounded number of
     /// containers (RFC 8259 section 9 lets parsers limit size and nesting).</para>
-    /// <para>One object holds at most 65,536 members (name/value pairs as written, duplicate names
-    /// included); one more throws a <see cref="JsonParseException"/> that names the limit and the
-    /// position, never the member name. Returned objects are ordinary
-    /// <see cref="Dictionary{TKey,TValue}"/> instances with ordinal name equality whose comparer
-    /// hashes names with SipHash-2-4 under a random per-process key, so a document cannot be built
-    /// in advance to make every name collide (hash flooding, #1037). Duplicate names keep the last
-    /// value (RFC 8259 section 4 lets names repeat; their behavior is implementation-defined), and
-    /// enumeration order stays insertion order.</para>
+    /// <para>Returned objects are ordinary <see cref="Dictionary{TKey,TValue}"/> instances with
+    /// ordinal name equality whose comparer hashes names with SipHash-2-4 under a random per-process
+    /// key, so a document cannot be built in advance to make every name collide (hash flooding,
+    /// #1037) and inserting members stays expected constant time each. Every member value counts
+    /// toward <see cref="MaxNodes"/>, which bounds the members of all objects together. Duplicate
+    /// names keep the last value (RFC 8259 section 4 lets names repeat; their behavior is
+    /// implementation-defined), and enumeration order stays insertion order.</para>
     /// </remarks>
     public sealed class JsonReader
     {
@@ -49,9 +48,6 @@ namespace TurboHTTP.JSON.Lite
         public const int DefaultMaxNodes = 1_000_000;
 
         private const int MaxDepth = 64;
-
-        // Members (name/value pairs, duplicates included) one object may hold (#1037).
-        private const int MaxObjectMembers = 65_536;
 
         // Upper bound on the characters of a number token quoted in an error message (#1041).
         private const int MaxQuotedNumberChars = 32;
@@ -114,7 +110,7 @@ namespace TurboHTTP.JSON.Lite
         /// Parsed value: null, bool, long/ulong/double, string,
         /// List&lt;object&gt;, or Dictionary&lt;string, object&gt;
         /// </returns>
-        /// <exception cref="JsonParseException">Invalid JSON syntax, nesting too deep, more than <see cref="MaxNodes"/> values, or an object with more than 65,536 members</exception>
+        /// <exception cref="JsonParseException">Invalid JSON syntax, nesting too deep, or more than <see cref="MaxNodes"/> values</exception>
         public object Parse()
         {
             // RFC 8259 section 8.1: a parser MAY ignore a leading byte-order mark.
@@ -206,15 +202,9 @@ namespace TurboHTTP.JSON.Lite
                 return dict;
             }
 
-            int members = 0;
             while (true)
             {
                 SkipWhitespace();
-
-                // Checked before the name is read, so the message never carries peer text (#1037).
-                if (++members > MaxObjectMembers)
-                    throw new JsonParseException($"Maximum object member count ({MaxObjectMembers}) exceeded at position {_position}");
-
                 string key = ReadString();
                 SkipWhitespace();
                 Expect(':');

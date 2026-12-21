@@ -9,83 +9,59 @@ using TurboHTTP.JSON.Lite;
 namespace TurboHTTP.Tests.JSON
 {
     /// <summary>
-    /// Hash-collision flooding in LiteJson objects (#1037): an object holds at most 65,536 members
-    /// (one more is a <see cref="JsonParseException"/> naming the limit, never the member name), and
-    /// objects hash their names with a per-process randomized ordinal comparer, while normal objects,
-    /// duplicate names (last value wins) and member order parse exactly as before.
+    /// Hash-collision flooding in LiteJson objects (#1037): objects hash their names with a shared
+    /// per-process randomized ordinal comparer, so names precomputed to collide do not collide in the
+    /// returned dictionaries, while normal objects, duplicate names (last value wins) and member order
+    /// parse exactly as before.
     /// </summary>
-    public class LiteJsonMemberLimitTests
+    public class LiteJsonHashFloodingTests
     {
-        // JsonReader's documented per-object member limit.
-        private const int MaxObjectMembers = 65_536;
-
         [Test]
-        public void Reader_ObjectAtMemberLimit_Parses()
-        {
-            var json = BuildObject(MaxObjectMembers, i => "k" + i.ToString("D6"));
-
-            var dict = (Dictionary<string, object>)new JsonReader(json).Parse();
-
-            Assert.AreEqual(MaxObjectMembers, dict.Count);
-            Assert.AreEqual(0L, dict["k000000"]);
-            Assert.AreEqual((long)(MaxObjectMembers - 1), dict["k" + (MaxObjectMembers - 1).ToString("D6")]);
-        }
-
-        [Test]
-        public void Reader_OneMemberOverLimit_ThrowsWithoutMemberName()
-        {
-            var json = BuildObject(MaxObjectMembers + 1, i => "secret-name-" + i.ToString("D6"));
-
-            var ex = Assert.Throws<JsonParseException>(() => new JsonReader(json).Parse());
-
-            StringAssert.Contains("object member count (65536)", ex.Message);
-            StringAssert.Contains("position", ex.Message);
-            StringAssert.DoesNotContain("secret-name", ex.Message);
-        }
-
-        [Test]
-        public void Reader_HundredThousandPrecomputedCollidingNames_Rejected()
+        public void Reader_HundredThousandPrecomputedCollidingNames_HashToDistinctBuckets()
         {
             // The classic hash-flooding family: "Aa" and "BB" have the same 31-multiplier polynomial
-            // hash, so every 17-block concatenation collides with every other (2^17 names). 10^5 of
-            // them are past the member limit and rejected before the dictionary grows further.
+            // hash, so every 17-block concatenation collides with every other (2^17 names).
             var names = BuildCollidingNames(100_000);
-            Assert.AreEqual(PolynomialHash31(names[0]), PolynomialHash31(names[names.Count - 1]));
+            var polynomial = new HashSet<int>();
+            foreach (var n in names)
+                polynomial.Add(PolynomialHash31(n));
+            Assert.AreEqual(1, polynomial.Count, "the precomputed names all collide under the 31-polynomial hash");
 
             var json = BuildObject(names.Count, i => names[i]);
+            var dict = (Dictionary<string, object>)new JsonReader(json).Parse();
 
-            var ex = Assert.Throws<JsonParseException>(() => new JsonReader(json).Parse());
-            StringAssert.Contains("object member count (65536)", ex.Message);
-            StringAssert.DoesNotContain("AaAa", ex.Message);
-            StringAssert.DoesNotContain("BBBB", ex.Message);
+            Assert.AreEqual(100_000, dict.Count);
+            Assert.AreEqual(0L, dict[names[0]]);
+            Assert.AreEqual(99_999L, dict[names[names.Count - 1]]);
+
+            // A keyed 32-bit hash is expected to give about one colliding pair over 10^5 names, so
+            // at least 99,900 distinct values means insertion stayed expected O(1) per member.
+            var keyed = new HashSet<int>();
+            foreach (var n in names)
+                keyed.Add(dict.Comparer.GetHashCode(n));
+            Assert.GreaterOrEqual(keyed.Count, 99_900);
         }
 
         [Test]
-        public void Reader_DuplicateNamesCountTowardLimit_LastValueWins()
+        public void Reader_DuplicateNames_LastValueWinsInInsertionOrder()
         {
             var last = (Dictionary<string, object>)new JsonReader("{\"a\":1,\"b\":2,\"a\":3}").Parse();
+
             Assert.AreEqual(2, last.Count);
             Assert.AreEqual(3L, last["a"]);
             CollectionAssert.AreEqual(new[] { "a", "b" }, new List<string>(last.Keys));
-
-            // Members are counted as written: repeating one name past the limit is rejected too.
-            var json = BuildObject(MaxObjectMembers + 1, _ => "dup");
-            var ex = Assert.Throws<JsonParseException>(() => new JsonReader(json).Parse());
-            StringAssert.Contains("object member count (65536)", ex.Message);
         }
 
         [Test]
-        public void Reader_LimitIsPerObject_NestedMembersDoNotAddUp()
+        public void Reader_LargeObject_ParsesWithoutMemberCap()
         {
-            var inner = BuildObject(MaxObjectMembers, i => "k" + i.ToString("D6"));
-            var json = "{\"inner\":" + inner + ",\"second\":" + inner + ",\"tail\":true}";
+            // Members are bounded by MaxNodes (each value counts), not by a per-object cap.
+            var json = BuildObject(70_000, i => "k" + i.ToString("D6"));
 
-            var dict = (Dictionary<string, object>)new JsonReader(json).Parse();
+            var dict = LiteJsonSerializer.Instance.Deserialize<Dictionary<string, object>>(json);
 
-            Assert.AreEqual(3, dict.Count);
-            Assert.AreEqual(MaxObjectMembers, ((Dictionary<string, object>)dict["inner"]).Count);
-            Assert.AreEqual(MaxObjectMembers, ((Dictionary<string, object>)dict["second"]).Count);
-            Assert.AreEqual(true, dict["tail"]);
+            Assert.AreEqual(70_000, dict.Count);
+            Assert.AreEqual(69_999L, dict["k069999"]);
         }
 
         [Test]
@@ -128,18 +104,6 @@ namespace TurboHTTP.Tests.JSON
             Assert.IsTrue(dict.TryGetValue("long name with spaces", out var list));
             Assert.AreEqual(2, ((List<object>)list).Count);
             Assert.IsFalse(dict.ContainsKey("NAME"));
-        }
-
-        [Test]
-        public void Serializer_OverMemberLimit_ThrowsSerializationExceptionWrappingParseError()
-        {
-            var json = BuildObject(MaxObjectMembers + 1, i => "k" + i.ToString("D6"));
-
-            var ex = Assert.Throws<JsonSerializationException>(
-                () => LiteJsonSerializer.Instance.Deserialize<Dictionary<string, object>>(json));
-
-            Assert.That(ex.InnerException, Is.InstanceOf<JsonParseException>());
-            StringAssert.Contains("object member count (65536)", ex.Message);
         }
 
         private static string BuildObject(int members, Func<int, string> name)
