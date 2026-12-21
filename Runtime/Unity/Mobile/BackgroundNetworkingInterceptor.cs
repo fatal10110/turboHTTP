@@ -43,6 +43,16 @@ namespace TurboHTTP.Unity.Mobile
         private int _expired;
         private int _dropped;
         private int _disposed;
+        private readonly TimeSpan _budgetPollIntervalOverride;
+
+        // The grace-period watch (#988): the in-flight requests it may cancel early and whether its one
+        // budget poll loop runs. Both owned by _graceGate.
+        private readonly object _graceGate = new object();
+        private readonly List<GraceWatchEntry> _graceEntries = new List<GraceWatchEntry>();
+        private bool _graceLoopRunning;
+
+        private static readonly TimeSpan MinBudgetPollInterval = TimeSpan.FromMilliseconds(100);
+        private static readonly TimeSpan MaxBudgetPollInterval = TimeSpan.FromSeconds(1);
 
         /// <summary>
         /// Raised after an expired request was copied into the replay queue, just before the request
@@ -79,13 +89,25 @@ namespace TurboHTTP.Unity.Mobile
             _queue = new BoundedRequestQueue(_policy.MaxQueuedRequests);
         }
 
+        // Tests: a fixed budget poll interval instead of the one derived from the grace period.
+        internal BackgroundNetworkingInterceptor(
+            BackgroundNetworkingPolicy policy,
+            IBackgroundExecutionBridge bridge,
+            TimeSpan budgetPollInterval)
+            : this(policy, bridge)
+        {
+            _budgetPollIntervalOverride = budgetPollInterval;
+        }
+
         /// <summary>Number of requests currently in the replay queue.</summary>
         public int Queued => _queue.Count;
 
         /// <summary>Number of <see cref="CompleteReplay"/> calls: replays the app reported as finished.</summary>
         public int Replayed => Volatile.Read(ref _replayed);
 
-        /// <summary>Number of requests the background expiry ended while queueing was allowed.</summary>
+        /// <summary>Number of requests the background expiry (or the
+        /// <see cref="BackgroundNetworkingPolicy.GracePeriodBeforeQueue"/> window) ended while queueing
+        /// was allowed.</summary>
         public int Expired => Volatile.Read(ref _expired);
 
         /// <summary>Number of expired requests that were not queued (not replayable, queue full, or
@@ -203,6 +225,7 @@ namespace TurboHTTP.Unity.Mobile
         {
             IBackgroundExecutionScope scope = null;
             CancellationTokenSource linkedCts = null;
+            GraceWatchEntry graceWatch = null;
             var effectiveToken = cancellationToken;
 
             if (_bridge != null)
@@ -210,23 +233,46 @@ namespace TurboHTTP.Unity.Mobile
                 scope = await AcquireScopeSafelyAsync(context, cancellationToken).ConfigureAwait(false);
                 if (scope != null)
                 {
-                    linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
-                        cancellationToken,
-                        scope.ExpirationToken);
+                    // GracePeriodBeforeQueue (#988): only a policy that queues can cancel early, and only
+                    // a request it can queue; a non-replayable one would be dropped, so it keeps running
+                    // until the platform expiry. A zero or negative grace period leaves the expiry token
+                    // as the only trigger.
+                    if (_policy.QueueOnAppPause
+                        && _policy.GracePeriodBeforeQueue > TimeSpan.Zero
+                        && IsReplayable(request))
+                    {
+                        graceWatch = new GraceWatchEntry(scope);
+                        linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
+                            cancellationToken,
+                            scope.ExpirationToken,
+                            graceWatch.Token);
+                    }
+                    else
+                    {
+                        linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
+                            cancellationToken,
+                            scope.ExpirationToken);
+                    }
+
                     effectiveToken = linkedCts.Token;
                 }
             }
 
             try
             {
+                if (graceWatch != null)
+                    Watch(graceWatch);
+
                 await next(request, handler, context, effectiveToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException ex)
             {
-                if (!_policy.QueueOnAppPause
-                    || !ShouldQueueOnCancellation(scope, cancellationToken, _policy.GracePeriodBeforeQueue))
+                // The platform ended background execution, or its budget fell inside the grace period:
+                // the request is treated as expired whatever a later budget read says (#989).
+                var expired = IsExpiryCancellation(scope, cancellationToken, graceWatch);
+                if (!_policy.QueueOnAppPause || !expired)
                 {
-                    if (IsExpiryCancellation(scope, cancellationToken))
+                    if (expired)
                         throw CreateExpiredNotQueuedException(ex);
 
                     throw;
@@ -234,6 +280,8 @@ namespace TurboHTTP.Unity.Mobile
 
                 Interlocked.Increment(ref _expired);
                 context.RecordEvent("mobile.bg.expired");
+                if (graceWatch != null && graceWatch.Triggered && !scope.ExpirationToken.IsCancellationRequested)
+                    context.RecordEvent("mobile.bg.grace");
 
                 if (!IsReplayable(request))
                 {
@@ -284,7 +332,14 @@ namespace TurboHTTP.Unity.Mobile
             }
             finally
             {
+                // The request never waits for a budget read: the iOS read waits for the main thread, and
+                // a main thread that waits for this request would deadlock. The poll loop may still be
+                // reading this scope's budget after the scope is released; it ignores the result for a
+                // request that left.
                 linkedCts?.Dispose();
+                if (graceWatch != null)
+                    Unwatch(graceWatch);
+
                 if (scope != null)
                 {
                     context.RecordEvent("mobile.bg.release");
@@ -347,12 +402,18 @@ namespace TurboHTTP.Unity.Mobile
             return request.Content.Replayability != RequestBodyReplayability.NonReplayable;
         }
 
-        // The platform ended background execution, not the caller: the cancellation is the scope's.
-        private static bool IsExpiryCancellation(IBackgroundExecutionScope scope, CancellationToken requestToken)
+        // The platform ended background execution (or its budget fell inside the grace period), not
+        // the caller: the cancellation is the scope's. No budget is read here: a cancelled expiry token
+        // is an expiry even when a later read reports budget again, as Android does after resume (#989).
+        private static bool IsExpiryCancellation(
+            IBackgroundExecutionScope scope,
+            CancellationToken requestToken,
+            GraceWatchEntry graceWatch)
         {
             return scope != null
                 && !requestToken.IsCancellationRequested
-                && scope.ExpirationToken.IsCancellationRequested;
+                && (scope.ExpirationToken.IsCancellationRequested
+                    || (graceWatch != null && graceWatch.Triggered));
         }
 
         // A request the caller did not cancel fails as a fault, not as an OperationCanceledException
@@ -367,31 +428,193 @@ namespace TurboHTTP.Unity.Mobile
                 cancellation));
         }
 
-        private static bool ShouldQueueOnCancellation(
-            IBackgroundExecutionScope scope,
-            CancellationToken requestToken,
-            TimeSpan gracePeriodBeforeQueue)
+        private TimeSpan GetBudgetPollInterval(TimeSpan gracePeriod)
         {
-            if (scope == null)
-                return false;
+            if (_budgetPollIntervalOverride > TimeSpan.Zero)
+                return _budgetPollIntervalOverride;
 
-            if (requestToken.IsCancellationRequested || !scope.ExpirationToken.IsCancellationRequested)
-                return false;
+            // Half the grace period, so a budget counting down is read at least once inside the
+            // window. Bounded: the iOS read hops to the main thread, so it is not polled tightly.
+            var interval = TimeSpan.FromTicks(gracePeriod.Ticks / 2);
+            if (interval < MinBudgetPollInterval)
+                return MinBudgetPollInterval;
 
-            if (gracePeriodBeforeQueue < TimeSpan.Zero)
-                gracePeriodBeforeQueue = TimeSpan.Zero;
+            return interval > MaxBudgetPollInterval ? MaxBudgetPollInterval : interval;
+        }
 
+        // Starts watching a request that the grace period may cancel early. One poll loop serves every
+        // watched request of this interceptor; it starts with the first one and ends once none is left.
+        private void Watch(GraceWatchEntry entry)
+        {
+            bool start;
+            lock (_graceGate)
+            {
+                _graceEntries.Add(entry);
+                start = !_graceLoopRunning;
+                _graceLoopRunning = true;
+            }
+
+            // The loop owns itself: it catches every failure and clears _graceLoopRunning when it ends.
+            if (start)
+                _ = Task.Run(RunGraceLoopAsync);
+        }
+
+        // Ends the watch of a request that finished, without waiting for a budget read in flight.
+        private void Unwatch(GraceWatchEntry entry)
+        {
+            lock (_graceGate)
+            {
+                _graceEntries.Remove(entry);
+            }
+
+            entry.Release();
+        }
+
+        // Reads the budget at once, then every poll interval, while a request is watched. One read
+        // stands for every watched request: the bundled bridges report one process-wide budget (iOS
+        // backgroundTimeRemaining, the Android pause budget). It reads the newest scope the platform
+        // has not expired, the one least likely to have ended. The read runs on the thread pool and at
+        // most one is in flight: the iOS read waits for the main thread.
+        private async Task RunGraceLoopAsync()
+        {
             try
             {
-                var remainingBudget = scope.RemainingBudget;
-                if (remainingBudget < TimeSpan.Zero)
-                    remainingBudget = TimeSpan.Zero;
+                while (true)
+                {
+                    IBackgroundExecutionScope probe = null;
+                    lock (_graceGate)
+                    {
+                        if (_graceEntries.Count == 0)
+                        {
+                            _graceLoopRunning = false;
+                            return;
+                        }
 
-                return remainingBudget <= gracePeriodBeforeQueue;
+                        for (var i = _graceEntries.Count - 1; i >= 0; i--)
+                        {
+                            if (!_graceEntries[i].ExpirationToken.IsCancellationRequested)
+                            {
+                                probe = _graceEntries[i].Scope;
+                                break;
+                            }
+                        }
+                    }
+
+                    // The policy is used as is, so it is read again on every round.
+                    var gracePeriod = _policy.GracePeriodBeforeQueue;
+                    if (probe != null && _policy.QueueOnAppPause && IsInsideGracePeriod(probe, gracePeriod))
+                        FireWatchedRequests();
+
+                    await Task.Delay(GetBudgetPollInterval(gracePeriod)).ConfigureAwait(false);
+                }
             }
-            catch
+            catch (Exception ex)
             {
-                return true;
+                // Fail open: without the loop only the platform expiry queues a request. The next
+                // watched request starts a new loop.
+                TurboDiagnostics.Log("[TurboHTTP] Background grace period: the budget poll failed", ex);
+                lock (_graceGate)
+                {
+                    _graceLoopRunning = false;
+                }
+            }
+        }
+
+        // The budget is inside the grace period: every watched request is cancelled and queued.
+        private void FireWatchedRequests()
+        {
+            GraceWatchEntry[] fired;
+            lock (_graceGate)
+            {
+                fired = _graceEntries.ToArray();
+                _graceEntries.Clear();
+            }
+
+            for (var i = 0; i < fired.Length; i++)
+                fired[i].Fire();
+        }
+
+        // Above zero and below the grace period. An unknown budget (TimeSpan.MaxValue, the iOS and
+        // Android foreground reading) or a failed read is never inside it (fail open, #87).
+        private static bool IsInsideGracePeriod(IBackgroundExecutionScope scope, TimeSpan gracePeriod)
+        {
+            TimeSpan remaining;
+            try
+            {
+                remaining = scope.RemainingBudget;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+
+            return remaining > TimeSpan.Zero
+                && remaining < gracePeriod
+                && remaining != TimeSpan.MaxValue;
+        }
+
+        /// <summary>
+        /// One request the grace period may cancel early (#988): its scope, and the source the poll
+        /// loop cancels, linked into the request's token.
+        /// </summary>
+        /// <remarks>
+        /// The trigger source has one owner at a time. The request releases it when it finishes
+        /// (<see cref="Release"/>); when the loop is cancelling it at that moment (<see cref="Fire"/>),
+        /// the loop disposes it once the cancellation returns. The request disposes its linked source
+        /// before it releases the entry.
+        /// </remarks>
+        private sealed class GraceWatchEntry
+        {
+            private const int Watching = 0;
+            private const int Firing = 1;
+            private const int Fired = 2;
+            private const int Released = 3;
+
+            private readonly CancellationTokenSource _trigger = new CancellationTokenSource();
+            private int _state;
+
+            internal GraceWatchEntry(IBackgroundExecutionScope scope)
+            {
+                Scope = scope;
+                ExpirationToken = scope.ExpirationToken;
+                Token = _trigger.Token;
+            }
+
+            internal IBackgroundExecutionScope Scope { get; }
+
+            internal CancellationToken ExpirationToken { get; }
+
+            // Captured: the token stays readable after the source is disposed.
+            internal CancellationToken Token { get; }
+
+            internal bool Triggered => Token.IsCancellationRequested;
+
+            // Poll loop only.
+            internal void Fire()
+            {
+                if (Interlocked.CompareExchange(ref _state, Firing, Watching) != Watching)
+                    return;
+
+                try
+                {
+                    _trigger.Cancel();
+                }
+                catch (AggregateException ex)
+                {
+                    // A registration threw; the token is cancelled regardless.
+                    TurboDiagnostics.Log("[TurboHTTP] Background grace period: a cancellation callback threw", ex);
+                }
+
+                // The request left while the cancellation ran: it handed the disposal to the loop.
+                if (Interlocked.CompareExchange(ref _state, Fired, Firing) != Firing)
+                    _trigger.Dispose();
+            }
+
+            // The request, once, after its linked source was disposed.
+            internal void Release()
+            {
+                if (Interlocked.Exchange(ref _state, Released) != Firing)
+                    _trigger.Dispose();
             }
         }
 

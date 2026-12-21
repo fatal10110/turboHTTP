@@ -162,7 +162,6 @@ namespace TurboHTTP.Unity.Mobile.Android
                 return new ValueTask<IBackgroundExecutionScope>((IBackgroundExecutionScope)null);
             }
 
-            var graceMilliseconds = _config.GuardGraceMilliseconds;
             var expirySignal = _expirySignal;
             var expirationToken = CancellationToken.None;
             if (expirySignal != null)
@@ -190,7 +189,7 @@ namespace TurboHTTP.Unity.Mobile.Android
                 expirationToken,
                 remainingBudgetProvider: expirySignal != null
                     ? () => expirySignal.RemainingBudget
-                    : (Func<TimeSpan>)(() => TimeSpan.FromMilliseconds(graceMilliseconds)),
+                    : (Func<TimeSpan>)(() => TimeSpan.MaxValue),
                 disposeAction: () =>
                 {
                     try
