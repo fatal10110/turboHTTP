@@ -62,6 +62,10 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await WithWatchdog(gate.ReadPending, cts.Token);
             }
 
+            // The dispatch must have abandoned the upload first: otherwise it may send the reset itself, before the
+            // read loop completed the body.
+            var stream = GetActiveStreams(conn)[headers.StreamId];
+            await WaitForConditionAsync(() => stream.IsLocalClosed, cts.Token);
             await serverCodec.WriteFrameAsync(BuildDataFrame(headers.StreamId, "nope", endStream: true), cts.Token);
 
             // The read loop queues this reset after it completed the body, so the body is whole from here on.
