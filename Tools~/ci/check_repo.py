@@ -792,6 +792,35 @@ NATIVE_FOLDERS = (".androidlib",)
 PLUGIN_GATE = "Editor/TurboHttpBackgroundPluginGate.cs"
 
 
+# AGP 8 (Unity 6) requires an Android library module to declare its namespace in build.gradle and no longer
+# takes it from the source manifest's package attribute; it also replaces lintOptions {} with lint {} (#865).
+GRADLE_NAMESPACE = re.compile(r"""^\s*namespace\s*(?:=\s*)?['"]([\w.]+)['"]""", re.M)
+MANIFEST_PACKAGE = re.compile(r'<manifest\b[^>]*?\spackage\s*=\s*"([^"]*)"', re.S)
+
+
+def check_androidlib(files, folder):
+    """An .androidlib's build.gradle declares a namespace (matching any manifest package) and a lint {} block."""
+    gradle, manifest = folder + "/build.gradle", folder + "/AndroidManifest.xml"
+    if gradle not in files:
+        return [f"native: {folder} has no build.gradle; Unity needs one to add the folder as a Gradle library module"]
+    # Drop // comments (a // inside a quoted string, e.g. a URL, is preceded by a non-space and survives).
+    text = re.sub(r"(?m)(^|\s)//.*$", r"\1", open(os.path.join(ROOT, gradle), encoding="utf-8").read())
+    errors = []
+    namespaces = GRADLE_NAMESPACE.findall(text)
+    if not namespaces:
+        errors.append(f"native: {gradle} declares no namespace; AGP 8 (Unity 6) fails to configure the module "
+                      "(guard it with if (project.android.hasProperty('namespace')) for older AGP lines)")
+    if re.search(r"\blintOptions\s*\{", text) and not re.search(r"\blint\s*\{", text):
+        errors.append(f"native: {gradle} uses lintOptions {{}} without a lint {{}} block; current AGP lines need "
+                      "lint {} (guard it with if (project.android.hasProperty('lint')))")
+    if manifest in files:
+        package = MANIFEST_PACKAGE.search(open(os.path.join(ROOT, manifest), encoding="utf-8").read())
+        if package and any(n != package.group(1) for n in namespaces):
+            errors.append(f"native: {gradle} namespace {sorted(set(namespaces))} differs from the package "
+                          f"\"{package.group(1)}\" of {manifest}; AGP fails the manifest merge")
+    return errors
+
+
 def plugin_gate(files):
     """(Define, [package-relative GatedPluginPaths]) parsed from PLUGIN_GATE, or None when it is missing."""
     if PLUGIN_GATE not in files:
@@ -868,6 +897,7 @@ def check_native(files):
             continue
         importers[f] = info
         if is_folder:
+            errors += check_androidlib(files, f)
             continue  # Java/Kotlin: reached through AndroidJavaObject, not DllImport
         src = open(os.path.join(ROOT, f), encoding="utf-8", errors="replace").read()
         for name in re.findall(r'extern\s+"C"\s+[^;{(]*?\b(\w+)\s*\(', src):
