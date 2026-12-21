@@ -29,7 +29,7 @@ namespace TurboHTTP.Tests.Editor
             Assume.That(
                 TurboHttpBackgroundPluginGate.IsDefined(PlayerSettings.GetScriptingDefineSymbols(NamedBuildTarget.Android)),
                 Is.False,
-                "the test project does not define it in the Android Player Settings");
+                "[env] the test project does not define it in the Android Player Settings");
 
             // A CI build passing the define only through BuildPlayerOptions.extraScriptingDefines.
             TurboHttpBackgroundPluginGate.CaptureBuild(BuildTargetGroup.Android, new[] { "CI_BUILD", Define });
@@ -105,7 +105,7 @@ namespace TurboHTTP.Tests.Editor
         {
             var group = BuildPipeline.GetBuildTargetGroup(EditorUserBuildSettings.activeBuildTarget);
             var compiled = TurboHttpBackgroundPluginGate.BridgesCompileWithDefine(group, building: false);
-            Assume.That(compiled, Is.False, "the test project does not define it, so neither plugin is included");
+            Assume.That(compiled, Is.False, "[env] the test project does not define it, so neither plugin is included");
 
             Assert.AreEqual(2, TurboHttpBackgroundPluginGate.Register());
             foreach (var importer in PluginImporter.GetAllImporters())
