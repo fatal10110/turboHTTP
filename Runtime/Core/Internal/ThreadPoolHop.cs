@@ -3,14 +3,15 @@ using System;
 using System.Runtime.CompilerServices;
 using System.Threading;
 
-namespace TurboHTTP.Cache
+namespace TurboHTTP.Core.Internal
 {
     /// <summary>
     /// Awaitable that always resumes the awaiting method on a thread-pool thread. Unlike
     /// <c>await Task.Yield()</c> it never captures the caller's <see cref="SynchronizationContext"/>
-    /// or <see cref="System.Threading.Tasks.TaskScheduler"/>, so background cache work cannot be
+    /// or <see cref="System.Threading.Tasks.TaskScheduler"/>, so the continuation cannot be
     /// posted to (and then wait on) a context that is not pumping, such as Unity's main thread
-    /// blocked in a synchronous wait or a backgrounded app (#245).
+    /// blocked in a synchronous wait or a backgrounded app (#245). It never runs on the awaiting
+    /// caller's stack either (#1648).
     /// </summary>
     internal readonly struct ThreadPoolHop : ICriticalNotifyCompletion
     {

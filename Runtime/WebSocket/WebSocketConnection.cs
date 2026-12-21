@@ -529,6 +529,7 @@ namespace TurboHTTP.WebSocket
                 // same outcome (#226).
                 disposeOnCancel.Dispose();
                 DisposeExtensions(configuredExtensions);
+                await new ThreadPoolHop(); // #1648, as in the catch below.
                 FinalizeClose(
                     new WebSocketCloseStatus(WebSocketCloseCode.AbnormalClosure),
                     new WebSocketException(WebSocketError.ConnectionClosed, "WebSocket connect was canceled."));
@@ -582,6 +583,11 @@ namespace TurboHTTP.WebSocket
                     ? new WebSocketCloseStatus(mapped.CloseCode.Value, mapped.CloseReason ?? string.Empty)
                     : new WebSocketCloseStatus(WebSocketCloseCode.AbnormalClosure);
 
+                // #1648: nothing above has to suspend (a refused cleartext target, a transport that fails at once),
+                // and FinalizeClose raises Error and StateChanged(Closed), hence the client's OnError and OnClosed.
+                // Raised on the caller's stack, a handler that connects again would nest one attempt in the other
+                // until the stack overflows.
+                await new ThreadPoolHop();
                 FinalizeClose(
                     closeStatus,
                     mapped);
