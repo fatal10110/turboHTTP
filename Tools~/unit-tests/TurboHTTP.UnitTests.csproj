@@ -64,6 +64,21 @@
     <Reference Include="UnityEngine.CoreModule" HintPath="$(UnityManaged)UnityEngine.CoreModule.dll" Private="true" />
   </ItemGroup>
   <!--
+    TurboHTTP.JSON.SystemTextJson (#1036) is define-gated, so the editor variant does not build it: its source is
+    compiled in here (System.Text.Json is part of net8.0) and Tests/Runtime/JSON/SystemTextJson runs without the
+    define. Pointed at the editor-opt-in shadow DLLs (-p:ShadowBin=...), the harness references the built adapter
+    and defines TURBOHTTP_USE_SYSTEM_TEXT_JSON, which also runs the tests of the define-gated TurboHTTP.JSON overload.
+  -->
+  <PropertyGroup Condition="Exists('$(ShadowBin)TurboHTTP.JSON.SystemTextJson.dll')">
+    <DefineConstants>$(DefineConstants);TURBOHTTP_USE_SYSTEM_TEXT_JSON</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="Exists('$(ShadowBin)TurboHTTP.JSON.SystemTextJson.dll')">
+    <Reference Include="TurboHTTP.JSON.SystemTextJson" HintPath="$(ShadowBin)TurboHTTP.JSON.SystemTextJson.dll" />
+  </ItemGroup>
+  <ItemGroup Condition="!Exists('$(ShadowBin)TurboHTTP.JSON.SystemTextJson.dll')">
+    <Compile Include="$(RepoRoot)Runtime/JSON.SystemTextJson/**/*.cs" Link="Adapters/%(Filename)%(Extension)" />
+  </ItemGroup>
+  <!--
     Explicit exclude list: files the text rule would select that cannot build or run on .NET. One entry each,
     with the reason (and the follow-up issue when the exclusion hides a defect).
   -->

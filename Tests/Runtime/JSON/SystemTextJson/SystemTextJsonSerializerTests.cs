@@ -9,8 +9,10 @@ using Stj = System.Text.Json;
 
 namespace TurboHTTP.Tests.JSON.SystemTextJson
 {
-    // Compiled only with TURBOHTTP_USE_SYSTEM_TEXT_JSON (the asmdef's define constraint): the shadow
-    // build's editor-opt-in variant builds it against the System.Text.Json NuGet package (#1036).
+    // In Unity this compiles only with TURBOHTTP_USE_SYSTEM_TEXT_JSON (the asmdef's define constraint): the
+    // shadow build's editor-opt-in variant builds it against the System.Text.Json NuGet package (#1036).
+    // The Unity-free unit harness (Tools~/unit-tests) compiles the adapter source in and runs these tests
+    // without the define, so the tests of the define-gated TurboHTTP.JSON overload sit behind #if.
     [TestFixture]
     public class SystemTextJsonSerializerTests
     {
@@ -196,6 +198,7 @@ namespace TurboHTTP.Tests.JSON.SystemTextJson
             }
         }
 
+#if TURBOHTTP_USE_SYSTEM_TEXT_JSON
         // Moved from Tests/Runtime/Core/UHttpClientTests.Builders.cs: the TurboHTTP.Tests.Runtime asmdef
         // overrides its references and lists no System.Text.Json.dll, so it cannot compile this in Unity.
         [Test]
@@ -210,6 +213,21 @@ namespace TurboHTTP.Tests.JSON.SystemTextJson
             Assert.IsTrue(request.TryGetBufferedContent(out var body));
             Assert.AreEqual("{\"Name\":\"Test\",\"Count\":0}", Encoding.UTF8.GetString(body.ToArray()));
         }
+
+        // The overload writes through a Utf8JsonWriter, whose own options decide indentation: they must
+        // come from the serializer options, as in SystemTextJsonSerializer.WriterOptions().
+        [Test]
+        public void RequestBuilder_WithJsonBody_WithOptions_HonoursWriteIndented()
+        {
+            var options = new Stj.JsonSerializerOptions { WriteIndented = true };
+
+            using var request = new UHttpRequest(HttpMethod.POST, new Uri("http://example.com/"))
+                .WithJsonBody(new Dto { Name = "Test", Count = 2 }, options);
+
+            Assert.IsTrue(request.TryGetBufferedContent(out var body));
+            StringAssert.Contains("\n", Encoding.UTF8.GetString(body.ToArray()));
+        }
+#endif
 
         private static ReadOnlySequence<byte> Segments(byte[] bytes, int segmentSize)
         {

@@ -118,8 +118,15 @@ namespace TurboHTTP.JSON
             var writer = new PooledArrayBufferWriter();
             try
             {
-                // System.Text.Json natively supports IBufferWriter<byte> (Utf8JsonWriter).
-                using var jsonWriter = new System.Text.Json.Utf8JsonWriter(writer);
+                // System.Text.Json natively supports IBufferWriter<byte> (Utf8JsonWriter). A Utf8JsonWriter
+                // takes indentation and escaping from its own options, not the serializer's, so they are
+                // copied over or WriteIndented and Encoder would be ignored (#1036).
+                using var jsonWriter = new System.Text.Json.Utf8JsonWriter(writer, new System.Text.Json.JsonWriterOptions
+                {
+                    Encoder = options?.Encoder,
+                    Indented = options?.WriteIndented ?? false,
+                    MaxDepth = options?.MaxDepth ?? 0,
+                });
                 System.Text.Json.JsonSerializer.Serialize(jsonWriter, value, options);
                 jsonWriter.Flush();
                 return AttachJsonBody(request, writer);
