@@ -109,7 +109,12 @@ DEFINE_VARIANTS = {
 }
 # NuGet packages an opt-in define needs to compile (#898). Unity 2022.3 ships no System.Text.Json; a project
 # that defines TURBOHTTP_USE_SYSTEM_TEXT_JSON adds the DLL itself. Keep the version patched.
+# Like Unity's auto-referenced plugin DLLs, a package reaches every asmdef that keeps overrideReferences false;
+# one with overrideReferences true gets it only when it lists "<package>.dll" in precompiledReferences.
 DEFINE_PACKAGES = {"TURBOHTTP_USE_SYSTEM_TEXT_JSON": [("System.Text.Json", "8.0.5")]}
+# Assemblies a variant must build (main() fails when one is skipped or dropped): the opt-in System.Text.Json
+# adapter (#1036) exists only behind TURBOHTTP_USE_SYSTEM_TEXT_JSON, so nothing else would notice it vanish.
+REQUIRED_ASSEMBLIES = {"editor-opt-in": ["TurboHTTP.JSON.SystemTextJson", "TurboHTTP.Tests.JSON.SystemTextJson"]}
 ALL_VARIANTS = list(VARIANTS) + list(DEFINE_VARIANTS)
 
 DIAG = re.compile(r"^(?P<file>[^(\n]+?)\((?P<line>\d+),\d+\): (?P<kind>warning|error) (?P<rule>[A-Z]+\d+): (?P<msg>.*?)(?: \[[^\]]+\])?$")
@@ -281,6 +286,16 @@ def included(asm, platform, defines):
     return platform_ok(asm, platform) and all(constraint_ok(c, defines) for c in asm.get("defineConstraints") or [])
 
 
+def nuget_references(asm, nuget):
+    """The DEFINE_PACKAGES entries an asmdef compiles against (see DEFINE_PACKAGES)."""
+    if asm.get("_external"):
+        return []
+    if not asm.get("overrideReferences"):
+        return list(nuget)
+    listed = set(asm.get("precompiledReferences") or [])
+    return [(n, v) for n, v in nuget if n + ".dll" in listed]
+
+
 def generate(variant, asmdefs, dlls, out=OUT, precompiled=None, tests=True, docs=True, packages=None):
     """Writes <out>/<variant>/All.csproj; returns (path, projects, skipped, dropped).
 
@@ -347,8 +362,7 @@ def generate(variant, asmdefs, dlls, out=OUT, precompiled=None, tests=True, docs
             # Tests, Unity's Test Framework source and the opt-in define variants: compiler errors only.
             lines.append("    <RunAnalyzers>false</RunAnalyzers>")
         lines += ["  </PropertyGroup>", "  <ItemGroup>"]
-        if not a.get("_external"):
-            lines += [f'    <PackageReference Include="{n}" Version="{v}" />' for n, v in nuget]
+        lines += [f'    <PackageReference Include="{n}" Version="{v}" />' for n, v in nuget_references(a, nuget)]
         lines += [f'    <Compile Include="{escape(s)}" />' for s in sources(a["_dir"])]
         lines += [f'    <ProjectReference Include="../{r}/{r}.csproj" />' for r in a.get("references") or [] if r in chosen]
         lines += [f'    <Reference Include="{escape(r)}" Private="false" />' for r in refs]
@@ -425,8 +439,12 @@ def baseline_key(d):
     return f"{d['rule']}|{path}|{text}"
 
 
-def run_variants(variants, asmdefs, dlls, out=OUT, precompiled=None, tests=True, docs=True, packages=None):
-    """Generates and builds each variant; returns (failed, ratchet warning keys, errors)."""
+def run_variants(variants, asmdefs, dlls, out=OUT, precompiled=None, tests=True, docs=True, packages=None,
+                 required=None):
+    """Generates and builds each variant; returns (failed, ratchet warning keys, errors).
+
+    required maps a variant to the assemblies it must build (main() passes REQUIRED_ASSEMBLIES; the Tests/
+    entries apply only when tests are built)."""
     found = collections.Counter()
     failed = False
     all_errors = []
@@ -441,6 +459,11 @@ def run_variants(variants, asmdefs, dlls, out=OUT, precompiled=None, tests=True,
             failed = True
             all_errors.append({"file": "", "line": "0", "rule": "DROPPED", "msg": name})
             print(f"  error DROPPED {name}: references not built in [{v}]: {', '.join(missing)}")
+        for name in (required or {}).get(v, []):
+            if name not in projects and (tests or ".Tests." not in name):
+                failed = True
+                all_errors.append({"file": "", "line": "0", "rule": "MISSING", "msg": name})
+                print(f"  error MISSING {name}: [{v}] must build it (REQUIRED_ASSEMBLIES)")
         code, diags, output = build(project)
         errors = [d for d in diags if d["kind"] == "error"]
         all_errors += errors
@@ -505,7 +528,7 @@ def main():
               "TurboHTTP.Tests.UniTask are not compiled")
     variants = ALL_VARIANTS if args.variant == "all" else [args.variant]
     failed, found, _ = run_variants(variants, asmdefs, dlls, precompiled=precompiled, tests=not args.no_tests,
-                                    packages=packages)
+                                    packages=packages, required=REQUIRED_ASSEMBLIES)
 
     if args.update_baseline:
         with open(BASELINE, "w") as f:

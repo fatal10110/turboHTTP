@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.IO.Compression;
 using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.WebSocket
@@ -66,7 +67,11 @@ namespace TurboHTTP.WebSocket
         /// Compresses one message. The caller owns the returned buffer and disposes it once.
         /// </summary>
         /// <param name="input">The whole message payload.</param>
-        /// <param name="compressionLevel">0 writes stored blocks only; 1-9 search longer match chains.</param>
+        /// <param name="compressionLevel">
+        /// 0-9, bucketed as for <see cref="System.IO.Compression.DeflateStream"/>
+        /// (<see cref="PerMessageDeflateExtension.MapCompressionLevel"/>): 0 writes stored blocks only, 1-3 and
+        /// 4-9 search match chains of <see cref="MaxChainLength"/>.
+        /// </param>
         public static ArrayPoolMemoryOwner<byte> Compress(ReadOnlySpan<byte> input, int compressionLevel)
         {
             int storedLength = StoredLength(input.Length);
@@ -74,8 +79,9 @@ namespace TurboHTTP.WebSocket
             try
             {
                 int written = -1;
-                if (compressionLevel > 0 && input.Length > 0)
-                    written = EncodeFixedHuffman(input, output, storedLength, MaxChainLength(compressionLevel));
+                int maxChainLength = MaxChainLength(compressionLevel);
+                if (maxChainLength > 0 && input.Length > 0)
+                    written = EncodeFixedHuffman(input, output, storedLength, maxChainLength);
                 if (written < 0)
                     written = EncodeStored(input, output);
 
@@ -109,13 +115,22 @@ namespace TurboHTTP.WebSocket
             return (int)length;
         }
 
-        private static int MaxChainLength(int compressionLevel)
+        /// <summary>
+        /// Match-chain length for <paramref name="compressionLevel"/>, from the bucket both encoders share
+        /// (<see cref="PerMessageDeflateExtension.MapCompressionLevel"/>, #1580): 0 (stored blocks only) for
+        /// <c>NoCompression</c>, 8 for <c>Fastest</c> (1-3) and 32 for <c>Optimal</c> (4-9).
+        /// </summary>
+        internal static int MaxChainLength(int compressionLevel)
         {
-            if (compressionLevel <= 3)
-                return 8;
-            if (compressionLevel <= 6)
-                return 32;
-            return 128;
+            switch (PerMessageDeflateExtension.MapCompressionLevel(compressionLevel))
+            {
+                case CompressionLevel.NoCompression:
+                    return 0;
+                case CompressionLevel.Fastest:
+                    return 8;
+                default:
+                    return 32;
+            }
         }
 
         private static int EncodeStored(ReadOnlySpan<byte> input, byte[] output)

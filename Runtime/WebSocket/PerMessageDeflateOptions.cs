@@ -85,18 +85,19 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <summary>
-        /// Outbound compression level, 0 to 9. Each message is compressed by one of two encoders, which group
-        /// the levels into different effort buckets:
+        /// Outbound compression level, 0 to 9. Both outbound encoders group the levels into the same three
+        /// buckets (#1580): 0 = no compression, 1-3 = fastest, 4-9 = optimal.
         /// <list type="bullet">
         /// <item><description><c>DeflateStream</c> (used when the message may end with a final block, or the
         /// runtime's flush is a sync flush): 0 = <c>NoCompression</c>, 1-3 = <c>Fastest</c>,
         /// 4-9 = <c>Optimal</c>.</description></item>
         /// <item><description>The managed sync-flush encoder (used with context takeover where
         /// <c>DeflateStream.Flush</c> cannot end a message without a final block, e.g. Unity Mono):
-        /// 0 = stored blocks only; otherwise fixed-Huffman matching with a match-chain length of 8 for 1-3,
-        /// 32 for 4-6 and 128 for 7-9.</description></item>
+        /// 0 = stored blocks only; 1-3 = fixed-Huffman matching with a match-chain length of 8,
+        /// 4-9 = a match-chain length of 32.</description></item>
         /// </list>
-        /// The same level can therefore mean different effort depending on the encoder a message takes.
+        /// Levels in one bucket give the same output; the level is the sender's choice and never changes the
+        /// wire format (RFC 7692 section 7.2.1).
         /// </summary>
         public int CompressionLevel { get; }
 

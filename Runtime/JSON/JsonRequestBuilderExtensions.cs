@@ -103,16 +103,30 @@ namespace TurboHTTP.JSON
 #if TURBOHTTP_USE_SYSTEM_TEXT_JSON
         /// <summary>
         /// Serialize using System.Text.Json with custom options.
-        /// Only available when TURBOHTTP_USE_SYSTEM_TEXT_JSON is defined.
+        /// Only available when TURBOHTTP_USE_SYSTEM_TEXT_JSON is defined in the project's scripting
+        /// defines (the org.nuget.system.text.json package's versionDefines entry enables only the
+        /// TurboHTTP.JSON.SystemTextJson adapter, not this overload).
         /// </summary>
+        /// <remarks>
+        /// Compiled in CI by the shadow build's editor-opt-in variant. To use System.Text.Json for every
+        /// JSON call instead, register <c>TurboHTTP.JSON.SystemTextJson.SystemTextJsonSerializer</c>
+        /// with <see cref="JsonSerializer.SetDefault"/>.
+        /// </remarks>
         public static UHttpRequest WithJsonBody<T>(this UHttpRequest request, T value, System.Text.Json.JsonSerializerOptions options)
         {
             ValidateRequest(request);
             var writer = new PooledArrayBufferWriter();
             try
             {
-                // System.Text.Json natively supports IBufferWriter<byte> (Utf8JsonWriter).
-                using var jsonWriter = new System.Text.Json.Utf8JsonWriter(writer);
+                // System.Text.Json natively supports IBufferWriter<byte> (Utf8JsonWriter). A Utf8JsonWriter
+                // takes indentation and escaping from its own options, not the serializer's, so they are
+                // copied over or WriteIndented and Encoder would be ignored (#1036).
+                using var jsonWriter = new System.Text.Json.Utf8JsonWriter(writer, new System.Text.Json.JsonWriterOptions
+                {
+                    Encoder = options?.Encoder,
+                    Indented = options?.WriteIndented ?? false,
+                    MaxDepth = options?.MaxDepth ?? 0,
+                });
                 System.Text.Json.JsonSerializer.Serialize(jsonWriter, value, options);
                 jsonWriter.Flush();
                 return AttachJsonBody(request, writer);

@@ -11,7 +11,9 @@ Before #297 the shadow build never compiled Tests/, so none of these failures su
 
 The compile-only editor-opt-in variant (#898) must fail on a compile error inside
 #if TURBOHTTP_INTEGRATION_TESTS that the editor variant never sees, and compile System.Text.Json code
-behind TURBOHTTP_USE_SYSTEM_TEXT_JSON against the DEFINE_PACKAGES package. The *-defaults variants (#870)
+behind TURBOHTTP_USE_SYSTEM_TEXT_JSON against the DEFINE_PACKAGES package, which a test asmdef with
+overrideReferences true sees only when it lists System.Text.Json.dll (#1036), and fail when an assembly
+REQUIRED_ASSEMBLIES names is not built. The *-defaults variants (#870)
 build without the package's opt-in defines: an always-compiled assembly that references an assembly
 constrained by TURBOHTTP_BOUNCYCASTLE must fail as DROPPED there, and so must a compile error that only
 appears when TURBOHTTP_BACKGROUND_NETWORKING is not defined (both pass the editor variant, which sets them).
@@ -103,11 +105,11 @@ SYSTEM_TEXT_JSON = """#if TURBOHTTP_USE_SYSTEM_TEXT_JSON
 
 
 def write_case(src, name, body, references=("UnityEngine.TestRunner", "UnityEditor.TestRunner"),
-               constraints=("UNITY_INCLUDE_TESTS",)):
+               constraints=("UNITY_INCLUDE_TESTS",), precompiled=("nunit.framework.dll",)):
     d = os.path.join(src, "Tests", name)
     os.makedirs(d)
     asmdef = {"name": name, "references": list(references), "includePlatforms": [], "excludePlatforms": [],
-              "overrideReferences": True, "precompiledReferences": ["nunit.framework.dll"],
+              "overrideReferences": True, "precompiledReferences": list(precompiled),
               "autoReferenced": False, "defineConstraints": list(constraints)}
     with open(os.path.join(d, name + ".asmdef"), "w") as f:
         json.dump(asmdef, f)
@@ -170,9 +172,29 @@ class ShadowBuildTestsTest(unittest.TestCase):
         self.assertTrue(failed, "a compile error behind TURBOHTTP_INTEGRATION_TESTS must fail check.sh --full")
         self.assertTrue([e for e in errors if os.path.basename(e["file"]) == "GuardedError.cs" and e["rule"] == "CS0103"],
                         errors)
-        failed, _, errors = self.build("optin-good", [("SystemTextJson", SYSTEM_TEXT_JSON)], variants=("editor-opt-in",))
+        runner = ("UnityEngine.TestRunner", "UnityEditor.TestRunner")
+        stj = ("SystemTextJson", SYSTEM_TEXT_JSON, runner, ("UNITY_INCLUDE_TESTS",),
+               ("nunit.framework.dll", "System.Text.Json.dll"))
+        failed, _, errors = self.build("optin-good", [stj], variants=("editor-opt-in",))
         self.assertFalse(failed, errors)
         self.assertEqual([], errors)
+        # Unity gives an asmdef with overrideReferences true only the DLLs it lists (#1036).
+        failed, _, errors = self.build("optin-unlisted", [("SystemTextJson", SYSTEM_TEXT_JSON)], variants=("editor-opt-in",))
+        self.assertTrue(failed, "System.Text.Json must not reach an asmdef that does not list System.Text.Json.dll")
+        self.assertTrue([e for e in errors if os.path.basename(e["file"]) == "SystemTextJson.cs"], errors)
+
+    def test_required_assembly_that_is_not_built_fails(self):
+        self.assertIn("TurboHTTP.JSON.SystemTextJson", shadow_build.REQUIRED_ASSEMBLIES["editor-opt-in"])
+        src = os.path.join(WORK, "required", "src")
+        shutil.rmtree(src, ignore_errors=True)
+        write_case(src, "ValidTests", VALID)
+        asmdefs = shadow_build.load_asmdefs(src, ["Tests"])
+        asmdefs.update(self.framework)
+        failed, _, errors = shadow_build.run_variants(
+            ["editor"], asmdefs, self.dlls, out=os.path.join(WORK, "required", "out"), precompiled=self.precompiled,
+            docs=False, required={"editor": ["ValidTests", "Not.Built"]})
+        self.assertTrue(failed)
+        self.assertEqual([{"file": "", "line": "0", "rule": "MISSING", "msg": "Not.Built"}], errors)
 
     def test_defaults_variants_build_without_the_opt_in_defines(self):
         for v in ("editor-defaults", "android-defaults"):

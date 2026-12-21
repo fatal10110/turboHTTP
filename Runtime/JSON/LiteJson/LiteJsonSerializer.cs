@@ -20,8 +20,10 @@ namespace TurboHTTP.JSON.Lite
     /// for one throws <see cref="NotSupportedException"/> in both directions. Convert to/from
     /// Dictionary&lt;string, object&gt; manually, or use another serializer: TurboHTTP.Complete
     /// installs the <c>JsonUtility</c>-backed <c>JsonUtilitySerializer</c> at startup (which
-    /// delegates these built-in shapes to this class), or register a System.Text.Json/Newtonsoft
-    /// adapter with <see cref="JsonSerializer.SetDefault"/>.
+    /// delegates these built-in shapes to this class), or register a full serializer with
+    /// <see cref="JsonSerializer.SetDefault"/>: the opt-in <c>SystemTextJsonSerializer</c>
+    /// (assembly TurboHTTP.JSON.SystemTextJson, compiled with <c>TURBOHTTP_USE_SYSTEM_TEXT_JSON</c>)
+    /// or your own Newtonsoft adapter.
     /// </para>
     /// <para>
     /// <b>Input:</b> strict RFC 8259 (see <see cref="JsonReader"/>); one leading UTF-8 byte-order mark
