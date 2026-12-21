@@ -203,6 +203,27 @@ class PluginGateTests(Fixture):
         self.assertReported(errors, "Plugins/iOS/Missing.mm", "not a native plugin")
         self.assertReported(errors, ANDROIDLIB, "must be exactly [TURBOHTTP_BACKGROUND_NETWORKING]")
 
+    def test_androidlib_without_a_namespace_fails(self):
+        # AGP 8 (Unity 6) no longer takes the namespace from the manifest's package attribute (#865).
+        gradle = ANDROIDLIB + "/build.gradle"
+        self.edit_text(gradle, "namespace 'com.turbohttp.background'", "// namespace 'com.turbohttp.background'")
+        self.assertReported(self.native_errors(), gradle, "declares no namespace")
+
+    def test_androidlib_namespace_must_match_the_manifest_package(self):
+        gradle = ANDROIDLIB + "/build.gradle"
+        self.edit_text(gradle, "namespace 'com.turbohttp.background'", 'namespace = "com.turbohttp.other"')
+        self.assertReported(self.native_errors(), gradle, "differs from the package")
+
+    def test_androidlib_with_a_namespace_and_lint_block_passes(self):
+        gradle = ANDROIDLIB + "/build.gradle"
+        self.assertIn("namespace 'com.turbohttp.background'", read(os.path.join(self.tmp, gradle)))
+        self.assertEqual([], [e for e in self.native_errors() if ANDROIDLIB in e])
+
+    def test_androidlib_with_only_lint_options_fails(self):
+        gradle = ANDROIDLIB + "/build.gradle"
+        self.edit_text(gradle, "        lint {", "        lintOld {")
+        self.assertReported(self.native_errors(), gradle, "lintOptions {} without a lint {} block")
+
     def test_unparsable_gate_fails(self):
         self.edit_text(GATE, "GatedPluginPaths", "PluginPaths")
         self.assertReported(self.native_errors(), "cannot parse")

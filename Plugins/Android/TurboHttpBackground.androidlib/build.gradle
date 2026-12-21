@@ -8,6 +8,13 @@ apply plugin: 'com.android.library'
 def unityAndroid = (project.parent != null && project.parent.hasProperty('android')) ? project.parent.android : null
 
 android {
+    // AGP 8 and later (Unity 6000.x) require the namespace in the module build file; the namespace DSL exists
+    // from AGP 7.3. Unity 2022.3 up to 2022.3.37f1 ships AGP 7.1.2, which has no namespace property and takes
+    // the package attribute of AndroidManifest.xml, so that attribute stays with the same value (#865).
+    // check_repo.py ("native") keeps the two in sync.
+    if (project.android.hasProperty('namespace')) {
+        namespace 'com.turbohttp.background'
+    }
     compileSdkVersion unityAndroid != null ? unityAndroid.compileSdkVersion : 'android-33'
     if (unityAndroid != null && unityAndroid.buildToolsVersion != null) {
         buildToolsVersion unityAndroid.buildToolsVersion
@@ -26,8 +33,17 @@ android {
         }
     }
 
-    lintOptions {
-        abortOnError false
+    // lint {} replaces the deprecated lintOptions {} on current AGP lines (Unity 6000.0.79f1 and later ship
+    // AGP 9). An AGP line without the lint property still takes lintOptions; Groovy resolves the DSL name of
+    // a branch only when that branch runs.
+    if (project.android.hasProperty('lint')) {
+        lint {
+            abortOnError false
+        }
+    } else {
+        lintOptions {
+            abortOnError false
+        }
     }
 }
 
