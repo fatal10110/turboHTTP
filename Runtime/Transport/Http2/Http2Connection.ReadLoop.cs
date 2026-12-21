@@ -937,19 +937,6 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// The HTTP/2 header-section verdict of <see cref="ResponseFieldValidator"/> for a decoded
-        /// regular response field. Returns null when the field is valid, else a reason that never
-        /// echoes the value.
-        /// </summary>
-        internal static string GetMalformedResponseFieldReason(string name, string value)
-        {
-            return ResponseFieldValidator.Validate(name, value, ResponseFieldProtocol.Http2,
-                ResponseFieldSection.Header, out var reason) == ResponseFieldVerdict.Reject
-                ? reason
-                : null;
-        }
-
-        /// <summary>
         /// Reads the response content-length (RFC 9110 Section 8.6). Every field line and every
         /// comma-separated element must be 1*DIGIT (optional whitespace around commas) within the
         /// range of <see cref="long"/>, and all of them equal; otherwise returns false (malformed,
@@ -1156,7 +1143,7 @@ namespace TurboHTTP.Transport.Http2
                             // A decrease may leave a window negative; senders wait until it is positive
                             // again. Only an overflow past 2^31-1 is a connection FLOW_CONTROL_ERROR.
                             long newWindow = (long)stream.SendWindowSize + initialWindowDelta;
-                            if (newWindow > int.MaxValue)
+                            if (newWindow > Http2Constants.MaxWindowSize)
                                 throw new Http2ProtocolException(Http2ErrorCode.FlowControlError,
                                     "INITIAL_WINDOW_SIZE change causes stream window overflow");
                             stream.AdjustSendWindowSize(initialWindowDelta);
@@ -1375,7 +1362,7 @@ namespace TurboHTTP.Transport.Http2
             if (frame.StreamId == 0)
             {
                 long newWindow = (long)Interlocked.CompareExchange(ref _connectionSendWindow, 0, 0) + increment;
-                if (newWindow > int.MaxValue)
+                if (newWindow > Http2Constants.MaxWindowSize)
                     throw new Http2ProtocolException(Http2ErrorCode.FlowControlError,
                         "Connection send window overflow");
                 Interlocked.Add(ref _connectionSendWindow, increment);
@@ -1388,7 +1375,7 @@ namespace TurboHTTP.Transport.Http2
                     bool overflow;
                     try
                     {
-                        overflow = (long)stream.SendWindowSize + increment > int.MaxValue;
+                        overflow = (long)stream.SendWindowSize + increment > Http2Constants.MaxWindowSize;
                         if (overflow)
                         {
                             // RFC 9113 Section 6.9.1: a stream window above 2^31-1 is a stream error of type

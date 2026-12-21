@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using TurboHTTP.Core;
 using TurboHTTP.Core.Internal;
 using TurboHTTP.Transport.Http2;
+using TurboHTTP.Transport.Internal;
 
 // Declared in TurboHTTP.Tests (not a Helpers namespace) so every test namespace below it resolves these
 // extension methods without a using directive.
@@ -70,6 +71,25 @@ namespace TurboHTTP.Tests
         public static int DecodeInteger(byte[] data, ref int offset, int prefixBits)
         {
             return HpackIntegerCodec.Decode(data, ref offset, prefixBits, data.Length);
+        }
+
+        /// <summary>
+        /// The HTTP/2 header-section verdict of <see cref="ResponseFieldValidator"/> for a decoded regular
+        /// response field, as the read loop applies it: null when the field is valid, else a reason that never
+        /// echoes the value.
+        /// </summary>
+        public static string GetMalformedResponseFieldReason(string name, string value)
+        {
+            return ResponseFieldValidator.Validate(name, value, ResponseFieldProtocol.Http2,
+                ResponseFieldSection.Header, out var reason) == ResponseFieldVerdict.Reject
+                ? reason
+                : null;
+        }
+
+        /// <summary>Parses a whole SETTINGS payload array (the transport parses a pooled buffer by frame length).</summary>
+        public static List<(Http2SettingId Id, uint Value)> ParseSettingsPayload(byte[] payload)
+        {
+            return Http2Settings.ParsePayload(payload, payload.Length);
         }
 
         /// <summary>RFC 7541 Section 5.2 Huffman encoding through the encoder's own path.</summary>

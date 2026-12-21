@@ -134,36 +134,6 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// Write a single HTTP/2 frame to the stream.
-        /// Uses reusable header buffer (writes are serialized under lock).
-        /// </summary>
-        public async Task WriteFrameAsync(Http2Frame frame, CancellationToken ct, bool flush = true)
-        {
-            if (frame == null)
-                throw new ArgumentNullException(nameof(frame));
-
-            int payloadLength = frame.Length;
-            if (payloadLength < 0)
-                throw new ArgumentOutOfRangeException(nameof(frame.Length), frame.Length,
-                    "Frame length must be non-negative.");
-
-            var payload = frame.Payload ?? Array.Empty<byte>();
-            if (payloadLength > payload.Length)
-                throw new ArgumentException(
-                    "Frame length exceeds payload buffer length.",
-                    nameof(frame));
-
-            await WriteFrameAsync(
-                    frame.Type,
-                    frame.Flags,
-                    frame.StreamId,
-                    new ReadOnlyMemory<byte>(payload, 0, payloadLength),
-                    ct,
-                    flush)
-                .ConfigureAwait(false);
-        }
-
-        /// <summary>
         /// Write a single HTTP/2 frame payload without requiring an intermediate byte[] copy.
         /// </summary>
         public async Task WriteFrameAsync(

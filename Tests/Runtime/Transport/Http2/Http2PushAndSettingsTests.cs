@@ -277,7 +277,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         public void InitialWindowSize_One_IsAdvertised()
         {
             var options = new Http2Options { InitialWindowSize = 1 };
-            var settings = Http2Settings.ParsePayload(new Http2Settings(options).SerializeClientSettings());
+            var settings = Http2TestConveniences.ParseSettingsPayload(new Http2Settings(options).SerializeClientSettings());
             bool found = false;
             foreach (var (id, value) in settings)
             {
@@ -381,7 +381,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 "The enforced list size (ApplyDecodedHeaders) is the clamped value");
 
             bool found = false;
-            foreach (var (id, value) in Http2Settings.ParsePayload(local.SerializeClientSettings()))
+            foreach (var (id, value) in Http2TestConveniences.ParseSettingsPayload(local.SerializeClientSettings()))
             {
                 if (id != Http2SettingId.MaxHeaderListSize)
                     continue;
