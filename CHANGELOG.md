@@ -22,12 +22,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `PoolHealthReporter` reports `ByteArrayPool` only.
 - The Observability `link.xml` no longer preserves `StackTrace` and `StackFrame`.
 - `ConcurrencyLimiter.Release(string)` is obsolete: hold a permit with `AcquireLeaseAsync`.
+- The `FollowRedirects` warning appears only when `FollowRedirects = true` is set explicitly without a
+  `RedirectInterceptor`. A default client returns 3xx responses without logging.
+- `CacheInterceptor` honors a request `max-stale`: it serves a stale stored response marked `X-Cache: STALE`
+  (never one with `no-cache` or `must-revalidate`, and not past a request `max-age` or with `min-fresh`).
+  An `Expires` or `Date` that is not an RFC 9110 HTTP-date is invalid, and an invalid `Expires` makes the
+  response already stale. `Retry-After` accepts only delay-seconds or an HTTP-date in IMF-fixdate, RFC 850 or
+  asctime form.
+- `RetryPolicy.RetryableStatusCodes` accepts 408 and 429. `UHttpError.IsRetryable()` is true for an
+  `HttpError` only with 500, 502, 503 or 504.
+- A `WebSocketException` for a failed proxy CONNECT carries `HttpError.StatusCode` and redacted
+  `HttpError.ResponseHeaders`. `IsRetryable()` is then true only for 5xx, and a 4xx other than 408 and 429
+  stops `ResilientWebSocketClient` reconnects. A CONNECT 407 body over 64 KB is no longer drained: the
+  authenticated CONNECT uses a new proxy connection.
+- HTTP/1.1 accepts `Content-Length: N, N` with identical values as one length, ignores empty list members
+  and treats only SP and HTAB as optional whitespace in list-valued fields.
+- `WebSocketConnectionOptions.MaxFrameSize` above `MaxMessageSize` is lowered to it instead of failing
+  `Validate`; `FragmentationThreshold` sizes outbound frames only.
+- An explicit `PerMessageDeflateExtension` limit above the connection's `MaxMessageSize` is lowered to it.
+- Assigning any `Http2` or `Streaming` option, even to its default value, makes the client build its own
+  transport, like `ConnectionPool`. `Http2.InitialWindowSize` accepts 1 to 2^31-1, and the HTTP/2
+  connection receive window follows `InitialWindowSize` and `Streaming.MaxConnectionBufferedBytes`.
+- Custom image and audio decoders resolve before the built-in ones. `TextureOptions.MaxSourceBytes`,
+  `MaxConcurrentDecodes` and `MaxQueuedDecodes` are obsolete: use `MaxBodyBytes` and
+  `TextureDecodeScheduler.Shared.Configure(...)`.
+- `TryAsJson` throws `ArgumentNullException` for a null response and returns false only for an empty body or
+  a `JsonSerializationException`. `JsonSerializer.HasCustomSerializer()` is false for the startup
+  `JsonUtilitySerializer`.
+- `TurboHTTP.Transport` and every other assembly leave `allowUnsafeCode` off.
 
 ### Added
 - `PluginContext.RegisterInterceptor(IHttpInterceptor, InterceptorPlacement)` and `InterceptorPlacement`.
 - `ConcurrencyLimiter.AcquireLeaseAsync(string, CancellationToken)`.
 - `CachePolicy.AddXCacheHeader` and `CacheInterceptor.ProvenanceStateKey`.
 - `LiteJsonSerializer(int, int, bool readFractionsAsDecimal)` and `ReadFractionsAsDecimal`.
+- `TurboHTTP.Core.UHttpDiagnostics.SetSink`/`ResetSink`: the diagnostic sink in Core, without the
+  Observability module. `TurboHttpDiagnostics` forwards to it.
+- `CachePolicy.VariantIndexCapacity` (0 = automatic) bounds the in-memory `Vary` variant index.
+- `request.WithMultipartBody(MultipartFormDataBuilder)` (Files), the fluent form of `ApplyTo`.
+- `IWebSocketLimitAwareExtension` (experimental): an extension receives the connection's message limit
+  before negotiation. `PerMessageDeflateExtension` implements it.
+- `RequestQueue<T>(int capacity)`, `Capacity` and `TryEnqueue` in `TurboHTTP.RateLimit`.
+- `DecoderRegistryBuilder.SetMaxImageDecodeConcurrency` and `SetMaxAudioDecodeConcurrency` bound managed
+  decodes.
 
 ### Fixed
 - `PooledBuffer<T>.Memory` throws `ObjectDisposedException` after `Dispose` in release builds.

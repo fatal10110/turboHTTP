@@ -88,6 +88,8 @@ options.Interceptors.Add(new AuthInterceptor(new StaticTokenProvider("your-api-k
 
 ### OAuthTokenProvider
 
+The OAuth token methods parse the token response with the JSON module. When `TurboHTTP.JSON` is not registered, they fail fast with `OAuthException` (`UHttpErrorType.InvalidRequest`) before any token request is sent, and the message names the module (see [Modules and manual registration](ModulesAndRegistration.md)).
+
 `OAuthTokenProvider` returns the stored access token and refreshes it through `OAuthClient` when it is about to expire. The application obtains the first token itself (authorization code with PKCE, which opens a browser or a system web view), stores it in an `ITokenStore` (`OAuthCodeExchangeRequest.TokenStoreKey` makes `ExchangeCodeAsync` do that), and hands the store key to the provider. A token that has expired and cannot be refreshed (no refresh token, or no refresh request configured) yields `null` from `GetTokenAsync` and `GetValidTokenAsync`, so the request is sent without an `Authorization` header instead of with the dead token. A refresh that is attempted and fails throws `OAuthException` (see Errors).
 
 ```csharp

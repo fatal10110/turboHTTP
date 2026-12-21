@@ -41,7 +41,7 @@ Main HTTP client class. Thread-safe and reusable. **Create one instance per appl
 
 `UHttpClient` is sealed and implements `IDisposable` and `IAsyncDisposable`. Prefer `await client.DisposeAsync()`: it waits for every plugin's `ShutdownAsync` (each bounded by `PluginShutdownTimeout`) before it disposes owned interceptors and the owned transport. `Dispose()` never blocks: it starts plugin shutdown without waiting and disposes the owned components at once. `DisposeAsync()` awaits each owned interceptor and an owned transport that implements `IAsyncDisposable` through its `DisposeAsync()`, one after the other, before it disposes the next; `Dispose()` calls `IDisposable.Dispose` only and skips a component that implements only `IAsyncDisposable`.
 
-**What the client owns.** A client created with default options (no `Transport`, and no `TlsBackend`, `ConnectionPool`, `Http2` or `Streaming` override) uses the shared `HttpTransportFactory.Default` transport and does **not** own it: disposing the client closes no connection and cancels no in-flight request, and idle pooled sockets stay open until the pool idle timeout (`ConnectionPoolOptions.ConnectionIdleTimeout`: 2 minutes in the Editor and on desktop, 45 seconds on iOS/Android). A client with a non-default `TlsBackend`, `ConnectionPool`, `Http2` or `Streaming` option owns the transport it created and disposes it. A `Transport` you set yourself is disposed only when `DisposeTransport` is `true`. To stop in-flight requests, cancel the `CancellationToken` you passed to them.
+**What the client owns.** A client created with default options (no `Transport`, and no `TlsBackend`, `ConnectionPool`, `Http2` or `Streaming` override, an assigned option counting as an override even at its default value) uses the shared `HttpTransportFactory.Default` transport and does **not** own it: disposing the client closes no connection and cancels no in-flight request, and idle pooled sockets stay open until the pool idle timeout (`ConnectionPoolOptions.ConnectionIdleTimeout`: 2 minutes in the Editor and on desktop, 45 seconds on iOS/Android). A client with a non-default `TlsBackend`, or any assigned `ConnectionPool`, `Http2` or `Streaming` option (even one set to its default value), owns the transport it created and disposes it. A `Transport` you set yourself is disposed only when `DisposeTransport` is `true`. To stop in-flight requests, cancel the `CancellationToken` you passed to them.
 
 **Constructor:**
 
@@ -157,8 +157,8 @@ Configuration options for `UHttpClient`.
 | `DisposeTransport` | `bool` | Dispose the `Transport` you set together with the client, also when the `UHttpClient` constructor throws (see below) |
 | `DisposeInterceptors` | `bool` | Dispose the `IDisposable` interceptors in `Interceptors` together with the client (default `false`: the creator owns them, and `Clone()` shares them between clients), also when the `UHttpClient` constructor throws (see below) |
 | `Interceptors` | `List<IHttpInterceptor>` | Interceptor pipeline, outermost first; see [Interceptors](Modules/Interceptors.md) for the required order |
-| `FollowRedirects` / `MaxRedirects` | `bool` / `int` | Redirect policy (default `true` / `10`); applied only when a `RedirectInterceptor` is configured. Left unset, the interceptor's constructor defaults apply instead |
-| `MaxBufferedResponseBodySize` | `long` | Cap for buffered bodies (default 100 MB; `0` = unlimited) |
+| `FollowRedirects` / `MaxRedirects` | `bool` / `int` | Redirect policy (default `true` / `10`); applied only when a `RedirectInterceptor` is configured. Left unset, the interceptor's constructor defaults apply instead. A default client (option unset, no interceptor) returns 3xx responses silently; setting `FollowRedirects = true` explicitly without the interceptor logs a one-time warning |
+| `MaxBufferedResponseBodySize` | `long` | Cap for buffered bodies (default 100 MB; `0` = unlimited). Not applied to streams. A decoding interceptor has its own cap: `DecompressionInterceptor` allows 32 MB of decoded body by default, for buffered and streamed responses, independent of this option |
 | `Http2` | `Http2Options` | HTTP/2 specific settings |
 | `ConnectionPool` | `ConnectionPoolOptions` | Connection pool configuration |
 | `Proxy` | `ProxySettings` | HTTP proxy configuration; environment variables are used when unset (read once per client). The `UHttpClient` constructor validates it; an `Address` with `user:password@` is rejected |
@@ -250,6 +250,14 @@ Every JSON helper (`AsJson<T>`, `TryAsJson`, `WithJsonBody`, `GetJsonAsync`/`Pos
 - **Your own serializer** (for example a Newtonsoft.Json adapter implementing `IJsonSerializer`) replaces
   either: call `JsonSerializer.SetDefault(...)` at startup. The bootstrap installs `JsonUtilitySerializer`
   only while the default is still the built-in one, so a serializer you set first is kept.
+- **`JsonSerializer.HasCustomSerializer()`** is true only for a serializer your project set. It is false for the
+  built-in `LiteJsonSerializer` and also for the `JsonUtilitySerializer` that the startup bootstrap installs.
+  To detect that startup serializer, compare `JsonSerializer.Default` with `JsonUtilitySerializer.Instance`.
+
+`TryAsJson` throws `ArgumentNullException` for a null response. It returns `false` only for an empty body or
+when the serializer throws `JsonSerializationException` (invalid JSON for `T`); any other exception from the
+serializer propagates. A serializer adapter such as a Newtonsoft.Json one must therefore wrap its parse errors
+in `JsonSerializationException` to have them reported as `false`.
 
 Under IL2CPP with managed stripping, keep DTOs that are only reached by name with `[Preserve]`.
 
@@ -371,6 +379,8 @@ var downloadOptions = new DownloadOptions
 DownloadResult result = await downloader.DownloadFileAsync(url, savePath, downloadOptions);
 ```
 
+`DownloadOptions` are read once, when `DownloadFileAsync` starts: changing the object (or its values from a progress callback) while a download runs does not change that download's resume, progress, checksum or size rules.
+
 Downloads are written to `savePath + ".part"` and moved to `savePath` only after the body completed and the checksum (if any) matched; an existing file at `savePath` is replaced atomically and is never touched by a failed download. With `EnableResume`, the response's strong validator (strong `ETag`, or a `Last-Modified` at least one second older than `Date`) is stored in `savePath + ".part.validator"`, and the next call resumes with `Range`, `If-Range` and `Accept-Encoding: identity`. A changed resource (200), a 416, or a 206 whose `Content-Range` does not continue the partial restarts from scratch; 4xx/5xx responses throw and leave the partial and the destination untouched. `DownloadOptions.MaxBytes` (`long`, default `0` = unlimited) is the largest file the download may produce, a resumed partial included. A negative value throws `ArgumentOutOfRangeException`. A response whose `Content-Length` (added to the resumed partial) or `Content-Range` complete length is larger is refused before anything is written, and a body that grows past the limit while streaming is stopped before the extra bytes reach the disk. Either way the `.part` file and its validator are deleted (also with `EnableResume`) and a `UHttpException` with `UHttpErrorType.NetworkError` is thrown. Set it whenever the URL or the server is not fully trusted. Setting `ExpectedSha256` turns verification on by itself; a mismatch deletes the partial and throws `ChecksumMismatchException` (a `UHttpException`), leaving `savePath` untouched. `ExpectedMd5` is a legacy option for existing manifests that only publish MD5; prefer SHA-256. The obsolete `VerifyChecksum` flag is no longer needed, and setting it without an expected hash throws `ArgumentException`.
 
 Resume rules, in addition to the above:
@@ -395,7 +405,7 @@ multipart.ApplyTo(request);
 using var response = await request.SendBufferedAsync();
 ```
 
-`ApplyTo` throws `ArgumentNullException` for a null request and `ObjectDisposedException` for a disposed one.
+`request.WithMultipartBody(multipart)` is the fluent form of `multipart.ApplyTo(request)`: it does the same and returns the request, so a call can be chained (`client.Post(url).WithMultipartBody(multipart)`). `ApplyTo` throws `ArgumentNullException` for a null request and `ObjectDisposedException` for a disposed one; `WithMultipartBody` also throws `ArgumentNullException` for a null builder.
 
 `AddField`, `AddFile` and `AddFileFromDisk` throw `ArgumentException` for a field name or filename with a control character (U+0000 to U+001F or U+007F); before, only CR and LF were rejected. A `"` in a name or filename is sent as `%22` (the encoding browsers use, RFC 7578 section 4.2) and a backslash is sent unchanged; before, they were sent as `\"` and `\\`. A fixed boundary that contains one of `( ) , / : = ?` is sent as a quoted string in the `Content-Type` header, because those characters are `tspecials` that a bare parameter value may not contain (RFC 2046 section 5.1.1, RFC 2045 section 5.1).
 

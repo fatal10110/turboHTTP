@@ -40,11 +40,13 @@ after `Dispose` is shut down instead of registered.
 
 TurboHTTP writes nothing on success paths. Failures it deliberately swallows (a background cache store,
 a transport or plugin that throws while being disposed) and one-time configuration warnings (for example
-`FollowRedirects` without a `RedirectInterceptor`) go to one diagnostic sink. By default each message is a
+`FollowRedirects = true` set explicitly without a `RedirectInterceptor`) go to one diagnostic sink. By default each message is a
 warning in the Unity console, in the Editor and in players. Messages name exception types only, never
 exception text, URLs or header values. Replace or silence the sink with
-`TurboHTTP.Observability.TurboHttpDiagnostics.SetSink(...)` (`null` silences it, `ResetSink()` restores
-the default); the sink is reset when Unity enters Play Mode.
+`TurboHTTP.Core.UHttpDiagnostics.SetSink(...)` (`null` silences it, `ResetSink()` restores the default);
+the sink is reset when Unity enters Play Mode. `UHttpDiagnostics` lives in Core, so it works without the
+Observability module. `TurboHTTP.Observability.TurboHttpDiagnostics` still works and forwards to it; both
+install the same sink.
 
 ## UHttpRequest
 
@@ -103,7 +105,7 @@ using var response = await client.Put("https://api.example.com/blob")
 
 There are two ways to send a request.
 
-**Buffered:** `SendBufferedAsync()` collects the whole body in memory and returns a `UHttpResponse`. The body is capped by `UHttpClientOptions.MaxBufferedResponseBodySize` (100 MB by default; a larger body fails the request). `UHttpResponse` is `IDisposable`: it owns pooled buffers, so dispose it (`using var`) when you are done with the body.
+**Buffered:** `SendBufferedAsync()` collects the whole body in memory and returns a `UHttpResponse`. The body is capped by `UHttpClientOptions.MaxBufferedResponseBodySize` (100 MB by default; a larger body fails the request). A decoding interceptor applies its own cap, independent of this option and to streaming responses too: `DecompressionInterceptor` allows 32 MB of decoded body by default, so raising `MaxBufferedResponseBodySize` does not raise it (pass a larger `maxDecompressedBodySizeBytes` to the interceptor). `UHttpResponse` is `IDisposable`: it owns pooled buffers, so dispose it (`using var`) when you are done with the body.
 
 <!-- snippet: with UHttpClient client = null; -->
 ```csharp

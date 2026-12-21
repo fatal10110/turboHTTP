@@ -205,17 +205,24 @@ Close cannot be written within `CloseHandshakeTimeout`, the connection is aborte
 
 `CloseHandshakeTimeout`, `HandshakeTimeout`, `PingInterval`, `PongTimeout` and `ConnectTimeout`, and the `maxDelay` of `WebSocketReconnectPolicy`, accept at most `int.MaxValue` milliseconds (about 24.8 days); `Validate` (and the policy constructor) reject a larger value. `TimeSpan.Zero` is the spelling for "no limit" where a limit can be switched off (`CloseHandshakeTimeout`; zero turns `PingInterval` and `PongTimeout` checking off), and `Timeout.InfiniteTimeSpan` switches `ConnectTimeout` off.
 
+### Custom transports
+
+`WebSocketTransportFactory.Register(...)` installs your own `IWebSocketTransport` factory. It takes precedence over the built-in raw-socket default, and the startup bootstrap (`RawSocketWebSocketTransport.EnsureRegistered`) never replaces it; the last registration wins. The cleartext policy (`AllowCleartext` and the platform policy) is enforced by the connection before any transport is called, so a custom transport cannot open a `ws://` connection or an `http://` proxy leg that the policy refuses.
+
 ### Message size limits
 
 `MaxMessageSize` (default 4 MB) bounds every received message: single-frame, reassembled from
-fragments, and after decompression. `MaxFrameSize` (default 4 MB) bounds one frame and must not be
-larger than `MaxMessageSize` (`Validate` throws otherwise). A frame or message over its limit is
+fragments, and after decompression. `MaxFrameSize` (default 4 MB) bounds one received frame. The
+frame limit the connection applies is the smaller of `MaxFrameSize` and `MaxMessageSize` (a frame cannot
+exceed its message), so lowering `MaxMessageSize` alone also lowers it and `Validate` does not reject a
+larger `MaxFrameSize`. `FragmentationThreshold` (default 64 KB) sizes the frames the client sends and is
+independent of `MaxFrameSize`, which bounds received frames only. A frame or message over its limit is
 rejected from its header, before the payload is read, and the connection closes with code 1009
 (Message Too Big). `MaxFragmentCount` (default 4096) bounds how many frames one message may arrive in:
 RFC 6455 sets no fragment limit and `MaxMessageSize` already bounds the bytes, so this only stops a
 message that never ends in empty or tiny fragments. The default admits a 4 MB message in 1 KB frames;
 raise it together with `MaxMessageSize` for peers that send large messages in small frames
-(`MaxMessageSize <= MaxFrameSize * MaxFragmentCount` must hold). The fragment past the limit closes the
+(`MaxMessageSize <= min(MaxFrameSize, MaxMessageSize) * MaxFragmentCount` must hold). The fragment past the limit closes the
 connection with 1009.
 
 ### Cancelling a send
@@ -270,6 +277,7 @@ do: `Timeout` (the handshake or connect timeout expired; `UHttpErrorType.Timeout
 (the server certificate was rejected; `UHttpErrorType.CertificateError`), `DnsResolutionFailed`,
 `InvalidRequest` (for example an invalid custom header or a missing TLS backend), and `HandshakeFailed` with the server's
 status in `HandshakeStatusCode` and `HttpError.StatusCode`. `IsRetryable()` follows the HTTP error model.
+A failed proxy CONNECT (`ProxyTunnelFailed`) also carries the proxy's `HttpError.StatusCode` and a redacted copy of its reply headers in `HttpError.ResponseHeaders`; `IsRetryable()` is then true only for a 5xx status, and a 4xx from the proxy other than 408 and 429 stops `ResilientWebSocketClient` reconnects (as a 4xx handshake rejection does; 408 and 429 do not). A CONNECT 407 body over 64 KB is not drained: the authenticated CONNECT goes out on a new proxy connection.
 The resilient client stops reconnecting on failures that repeat on every attempt: a rejected certificate,
 an invalid request, a cleartext refusal, a 407 from the proxy, a 3xx handshake answer (redirects are not
 followed; the target is in `WebSocketException.HandshakeLocation`) and a 4xx handshake rejection other than
@@ -337,7 +345,7 @@ var strict = new WebSocketConnectionOptions().WithRequiredCompression();   // cl
 
 Inbound messages are decompressed up to the `MaxMessageSize` in effect when the connection opens, so it
 may be set before or after `WithCompression`. An extension you construct yourself
-(`new PerMessageDeflateExtension(options, maxMessageSize)`) keeps the limit you pass. A compressed
+(`new PerMessageDeflateExtension(options, maxMessageSize)`) keeps the limit you pass, unless it is above the connection's `MaxMessageSize`: it is then lowered to that, because the connection rejects a larger message anyway. A compressed
 message that cannot be decompressed fails the connection with close code 1007
 (`WebSocketError.DecompressionFailed`).
 
@@ -355,12 +363,23 @@ expected to behave the same), a built-in managed encoder with fixed Huffman code
 messages instead; its ratio is somewhat lower than `DeflateStream`'s. Incoming messages are always
 decompressed.
 
+`PerMessageDeflateOptions.CompressionLevel` (0 to 9) groups the levels into different effort buckets per encoder. `DeflateStream` maps 0 to no compression, 1-3 to `Fastest` and 4-9 to `Optimal`. The managed sync-flush encoder maps 0 to stored blocks only, and 1-3, 4-6 and 7-9 to a match-chain length of 8, 32 and 128. The same level can therefore mean different effort depending on the encoder a message takes (#1580 tracks unifying them).
+
 The handshake fails (`WebSocketError.ExtensionNegotiationFailed`, close code 1002) whenever the server
 selects an extension the client did not offer, selects one twice, or uses parameters the client
 cannot honour, whether compression is optional or required (RFC 6455 section 4.1). Raw extension
 strings in `WebSocketConnectionOptions.Extensions` are not supported and fail `Validate`; register
 extensions with `WithExtension` instead. Control frames with any RSV bit set close the connection
 with 1002.
+
+### Custom extensions
+
+`IWebSocketExtension` (experimental, like the rest of this section) is the message-level extension contract. The connection calls the factory you register with `WithExtension` once per connection attempt, so each instance serves one connection.
+
+*   **Threading.** `TransformOutbound` runs on the sending caller's thread under the connection's message lock (one outbound message at a time). `TransformInbound` runs on the receive loop (one inbound message at a time). The two can run concurrently on the same instance, so state shared by both directions needs its own synchronization.
+*   **Ownership.** The `IMemoryOwner<byte>` a transform returns is owned and disposed by the connection, exactly once; do not use it afterwards. `null` means the payload is unchanged. Only TurboHTTP's internal pooled owner is handed to the application without a copy: any other owner is copied into a pooled buffer and then disposed.
+*   **Reset and Dispose.** `Reset()` is called once, when the connection releases its negotiated extensions after it closed, failed or was disposed, immediately before `Dispose()`. It is not called between messages, and not for an instance the server did not select.
+*   **`IWebSocketLimitAwareExtension`** (experimental) is an optional companion: the connection calls `ApplyMessageLimit(int maxMessageSize)` once, on the connecting thread, right after the factory created the extension and before `BuildOffers` and any transform. A size-changing extension, such as a decompressor, uses it to stop producing output past the limit instead of relying on the connection's check after the transform returned (a result over `MaxMessageSize` fails the connection with `DecompressedMessageTooLarge`, close code 1009). An exception thrown there fails the connect.
 
 ### Interop
 

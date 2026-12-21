@@ -86,6 +86,8 @@ using var response = await client.Get("https://api.example.com/user/1").SendBuff
 transport.SaveRecordings(); // in Record mode; also done when the transport is disposed (AutoFlushOnDispose), here by the client's Dispose
 ```
 
+`RecordReplayMismatchPolicy.Warn` and `Relaxed` fall back to the inner transport for an unmatched request. Without an inner transport there is nothing to fall back to: the request fails as under `Strict`, after a log line.
+
 What a recording holds:
 
 - **Compressed bodies.** Below `DecompressionInterceptor` the recorder sees the encoded bytes. A JSON or form body sent with `Content-Encoding: gzip`, `x-gzip` or `deflate` is decoded (bounded by `MaxRecordBytes`), redacted and stored without `Content-Encoding`, with `Content-Length` set to the stored length. A JSON or form body with any other coding (`br`, `zstd`, ...) cannot be redacted, so the recording fails and `SaveRecordings` throws: drop that coding from `Accept-Encoding` while recording. Other bodies are stored as received, coding included. `Content-Length` is rewritten whenever redaction changes a body.
