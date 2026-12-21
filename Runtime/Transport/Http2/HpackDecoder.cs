@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Runtime.InteropServices;
 using TurboHTTP.Transport.Internal;
 
 namespace TurboHTTP.Transport.Http2
@@ -107,29 +106,6 @@ namespace TurboHTTP.Transport.Http2
                 }
             }
 
-        }
-
-        /// <summary>
-        /// Decode HPACK binary data from a <see cref="ReadOnlyMemory{T}"/> payload into
-        /// a caller-supplied header list.
-        /// </summary>
-        public void Decode(
-            ReadOnlyMemory<byte> data,
-            int offset,
-            int length,
-            List<(string Name, string Value)> headers)
-        {
-            if (offset < 0 || length < 0 || offset + length > data.Length)
-                throw new ArgumentOutOfRangeException(nameof(length), "Offset/length exceed data bounds.");
-
-            if (MemoryMarshal.TryGetArray(data, out var segment) && segment.Array != null)
-            {
-                Decode(segment.Array, segment.Offset + offset, length, headers);
-                return;
-            }
-
-            var copy = data.Slice(offset, length).ToArray();
-            Decode(copy, 0, copy.Length, headers);
         }
 
         private void DecodeIndexedHeaderField(byte[] data, ref int offset, int headerBlockEnd,

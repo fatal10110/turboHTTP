@@ -68,7 +68,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         [Test]
         public void SerializeClientSettings_DefaultOptions_Sends100Streams_AndNoMaxFrameSize()
         {
-            var parsed = Http2Settings.ParsePayload(new Http2Settings(new Http2Options()).SerializeClientSettings());
+            var parsed = Http2TestConveniences.ParseSettingsPayload(new Http2Settings(new Http2Options()).SerializeClientSettings());
 
             CollectionAssert.AreEqual(new[] { 100u }, ValuesOf(parsed, Http2SettingId.MaxConcurrentStreams));
             CollectionAssert.IsEmpty(ValuesOf(parsed, Http2SettingId.MaxFrameSize),

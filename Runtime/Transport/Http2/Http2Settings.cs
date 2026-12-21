@@ -129,14 +129,6 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// Parse a SETTINGS frame payload into individual settings.
-        /// </summary>
-        public static List<(Http2SettingId Id, uint Value)> ParsePayload(byte[] payload)
-        {
-            return ParsePayload(payload, payload?.Length ?? 0);
-        }
-
-        /// <summary>
         /// Parse a SETTINGS frame payload with an explicit payload length.
         /// Useful when payload bytes are read into a pooled buffer larger than frame length.
         /// </summary>
