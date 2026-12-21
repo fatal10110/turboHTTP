@@ -1,5 +1,6 @@
 using System;
 using System.Net;
+using System.Security;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Testing;
@@ -123,28 +124,72 @@ namespace TurboHTTP.Tests.Core
         public void Validate_NulInCredentials_ThrowsWithoutEchoingThem(bool inUserName)
         {
             var user = inUserName ? "al" + Nul + "ice" : "alice";
-            var password = inUserName ? "pass" : "pa" + Nul + "ss";
-            var credential = new NetworkCredential(user, password);
+            var password = inUserName ? "pass" : "nul-secret" + Nul + "-1513";
 
-            // Validate checks what NetworkCredential returns, which is also what the proxy hop sends: TurboHTTP
-            // never sees the strings given to its constructor. If this runtime's NetworkCredential changed
-            // them, the check below would test other values, so that is reported first (#1513).
-            Assert.AreEqual(user, credential.UserName, "NetworkCredential changed a user name with a NUL");
-            Assert.AreEqual(password, credential.Password, "NetworkCredential changed a password with a NUL");
+            // Unity's NetworkCredential.Password returns this password cut at the NUL ("nul-secret"), so the
+            // check cannot rely on that value alone. CoreCLR returns it whole. Both must be rejected.
+            var settings = NulSettings(new NetworkCredential(user, password));
 
-            var settings = new ProxySettings
+            AssertRejectedWithoutEcho(() => settings.Validate());
+        }
+
+        [Test]
+        public void PasswordCutAtNul_IsRejectedByEveryEntryPoint()
+        {
+            // A credential built from a SecureString returns the cut password on CoreCLR as well, so this
+            // covers Unity's behavior on every runtime.
+            using var secure = new SecureString();
+            foreach (var c in "nul-secret" + Nul + "-1513")
+                secure.AppendChar(c);
+            var settings = NulSettings(new NetworkCredential("alice", secure));
+
+            AssertRejectedWithoutEcho(() => settings.Validate());
+
+            // The client validates its own copy of the options, so the copy must not lose the difference.
+            AssertRejectedWithoutEcho(() => settings.Clone().Validate());
+            AssertRejectedWithoutEcho(() => new UHttpClient(new UHttpClientOptions
+            {
+                Transport = new MockTransport(),
+                DisposeTransport = true,
+                Proxy = settings
+            }));
+
+            using var request = new UHttpRequest(HttpMethod.GET, new Uri("http://api-1513.example/x"));
+            AssertRejectedWithoutEcho(() => request.WithProxy(settings));
+        }
+
+        [TestCase("p\u00E4ss:w\u00F6rd \u20AC")]
+        [TestCase("")]
+        [TestCase(null)]
+        public void Clone_KeepsSendableCredentials(string password)
+        {
+            var clone = NulSettings(new NetworkCredential("alice", password, "corp")).Clone();
+
+            Assert.DoesNotThrow(() => clone.Validate());
+            Assert.AreEqual("alice", clone.Credentials.UserName);
+            Assert.AreEqual(password ?? string.Empty, clone.Credentials.Password);
+            Assert.AreEqual("corp", clone.Credentials.Domain);
+        }
+
+        private static ProxySettings NulSettings(NetworkCredential credential)
+        {
+            return new ProxySettings
             {
                 Address = new Uri("http://proxy-1513.example:3128"),
                 Credentials = credential,
                 AllowPlaintextProxyAuth = true
             };
+        }
 
-            var ex = Assert.Throws<ArgumentException>(() => settings.Validate());
+        private static void AssertRejectedWithoutEcho(TestDelegate action)
+        {
+            var ex = Assert.Throws<ArgumentException>(action);
 
             Assert.AreEqual("Credentials", ex.ParamName);
             StringAssert.Contains("RFC 7617", ex.Message);
             StringAssert.DoesNotContain("alice", ex.ToString());
             StringAssert.DoesNotContain("al" + Nul + "ice", ex.ToString());
+            StringAssert.DoesNotContain("nul-secret", ex.ToString());
         }
 
         [Test]
