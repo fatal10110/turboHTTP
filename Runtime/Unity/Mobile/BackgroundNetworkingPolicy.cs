@@ -68,19 +68,24 @@ namespace TurboHTTP.Unity.Mobile
         /// and queued for replay, before the platform expires its background scope. Default 2 seconds.
         /// </summary>
         /// <remarks>
-        /// <para>Applies only when <see cref="QueueOnAppPause"/> is <see langword="true"/>. While a
-        /// request runs, the interceptor reads the scope's
-        /// <see cref="IBackgroundExecutionScope.RemainingBudget"/> on the thread pool when the request
-        /// starts and then every half grace period (at least every 100 ms, at most every second); once the budget is
-        /// above zero and below this value, it cancels the request and queues it as an expired one
-        /// (counted in <see cref="BackgroundNetworkingInterceptor.Expired"/>). An unknown budget
-        /// (<see cref="TimeSpan.MaxValue"/>, the iOS foreground reading) or a failed read never
-        /// triggers it. Zero or a negative value turns it off: only the platform expiry then queues a
-        /// request.</para>
+        /// <para>Applies only when <see cref="QueueOnAppPause"/> is <see langword="true"/>, and only to
+        /// a request that can be queued (an idempotent method, or one marked with
+        /// <see cref="BackgroundRequestBuilderExtensions.WithNonIdempotentBackgroundReplay"/>, with a
+        /// body that can be read twice); any other request keeps running until the platform expires its
+        /// scope. While such requests run, the interceptor reads
+        /// <see cref="IBackgroundExecutionScope.RemainingBudget"/> on the thread pool, at once and then
+        /// every half grace period (at least every 100 ms, at most every second). One read, of the
+        /// newest scope the platform has not expired, stands for every running request, because the
+        /// bundled bridges report one process-wide budget; at most one read is in flight, and no request
+        /// waits for it. Once the budget is above zero and below this value, the interceptor cancels
+        /// every such request and queues it as an expired one (counted in
+        /// <see cref="BackgroundNetworkingInterceptor.Expired"/>). An unknown budget
+        /// (<see cref="TimeSpan.MaxValue"/>, what the iOS and Android bridges report in the foreground)
+        /// or a failed read never triggers it. Zero or a negative value turns it off: only the platform
+        /// expiry then queues a request.</para>
         /// <para>A request whose scope the platform expired is queued whatever budget a later read
-        /// reports. Keep the value below the platform budget: on Android a scope reports the whole
-        /// <c>AndroidBackgroundWorkConfig.BackgroundBudgetMilliseconds</c> in the foreground, so a
-        /// grace period above it queues every request.</para>
+        /// reports. A custom <see cref="IBackgroundExecutionScope"/> may have its budget read after it
+        /// was disposed; the result is then ignored.</para>
         /// </remarks>
         public TimeSpan GracePeriodBeforeQueue { get; set; } = TimeSpan.FromSeconds(2);
         public bool QueueOnAppPause { get; set; } = true;
