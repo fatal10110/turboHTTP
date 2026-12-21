@@ -143,5 +143,48 @@ namespace TurboHTTP.Tests.Core
                 new byte[] { 0x80, 0x93, 0xE9, 0x41, 0x3F },
                 response.GetCharsetEncoding().GetBytes("\u20AC\u201C\u00E9A\u0100"));
         }
+
+        [Test]
+        public void Windows1252_MapsEveryByteToItsWhatwgCodePoint_AndBack()
+        {
+            // The WHATWG index for bytes 0x80-0x9F, as numbers: a player that damages string constants (#1645) cannot
+            // damage the expectation the same way.
+            var high = new[]
+            {
+                0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+                0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+                0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+                0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178
+            };
+            var bytes = new byte[256];
+            for (var i = 0; i < bytes.Length; i++)
+                bytes[i] = (byte)i;
+            using var response = Create("text/plain; charset=windows-1252", bytes);
+            var encoding = response.GetCharsetEncoding();
+
+            var text = response.GetBodyAsString(encoding);
+
+            Assert.AreEqual(256, text.Length);
+            for (var i = 0; i < text.Length; i++)
+            {
+                var expected = i >= 0x80 && i < 0xA0 ? high[i - 0x80] : i;
+                Assert.AreEqual(expected, (int)text[i], "byte " + i);
+            }
+
+            Assert.AreEqual(bytes, encoding.GetBytes(text));
+        }
+
+        [Test]
+        public void Windows1252_EncodesACharacterOutsideTheCodePageAsQuestionMark()
+        {
+            using var response = Create("text/plain; charset=windows-1252");
+            var encoding = response.GetCharsetEncoding();
+
+            // U+0080 and U+0093 are C1 controls whose byte values belong to other characters. U+01AC and U+211C share a
+            // low byte with U+20AC and U+201C, which have a byte; U+00AC is itself Latin-1.
+            var chars = new[] { (char)0x80, (char)0x93, (char)0x01AC, (char)0x211C, (char)0xFFFF, (char)0xAC };
+
+            Assert.AreEqual(new byte[] { 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0xAC }, encoding.GetBytes(chars));
+        }
     }
 }
