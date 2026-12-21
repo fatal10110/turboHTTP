@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
+using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.WebSocket
 {
@@ -165,6 +166,10 @@ namespace TurboHTTP.WebSocket
         /// Connects with the options bound by <see cref="Create"/>, or with default options when the client was
         /// constructed directly.
         /// </summary>
+        /// <remarks>
+        /// A failed attempt raises <see cref="OnError"/> and <see cref="OnClosed"/> before the returned task
+        /// completes, never on the stack of this call, so an <see cref="OnClosed"/> handler may connect again.
+        /// </remarks>
         public Task ConnectAsync(Uri uri, CancellationToken ct = default)
         {
             // #1140: Create already cloned and validated the bound options, and nothing mutates them.
@@ -689,9 +694,14 @@ namespace TurboHTTP.WebSocket
                 return;
 
             // #1336: no listener runs for a failed connect, so its arrival is made here; an OnClosed the Closed
-            // transition deferred is raised now (before the release below, as a synchronous one was).
+            // transition deferred is raised now (before the release below, as one it did not defer was).
             if (closedEventGate.Arrive())
+            {
+                // #1648: this can still be the ConnectAsync caller's stack: the connection failed on another thread
+                // before ConnectCoreAsync awaited its task, so the await did not suspend.
+                await new ThreadPoolHop();
                 RaiseClosedFromConnection(failedConnection, closedEventGate);
+            }
 
             failedConnection.StateChanged -= HandleConnectionStateChanged;
             failedConnection.Error -= HandleConnectionError;
@@ -708,19 +718,19 @@ namespace TurboHTTP.WebSocket
             }
 
             // A reconnect from OnClosed of this failed attempt may already own the fields: only this
-            // attempt's own state is released then.
-            bool current;
+            // attempt's own state is released then. The transport goes under the lock too (as in
+            // ConnectCoreAsync), so a ConnectAsync on another thread never has its new transport disposed here.
             lock (_sync)
             {
-                current = ReferenceEquals(_connection, failedConnection);
-                if (current)
+                if (ReferenceEquals(_connection, failedConnection))
+                {
                     _connection = null;
+                    DisposeTransportIfOwned();
+                }
+
                 if (ReferenceEquals(_listenerCts, listenerCts))
                     _listenerCts = null;
             }
-
-            if (current)
-                DisposeTransportIfOwned();
 
             CompleteAndDrainQueue(queue, null);
             listenerCts.Dispose();

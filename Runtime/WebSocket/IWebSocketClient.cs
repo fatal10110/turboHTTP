@@ -38,9 +38,31 @@ namespace TurboHTTP.WebSocket
         event Action<WebSocketMessage> OnMessage;
 
         /// <summary> Event raised when an error occurs during connection or message processing. </summary>
+        /// <remarks>
+        /// <see cref="WebSocketClient"/> raises it for a failed connect as it does <see cref="OnClosed"/>: never on
+        /// the stack of the <c>ConnectAsync</c> call, and before that call's task completes.
+        /// </remarks>
         event Action<WebSocketException> OnError;
 
         /// <summary> Event raised when the connection is closed. Provides the close code and reason. </summary>
+        /// <remarks>
+        /// <para>
+        /// <see cref="WebSocketClient"/> also raises it, once, for a connect attempt that fails or is canceled: on a
+        /// thread-pool thread, never on the stack of the <c>ConnectAsync</c> call, and before that call's task
+        /// completes. (<see cref="Abort"/> raises it itself, before it returns, also for a connect in progress.) A
+        /// call rejected for its arguments, its options or the client's state starts no attempt and raises nothing.
+        /// </para>
+        /// <para>
+        /// A handler may call <c>ConnectAsync</c> to reconnect: a failed attempt never nests inside the handler that
+        /// started it, however fast it fails. It should not block on the returned task, it should limit or delay its
+        /// attempts, and the events of the new attempt may be raised on another thread before the handler returns.
+        /// </para>
+        /// <para>
+        /// <see cref="ResilientWebSocketClient"/> raises it only when the session ends for good, not for each lost
+        /// connection or failed reconnect attempt; a failed initial connect is reported by the
+        /// <c>ConnectAsync</c> task alone.
+        /// </para>
+        /// </remarks>
         event Action<WebSocketCloseCode, string> OnClosed;
 
         /// <summary> Event raised when connection metrics change. </summary>
@@ -80,9 +102,15 @@ namespace TurboHTTP.WebSocket
         /// Connects to the specified URI with the options bound by <see cref="WebSocketClient.Create"/>, or with
         /// default options for a client constructed directly.
         /// </summary>
+        /// <remarks>
+        /// A failure is reported by the returned task. <see cref="WebSocketClient"/> raises <see cref="OnError"/> and
+        /// <see cref="OnClosed"/> for a failed attempt before the task completes, never on the stack of this call;
+        /// see <see cref="OnClosed"/> for reconnecting from its handler.
+        /// </remarks>
         Task ConnectAsync(Uri uri, CancellationToken ct = default);
 
         /// <summary> Connects to the specified URI with custom options. </summary>
+        /// <remarks> Reports a failure as <see cref="ConnectAsync(Uri, CancellationToken)"/> does. </remarks>
         Task ConnectAsync(Uri uri, WebSocketConnectionOptions options, CancellationToken ct = default);
 
         /// <summary> Sends a text message. </summary>
