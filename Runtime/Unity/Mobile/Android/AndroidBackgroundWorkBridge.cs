@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
+using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Unity.Mobile.Android
 {
@@ -118,20 +119,20 @@ namespace TurboHTTP.Unity.Mobile.Android
 
         /// <summary>
         /// Logs, once per process, that the Java plugin could not be initialized; <see langword="true"/>
-        /// when this call logged. The message names the plugin class and the exception type and message
-        /// (from JNI, no request data).
+        /// when this call logged. It goes through <see cref="TurboDiagnostics"/> (which never throws) and
+        /// names the plugin class and the exception type, never the exception text.
         /// </summary>
         internal static bool WarnPluginUnavailableOnce(string pluginClassName, Exception exception)
         {
             if (Interlocked.Exchange(ref s_pluginUnavailableWarned, 1) != 0)
                 return false;
 
-            UnityEngine.Debug.LogWarning(
+            TurboDiagnostics.Log(
                 "[TurboHTTP] Background networking is unavailable: the Android plugin class '" + pluginClassName +
-                "' could not be initialized (" + exception.GetType().Name + ": " + exception.Message + "). " +
-                "Requests keep foreground semantics. Check that the player build includes " +
-                "Plugins/Android/TurboHttpBackground.androidlib, which the TURBOHTTP_BACKGROUND_NETWORKING " +
-                "define opts into.");
+                "' could not be initialized. Requests keep foreground semantics. Check that the player build " +
+                "includes Plugins/Android/TurboHttpBackground.androidlib, which the " +
+                "TURBOHTTP_BACKGROUND_NETWORKING define opts into.",
+                exception);
             return true;
         }
 

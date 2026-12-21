@@ -1,9 +1,8 @@
 using System;
-using System.Text.RegularExpressions;
+using System.Collections.Generic;
 using NUnit.Framework;
+using TurboHTTP.Core.Internal;
 using TurboHTTP.Unity.Mobile.Android;
-using UnityEngine;
-using UnityEngine.TestTools;
 
 namespace TurboHTTP.Tests.Mobile
 {
@@ -14,15 +13,20 @@ namespace TurboHTTP.Tests.Mobile
     [TestFixture]
     public class AndroidPluginUnavailableWarningTests
     {
+        private readonly List<string> _messages = new List<string>();
+
         [SetUp]
         public void SetUp()
         {
+            _messages.Clear();
             AndroidBackgroundWorkBridge.ResetPluginUnavailableWarningForTests();
+            TurboDiagnostics.SetSink(message => _messages.Add(message));
         }
 
         [TearDown]
         public void TearDown()
         {
+            TurboDiagnostics.ResetSink();
             AndroidBackgroundWorkBridge.ResetPluginUnavailableWarningForTests();
         }
 
@@ -30,16 +34,26 @@ namespace TurboHTTP.Tests.Mobile
         public void MissingPluginClass_IsLoggedOncePerProcess()
         {
             var config = new AndroidBackgroundWorkConfig { PluginClassName = "com.example.MissingPlugin" };
-            LogAssert.Expect(LogType.Warning, new Regex(
-                @"Background networking is unavailable.*'com\.example\.MissingPlugin'.*InvalidOperationException: class not found"));
 
             _ = new AndroidBackgroundWorkBridge(config, new MissingClassPlugin());
             _ = new AndroidBackgroundWorkBridge(config, new MissingClassPlugin());
 
-            LogAssert.NoUnexpectedReceived();
+            Assert.AreEqual(1, _messages.Count, "the warning is logged once per process");
+            StringAssert.Contains("Background networking is unavailable", _messages[0]);
+            StringAssert.Contains("'com.example.MissingPlugin'", _messages[0]);
+            StringAssert.Contains("InvalidOperationException", _messages[0]);
+            StringAssert.DoesNotContain("class not found", _messages[0], "the exception text is not logged");
             Assert.IsFalse(
-                AndroidBackgroundWorkBridge.WarnPluginUnavailableOnce("com.example.MissingPlugin", new InvalidOperationException("again")),
-                "the warning is logged once per process");
+                AndroidBackgroundWorkBridge.WarnPluginUnavailableOnce("com.example.MissingPlugin", new InvalidOperationException("again")));
+        }
+
+        [Test]
+        public void ThrowingSink_DoesNotEscapeTheConstructor()
+        {
+            TurboDiagnostics.SetSink(_ => throw new InvalidOperationException("sink failed"));
+            var config = new AndroidBackgroundWorkConfig { PluginClassName = "com.example.MissingPlugin" };
+
+            Assert.DoesNotThrow(() => _ = new AndroidBackgroundWorkBridge(config, new MissingClassPlugin()));
         }
 
         private sealed class MissingClassPlugin : IAndroidBackgroundPlugin
