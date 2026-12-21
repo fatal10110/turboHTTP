@@ -390,7 +390,7 @@ namespace TurboHTTP.Tests.Files
             });
         }
 
-        private static void CreateSymlinkOrIgnore(string target, string link)
+        internal static void CreateSymlinkOrIgnore(string target, string link)
         {
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
                 TestRequirements.IgnoreEnvironment("Creating a symbolic link needs Developer Mode or elevation on Windows.");

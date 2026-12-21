@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -65,6 +66,23 @@ namespace TurboHTTP.Files
         /// validator still matches. Defaults to <c>true</c>.
         /// </summary>
         public bool EnableResume { get; set; } = true;
+
+        /// <summary>
+        /// Flush the complete <c>.part</c> file to stable storage before it is renamed to the
+        /// destination. Defaults to <c>true</c>.
+        /// <para>Durability: with <c>true</c>, the file's bytes are written through the operating
+        /// system cache (<see cref="FileStream.Flush(bool)"/> with <c>true</c>: <c>fsync</c> on
+        /// POSIX, <c>FlushFileBuffers</c> on Windows) before the rename, so a power loss or OS
+        /// crash after the download returned cannot leave the destination with missing or zeroed
+        /// contents. The rename itself and its directory entry are not flushed (netstandard2.1 has
+        /// no directory sync): after such a crash the destination can still be the previous file
+        /// or absent, with the complete <c>.part</c> left next to it. The validator sidecar is not
+        /// flushed. A crash of only the application (not the OS) never needs this flush.</para>
+        /// <para>With <c>false</c>, the rename may reach the disk before the data, which some file
+        /// systems allow; the flush costs one synchronous disk sync per completed download, which
+        /// can take tens of milliseconds on mobile storage.</para>
+        /// </summary>
+        public bool FlushToDisk { get; set; } = true;
 
         /// <summary>
         /// Obsolete: setting <see cref="ExpectedSha256"/> or <see cref="ExpectedMd5"/> turns
@@ -205,6 +223,9 @@ namespace TurboHTTP.Files
         /// <summary>Suffix of the sidecar holding the partial's strong validator (sent as If-Range).</summary>
         internal const string ValidatorFileSuffix = ".part.validator";
 
+        // File.WriteAllText's encoding: UTF-8 without a byte order mark.
+        private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
+
         private readonly UHttpClient _client;
 
         /// <summary>
@@ -223,6 +244,14 @@ namespace TurboHTTP.Files
                 : StringComparison.Ordinal;
 #endif
 
+        // Destinations, partials and sidecars of the downloads running in this process (#1025).
+        // Declared after PathComparison, which its comparer reads during static initialization.
+        private static readonly object InFlightLock = new object();
+        private static readonly HashSet<string> InFlightPaths = new HashSet<string>(
+            PathComparison == StringComparison.OrdinalIgnoreCase
+                ? StringComparer.OrdinalIgnoreCase
+                : StringComparer.Ordinal);
+
         /// <summary>
         /// Optional base directory to restrict file writes. When set, all destination paths
         /// are validated to be within this directory after canonicalization, and no existing
@@ -230,8 +259,24 @@ namespace TurboHTTP.Files
         /// be a symbolic link, junction or other reparse point, because the file system would
         /// follow it outside the base. The base directory itself may contain links.
         /// Prevents path traversal attacks when paths are constructed from untrusted input.
+        /// <para>The value is read once when <see cref="DownloadFileAsync"/> starts. The check
+        /// runs before the request and again right after the <c>.part</c> file is opened, before
+        /// any byte is written. A new partial and its sidecar are created with an exclusive create
+        /// (it fails instead of following a link planted at their path), and the commit renames
+        /// the partial onto the destination (on POSIX a rename replaces a link there instead of
+        /// writing through it). A residual
+        /// race remains, because netstandard2.1 has no no-follow or directory-relative open: a
+        /// directory below the base swapped for a link between the second check and a later file
+        /// operation, or a resumed <c>.part</c> swapped for a link and back around the open, is
+        /// followed. Code that can change the base directory concurrently with a download can
+        /// therefore redirect it; keep the base in storage only the application writes.</para>
         /// </summary>
         public string BasePath { get; set; }
+
+        /// <summary>
+        /// The flush-to-disk and commit steps; replaced only by tests, to observe their order (#1024).
+        /// </summary>
+        internal IPartFileOperations PartFileOperations { get; set; } = DefaultPartFileOperations.Instance;
 
         /// <summary>
         /// Creates a downloader that sends its requests through <paramref name="client"/> (its
@@ -262,7 +307,20 @@ namespace TurboHTTP.Files
         /// Resumable downloads are not transparently decoded by a decompression interceptor: a
         /// server that sends a content-coded body despite <c>Accept-Encoding: identity</c> has its
         /// bytes saved as sent.</para>
+        /// <para>Only one download at a time may use a destination in this process: while one runs,
+        /// another call whose destination, <c>.part</c> or validator path is one of its paths
+        /// (compared like <see cref="BasePath"/>: case-insensitively on Windows and macOS desktop)
+        /// throws <see cref="IOException"/> before it sends a request or touches a file, and the
+        /// running download is unaffected. Paths are compared after
+        /// <see cref="Path.GetFullPath(string)"/>, so two spellings of one file through a symbolic
+        /// link or a hard link are not recognized as the same destination. The exclusion does not
+        /// span processes: another process writing the same destination (an app extension, a second
+        /// player instance) is not detected.</para>
         /// </summary>
+        /// <exception cref="IOException">
+        /// Another download in this process is using <paramref name="destinationPath"/> or one of
+        /// its sidecar paths; nothing was sent or written. Also thrown for file-system failures.
+        /// </exception>
         /// <exception cref="UHttpException">
         /// HTTP request failed, or the file would exceed <see cref="DownloadOptions.MaxBytes"/>
         /// (the partial is deleted).
@@ -300,32 +358,81 @@ namespace TurboHTTP.Files
             // Every option is read here, once (#1019): a caller or progress callback that changes
             // the options while the body streams cannot change this download's resume, progress,
             // checksum or size rules.
-            var session = new DownloadSession(url, destinationPath, options);
-            if (BasePath != null)
-                EnsureWithinBasePath(BasePath, destinationPath, session.PartPath, session.ValidatorPath);
+            var session = new DownloadSession(
+                url,
+                destinationPath,
+                options,
+                BasePath,
+                PartFileOperations ?? DefaultPartFileOperations.Instance);
+            if (session.BasePath != null)
+                EnsureWithinBasePath(session);
 
-            // Monotonic: a wall-clock adjustment cannot make the elapsed time jump or go negative.
-            var timer = Stopwatch.StartNew();
-            FindResumablePartial(session);
-
-            UHttpStreamingResponse response = await NegotiateResponseAsync(session, cancellationToken)
-                .ConfigureAwait(false);
+            // Before the first read of the partial: a second call for these paths fails here and
+            // never reads, truncates or deletes the files of the call that holds them (#1025).
+            AcquireDestination(session);
             try
             {
-                PrepareDestination(session, response, out long totalSize, out long expectedCompleteLength);
-                await WritePartFileAsync(
-                        session,
-                        response,
-                        totalSize,
-                        expectedCompleteLength,
-                        timer,
-                        cancellationToken)
+                // Monotonic: a wall-clock adjustment cannot make the elapsed time jump or go negative.
+                var timer = Stopwatch.StartNew();
+                FindResumablePartial(session);
+
+                UHttpStreamingResponse response = await NegotiateResponseAsync(session, cancellationToken)
                     .ConfigureAwait(false);
-                return CommitDownload(session, timer);
+                try
+                {
+                    PrepareDestination(session, response, out long totalSize, out long expectedCompleteLength);
+                    await WritePartFileAsync(
+                            session,
+                            response,
+                            totalSize,
+                            expectedCompleteLength,
+                            timer,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                    return CommitDownload(session, timer);
+                }
+                finally
+                {
+                    await response.DisposeAsync().ConfigureAwait(false);
+                }
             }
             finally
             {
-                await response.DisposeAsync().ConfigureAwait(false);
+                ReleaseDestination(session);
+            }
+        }
+
+        /// <summary>
+        /// Claims the destination, the <c>.part</c> and the validator path for this call, or throws
+        /// <see cref="IOException"/> when a running download in this process holds any of them
+        /// (also as one of its other two paths: a destination named like another's partial).
+        /// </summary>
+        private static void AcquireDestination(DownloadSession session)
+        {
+            lock (InFlightLock)
+            {
+                if (InFlightPaths.Contains(session.DestinationPath) ||
+                    InFlightPaths.Contains(session.PartPath) ||
+                    InFlightPaths.Contains(session.ValidatorPath))
+                {
+                    throw new IOException(
+                        "Another download to this destination (or its .part or .part.validator file) " +
+                        "is in progress in this process: " + session.DestinationPath);
+                }
+
+                InFlightPaths.Add(session.DestinationPath);
+                InFlightPaths.Add(session.PartPath);
+                InFlightPaths.Add(session.ValidatorPath);
+            }
+        }
+
+        private static void ReleaseDestination(DownloadSession session)
+        {
+            lock (InFlightLock)
+            {
+                InFlightPaths.Remove(session.DestinationPath);
+                InFlightPaths.Remove(session.PartPath);
+                InFlightPaths.Remove(session.ValidatorPath);
             }
         }
 
@@ -552,7 +659,8 @@ namespace TurboHTTP.Files
                     }
                 }
             }
-            catch (Exception ex) when (session.ExistingSize > 0 && !bodyComplete && !IsCancellation(ex, cancellationToken))
+            catch (Exception ex) when (session.ExistingSize > 0 && !bodyComplete && !session.PathsRedirected &&
+                                       !IsCancellation(ex, cancellationToken))
             {
                 // A resumed attempt that fails for any reason other than cancellation (a body
                 // that cannot be decoded or read, a disk error) may fail the same way on every
@@ -566,7 +674,8 @@ namespace TurboHTTP.Files
             {
                 // Without resume an interrupted partial has no further use; an oversized one
                 // must not keep occupying storage either. The file stream is closed here.
-                if (!bodyComplete && (!session.EnableResume || session.MaxBytesExceeded))
+                if (!bodyComplete && !session.PathsRedirected &&
+                    (!session.EnableResume || session.MaxBytesExceeded))
                     DeletePartFiles(session.PartPath, session.ValidatorPath);
             }
         }
@@ -587,7 +696,21 @@ namespace TurboHTTP.Files
             long existingSize = session.ExistingSize;
             long maxBytes = session.MaxBytes;
             long downloadedThisSession = 0;
-            var fileMode = existingSize > 0 ? FileMode.Append : FileMode.Create;
+            FileMode fileMode;
+            if (existingSize > 0)
+            {
+                fileMode = FileMode.Append;
+            }
+            else
+            {
+                // A new partial is created exclusively (O_CREAT | O_EXCL, CREATE_NEW) after the old
+                // one is unlinked: the open never truncates or writes through a symbolic link
+                // planted at the .part path, it fails instead (#1497). Deleting a link removes the
+                // link, not its target; the directory exists (PrepareDestination).
+                File.Delete(session.PartPath);
+                fileMode = FileMode.CreateNew;
+            }
+
             using (var fileStream = new FileStream(
                 session.PartPath,
                 fileMode,
@@ -596,6 +719,22 @@ namespace TurboHTTP.Files
                 DownloadBufferSize,
                 FileOptions.Asynchronous))
             {
+                // Again after the open and before the first write (#1497): a directory or a
+                // resumed partial replaced by a link since the first check is refused with
+                // nothing written through it, and no cleanup deletes through the link.
+                if (session.BasePath != null)
+                {
+                    try
+                    {
+                        EnsureWithinBasePath(session);
+                    }
+                    catch (ArgumentException)
+                    {
+                        session.PathsRedirected = true;
+                        throw;
+                    }
+                }
+
                 if (existingSize == 0)
                 {
                     // The partial is now truncated and belongs to the new
@@ -651,6 +790,10 @@ namespace TurboHTTP.Files
                 }
 
                 await fileStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+
+                // Stable storage before the commit rename (#1024): see DownloadOptions.FlushToDisk.
+                if (session.FlushToDisk)
+                    session.PartFileOperations.FlushToDisk(fileStream);
             }
         }
 
@@ -660,7 +803,7 @@ namespace TurboHTTP.Files
         private static DownloadResult CommitDownload(DownloadSession session, Stopwatch timer)
         {
             // The destination only ever receives a complete, verified file.
-            CommitPartFile(session.PartPath, session.DestinationPath);
+            session.PartFileOperations.Commit(session.PartPath, session.DestinationPath);
 
             // The download succeeded: a sidecar left behind has no partial to resume.
             TryDeleteFile(session.ValidatorPath);
@@ -944,7 +1087,12 @@ namespace TurboHTTP.Files
 
             try
             {
-                File.WriteAllText(validatorPath, CreateValidatorRecord(validator, url));
+                // Exclusive create after the unlink, like the partial (#1497): a link planted at
+                // the sidecar path fails the write instead of truncating its target.
+                File.Delete(validatorPath);
+                byte[] record = Utf8NoBom.GetBytes(CreateValidatorRecord(validator, url));
+                using (var stream = new FileStream(validatorPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    stream.Write(record, 0, record.Length);
             }
             catch (IOException)
             {
@@ -958,12 +1106,37 @@ namespace TurboHTTP.Files
             }
         }
 
-        private static void CommitPartFile(string partPath, string destinationPath)
+        /// <summary>The two steps of a commit whose order matters (#1024); a seam for tests.</summary>
+        internal interface IPartFileOperations
         {
-            if (File.Exists(destinationPath))
-                File.Replace(partPath, destinationPath, null);
-            else
-                File.Move(partPath, destinationPath);
+            /// <summary>Writes the open partial through the OS cache to stable storage.</summary>
+            void FlushToDisk(FileStream partFile);
+
+            /// <summary>Renames the complete partial onto the destination.</summary>
+            void Commit(string partPath, string destinationPath);
+        }
+
+        internal sealed class DefaultPartFileOperations : IPartFileOperations
+        {
+            internal static readonly DefaultPartFileOperations Instance = new DefaultPartFileOperations();
+
+            private DefaultPartFileOperations()
+            {
+            }
+
+            public void FlushToDisk(FileStream partFile)
+            {
+                // Synchronous: netstandard2.1 has no asynchronous flush to disk.
+                partFile.Flush(true);
+            }
+
+            public void Commit(string partPath, string destinationPath)
+            {
+                if (File.Exists(destinationPath))
+                    File.Replace(partPath, destinationPath, null);
+                else
+                    File.Move(partPath, destinationPath);
+            }
         }
 
         private static UHttpException MaxBytesExceeded(long maxBytes)
@@ -1020,16 +1193,16 @@ namespace TurboHTTP.Files
         /// Windows junction) below the base that points outside it; every existing component
         /// below the base, the destination and both sidecars must therefore not be a reparse
         /// point (#1020). The base itself is the caller's and may contain links (Android's
-        /// <c>/data/user/0</c>, macOS <c>/var</c>). A link created between this check and the
-        /// open is not caught: netstandard2.1 has no no-follow open (#1497).
+        /// <c>/data/user/0</c>, macOS <c>/var</c>). Runs before the request and again after the
+        /// partial is opened; a link swapped in around the open is not caught, because
+        /// netstandard2.1 has no no-follow open (#1497, documented on <see cref="BasePath"/>).
         /// </summary>
-        private static void EnsureWithinBasePath(
-            string basePath,
-            string destinationPath,
-            string partPath,
-            string validatorPath)
+        private static void EnsureWithinBasePath(DownloadSession session)
         {
-            var canonicalBase = EnsureTrailingDirectorySeparator(Path.GetFullPath(basePath));
+            string destinationPath = session.DestinationPath;
+            string partPath = session.PartPath;
+            string validatorPath = session.ValidatorPath;
+            var canonicalBase = EnsureTrailingDirectorySeparator(Path.GetFullPath(session.BasePath));
             if (!destinationPath.StartsWith(canonicalBase, PathComparison))
                 throw EscapesBasePath(canonicalBase, destinationPath);
 
@@ -1200,9 +1373,17 @@ namespace TurboHTTP.Files
         /// </summary>
         private sealed class DownloadSession
         {
-            internal DownloadSession(string url, string destinationPath, DownloadOptions options)
+            internal DownloadSession(
+                string url,
+                string destinationPath,
+                DownloadOptions options,
+                string basePath,
+                IPartFileOperations partFileOperations)
             {
                 Url = url;
+                BasePath = basePath;
+                PartFileOperations = partFileOperations;
+                FlushToDisk = options.FlushToDisk;
                 DestinationPath = destinationPath;
                 PartPath = destinationPath + PartFileSuffix;
                 ValidatorPath = destinationPath + ValidatorFileSuffix;
@@ -1214,6 +1395,12 @@ namespace TurboHTTP.Files
             }
 
             internal string Url { get; }
+
+            /// <summary><see cref="FileDownloader.BasePath"/> as read at entry, or <c>null</c>.</summary>
+            internal string BasePath { get; }
+
+            internal IPartFileOperations PartFileOperations { get; }
+            internal bool FlushToDisk { get; }
             internal string DestinationPath { get; }
             internal string PartPath { get; }
             internal string ValidatorPath { get; }
@@ -1231,6 +1418,12 @@ namespace TurboHTTP.Files
 
             /// <summary>The body grew past <see cref="MaxBytes"/> while streaming.</summary>
             internal bool MaxBytesExceeded { get; set; }
+
+            /// <summary>
+            /// The check after the open found a link below <see cref="BasePath"/>: the paths may
+            /// lead outside it, so no cleanup deletes through them (#1497).
+            /// </summary>
+            internal bool PathsRedirected { get; set; }
         }
 
         private sealed class DownloadHashState : IDisposable
