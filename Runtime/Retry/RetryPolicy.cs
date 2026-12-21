@@ -277,8 +277,11 @@ namespace TurboHTTP.Retry
             }
 
             // MaxDelay itself when the delay reached it: no double round trip can then exceed the
-            // Task.Delay limit MaxDelay is clamped to (#1443).
-            return delayMs >= maxDelayMs ? MaxDelay : TimeSpan.FromMilliseconds(delayMs);
+            // Task.Delay limit MaxDelay is clamped to (#1443). Below it the conversion is tick precise:
+            // TimeSpan.FromMilliseconds(double) rounds to whole milliseconds on Unity's Mono runtime (#1557).
+            return delayMs >= maxDelayMs
+                ? MaxDelay
+                : TimeSpan.FromTicks((long)(delayMs * TimeSpan.TicksPerMillisecond));
         }
     }
 }

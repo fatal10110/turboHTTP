@@ -125,9 +125,9 @@ namespace TurboHTTP.WebSocket
                     }
                     else
                     {
-                        double combinedMs =
-                            (_baselineRtt.TotalMilliseconds * (_baselineSampleCount - 1)) + rtt.TotalMilliseconds;
-                        _baselineRtt = TimeSpan.FromMilliseconds(combinedMs / _baselineSampleCount);
+                        double combinedTicks =
+                            ((double)_baselineRtt.Ticks * (_baselineSampleCount - 1)) + rtt.Ticks;
+                        _baselineRtt = TicksToTimeSpan(combinedTicks / _baselineSampleCount);
                     }
                 }
 
@@ -184,21 +184,38 @@ namespace TurboHTTP.WebSocket
                 return;
             }
 
-            double sum = 0d;
+            // Computed in TimeSpan ticks: TimeSpan.FromMilliseconds(double) rounds to whole milliseconds on
+            // Unity's Mono runtime, which would report sub-millisecond loopback RTTs as zero (#1557).
+            double sumTicks = 0d;
             for (int i = 0; i < _rttWindowCount; i++)
-                sum += _rttWindow[i].TotalMilliseconds;
+                sumTicks += _rttWindow[i].Ticks;
 
-            double meanMs = sum / _rttWindowCount;
-            _averageRtt = TimeSpan.FromMilliseconds(meanMs);
+            double meanTicks = sumTicks / _rttWindowCount;
+            _averageRtt = TicksToTimeSpan(meanTicks);
 
             double varianceSum = 0d;
             for (int i = 0; i < _rttWindowCount; i++)
             {
-                double delta = _rttWindow[i].TotalMilliseconds - meanMs;
+                double delta = _rttWindow[i].Ticks - meanTicks;
                 varianceSum += delta * delta;
             }
 
-            _rttJitter = TimeSpan.FromMilliseconds(Math.Sqrt(varianceSum / _rttWindowCount));
+            _rttJitter = TicksToTimeSpan(Math.Sqrt(varianceSum / _rttWindowCount));
+        }
+
+        /// <summary>
+        /// Converts a computed tick count to a <see cref="TimeSpan"/> at tick precision on every runtime (zero for
+        /// zero, less or NaN, <see cref="TimeSpan.MaxValue"/> past its range).
+        /// </summary>
+        internal static TimeSpan TicksToTimeSpan(double ticks)
+        {
+            if (!(ticks > 0d))
+                return TimeSpan.Zero;
+
+            if (ticks >= long.MaxValue)
+                return TimeSpan.MaxValue;
+
+            return TimeSpan.FromTicks((long)ticks);
         }
 
         private ConnectionQuality? UpdateQuality_NoLock(WebSocketMetrics metrics)

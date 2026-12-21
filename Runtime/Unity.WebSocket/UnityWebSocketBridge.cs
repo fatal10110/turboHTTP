@@ -615,7 +615,8 @@ namespace TurboHTTP.Unity.WebSocket
         /// </summary>
         internal TimeSpan DropWarningInterval
         {
-            get => TimeSpan.FromSeconds((double)Interlocked.Read(ref _dropWarningIntervalTicks) / Stopwatch.Frequency);
+            // Tick precise on Mono too, where TimeSpan.FromSeconds(double) rounds to whole milliseconds (#1557).
+            get => WebSocketMetricsCollector.StopwatchDeltaToTimeSpan(Interlocked.Read(ref _dropWarningIntervalTicks));
             set => Interlocked.Exchange(
                 ref _dropWarningIntervalTicks,
                 (long)(value.TotalSeconds * Stopwatch.Frequency));
