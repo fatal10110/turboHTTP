@@ -90,7 +90,7 @@ public class Example : MonoBehaviour
 }
 ```
 
-The default client used in sections 1 to 3 logs a one-time `FollowRedirects` warning at construction, follows no redirects, requests no compression and keeps no cookies. See [What a default client does not do](#what-a-default-client-does-not-do) for the interceptors that change this.
+The default client used in sections 1 to 3 follows no redirects (a 3xx response is returned silently), requests no compression and keeps no cookies. See [What a default client does not do](#what-a-default-client-does-not-do) for the interceptors that change this.
 
 ### 2. POST JSON
 
@@ -197,7 +197,8 @@ public class UserExample : MonoBehaviour
             User user = await _client.GetJsonAsync<User>("https://jsonplaceholder.typicode.com/users/1", _cts.Token); // throws UHttpException (HttpError) on a non-2xx status; the error body is not available
             Debug.Log($"User: {user.name}");
 
-            // Or deserialize a response you already hold, and keep the error body of a failure:
+            // Or deserialize a response you already hold, and keep the error body of a failure.
+            // TryAsJson returns false for an empty body or invalid JSON (it throws for a null response):
             using var response = await _client.Get("https://jsonplaceholder.typicode.com/users/2").SendBufferedAsync(_cts.Token);
             if (response.IsSuccessStatusCode && response.TryAsJson(out User other))
                 Debug.Log($"User: {other.name}");
@@ -258,7 +259,7 @@ using var response = await client.Get("/status").SendBufferedAsync(ct); // https
 
 A `new UHttpClient()` runs no interceptors, so unlike `UnityWebRequest` or `HttpClient`:
 
-*   **No redirects.** A 3xx response is returned as is. `FollowRedirects` (default `true`) only takes effect together with `RedirectInterceptor`; without one the client logs a one-time warning at construction. Add the interceptor, or set `FollowRedirects = false` to return 3xx on purpose.
+*   **No redirects.** A 3xx response is returned as is. `FollowRedirects` (default `true`) only takes effect together with `RedirectInterceptor`; without one a default client returns the 3xx silently, and a client that sets `FollowRedirects = true` explicitly logs a one-time warning at construction. Add the interceptor, or set `FollowRedirects = false` to return 3xx on purpose.
 *   **No `Accept-Encoding` and no decoding.** No compression is requested, and a `Content-Encoding` body you receive anyway is handed over undecoded. `DecompressionInterceptor` adds `Accept-Encoding` and decodes gzip and deflate with a size bound.
 *   **No cookies.** `Set-Cookie` is ignored and no `Cookie` header is sent. `CookieInterceptor` keeps a per-client jar.
 

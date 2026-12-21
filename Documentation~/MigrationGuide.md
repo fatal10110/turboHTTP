@@ -38,7 +38,7 @@ A `new UHttpClient()` has no interceptors. `UnityWebRequest` follows redirects, 
 
 | Behavior | Default client | To get it |
 | :--- | :--- | :--- |
-| Redirects | A 3xx response is returned as is (`FollowRedirects` is `true` but only `RedirectInterceptor` acts on it; construction logs a one-time warning without it) | `RedirectInterceptor`, or `FollowRedirects = false` to silence the warning |
+| Redirects | A 3xx response is returned as is (`FollowRedirects` is `true` but only `RedirectInterceptor` acts on it; construction logs a one-time warning only when `FollowRedirects = true` is set explicitly without it, a default client logs nothing) | `RedirectInterceptor`, or `FollowRedirects = false` to return 3xx on purpose |
 | Compression | No `Accept-Encoding` is sent and a `Content-Encoding` body is not decoded | `DecompressionInterceptor` |
 | Cookies | `Set-Cookie` is ignored, no `Cookie` header is sent | `CookieInterceptor` |
 | Relative URLs | `BaseUrl` is a prefix: `/users` and `users` are appended to `https://host/api` | include the version segment in `BaseUrl` |

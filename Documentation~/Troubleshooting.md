@@ -107,9 +107,9 @@ See [Transport](Modules/Transport.md#tls-failures) for how each TLS failure maps
 
 With Enter Play Mode set to skip domain reload (the default for new projects from Unity 6.6), static fields keep their values between Play sessions, and TurboHTTP disposes the previous session's default transport when a new session starts.
 
-A `UHttpClient` that uses the shared default transport (no `UHttpClientOptions.Transport`, and default `TlsBackend`, `ConnectionPool`, `Http2` and `Streaming` options) sends each request through the current default, so a client kept in a static field keeps working in the next session.
+A `UHttpClient` that uses the shared default transport (no `UHttpClientOptions.Transport`, and default `TlsBackend`, and no assigned `ConnectionPool`, `Http2` or `Streaming` option) sends each request through the current default, so a client kept in a static field keeps working in the next session.
 
-A client with its own transport keeps that transport, and the connections it opened, for its lifetime: one created with `UHttpClientOptions.Transport`, or with a non-default `TlsBackend`, `ConnectionPool`, `Http2` or `Streaming` option (the client then creates and owns a dedicated transport). TurboHTTP does not replace or dispose it between sessions, and if your code disposes it, the kept client fails with "Cannot access a disposed object". Create such clients once per session and dispose them when the next one starts:
+A client with its own transport keeps that transport, and the connections it opened, for its lifetime: one created with `UHttpClientOptions.Transport`, or with a non-default `TlsBackend`, or any assigned `ConnectionPool`, `Http2` or `Streaming` option (assigning a property counts as configuring the options even when the value equals its default; the client then creates and owns a dedicated transport). TurboHTTP does not replace or dispose it between sessions, and if your code disposes it, the kept client fails with "Cannot access a disposed object". Create such clients once per session and dispose them when the next one starts:
 
 ```csharp
 using System;
@@ -172,4 +172,4 @@ Sensitive header values are redacted by default (the default list plus every hea
 ### Library warnings on devices
 Failures TurboHTTP swallows on purpose (background cache stores, dispose-time errors) appear as
 `[TurboHTTP]` warnings in the Unity console and device logs. Route them elsewhere with
-`TurboHttpDiagnostics.SetSink(...)` (see Modules/Core.md, "Diagnostics").
+`UHttpDiagnostics.SetSink(...)` (`TurboHttpDiagnostics.SetSink` forwards to it; see Modules/Core.md, "Diagnostics").
