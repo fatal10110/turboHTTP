@@ -83,6 +83,10 @@ namespace TurboHTTP.Core
         private readonly object _disposeCallbackGate = new object();
         private Action _onDispose;
         private int _disposed;
+        // null until TryGetCharsetEncoding first runs, then the resolved Encoding or UnsupportedCharset.
+        private object _charsetResolution;
+
+        private static readonly object UnsupportedCharset = new object();
 
         /// <summary>Creates a buffered response. With <paramref name="bodyFromPool"/> the response owns <paramref name="body"/> and returns its array to the pool on <see cref="Dispose()"/>.</summary>
         public UHttpResponse(
@@ -205,18 +209,72 @@ namespace TurboHTTP.Core
         }
 
         /// <summary>
-        /// Detect the character encoding from the Content-Type header's charset parameter.
-        /// Falls back to UTF-8 if no charset is specified or the charset is not recognized.
+        /// Resolves the character encoding named by the Content-Type header's charset parameter.
         /// </summary>
+        /// <param name="encoding">
+        /// The encoding to decode the body with: UTF-8 when the Content-Type names no charset (or there is no
+        /// Content-Type), the named encoding when this runtime can decode it, or <c>null</c> when it cannot.
+        /// </param>
+        /// <returns>
+        /// <c>false</c> when a charset is named but this runtime has no encoding for it (an unknown name, or a code
+        /// page missing from the player, such as shift_jis without the I18N assemblies); <c>true</c> otherwise.
+        /// </returns>
         /// <remarks>
         /// The media type parameters are parsed (RFC 9110 Section 8.3.1): they are split on ';' outside
         /// quoted strings, the parameter name is matched to "charset" case-insensitively, and a
         /// quoted-string value is unquoted (Section 5.6.4). The first charset parameter wins; a parameter
         /// such as x-charset, or "charset=" inside another parameter's quoted value, is ignored.
+        /// ISO-8859-1 (and its registered aliases such as latin1) and windows-1252 are decoded by TurboHTTP itself,
+        /// so they resolve in every player. The result is resolved on the first call and cached for the
+        /// lifetime of the response; a later change to <see cref="Headers"/> is not seen. An unsupported charset
+        /// is reported once per process through the TurboHTTP diagnostics sink (<see cref="UHttpDiagnostics"/>).
         /// </remarks>
+        public bool TryGetCharsetEncoding(out Encoding encoding)
+        {
+            var resolution = Volatile.Read(ref _charsetResolution);
+            if (resolution == null)
+            {
+                // Racing first calls resolve the same header to the same answer; the first published one is kept.
+                resolution = ResolveCharsetEncoding(Headers.Get("Content-Type"));
+                resolution = Interlocked.CompareExchange(ref _charsetResolution, resolution, null) ?? resolution;
+            }
+
+            encoding = resolution as Encoding;
+            return encoding != null;
+        }
+
+        /// <summary>
+        /// Returns the character encoding named by the Content-Type header's charset parameter: UTF-8 when no
+        /// charset is named, or <c>null</c> when a charset is named that this runtime cannot decode.
+        /// See <see cref="TryGetCharsetEncoding"/> for the parsing and caching rules.
+        /// </summary>
+        /// <remarks>
+        /// Check the result for <c>null</c> before passing it to <see cref="GetBodyAsString(Encoding)"/>, which
+        /// throws <see cref="ArgumentNullException"/> for a null encoding.
+        /// </remarks>
+        public Encoding GetCharsetEncoding()
+        {
+            return TryGetCharsetEncoding(out var encoding) ? encoding : null;
+        }
+
+        /// <summary>
+        /// Detect the character encoding from the Content-Type header's charset parameter.
+        /// Falls back to UTF-8 if no charset is specified or the charset is not recognized.
+        /// </summary>
+        /// <remarks>
+        /// Kept for compatibility: the name reads as the HTTP Content-Encoding (gzip, br), and a charset this runtime
+        /// cannot decode silently becomes UTF-8 here. Use <see cref="GetCharsetEncoding"/> or
+        /// <see cref="TryGetCharsetEncoding"/>, which report it. An unsupported charset is still written once to the
+        /// diagnostics sink.
+        /// </remarks>
+        [Obsolete("Use GetCharsetEncoding or TryGetCharsetEncoding, which tell an unsupported charset from UTF-8.")]
         public Encoding GetContentEncoding()
         {
-            var contentType = Headers.Get("Content-Type");
+            return TryGetCharsetEncoding(out var encoding) ? encoding : Encoding.UTF8;
+        }
+
+        private static object ResolveCharsetEncoding(string contentType)
+        {
             if (string.IsNullOrEmpty(contentType))
                 return Encoding.UTF8;
 
@@ -224,13 +282,24 @@ namespace TurboHTTP.Core
             if (string.IsNullOrEmpty(charset))
                 return Encoding.UTF8;
 
+            var builtIn = SingleByteCharsetEncoding.FromName(charset);
+            if (builtIn != null)
+                return builtIn;
+
             try
             {
                 return Encoding.GetEncoding(charset);
             }
-            catch
+            catch (Exception ex)
             {
-                return Encoding.UTF8;
+                // Unity players link only the built-in encodings unless the project adds the I18N assemblies (#580).
+                // The charset name is peer-controlled header text, so it stays out of the message.
+                TurboDiagnostics.LogOnce(
+                    TurboDiagnostics.OnceUnsupportedCharset,
+                    "TurboHTTP: a response named a charset this runtime cannot decode (" + TurboDiagnostics.Describe(ex)
+                    + "); GetCharsetEncoding returns null for it. Code pages such as shift_jis need the I18N assemblies "
+                    + "in Unity players. Reported once.");
+                return UnsupportedCharset;
             }
         }
 
@@ -462,6 +531,148 @@ namespace TurboHTTP.Core
         {
             if (Volatile.Read(ref _disposed) != 0)
                 throw new ObjectDisposedException(nameof(UHttpResponse));
+        }
+
+        /// <summary>
+        /// ISO-8859-1 and windows-1252 decoded without <see cref="Encoding.GetEncoding(string)"/>, which can miss them
+        /// in a stripped player (#580). A character with no byte in the code page encodes as '?' (0x3F).
+        /// </summary>
+        private sealed class SingleByteCharsetEncoding : Encoding
+        {
+            // windows-1252 bytes 0x80-0x9F (the WHATWG and Windows table; the five unassigned bytes keep their C1 code
+            // point). Every other byte is the ISO-8859-1 code point of the same value.
+            private const string Windows1252High =
+                "\u20AC\u0081\u201A\u0192\u201E\u2026\u2020\u2021\u02C6\u2030\u0160\u2039\u0152\u008D\u017D\u008F"
+                + "\u0090\u2018\u2019\u201C\u201D\u2022\u2013\u2014\u02DC\u2122\u0161\u203A\u0153\u009D\u017E\u0178";
+
+            private static readonly SingleByteCharsetEncoding Latin1 =
+                new SingleByteCharsetEncoding(28591, "iso-8859-1", "Western European (ISO)", null);
+
+            private static readonly SingleByteCharsetEncoding Windows1252 =
+                new SingleByteCharsetEncoding(1252, "windows-1252", "Western European (Windows)", Windows1252High);
+
+            private readonly string _webName;
+            private readonly string _encodingName;
+            private readonly string _high;
+
+            private SingleByteCharsetEncoding(int codePage, string webName, string encodingName, string high)
+                : base(codePage)
+            {
+                _webName = webName;
+                _encodingName = encodingName;
+                _high = high;
+            }
+
+            /// <summary>
+            /// The encoding for an ISO-8859-1 alias registered with IANA, or a windows-1252 label; otherwise null.
+            /// </summary>
+            internal static Encoding FromName(string charset)
+            {
+                switch (charset.ToLowerInvariant())
+                {
+                    case "iso-8859-1":
+                    case "iso_8859-1":
+                    case "iso_8859-1:1987":
+                    case "iso-ir-100":
+                    case "latin1":
+                    case "l1":
+                    case "ibm819":
+                    case "cp819":
+                    case "csisolatin1":
+                        return Latin1;
+                    case "windows-1252":
+                    case "cswindows1252":
+                    case "cp1252":
+                    case "x-cp1252":
+                        return Windows1252;
+                    default:
+                        return null;
+                }
+            }
+
+            public override string WebName => _webName;
+            public override string BodyName => _webName;
+            public override string HeaderName => _webName;
+            public override string EncodingName => _encodingName;
+            public override bool IsSingleByte => true;
+
+            public override int GetByteCount(char[] chars, int index, int count)
+            {
+                CheckRange(chars, index, count, nameof(chars));
+                return count;
+            }
+
+            public override int GetBytes(char[] chars, int charIndex, int charCount, byte[] bytes, int byteIndex)
+            {
+                CheckRange(chars, charIndex, charCount, nameof(chars));
+                CheckOutput(bytes, byteIndex, charCount, nameof(bytes));
+                for (var i = 0; i < charCount; i++)
+                    bytes[byteIndex + i] = ToByte(chars[charIndex + i]);
+                return charCount;
+            }
+
+            public override int GetCharCount(byte[] bytes, int index, int count)
+            {
+                CheckRange(bytes, index, count, nameof(bytes));
+                return count;
+            }
+
+            public override int GetChars(byte[] bytes, int byteIndex, int byteCount, char[] chars, int charIndex)
+            {
+                CheckRange(bytes, byteIndex, byteCount, nameof(bytes));
+                CheckOutput(chars, charIndex, byteCount, nameof(chars));
+                for (var i = 0; i < byteCount; i++)
+                {
+                    var b = bytes[byteIndex + i];
+                    chars[charIndex + i] = _high != null && b >= 0x80 && b < 0xA0 ? _high[b - 0x80] : (char)b;
+                }
+
+                return byteCount;
+            }
+
+            public override int GetMaxByteCount(int charCount)
+            {
+                if (charCount < 0)
+                    throw new ArgumentOutOfRangeException(nameof(charCount));
+                return charCount;
+            }
+
+            public override int GetMaxCharCount(int byteCount)
+            {
+                if (byteCount < 0)
+                    throw new ArgumentOutOfRangeException(nameof(byteCount));
+                return byteCount;
+            }
+
+            private byte ToByte(char c)
+            {
+                if (_high == null)
+                    return c <= '\u00FF' ? (byte)c : (byte)'?';
+
+                if (c < '\u0080' || (c >= '\u00A0' && c <= '\u00FF'))
+                    return (byte)c;
+
+                var index = _high.IndexOf(c);
+                return index >= 0 ? (byte)(0x80 + index) : (byte)'?';
+            }
+
+            private static void CheckRange<T>(T[] array, int index, int count, string name)
+            {
+                if (array == null)
+                    throw new ArgumentNullException(name);
+                if (index < 0 || count < 0 || index > array.Length - count)
+                    throw new ArgumentOutOfRangeException(name);
+            }
+
+            private static void CheckOutput<T>(T[] array, int index, int count, string name)
+            {
+                if (array == null)
+                    throw new ArgumentNullException(name);
+                if (index < 0 || index > array.Length)
+                    throw new ArgumentOutOfRangeException(name);
+                if (array.Length - index < count)
+                    throw new ArgumentException("The output buffer is too small.", name);
+            }
         }
     }
 }
