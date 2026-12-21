@@ -557,7 +557,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = trailerBlock.Length
                 }, cts.Token);
 
-                var response = await responseTask;
+                using var response = await responseTask;
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
                 Assert.AreEqual("hello", response.GetBodyAsString());
                 Assert.IsNull(response.Headers.Get("grpc-status"));

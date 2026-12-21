@@ -455,14 +455,18 @@ namespace TurboHTTP.Transport.Http2
             return source != null ? source.Task : Task.FromResult(true);
         }
 
+        // Both signals leave the completed source in place, first one wins: the read loop may process the
+        // response before the dispatch, still returning from its HEADERS write, starts the wait, which must
+        // then see the outcome (a final response means no body, RFC 9110 Section 10.1.1). PrepareForPool
+        // clears it.
         public void SignalExpectContinueContinue()
         {
-            Interlocked.Exchange(ref _expectContinueSource, null)?.TrySetResult(true);
+            Volatile.Read(ref _expectContinueSource)?.TrySetResult(true);
         }
 
         public void SignalExpectContinueFinalResponse()
         {
-            Interlocked.Exchange(ref _expectContinueSource, null)?.TrySetResult(false);
+            Volatile.Read(ref _expectContinueSource)?.TrySetResult(false);
         }
 
         public void AppendTrailers(HttpHeaders trailers)
