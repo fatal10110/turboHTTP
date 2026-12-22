@@ -665,7 +665,7 @@ namespace TurboHTTP.Transport.Proxy
             if (headers == null)
                 return copy;
 
-            foreach (var field in headers)
+            foreach (var field in headers.Pairs)
             {
                 copy.Add(field.Key, IsSensitiveHeader(field.Key) ? RedactedHeaderValue : field.Value);
             }

@@ -54,13 +54,13 @@ namespace TurboHTTP.Transport.Http1
 
         /// <summary>
         /// Reads the body length from every Content-Length value with the HTTP/1.1 parser's rule
-        /// (<see cref="HttpFieldList.ParseContentLength"/>, RFC 9110 section 8.6, RFC 9112 section 6.3
-        /// rule 5): false when the field is absent, a value is not a decimal length, or the values
+        /// (<see cref="HttpFieldList.ParseContentLength(HttpHeaders.FieldValues, out long)"/>, RFC 9110
+        /// section 8.6, RFC 9112 section 6.3 rule 5): false when the field is absent, a value is not a decimal length, or the values
         /// disagree (#624). Repeated identical values, on one line or several, are one length.
         /// </summary>
         internal bool TryGetContentLength(out long length)
         {
-            return HttpFieldList.ParseContentLength(Headers.GetValues("Content-Length"), out length) ==
+            return HttpFieldList.ParseContentLength(Headers.GetFieldValues("Content-Length"), out length) ==
                 ContentLengthParseResult.Valid;
         }
 

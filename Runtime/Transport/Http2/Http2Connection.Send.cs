@@ -810,13 +810,14 @@ namespace TurboHTTP.Transport.Http2
                 return null;
 
             List<(string Name, string Value)> fields = null;
-            foreach (var name in trailers.Names)
+            foreach (var field in trailers.Fields)
             {
+                var name = field.Name;
                 if (TrailerFieldValidator.IsProhibitedTrailer(name))
                     continue;
 
                 var lowerName = ToLowerAsciiHeaderName(name);
-                var values = trailers.GetValues(name);
+                var values = field.Values;
                 for (int i = 0; i < values.Count; i++)
                 {
                     ValidateRequestField(name, values[i]);
@@ -965,7 +966,7 @@ namespace TurboHTTP.Transport.Http2
             var headers = request.Headers;
             if (headers.Contains("Host"))
             {
-                var values = headers.GetValues("Host");
+                var values = headers.GetFieldValues("Host");
                 if (values.Count > 1)
                 {
                     // As on HTTP/1.1 (RFC 9112 Section 3.2, #669): one Host, so one :authority.

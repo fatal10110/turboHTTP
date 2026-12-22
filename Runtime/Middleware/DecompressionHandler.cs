@@ -862,7 +862,7 @@ namespace TurboHTTP.Middleware
             if (headers == null)
                 return CompressionResolution.PassThrough;
 
-            var fieldLines = headers.GetValues("Content-Encoding");
+            var fieldLines = headers.GetFieldValues("Content-Encoding");
             if (fieldLines.Count == 0)
                 return CompressionResolution.PassThrough;
 

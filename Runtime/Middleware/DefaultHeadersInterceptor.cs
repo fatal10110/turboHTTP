@@ -65,8 +65,9 @@ namespace TurboHTTP.Middleware
                     if (_defaultHeaders.Count > 0)
                     {
                         var boundOrigin = IsBoundOrigin(request, context);
-                        foreach (var name in _defaultHeaders.Names)
+                        foreach (var field in _defaultHeaders.Fields)
                         {
+                            var name = field.Name;
                             if (!boundOrigin &&
                                 (IsCredentialHeader(name) ||
                                  RedirectInterceptor.IsListedCrossOriginStrippedHeader(request.Metadata, name)))
@@ -75,13 +76,10 @@ namespace TurboHTTP.Middleware
                             if (!_overrideExisting && request.Headers.Contains(name))
                                 continue;
 
-                            var values = _defaultHeaders.GetValues(name);
-                            if (values.Count == 0)
-                                continue;
-
                             if (ReferenceEquals(requestForNext, request))
                                 requestForNext = request.CreateDerived();
 
+                            var values = field.Values;
                             requestForNext.Headers.Set(name, values[0]);
                             for (int i = 1; i < values.Count; i++)
                                 requestForNext.Headers.Add(name, values[i]);
