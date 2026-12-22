@@ -638,44 +638,53 @@ namespace TurboHTTP.Transport.Http2
             var normalizedException = TransportFailure.Map(
                 exception ?? new InvalidOperationException("HTTP/2 stream failed."));
 
-            TryFailExpectContinueWait(normalizedException);
-
             // Transport/protocol failures stay fault-shaped even after response start so
             // middleware and callers continue to observe them as network errors. Losing the outcome claim
             // to TryStartResponse means its body source is already published (#728); winning it means
             // no OnResponseStart can follow.
-            if (Interlocked.CompareExchange(ref _outcome, OutcomeFailed, OutcomePending) == OutcomeResponseStarted)
-            {
+            int previousOutcome = Interlocked.CompareExchange(ref _outcome, OutcomeFailed, OutcomePending);
+            if (previousOutcome == OutcomeResponseStarted)
                 ResponseBodySource?.Fault(normalizedException);
-                return;
-            }
+            else if (previousOutcome == OutcomePending)
+                ReportFailure(normalizedException);
 
+            // OutcomeFailed: an earlier Fail or Cancel completes the dispatch, and the first one decides
+            // whether the request is replayed.
+
+            // Last, so a dispatch resumed by it finds the failure already queued or signalled (#1688).
+            TryFailExpectContinueWait(normalizedException);
+        }
+
+        // Runs once per attempt, on the thread that moved _outcome from pending to failed.
+        private void ReportFailure(UHttpException failure)
+        {
             // A replayable failure before the response started is not delivered to the handler: the
             // dispatch rethrows it, and RawSocketTransport either replays the request or reports it
             // through OnResponseError itself, so the handler sees exactly one outcome.
-            if (normalizedException is Http2RetryableRequestException)
+            if (failure is Http2RetryableRequestException)
             {
-                TrySetException(normalizedException);
+                TrySetException(failure);
                 return;
             }
 
             // OnResponseError runs the handler chain too, and most callers are on the read loop
             // (RST_STREAM before HEADERS, malformed responses, flow-control errors), so it is queued like
-            // the response start (#29). Only the first failure is delivered: the handler sees one outcome.
+            // the response start (#29). Nothing is queued once the dispatch claimed the report.
             // The work item owns one lifetime reference; every caller holds a lease or the dispatch's
             // reference, so the count is positive here.
             if (Interlocked.Exchange(ref _responseErrorQueued, 1) != 0)
                 return;
 
-            _pendingResponseError = normalizedException;
+            _pendingResponseError = failure;
             Interlocked.Increment(ref _lifetimeRefCount);
             ThreadPool.QueueUserWorkItem(s_invokeResponseError, this);
         }
 
         /// <summary>
-        /// Called by the dispatch before it leaves with a failure the transport may answer with a replay.
-        /// Returns false when <see cref="Fail"/> already queued OnResponseError for the handler: the caller is
-        /// told that the request failed, so it must not be sent again. Otherwise the claim stands, and a later
+        /// Called by the dispatch before it leaves with a failure or a cancellation, which the transport
+        /// answers with a replay or reports. Returns false when <see cref="Fail"/> already queued
+        /// OnResponseError for the handler: the dispatch must then neither report nor replay, and
+        /// <see cref="CompletionTask"/> carries the outcome. Otherwise the claim stands, and a later
         /// <see cref="Fail"/> reports nothing.
         /// </summary>
         public bool TryClaimUnreportedFailure() => Interlocked.Exchange(ref _responseErrorQueued, 1) == 0;
