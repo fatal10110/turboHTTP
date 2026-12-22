@@ -19,6 +19,12 @@
 # ProjectSettings.asset. Env: UNITY_DEVICE_TEST_PROJECT (default <cache>/device-testproj),
 # UNITY_DEVICE_PACKAGE_COPY (default <cache>/device-package): never run-tests.sh's project, which must not
 # get the device-only files; TURBOHTTP_DEVICE_TEST_WAIT_MIN (default 120) bounds the device-side wait.
+# The wait also stops a run that cannot end (#1658), with exit 6 and no result:
+#   TURBOHTTP_DEVICE_SHELL_CHECKS      (15)  checks in a row on which the device did not answer adb shell
+#   TURBOHTTP_DEVICE_SHELL_TIMEOUT_S   (30)  seconds one such check may take
+#   TURBOHTTP_DEVICE_START_WAIT_S     (600)  seconds of the wait without a heartbeat that names a running test
+#   TURBOHTTP_DEVICE_HEARTBEAT_WAIT_S (600)  seconds without a new heartbeat once a test has started
+# A player the last two stop is left running (stop it as above).
 # A player of an earlier run still running its tests on the device is never replaced: the script exits 2 before
 # it touches the device (stop it with adb shell am force-stop com.turbohttp.devicetests). With --serial, a launch
 # that starts no process (a parental-control or other lock screen holding the focus) exits 2 naming the
@@ -28,11 +34,12 @@
 # complete process listings without it, device_poll_s apart).
 # The player logs a TURBOHTTP_DEVICE_HEARTBEAT line every 15 s (#1297); after the wait the script prints their summary and
 # a "run-device-tests: STALL SUSPECTED (<kind>) ..." line per stalled episode (summarize_heartbeats.py), and during a
-# stall it saves a native thread dump and the host load next to the device log. A stall does not change the exit code:
-# rerun the run instead of counting it.
+# stall it saves a native thread dump and the host load next to the device log. A stall flag does not change the exit
+# code: rerun the run instead of counting it.
 # Exit codes as run-tests.sh: 0 pass, 1 failures, 2 setup error, 3 Unity unavailable, 4 skip or total gate (an unfiltered
 # run is held to the Player-Android entries of Tools~/unity/skip-baseline.txt, #341, #903), 5 WSL interop unavailable
-# (from WSL: cmd.exe, adb.exe or Unity.exe did not start through about two minutes of retries, wsl-interop.sh, #355).
+# (from WSL: cmd.exe, adb.exe or Unity.exe did not start through about two minutes of retries, wsl-interop.sh, #355),
+# 6 run stopped by one of the bounds above: not a test result.
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -43,6 +50,12 @@ repo="$(cd "$(dirname "$0")/../.." && pwd)"
 # Seconds between the device-side wait's checks and between the launch checks (the tool tests set both to 0).
 device_poll_s="${device_poll_s:-20}"
 launch_poll_s="${launch_poll_s:-2}"
+# Bounds of the device-side wait (#1658, header).
+stopped_exit=6
+shell_checks="${TURBOHTTP_DEVICE_SHELL_CHECKS:-15}"
+shell_timeout_s="${TURBOHTTP_DEVICE_SHELL_TIMEOUT_S:-30}"
+start_wait_s="${TURBOHTTP_DEVICE_START_WAIT_S:-600}"
+heartbeat_wait_s="${TURBOHTTP_DEVICE_HEARTBEAT_WAIT_S:-600}"
 baseline_key=Player-Android; filter=""; category=""; integration=0; stripping=High; arch=arm64; serial=""; skip_build=0
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -60,6 +73,15 @@ case "$stripping" in Low|High) ;; *) echo "run-device-tests: --stripping Low|Hig
 case "$arch" in arm64|armv7|x86_64) ;; *) echo "run-device-tests: --arch arm64|armv7|x86_64" >&2; exit 2 ;; esac
 if [ "$category" = ExternalNetwork ]; then integration=1; fi
 if [ "$skip_build" = 1 ] && [ -z "$serial" ]; then echo "run-device-tests: --skip-build needs --serial" >&2; exit 2; fi
+# The count and the call timeout start at 1 (timeout 0 would be no bound); a wait of 0 judges at the first check.
+require_bound() {  # $1: the variable's name after TURBOHTTP_DEVICE_, $2: its value, $3: the least allowed
+  [[ $2 =~ ^[0-9]{1,9}$ ]] && [ "$2" -ge "$3" ] && return 0
+  echo "run-device-tests: TURBOHTTP_DEVICE_$1 takes a whole number of at least $3" >&2; exit 2
+}
+require_bound SHELL_CHECKS "$shell_checks" 1
+require_bound SHELL_TIMEOUT_S "$shell_timeout_s" 1
+require_bound START_WAIT_S "$start_wait_s" 0
+require_bound HEARTBEAT_WAIT_S "$heartbeat_wait_s" 0
 
 unity="${UNITY_PATH:-}"
 if [ -z "$unity" ] || [ ! -x "$unity" ]; then
@@ -99,9 +121,14 @@ adb_exe="$engines/AndroidPlayer/SDK/platform-tools/adb.exe"
 [ -n "$adb_exe" ] || { echo "run-device-tests: no adb (editor Android SDK under $engines, or PATH)" >&2; exit 2; }
 adb_target=()
 if [ -n "$serial" ]; then adb_target=(-s "$serial"); fi
-# Each call is bounded (where timeout exists): a frozen device or emulator otherwise blocks adb forever.
-adb_timeout=()
-if command -v timeout >/dev/null 2>&1; then adb_timeout=(timeout 120); fi
+# Each call is bounded: a frozen device or emulator otherwise blocks adb forever. Stock macOS has no timeout(1);
+# perl's alarm survives the exec and ends the call there.
+adb_timeout=(); probe_timeout=()
+if command -v timeout >/dev/null 2>&1; then
+  adb_timeout=(timeout 120); probe_timeout=(timeout "$shell_timeout_s")
+elif command -v perl >/dev/null 2>&1; then
+  adb_timeout=(perl -e 'alarm shift; exec @ARGV' 120); probe_timeout=(perl -e 'alarm shift; exec @ARGV' "$shell_timeout_s")
+fi
 # A failed call is tried 5 times, wsl_poll_s (2 s) apart, then returns 1. From WSL a failure while cmd.exe does not
 # answer either is an interop outage (#355): those tries do not count and wait with the wsl-interop.sh back-off,
 # and after wsl_tries of them adbr returns wsl_interop_exit (5).
@@ -492,6 +519,14 @@ pull_results() {
 }
 # Exits 5 for a WSL interop outage (adbr status $1), naming the adb step $2; any other status returns.
 interop_exit() { wsl_exit_if_interop "$1" run-device-tests "adb.exe did not start ($2)"; }
+# Whether the device's shell answers one call, tried once and bounded by probe_timeout: adbr retries a hung shell
+# for about ten minutes per call, too slow to count checks with (#1658).
+shell_answers() {
+  local out
+  out="$(${probe_timeout[@]+"${probe_timeout[@]}"} "$adb_exe" ${adb_target[@]+"${adb_target[@]}"} \
+    shell echo turbohttp-alive 2>/dev/null)" || true
+  [[ $out == *turbohttp-alive* ]]
+}
 # Wakes the screen and stops on a lock screen that stays: an app behind the lock screen may be frozen (#325).
 wake_screen() {
   adbr shell input keyevent KEYCODE_WAKEUP >/dev/null || true
@@ -509,7 +544,8 @@ launch_player() {
   }
 }
 # After a launch: y once the process shows (launch_poll_s apart, 30 checks), n when every check gave a complete
-# answer without it, and nothing when some check got no answer (unknown: never read as "did not start").
+# answer without it, and nothing when some check got no answer (unknown: never read as "did not start"). A check
+# without an answer from a shell that does not answer either ends the checks: the wait bounds that (#1658).
 await_process() {
   local complete=0 state rc
   for _ in $(seq 1 30); do
@@ -518,6 +554,7 @@ await_process() {
     case "$state" in
       y) echo y; return 0 ;;
       n) complete=$((complete + 1)) ;;
+      *) shell_answers || return 0 ;;
     esac
     sleep "$launch_poll_s"
   done
@@ -534,6 +571,7 @@ await_run_start() {
     case "$logged" in
       y) echo y; return 0 ;;
       n) complete=$((complete + 1)) ;;
+      *) shell_answers || return 0 ;;
     esac
     sleep "$launch_poll_s"
   done
@@ -707,15 +745,63 @@ check_stall() {
   echo "run-device-tests: stall suspected ($flag); host load, threads and native dump in $f"
 }
 
+# Progress bound (#1658): a player whose process lives can still never start its tests, or stop. The newest
+# heartbeat says which: its test= stays empty until the first test starts, and its n and up_s move on every one
+# (every 15 s, also while a test blocks the main thread). Sets stop_reason when
+#   no heartbeat has named a running test within start_wait_s of the wait, or
+#   no new heartbeat came for heartbeat_wait_s, on at least 3 checks in a row (a resumed host needs a moment).
+# A verdict needs a fresh dump of the Unity log to agree: the polled device log has nothing before Android 7 and
+# falls behind a guest clock that stepped back. A dump that failed or came back empty decides nothing.
+newest_beat() { grep -aoE 'TURBOHTTP_DEVICE_HEARTBEAT (n|error)=.*' "$@" | tail -n 1 || true; }
+test_named() { [[ $1 =~ \ test=[^[:space:]] ]]; }
+log_beat=""; dump_beat=""; beat_at=0; stale=0; test_started=0
+check_progress() {
+  local now beat dump
+  now="$(date +%s)"
+  beat="$(newest_beat "$devlog")"
+  # The player's heartbeat thread died, so silence says nothing: only the overall deadline is left.
+  case "$beat" in 'TURBOHTTP_DEVICE_HEARTBEAT error='*) return 0 ;; esac
+  if [ -n "$beat" ] && [ "$beat" != "$log_beat" ]; then
+    log_beat="$beat"; beat_at="$now"; stale=0
+    if test_named "$beat"; then test_started=1; fi
+  else
+    stale=$((stale + 1))
+  fi
+  if [ "$test_started" = 1 ]; then
+    [ "$stale" -ge 3 ] && [ $((now - beat_at)) -ge "$heartbeat_wait_s" ] || return 0
+  else
+    [ $((now - wait_start)) -ge "$start_wait_s" ] || return 0
+  fi
+  dump="$(adbr logcat -d -s Unity:V)" || return 0
+  [ -n "$dump" ] || return 0
+  beat="$(newest_beat <<<"$dump")"
+  case "$beat" in 'TURBOHTTP_DEVICE_HEARTBEAT error='*) return 0 ;; esac
+  if [ "$test_started" = 0 ]; then
+    if test_named "$beat"; then
+      test_started=1; dump_beat="$beat"; beat_at="$now"; stale=0
+    elif [ -n "$beat$log_beat" ]; then
+      stop_reason="no test started within $start_wait_s s (the heartbeats name no running test)"
+    else
+      stop_reason="no test started within $start_wait_s s (no heartbeat was logged)"
+    fi
+  elif [ -n "$beat" ] && [ "$beat" != "$log_beat" ] && [ "$beat" != "$dump_beat" ]; then
+    dump_beat="$beat"; beat_at="$now"; stale=0
+  else
+    stop_reason="no new heartbeat for $heartbeat_wait_s s"
+  fi
+}
+
 # The player keeps running when the editor gives up on the player connection: wait for the device-side
 # result file and pull it. The wait ends early when the player process is gone (never installed after a
-# compile or build error, or crashed); TURBOHTTP_DEVICE_TEST_WAIT_MIN (default 120 minutes, the full suite
-# took 70 on a OnePlus 7) only bounds a player that hangs.
+# compile or build error, or crashed), or when the device or the run stopped moving (stop_reason, #1658);
+# TURBOHTTP_DEVICE_TEST_WAIT_MIN (default 120 minutes, the full suite took 70 on a OnePlus 7) bounds the rest.
+stop_reason=""
 if [ ! -f "$xml" ]; then
   echo "run-device-tests: no results over the player connection; waiting for the device-side result file"
   : > "$devlog"
   deadline=$(( $(date +%s) + ${TURBOHTTP_DEVICE_TEST_WAIT_MIN:-120} * 60 ))
-  left=0; gone=0; unknown=0; found=0
+  left=0; gone=0; unknown=0; found=0; mute=0
+  wait_start="$(date +%s)"
   while :; do
     if [ "$(date +%s)" -ge "$deadline" ]; then
       echo "run-device-tests: no result file within ${TURBOHTTP_DEVICE_TEST_WAIT_MIN:-120} minutes; the player" \
@@ -734,19 +820,32 @@ if [ ! -f "$xml" ]; then
       continue
     fi
     left=0
+    # One short check goes first: every call below retries for minutes on a hung shell (a wedged guest keeps its
+    # serial on adb). From WSL, adb.exe not starting is an interop outage (#355), not the device's silence.
+    if ! shell_answers; then
+      if [ "$win" != 1 ] || wsl_interop_up; then mute=$((mute + 1)); fi
+      if [ "$mute" -ge "$shell_checks" ]; then
+        stop_reason="the device did not answer adb shell on $mute checks in a row (restart it)"
+        break
+      fi
+      sleep "$device_poll_s"
+      continue
+    fi
+    mute=0
     poll_devlog
     if results_on_device; then found=1; break; fi
     check_stall
     # Only complete answers without the process mean the player is gone, three in a row; an unknown answer
     # (adb failed, empty or truncated output) neither counts nor resets, and keeps waiting.
     case "$(player_running)" in
-      y) gone=0; unknown=0 ;;
+      y) gone=0; unknown=0; check_progress ;;
       '')
         unknown=$(( unknown + 1 ))
         if [ "$unknown" = 3 ]; then
           echo "run-device-tests: adb gave no answer to the process check 3 times in a row; still waiting" \
             "(another adb client may have restarted the shared adb server)"
         fi
+        check_progress
         ;;
       n)
         unknown=0
@@ -757,14 +856,18 @@ if [ ! -f "$xml" ]; then
         fi
         ;;
     esac
+    [ -z "$stop_reason" ] || break
     sleep "$device_poll_s"
   done
+  # A device that left adb or stopped answering is not asked again: each call would take minutes to fail.
+  reachable=1
+  if [ "$left" -ge 2 ] || [ "$mute" -ge "$shell_checks" ]; then reachable=0; fi
   # Also after the deadline: a player that just finished may have written the file since the last check.
-  if [ "$left" -lt 2 ]; then pull_results "$found"; fi
+  if [ "$reachable" = 1 ]; then pull_results "$found"; fi
   # A player that wrote its result file is done, but it does not always quit: stop it so it does not hold
   # the device (and a next run need not replace it).
   if [ -s "$xml" ]; then adbr shell am force-stop "$pkg_id" >/dev/null || true; fi
-  if [ "$left" -lt 2 ]; then
+  if [ "$reachable" = 1 ]; then
     adbr logcat -d -s Unity:V | grep -E "TURBOHTTP_DEVICE_(RUN|FAIL)" | sed 's/^/  device: /' | head -60 || true
     # The last poll, up to the end of the run. When no poll got an answer, one end-of-run dump is the fallback.
     poll_devlog
@@ -774,7 +877,7 @@ if [ ! -f "$xml" ]; then
   fi
   # Keep the device log of every run: the device (an emulator) may be gone afterwards, and a device that left
   # adb still leaves what the polls took before it went.
-  if [ "$left" -lt 2 ] || [ -s "$devlog" ]; then
+  if [ "$reachable" = 1 ] || [ -s "$devlog" ]; then
     echo "run-device-tests: device log $devlog"
     # Reporting only (#1297): a stalled run keeps its exit code, but its STALL SUSPECTED line says to rerun it.
     python3 "$repo/Tools~/unity/summarize_heartbeats.py" --prefix "run-device-tests: " "$devlog" || true
@@ -791,6 +894,14 @@ if [ ! -f "$xml" ]; then
   fi
 fi
 
+# A stopped run is neither a pass nor a test failure. A result file that arrived after all counts as usual.
+if [ -n "$stop_reason" ] && [ ! -f "$xml" ]; then
+  if [ "$reachable" = 1 ]; then
+    echo "run-device-tests: the player may still be running; stop it with adb ${serial:+-s $serial }shell am force-stop $pkg_id"
+  fi
+  echo "run-device-tests: run stopped: $stop_reason; not a test result, rerun it (exit $stopped_exit)"
+  exit "$stopped_exit"
+fi
 if [ ! -f "$xml" ]; then
   echo "run-device-tests: no results (Unity exit $code; compile or build error, player crash, or wait timeout); see $log"
   grep -E "error CS[0-9]+" "$log" | head -20 || true
