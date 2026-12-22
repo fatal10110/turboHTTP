@@ -116,10 +116,7 @@ namespace TurboHTTP.Transport.Http2
 
         /// <summary>Moves the last inbound activity into the past (tests only: no wall-clock waits).</summary>
         internal void BackdateInboundActivityForTest(TimeSpan by) =>
-            Interlocked.Add(ref _lastInboundTimestamp, -ToStopwatchTicks(by));
-
-        private static long ToStopwatchTicks(TimeSpan value) =>
-            value <= TimeSpan.Zero ? 0 : Math.Max(1, (long)(value.TotalSeconds * Stopwatch.Frequency));
+            Interlocked.Add(ref _lastInboundTimestamp, -Http2MonotonicClock.ToTimestampTicks(by));
 
         /// <summary>
         /// The PING probe in flight, or a new one. The probe runs under the connection token, not a

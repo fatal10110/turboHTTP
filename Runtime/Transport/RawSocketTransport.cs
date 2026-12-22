@@ -791,12 +791,6 @@ namespace TurboHTTP.Transport
         }
 
         /// <summary>
-        /// The <see cref="UHttpErrorType.NetworkError"/> message of a request the transport's Dispose ended
-        /// (#858), shared with the HTTP/2 body that Dispose ends after the response started (#1338).
-        /// </summary>
-        internal const string TransportDisposedMessage = "The transport was disposed while the request was in flight.";
-
-        /// <summary>
         /// Maps a failure of one dispatch attempt to the error model: the caller's cancellation is an
         /// <see cref="OperationCanceledException"/>, the request deadline (<paramref name="timeoutCts"/>
         /// without the caller's token) a <see cref="UHttpErrorType.Timeout"/>, anything else a
@@ -824,10 +818,7 @@ namespace TurboHTTP.Transport
                 !(ex is HandlerCallbackException) &&
                 (!(ex is UHttpException inner) || inner.HttpError?.Type == UHttpErrorType.Timeout))
             {
-                return new UHttpException(new UHttpError(
-                    UHttpErrorType.NetworkError,
-                    TransportDisposedMessage,
-                    ex));
+                return TransportFailure.TransportDisposed(ex);
             }
 
             switch (ex)
@@ -839,7 +830,7 @@ namespace TurboHTTP.Transport
                     if (mapped.HttpError != null && mapped.HttpError.Type == UHttpErrorType.NetworkError)
                     {
                         if (timedOut)
-                            return CreateRequestTimeout(request, mapped);
+                            return RequestTimeoutError.Create(request.Timeout, mapped);
                         if (callerCanceled)
                             return new OperationCanceledException("Request was cancelled", mapped, cancellationToken);
                     }
@@ -853,7 +844,7 @@ namespace TurboHTTP.Transport
                     // Neither the caller nor the deadline cancelled: a library-internal cancellation (a
                     // connection or stream torn down) is a network failure, never an
                     // OperationCanceledException the caller did not ask for (#409).
-                    return new UHttpException(new UHttpError(UHttpErrorType.NetworkError, ex.Message, ex));
+                    return TransportFailure.NetworkError(ex);
                 case OperationCanceledException _:
                 case IOException _ when timedOut || callerCanceled:
                 case SocketException _ when timedOut || callerCanceled:
@@ -862,7 +853,7 @@ namespace TurboHTTP.Transport
                 case Http11RequestException _ when (timedOut || callerCanceled) &&
                     (ex.InnerException is IOException || ex.InnerException is SocketException):
                     return timedOut
-                        ? CreateRequestTimeout(request, null)
+                        ? RequestTimeoutError.Create(request.Timeout)
                         : new OperationCanceledException("Request was cancelled", cancellationToken);
                 case TlsHandshakeException tls:
                     // A classified handshake failure (#906): only a certificate verdict is a
@@ -904,12 +895,6 @@ namespace TurboHTTP.Transport
                     return UHttpErrorType.Unknown;
             }
         }
-
-        private static UHttpException CreateRequestTimeout(UHttpRequest request, Exception inner) =>
-            new UHttpException(new UHttpError(
-                UHttpErrorType.Timeout,
-                $"Request timed out after {request.Timeout.TotalSeconds}s",
-                inner));
 
         /// <summary>
         /// Sends a request through an HTTP proxy (forward for HTTP, CONNECT tunnel for HTTPS).

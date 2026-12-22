@@ -1,6 +1,7 @@
 #pragma warning disable UAL0010, UAL0013 // Unity 6.7 domain-reload analyzer (#1327)
 using System;
 using System.Collections.Generic;
+using System.Text;
 
 namespace TurboHTTP.Transport.Internal
 {
@@ -10,7 +11,10 @@ namespace TurboHTTP.Transport.Internal
     /// </summary>
     internal static class TrailerFieldValidator
     {
-        internal static readonly HashSet<string> ProhibitedResponseTrailers =
+        // One set for both directions, so framing, routing, authentication and representation metadata
+        // never migrate into trailers on either path. Narrowing one side later should happen as an explicit
+        // transport decision. Private and never written after initialization, so concurrent reads are safe.
+        private static readonly HashSet<string> s_prohibitedTrailers =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
                 "Transfer-Encoding",
@@ -48,34 +52,54 @@ namespace TurboHTTP.Transport.Internal
                 "Vary"
             };
 
-        // Requests currently use the same conservative forbidden set as responses so framing,
-        // routing, authentication, and representation metadata never migrate into trailers on
-        // either path. Narrowing this set later should happen as an explicit transport decision.
-        internal static readonly HashSet<string> ProhibitedRequestTrailers =
-            new HashSet<string>(ProhibitedResponseTrailers, StringComparer.OrdinalIgnoreCase);
-
-        internal static bool IsProhibitedRequestTrailer(string name)
+        /// <summary>
+        /// True for a name that is never sent in, and never used from, a trailer section (RFC 9110
+        /// Section 6.5.1), case-insensitive; false for null.
+        /// </summary>
+        internal static bool IsProhibitedTrailer(string name)
         {
-            return ProhibitedRequestTrailers.Contains(name);
+            return name != null && s_prohibitedTrailers.Contains(name);
         }
+
+        /// <summary>
+        /// The Trailer header field value both protocols announce: the declared names, comma-joined, without
+        /// the prohibited ones, which are never sent (RFC 9110 Section 6.6.2, #635). Null when none remains,
+        /// so no field is sent. Allocates only for two or more names.
+        /// </summary>
+        internal static string BuildTrailerHeaderValue(IReadOnlyList<string> declaredNames) =>
+            JoinNames(declaredNames, prohibited: false);
 
         /// <summary>
         /// The declared request trailer names that are prohibited (and so neither announced in the
         /// Trailer header field nor sent), comma-joined, or null when there is none (#635).
         /// </summary>
-        internal static string GetProhibitedRequestTrailers(IReadOnlyList<string> declaredNames)
+        internal static string GetProhibitedRequestTrailers(IReadOnlyList<string> declaredNames) =>
+            JoinNames(declaredNames, prohibited: true);
+
+        private static string JoinNames(IReadOnlyList<string> names, bool prohibited)
         {
-            if (declaredNames == null)
+            if (names == null)
                 return null;
 
-            string omitted = null;
-            for (int i = 0; i < declaredNames.Count; i++)
+            string single = null;
+            StringBuilder builder = null;
+            for (int i = 0; i < names.Count; i++)
             {
-                if (IsProhibitedRequestTrailer(declaredNames[i]))
-                    omitted = omitted == null ? declaredNames[i] : omitted + ", " + declaredNames[i];
+                var name = names[i];
+                if (IsProhibitedTrailer(name) != prohibited)
+                    continue;
+
+                if (single == null)
+                {
+                    single = name;
+                    continue;
+                }
+
+                builder ??= new StringBuilder(single);
+                builder.Append(", ").Append(name);
             }
 
-            return omitted;
+            return builder?.ToString() ?? single;
         }
     }
 }

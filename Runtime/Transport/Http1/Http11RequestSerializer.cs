@@ -420,7 +420,7 @@ namespace TurboHTTP.Transport.Http1
 
             // 5. Auto-add User-Agent
             if (!request.Headers.Contains("User-Agent"))
-                headerWriter.Append("User-Agent: TurboHTTP/1.0\r\n");
+                headerWriter.Append("User-Agent: " + ProtocolDefaults.UserAgentProduct + "\r\n");
 
             // 6. Auto-add Connection: keep-alive
             if (!request.Headers.Contains("Connection"))
@@ -724,25 +724,13 @@ namespace TurboHTTP.Transport.Http1
             PooledHeaderWriter headerWriter,
             IReadOnlyList<string> declaredTrailerNames)
         {
-            if (declaredTrailerNames == null || declaredTrailerNames.Count == 0)
+            var value = TrailerFieldValidator.BuildTrailerHeaderValue(declaredTrailerNames);
+            if (value == null)
                 return;
 
-            // A prohibited name is never sent as a trailer, so it is not announced either (RFC 9110
-            // Section 6.6.2, #635). The transport records the omission as a context event.
-            bool started = false;
-            for (int i = 0; i < declaredTrailerNames.Count; i++)
-            {
-                var name = declaredTrailerNames[i];
-                if (TrailerFieldValidator.IsProhibitedRequestTrailer(name))
-                    continue;
-
-                headerWriter.Append(started ? ", " : "Trailer: ");
-                headerWriter.Append(name);
-                started = true;
-            }
-
-            if (started)
-                headerWriter.Append("\r\n");
+            headerWriter.Append("Trailer: ");
+            headerWriter.Append(value);
+            headerWriter.Append("\r\n");
         }
 
         private static void AppendRequestTrailers(
@@ -771,7 +759,7 @@ namespace TurboHTTP.Transport.Http1
 
             foreach (var name in trailers.Names)
             {
-                if (TrailerFieldValidator.IsProhibitedRequestTrailer(name))
+                if (TrailerFieldValidator.IsProhibitedTrailer(name))
                     continue;
 
                 var values = trailers.GetValues(name);

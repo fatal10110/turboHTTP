@@ -46,7 +46,7 @@ namespace TurboHTTP.Transport.Internal
     /// recipient reject or replace CR/LF/NUL, and rejecting is the conservative choice.
     /// Violation: <see cref="ResponseFieldVerdict.Reject"/>.</item>
     /// <item>Trailer policy: a well-formed trailer whose name is in
-    /// <see cref="TrailerFieldValidator.ProhibitedResponseTrailers"/> (framing, routing,
+    /// <see cref="TrailerFieldValidator.IsProhibitedTrailer"/> (framing, routing,
     /// authentication, controls, representation metadata) is <see cref="ResponseFieldVerdict.Drop"/>:
     /// RFC 9110 Section 6.5.1 forbids merging such a field into the headers and notes recipients
     /// commonly discard trailers, so the response itself stays valid.</item>
@@ -83,18 +83,10 @@ namespace TurboHTTP.Transport.Internal
             if (rejectReason != null)
                 return ResponseFieldVerdict.Reject;
 
-            if (section == ResponseFieldSection.Trailer && IsProhibitedTrailer(name))
+            if (section == ResponseFieldSection.Trailer && TrailerFieldValidator.IsProhibitedTrailer(name))
                 return ResponseFieldVerdict.Drop;
 
             return ResponseFieldVerdict.Accept;
-        }
-
-        /// <summary>
-        /// True for a field that must not be used from a trailer section (case-insensitive).
-        /// </summary>
-        internal static bool IsProhibitedTrailer(string name)
-        {
-            return name != null && TrailerFieldValidator.ProhibitedResponseTrailers.Contains(name);
         }
 
         // The syntax rules live in Core so the WebSocket handshake, which may reference only Core,

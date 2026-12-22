@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using System.Threading.Tasks.Sources;
 using TurboHTTP.Core;
 using TurboHTTP.Core.Internal;
+using TurboHTTP.Transport.Internal;
 
 namespace TurboHTTP.Transport.Http2
 {
@@ -59,7 +60,7 @@ namespace TurboHTTP.Transport.Http2
         // lifetime references.
         private int _rentalGeneration;
         private int _responseErrorQueued;
-        private Exception _pendingResponseError;
+        private UHttpException _pendingResponseError;
         private long _responseBodyLength;
         private long _expectedResponseBodyLength = -1;
         private int _closeFlags;
@@ -579,19 +580,15 @@ namespace TurboHTTP.Transport.Http2
 
             if (_lifetimeCancellationToken.IsCancellationRequested)
             {
-                return new UHttpException(new UHttpError(
-                    UHttpErrorType.NetworkError,
-                    RawSocketTransport.TransportDisposedMessage,
-                    new OperationCanceledException(cancellationToken)));
+                return TransportFailure.TransportDisposed(new OperationCanceledException(cancellationToken));
             }
 
             var request = _request;
             if (cancellationToken.IsCancellationRequested && request != null)
             {
-                return new UHttpException(new UHttpError(
-                    UHttpErrorType.Timeout,
-                    $"Request timed out after {request.Timeout.TotalSeconds}s",
-                    new OperationCanceledException(cancellationToken)));
+                return RequestTimeoutError.Create(
+                    request.Timeout,
+                    new OperationCanceledException(cancellationToken));
             }
 
             return new OperationCanceledException(cancellationToken);
@@ -603,7 +600,7 @@ namespace TurboHTTP.Transport.Http2
                 return;
 
             AbortRequestBody();
-            var normalizedException = NormalizeTransportException(
+            var normalizedException = TransportFailure.Map(
                 exception ?? new InvalidOperationException("HTTP/2 stream failed."));
 
             TryFailExpectContinueWait(normalizedException);
@@ -729,7 +726,7 @@ namespace TurboHTTP.Transport.Http2
                 Exception callbackFailure = null;
                 try
                 {
-                    _handler.OnResponseError(MapHandlerException(exception), _context);
+                    _handler.OnResponseError(exception, _context);
                 }
                 catch (Exception errorCallbackException)
                 {
@@ -752,38 +749,6 @@ namespace TurboHTTP.Transport.Http2
             {
                 ReleaseLifetime();
             }
-        }
-
-        private static UHttpException MapHandlerException(Exception exception)
-        {
-            if (exception is UHttpException httpException)
-                return httpException;
-
-            return new UHttpException(
-                new UHttpError(
-                    UHttpErrorType.Unknown,
-                    exception?.Message ?? "Handler callback failed.",
-                    exception));
-        }
-
-        private static Exception NormalizeTransportException(Exception exception)
-        {
-            if (exception == null)
-            {
-                return new UHttpException(
-                    new UHttpError(
-                        UHttpErrorType.NetworkError,
-                        "HTTP/2 stream failed."));
-            }
-
-            if (exception is UHttpException || exception is OperationCanceledException)
-                return exception;
-
-            return new UHttpException(
-                new UHttpError(
-                    UHttpErrorType.NetworkError,
-                    exception.Message,
-                    exception));
         }
 
         private void TrySetResult(int generation)

@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
 using TurboHTTP.Core.Internal;
+using TurboHTTP.Transport.Internal;
 
 namespace TurboHTTP.Transport.Http2
 {
@@ -609,7 +610,7 @@ namespace TurboHTTP.Transport.Http2
 
             // A connection failure: a request whose response has not started may be replayed on a fresh
             // connection when it is idempotent (RawSocketTransport.ShouldRetryH2Request).
-            var streamError = new Http2RetryableRequestException(MapException(ex).HttpError, requestNotProcessed: false);
+            var streamError = new Http2RetryableRequestException(TransportFailure.Map(ex).HttpError, requestNotProcessed: false);
             foreach (var kvp in _activeStreams)
             {
                 if (_activeStreams.TryRemove(kvp.Key, out var stream))
@@ -621,7 +622,7 @@ namespace TurboHTTP.Transport.Http2
 
             // A connection that dies before the SETTINGS ACK (an invalid server preface, a closed stream)
             // fails InitializeAsync now with that error instead of at the ACK timeout.
-            TryCompleteSettingsAck(MapException(ex));
+            TryCompleteSettingsAck(TransportFailure.Map(ex));
 
             // A failed connection is never reused, so it closes now instead of when a later request
             // evicts it (RFC 9113 Section 5.4.1: the TCP connection is closed after a connection error).

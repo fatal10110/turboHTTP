@@ -269,7 +269,7 @@ namespace TurboHTTP.Transport.Http2
                 : DefaultMaintenanceInterval;
             _pingInterval = options.PingInterval;
             _pingTimeout = options.PingTimeout;
-            _reuseProbeIdleTicks = ToStopwatchTicks(options.ReuseProbeIdleThreshold);
+            _reuseProbeIdleTicks = Http2MonotonicClock.ToTimestampTicks(options.ReuseProbeIdleThreshold);
             _lastInboundTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
             _settingsAckSource = new ResettableValueTaskSource<bool>();
             _settingsAckSource.PrepareForUse();
@@ -532,7 +532,7 @@ namespace TurboHTTP.Transport.Http2
                     }
 
                     if (!request.Headers.Contains("user-agent"))
-                        _headerListScratch.Add(("user-agent", "TurboHTTP/1.0"));
+                        _headerListScratch.Add(("user-agent", ProtocolDefaults.UserAgentProduct));
 
                     var headerBlock = _hpackEncoder.Encode(_headerListScratch);
 
@@ -718,16 +718,6 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// A request body source fault (<see cref="Http11RequestException"/>, shared with HTTP/1.1) is the
-        /// caller's non-retryable <see cref="UHttpErrorType.InvalidRequest"/> (#1345); any other failure not
-        /// already mapped is a <see cref="UHttpErrorType.NetworkError"/>.
-        /// </summary>
-        private static UHttpException MapException(Exception ex) =>
-            ex as UHttpException ??
-            (ex is Http11RequestException ? Http11Failure.TryMap(ex) : null) ??
-            new UHttpException(new UHttpError(UHttpErrorType.NetworkError, ex.Message, ex));
-
-        /// <summary>
         /// Maps a dispatch failure (not a handler fault) and marks what RawSocketTransport may replay.
         /// Nothing is marked once the response started (RFC 9113 Section 8.7 covers unprocessed requests
         /// only, and a replay would deliver a second OnResponseStart). A stream-scoped failure on a working
@@ -745,7 +735,7 @@ namespace TurboHTTP.Transport.Http2
             if (ex is Http2RetryableRequestException retryable)
                 return responseStarted ? new UHttpException(retryable.HttpError) : retryable;
 
-            var mapped = MapException(ex);
+            var mapped = TransportFailure.Map(ex);
             // A request body source fault is the caller's, whatever the connection did meanwhile: replaying
             // it would open the body source a second time (#1345, RFC 9113 Section 8.7).
             if (!responseStarted && connectionClosed && !(ex is Http11RequestException))
@@ -823,44 +813,9 @@ namespace TurboHTTP.Transport.Http2
             List<(string Name, string Value)> headers,
             IReadOnlyList<string> declaredTrailerNames)
         {
-            if (headers == null || declaredTrailerNames == null || declaredTrailerNames.Count == 0)
-                return;
-
-            // A prohibited name is never sent as a trailer, so it is not announced either (RFC 9110
-            // Section 6.6.2, #635); with nothing left, no trailer field at all.
-            var value = BuildDeclaredTrailerHeaderValue(declaredTrailerNames);
+            var value = TrailerFieldValidator.BuildTrailerHeaderValue(declaredTrailerNames);
             if (value != null)
                 headers.Add(("trailer", value));
-        }
-
-        /// <summary>
-        /// The declared trailer names the request may send (prohibited ones left out), comma-joined, or
-        /// null when none remains.
-        /// </summary>
-        private static string BuildDeclaredTrailerHeaderValue(IReadOnlyList<string> declaredTrailerNames)
-        {
-            string single = null;
-            System.Text.StringBuilder builder = null;
-            for (int i = 0; i < declaredTrailerNames.Count; i++)
-            {
-                var name = declaredTrailerNames[i];
-                if (TrailerFieldValidator.IsProhibitedRequestTrailer(name))
-                    continue;
-
-                if (single == null)
-                {
-                    single = name;
-                    continue;
-                }
-
-                if (builder == null)
-                    builder = new System.Text.StringBuilder(single);
-
-                builder.Append(", ");
-                builder.Append(name);
-            }
-
-            return builder != null ? builder.ToString() : single;
         }
     }
 }

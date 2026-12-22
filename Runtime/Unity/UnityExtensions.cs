@@ -2,6 +2,7 @@ using System;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
+using TurboHTTP.Core.Internal;
 using UnityEngine;
 
 namespace TurboHTTP.Unity
@@ -269,7 +270,7 @@ namespace TurboHTTP.Unity
 
         private static string BuildDefaultUserAgent()
         {
-            return "TurboHTTP/1.0 Unity/" + Application.unityVersion + " " + Application.platform;
+            return ProtocolDefaults.UserAgentProduct + " Unity/" + Application.unityVersion + " " + Application.platform;
         }
 
         private static void EnsureSuccessStatusCode(UHttpStreamingResponse response)
