@@ -125,6 +125,25 @@ namespace TurboHTTP.Tests.WebSocket
             Assert.AreEqual(expected, snapshot.Quality);
         }
 
+        // One late pong raises both the average (past the trend limit) and the jitter. 900 ms: average 135 ms is Good,
+        // Fair with the trend, jitter 255 ms is Poor. 700 ms: average 115 ms likewise, jitter 195 ms is Fair.
+        [TestCase(900, ConnectionQuality.Poor)]
+        [TestCase(700, ConnectionQuality.Fair)]
+        public void Quality_SingleLatePong_IsNotCountedTwice(int latePongMs, ConnectionQuality expected)
+        {
+            var monitor = new WebSocketHealthMonitor();
+            Record(monitor, 50, count: WindowSize);
+
+            Record(monitor, latePongMs, count: 1);
+            Assert.AreEqual(expected, monitor.GetSnapshot().Quality);
+
+            Record(monitor, 50, count: WindowSize - 1);
+            Assert.AreEqual(expected, monitor.GetSnapshot().Quality);
+
+            Record(monitor, 50, count: 1);
+            Assert.AreEqual(ConnectionQuality.Excellent, monitor.GetSnapshot().Quality);
+        }
+
         [Test]
         public void Quality_MaxValueSamples_IsCritical()
         {

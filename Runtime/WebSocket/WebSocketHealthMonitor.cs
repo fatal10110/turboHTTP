@@ -8,10 +8,10 @@ namespace TurboHTTP.WebSocket
     /// <see cref="WebSocketHealthSnapshot.RttJitter"/>) of the last 10 round trips are each placed in an absolute band
     /// of <see cref="WebSocketConnectionOptions.QualityBands"/>, and the worse of the two is the quality. The trend is
     /// secondary: while the average is at least twice the connection's baseline (the mean of its first 3 round trips)
-    /// and at least 50 ms above it, the quality is one value worse, down to <see cref="Critical"/>. A trend never
-    /// improves the quality. Lost pongs are not scored: a missed pong ends the connection
-    /// (<see cref="WebSocketConnectionOptions.PongTimeout"/>), and with that timeout disabled it only adds no
-    /// measurement. The limits named below are the defaults.</para>
+    /// and at least 50 ms above it, the average counts as one value worse, down to <see cref="Critical"/>, before the
+    /// two are compared. The trend never moves the jitter band and never improves the quality. Lost pongs are not
+    /// scored: a missed pong ends the connection (<see cref="WebSocketConnectionOptions.PongTimeout"/>), and with that
+    /// timeout disabled it only adds no measurement. The limits named below are the defaults.</para>
     /// <para>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</para>
     /// </remarks>
     public enum ConnectionQuality
@@ -190,7 +190,7 @@ namespace TurboHTTP.WebSocket
     {
         private static readonly double StopwatchFrequency = System.Diagnostics.Stopwatch.Frequency;
 
-        /// <summary>Round trips averaged; also what a single outlier is diluted by.</summary>
+        /// <summary>Round trips scored. One outlier moves the average by a tenth of its excess, and stays until it leaves the window.</summary>
         private const int RttWindowSize = 10;
 
         /// <summary>First round trips that form the trend baseline; quality is Unknown until they are in.</summary>
@@ -364,21 +364,22 @@ namespace TurboHTTP.WebSocket
             return nextQuality;
         }
 
-        /// <summary>The worse of the absolute RTT and jitter bands, one worse while the RTT trend is degraded (#1154).</summary>
+        /// <summary>
+        /// The worse of the RTT band, taken one worse while the RTT trend is degraded, and the jitter band (#1154).
+        /// The trend leaves the jitter band alone: one late pong raises the jitter and the average, and must not count twice.
+        /// </summary>
         private ConnectionQuality ComputeQuality_NoLock()
         {
             if (_baselineSampleCount < BaselineSampleTarget)
                 return ConnectionQuality.Unknown;
 
-            var rttQuality = _bands.RateRtt(_averageRtt);
-            var jitterQuality = _bands.RateJitter(_rttJitter);
-
             // The enum grows from Excellent to Critical, so the larger value is the worse one.
-            var quality = rttQuality > jitterQuality ? rttQuality : jitterQuality;
-            if (quality < ConnectionQuality.Critical && IsRttTrendDegraded_NoLock())
-                quality++;
+            var rttQuality = _bands.RateRtt(_averageRtt);
+            if (rttQuality < ConnectionQuality.Critical && IsRttTrendDegraded_NoLock())
+                rttQuality++;
 
-            return quality;
+            var jitterQuality = _bands.RateJitter(_rttJitter);
+            return rttQuality > jitterQuality ? rttQuality : jitterQuality;
         }
 
         private bool IsRttTrendDegraded_NoLock()
