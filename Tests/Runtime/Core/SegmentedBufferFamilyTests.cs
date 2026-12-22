@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.IO;
+using System.Threading;
 using NUnit.Framework;
 using TurboHTTP.Core.Internal;
 
@@ -8,8 +9,8 @@ namespace TurboHTTP.Tests.Core
 {
     /// <summary>
     /// Unit fixtures for the pooled-buffer primitives (#899): <see cref="SegmentedBuffer"/>,
-    /// <see cref="PooledSegment"/>, <see cref="SegmentedReadStream"/>, <see cref="ReadOnlySequenceStream"/>
-    /// and <see cref="PooledArrayBufferWriter"/>. Every test asserts a zero <see cref="ByteArrayPool"/>
+    /// <see cref="PooledSegment"/>, <see cref="ReadOnlySequenceStream"/> and
+    /// <see cref="PooledArrayBufferWriter"/>. Every test asserts a zero <see cref="ByteArrayPool"/>
     /// outstanding-count delta, so a leaked rent (positive) and a double return (negative) both fail.
     /// </summary>
     public class SegmentedBufferFamilyTests
@@ -246,72 +247,6 @@ namespace TurboHTTP.Tests.Core
             AssertNoPoolDelta("ReturnToPool returns its array once");
         }
 
-        // ── SegmentedReadStream ────────────────────────────────────────────────
-
-        [Test]
-        public void SegmentedReadStream_ReadsWithEveryChunkSize_AcrossSegmentBoundaries()
-        {
-            using (var fixture = new MultiSegmentFixture())
-            {
-                for (var chunk = 1; chunk <= fixture.SegmentCapacity + 2; chunk++)
-                {
-                    using (var stream = new SegmentedReadStream(fixture.Sequence))
-                        Assert.That(ReadAll(stream, chunk), Is.EqualTo(fixture.Expected), "chunk size " + chunk);
-                }
-            }
-
-            AssertNoPoolDelta();
-        }
-
-        [Test]
-        public void SegmentedReadStream_SeekToEveryPosition_ReadsTheTail()
-        {
-            using (var fixture = new MultiSegmentFixture())
-            using (var stream = new SegmentedReadStream(fixture.Sequence))
-            {
-                var length = fixture.Expected.Length;
-                Assert.That(stream.Length, Is.EqualTo(length));
-                for (var position = 0; position <= length; position++)
-                {
-                    // Forward seek (relative to the current position), then backward seek (from the end):
-                    // both paths land on every byte, segment boundaries included.
-                    stream.Seek(0, SeekOrigin.Begin);
-                    Assert.That(stream.Seek(position, SeekOrigin.Begin), Is.EqualTo(position));
-                    Assert.That(ReadAll(stream, 5), Is.EqualTo(Slice(fixture.Expected, position)), "forward to " + position);
-                    Assert.That(stream.Read(new byte[1], 0, 1), Is.EqualTo(0), "end of stream");
-
-                    Assert.That(stream.Seek(position, SeekOrigin.Begin), Is.EqualTo(position));
-                    Assert.That(ReadAll(stream, 3), Is.EqualTo(Slice(fixture.Expected, position)), "backward to " + position);
-                }
-
-                Assert.That(stream.Seek(length + 10, SeekOrigin.Begin), Is.EqualTo(length), "seek past end clamps");
-                Assert.Throws<IOException>(() => stream.Seek(-1, SeekOrigin.Begin));
-            }
-
-            AssertNoPoolDelta();
-        }
-
-        [Test]
-        public void SegmentedReadStream_InvalidArgumentsAndDispose_AreRejected()
-        {
-            using (var fixture = new MultiSegmentFixture())
-            {
-                var stream = new SegmentedReadStream(fixture.Sequence);
-                Assert.Throws<ArgumentNullException>(() => stream.Read(null, 0, 1));
-                Assert.Throws<ArgumentOutOfRangeException>(() => stream.Read(new byte[4], 2, 3));
-                Assert.Throws<ArgumentOutOfRangeException>(() => stream.Read(new byte[4], -1, 1));
-                Assert.Throws<NotSupportedException>(() => stream.Write(new byte[1], 0, 1));
-
-                stream.Dispose();
-                stream.Dispose();
-                Assert.That(stream.CanRead, Is.False);
-                Assert.Throws<ObjectDisposedException>(() => stream.Read(new byte[1], 0, 1));
-                Assert.Throws<ObjectDisposedException>(() => stream.Seek(0, SeekOrigin.Begin));
-            }
-
-            AssertNoPoolDelta();
-        }
-
         // ── ReadOnlySequenceStream ─────────────────────────────────────────────
 
         [Test]
@@ -336,6 +271,7 @@ namespace TurboHTTP.Tests.Core
             using (var stream = new ReadOnlySequenceStream(fixture.Sequence))
             {
                 var length = fixture.Expected.Length;
+                Assert.That(stream.Length, Is.EqualTo(length));
                 for (var pass = 0; pass < 2; pass++)
                 {
                     for (var i = 0; i <= length; i++)
@@ -351,9 +287,39 @@ namespace TurboHTTP.Tests.Core
                 Assert.That(stream.Seek(-3, SeekOrigin.End), Is.EqualTo(length - 3));
                 Assert.Throws<IOException>(() => stream.Seek(length + 1, SeekOrigin.Begin));
                 Assert.Throws<IOException>(() => stream.Seek(-1, SeekOrigin.Begin));
+            }
+
+            AssertNoPoolDelta();
+        }
+
+        [Test]
+        public void ReadOnlySequenceStream_InvalidArgumentsAndDispose_AreRejected()
+        {
+            using (var fixture = new MultiSegmentFixture())
+            {
+                var stream = new ReadOnlySequenceStream(fixture.Sequence);
+                Assert.That(stream.CanRead, Is.True);
+                Assert.That(stream.CanSeek, Is.True);
                 Assert.Throws<ArgumentNullException>(() => stream.Read(null, 0, 1));
                 Assert.Throws<ArgumentOutOfRangeException>(() => stream.Read(new byte[4], 2, 3));
+                Assert.Throws<ArgumentOutOfRangeException>(() => stream.Read(new byte[4], -1, 1));
                 Assert.Throws<NotSupportedException>(() => stream.Write(new byte[1], 0, 1));
+
+                stream.Dispose();
+                stream.Dispose();
+                Assert.That(stream.CanRead, Is.False);
+                Assert.That(stream.CanSeek, Is.False);
+
+                // The segments may already be back in the pool: no member may touch the sequence.
+                var scratch = new byte[1];
+                Assert.Throws<ObjectDisposedException>(() => stream.Read(scratch, 0, 1));
+                Assert.Throws<ObjectDisposedException>(() => stream.Read(scratch.AsSpan()));
+                Assert.Throws<ObjectDisposedException>(() => _ = stream.ReadAsync(scratch, 0, 1, CancellationToken.None));
+                Assert.Throws<ObjectDisposedException>(() => _ = stream.ReadAsync(scratch.AsMemory(), CancellationToken.None));
+                Assert.Throws<ObjectDisposedException>(() => stream.Seek(0, SeekOrigin.Begin));
+                Assert.Throws<ObjectDisposedException>(() => _ = stream.Length);
+                Assert.Throws<ObjectDisposedException>(() => _ = stream.Position);
+                Assert.Throws<ObjectDisposedException>(() => stream.Position = 0);
             }
 
             AssertNoPoolDelta();

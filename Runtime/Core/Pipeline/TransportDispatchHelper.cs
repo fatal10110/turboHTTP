@@ -6,7 +6,7 @@ namespace TurboHTTP.Core
 {
     /// <summary>
     /// Stable public helpers for buffered response collection around dispatch-based transports.
-    /// Shipping assemblies should depend on this surface rather than <c>DispatchBridge</c>.
+    /// Shipping assemblies depend on this surface, not on the internal bridge behind it.
     /// </summary>
     public static class TransportDispatchHelper
     {

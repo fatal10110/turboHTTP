@@ -48,7 +48,7 @@ namespace TurboHTTP.Core.Internal
                     i++;
 
                 int tokenStart = i;
-                while (i < length && IsTokenChar(fieldValue[i]))
+                while (i < length && HttpFieldSyntax.IsTokenChar(fieldValue[i]))
                     i++;
                 int tokenLength = i - tokenStart;
 
@@ -93,34 +93,5 @@ namespace TurboHTTP.Core.Internal
         }
 
         private static bool IsWhitespace(char c) => c == ' ' || c == '\t';
-
-        // RFC 9110 section 5.6.2 tchar.
-        private static bool IsTokenChar(char c)
-        {
-            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
-                return true;
-
-            switch (c)
-            {
-                case '!':
-                case '#':
-                case '$':
-                case '%':
-                case '&':
-                case '\'':
-                case '*':
-                case '+':
-                case '-':
-                case '.':
-                case '^':
-                case '_':
-                case '`':
-                case '|':
-                case '~':
-                    return true;
-                default:
-                    return false;
-            }
-        }
     }
 }

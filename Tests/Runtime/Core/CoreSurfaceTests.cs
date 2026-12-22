@@ -26,7 +26,7 @@ namespace TurboHTTP.Tests.Core
             new object[] { typeof(global::TurboHTTP.Core.Internal.ByteArrayPool), "TurboHTTP.Core.Internal.ByteArrayPool" },
             new object[] { typeof(global::TurboHTTP.Core.Internal.ByteArrayPoolDiagnostics), "TurboHTTP.Core.Internal.ByteArrayPoolDiagnostics" },
             new object[] { typeof(global::TurboHTTP.Core.Internal.SegmentedBuffer), "TurboHTTP.Core.Internal.SegmentedBuffer" },
-            new object[] { typeof(global::TurboHTTP.Core.Internal.SegmentedReadStream), "TurboHTTP.Core.Internal.SegmentedReadStream" },
+            new object[] { typeof(global::TurboHTTP.Core.Internal.ReadOnlySequenceStream), "TurboHTTP.Core.Internal.ReadOnlySequenceStream" },
             new object[] { typeof(global::TurboHTTP.Core.PlatformConfig), "TurboHTTP.Core.PlatformConfig" },
             new object[] { typeof(global::TurboHTTP.Core.PlatformInfo), "TurboHTTP.Core.PlatformInfo" },
             new object[] { typeof(global::TurboHTTP.Core.IL2CPPCompatibility), "TurboHTTP.Core.IL2CPPCompatibility" },
