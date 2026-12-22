@@ -18,8 +18,10 @@
 # emulator holding the console port fails the level (exit 2) naming its PID.
 # Each level's summary repeats run-device-tests.sh's heartbeat line and any "STALL SUSPECTED" line (#1297): a stall
 # (the emulator paused, or the player's thread pool starved) keeps the exit code but the run must be rerun, not counted.
+# A level whose emulator stopped answering or whose run stopped advancing ends with exit 6 (run-device-tests.sh, its
+# TURBOHTTP_DEVICE_* bounds apply to each level), and the other levels go on.
 # Exit: the highest run-device-tests.sh exit code over the levels (0 pass, 1 failures, 2 setup, 4 skip gate,
-# 5 WSL interop unavailable), 3 when Unity is unavailable. Exit 5 also when, from WSL, the %LOCALAPPDATA% lookup or
+# 5 WSL interop unavailable, 6 run stopped), 3 when Unity is unavailable. Exit 5 also when, from WSL, the %LOCALAPPDATA% lookup or
 # a level's boot failed while Windows programs did not start (wsl-interop.sh, #355): an outage, not a result.
 set -euo pipefail
 
