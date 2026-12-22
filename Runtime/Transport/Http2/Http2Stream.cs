@@ -73,6 +73,8 @@ namespace TurboHTTP.Transport.Http2
         private CancellationToken _callerCancellationToken;
         private CancellationToken _lifetimeCancellationToken;
         private TaskCompletionSource<bool> _expectContinueSource;
+        // Set with the wait, before HEADERS are written; read by the read loop after it read the source.
+        private bool _signalExpectationFailedRetry;
         private ManualResetValueTaskSourceCore<VoidResult> _completionSource;
 
         internal Http2Stream()
@@ -185,6 +187,7 @@ namespace TurboHTTP.Transport.Http2
             _sendWindowSize = initialSendWindowSize;
             _recvWindowSize = initialRecvWindowSize;
             _expectContinueSource = null;
+            _signalExpectationFailedRetry = false;
             lock (_registrationGate)
             {
                 _cancellationRegistration = default;
@@ -228,6 +231,7 @@ namespace TurboHTTP.Transport.Http2
             _sendWindowSize = 0;
             _recvWindowSize = 0;
             TryCancelExpectContinueWait();
+            _signalExpectationFailedRetry = false;
             Interlocked.Exchange(ref _outcome, OutcomePending);
             Interlocked.Exchange(ref _completionSignaled, 0);
             Interlocked.Exchange(ref _responseErrorQueued, 0);
@@ -441,10 +445,16 @@ namespace TurboHTTP.Transport.Http2
                 ReleaseCancellationRegistration();
         }
 
-        public void EnableExpectContinueWait()
+        /// <summary>
+        /// Arms the 100-continue wait. <paramref name="signalExpectationFailedRetry"/>: an early 417 ends the
+        /// dispatch with <see cref="ExpectationFailedRetrySignal"/> instead of reaching the handler (#391).
+        /// </summary>
+        public void EnableExpectContinueWait(bool signalExpectationFailedRetry = false)
         {
             ThrowIfDisposed();
 
+            // Published by the CompareExchange below.
+            _signalExpectationFailedRetry = signalExpectationFailedRetry;
             var source = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             if (Interlocked.CompareExchange(ref _expectContinueSource, source, null) != null)
                 throw new InvalidOperationException("Expect-continue wait is already active.");
@@ -468,6 +478,31 @@ namespace TurboHTTP.Transport.Http2
         public void SignalExpectContinueFinalResponse()
         {
             Volatile.Read(ref _expectContinueSource)?.TrySetResult(false);
+        }
+
+        /// <summary>
+        /// Read loop, on a 417: true when the request is to be repeated without <c>Expect</c> (#391). The
+        /// expect-continue source is the one arbiter of "no DATA was sent" (RFC 9110 Section 10.1.1): the
+        /// body goes out only after it completed with true (a 100 or the wait timeout), so winning it here
+        /// means no DATA frame was or will be sent. The caller then takes the stream off the connection and
+        /// calls <see cref="CompleteWithExpectationFailedRetry"/>.
+        /// </summary>
+        public bool TryClaimExpectationFailedRetry()
+        {
+            var source = Volatile.Read(ref _expectContinueSource);
+            return source != null && _signalExpectationFailedRetry && source.TrySetResult(false);
+        }
+
+        /// <summary>
+        /// Ends the dispatch with <see cref="ExpectationFailedRetrySignal"/>. No response body source exists
+        /// and the handler is not called. A request cancellation or failure that already took the outcome
+        /// (#728) keeps it.
+        /// </summary>
+        public void CompleteWithExpectationFailedRetry()
+        {
+            AbortRequestBody();
+            if (Interlocked.CompareExchange(ref _outcome, OutcomeFailed, OutcomePending) == OutcomePending)
+                TrySetException(new ExpectationFailedRetrySignal());
         }
 
         public void AppendTrailers(HttpHeaders trailers)

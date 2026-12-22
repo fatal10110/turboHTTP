@@ -436,10 +436,11 @@ namespace TurboHTTP.Tests.Transport.Http2
             {
             }
 
-            public Harness(Http2Options http2Options)
+            public Harness(Http2Options http2Options, StreamingOptions streamingOptions = null)
             {
                 Pool = new TcpConnectionPool(maxConnectionsPerHost: 8, tlsBackend: TlsBackend.SslStream);
-                Transport = new RawSocketTransport(Pool, TlsBackend.SslStream, http2Options);
+                Transport = new RawSocketTransport(
+                    Pool, TlsBackend.SslStream, http2Options, streamingOptions ?? new StreamingOptions());
             }
 
             public TcpConnectionPool Pool { get; }

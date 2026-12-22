@@ -484,6 +484,35 @@ namespace TurboHTTP.Transport.Http2
         private static Http2ProtocolException MalformedResponseError(string reason) =>
             new Http2ProtocolException(Http2ErrorCode.ProtocolError, "Malformed HTTP/2 response: " + reason);
 
+        /// <summary>
+        /// Discards an early 417 whose request is repeated without <c>Expect</c> (#391). The client may
+        /// discard a response at its discretion (RFC 9113 Section 8.1): the stream leaves the active map
+        /// before any body source exists, so DATA still in flight takes the post-reset path of
+        /// <see cref="HandleDataFrame"/>, which only accounts it to the connection window (Section 6.9).
+        /// RST_STREAM is NO_ERROR after a complete 417 and CANCEL otherwise. It is queued before the
+        /// dispatch resumes, so that it goes out ahead of the repeat's HEADERS and the peer does not count
+        /// both streams against its MAX_CONCURRENT_STREAMS (Section 5.1.2).
+        /// </summary>
+        private void EndStreamForExpectationFailedRetry(Http2Stream stream, bool endStream)
+        {
+            int streamId = stream.StreamId;
+            if (endStream)
+                _remoteEndedStreams.Record(streamId);
+
+            try
+            {
+                // False when a request cancellation already removed the stream: it sends the reset.
+                if (TrackAndRemoveActiveStreamForReset(streamId, stream))
+                    QueueRstStream(streamId, endStream ? Http2ErrorCode.NoError : Http2ErrorCode.Cancel);
+            }
+            finally
+            {
+                // Also when the control-frame queue is full: the removed stream is out of reach of the
+                // connection failure that follows.
+                stream.CompleteWithExpectationFailedRetry();
+            }
+        }
+
         private void QueueStreamReset(int streamId, Http2ErrorCode errorCode)
         {
             TrackRecentlyResetStream(streamId);
@@ -907,6 +936,12 @@ namespace TurboHTTP.Transport.Http2
                     {
                         RejectMalformedResponse(stream,
                             $"content-length {contentLength.Value} but the response ended without DATA");
+                        return;
+                    }
+
+                    if (statusCode == 417 && stream.TryClaimExpectationFailedRetry())
+                    {
+                        EndStreamForExpectationFailedRetry(stream, endStream);
                         return;
                     }
 
