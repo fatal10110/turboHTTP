@@ -67,9 +67,9 @@ namespace TurboHTTP.Cache
         /// only to shared caches and is ignored) and
         /// without a heuristic lifetime (<see cref="EnableHeuristicFreshness"/>) is not stored. Default true. A response
         /// with <c>no-cache</c>/<c>must-revalidate</c> and a validator is stored regardless and revalidated before every
-        /// use. With this false such a response is stored only if it has a validator (<c>ETag</c> or
-        /// <c>Last-Modified</c>), as already stale, and revalidated before every reuse unless a request's <c>max-stale</c>
-        /// accepts it stale.
+        /// use. With this false such a response is stored only if it has a validator (<c>ETag</c>, or
+        /// a <c>Last-Modified</c> that is an HTTP-date), as already stale, and revalidated before every reuse unless a
+        /// request's <c>max-stale</c> accepts it stale.
         /// </summary>
         public bool DoNotCacheWithoutFreshness { get; set; } = true;
         /// <summary>
@@ -1310,7 +1310,7 @@ namespace TurboHTTP.Cache
                 return true;
             }
 
-            var hasValidator = !string.IsNullOrEmpty(eTag) || !string.IsNullOrEmpty(lastModified);
+            var hasValidator = CacheEntry.HasValidator(eTag, lastModified);
             var revalidateOnEveryUse = alwaysValidate && hasValidator;
             if (!(hasValidator && (alwaysValidate || noStaleReuse)) && _policy.DoNotCacheWithoutFreshness)
                 return false;
