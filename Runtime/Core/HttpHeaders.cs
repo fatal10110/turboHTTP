@@ -45,6 +45,21 @@ namespace TurboHTTP.Core
         {
         }
 
+        /// <summary>Parses an HTTP-date in any of the three formats of RFC 9110 section 5.6.7. Anything else,
+        /// including null, returns false.</summary>
+        /// <remarks>
+        /// For header fields such as <c>Retry-After</c>, <c>Date</c>, <c>Expires</c> and <c>Last-Modified</c>. Reads
+        /// <c>Sun, 06 Nov 1994 08:49:37 GMT</c> and the obsolete <c>Sunday, 06-Nov-94 08:49:37 GMT</c> and
+        /// <c>Sun Nov  6 08:49:37 1994</c>, with optional spaces and tabs around them. A two-digit year more than 50
+        /// years in the future is read as the most recent past year with the same last two digits.
+        /// </remarks>
+        /// <param name="value">The field value.</param>
+        /// <param name="date">The parsed date in UTC, or <c>default</c> when the result is false.</param>
+        public static bool TryParseHttpDate(string value, out DateTimeOffset date)
+        {
+            return HttpDate.TryParse(value, out date);
+        }
+
         internal HttpHeaders(bool frozen)
             : this(frozen, requestFields: false)
         {

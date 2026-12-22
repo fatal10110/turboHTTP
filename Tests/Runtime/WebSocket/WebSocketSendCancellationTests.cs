@@ -72,6 +72,7 @@ namespace TurboHTTP.Tests.WebSocket
                 CancelAfterWriteStream clientStream = null;
                 using var peer = new InMemoryWebSocketPeer(inner => clientStream = new CancelAfterWriteStream(inner));
                 var options = WebSocketReceiveBackpressureTests.CreateOptions(capacity: 4);
+                options.FragmentationThreshold = int.MaxValue;
 
                 var connection = new WebSocketConnection();
                 try
@@ -79,11 +80,12 @@ namespace TurboHTTP.Tests.WebSocket
                     await connection.ConnectAsync(TestUri, peer, options, CancellationToken.None)
                         .ConfigureAwait(false);
 
-                    // One unfragmented frame: the header goes out, then the payload write is cancelled.
+                    // One unfragmented frame larger than the write buffer: the header and the first payload chunk
+                    // go out, then the next chunk's write is cancelled (#1149).
                     using var cts = new CancellationTokenSource();
                     clientStream.Arm(cts, afterWrites: 1);
 
-                    var payload = new byte[32 * 1024];
+                    var payload = new byte[2 * WebSocketFrameWriter.MaxPayloadBytesPerWrite];
                     var sendError = AssertAsync.ThrowsAsync<WebSocketException>(
                         () => connection.SendBinaryAsync(payload, cts.Token));
 

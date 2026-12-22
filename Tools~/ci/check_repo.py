@@ -87,6 +87,7 @@ ALLOWED_REFS = {
     "TurboHTTP.PublicSuffix": {"TurboHTTP.Core", "TurboHTTP.Middleware"},
     "TurboHTTP.Complete": None,  # aggregation assembly: exactly COMPLETE_REFS (checked separately)
     "TurboHTTP.Tests.Runtime": None,
+    "TurboHTTP.Tests.PublicApi": None,  # no InternalsVisibleTo grant: sees what a customer sees (#76)
     "TurboHTTP.Tests.Editor": None,
     "TurboHTTP.Tests.UniTask": None,  # compiled only with com.cysharp.unitask installed
     "TurboHTTP.Tests.JSON.SystemTextJson": None,  # compiled only with TURBOHTTP_USE_SYSTEM_TEXT_JSON (#1036)
@@ -137,6 +138,7 @@ ASMDEF_EXPECTED = {
     "TurboHTTP.Editor": (False, [], ["Editor"], []),
     "TurboHTTP.Tests.Editor": (False, ["UNITY_INCLUDE_TESTS"], ["Editor"], []),
     "TurboHTTP.Tests.Runtime": (False, ["UNITY_INCLUDE_TESTS"], [], _WEBGL),
+    "TurboHTTP.Tests.PublicApi": (False, ["UNITY_INCLUDE_TESTS"], [], _WEBGL),
     "TurboHTTP.Tests.UniTask": (False, ["UNITY_INCLUDE_TESTS", "TURBOHTTP_UNITASK"], [], _WEBGL),
     "TurboHTTP.Tests.JSON.SystemTextJson": (False, ["UNITY_INCLUDE_TESTS", "TURBOHTTP_USE_SYSTEM_TEXT_JSON"], [], []),
 }

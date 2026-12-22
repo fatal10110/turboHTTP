@@ -8,7 +8,7 @@ namespace TurboHTTP.Core
     /// (architecture.md, "Request mutation"; #758): the copy is on <see cref="RequestContext.Request"/>
     /// only while it is dispatched, the caller's request is put back once <c>next</c> has finished on
     /// every path (success, failure, cancellation), and the copy is disposed when <c>next</c> fails.
-    /// Internal on purpose: the public form of this primitive is owner-tracked (#76).
+    /// The public form is <see cref="RequestContext.DispatchDerivedAsync"/> (#76).
     /// </summary>
     internal static class RequestRewriteDispatch
     {

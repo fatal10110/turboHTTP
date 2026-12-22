@@ -398,7 +398,7 @@ namespace TurboHTTP.Tools.Fuzz
                 return;
 
             using var stream = ReadLimited(data);
-            var reader = new WebSocketFrameReader(WsMaxFrameSize, allowedRsvMask: 0x40,
+            using var reader = new WebSocketFrameReader(WsMaxFrameSize, allowedRsvMask: 0x40,
                 rejectMaskedServerFrames: true, maxMessageSize: WsMaxMessageSize);
             var assembler = new MessageAssembler(WsMaxMessageSize, WsMaxFragments);
             using var deflate = NegotiatedDeflate();

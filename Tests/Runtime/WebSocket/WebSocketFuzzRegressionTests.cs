@@ -49,7 +49,7 @@ namespace TurboHTTP.Tests.WebSocket
             AssertAsync.Run(() => SeededMutator.RunAsync("ws-frames", 112, Iterations, MaxLength, FrameStreams, async data =>
             {
                 using var stream = new MemoryStream(data, writable: false);
-                var reader = new WebSocketFrameReader(MaxFrameSize, allowedRsvMask: 0x40,
+                using var reader = new WebSocketFrameReader(MaxFrameSize, allowedRsvMask: 0x40,
                     rejectMaskedServerFrames: true, maxMessageSize: MaxMessageSize);
                 var assembler = new MessageAssembler(MaxMessageSize, 64);
                 using var deflate = NegotiatedDeflate();

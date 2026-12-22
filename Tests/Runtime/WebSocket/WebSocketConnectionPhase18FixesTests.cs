@@ -193,7 +193,7 @@ namespace TurboHTTP.Tests.WebSocket
                 await stream.WriteAsync(responseBytes, 0, responseBytes.Length, ct).ConfigureAwait(false);
                 await stream.FlushAsync(ct).ConfigureAwait(false);
 
-                var reader = new WebSocketFrameReader(rejectMaskedServerFrames: false);
+                using var reader = new WebSocketFrameReader(rejectMaskedServerFrames: false);
                 int pongsWritten = 0;
 
                 while (!ct.IsCancellationRequested)
