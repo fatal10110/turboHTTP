@@ -6,11 +6,22 @@ using System.Threading.Tasks;
 
 namespace TurboHTTP.Core.Internal
 {
+    /// <summary>
+    /// A read-only, seekable <see cref="Stream"/> over a <see cref="ReadOnlySequence{T}"/>, read across
+    /// segment boundaries without flattening it. Reads complete synchronously.
+    /// </summary>
+    /// <remarks>
+    /// The stream does not own the memory behind the sequence: the caller keeps it valid until the stream is
+    /// disposed. A disposed stream never touches the sequence again (its segments may be back in the pool):
+    /// every read, seek, <see cref="Length"/> and <see cref="Position"/> throws <see cref="ObjectDisposedException"/>.
+    /// Not thread-safe.
+    /// </remarks>
     internal sealed class ReadOnlySequenceStream : Stream
     {
         private readonly ReadOnlySequence<byte> _sequence;
         private SequencePosition _position;
         private long _consumed;
+        private bool _disposed;
 
         internal ReadOnlySequenceStream(ReadOnlySequence<byte> sequence)
         {
@@ -19,19 +30,32 @@ namespace TurboHTTP.Core.Internal
             _consumed = 0;
         }
 
-        public override bool CanRead => true;
-        public override bool CanSeek => true;
+        public override bool CanRead => !_disposed;
+        public override bool CanSeek => !_disposed;
         public override bool CanWrite => false;
-        public override long Length => _sequence.Length;
+
+        public override long Length
+        {
+            get
+            {
+                ThrowIfDisposed();
+                return _sequence.Length;
+            }
+        }
 
         public override long Position
         {
-            get => _consumed;
+            get
+            {
+                ThrowIfDisposed();
+                return _consumed;
+            }
             set => Seek(value, SeekOrigin.Begin);
         }
 
         public override int Read(byte[] buffer, int offset, int count)
         {
+            ThrowIfDisposed();
             if (buffer == null)
                 throw new ArgumentNullException(nameof(buffer));
 
@@ -40,6 +64,7 @@ namespace TurboHTTP.Core.Internal
 
         public override int Read(Span<byte> destination)
         {
+            ThrowIfDisposed();
             var remaining = _sequence.Slice(_position);
             if (remaining.IsEmpty || destination.IsEmpty)
                 return 0;
@@ -75,6 +100,7 @@ namespace TurboHTTP.Core.Internal
 
         public override long Seek(long offset, SeekOrigin origin)
         {
+            ThrowIfDisposed();
             long absoluteOffset;
             switch (origin)
             {
@@ -107,6 +133,18 @@ namespace TurboHTTP.Core.Internal
         public override void Write(byte[] buffer, int offset, int count)
         {
             throw new NotSupportedException();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            _disposed = true;
+            base.Dispose(disposing);
+        }
+
+        private void ThrowIfDisposed()
+        {
+            if (_disposed)
+                throw new ObjectDisposedException(nameof(ReadOnlySequenceStream));
         }
     }
 }

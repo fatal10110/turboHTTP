@@ -1,5 +1,4 @@
 using System;
-using UnityEngine;
 
 namespace TurboHTTP.Core
 {
@@ -76,29 +75,11 @@ namespace TurboHTTP.Core
         public static TimeSpan RecommendedConnectionIdleTimeout => TimeSpan.FromSeconds(RecommendedIdleSeconds);
 
         /// <summary>
-        /// Indicates if custom certificate validation is available through TurboHTTP public APIs.
-        /// Platform TLS stacks can validate certificates, but custom callbacks are not yet exposed.
-        /// </summary>
-        public static bool SupportsCustomCertValidation => false;
-
-        /// <summary>
         /// Indicates whether the registered transport reports HTTP/2 negotiation support
         /// (<see cref="TransportCapabilities.Http2"/> in <see cref="HttpTransportFactory.Capabilities"/>).
         /// False when no transport is registered.
         /// </summary>
         public static bool SupportsHttp2 =>
             (HttpTransportFactory.Capabilities & TransportCapabilities.Http2) != 0;
-
-        /// <summary>
-        /// Logs the detected platform and recommended configuration to the Unity console.
-        /// Intended to be called once at application startup, from the main thread.
-        /// </summary>
-        public static void LogPlatformInfo()
-        {
-            Debug.Log($"[TurboHTTP] Initializing on {PlatformInfo.GetPlatformDescription()}\n" +
-                      $"Defaults: Timeout={RecommendedTimeout.TotalSeconds}s, Concurrency={RecommendedMaxConcurrency}, " +
-                      $"MaxConnectionsPerHost={RecommendedMaxConnectionsPerHost}, " +
-                      $"HTTP/2={SupportsHttp2}, CustomCertValidation={SupportsCustomCertValidation}");
-        }
     }
 }
