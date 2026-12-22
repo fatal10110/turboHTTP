@@ -40,12 +40,12 @@ namespace TurboHTTP.Transport.Internal
             if (headers == null)
                 return;
 
-            foreach (var name in headers.Names)
+            foreach (var field in headers.Fields)
             {
-                ValidateName(name);
-                var values = headers.GetValues(name);
+                ValidateName(field.Name);
+                var values = field.Values;
                 for (int i = 0; i < values.Count; i++)
-                    ValidateValue(name, values[i]);
+                    ValidateValue(field.Name, values[i]);
             }
         }
 

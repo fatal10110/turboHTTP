@@ -79,7 +79,7 @@ namespace TurboHTTP.Transport.Internal
             if (headers == null || !headers.Contains("Expect"))
                 return false;
 
-            return HttpFieldList.ContainsToken(headers.GetValues("Expect"), "100-continue");
+            return HttpFieldList.ContainsToken(headers.GetFieldValues("Expect"), "100-continue");
         }
 
         /// <summary>
@@ -94,7 +94,7 @@ namespace TurboHTTP.Transport.Internal
                 return false;
 
             bool sawContinue = false;
-            var members = new HttpFieldListTokenizer(headers.GetValues("Expect"));
+            var members = new HttpFieldListTokenizer(headers.GetFieldValues("Expect"));
             while (members.MoveNext())
             {
                 if (!members.Current.Equals("100-continue".AsSpan(), StringComparison.OrdinalIgnoreCase))

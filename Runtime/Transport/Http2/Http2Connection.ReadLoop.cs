@@ -796,7 +796,7 @@ namespace TurboHTTP.Transport.Http2
                     return;
                 }
 
-                var responseHeaders = new HttpHeaders();
+                var responseHeaders = new HttpHeaders(decoded.Count);
                 var statusCode = 0;
                 var hasStatus = false;
                 var sawRegularField = false;
@@ -981,7 +981,7 @@ namespace TurboHTTP.Transport.Http2
         internal static bool TryGetContentLength(HttpHeaders headers, out long? contentLength)
         {
             contentLength = null;
-            var values = headers.GetValues("content-length");
+            var values = headers.GetFieldValues("content-length");
             if (values.Count == 0)
                 return true;
 

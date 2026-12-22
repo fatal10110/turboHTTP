@@ -31,7 +31,7 @@ namespace TurboHTTP.Core
 
         private static readonly char[] ForbiddenValueChars = { '\r', '\n', '\0' };
 
-        private readonly Dictionary<string, FieldList> _headers;
+        private readonly Dictionary<string, FieldValues> _headers;
         private readonly bool _frozen;
         private readonly bool _requestFields;
 
@@ -65,9 +65,18 @@ namespace TurboHTTP.Core
         {
         }
 
-        private HttpHeaders(bool frozen, bool requestFields)
+        /// <summary>
+        /// Creates empty headers with room for <paramref name="capacity"/> names, so filling them does not
+        /// regrow the storage. Pass only a count that is already bounded (field lines already parsed).
+        /// </summary>
+        internal HttpHeaders(int capacity)
+            : this(frozen: false, requestFields: false, capacity)
         {
-            _headers = new Dictionary<string, FieldList>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        private HttpHeaders(bool frozen, bool requestFields, int capacity = 0)
+        {
+            _headers = new Dictionary<string, FieldValues>(capacity, StringComparer.OrdinalIgnoreCase);
             _frozen = frozen;
             _requestFields = requestFields;
         }
@@ -94,7 +103,7 @@ namespace TurboHTTP.Core
         /// </summary>
         internal static HttpHeaders CreateRequestFields(HttpHeaders source)
         {
-            var headers = CreateRequestFields();
+            var headers = new HttpHeaders(frozen: false, requestFields: true, source?.Count ?? 0);
             headers.ReplaceWithRequestFields(source);
             return headers;
         }
@@ -120,10 +129,7 @@ namespace TurboHTTP.Core
                 return;
 
             foreach (var kvp in source._headers)
-            {
-                if (kvp.Value.Count > 0)
-                    _headers[kvp.Key] = kvp.Value.Share();
-            }
+                _headers[kvp.Key] = kvp.Value.Share();
         }
 
         /// <summary>
@@ -144,9 +150,6 @@ namespace TurboHTTP.Core
 
             foreach (var kvp in source._headers)
             {
-                if (kvp.Value.Count == 0)
-                    continue;
-
                 if (_headers.TryGetValue(kvp.Key, out var values))
                 {
                     _headers[kvp.Key] = values.AppendRange(kvp.Value);
@@ -218,7 +221,7 @@ namespace TurboHTTP.Core
             ValidateField(name, value);
 
             int count = _headers.Count;
-            _headers[name] = new FieldList(value ?? string.Empty);
+            _headers[name] = new FieldValues(value ?? string.Empty);
             if (_headers.Count != count)
                 InvalidateNames();
         }
@@ -240,12 +243,12 @@ namespace TurboHTTP.Core
             if (_headers.TryGetValue(name, out var values))
             {
                 var updated = values.Append(value);
-                if (!ReferenceEquals(updated, values))
+                if (!updated.IsSameInstance(values))
                     _headers[name] = updated;
             }
             else
             {
-                _headers[name] = new FieldList(value);
+                _headers[name] = new FieldValues(value);
                 InvalidateNames();
             }
         }
@@ -261,9 +264,7 @@ namespace TurboHTTP.Core
         /// </remarks>
         public string Get(string name)
         {
-            if (_headers.TryGetValue(name, out var values) && values.Count > 0)
-                return values[0];
-            return null;
+            return _headers.TryGetValue(name, out var values) ? values[0] : null;
         }
 
         /// <summary>
@@ -292,11 +293,7 @@ namespace TurboHTTP.Core
                     nameof(name));
             }
 
-            if (!_headers.TryGetValue(name, out var values) || values.Count == 0)
-                return null;
-            if (values.Count == 1)
-                return values[0];
-            return values.Join(", ");
+            return _headers.TryGetValue(name, out var values) ? values.Join(", ") : null;
         }
 
         /// <summary>
@@ -306,14 +303,25 @@ namespace TurboHTTP.Core
         /// <remarks>
         /// The list is a read-only snapshot (#522): it cannot be cast to a mutable list, and a later
         /// <see cref="Set"/>, <see cref="Add"/>, <see cref="Remove"/> or <see cref="Clear"/> does not
-        /// change it. Taking it allocates nothing; the next <see cref="Add"/> for the same name copies
-        /// the values once.
+        /// change it. For a name with one value (which is stored without a list) each call allocates one
+        /// small list object; use <see cref="Get"/> when the first value is enough. For a name with several
+        /// values it allocates nothing, and the next <see cref="Add"/> for the same name copies them once.
         /// </remarks>
         public IReadOnlyList<string> GetValues(string name)
         {
             if (_headers.TryGetValue(name, out var values))
-                return values.Share();
+                return values.Snapshot();
             return Array.Empty<string>();
+        }
+
+        /// <summary>
+        /// <see cref="GetValues"/> without allocating, for first-party readers: the stored values, or
+        /// <c>default</c> (no values) when the header is not present. Not a snapshot: valid only until the
+        /// collection changes.
+        /// </summary>
+        internal FieldValues GetFieldValues(string name)
+        {
+            return _headers.TryGetValue(name, out var values) ? values : default;
         }
 
         /// <summary>
@@ -389,7 +397,7 @@ namespace TurboHTTP.Core
         /// </remarks>
         public HttpHeaders Clone()
         {
-            var clone = new HttpHeaders(frozen: false, requestFields: _requestFields);
+            var clone = new HttpHeaders(frozen: false, requestFields: _requestFields, _headers.Count);
             foreach (var kvp in _headers)
             {
                 clone._headers[kvp.Key] = kvp.Value.Share();
@@ -403,17 +411,27 @@ namespace TurboHTTP.Core
         /// </summary>
         public IEnumerator<KeyValuePair<string, string>> GetEnumerator()
         {
-            foreach (var kvp in _headers)
-            {
-                for (int i = 0; i < kvp.Value.Count; i++)
-                    yield return new KeyValuePair<string, string>(kvp.Key, kvp.Value[i]);
-            }
+            foreach (var pair in Pairs)
+                yield return pair;
         }
 
         IEnumerator IEnumerable.GetEnumerator()
         {
             return GetEnumerator();
         }
+
+        /// <summary>
+        /// Each name once with its values, in the order of <see cref="Names"/>, without allocating (#819).
+        /// Unlike <see cref="Names"/> this is a live view, not a snapshot: the collection must not change
+        /// during the walk, and a <see cref="Field"/> is valid only until it changes.
+        /// </summary>
+        internal FieldEnumerable Fields => new FieldEnumerable(_headers);
+
+        /// <summary>
+        /// What <see cref="GetEnumerator"/> yields, without allocating: one pair per value. A live view, as
+        /// <see cref="Fields"/>.
+        /// </summary>
+        internal PairEnumerable Pairs => new PairEnumerable(_headers);
 
         /// <summary>
         /// Indexer for convenient access: headers["Content-Type"]
@@ -439,13 +457,227 @@ namespace TurboHTTP.Core
             }
         }
 
+        /// <summary>The <c>foreach</c> source of <see cref="Fields"/>.</summary>
+        internal readonly struct FieldEnumerable
+        {
+            private readonly Dictionary<string, FieldValues> _headers;
+
+            internal FieldEnumerable(Dictionary<string, FieldValues> headers)
+            {
+                _headers = headers;
+            }
+
+            public FieldEnumerator GetEnumerator() => new FieldEnumerator(_headers.GetEnumerator());
+        }
+
+        /// <summary>Walks the names of a collection. A mutable struct: keep it in a local.</summary>
+        internal struct FieldEnumerator
+        {
+            private Dictionary<string, FieldValues>.Enumerator _entries;
+
+            internal FieldEnumerator(Dictionary<string, FieldValues>.Enumerator entries)
+            {
+                _entries = entries;
+            }
+
+            public Field Current
+            {
+                get
+                {
+                    var entry = _entries.Current;
+                    return new Field(entry.Key, entry.Value);
+                }
+            }
+
+            public bool MoveNext() => _entries.MoveNext();
+        }
+
+        /// <summary>The <c>foreach</c> source of <see cref="Pairs"/>.</summary>
+        internal readonly struct PairEnumerable
+        {
+            private readonly Dictionary<string, FieldValues> _headers;
+
+            internal PairEnumerable(Dictionary<string, FieldValues> headers)
+            {
+                _headers = headers;
+            }
+
+            public PairEnumerator GetEnumerator() => new PairEnumerator(_headers.GetEnumerator());
+        }
+
+        /// <summary>Walks every value of a collection with its name. A mutable struct: keep it in a local.</summary>
+        internal struct PairEnumerator
+        {
+            private Dictionary<string, FieldValues>.Enumerator _entries;
+            private string _name;
+            private FieldValues _values;
+            private int _index;
+
+            internal PairEnumerator(Dictionary<string, FieldValues>.Enumerator entries)
+            {
+                _entries = entries;
+                _name = null;
+                _values = default;
+                _index = 0;
+            }
+
+            public KeyValuePair<string, string> Current =>
+                new KeyValuePair<string, string>(_name, _values[_index]);
+
+            public bool MoveNext()
+            {
+                if (++_index < _values.Count)
+                    return true;
+
+                if (!_entries.MoveNext())
+                    return false;
+
+                var entry = _entries.Current;
+                _name = entry.Key;
+                _values = entry.Value;
+                _index = 0;
+                return true;
+            }
+        }
+
+        /// <summary>One name and its values, as walked by <see cref="Fields"/>.</summary>
+        internal readonly struct Field
+        {
+            internal Field(string name, FieldValues values)
+            {
+                Name = name;
+                Values = values;
+            }
+
+            /// <summary>The name, with the casing it was first added with.</summary>
+            internal string Name { get; }
+
+            /// <summary>The values in insertion order; at least one.</summary>
+            internal FieldValues Values { get; }
+        }
+
         /// <summary>
-        /// The values of one name (or a names snapshot), copy-on-write. Once shared (handed out by
+        /// The stored values of one name: a single value is held inline, two or more in a
+        /// <see cref="FieldList"/> (#523). One reference wide, so an entry is as small as with a list alone.
+        /// A stored instance holds at least one value; only <c>default</c> holds none.
+        /// </summary>
+        internal readonly struct FieldValues
+        {
+            // null (default), the single value as a string, or a FieldList.
+            private readonly object _value;
+
+            internal FieldValues(string value)
+            {
+                _value = value;
+            }
+
+            private FieldValues(FieldList list)
+            {
+                _value = list;
+            }
+
+            internal int Count => _value is FieldList list ? list.Count : _value == null ? 0 : 1;
+
+            internal string this[int index]
+            {
+                get
+                {
+                    if (_value is FieldList list)
+                        return list[index];
+                    if (index != 0 || _value == null)
+                        throw new ArgumentOutOfRangeException(nameof(index));
+                    return (string)_value;
+                }
+            }
+
+            /// <summary>
+            /// How the values are held, for a reader that treats one value and several differently: the
+            /// single value (<paramref name="lines"/> is null), or the list of two or more
+            /// (<paramref name="value"/> is null). Both are null for <c>default</c>.
+            /// </summary>
+            internal void Read(out string value, out IReadOnlyList<string> lines)
+            {
+                value = _value as string;
+                lines = _value as FieldList;
+            }
+
+            /// <summary>The same values for a second holder; a list becomes shared (never changed again).</summary>
+            internal FieldValues Share()
+            {
+                (_value as FieldList)?.Share();
+                return this;
+            }
+
+            /// <summary>A read-only list that later changes to the collection never affect.</summary>
+            internal IReadOnlyList<string> Snapshot()
+            {
+                if (_value is FieldList list)
+                    return list.Share();
+                return new SingleValueList((string)_value);
+            }
+
+            /// <summary>These values followed by <paramref name="value"/>; the result replaces this instance.</summary>
+            internal FieldValues Append(string value)
+            {
+                return AppendRange(new FieldValues(value));
+            }
+
+            /// <summary>These values followed by those of <paramref name="other"/>; the result replaces this instance.</summary>
+            internal FieldValues AppendRange(FieldValues other)
+            {
+                var list = _value as FieldList ?? new FieldList((string)_value, 1 + other.Count);
+                return new FieldValues(list.AppendRange(other));
+            }
+
+            /// <summary>True when both hold the same object, so storing one over the other changes nothing.</summary>
+            internal bool IsSameInstance(FieldValues other) => ReferenceEquals(_value, other._value);
+
+            internal string Join(string separator)
+            {
+                return _value is FieldList list ? list.Join(separator) : (string)_value;
+            }
+        }
+
+        /// <summary>What <see cref="GetValues"/> returns for a single value. Immutable.</summary>
+        private sealed class SingleValueList : IReadOnlyList<string>
+        {
+            private readonly string _value;
+
+            internal SingleValueList(string value)
+            {
+                _value = value;
+            }
+
+            public int Count => 1;
+
+            public string this[int index]
+            {
+                get
+                {
+                    if (index != 0)
+                        throw new ArgumentOutOfRangeException(nameof(index));
+                    return _value;
+                }
+            }
+
+            public IEnumerator<string> GetEnumerator()
+            {
+                yield return _value;
+            }
+
+            IEnumerator IEnumerable.GetEnumerator()
+            {
+                return GetEnumerator();
+            }
+        }
+
+        /// <summary>
+        /// Two or more values of one name (or a names snapshot), copy-on-write. Once shared (handed out by
         /// <see cref="GetValues"/> or <see cref="Names"/>, or held by two collections after
-        /// <see cref="Clone"/>) an instance is never changed again: <see cref="Append"/> and
-        /// <see cref="AppendRange"/> return a private copy instead. Only the owning collection's single
-        /// writer appends; the shared flag only ever goes from false to true, so concurrent readers
-        /// setting it race benignly. Private, so no caller can reach a mutator by a cast.
+        /// <see cref="Clone"/>) an instance is never changed again: <see cref="AppendRange"/> returns a
+        /// private copy instead. Only the owning collection's single writer appends; the shared flag only
+        /// ever goes from false to true, so concurrent readers setting it race benignly. Private, so no
+        /// caller can reach a mutator by a cast.
         /// </summary>
         private sealed class FieldList : IReadOnlyList<string>
         {
@@ -453,9 +685,11 @@ namespace TurboHTTP.Core
             private int _count;
             private bool _shared;
 
-            internal FieldList(string value)
+            /// <summary>A private list of one value with room for <paramref name="capacity"/>.</summary>
+            internal FieldList(string value, int capacity)
             {
-                _items = new[] { value };
+                _items = new string[capacity];
+                _items[0] = value;
                 _count = 1;
             }
 
@@ -492,21 +726,13 @@ namespace TurboHTTP.Core
                 return this;
             }
 
-            /// <summary>Adds <paramref name="value"/>; returns this list, or a private copy when this one is shared.</summary>
-            internal FieldList Append(string value)
-            {
-                var target = Writable(1);
-                target._items[target._count++] = value;
-                return target;
-            }
-
             /// <summary>Adds every value of <paramref name="other"/>; returns this list, or a private copy when this one is shared.</summary>
-            internal FieldList AppendRange(FieldList other)
+            internal FieldList AppendRange(FieldValues other)
             {
-                int added = other._count;
+                int added = other.Count;
                 var target = Writable(added);
-                Array.Copy(other._items, 0, target._items, target._count, added);
-                target._count += added;
+                for (int i = 0; i < added; i++)
+                    target._items[target._count++] = other[i];
                 return target;
             }
 
