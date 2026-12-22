@@ -20,21 +20,7 @@ namespace TurboHTTP.Tests.Transport
     [TestFixture]
     public class Http11ResponseParserFieldValueTests
     {
-        // Bytes go through Latin-1 so every char below U+0100 reaches the parser as one octet.
-        private static async Task<ParsedResponse> ParseAsync(string response)
-        {
-            var bytes = EncodingHelper.Latin1.GetBytes(response);
-            using var ms = new MemoryStream(bytes);
-            var parsed = await Http11ResponseParser.ParseAsync(ms, HttpMethod.GET, CancellationToken.None);
-            if (parsed.SegmentedBody != null || parsed.BodyFromPool)
-            {
-                var copy = parsed.SegmentedBody != null ? parsed.SegmentedBody.ToArray() : parsed.Body.ToArray();
-                parsed.ReleaseBodyBuffers();
-                parsed.Body = copy;
-            }
-
-            return parsed;
-        }
+        private static Task<Http11TestResponse> ParseAsync(string response) => Http11TestResponse.ReadAsync(response);
 
         private static string HeaderResponse(string headerValue) =>
             "HTTP/1.1 200 OK\r\nX-A:" + headerValue + "\r\nContent-Length: 0\r\n\r\n";
@@ -158,13 +144,13 @@ namespace TurboHTTP.Tests.Transport
         [TestCase("1\v", TestName = "ChunkSizeLine_TrailingVt_Rejected")]
         public void ChunkSizeLine_WithNonOwsWhitespace_ThrowsFormatException(string line)
         {
-            Assert.Throws<Http11ResponseException>(() => Http11ResponseParser.ParseChunkSizeLine(line));
+            AssertAsync.ThrowsAsync<Http11ResponseException>(() => Http11TestResponse.ReadChunkSizeAsync(line));
         }
 
         [Test]
         public void ChunkSizeLine_HtabBeforeExtension_IsAccepted()
         {
-            Assert.AreEqual(0x1A, Http11ResponseParser.ParseChunkSizeLine("1A\t;ext=1"));
+            AssertAsync.Run(async () => Assert.AreEqual(0x1A, await Http11TestResponse.ReadChunkSizeAsync("1A\t;ext=1")));
         }
 
         [Test]

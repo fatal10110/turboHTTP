@@ -114,10 +114,9 @@ recorded in the PR and in this table.
 - **Replayability.** Non-replayable bodies hard-gate retry and body-preserving redirects; bodies of
   discarded responses are drained with a bounded budget, then `Abort()`.
 - **Ownership transfer.** After handing off a pooled object or lease, null the local so `finally`
-  does not release it again (`lease.TransferOwnership(); lease = null;`). Snapshot status/headers
-  before returning a pooled `ParsedResponse`. Never return a buffer while an OS operation or another
-  thread may still touch it (SAEA in-flight flags, PollSelect thread join, HTTP/2 abort vs read).
-  A finalizer never calls pool callbacks.
+  does not release it again (`lease.TransferOwnership(); lease = null;`). Never return a
+  buffer while an OS operation or another thread may still touch it (SAEA in-flight flags, PollSelect
+  thread join, HTTP/2 abort vs read). A finalizer never calls pool callbacks.
 - **Shared config.** Never mutate caller-owned or static configuration per request: clone it
   (`RetryPolicy.Default` returns copies, `HttpHeaders.Empty` is frozen, `OAuthClient` must not edit the
   caller's config).

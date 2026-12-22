@@ -101,17 +101,10 @@ namespace TurboHTTP.Tests.Transport
                 using var stream = new MemoryStream(data, writable: false);
                 try
                 {
-                    var parsed = await Http11ResponseParser.ParseAsync(stream, HttpMethod.GET, CancellationToken.None);
-                    try
-                    {
-                        Assert.IsNotNull(parsed.Headers);
-                        if (parsed.SegmentedBody == null)
-                            Assert.LessOrEqual(parsed.Body.Length, data.Length, "body longer than the input");
-                    }
-                    finally
-                    {
-                        parsed.ReleaseBodyBuffers();
-                    }
+                    var parsed = await Http11TestResponse.ReadAsync(stream);
+                    Assert.IsNotNull(parsed.Headers);
+                    Assert.IsNotNull(parsed.Trailers);
+                    Assert.LessOrEqual(parsed.Body.Length, data.Length, "body longer than the input");
                 }
                 catch (Exception ex) when (IsHttp11Failure(ex))
                 {

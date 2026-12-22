@@ -112,20 +112,21 @@ namespace TurboHTTP.Tests.Transport
                           line + "\r\n\r\n";
             var header = "HTTP/1.1 200 OK\r\nX-First: 1\r\n" + line + "\r\nContent-Length: 0\r\n\r\n";
 
-            AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseHttp11Async(trailer));
-            AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseHttp11Async(header));
+            AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await Http11TestResponse.ReadAsync(trailer));
+            AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await Http11TestResponse.ReadAsync(header));
         }
 
         [Test]
-        public void Http11_AddResponseTrailer_DropsProhibitedAndThrowsOnMalformed()
+        public void Http11_TrailerSection_DropsProhibitedAndTrimsTheKeptValue()
         {
-            var trailers = new HttpHeaders();
-
-            Assert.IsFalse(Http11ResponseParser.AddResponseTrailer(trailers, "Content-Length: 1"));
-            Assert.IsTrue(Http11ResponseParser.AddResponseTrailer(trailers, "X-Ok:  yes "));
-            Assert.Throws<Http11ResponseException>(() => Http11ResponseParser.AddResponseTrailer(trailers, "X-A : v"));
-            Assert.AreEqual(1, trailers.Count);
-            Assert.AreEqual("yes", trailers.Get("X-Ok"));
+            AssertAsync.Run(async () =>
+            {
+                var parsed = await Http11TestResponse.ReadAsync(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n0\r\n" +
+                    "Content-Length: 1\r\nX-Ok:  yes \r\n\r\n");
+                Assert.AreEqual(1, parsed.Trailers.Count);
+                Assert.AreEqual("yes", parsed.Trailers.Get("X-Ok"));
+            });
         }
 
         private static ResponseFieldVerdict ParseVerdict(string name)
@@ -146,38 +147,21 @@ namespace TurboHTTP.Tests.Transport
                 ? "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n0\r\n" + line + "\r\n\r\n"
                 : "HTTP/1.1 200 OK\r\n" + line + "\r\nContent-Length: 0\r\n\r\n";
 
-            ParsedResponse parsed;
+            Http11TestResponse parsed;
             try
             {
-                parsed = await ParseHttp11Async(response);
+                parsed = await Http11TestResponse.ReadAsync(response);
             }
             catch (Http11ResponseException)
             {
                 return ResponseFieldVerdict.Reject;
             }
 
-            try
-            {
-                var fields = inTrailers ? parsed.Trailers : parsed.Headers;
-                if (!fields.Contains(name))
-                    return ResponseFieldVerdict.Drop;
-                Assert.AreEqual(value, fields.Get(name));
-                return ResponseFieldVerdict.Accept;
-            }
-            finally
-            {
-                parsed.ReleaseBodyBuffers();
-            }
-        }
-
-        private static async Task<ParsedResponse> ParseHttp11Async(string response)
-        {
-            var bytes = new byte[response.Length];
-            for (int i = 0; i < response.Length; i++)
-                bytes[i] = (byte)response[i];
-
-            using var ms = new MemoryStream(bytes);
-            return await Http11ResponseParser.ParseAsync(ms, HttpMethod.GET, CancellationToken.None);
+            var fields = inTrailers ? parsed.Trailers : parsed.Headers;
+            if (!fields.Contains(name))
+                return ResponseFieldVerdict.Drop;
+            Assert.AreEqual(value, fields.Get(name));
+            return ResponseFieldVerdict.Accept;
         }
 
         private static async Task<ResponseFieldVerdict> ObserveHttp2Async(string name, string value, bool inTrailers)

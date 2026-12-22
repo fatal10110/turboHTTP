@@ -21,9 +21,9 @@ namespace TurboHTTP.Tests.Transport.Http1
         [TestCase("1A", 26L)]
         [TestCase("1a", 26L)]
         [TestCase("aBcDeF", 0xABCDEFL)]
-        public void ParseChunkSizeLine_DecodesHexCaseInsensitively(string sizeLine, long expected)
+        public void ReadChunkSize_DecodesHexCaseInsensitively(string sizeLine, long expected)
         {
-            Assert.AreEqual(expected, Http11ResponseParser.ParseChunkSizeLine(sizeLine));
+            AssertAsync.Run(async () => Assert.AreEqual(expected, await Http11TestResponse.ReadChunkSizeAsync(sizeLine)));
         }
 
         [TestCase("a", 10)]
@@ -44,20 +44,8 @@ namespace TurboHTTP.Tests.Transport.Http1
                 WriteAscii(wire, "\r\n0\r\n\r\n");
                 wire.Position = 0;
 
-                var parsed = await Http11ResponseParser.ParseAsync(wire, HttpMethod.GET, CancellationToken.None);
-                try
-                {
-                    var body = parsed.SegmentedBody != null
-                        ? parsed.SegmentedBody.ToArray()
-                        : parsed.Body.ToArray();
-
-                    Assert.AreEqual(expectedLength, body.Length);
-                    CollectionAssert.AreEqual(payload, body);
-                }
-                finally
-                {
-                    parsed.ReleaseBodyBuffers();
-                }
+                var parsed = await Http11TestResponse.ReadAsync(wire);
+                CollectionAssert.AreEqual(payload, parsed.Body.ToArray());
             }).GetAwaiter().GetResult();
         }
 

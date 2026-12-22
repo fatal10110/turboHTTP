@@ -321,13 +321,13 @@ namespace TurboHTTP.Tests.Transport
         }
 
         [Test]
-        public void ChunkedInALaterTransferEncodingLine_IsTheFinalCoding()
+        public void TransferEncodingOnSeveralLines_IsNotReusable()
         {
             using var stream = Stream("HTTP/1.1 407 Auth\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n");
 
             var reply = Read(stream);
 
-            Assert.IsTrue(reply.IsChunked);
+            Assert.IsTrue(reply.HasTransferCoding);
             Assert.IsFalse(reply.CanRetryOnSameConnection);
         }
 

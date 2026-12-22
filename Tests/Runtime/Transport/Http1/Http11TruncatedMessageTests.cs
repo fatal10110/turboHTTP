@@ -23,13 +23,12 @@ namespace TurboHTTP.Tests.Transport.Http1
 
         [TestCase(1)]
         [TestCase(4096)]
-        public void BufferedChunkedBody_CutAnywhere_SameError(int bytesPerRead)
+        public void WholeResponse_ChunkedBodyCutAnywhere_SameError(int bytesPerRead)
         {
             AssertSameErrorAtEveryCut(async wire =>
             {
                 using var stream = new SlowStream(Head + wire, bytesPerRead);
-                var parsed = await Http11ResponseParser.ParseAsync(stream, HttpMethod.GET, CancellationToken.None);
-                ParsedResponsePool.Return(parsed);
+                await Http11TestResponse.ReadAsync(stream);
             });
         }
 
@@ -79,7 +78,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 var buffer = new byte[8];
 
                 Assert.IsInstanceOf<InvalidOperationException>(await CaptureAsync(
-                    () => reader.ReadAsync(buffer, 0, buffer.Length, CancellationToken.None)));
+                    () => reader.ReadAsync(buffer, CancellationToken.None).AsTask()));
                 Assert.IsInstanceOf<InvalidOperationException>(await CaptureAsync(
                     () => reader.ReadChunkSizeAsync(CancellationToken.None, 256).AsTask()));
                 Assert.IsInstanceOf<InvalidOperationException>(await CaptureAsync(

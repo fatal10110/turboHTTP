@@ -17,19 +17,8 @@ namespace TurboHTTP.Tests.Transport
     [TestFixture]
     public class Http11ResponseParseEdgeTests
     {
-        private static async Task<ParsedResponse> ParseAsync(string response, HttpMethod method = HttpMethod.GET)
-        {
-            using var ms = new MemoryStream(Encoding.ASCII.GetBytes(response));
-            var parsed = await Http11ResponseParser.ParseAsync(ms, method, CancellationToken.None);
-            if (parsed.SegmentedBody != null || parsed.BodyFromPool)
-            {
-                var copy = parsed.SegmentedBody != null ? parsed.SegmentedBody.ToArray() : parsed.Body.ToArray();
-                parsed.ReleaseBodyBuffers();
-                parsed.Body = copy;
-            }
-
-            return parsed;
-        }
+        private static Task<Http11TestResponse> ParseAsync(string response, HttpMethod method = HttpMethod.GET) =>
+            Http11TestResponse.ReadAsync(response, method);
 
         private static string Repeat(string value, int count)
         {

@@ -35,7 +35,6 @@ namespace TurboHTTP.Tests.Performance
             AssertAsync.Run(async () =>
             {
                 using var watchdog = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-                long parsedBaseline = ParsedResponsePool.GetDiagnostics().ActiveCount;
                 long scratchBaseline = HeaderParseScratchPool.GetDiagnostics().ActiveCount;
 
                 using var server = new SoakLoopbackServer();
@@ -62,8 +61,6 @@ namespace TurboHTTP.Tests.Performance
 
                 Assert.AreEqual(Workers * OperationsPerWorker, Sum(counts), "every operation finished as expected");
                 Assert.Greater(Get(counts, "abandoned"), 0, "the fixed seed exercises abandoned bodies");
-                Assert.LessOrEqual(ParsedResponsePool.GetDiagnostics().ActiveCount - parsedBaseline, 0,
-                    "ParsedResponse instances not returned");
                 Assert.LessOrEqual(HeaderParseScratchPool.GetDiagnostics().ActiveCount - scratchBaseline, 0,
                     "HeaderParseScratch instances not returned");
                 Assert.Less(server.AcceptCount, Workers * OperationsPerWorker,

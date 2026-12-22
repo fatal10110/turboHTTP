@@ -22,9 +22,5 @@ namespace TurboHTTP.Transport.Internal
 
         /// <inheritdoc cref="AbandonOnCancel.Observe(Task)"/>
         internal static void Observe(Task task) => AbandonOnCancel.Observe(task);
-
-        /// <inheritdoc cref="AbandonOnCancel.Observe(Task, IDisposable)"/>
-        internal static void Observe(Task task, IDisposable abandonedResource) =>
-            AbandonOnCancel.Observe(task, abandonedResource);
     }
 }

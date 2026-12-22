@@ -83,10 +83,10 @@ namespace TurboHTTP.Tests.Transport
         private static async Task<bool> HttpVerdictAsync(string wire)
         {
             using var stream = new MemoryStream(Encoding.ASCII.GetBytes(wire), writable: false);
-            ParsedResponse parsed;
+            Http11TestResponse parsed;
             try
             {
-                parsed = await Http11ResponseParser.ParseAsync(stream, HttpMethod.GET, CancellationToken.None);
+                parsed = await Http11TestResponse.ReadAsync(stream);
             }
             catch (Http11ResponseException)
             {
@@ -97,10 +97,7 @@ namespace TurboHTTP.Tests.Transport
                 return false;
             }
 
-            var bytes = parsed.SegmentedBody != null ? parsed.SegmentedBody.ToArray() : parsed.Body.ToArray();
-            if (parsed.SegmentedBody != null || parsed.BodyFromPool)
-                parsed.ReleaseBodyBuffers();
-            Assert.AreEqual(Body, Encoding.ASCII.GetString(bytes), "An accepted body must be read exactly.");
+            Assert.AreEqual(Body, Encoding.ASCII.GetString(parsed.Body.Span), "An accepted body must be read exactly.");
             return true;
         }
 

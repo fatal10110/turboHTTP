@@ -928,30 +928,6 @@ namespace TurboHTTP.Transport.Http1
                 _writer.Advance(value.Length);
             }
 
-            public void AppendInt(int value)
-            {
-                Span<byte> digits = stackalloc byte[11];
-                int pos = digits.Length;
-
-                bool negative = value < 0;
-                uint uval = negative
-                    ? (uint)(-(long)value)
-                    : (uint)value;
-
-                do
-                {
-                    digits[--pos] = (byte)('0' + (uval % 10));
-                    uval /= 10;
-                } while (uval > 0);
-
-                if (negative)
-                    digits[--pos] = (byte)'-';
-
-                int length = digits.Length - pos;
-                digits.Slice(pos, length).CopyTo(_writer.GetSpan(length));
-                _writer.Advance(length);
-            }
-
             public void AppendLong(long value)
             {
                 Span<byte> digits = stackalloc byte[20];

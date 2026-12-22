@@ -54,7 +54,7 @@ hold nothing but TurboHTTP:
 Every `--checkpoint` seconds (default 600, the first after the warm-up, min(60 s, duration / 5)), and at
 the end, the workers pause until nothing is in flight; the harness then forces a full GC and records the
 managed heap, the client's sockets (`/proc/self/fd`), the server's open connections and the outstanding
-count (`Rent - Return - Discard`) of the HTTP/2 stream, parsed-response and header-scratch pools, plus
+count (`Rent - Return - Discard`) of the HTTP/2 stream and header-scratch pools, plus
 the library's pooled byte buffers held (`ByteArrayPool` rents minus returns since before the client was
 created, #292). All checkpoints compare the same idle load, with the pooled connections still open, so the
 byte-buffer count there includes the socket and read buffers idle connections keep. The run fails when:
