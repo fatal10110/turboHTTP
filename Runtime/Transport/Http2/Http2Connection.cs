@@ -403,6 +403,10 @@ namespace TurboHTTP.Transport.Http2
         /// <paramref name="ct"/> after the response started fails the body with
         /// <see cref="UHttpErrorType.NetworkError"/> when the lifetime token fired (the transport was
         /// disposed, #1338), else with <see cref="UHttpErrorType.Timeout"/>, unless the caller cancelled.
+        /// With <paramref name="signalExpectationFailedRetry"/> a 417 that arrives before any DATA was sent
+        /// ends the dispatch with <see cref="ExpectationFailedRetrySignal"/>, without reaching the handler,
+        /// when the request can be repeated without <c>Expect</c>
+        /// (<see cref="ExpectContinueHelper.CanRepeatWithoutExpectation"/>, #391); the caller repeats it.
         /// </summary>
         public async Task DispatchAsync(
             UHttpRequest request,
@@ -410,7 +414,8 @@ namespace TurboHTTP.Transport.Http2
             RequestContext context,
             CancellationToken ct,
             CancellationToken callerToken,
-            CancellationToken lifetimeToken = default)
+            CancellationToken lifetimeToken = default,
+            bool signalExpectationFailedRetry = false)
         {
             context.SetState(TransportBehaviorFlags.SelfDrainsResponseBody, true);
 
@@ -485,7 +490,11 @@ namespace TurboHTTP.Transport.Http2
                     }
 
                     if (shouldWaitForExpectContinue)
-                        stream.EnableExpectContinueWait();
+                    {
+                        stream.EnableExpectContinueWait(
+                            signalExpectationFailedRetry &&
+                            ExpectContinueHelper.CanRepeatWithoutExpectation(request));
+                    }
 
                     _headerListScratch.Clear();
                     _headerListScratch.Add((":method", request.Method.ToUpperString()));
@@ -732,6 +741,10 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         internal static Exception ClassifyDispatchFailure(Exception ex, bool responseStarted, bool connectionClosed)
         {
+            // The 417 was answered whatever the connection did meanwhile: repeated without Expect (#391).
+            if (ex is ExpectationFailedRetrySignal)
+                return ex;
+
             if (ex is Http2RetryableRequestException retryable)
                 return responseStarted ? new UHttpException(retryable.HttpError) : retryable;
 
@@ -781,8 +794,10 @@ namespace TurboHTTP.Transport.Http2
                 return await expectContinueTask.ConfigureAwait(false);
             }
 
+            // The first signal wins: a final response that came between the check above and this call
+            // keeps its claim, and the body is not sent.
             stream.SignalExpectContinueContinue();
-            return true;
+            return await expectContinueTask.ConfigureAwait(false);
         }
 
         private static string ToLowerAsciiHeaderName(string value)

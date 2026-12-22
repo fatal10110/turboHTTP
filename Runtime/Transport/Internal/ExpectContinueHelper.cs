@@ -4,6 +4,22 @@ using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Transport.Internal
 {
+    /// <summary>
+    /// Raised by the HTTP/1.1 and the HTTP/2 dispatch for an early 417 that <see cref="RawSocketTransport"/>
+    /// repeats once without <c>Expect</c> (#214, #391); the handler never sees that 417. A
+    /// <see cref="UHttpException"/> that is not a network error, so the failure mappings pass it through
+    /// unchanged and it still fits the error model if it ever escaped.
+    /// </summary>
+    internal sealed class ExpectationFailedRetrySignal : UHttpException
+    {
+        internal ExpectationFailedRetrySignal()
+            : base(new UHttpError(
+                UHttpErrorType.Unknown,
+                "The server rejected Expect: 100-continue (417); the request is repeated without it."))
+        {
+        }
+    }
+
     internal static class ExpectContinueHelper
     {
         internal static bool ShouldAwaitExpectContinue(UHttpRequest request)
@@ -11,6 +27,18 @@ namespace TurboHTTP.Transport.Internal
             return request != null &&
                 HasExpectContinueHeader(request.Headers) &&
                 HasRequestBody(request.Content);
+        }
+
+        /// <summary>
+        /// The request side of the 417 rule of RFC 9110 Section 10.1.1, shared by HTTP/1.1 (#214) and HTTP/2
+        /// (#391): the request waits for a 100, 100-continue is its only expectation, and its body can be
+        /// sent again. The caller adds the protocol's own condition: status 417 and nothing of the body sent.
+        /// </summary>
+        internal static bool CanRepeatWithoutExpectation(UHttpRequest request)
+        {
+            return ShouldAwaitExpectContinue(request) &&
+                HasOnlyExpectContinueExpectation(request.Headers) &&
+                request.Content.Replayability != RequestBodyReplayability.NonReplayable;
         }
 
         internal static bool HasRequestBody(UHttpRequestBody content)

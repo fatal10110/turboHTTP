@@ -372,7 +372,14 @@ namespace TurboHTTP.Transport
             {
                 // The lifetime token lets a body cancelled by Dispose after the response started report a
                 // network error, not the deadline (#1338).
-                await connection.DispatchAsync(request, handler, context, ct, callerToken, _lifetimeCts.Token)
+                await connection.DispatchAsync(
+                        request,
+                        handler,
+                        context,
+                        ct,
+                        callerToken,
+                        _lifetimeCts.Token,
+                        signalExpectationFailedRetry: true)
                     .ConfigureAwait(false);
             }
             catch (Exception) when (!connection.AcceptsNewStreams)
@@ -574,9 +581,9 @@ namespace TurboHTTP.Transport
 
             // 4. Dispatch. An HTTP/2 failure marked retryable (stream refused or above a GOAWAY
             // last-stream-id, or the connection failed before the response started) is replayed on a
-            // fresh attempt, bounded, within the same timeout. An HTTP/1.1 early 417 to a replayable
-            // request is repeated once without Expect (RFC 9110 Section 10.1.1, #214): the copy has
-            // no Expect header, so it cannot raise the signal again. One filtered clause, not two:
+            // fresh attempt, bounded, within the same timeout. An early 417 to a replayable request is
+            // repeated once without Expect (RFC 9110 Section 10.1.1; HTTP/1.1 #214, HTTP/2 #391): the copy
+            // has no Expect header, so it cannot raise the signal again. One filtered clause, not two:
             // IL2CPP nests the clauses of a filtered try (#320).
             var dispatchRequest = request;
             int h2Attempt = 0;
@@ -606,6 +613,7 @@ namespace TurboHTTP.Transport
                     {
                         // Dispatch input only, like the injected copy (#667): context.Request stays the
                         // caller's request.
+                        context.RecordEvent("TransportExpectationFailedRetry");
                         dispatchRequest = dispatchRequest.CopyWithSharedContent().WithExpectContinue(false);
                         continue;
                     }
@@ -1391,22 +1399,6 @@ namespace TurboHTTP.Transport
             ProxyConnector.TryDrainProxyChallengeBodyAsync(head, ct);
 
         /// <summary>
-        /// Raised by <see cref="DispatchOnLeaseAsync"/> for a 417 that <see cref="DispatchCoreAsync"/>
-        /// repeats without <c>Expect</c> (#214). A <see cref="UHttpException"/> that is not a network
-        /// error, so <see cref="MapDispatchAttemptFailure"/> passes it through unchanged and it still
-        /// fits the error model if it ever escaped.
-        /// </summary>
-        private sealed class ExpectationFailedRetrySignal : UHttpException
-        {
-            internal ExpectationFailedRetrySignal()
-                : base(new UHttpError(
-                    UHttpErrorType.Unknown,
-                    "The server rejected Expect: 100-continue (417); the request is repeated without it."))
-            {
-            }
-        }
-
-        /// <summary>
         /// RFC 9110 Section 10.1.1: a 417 to a request with a 100-continue expectation SHOULD be
         /// repeated without it. Only when the 417 arrived before any body byte was sent (an early
         /// final response; after a 100 or the wait timeout the body went out and the 417 is the
@@ -1425,9 +1417,7 @@ namespace TurboHTTP.Transport
                 requestWriteState != null &&
                 !requestWriteState.HasCommittedBodyBytes &&
                 !requestWriteState.HasWrittenCompleteMessage &&
-                ExpectContinueHelper.ShouldAwaitExpectContinue(request) &&
-                ExpectContinueHelper.HasOnlyExpectContinueExpectation(request.Headers) &&
-                request.Content.Replayability != RequestBodyReplayability.NonReplayable;
+                ExpectContinueHelper.CanRepeatWithoutExpectation(request);
         }
 
         /// <summary>How <see cref="DispatchOnLeaseAsync"/> left its lease.</summary>
@@ -1528,7 +1518,6 @@ namespace TurboHTTP.Transport
                 // RFC 9110 Section 10.1.1 (#214): the 417 never reaches the handler. The head and its
                 // unread body go with this lease, which the caller destroys (KeepAlive is false, the
                 // body was never sent); DispatchCoreAsync repeats the request without Expect.
-                context.RecordEvent("TransportExpectationFailedRetry");
                 throw new ExpectationFailedRetrySignal();
             }
 

@@ -335,29 +335,48 @@ If the server sends RST_STREAM while the client is waiting for 100-continue, the
 ### 6j. 417 Expectation Failed
 
 RFC 9110 sec 10.1.1 says a client that receives 417 to a request with a 100-continue expectation
-SHOULD repeat it without that expectation. The HTTP/1.1 transport does so once (#214) when all of
-these hold (`RawSocketTransport.ShouldRetryWithoutExpectation`):
+SHOULD repeat it without that expectation. The transport does so once, over HTTP/1.1 (#214) and
+HTTP/2 (#391) alike, when all of these hold (the request side is
+`ExpectContinueHelper.CanRepeatWithoutExpectation`, shared by both protocols):
 
 - the 417 arrived before any body byte was sent (an early final response, also after non-100 1xx
   responses). After a 100 or the wait timeout the body went out, and the 417 answers the whole
-  request; it is returned;
+  request; it is returned. HTTP/1.1 checks the write state
+  (`RawSocketTransport.ShouldRetryWithoutExpectation`), HTTP/2 the 100-continue wait (below);
 - `100-continue` is the only expectation (`ExpectContinueHelper.HasOnlyExpectContinueExpectation`).
   A 417 to a request with another expectation may be about that one; it is returned;
 - the body is replayable (`Replayable` or `ReplayableViaFactory`). A non-replayable body is never
   repeated; the 417 is returned (6d).
 
 The 417 never reaches the handler (no `OnResponseStart` for it); the timeline records
-`TransportExpectationFailedRetry`. The rejected connection is destroyed with its unread 417 body
-(6f); the repeat takes another connection like any new request, within the same request timeout,
-on the direct, forward-proxy and CONNECT-tunnel paths alike (the retry loop is in
-`DispatchCoreAsync`). The repeat is a copy of the request without the `Expect` header
-(`CopyWithSharedContent().WithExpectContinue(false)`, set as `RequestContext.Request`). Auto-injection
+`TransportExpectationFailedRetry`. A rejected HTTP/1.1 connection is destroyed with its unread 417
+body (6f); an HTTP/2 connection stays in use. The repeat is dispatched like any new request, within
+the same request timeout, on the direct, forward-proxy and CONNECT-tunnel paths alike (the retry loop
+is in `DispatchCoreAsync`). The repeat is a copy of the request without the `Expect` header
+(`CopyWithSharedContent().WithExpectContinue(false)`), used as dispatch input only:
+`RequestContext.Request` stays the caller's request (#667). Auto-injection
 (`AutoExpectContinueThresholdBytes`) runs once, before the first attempt, so the copy does not get
 the header back; a 417 to the repeat is returned to the caller, so there is at most one repeat.
 Explicit (`WithExpectContinue()`) and auto-injected expectations are treated the same.
 
-HTTP/2 is out of scope of #214: a 417 on an HTTP/2 stream is returned to the caller (follow-up #391).
-Covered by `RawSocketTransportExpect417RetryTests`.
+**HTTP/2.** The read loop sees the 417 and decides, before a response body source exists:
+
+- The 100-continue `TaskCompletionSource` of the stream is the one arbiter: a 100, the wait timeout or
+  the final response completes it, the first one wins, and DATA goes out only after "continue". A 417
+  that wins it proves that no DATA was or will be sent, also when it arrives before the dispatch
+  starts its wait.
+- The stream leaves the active map and is ended with RST_STREAM: NO_ERROR after a complete 417
+  (END_STREAM on its HEADERS), else CANCEL (a client may discard a response, RFC 9113 sec 8.1). The
+  reset is queued before the dispatch resumes, so that it goes out ahead of the HEADERS of a repeat on
+  the same connection and the peer does not count both streams against `MAX_CONCURRENT_STREAMS`.
+- Nothing of the 417 body is buffered. DATA still in flight only counts against the connection window
+  (RFC 9113 sec 6.9), like DATA for any stream the client reset.
+- The dispatch ends with `ExpectationFailedRetrySignal`, the signal HTTP/1.1 uses. A request
+  cancellation or deadline that took the stream's outcome first is reported instead.
+
+Covered by `RawSocketTransportExpect417RetryTests` (HTTP/1.1) and, for HTTP/2,
+`RawSocketTransportHttp2ConnectionManagementTests.Expect417` and
+`Http2ConnectionTests.ExpectationFailedRetry`.
 
 ---
 
@@ -386,6 +405,9 @@ Covered by `RawSocketTransportExpect417RetryTests`.
 10. **Final HEADERS → DATA aborted** — server responds 4xx, no DATA frames sent
 11. **Timeout → DATA frames** — no HEADERS response in time, DATA frames sent anyway
 12. **RST_STREAM during 100-continue wait** — verify stream faulted, TCS cancelled
+12a. **Early 417 + replayable body** — repeated once without `Expect` on the same connection, the first
+    stream reset before the repeat's HEADERS; the returned cases match 7a (6j,
+    `RawSocketTransportHttp2ConnectionManagementTests.Expect417`)
 
 ### Integration Tests
 
