@@ -187,7 +187,7 @@ class ShadowBuildTestsTest(unittest.TestCase):
         # #869, #924: which build compiles the harness friend grants and the test trust anchors.
         src = os.path.join(WORK, "seam-defines", "src")
         shutil.rmtree(src, ignore_errors=True)
-        write_case(src, "Shipped", VALID, constraints=())
+        write_case(src, "Shipped", VALID, references=(), constraints=())
         asmdefs = shadow_build.load_asmdefs(src, ["Tests"])
         asmdefs["Shipped"]["_tests"] = False  # stands for a Runtime/ assembly
 
