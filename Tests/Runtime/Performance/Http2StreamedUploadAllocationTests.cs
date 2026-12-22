@@ -19,7 +19,7 @@ namespace TurboHTTP.Tests.Performance
 
         // Code compiled without optimization (the shadow build the unit job runs is a Debug build) allocates the
         // state machine of every async method on the path even when it completes synchronously:
-        // SendBufferedDataAsync, WriteFrameLockedAsync and Http2FrameCodec.WriteFrameAsync, 360-361 B per DATA
+        // SendBufferedDataAsync, WriteFrameLockedAsync and Http2FrameCodec.WriteFrameAsync, 368-369 B per DATA
         // frame measured on .NET 8. The margin stays below the smallest managed object (24 B), so any new
         // per-frame allocation still fails. Optimized code allocates nothing per frame (budget 0).
         private const long UnoptimizedBytesPerDataFrame = 376;

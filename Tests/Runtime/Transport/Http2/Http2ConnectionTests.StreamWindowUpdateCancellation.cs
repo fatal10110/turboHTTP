@@ -100,7 +100,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     await WithWatchdog(chunkQueued, ct);
 
                     // A held HEADERS write of another request owns the write lock.
-                    var writeHeld = gate.BlockWrite(count => count > FrameHeaderBytes, holdUntilReleased: true);
+                    var writeHeld = gate.BlockWrite(count => count > LargestControlFrameBytes, holdUntilReleased: true);
                     var holder = new UHttpRequest(
                         HttpMethod.GET,
                         new Uri($"https://test.example.com/hold-the-write-lock-round-{round}"));
