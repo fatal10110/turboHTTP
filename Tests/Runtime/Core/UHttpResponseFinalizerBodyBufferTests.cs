@@ -52,14 +52,7 @@ namespace TurboHTTP.Tests.Core
         {
             var before = ByteArrayPool.GetDiagnostics();
 
-            var buffer = ByteArrayPool.Rent(BodySize);
-            var response = new UHttpResponse(
-                HttpStatusCode.OK,
-                new HttpHeaders(),
-                new ReadOnlyMemory<byte>(buffer, 0, BodySize),
-                TimeSpan.Zero,
-                new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/")),
-                bodyFromPool: true);
+            var response = NewPooledArrayResponse(fill: 1);
             response.Dispose();
 
             var after = ByteArrayPool.GetDiagnostics();
@@ -138,15 +131,15 @@ namespace TurboHTTP.Tests.Core
 
         private static UHttpResponse NewPooledArrayResponse(byte fill)
         {
-            var buffer = ByteArrayPool.Rent(BodySize);
-            buffer.AsSpan(0, BodySize).Fill(fill);
+            var owner = ArrayPoolMemoryOwner<byte>.Rent(BodySize);
+            owner.Memory.Span.Fill(fill);
             return new UHttpResponse(
                 HttpStatusCode.OK,
                 new HttpHeaders(),
-                new ReadOnlyMemory<byte>(buffer, 0, BodySize),
+                new ReadOnlySequence<byte>(owner.Memory),
+                owner,
                 TimeSpan.Zero,
-                new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/")),
-                bodyFromPool: true);
+                new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/")));
         }
 
         private static UHttpResponse NewSegmentedResponse(byte fill)
