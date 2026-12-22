@@ -40,6 +40,10 @@ public class SamplesRunTests
     public IEnumerator Sample05_AdvancedFeatures() =>
         Run<TurboHTTP.Samples.AdvancedFeatures.AdvancedFeaturesExample>("05-AdvancedFeatures", "Average response time:");
 
+    [UnityTest]
+    public IEnumerator Sample06_CustomInterceptor() =>
+        Run<TurboHTTP.Samples.CustomInterceptor.CustomInterceptorExample>("06-CustomInterceptor", "Slow endpoint:");
+
     // Completion: every marker substring was logged, or an exception/error line that is not an
     // expected one ended the sample early. The verdict is left to the recorded log; the test only
     // fails on timeout, so a sample that logs its own errors (sample 01 does, by design) is still
