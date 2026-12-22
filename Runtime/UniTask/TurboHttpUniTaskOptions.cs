@@ -14,10 +14,14 @@ namespace TurboHTTP.UniTask
 
         /// <summary>
         /// Player-loop timing the adapters return a response in when the call passes none. Every value
-        /// resumes on the main thread, from any calling thread. The default, <see cref="PlayerLoopTiming.Update"/>,
+        /// returns it on the main thread, from any calling thread. The default, <see cref="PlayerLoopTiming.Update"/>,
         /// adds no yield when the response await already resumed on the main thread (a call started there);
         /// from a worker thread it yields to Update like any other timing.
         /// </summary>
+        /// <remarks>
+        /// A worker thread that awaits after the response was returned stays on the worker, for every value: see
+        /// the remarks on <see cref="UHttpClientUniTaskExtensions.AsUniTask(UHttpRequest, System.Threading.CancellationToken, PlayerLoopTiming?)"/>.
+        /// </remarks>
         public static PlayerLoopTiming DefaultPlayerLoopTiming
         {
             get => (PlayerLoopTiming)Volatile.Read(ref _defaultPlayerLoopTiming);
