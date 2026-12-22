@@ -43,16 +43,19 @@ namespace TurboHTTP.Transport.Http2
 
         // Reusable buffer for 9-byte frame headers (single-threaded read loop)
         private readonly byte[] _readHeaderBuffer = new byte[Http2Constants.FrameHeaderSize];
-        // Reusable buffer for 9-byte frame headers (write operations under lock)
-        private readonly byte[] _writeHeaderBuffer = new byte[Http2Constants.FrameHeaderSize];
+        // Reused for every frame that fits: the control frames (a payload of at most 8 bytes) and an empty
+        // DATA frame, so they rent nothing. Owned by the caller of WriteFrameAsync (writes under lock).
+        private readonly byte[] _smallFrameBuffer = new byte[Http2Constants.FrameHeaderSize + 8];
 
-        // A frame payload is written in slices of at most this size so a large DATA frame (the peer's
-        // SETTINGS_MAX_FRAME_SIZE may reach 2^24-1) records progress per slice. 16384 is the smallest
-        // legal SETTINGS_MAX_FRAME_SIZE (RFC 9113 Section 6.5.2), so default-sized frames are one slice.
+        // A frame larger than one slice is written in slices of this size (the header counts towards the
+        // first) so a large DATA frame (the peer's SETTINGS_MAX_FRAME_SIZE may reach 2^24-1) records progress
+        // per slice. 16384 is the smallest legal SETTINGS_MAX_FRAME_SIZE (RFC 9113 Section 6.5.2), so
+        // default-sized frames are one write, and the plaintext limit of one TLS record (RFC 8446 Section
+        // 5.1), so a slice fills one record.
         internal const int WriteProgressSliceBytes = 16384;
 
         // Http2MonotonicClock timestamp of the last progress of the frame write in flight (set before
-        // each header, payload-slice and flush write), 0 while no frame write is in flight. Written by
+        // each slice and flush write), 0 while no frame write is in flight. Written by
         // the single writer (serialized by the connection's _writeLock), read by the connection's
         // maintenance loop: Interlocked on both sides, because a 64-bit Volatile access is not atomic
         // on 32-bit IL2CPP targets (ARMv7) and a torn read would report a false send stall.
@@ -64,8 +67,8 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// True when a frame write is in flight and its last progress (a header, payload-slice or
-        /// flush write starting) is at least <paramref name="timeoutMilliseconds"/> before
+        /// True when a frame write is in flight and its last progress (a slice or flush write
+        /// starting) is at least <paramref name="timeoutMilliseconds"/> before
         /// <paramref name="nowTimestamp"/> (an <see cref="Http2MonotonicClock"/> timestamp). Safe to
         /// call from any thread.
         /// </summary>
@@ -134,7 +137,11 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// Write a single HTTP/2 frame payload without requiring an intermediate byte[] copy.
+        /// Writes one HTTP/2 frame. The stream is the TLS stream, which emits at least one record per write,
+        /// so the header never goes alone (#720): a frame with a payload of up to
+        /// <see cref="WriteProgressSliceBytes"/> is copied behind its header and written at once; a larger one
+        /// goes out in slices of that size, the first carrying the header and the others zero-copy. The copy
+        /// is in a pooled buffer owned by this call until the write has ended.
         /// </summary>
         public async Task WriteFrameAsync(
             Http2FrameType type,
@@ -144,32 +151,25 @@ namespace TurboHTTP.Transport.Http2
             CancellationToken ct,
             bool flush = true)
         {
-            int payloadLength = payload.Length;
-            if (payloadLength < 0)
-                throw new ArgumentOutOfRangeException(nameof(payloadLength), payloadLength,
-                    "Frame length must be non-negative.");
-
-            // Reuse pre-allocated header buffer (writes serialized by _writeLock)
-            _writeHeaderBuffer[0] = (byte)((payloadLength >> 16) & 0xFF);
-            _writeHeaderBuffer[1] = (byte)((payloadLength >> 8) & 0xFF);
-            _writeHeaderBuffer[2] = (byte)(payloadLength & 0xFF);
-            _writeHeaderBuffer[3] = (byte)type;
-            _writeHeaderBuffer[4] = (byte)flags;
-            _writeHeaderBuffer[5] = (byte)((streamId >> 24) & 0x7F); // mask reserved bit
-            _writeHeaderBuffer[6] = (byte)((streamId >> 16) & 0xFF);
-            _writeHeaderBuffer[7] = (byte)((streamId >> 8) & 0xFF);
-            _writeHeaderBuffer[8] = (byte)(streamId & 0xFF);
-
-            MarkWriteProgress();
+            // Payload bytes already written, or copied into the first write.
+            int offset = payload.Length <= WriteProgressSliceBytes
+                ? payload.Length
+                : WriteProgressSliceBytes - Http2Constants.FrameHeaderSize;
+            byte[] buffer = Http2Constants.FrameHeaderSize + offset <= _smallFrameBuffer.Length
+                ? _smallFrameBuffer
+                : ByteArrayPool.Rent(Http2Constants.FrameHeaderSize + offset);
             try
             {
-                await _stream.WriteAsync(_writeHeaderBuffer, 0, Http2Constants.FrameHeaderSize, ct)
+                WriteFrameHeader(buffer, type, flags, streamId, payload.Length);
+                payload.Span.Slice(0, offset).CopyTo(buffer.AsSpan(Http2Constants.FrameHeaderSize));
+
+                MarkWriteProgress();
+                await _stream.WriteAsync(buffer, 0, Http2Constants.FrameHeaderSize + offset, ct)
                     .ConfigureAwait(false);
 
-                int offset = 0;
-                while (offset < payloadLength)
+                while (offset < payload.Length)
                 {
-                    int slice = Math.Min(WriteProgressSliceBytes, payloadLength - offset);
+                    int slice = Math.Min(WriteProgressSliceBytes, payload.Length - offset);
                     MarkWriteProgress();
                     await _stream.WriteAsync(payload.Slice(offset, slice), ct).ConfigureAwait(false);
                     offset += slice;
@@ -184,7 +184,24 @@ namespace TurboHTTP.Transport.Http2
             finally
             {
                 Interlocked.Exchange(ref _writeProgressTimestamp, 0);
+                if (buffer != _smallFrameBuffer)
+                    ByteArrayPool.Return(buffer);
             }
+        }
+
+        // RFC 9113 Section 4.1.
+        private static void WriteFrameHeader(
+            byte[] buffer, Http2FrameType type, Http2FrameFlags flags, int streamId, int payloadLength)
+        {
+            buffer[0] = (byte)((payloadLength >> 16) & 0xFF);
+            buffer[1] = (byte)((payloadLength >> 8) & 0xFF);
+            buffer[2] = (byte)(payloadLength & 0xFF);
+            buffer[3] = (byte)type;
+            buffer[4] = (byte)flags;
+            buffer[5] = (byte)((streamId >> 24) & 0x7F); // mask reserved bit
+            buffer[6] = (byte)((streamId >> 16) & 0xFF);
+            buffer[7] = (byte)((streamId >> 8) & 0xFF);
+            buffer[8] = (byte)(streamId & 0xFF);
         }
 
         /// <summary>

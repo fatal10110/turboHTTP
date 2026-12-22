@@ -34,10 +34,10 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var taskA = conn.SendRequestAsync(requestA, new RequestContext(requestA), CancellationToken.None).AsTask();
                 await ReadHeaderBlockAsync(serverCodec, cts.Token);
 
-                // Stream B: the DATA frame header is written, then the peer stops reading. The write
+                // Stream B: the DATA frame write starts, then the peer stops reading. The write
                 // is never released: only the connection-level stall bound can end it.
                 var body = Enumerable.Repeat((byte)'b', 777).ToArray();
-                var payloadHeld = gate.BlockWrite(count => count == body.Length);
+                var payloadHeld = gate.BlockWrite(count => count == FrameHeaderBytes + body.Length);
                 var requestB = new UHttpRequest(HttpMethod.POST, new Uri("https://test.example.com/b"))
                     .WithBody(body);
                 var taskB = conn.SendRequestAsync(requestB, new RequestContext(requestB), CancellationToken.None).AsTask();
@@ -61,8 +61,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                 using var requestCts = new CancellationTokenSource();
                 var (conn, _, gate) = await CreateGatedConnectionAsync(cts.Token, testTuning: CreateSendStallTuning());
 
-                // The first write larger than a frame header is this request's HEADERS payload.
-                var headersHeld = gate.BlockWrite(count => count > FrameHeaderBytes);
+                // The first write larger than a control frame is this request's HEADERS frame.
+                var headersHeld = gate.BlockWrite(count => count > LargestControlFrameBytes);
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/deadline"));
                 var task = conn.SendRequestAsync(request, new RequestContext(request), requestCts.Token).AsTask();
                 await WithWatchdog(headersHeld, cts.Token);
@@ -88,7 +88,7 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 // Like a socket write that ignores its token, the held HEADERS write outlives the
                 // connection shutdown: only the test ends it.
-                var headersHeld = gate.BlockWrite(count => count > FrameHeaderBytes, holdUntilReleased: true);
+                var headersHeld = gate.BlockWrite(count => count > LargestControlFrameBytes, holdUntilReleased: true);
                 var requestA = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/stalled"));
                 var taskA = conn.SendRequestAsync(requestA, new RequestContext(requestA), CancellationToken.None).AsTask();
                 await WithWatchdog(headersHeld, cts.Token);
@@ -132,7 +132,7 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 Assert.IsFalse(codec.IsWriteStalled(FarFutureTimestamp(), timeoutMs), "an idle codec is never stalled");
 
-                var held = gate.BlockWrite(count => count == payload.Length);
+                var held = gate.BlockWrite(count => count == FrameHeaderBytes + payload.Length);
                 var write = codec.WriteFrameAsync(Http2FrameType.Data, Http2FrameFlags.None, 1, payload, cts.Token);
                 await WithWatchdog(held, cts.Token);
                 Assert.IsFalse(codec.IsWriteStalled(Http2MonotonicClock.GetTimestamp(), timeoutMs),
@@ -145,7 +145,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.IsFalse(codec.IsWriteStalled(FarFutureTimestamp(), timeoutMs), "a completed write clears the marker");
 
                 using var writeCts = new CancellationTokenSource();
-                held = gate.BlockWrite(count => count == payload.Length);
+                held = gate.BlockWrite(count => count == FrameHeaderBytes + payload.Length);
                 write = codec.WriteFrameAsync(Http2FrameType.Data, Http2FrameFlags.None, 1, payload, writeCts.Token);
                 await WithWatchdog(held, cts.Token);
                 writeCts.Cancel();
@@ -179,7 +179,12 @@ namespace TurboHTTP.Tests.Transport.Http2
                     cts.Token);
 
                 CollectionAssert.AreEqual(
-                    new[] { FrameHeaderBytes, Http2FrameCodec.WriteProgressSliceBytes, Http2FrameCodec.WriteProgressSliceBytes, 7232 },
+                    new[]
+                    {
+                        Http2FrameCodec.WriteProgressSliceBytes, // the frame header and the first payload bytes
+                        Http2FrameCodec.WriteProgressSliceBytes,
+                        FrameHeaderBytes + 7232
+                    },
                     writeSizes);
                 var written = inner.ToArray();
                 Assert.AreEqual(FrameHeaderBytes + payload.Length, written.Length);

@@ -270,9 +270,9 @@ namespace TurboHTTP.Core
                 bufferedBody?.Dispose();
                 detachedOwner?.Dispose();
                 // Safe with detachedOwner.Dispose(): DetachOwner() transfers the shared owner token
-                // out of detachedBody, so DisposeOwnedResources() becomes a no-op after transfer.
+                // out of detachedBody, so Dispose() becomes a no-op after transfer.
                 if (detached && !detachedOwnershipTransferred)
-                    detachedBody.DisposeOwnedResources();
+                    detachedBody.Dispose();
                 Fail(ex);
             }
             finally

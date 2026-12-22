@@ -46,13 +46,13 @@ namespace TurboHTTP.Tests.Core
         }
 
         [Test]
-        public void CopyWithSharedContent_DoesNotTakeOwnershipOfOriginalBody()
+        public void CreateDerived_DoesNotTakeOwnershipOfOriginalBody()
         {
             var owner = new TrackingMemoryOwner(Encoding.UTF8.GetBytes("shared"));
             var request = new UHttpRequest(HttpMethod.POST, new Uri("https://example.test/shared"))
                 .WithLeasedBody(owner, 6);
 
-            var copy = request.CopyWithSharedContent();
+            var copy = request.CreateDerived();
             copy.Dispose();
 
             Assert.IsFalse(owner.Disposed);

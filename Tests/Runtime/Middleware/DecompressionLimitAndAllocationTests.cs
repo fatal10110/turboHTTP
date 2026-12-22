@@ -60,7 +60,7 @@ namespace TurboHTTP.Tests.Middleware
 
             Assert.IsNull(outcome.Failure);
             CollectionAssert.AreEqual(payload, outcome.Detached.Sequence.ToArray());
-            outcome.Detached.DisposeOwnedResources();
+            outcome.Detached.Dispose();
         }
 
         [Test]
@@ -95,7 +95,7 @@ namespace TurboHTTP.Tests.Middleware
             }
             finally
             {
-                outcome.Detached.DisposeOwnedResources();
+                outcome.Detached.Dispose();
             }
         }
 
@@ -112,7 +112,7 @@ namespace TurboHTTP.Tests.Middleware
                 var wire = GzipCompress(payload);
 
                 // Warm-up (JIT, static tables) outside the measured frame.
-                DispatchBuffered(new DecompressionInterceptor(), wire).Detached.DisposeOwnedResources();
+                DispatchBuffered(new DecompressionInterceptor(), wire).Detached.Dispose();
                 var interceptor = new DecompressionInterceptor();
                 var body = new MockResponseBodySource(wire);
 
@@ -136,7 +136,7 @@ namespace TurboHTTP.Tests.Middleware
                 }
                 finally
                 {
-                    outcome.Detached.DisposeOwnedResources();
+                    outcome.Detached.Dispose();
                 }
             }
             finally

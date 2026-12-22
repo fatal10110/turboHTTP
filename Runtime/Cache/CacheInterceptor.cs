@@ -815,21 +815,21 @@ namespace TurboHTTP.Cache
                 conditionalHeaders.Set("If-Modified-Since", ifModifiedSince);
 
             var conditionalRequest = request
-                .CopyWithSharedContent()
+                .CreateDerived()
                 .WithHeaders(conditionalHeaders);
 
             // The validation response is not buffered: RevalidationHandler sees the status first, serves the
             // merged stored entry for 304 and streams any other response to the caller (teeing it into the
             // store when storable). StreamingResponseRequested is left as the caller set it.
             var revalidationHandler = new RevalidationHandler(this, handler, request, baseKey, lookup, cancellationToken);
-            context.UpdateRequest(conditionalRequest);
             try
             {
-                await next(conditionalRequest, revalidationHandler, context, cancellationToken).ConfigureAwait(false);
+                await context
+                    .DispatchDerivedAsync(next, request, conditionalRequest, revalidationHandler, cancellationToken)
+                    .ConfigureAwait(false);
             }
             finally
             {
-                context.UpdateRequest(request);
                 conditionalRequest.Dispose();
             }
 

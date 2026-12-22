@@ -144,7 +144,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                     signalExpectationFailedRetry: true);
                 var headers = await ReadFrameMatchingAsync(serverCodec, f => f.Type == Http2FrameType.Headers, cts.Token);
 
-                var dataHeld = clientStream.BlockWrite(count => count == ControlQueueBodyLength, holdUntilReleased: true);
+                var dataHeld = clientStream.BlockWrite(
+                    count => count == FrameHeaderBytes + ControlQueueBodyLength, holdUntilReleased: true);
                 var otherRequest = new UHttpRequest(HttpMethod.POST, new Uri("https://test.example.com/other"))
                     .WithBody(new byte[ControlQueueBodyLength]);
                 var other = conn.SendRequestAsync(otherRequest, new RequestContext(otherRequest), cts.Token).AsTask();

@@ -207,7 +207,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.IsTrue(source.TryDetachBufferedBody(out var body));
                 CollectionAssert.AreEqual(expected, body.Sequence.ToArray());
                 Assert.AreEqual(0, source.BufferedBytes);
-                body.DisposeOwnedResources();
+                body.Dispose();
             }
             finally
             {

@@ -25,13 +25,13 @@ namespace TurboHTTP.Tests.Core
         }
 
         [Test]
-        public void DisposeOwnedResources_OnReadonlyField_DisposesOwnerOnce()
+        public void Dispose_OnReadonlyField_DisposesOwnerOnce()
         {
             var owner = new ProbeOwner();
             var holder = new DetachedBodyHolder(new DetachedBufferedBody(Encoding.UTF8.GetBytes("payload"), owner));
 
-            holder.Body.DisposeOwnedResources();
-            holder.Body.DisposeOwnedResources();
+            holder.Body.Dispose();
+            holder.Body.Dispose();
 
             Assert.AreEqual(1, owner.DisposeCalls);
         }

@@ -16,7 +16,7 @@ namespace TurboHTTP.Tests.Retry
     public class RetrySuppressedBodyBudgetTests
     {
         private const long LargeBodyBytes = 10L * 1024 * 1024;
-        private const long Budget = RetryDetectorHandler.SuppressedBodyDiscardBudgetBytes;
+        private const long Budget = ResponseBodyDiscardHelper.IntermediateBodyDiscardBudgetBytes;
 
         [Test]
         public void LargeBodyOfUnknownLength_ReadsAtMostTheBudget_ThenAborts()
