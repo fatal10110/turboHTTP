@@ -413,11 +413,19 @@ namespace TurboHTTP.Unity.WebSocket
             CancellationToken ct)
         {
             // Before the first await: ConfigureOptions runs on the thread that called ConnectAsync, outside
-            // _stateGate, and what it throws faults the connect task.
-            var options = BuildConnectionOptions();
-
-            await AwaitQuietly(supersededConnect).ConfigureAwait(false);
-            await AwaitQuietly(pendingDisconnect).ConfigureAwait(false);
+            // _stateGate. What it throws faults the connect task, but only after the waits: a later connect
+            // waits for this task alone, so ending it early would let that one overtake the superseded
+            // connection's events.
+            WebSocketConnectionOptions options;
+            try
+            {
+                options = BuildConnectionOptions();
+            }
+            finally
+            {
+                await AwaitQuietly(supersededConnect).ConfigureAwait(false);
+                await AwaitQuietly(pendingDisconnect).ConfigureAwait(false);
+            }
 
             Connection stale = null;
             lock (_stateGate)
@@ -725,8 +733,15 @@ namespace TurboHTTP.Unity.WebSocket
             if (Volatile.Read(ref _disposed) != 0)
                 return;
 
-            OnDisconnectedEvent?.Invoke((int)reason.Code);
-            OnClosed?.Invoke(reason);
+            try
+            {
+                OnDisconnectedEvent?.Invoke((int)reason.Code);
+            }
+            finally
+            {
+                // A throwing listener stops UnityEvent.Invoke; the dispatcher logs its exception.
+                OnClosed?.Invoke(reason);
+            }
         }
 
         private static void AbortAndDispose(Connection connection)

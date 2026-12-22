@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -27,6 +28,7 @@ namespace TurboHTTP.Tests.UnityModule
         private List<ScriptedWebSocketClient> _clients;
         private List<WebSocketConnectionOptions> _connectOptions;
         private List<string> _closed;
+        private bool _holdNextConnect;
 
         [SetUp]
         public void SetUp()
@@ -35,6 +37,7 @@ namespace TurboHTTP.Tests.UnityModule
             _clients = new List<ScriptedWebSocketClient>();
             _connectOptions = new List<WebSocketConnectionOptions>();
             _closed = new List<string>();
+            _holdNextConnect = false;
 
             _go = new GameObject("ws-client-options");
             _component = _go.AddComponent<UnityWebSocketClient>();
@@ -42,6 +45,14 @@ namespace TurboHTTP.Tests.UnityModule
             _component.ClientFactory = options =>
             {
                 var client = new ScriptedWebSocketClient();
+                if (_holdNextConnect)
+                {
+                    // A handshake that completes despite the cancel, when the test releases it.
+                    _holdNextConnect = false;
+                    client.HoldConnect();
+                    client.IgnoreConnectToken = true;
+                }
+
                 lock (_clients)
                 {
                     _connectOptions.Add(options);
@@ -152,6 +163,55 @@ namespace TurboHTTP.Tests.UnityModule
             var retry = _component.ConnectAsync();
             yield return WaitFor(() => retry.IsCompleted);
             Assert.AreEqual(TaskStatus.RanToCompletion, retry.Status, "A failed callback leaves the component usable.");
+        }
+
+        [UnityTest]
+        public IEnumerator ConfigureOptions_Throws_WhileASupersededConnectRuns_TheNextConnectStillWaitsForIt()
+        {
+            _component.OnConnectedEvent.AddListener(() => _closed.Add("connected"));
+
+            _holdNextConnect = true;
+            var superseded = _component.ConnectAsync();
+            Assert.AreEqual(1, _clients.Count);
+            _component.Disconnect();
+
+            _component.ConfigureOptions = _ => throw new FormatException("callback failed (test)");
+            var failing = _component.ConnectAsync();
+            Assert.IsFalse(failing.IsCompleted, "The failed connect still waits for the superseded one.");
+
+            // Without this Disconnect the next connect would join the failing one.
+            _component.Disconnect();
+            _component.ConfigureOptions = null;
+            var next = _component.ConnectAsync();
+            Assert.AreEqual(1, _clients.Count, "The next connect waits for the superseded one.");
+
+            _clients[0].ReleaseConnect();
+            yield return WaitFor(() => next.IsCompleted && _closed.Count >= 4);
+            yield return null;
+
+            Assert.IsTrue(superseded.IsCanceled);
+            Assert.IsTrue(failing.IsFaulted);
+            Assert.IsInstanceOf<FormatException>(failing.Exception.InnerException.InnerException);
+            Assert.AreEqual(TaskStatus.RanToCompletion, next.Status);
+            Assert.AreEqual(2, _clients.Count, "The failed connect creates no client.");
+            CollectionAssert.AreEqual(
+                new[] { "connected", "event 1001", "1001:Client disconnected.", "connected" },
+                _closed);
+        }
+
+        [UnityTest]
+        public IEnumerator OnClosed_IsRaised_WhenAnOnDisconnectedEventListenerThrows()
+        {
+            _component.OnDisconnectedEvent.AddListener(
+                _ => throw new InvalidOperationException("listener failed (test)"));
+            var connect = _component.ConnectAsync();
+            yield return WaitFor(() => connect.IsCompleted);
+
+            LogAssert.Expect(LogType.Exception, new Regex("listener failed \\(test\\)"));
+            _clients[0].EmitClosed(WebSocketCloseCode.NormalClosure, "server done");
+            yield return WaitFor(() => _closed.Count >= 2);
+            yield return null;
+            CollectionAssert.AreEqual(new[] { "event 1000", "1000:server done" }, _closed);
         }
 
         [UnityTest]
