@@ -217,9 +217,12 @@ namespace TurboHTTP.Middleware
             names.Add(name);
         }
 
-        internal static UHttpException CreateRedirectError(UHttpErrorType type, string message, Exception inner = null)
+        internal static UHttpException CreateRedirectRefusal(
+            RedirectRefusalReason reason,
+            string message,
+            Exception inner = null)
         {
-            return new UHttpException(new UHttpError(type, message, inner));
+            return new UHttpException(new UHttpError(reason, message, inner));
         }
 
         internal static bool TryResolveRedirectTarget(
@@ -245,8 +248,8 @@ namespace TurboHTTP.Middleware
             }
             catch (UriFormatException ex)
             {
-                throw CreateRedirectError(
-                    UHttpErrorType.InvalidRequest,
+                throw CreateRedirectRefusal(
+                    RedirectRefusalReason.InvalidLocation,
                     // The Location value is peer-controlled and may carry credentials or tokens (#795).
                     $"Invalid redirect Location header in a {statusCode} response from '{UrlRedaction.Origin(currentUri)}'.",
                     ex);
@@ -325,9 +328,9 @@ namespace TurboHTTP.Middleware
             var remaining = totalTimeoutBudget - elapsed;
             if (remaining <= TimeSpan.Zero)
             {
-                throw CreateRedirectError(
+                throw new UHttpException(new UHttpError(
                     UHttpErrorType.Timeout,
-                    $"Redirect chain exceeded total timeout budget ({totalTimeoutBudget.TotalSeconds:F0}s).");
+                    $"Redirect chain exceeded total timeout budget ({totalTimeoutBudget.TotalSeconds:F0}s)."));
             }
 
             if (request.Timeout != Timeout.InfiniteTimeSpan && remaining >= request.Timeout)
@@ -428,8 +431,8 @@ namespace TurboHTTP.Middleware
 
             if (content.Replayability == RequestBodyReplayability.NonReplayable)
             {
-                throw CreateRedirectError(
-                    UHttpErrorType.InvalidRequest,
+                throw CreateRedirectRefusal(
+                    RedirectRefusalReason.NonReplayableBody,
                     $"Cannot follow {(int)statusCode} redirect for non-replayable {method.ToUpperString()} request bodies because the redirect requires preserving the request body. Use a replayable body or disable automatic redirect following.");
             }
 

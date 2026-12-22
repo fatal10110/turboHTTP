@@ -155,8 +155,8 @@ namespace TurboHTTP.Middleware
                 {
                     await DiscardBodyAsync(body).ConfigureAwait(false);
                     CompleteWithError(
-                        RedirectInterceptor.CreateRedirectError(
-                            UHttpErrorType.InvalidRequest,
+                        RedirectInterceptor.CreateRedirectRefusal(
+                            RedirectRefusalReason.HopLimitExceeded,
                             $"Redirect limit exceeded ({_options.MaxRedirects})."),
                         context);
                     return;
@@ -167,8 +167,8 @@ namespace TurboHTTP.Middleware
                 {
                     await DiscardBodyAsync(body).ConfigureAwait(false);
                     CompleteWithError(
-                        RedirectInterceptor.CreateRedirectError(
-                            UHttpErrorType.InvalidRequest,
+                        RedirectInterceptor.CreateRedirectRefusal(
+                            RedirectRefusalReason.HttpsDowngrade,
                             $"Blocked insecure redirect downgrade from '{UrlRedaction.Origin(_currentRequest.Uri)}' to '{UrlRedaction.Origin(targetUri)}'."),
                         context);
                     return;
@@ -181,8 +181,8 @@ namespace TurboHTTP.Middleware
                 {
                     await DiscardBodyAsync(body).ConfigureAwait(false);
                     CompleteWithError(
-                        RedirectInterceptor.CreateRedirectError(
-                            UHttpErrorType.InvalidRequest,
+                        RedirectInterceptor.CreateRedirectRefusal(
+                            RedirectRefusalReason.LoopDetected,
                             $"Redirect loop detected for target '{UrlRedaction.Origin(targetUri)}'."),
                         context);
                     return;
