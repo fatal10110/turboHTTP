@@ -13,10 +13,10 @@ namespace TurboHTTP.Unity.WebSocket
     /// <summary>
     /// Main-thread dispatch bridge for IWebSocketClient.
     /// </summary>
-    public sealed class UnityWebSocketBridge : IWebSocketClient
+    public sealed class UnityWebSocketBridge : IWebSocketClient, IWebSocketReconnectEvents
     {
         private readonly IWebSocketClient _client;
-        private readonly ResilientWebSocketClient _resilientClient;
+        private readonly IWebSocketReconnectEvents _reconnectEvents;
         private int _disposed;
         private long _lastDropWarningTimestamp;
         private int _dropsSinceWarning;
@@ -102,9 +102,9 @@ namespace TurboHTTP.Unity.WebSocket
         public event Action<WebSocketMetrics> OnMetricsUpdated;
         /// <inheritdoc />
         public event Action<ConnectionQuality> OnConnectionQualityChanged;
-        /// <summary>Raised on the main thread when a wrapped <see cref="ResilientWebSocketClient"/> schedules a reconnect: the 1-based attempt number and the delay before it. Never raised for other clients.</summary>
+        /// <summary>Raised on the main thread when the wrapped client schedules a reconnect: the 1-based attempt number and the delay before it. Never raised when that client does not implement <see cref="IWebSocketReconnectEvents"/>.</summary>
         public event Action<int, TimeSpan> OnReconnecting;
-        /// <summary>Raised on the main thread when a wrapped <see cref="ResilientWebSocketClient"/> has reconnected. Never raised for other clients.</summary>
+        /// <summary>Raised on the main thread when the wrapped client has reconnected. Never raised when that client does not implement <see cref="IWebSocketReconnectEvents"/>.</summary>
         public event Action OnReconnected;
 
         /// <summary>
@@ -128,7 +128,7 @@ namespace TurboHTTP.Unity.WebSocket
         internal UnityWebSocketBridge(IWebSocketClient client, bool bufferMessagesUntilSubscribed)
         {
             _client = client ?? throw new ArgumentNullException(nameof(client));
-            _resilientClient = client as ResilientWebSocketClient;
+            _reconnectEvents = client as IWebSocketReconnectEvents;
 
             if (bufferMessagesUntilSubscribed)
             {
@@ -143,10 +143,10 @@ namespace TurboHTTP.Unity.WebSocket
             _client.OnMetricsUpdated += HandleMetricsUpdated;
             _client.OnConnectionQualityChanged += HandleConnectionQualityChanged;
 
-            if (_resilientClient != null)
+            if (_reconnectEvents != null)
             {
-                _resilientClient.OnReconnecting += HandleReconnecting;
-                _resilientClient.OnReconnected += HandleReconnected;
+                _reconnectEvents.OnReconnecting += HandleReconnecting;
+                _reconnectEvents.OnReconnected += HandleReconnected;
             }
         }
 
@@ -300,10 +300,10 @@ namespace TurboHTTP.Unity.WebSocket
             _client.OnMetricsUpdated -= HandleMetricsUpdated;
             _client.OnConnectionQualityChanged -= HandleConnectionQualityChanged;
 
-            if (_resilientClient != null)
+            if (_reconnectEvents != null)
             {
-                _resilientClient.OnReconnecting -= HandleReconnecting;
-                _resilientClient.OnReconnected -= HandleReconnected;
+                _reconnectEvents.OnReconnecting -= HandleReconnecting;
+                _reconnectEvents.OnReconnected -= HandleReconnected;
             }
         }
 

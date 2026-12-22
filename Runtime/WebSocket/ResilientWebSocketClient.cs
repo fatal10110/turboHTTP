@@ -10,7 +10,7 @@ namespace TurboHTTP.WebSocket
     /// <summary>
     /// IWebSocketClient wrapper with automatic reconnect support.
     /// </summary>
-    public sealed class ResilientWebSocketClient : IWebSocketClient
+    public sealed class ResilientWebSocketClient : IWebSocketClient, IWebSocketReconnectEvents
     {
         private readonly object _sync = new object();
         private readonly IWebSocketTransport _providedTransport;
@@ -96,9 +96,9 @@ namespace TurboHTTP.WebSocket
         public event Action<WebSocketMetrics> OnMetricsUpdated;
         /// <inheritdoc />
         public event Action<ConnectionQuality> OnConnectionQualityChanged;
-        /// <summary>Raised before each reconnect attempt with the 1-based attempt number and the delay before it.</summary>
+        /// <inheritdoc />
         public event Action<int, TimeSpan> OnReconnecting;
-        /// <summary>Raised when a reconnect attempt has opened a new connection.</summary>
+        /// <inheritdoc />
         public event Action OnReconnected;
 
         /// <summary>Creates a reconnecting client that uses the transport registered with <see cref="WebSocketTransportFactory"/>.</summary>
