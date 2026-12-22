@@ -119,6 +119,90 @@ namespace TurboHTTP.Tests.Transport.Http2
             });
         }
 
+        /// <summary>
+        /// The 417 meets a full control-frame queue: its reset cannot be queued and the connection fails
+        /// (RFC 9113 Section 10.5). The stream has already left the active map, so only the 417 path itself
+        /// can end the dispatch, while the other stream's DATA write is still held.
+        /// </summary>
+        [Test]
+        public void ExpectationFailedRetry_ControlFrameQueueFull_StillEndsTheDispatch()
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var cts = new CancellationTokenSource(10000);
+                GatedWriteStream clientStream = null;
+                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(
+                    cts.Token,
+                    streamingOptions: new StreamingOptions { ExpectContinueTimeoutMs = 30000 },
+                    wrapClientStream: inner => clientStream = new GatedWriteStream(inner));
+                var serverCodec = new Http2FrameCodec(serverStream);
+
+                var handler = new CallbackCounter();
+                var request = CreateExpectContinueUpload();
+                var dispatch = conn.DispatchAsync(
+                    request, handler, new RequestContext(request), cts.Token, cts.Token,
+                    signalExpectationFailedRetry: true);
+                var headers = await ReadFrameMatchingAsync(serverCodec, f => f.Type == Http2FrameType.Headers, cts.Token);
+
+                var dataHeld = clientStream.BlockWrite(count => count == ControlQueueBodyLength, holdUntilReleased: true);
+                var otherRequest = new UHttpRequest(HttpMethod.POST, new Uri("https://test.example.com/other"))
+                    .WithBody(new byte[ControlQueueBodyLength]);
+                var other = conn.SendRequestAsync(otherRequest, new RequestContext(otherRequest), cts.Token).AsTask();
+                await ReadFrameMatchingAsync(serverCodec, f => f.Type == Http2FrameType.Headers, cts.Token);
+                await WithWatchdog(dataHeld, cts.Token);
+
+                // Fill the queue exactly: the reset of the 417 is the first frame past the bound.
+                var pingPayload = new byte[8];
+                for (int i = 0; i < Http2Connection.MaxQueuedControlFrames; i++)
+                    await serverCodec.WriteFrameAsync(BuildControlQueuePing(pingPayload), cts.Token);
+                await serverCodec.WriteFrameAsync(BuildResponseHeadersFrame(headers.StreamId, 417), cts.Token);
+
+                await TestHelpers.AssertThrowsAsync<ExpectationFailedRetrySignal>(
+                    async () => await WithWatchdog(dispatch, cts.Token));
+                await WaitForConditionAsync(() => !conn.IsAlive, cts.Token);
+                Assert.IsFalse(other.IsCompleted, "the other stream's DATA write is still held");
+                Assert.AreEqual(0, handler.Count, "the handler never sees the 417");
+
+                clientStream.Release();
+                await AssertTaskFailsWithin(other, cts.Token);
+                conn.Dispose();
+            });
+        }
+
+        /// <summary>
+        /// A complete 417 closed the peer's side: DATA after it is a connection error of type STREAM_CLOSED
+        /// (RFC 9113 Section 5.1), not DATA in flight after our own reset.
+        /// </summary>
+        [Test]
+        public void ExpectationFailedRetry_DataAfterComplete417_IsStreamClosedConnectionError()
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var cts = new CancellationTokenSource(10000);
+                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(
+                    cts.Token,
+                    streamingOptions: new StreamingOptions { ExpectContinueTimeoutMs = 30000 });
+                var serverCodec = new Http2FrameCodec(serverStream);
+
+                var request = CreateExpectContinueUpload();
+                var dispatch = conn.DispatchAsync(
+                    request, new CallbackCounter(), new RequestContext(request), cts.Token, cts.Token,
+                    signalExpectationFailedRetry: true);
+                var headers = await ReadFrameMatchingAsync(serverCodec, f => f.Type == Http2FrameType.Headers, cts.Token);
+                await serverCodec.WriteFrameAsync(
+                    BuildResponseHeadersFrame(headers.StreamId, 417, endStream: true), cts.Token);
+                await AssertResetAsync(serverCodec, headers.StreamId, Http2ErrorCode.NoError, cts.Token);
+                await TestHelpers.AssertThrowsAsync<ExpectationFailedRetrySignal>(
+                    async () => await WithWatchdog(dispatch, cts.Token));
+
+                await serverCodec.WriteFrameAsync(BuildDataFrame(headers.StreamId, "late", endStream: true), cts.Token);
+                Assert.AreEqual(
+                    (uint)Http2ErrorCode.StreamClosed, await Http2TestSync.ReadGoAwayErrorCodeAsync(serverCodec));
+                await WaitForConditionAsync(() => !conn.IsAlive, cts.Token);
+                conn.Dispose();
+            });
+        }
+
         /// <summary>One answer for the read loop (417) and the dispatch (100, wait timeout): the first wins.</summary>
         [Test]
         public void ExpectationFailedRetry_ClaimAndContinueSignal_FirstOneWins()
