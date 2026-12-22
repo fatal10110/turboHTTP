@@ -80,7 +80,7 @@ namespace TurboHTTP.Middleware
                                 continue;
 
                             if (ReferenceEquals(requestForNext, request))
-                                requestForNext = request.CopyWithSharedContent();
+                                requestForNext = request.CreateDerived();
 
                             requestForNext.Headers.Set(name, values[0]);
                             for (int i = 1; i < values.Count; i++)
@@ -99,7 +99,7 @@ namespace TurboHTTP.Middleware
 
                 // Copy on the context while it is dispatched, caller's request restored after, copy
                 // disposed when next() fails (#758).
-                await RequestRewriteDispatch.DispatchAsync(next, request, requestForNext, handler, context, cancellationToken)
+                await context.DispatchDerivedAsync(next, request, requestForNext, handler, cancellationToken)
                     .ConfigureAwait(false);
             };
         }

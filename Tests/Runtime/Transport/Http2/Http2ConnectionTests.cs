@@ -181,7 +181,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             Assert.IsFalse(sequence.IsSingleSegment);
             Assert.AreEqual("payload", Encoding.UTF8.GetString(sequence.ToArray()));
 
-            body.DisposeOwnedResources();
+            body.Dispose();
         }
 
         [Test]

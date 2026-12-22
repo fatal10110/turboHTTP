@@ -2,19 +2,11 @@ using System;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
-using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Retry
 {
     internal sealed class RetryDetectorHandler : IHttpHandler
     {
-        /// <summary>
-        /// Bytes of a suppressed retryable body read to keep the connection reusable when the
-        /// transport does not drain bodies itself (#514); the shared
-        /// <see cref="ResponseBodyDiscardHelper.IntermediateBodyDiscardBudgetBytes"/>.
-        /// </summary>
-        internal const int SuppressedBodyDiscardBudgetBytes = ResponseBodyDiscardHelper.IntermediateBodyDiscardBudgetBytes;
-
         private static readonly Func<DateTimeOffset> SystemUtcNow = () => DateTimeOffset.UtcNow;
 
         private readonly IHttpHandler _inner;
@@ -129,13 +121,9 @@ namespace TurboHTTP.Retry
 
         private ValueTask DiscardBodyAsync(IResponseBodySource body, RequestContext context)
         {
-            // #514: the transport's bounded self-drain when it has one, else at most the budget is
-            // read before the body is aborted.
-            return ResponseBodyDiscardHelper.DiscardBoundedAsync(
-                body,
-                context,
-                _dispatchCancellationToken,
-                _responseDiscardTimeout);
+            // #514: the transport's bounded self-drain when it has one, else at most 64 KiB are read
+            // before the body is aborted.
+            return context.DiscardResponseBodyAsync(body, _responseDiscardTimeout, _dispatchCancellationToken);
         }
 
         /// <summary>
@@ -183,11 +171,11 @@ namespace TurboHTTP.Retry
             return false;
         }
 
-        // RFC 9110 Section 5.6.7 HTTP-date only (the shared Core parser, #460): a lenient format such as
+        // RFC 9110 Section 5.6.7 HTTP-date only (Core's parser, #460): a lenient format such as
         // "2030-01-01" is not a valid Retry-After and is ignored.
         private static bool TryParseHttpDate(string value, out DateTimeOffset date)
         {
-            return HttpDate.TryParse(value, out date);
+            return HttpHeaders.TryParseHttpDate(value, out date);
         }
 
         // Whole seconds TimeSpan can hold; a larger delay saturates to TimeSpan.MaxValue.

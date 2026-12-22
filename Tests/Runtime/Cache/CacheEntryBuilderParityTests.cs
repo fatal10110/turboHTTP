@@ -193,7 +193,7 @@ namespace TurboHTTP.Tests.Cache
                     if (!request.Headers.Contains("If-None-Match"))
                         return next(request, handler, context, cancellationToken);
 
-                    var copy = request.CopyWithSharedContent();
+                    var copy = request.CreateDerived();
                     copy.Headers.Set("X-User", "alice");
                     context.UpdateRequest(copy);
                     return next(copy, handler, context, cancellationToken);

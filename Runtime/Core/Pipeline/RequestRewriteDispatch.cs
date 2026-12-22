@@ -16,7 +16,7 @@ namespace TurboHTTP.Core
         /// Dispatches <paramref name="rewritten"/> through <paramref name="next"/> in place of
         /// <paramref name="request"/>. When both are the same instance this is a plain
         /// <paramref name="next"/> call. Otherwise <paramref name="rewritten"/> (a copy made with
-        /// <see cref="UHttpRequest.CopyWithSharedContent"/> or <see cref="UHttpRequest.Clone"/>) is
+        /// <see cref="UHttpRequest.CreateDerived()"/> or <see cref="UHttpRequest.Clone"/>) is
         /// owned by this call: it is set on <paramref name="context"/> before <paramref name="next"/>
         /// runs, <paramref name="request"/> is restored after it completes, and the copy is disposed
         /// when <paramref name="next"/> throws synchronously, faults or is canceled.

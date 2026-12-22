@@ -187,9 +187,9 @@ namespace TurboHTTP.Core
         }
 
         // RFC 9110 section 15.6: 500, 502, 503 and 504 describe conditions that can pass; 501, 505
-        // and 511 (RFC 6585) do not change on a retry (#513, #512). The one definition of the default
-        // retryable status set: IsRetryable and the Retry module's RetryPolicy default read it. Never
-        // mutated after initialization, so the policies share it.
+        // and 511 (RFC 6585) do not change on a retry (#513, #512). Core's definition of the default
+        // retryable status set, read by IsRetryable. The Retry module's RetryPolicy has its own copy; a
+        // test keeps the two equal (#76). Never mutated after initialization.
         internal static readonly int[] DefaultRetryableStatusCodes = { 500, 502, 503, 504 };
 
         /// <summary>True when <paramref name="statusCode"/> is in the default retryable status set.</summary>

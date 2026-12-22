@@ -401,7 +401,7 @@ namespace TurboHTTP.Transport
             // published through the context, so handlers, observers and the caller see the request they
             // built, without a header the application never set. The copy owns no content.
             return ShouldAutoInjectExpectContinue(request)
-                ? request.CopyWithSharedContent().WithExpectContinue()
+                ? request.CreateDerived().WithExpectContinue()
                 : request;
         }
 
@@ -614,7 +614,7 @@ namespace TurboHTTP.Transport
                         // Dispatch input only, like the injected copy (#667): context.Request stays the
                         // caller's request.
                         context.RecordEvent("TransportExpectationFailedRetry");
-                        dispatchRequest = dispatchRequest.CopyWithSharedContent().WithExpectContinue(false);
+                        dispatchRequest = dispatchRequest.CreateDerived().WithExpectContinue(false);
                         continue;
                     }
 

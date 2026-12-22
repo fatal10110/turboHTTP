@@ -238,7 +238,7 @@ namespace TurboHTTP.Tests.Cache
             {
                 return (request, handler, context, cancellationToken) =>
                 {
-                    var copy = request.CopyWithSharedContent();
+                    var copy = request.CreateDerived();
                     copy.Headers.Set(_name, _value);
                     context.UpdateRequest(copy);
                     return next(copy, handler, context, cancellationToken);

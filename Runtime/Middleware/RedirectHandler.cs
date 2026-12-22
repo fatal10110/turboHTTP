@@ -350,15 +350,10 @@ namespace TurboHTTP.Middleware
 
         // RFC 9110 section 15.4: a redirect's content is informational. Bounded in bytes as well as
         // time (#1494): the transport's self-drain when it has one, else at most
-        // ResponseBodyDiscardHelper.IntermediateBodyDiscardBudgetBytes are read and a longer body is
-        // aborted, which closes its connection.
+        // 64 KiB are read and a longer body is aborted, which closes its connection.
         private ValueTask DiscardBodyAsync(IResponseBodySource body)
         {
-            return ResponseBodyDiscardHelper.DiscardBoundedAsync(
-                body,
-                _context,
-                _cancellationToken,
-                _responseDiscardTimeout);
+            return _context.DiscardResponseBodyAsync(body, _responseDiscardTimeout, _cancellationToken);
         }
     }
 }

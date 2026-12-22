@@ -72,12 +72,6 @@ namespace TurboHTTP.Core
             _ownerState?.DisposeOwner();
         }
 
-        // The name first-party code still uses for Dispose() (#76).
-        internal void DisposeOwnedResources()
-        {
-            Dispose();
-        }
-
         private sealed class OwnershipState
         {
             private object _owner;
