@@ -9,8 +9,6 @@ using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Middleware;
 using TurboHTTP.Testing;
-using TurboHTTP.Tests.Transport.Http2.Helpers;
-using TurboHTTP.Transport.Http2;
 using UnityEngine.TestTools;
 
 namespace TurboHTTP.Tests.Performance
@@ -23,9 +21,6 @@ namespace TurboHTTP.Tests.Performance
     /// </summary>
     public sealed partial class StreamingAllocationGateTests
     {
-        private const string TrailerName = "x-phase22a-checksum";
-        private const string TrailerValue = "c0ffee";
-
         private static readonly byte[] s_deflatePayload = CompressZlib(s_decompressedPayload);
 
         // Same per-read budget as the trailer-free HTTP/2 read: trailers arrive once, after the data, and
@@ -33,9 +28,7 @@ namespace TurboHTTP.Tests.Performance
         [UnityTest]
         public IEnumerator Http2StreamingReadWithTrailers_SteadyStateManagedBytesPerRead_StaysWithinBudget()
         {
-            return MeasureScenario(
-                CreateHttp2TrailersTarget,
-                new AllocationBudget(precise: 0, optimizedFrame: 32, unoptimizedMonoFrame: 416, unoptimizedIl2CppFrame: 432));
+            return MeasureScenario(CreateHttp2TrailersTarget, Http2ReadBudget);
         }
 
         // Same known allocation point and budget as the gzip read (the inflater's Task<int> per read).
@@ -49,51 +42,7 @@ namespace TurboHTTP.Tests.Performance
 
         private static MeasuredReadTarget CreateHttp2TrailersTarget()
         {
-            var request = new UHttpRequest(HttpMethod.GET, new Uri("https://phase22a.local/http2-trailers"));
-            var context = new RequestContext(request);
-            var connection = new Http2Connection(
-                Stream.Null,
-                new Http2Options(),
-                new StreamingOptions
-                {
-                    DefaultHttp2PerStreamReceiveBufferBytes = Http2ChunkBytes * Http2ChunkCount
-                });
-            var stream = new Http2Stream();
-            stream.Initialize(1, request, NoOpHttpHandler.Instance, context, 65535, 65535, connection);
-
-            // No declared length: a response with trailers is typically framed by END_STREAM alone.
-            var source = new Http2ResponseBodySource(connection, stream, length: null, completed: false);
-            for (var i = 0; i < Http2ChunkCount; i++)
-            {
-                Assert.AreEqual(
-                    Http2ResponseBodyEnqueueResult.Accepted,
-                    source.TryEnqueueData(s_http2Chunk, 0, s_http2Chunk.Length, flowControlledLength: 0));
-            }
-
-            // Http2Stream's order for a trailing HEADERS frame with END_STREAM: trailers, then completion.
-            var trailers = new HttpHeaders();
-            trailers.Set(TrailerName, TrailerValue);
-            source.SetTrailers(trailers);
-            source.Complete();
-
-            return new MeasuredReadTarget(
-                "http2_streaming_body_source_read_with_trailers",
-                Http2ChunkBytes,
-                buffer => source.ReadAsync(buffer, CancellationToken.None).GetAwaiter().GetResult(),
-                () =>
-                {
-                    try
-                    {
-                        var received = source.GetTrailersAsync(CancellationToken.None).GetAwaiter().GetResult();
-                        Assert.AreEqual(TrailerValue, received.Get(TrailerName), "the trailers must reach the reader");
-                        source.DisposeAsync().GetAwaiter().GetResult();
-                    }
-                    finally
-                    {
-                        request.Dispose();
-                        connection.Dispose();
-                    }
-                });
+            return CreateHttp2Target("http2_streaming_body_source_read_with_trailers", withTrailers: true);
         }
 
         private static MeasuredReadTarget CreateDeflateDecompressionTarget()

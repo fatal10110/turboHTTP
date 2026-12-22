@@ -280,9 +280,7 @@ namespace TurboHTTP.Transport.Http2
                     // nothing, the producer publishes the next payload instead of staging it.
                     if (!TryTakeNextChunk(out nextChunk))
                     {
-                        nextChunk = _idleReadTimeoutMs > 0
-                            ? await ReadNextChunkWithIdleTimeoutAsync(ct).ConfigureAwait(false)
-                            : await _queue.ReadAsync(ct).ConfigureAwait(false);
+                        nextChunk = await ReadNextChunkAsync(ct).ConfigureAwait(false);
                         OnQueuedChunkTaken();
                     }
                 }
@@ -298,6 +296,11 @@ namespace TurboHTTP.Transport.Http2
                 ThrowIfDisposed();
             }
         }
+
+        // Not async, and awaited once in ReadAsync: a second await expression there adds 32 bytes to a state
+        // machine that unoptimized (development) builds allocate on every read (#1518).
+        private ValueTask<Http2ResponseBodyChunk> ReadNextChunkAsync(CancellationToken ct) =>
+            _idleReadTimeoutMs > 0 ? ReadNextChunkWithIdleTimeoutAsync(ct) : _queue.ReadAsync(ct);
 
         /// <summary>
         /// Waits for the next queued chunk for at most the idle-read timeout (#1227). The timer runs only
