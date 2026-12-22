@@ -430,6 +430,7 @@ namespace TurboHTTP.Transport.Http2
             bool requestHeadersSent = false;
             bool requestEndStreamSent = false;
             bool slotReserved = false;
+            UHttpRequestBody heldContent = null;
 
             try
             {
@@ -437,8 +438,12 @@ namespace TurboHTTP.Transport.Http2
                 // One body-mode decision with the HTTP/1.1 serializer (RequestBodyFraming): it sets both
                 // END_STREAM on HEADERS and the only content-length sent (RFC 9113 Section 8.1.1).
                 // Read once: a complete early response lets the caller dispose the request, whose Content then
-                // throws, before the upload starts. The dispatch bridge keeps the body itself readable (#1686).
+                // throws, before the upload starts. The body itself is held until this dispatch ends: the
+                // dispatch bridge holds only the body the send started with, and an interceptor may have
+                // replaced it (#1686).
                 var content = request.Content;
+                if (content != null && content.TryHoldForDispatch())
+                    heldContent = content;
                 var bodyWriteMode = RequestBodyFraming.Resolve(content);
                 bool hasBody = shouldWaitForExpectContinue || bodyWriteMode.Kind != RequestBodyWriteKind.None;
                 long contentLengthHeader = RequestBodyFraming.GetContentLengthHeaderValue(request.Method, bodyWriteMode);
@@ -710,6 +715,8 @@ namespace TurboHTTP.Transport.Http2
                     stream.ReleaseCancellationRegistration();
                     stream.ReleaseDispatchLifetime();
                 }
+
+                heldContent?.ReleaseDispatchHold();
             }
         }
 

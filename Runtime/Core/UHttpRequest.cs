@@ -534,7 +534,9 @@ namespace TurboHTTP.Core
         /// <summary>
         /// Releases the request. For a client-created request this ends the lease: owned body content is
         /// disposed once the in-flight send (if any) has finished and every response referencing the request
-        /// has been disposed. Calling it more than once is a no-op.
+        /// has been disposed. For any request, that also waits for an upload still running after a streaming
+        /// response was returned, so a leased buffer or a stream body may be released shortly after this
+        /// call, on another thread. Calling it more than once is a no-op.
         /// </summary>
         public void Dispose()
         {

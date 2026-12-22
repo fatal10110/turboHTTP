@@ -43,8 +43,25 @@ namespace TurboHTTP.Tests.Transport.Http2
             AssertAsync.Run(() => UploadSurvivesDisposeAsync(clientCreated, rewritingInterceptor, _ => true));
         }
 
+        /// <summary>
+        /// An interceptor gives the client-created request another leased body before it dispatches: the body that
+        /// is uploaded is held, not only the one the send started with.
+        /// </summary>
+        [Test]
+        public void EarlyResponse_RequestDisposed_BodySetByInterceptor_ServerReceivesItsBytes()
+        {
+            AssertAsync.Run(() => UploadSurvivesDisposeAsync(
+                clientCreated: true,
+                rewritingInterceptor: false,
+                count => count > 1024,
+                owner => new BodyReplacingInterceptor(owner)));
+        }
+
         private async Task UploadSurvivesDisposeAsync(
-            bool clientCreated, bool rewritingInterceptor, Func<int, bool> heldWrite)
+            bool clientCreated,
+            bool rewritingInterceptor,
+            Func<int, bool> heldWrite,
+            Func<OverwritingMemoryOwner, IHttpInterceptor> bodyReplacer = null)
         {
             using var cts = new CancellationTokenSource(10000);
             GatedWriteStream clientStream = null;
@@ -69,11 +86,18 @@ namespace TurboHTTP.Tests.Transport.Http2
                 options.Interceptors.Add(new DefaultHeadersInterceptor(defaults));
             }
 
-            using var client = new UHttpClient(options);
             var owner = new OverwritingMemoryOwner(HeldBodyLength, HeldBodyByte);
+            var sentFirst = owner;
+            if (bodyReplacer != null)
+            {
+                sentFirst = new OverwritingMemoryOwner(16, 0x11);
+                options.Interceptors.Add(bodyReplacer(owner));
+            }
+
+            using var client = new UHttpClient(options);
             const string url = "https://test.example.com/upload";
             var request = (clientCreated ? client.Post(url) : new UHttpRequest(HttpMethod.POST, new Uri(url)))
-                .WithLeasedBody(owner);
+                .WithLeasedBody(sentFirst);
 
             var writeHeld = clientStream.BlockWrite(heldWrite);
             var send = clientCreated
@@ -106,6 +130,18 @@ namespace TurboHTTP.Tests.Transport.Http2
             Assert.AreEqual(HeldBodyLength, received);
             await WithWatchdog(owner.Released, cts.Token);
             Assert.AreEqual(1, owner.DisposeCount);
+            await WithWatchdog(sentFirst.Released, cts.Token);
+            Assert.AreEqual(1, sentFirst.DisposeCount);
+        }
+
+        private sealed class BodyReplacingInterceptor : IHttpInterceptor
+        {
+            private readonly OverwritingMemoryOwner _owner;
+
+            public BodyReplacingInterceptor(OverwritingMemoryOwner owner) => _owner = owner;
+
+            public DispatchFunc Wrap(DispatchFunc next) =>
+                (request, handler, context, ct) => next(request.WithLeasedBody(_owner), handler, context, ct);
         }
 
         private sealed class ConnectionTransport : IHttpTransport
