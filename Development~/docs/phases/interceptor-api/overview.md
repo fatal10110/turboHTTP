@@ -26,6 +26,8 @@ What the owner should know before approving:
 - **P6 is an addition to the requested scope.** A retry interceptor needs it to read `Retry-After`, and `Retry`
   cannot leave the friend list without it (question 2).
 - **Unity's exit is blocked by JSON, not by request derivation** (question 4).
+- **#1686 comes first.** On `main` a streaming upload over HTTP/2 can send bytes of a buffer that is already back in the
+  pool. Derived requests are one way to reach it, so the API should not ship before the fix (rule 7).
 
 ### How this was checked
 
@@ -40,7 +42,9 @@ A throwaway prototype (not pushed) added the members to a copy of `f1ed2a2b`:
   in section 6. The only new analyzer warnings were the prototype's missing XML docs;
 - the scoped Unity-free tests of those areas passed (1667 passed, 8 skipped);
 - the retry interceptor in section 8 was compiled in an assembly that is not a friend, and run against
-  `MockTransport` and against `RawSocketTransport` on loopback.
+  `MockTransport` and against `RawSocketTransport` on loopback;
+- the pooled body cases in rule 7 were run against a real `Http2Connection` over an in-memory stream, with a body whose
+  owner overwrites the buffer when it is released.
 
 This is .NET 8 evidence. No Unity, IL2CPP or device run was made.
 
@@ -169,8 +173,9 @@ These go into the XML docs and the user guide.
 
 1. The original owns the body. A derived request holds nothing that needs disposing until it gets a body of its own
    (`WithBody`, `WithStreamBody`, ...). It owns that one. `DispatchDerivedAsync` disposes the derived request only on
-   failure, so after a successful dispatch the interceptor disposes it. That is safe while a send still reads the
-   body: the release waits for the read to end (`UHttpRequestBody.Dispose`).
+   failure, so after a successful dispatch the interceptor disposes it. Dispose it only after the task of
+   `DispatchDerivedAsync` has completed, never from a handler callback: an HTTP/2 upload can still be running when the
+   response starts, and disposing a buffered body returns its memory at once. The dispatch ends only after the upload.
 2. A derived request is valid only while the original is. Use it inside the dispatch that received the original;
    do not store it.
 3. Derive a new request for every attempt, and only re-send when `Content.Replayability` is not `NonReplayable`.
@@ -183,10 +188,22 @@ These go into the XML docs and the user guide.
 6. Do not call `WithRequestTrailers` on a derived request that still shares its body. Trailers are stored on the body
    (`UHttpRequest.cs:364`), so the original changes too. Confirmed in the prototype. Question 8.
 7. `UHttpResponse.Request` is the request passed to the outermost `OnRequestStart`
-   (`ResponseCollectorHandler.cs:50-54`). If that is a derived one, the response does not hold the caller's lease
-   (`:247`), and the shared body may already be disposed when the caller reads `response.Request.Content`. An
-   interceptor that derives only to change a timeout should forward the caller's request instead, as the sample does.
-   The built-in interceptors that rewrite headers forward the derived one today; that does not change.
+   (`ResponseCollectorHandler.cs:50-54`). The response holds the caller's lease only when that is the client-created
+   request, not a derived one (`ResponseCollectorHandler.cs:247`, `StreamingDispatchBridge.cs:82`). An interceptor that
+   derives only to change a timeout should forward the caller's request instead, as the sample does. The built-in
+   interceptors that rewrite headers forward the derived one. Without the hold:
+   - **Buffered send:** the shared body may already be disposed when the caller reads `response.Request.Content`.
+   - **Streaming send:** the caller's request is disposed as soon as the response starts, and a pooled body
+     (`WithJsonBody`, `WithLeasedBody`) goes back to the pool. Over HTTP/2 the server may answer before the upload ends
+     (RFC 9113 section 8.1), and the upload then sends whatever the next renter wrote into that buffer. This is an
+     existing bug, #1686.
+
+   Forwarding the caller's request does not fully avoid this. An outer interceptor may already have derived it, a
+   standalone request has no lease, and the hold ends with the response: when the server completes the response early
+   and the caller disposes it, the upload goes on (`Http2Stream.cs:101-107`) from a released buffer, with no interceptor
+   involved. So passing the hold on from the derived request to the body's owner is not enough. The body must be held
+   from before the dispatch starts until its task has ended, for every send. #1686 has to deliver that before lane 1;
+   third-party interceptors then need no rule for it.
 
 **Discarding**
 
@@ -273,7 +290,8 @@ and a JSON slot. The first two can be done in v1.1.
 
 Compiled outside the friend list and run in the prototype. Over a real loopback connection it survived a timed-out
 attempt, then a 503, then returned the 200, replayed a stream body on all three attempts, and reused the 503's
-connection. Jitter is left out for brevity; production code should add it.
+connection. Outside a `RedirectInterceptor` it forwarded one start for a 302 followed by a 200. Jitter is left out for
+brevity; production code should add it.
 
 ```csharp
 using System;
@@ -295,6 +313,16 @@ namespace Acme.Http
 
         public AttemptRetryInterceptor(int maxAttempts, TimeSpan attemptTimeout, TimeSpan baseDelay, TimeSpan maxDelay)
         {
+            if (maxAttempts < 1)
+                throw new ArgumentOutOfRangeException(nameof(maxAttempts));
+            // Finite: Timeout.InfiniteTimeSpan is negative and is rejected too.
+            if (attemptTimeout <= TimeSpan.Zero || attemptTimeout.TotalMilliseconds > int.MaxValue)
+                throw new ArgumentOutOfRangeException(nameof(attemptTimeout));
+            if (baseDelay < TimeSpan.Zero)
+                throw new ArgumentOutOfRangeException(nameof(baseDelay));
+            if (maxDelay < TimeSpan.Zero || maxDelay.TotalMilliseconds > int.MaxValue)
+                throw new ArgumentOutOfRangeException(nameof(maxDelay));
+
             _maxAttempts = maxAttempts;
             _attemptTimeout = attemptTimeout;
             _baseDelay = baseDelay;
@@ -353,19 +381,19 @@ namespace Acme.Http
         {
             private readonly IHttpHandler _inner;
             private readonly UHttpRequest _callerRequest;
-            private readonly bool _isFirst;
             private readonly bool _mayRetry;
             private readonly TimeSpan _maxDelay;
             private readonly CancellationToken _cancellationToken;
+            private bool _forwardStart;
             private bool _committed;
 
             internal AttemptHandler(
-                IHttpHandler inner, UHttpRequest callerRequest, bool isFirst, bool mayRetry,
+                IHttpHandler inner, UHttpRequest callerRequest, bool forwardStart, bool mayRetry,
                 TimeSpan maxDelay, CancellationToken cancellationToken)
             {
                 _inner = inner;
                 _callerRequest = callerRequest;
-                _isFirst = isFirst;
+                _forwardStart = forwardStart;
                 _mayRetry = mayRetry;
                 _maxDelay = maxDelay;
                 _cancellationToken = cancellationToken;
@@ -376,9 +404,13 @@ namespace Acme.Http
 
             public void OnRequestStart(UHttpRequest request, RequestContext context)
             {
-                // One start per send, with the caller's request, so the response keeps its lease.
-                if (_isFirst)
-                    _inner.OnRequestStart(_callerRequest, context);
+                // One start per send: a redirect interceptor inside this one reports every hop. Forward the
+                // caller's request, not the derived one, so that the response refers to it.
+                if (!_forwardStart)
+                    return;
+
+                _forwardStart = false;
+                _inner.OnRequestStart(_callerRequest, context);
             }
 
             public async ValueTask OnResponseStartAsync(
@@ -481,12 +513,15 @@ Approving the document without comments accepts every recommendation.
 
 | Lane | Contents | Needs | Issues |
 | --- | --- | --- | --- |
-| 1. `interceptor-api-core` | P1 to P6 with XML docs, API baseline. A new test assembly without a friend grant (`TurboHTTP.Tests.PublicApi`) with tests for the rules in section 4. | approval, Q1, Q2 | Closes #518; part of #76, #793 |
-| 2. `interceptor-api-adopt` | Built-in interceptors use the public members; remove `CopyWithSharedContent` (Transport and tests included). `Retry` leaves the list. | lane 1 | Part of #76, #505 |
+| 1. `interceptor-api-core` | P1 to P6 with XML docs, API baseline. A new test assembly without a friend grant (`TurboHTTP.Tests.PublicApi`) with tests for the rules in section 4. | approval, Q1, Q2, #1686 fixed | Closes #518; part of #76, #793 |
+| 2. `interceptor-api-adopt` | Built-in interceptors use the public members; remove `CopyWithSharedContent` (Transport and tests included). `Retry` leaves the list. | lane 1 | Part of #76 |
 | 3. `interceptor-api-sample` | Section 8 as `Samples~/06-CustomInterceptor`, with its own asmdef and `package.json` entry, plus a "Writing an interceptor" page in `Documentation~`. | lane 1 | Part of #76 |
 | 4. `interceptor-api-unity` | `AdaptiveInterceptor` on P2 and P3, the file writer move, the options snapshot. With Q4 b or c, also JSON, diagnostics and the grant. | lane 1, Q4 | Part of #978, or closes it with b or c |
 | 5. `ivt-harness-define` | `Soak` and `Fuzz` grants only under the harness define, in every shipped assembly. A test that pins the friend lists. | none | #869; part of #76 |
 | 6. `auth-skip-key` | The public key and a test. | Q5 | Part of #793 |
+
+Issue #1686 is a bug fix with its own issue and tests, not a lane of this plan. Lanes 1 to 4 wait for it, directly or through
+lane 1.
 
 Lanes 2 and 5 edit `Runtime/Core/AssemblyInfo.cs`, and lane 4 does too with Q4 b or c, so these run one after the
 other. The last one to merge checks the list against the v1.1 column of section 6.
