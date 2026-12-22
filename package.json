@@ -61,6 +61,11 @@
       "displayName": "Advanced Features",
       "description": "Using all modules together",
       "path": "Samples~/05-AdvancedFeatures"
+    },
+    {
+      "displayName": "Custom Interceptor",
+      "description": "A retry interceptor written with the public API only",
+      "path": "Samples~/06-CustomInterceptor"
     }
   ]
 }

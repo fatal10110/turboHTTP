@@ -8,7 +8,8 @@
     "TurboHTTP.Samples.JsonApi",
     "TurboHTTP.Samples.FileDownload",
     "TurboHTTP.Samples.Authentication",
-    "TurboHTTP.Samples.AdvancedFeatures"
+    "TurboHTTP.Samples.AdvancedFeatures",
+    "TurboHTTP.Samples.CustomInterceptor"
   ],
   "includePlatforms": [],
   "excludePlatforms": [],

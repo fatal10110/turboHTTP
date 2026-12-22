@@ -9,7 +9,7 @@
 # (Sample.Import, Tools~/unity/samples-import/ImportSamples.cs) into
 # Assets/Samples/<package displayName>/<version>/<sample displayName>/. Then it runs Tools~/unity/samples-run/SamplesRunTests.cs (one
 # [UnityTest] per sample, PlayMode, -nographics). Output: <project>/SamplesRun/<sample>.log, the
-# NUnit results XML and the Unity log under <cache>. Exit codes: 0 all five reached their last
+# NUnit results XML and the Unity log under <cache>. Exit codes: 0 all six reached their last
 # console line, 1 a test failed or timed out, 2 setup/compile error, 3 Unity not installed, 5 WSL interop
 # unavailable (cmd.exe or Unity.exe did not start from WSL through about two minutes of retries, wsl-interop.sh, #355).
 # Env: UNITY_PATH, UNITY_SAMPLES_PROJECT (default <cache>/samples-proj), UNITY_PACKAGE_COPY
@@ -77,7 +77,7 @@ PY
 
 ts="$(date +%Y%m%d-%H%M%S)"
 # Import through the Package Manager API behind the "Import" button; the exit code is non-zero
-# unless all five samples were imported. (The driver tests are copied in after the import.)
+# unless all six samples were imported. (The driver tests are copied in after the import.)
 wsl_unity_launch run-samples "$cache/samples-import-$ts.log" \
   "$unity" -batchmode -nographics -quit -projectPath "$(topath "$proj")" -executeMethod ImportSamples.Run \
   -logFile "$(topath "$cache/samples-import-$ts.log")"
