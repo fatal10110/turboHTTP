@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -214,13 +215,29 @@ namespace TurboHTTP.Tests.WebSocket
             AssertAsync.Run(async () =>
             {
                 ResilientWebSocketClient client = null;
-                using var transport = new RaceTransport(inner => new HookedClientStream(
-                    inner,
-                    null,
-                    null,
-                    // The child's receive loop issues its first read once the handshake passed its last
-                    // cancellation check, still inside the child's ConnectAsync: dispose exactly there.
-                    () => client.Dispose()));
+                var syncField = typeof(ResilientWebSocketClient).GetField(
+                    "_sync", BindingFlags.Instance | BindingFlags.NonPublic);
+                Assert.IsNotNull(syncField, "ResilientWebSocketClient._sync was renamed.");
+                using var lockHeld = new ManualResetEventSlim(false);
+                using var childPassedLastCheck = new ManualResetEventSlim(false);
+                Task disposer = null;
+                using var transport = new RaceTransport(inner =>
+                {
+                    // The client's lock is held from the child's transport connect on, so the finished child cannot
+                    // be published. The child's receive loop issues its first read once the handshake passed its
+                    // last cancellation check: dispose there, and only then let go of the lock.
+                    disposer = Task.Run(() =>
+                    {
+                        lock (syncField.GetValue(client))
+                        {
+                            lockHeld.Set();
+                            Assert.IsTrue(childPassedLastCheck.Wait(Guard), "The child's receive loop never read.");
+                            client.Dispose();
+                        }
+                    });
+                    Assert.IsTrue(lockHeld.Wait(Guard), "The client's lock was not taken.");
+                    return new HookedClientStream(inner, null, null, childPassedLastCheck.Set);
+                });
                 client = new ResilientWebSocketClient(transport);
                 try
                 {
@@ -234,6 +251,7 @@ namespace TurboHTTP.Tests.WebSocket
 
                     Assert.IsInstanceOf<OperationCanceledException>(error,
                         "ConnectAsync did not report that Dispose ended the connect.");
+                    await disposer.ConfigureAwait(false);
                     await WebSocketReceiveBackpressureTests.WaitWithTimeout(transport.Peer(0).ReaderCompleted, Guard,
                         "The child that finished connecting after Dispose was never released.").ConfigureAwait(false);
                     CollectionAssert.AreEqual(new[] { "closed" }, events.ToArray());
@@ -523,8 +541,8 @@ namespace TurboHTTP.Tests.WebSocket
 
         /// <summary>
         /// Wraps the child's transport stream. The first read (the handshake response) can be held on a gate; the
-        /// first read after the response head, the receive loop's, which the connection issues inside its
-        /// ConnectAsync after its last cancellation check, runs a hook synchronously.
+        /// first read after the response head, the receive loop's, which the connection issues after the last
+        /// cancellation check of its ConnectAsync, runs a hook synchronously (on the loop's pool thread, #1652).
         /// </summary>
         private sealed class HookedClientStream : Stream
         {

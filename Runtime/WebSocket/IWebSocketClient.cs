@@ -11,6 +11,24 @@ namespace TurboHTTP.WebSocket
     public interface IWebSocketClient : IDisposable, IAsyncDisposable
     {
         /// <summary> Event raised when the WebSocket connection is successfully established. </summary>
+        /// <remarks>
+        /// <para>
+        /// Raised before the task of the <c>ConnectAsync</c> call completes, and possibly on the stack of that call.
+        /// </para>
+        /// <para>
+        /// <see cref="WebSocketClient"/> raises the first <see cref="OnMessage"/> of the connection, and the
+        /// <see cref="OnClosed"/> of a connection that the server closes or that fails, however early, only after
+        /// the handlers of this event returned. <see cref="OnClosed"/> can come earlier only when the application
+        /// itself ends the connection (<see cref="CloseAsync"/>, <see cref="Abort"/> or a new <c>ConnectAsync</c>)
+        /// before they returned. <see cref="OnError"/> is not ordered against this event. No message is delivered
+        /// while a handler runs, so a handler must not block on <see cref="ReceiveAsync"/>; awaiting it is fine.
+        /// </para>
+        /// <para>
+        /// <see cref="ResilientWebSocketClient"/> never raises <see cref="OnClosed"/> while a handler of this event
+        /// runs, nor this event after <see cref="OnClosed"/>: a session that ends before this event could be raised
+        /// raises <see cref="OnClosed"/> alone. Its <see cref="OnMessage"/> is not ordered against this event.
+        /// </para>
+        /// </remarks>
         event Action OnConnected;
 
         /// <summary> Event raised when a complete message is received. </summary>
@@ -34,6 +52,10 @@ namespace TurboHTTP.WebSocket
         /// when the queue is full, reading from the socket pauses until <see cref="ReceiveAsync"/> drains it,
         /// and the keep-alive pong timeout is not charged while reading is paused.
         /// </para>
+        /// <para>
+        /// Never raised on the stack of the <c>ConnectAsync</c> call. See <see cref="OnConnected"/> for the order of
+        /// the two events.
+        /// </para>
         /// </remarks>
         event Action<WebSocketMessage> OnMessage;
 
@@ -47,6 +69,12 @@ namespace TurboHTTP.WebSocket
         /// <summary> Event raised when the connection is closed. Provides the close code and reason. </summary>
         /// <remarks>
         /// <para>
+        /// Raised after the last <see cref="OnMessage"/> of the connection when a message handler is subscribed. A
+        /// connection that the server closes right after the opening handshake raises it after the handlers of
+        /// <see cref="OnConnected"/> returned, never on the stack of the <c>ConnectAsync</c> call; that call
+        /// succeeds, and its task may complete before or after this event.
+        /// </para>
+        /// <para>
         /// <see cref="WebSocketClient"/> also raises it, once, for a connect attempt that fails or is canceled: on a
         /// thread-pool thread, never on the stack of the <c>ConnectAsync</c> call, and before that call's task
         /// completes. (<see cref="Abort"/> raises it itself, before it returns, also for a connect in progress.) A
@@ -58,9 +86,10 @@ namespace TurboHTTP.WebSocket
         /// Reconnect from this event, not from <see cref="OnError"/>.
         /// </para>
         /// <para>
-        /// A handler may call <c>ConnectAsync</c> to reconnect: a failed attempt never nests inside the handler that
-        /// started it, however fast it fails. It should not block on the returned task, it should limit or delay its
-        /// attempts, and the events of the new attempt may be raised on another thread before the handler returns.
+        /// A handler may call <c>ConnectAsync</c> to reconnect: this event of the new attempt never nests inside the
+        /// handler that started it, however fast it fails or closes. It should not block on the returned task, it
+        /// should limit or delay its attempts, and the events of the new attempt may be raised on another thread
+        /// before the handler returns.
         /// </para>
         /// <para>
         /// <see cref="ResilientWebSocketClient"/> raises it only when the session ends for good, not for each lost
