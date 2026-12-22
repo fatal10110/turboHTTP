@@ -331,7 +331,7 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 var parsed = await ParseAsync(version + " 200 OK\r\nContent-Length: 0\r\n\r\n");
-                Assert.AreEqual(HttpStatusCode.OK, parsed.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.OK, parsed.StatusCode);
                 Assert.AreEqual(expectedKeepAlive, parsed.KeepAlive);
             });
         }
@@ -353,9 +353,11 @@ namespace TurboHTTP.Tests.Transport
         {
             var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             var stream = new MemoryStream(bodyBytes, writable: false);
-            var head = new ParsedResponseHead(new Http11ResponseParser.BufferedStreamReader(stream))
+            var reader = new BufferedStreamReader(stream);
+            reader.BeginBody();
+            var head = new ParsedResponseHead(reader)
             {
-                StatusCode = HttpStatusCode.OK,
+                StatusCode = 200,
                 Headers = HttpHeaders.Empty,
                 KeepAlive = false,
                 BodyKind = Http11ResponseBodyKind.Chunked,
@@ -473,11 +475,10 @@ namespace TurboHTTP.Tests.Transport
             {
                 // Http11BodyDecoder reads the trailer section of streamed responses with the same rules.
                 var wire = "1\r\na\r\n0\r\nX-T: one\r\n\ttwo\r\nX-U: u\r\n\r\n";
-                using var decoder = new Http11BodyDecoder(
-                    new Http11ResponseParser.BufferedStreamReader(
-                        new MemoryStream(Encoding.ASCII.GetBytes(wire), writable: false)),
-                    Http11ResponseBodyKind.Chunked,
-                    contentLength: null);
+                var reader = new BufferedStreamReader(
+                    new MemoryStream(Encoding.ASCII.GetBytes(wire), writable: false));
+                reader.BeginBody();
+                using var decoder = new Http11BodyDecoder(reader, Http11ResponseBodyKind.Chunked, contentLength: null);
 
                 var buffer = new byte[16];
                 int total = 0;
@@ -497,11 +498,10 @@ namespace TurboHTTP.Tests.Transport
         {
             var ex = AssertAsync.ThrowsAsync<Http11ResponseException>(async () =>
             {
-                using var decoder = new Http11BodyDecoder(
-                    new Http11ResponseParser.BufferedStreamReader(
-                        new MemoryStream(Encoding.ASCII.GetBytes("0\r\n\tX-T: one\r\n\r\n"), writable: false)),
-                    Http11ResponseBodyKind.Chunked,
-                    contentLength: null);
+                var reader = new BufferedStreamReader(
+                    new MemoryStream(Encoding.ASCII.GetBytes("0\r\n\tX-T: one\r\n\r\n"), writable: false));
+                reader.BeginBody();
+                using var decoder = new Http11BodyDecoder(reader, Http11ResponseBodyKind.Chunked, contentLength: null);
                 var buffer = new byte[16];
                 while (await decoder.ReadAsync(buffer, CancellationToken.None, CancellationToken.None) > 0)
                 {

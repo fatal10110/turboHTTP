@@ -129,9 +129,11 @@ namespace TurboHTTP.Tests.Mobile
                 var wire = Encoding.ASCII.GetBytes("4\r\nabcd\r\n4\r\nefgh\r\n0\r\nX-Spike: chunked\r\n\r\n");
                 using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
                 var stream = new MemoryStream(wire, writable: false);
-                var head = new ParsedResponseHead(new Http11ResponseParser.BufferedStreamReader(stream))
+                var reader = new BufferedStreamReader(stream);
+                reader.BeginBody();
+                var head = new ParsedResponseHead(reader)
                 {
-                    StatusCode = HttpStatusCode.OK,
+                    StatusCode = 200,
                     Headers = HttpHeaders.Empty,
                     KeepAlive = false,
                     BodyKind = Http11ResponseBodyKind.Chunked

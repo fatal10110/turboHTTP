@@ -1427,7 +1427,7 @@ namespace TurboHTTP.Transport
                 throw new ArgumentNullException(nameof(context));
 
             var keepAlive = parsed.KeepAlive;
-            var statusCode = (int)parsed.StatusCode;
+            var statusCode = parsed.StatusCode;
             var headers = parsed.Headers;
 
             var safeHandler = HandlerCallbackSafetyWrapper.Wrap(handler, context);
@@ -1492,7 +1492,7 @@ namespace TurboHTTP.Transport
             Http11RequestWriteState requestWriteState)
         {
             return head != null &&
-                (int)head.StatusCode == 417 &&
+                head.StatusCode == 417 &&
                 requestWriteState != null &&
                 !requestWriteState.HasCommittedBodyBytes &&
                 !requestWriteState.HasWrittenCompleteMessage &&
@@ -1626,7 +1626,7 @@ namespace TurboHTTP.Transport
                 TransportBehaviorFlags.StreamingResponseRequested,
                 false);
             var transportBodyReadToken = streamingResponse ? CancellationToken.None : ct;
-            var proxyAuthenticationRequired = (int)head.StatusCode == 407;
+            var proxyAuthenticationRequired = head.StatusCode == 407;
 
             await EmitParsedResponseHeadAsync(
                     head,
@@ -1694,7 +1694,7 @@ namespace TurboHTTP.Transport
                     idleReadTimeoutMs);
 
                 await safeHandler.OnResponseStartAsync(
-                        (int)head.StatusCode,
+                        head.StatusCode,
                         head.Headers,
                         bodySource,
                         context)
@@ -1744,7 +1744,7 @@ namespace TurboHTTP.Transport
             // one head read through the reader on TLS (#1470), where the socket holds ciphertext.
             return Http11Exchange.SendAsync(
                 stream,
-                new Http11ResponseParser.BufferedStreamReader(stream),
+                new BufferedStreamReader(stream),
                 request,
                 new Http11ExchangeOptions(
                     _streamingOptions,

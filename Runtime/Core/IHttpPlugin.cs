@@ -47,9 +47,11 @@ namespace TurboHTTP.Core
     /// <summary>Lifecycle of a plugin registered on a client.</summary>
     public enum PluginLifecycleState
     {
-        /// <summary>Registered, not yet initialized.</summary>
+        /// <summary>Never reported: a plugin is listed only after <see cref="IHttpPlugin.InitializeAsync"/> succeeded.</summary>
+        [Obsolete("Never reported: a plugin is listed only after InitializeAsync succeeded, so its first state is Initialized. Will be removed in v1.2.")]
         Created,
-        /// <summary><see cref="IHttpPlugin.InitializeAsync"/> is running.</summary>
+        /// <summary>Never reported: a plugin is listed only after <see cref="IHttpPlugin.InitializeAsync"/> succeeded.</summary>
+        [Obsolete("Never reported: a plugin is listed only after InitializeAsync succeeded, so its first state is Initialized. Will be removed in v1.2.")]
         Initializing,
         /// <summary>Initialized and active.</summary>
         Initialized,

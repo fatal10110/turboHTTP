@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Net;
 using System.Net.Sockets;
 using System.Runtime.ExceptionServices;
 using System.Threading;
@@ -87,7 +86,7 @@ namespace TurboHTTP.Transport.Http1
         /// </summary>
         internal static Task<ParsedResponseHead> SendAsync(
             Stream stream,
-            Http11ResponseParser.BufferedStreamReader reader,
+            BufferedStreamReader reader,
             UHttpRequest request,
             Http11ExchangeOptions options,
             RequestContext context,
@@ -113,7 +112,7 @@ namespace TurboHTTP.Transport.Http1
 
         private static async Task<ParsedResponseHead> SendOneShotAsync(
             Stream stream,
-            Http11ResponseParser.BufferedStreamReader reader,
+            BufferedStreamReader reader,
             UHttpRequest request,
             Http11ExchangeOptions options,
             RequestContext context,
@@ -237,7 +236,7 @@ namespace TurboHTTP.Transport.Http1
         /// </summary>
         private static async Task AwaitFirstResponseByteAsync(
             Stream stream,
-            Http11ResponseParser.BufferedStreamReader reader,
+            BufferedStreamReader reader,
             Http11ExchangeOptions options,
             Task earlyFirstByteRead,
             CancellationToken ct)
@@ -280,7 +279,7 @@ namespace TurboHTTP.Transport.Http1
 
         private static async Task<ParsedResponseHead> SendWithExpectContinueAsync(
             Stream stream,
-            Http11ResponseParser.BufferedStreamReader reader,
+            BufferedStreamReader reader,
             UHttpRequest request,
             Http11ExchangeOptions options,
             RequestContext context,
@@ -289,6 +288,7 @@ namespace TurboHTTP.Transport.Http1
         {
             bool readerOwned = true;
             int interim1xxCount = 0;
+            var head = new ParsedResponseHead(reader);
             Task pendingHeadRead = null;
             try
             {
@@ -305,8 +305,8 @@ namespace TurboHTTP.Transport.Http1
 
                 while (true)
                 {
-                    var initialHeadTask = Http11ResponseParser.ParseNextHeadDataAsync(
-                        reader,
+                    var initialHeadTask = Http11ResponseParser.ParseNextHeadAsync(
+                        head,
                         request.Method,
                         ct,
                         context);
@@ -315,21 +315,22 @@ namespace TurboHTTP.Transport.Http1
                     var winner = await Task.WhenAny(timeoutTask, initialHeadTask).ConfigureAwait(false);
                     if (winner == initialHeadTask)
                     {
-                        var initialHead = await initialHeadTask.ConfigureAwait(false);
-                        if (ShouldReturnExpectContinueHead(initialHead.StatusCode))
+                        await initialHeadTask.ConfigureAwait(false);
+                        if (!head.IsInterim)
                         {
                             // Early final response: no body byte was sent.
                             timeoutCts.Cancel();
+                            reader.BeginBody();
                             readerOwned = false;
                             return CompleteExpectContinueHead(
-                                Http11ResponseParser.CreateParsedResponseHead(reader, initialHead),
+                                head,
                                 bodyComplete: false,
                                 bodySendException: null,
                                 context);
                         }
 
                         interim1xxCount = IncrementExpectContinueInterimCount(interim1xxCount);
-                        if ((int)initialHead.StatusCode != 100)
+                        if (head.StatusCode != 100)
                         {
                             // Non-100 informational responses do not satisfy Expect: 100-continue.
                             // Keep the original deadline running so a server cannot extend the wait
@@ -398,10 +399,9 @@ namespace TurboHTTP.Transport.Http1
                         ThrowCapturedBodySendException(timeoutBodySendException, context);
                     }
 
-                    Http11ResponseParser.ParsedResponseHeadData timedHead;
                     try
                     {
-                        timedHead = await initialHeadTask.ConfigureAwait(false);
+                        await initialHeadTask.ConfigureAwait(false);
                     }
                     catch when (timeoutBodySendException != null)
                     {
@@ -409,11 +409,12 @@ namespace TurboHTTP.Transport.Http1
                         throw;
                     }
 
-                    if (ShouldReturnExpectContinueHead(timedHead.StatusCode))
+                    if (!head.IsInterim)
                     {
+                        reader.BeginBody();
                         readerOwned = false;
                         return CompleteExpectContinueHead(
-                            Http11ResponseParser.CreateParsedResponseHead(reader, timedHead),
+                            head,
                             bodyComplete: timeoutBodySendException == null,
                             timeoutBodySendException,
                             context);
@@ -526,7 +527,7 @@ namespace TurboHTTP.Transport.Http1
         /// worth the request timeout; <see cref="Timeout.Infinite"/> otherwise.
         /// </summary>
         private static Task<ParsedResponseHead> StartExpectContinueFinalHeadRead(
-            Http11ResponseParser.BufferedStreamReader reader,
+            BufferedStreamReader reader,
             UHttpRequest request,
             RequestContext context,
             int interim1xxCount,
@@ -594,7 +595,7 @@ namespace TurboHTTP.Transport.Http1
         /// decision unchanged.
         /// </summary>
         private static async Task<ParsedResponseHead> ReadFinalHeadAfterSendFailureAsync(
-            Http11ResponseParser.BufferedStreamReader reader,
+            BufferedStreamReader reader,
             UHttpRequest request,
             RequestContext context,
             Exception sendException,
@@ -657,7 +658,7 @@ namespace TurboHTTP.Transport.Http1
             if (bodySendException == null)
                 return head;
 
-            if ((int)head.StatusCode < 300)
+            if (head.StatusCode < 300)
             {
                 using (head)
                 {
@@ -676,12 +677,6 @@ namespace TurboHTTP.Transport.Http1
             return head;
         }
 
-        private static bool ShouldReturnExpectContinueHead(HttpStatusCode statusCode)
-        {
-            int code = (int)statusCode;
-            return code == 101 || code < 100 || code >= 200;
-        }
-
         private static int IncrementExpectContinueInterimCount(int interim1xxCount)
         {
             interim1xxCount++;
@@ -695,7 +690,7 @@ namespace TurboHTTP.Transport.Http1
             Exception bodySendException,
             RequestContext context,
             Exception responseReadException = null,
-            HttpStatusCode? responseStatusCode = null)
+            int? responseStatusCode = null)
         {
             if (bodySendException == null)
                 return;
@@ -712,7 +707,7 @@ namespace TurboHTTP.Transport.Http1
             Exception bodySendException,
             RequestContext context,
             Exception responseReadException,
-            HttpStatusCode? responseStatusCode)
+            int? responseStatusCode)
         {
             if (responseReadException != null)
             {
@@ -739,7 +734,7 @@ namespace TurboHTTP.Transport.Http1
                 }
 
                 if (responseStatusCode.HasValue)
-                    eventData["responseStatusCode"] = (int)responseStatusCode.Value;
+                    eventData["responseStatusCode"] = responseStatusCode.Value;
 
                 context.RecordEvent("TransportExpectContinueBodySendFailed", eventData);
             }
@@ -818,7 +813,7 @@ namespace TurboHTTP.Transport.Http1
     internal sealed class Http11TlsEarlyResponseRead
     {
         private readonly Socket _socket;
-        private readonly Http11ResponseParser.BufferedStreamReader _reader;
+        private readonly BufferedStreamReader _reader;
         private readonly HttpMethod _method;
         private readonly RequestContext _context;
         private readonly CancellationToken _ct;
@@ -828,7 +823,7 @@ namespace TurboHTTP.Transport.Http1
 
         private Http11TlsEarlyResponseRead(
             Socket socket,
-            Http11ResponseParser.BufferedStreamReader reader,
+            BufferedStreamReader reader,
             HttpMethod method,
             RequestContext context,
             CancellationToken ct)
@@ -855,7 +850,7 @@ namespace TurboHTTP.Transport.Http1
         /// otherwise (plaintext, no write state, no body, or a small body sent with the head).
         /// </summary>
         internal static Http11TlsEarlyResponseRead CreateFor(
-            Http11ResponseParser.BufferedStreamReader reader,
+            BufferedStreamReader reader,
             UHttpRequest request,
             Http11ExchangeOptions options,
             RequestContext context,
@@ -902,7 +897,7 @@ namespace TurboHTTP.Transport.Http1
             await firstResponseByte.ConfigureAwait(false);
             var head = await Http11ResponseParser.ParseHeadAsync(_reader, _method, _ct, _context)
                 .ConfigureAwait(false);
-            if ((int)head.StatusCode >= 300)
+            if (head.StatusCode >= 300)
                 Volatile.Write(ref _finalNonSuccess, 1);
             return head;
         }

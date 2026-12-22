@@ -1,6 +1,5 @@
 using System;
 using System.IO;
-using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
@@ -27,9 +26,11 @@ namespace TurboHTTP.Tests.Transport.Http1
 
                 using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
                 using var stream = new RepeatingReadStream(payloadBytes);
-                using var head = new ParsedResponseHead(new Http11ResponseParser.BufferedStreamReader(stream))
+                var reader = new BufferedStreamReader(stream);
+                reader.BeginBody();
+                using var head = new ParsedResponseHead(reader)
                 {
-                    StatusCode = HttpStatusCode.OK,
+                    StatusCode = 200,
                     Headers = HttpHeaders.Empty,
                     KeepAlive = false,
                     BodyKind = Http11ResponseBodyKind.ReadToEnd
@@ -364,9 +365,11 @@ namespace TurboHTTP.Tests.Transport.Http1
             object settleState = null)
         {
             var stream = new MemoryStream(bodyBytes ?? Array.Empty<byte>(), writable: false);
-            var head = new ParsedResponseHead(new Http11ResponseParser.BufferedStreamReader(stream))
+            var reader = new BufferedStreamReader(stream);
+            reader.BeginBody();
+            var head = new ParsedResponseHead(reader)
             {
-                StatusCode = HttpStatusCode.OK,
+                StatusCode = 200,
                 Headers = HttpHeaders.Empty,
                 KeepAlive = keepAlive,
                 BodyKind = bodyKind,
@@ -386,7 +389,9 @@ namespace TurboHTTP.Tests.Transport.Http1
         private static Http11BodyDecoder CreateDecoder(string wire, Http11ResponseBodyKind bodyKind, long? contentLength)
         {
             var stream = new MemoryStream(Encoding.ASCII.GetBytes(wire), writable: false);
-            return new Http11BodyDecoder(new Http11ResponseParser.BufferedStreamReader(stream), bodyKind, contentLength);
+            var reader = new BufferedStreamReader(stream);
+            reader.BeginBody();
+            return new Http11BodyDecoder(reader, bodyKind, contentLength);
         }
 
         private static async Task<string> DecodeAllAsync(Http11BodyDecoder decoder, int readSize)

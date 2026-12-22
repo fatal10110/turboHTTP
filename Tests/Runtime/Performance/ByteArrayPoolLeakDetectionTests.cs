@@ -67,7 +67,7 @@ namespace TurboHTTP.Tests.Performance
                 var before = ByteArrayPool.GetDiagnostics();
                 var stream = new StuckReadStream();
                 using var cts = new CancellationTokenSource();
-                var reader = new Http11ResponseParser.BufferedStreamReader(stream);
+                var reader = new BufferedStreamReader(stream);
                 Assert.That(Active() - before.ActiveCount, Is.EqualTo(1));
 
                 var wait = reader.EnsureBufferedAsync(cts.Token);
