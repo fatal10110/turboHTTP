@@ -41,11 +41,12 @@ namespace TurboHTTP.Tests.WebSocket
                         jitterFactor: 0.0));
 
                 await using var client = WebSocketClient.Create(options, transport);
-                var resilient = client as ResilientWebSocketClient;
-                Assert.IsNotNull(resilient, "An enabled reconnect policy creates a ResilientWebSocketClient.");
+                Assert.IsInstanceOf<ResilientWebSocketClient>(client, "An enabled reconnect policy creates a ResilientWebSocketClient.");
+                var reconnectEvents = client as IWebSocketReconnectEvents;
+                Assert.IsNotNull(reconnectEvents, "The reconnect events are available without the concrete type (#946).");
 
                 var reconnected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                resilient.OnReconnected += () => reconnected.TrySetResult(true);
+                reconnectEvents.OnReconnected += () => reconnected.TrySetResult(true);
 
                 // Later changes to the caller's options do not reach the bound copy.
                 options.ReconnectPolicy = WebSocketReconnectPolicy.None;
