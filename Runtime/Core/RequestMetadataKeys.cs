@@ -57,6 +57,16 @@ namespace TurboHTTP.Core
         /// representation's wire bytes (RFC 9110 section 14.2, #1026).
         /// </summary>
         internal const string DisableTransparentDecompression = "turbohttp.decompression.disabled";
+        /// <summary>
+        /// <see cref="bool"/>: <c>true</c> makes the auth interceptor (<c>TurboHTTP.Auth</c>) send the request
+        /// without asking its token provider and without adding an <c>Authorization</c> header. A token provider
+        /// that calls its token endpoint through the same client sets it on that request, so the request neither
+        /// carries the access token nor asks the provider again (which can deadlock a refresh). It only stops the
+        /// interceptor from adding a credential: an <c>Authorization</c> header already on the request is sent
+        /// unchanged. The redirect hops of the request keep the value. Absent, or a value other than the
+        /// <see cref="bool"/> <c>true</c>, means the interceptor's normal behavior.
+        /// </summary>
+        public const string SkipAuth = "turbohttp.auth.skip";
         /// <summary><see cref="string"/>: deduplication key for a request replayed after the app returns from the background (mobile background networking).</summary>
         public const string BackgroundReplayDedupeKey = "turbohttp.background.replay_dedupe_key";
     }

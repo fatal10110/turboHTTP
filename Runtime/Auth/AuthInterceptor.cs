@@ -34,6 +34,12 @@ namespace TurboHTTP.Auth
     /// <see cref="AuthInterceptorOptions.OverrideExistingAuthorization"/> is set.
     /// </para>
     /// <para>
+    /// A request with <see cref="RequestMetadataKeys.SkipAuth"/> set to <c>true</c> passes through without a
+    /// credential from the interceptor, and the token provider is not asked. A token provider that calls its
+    /// token endpoint through the same client must set it on that request, or the request asks the provider
+    /// again; <see cref="OAuthClient"/> sets it on its token and discovery requests.
+    /// </para>
+    /// <para>
     /// Redirect guard: the credential is also bound to the origin of the first request this
     /// interceptor sees for a given <see cref="RequestContext"/>. When the interceptor runs inside a
     /// <c>RedirectInterceptor</c> and a redirect hop targets a different origin, no
@@ -62,14 +68,6 @@ namespace TurboHTTP.Auth
     {
         // Pipeline ordering role, checked by UHttpClient (#55).
         InterceptorRole IInterceptorRole.Role => InterceptorRole.Auth;
-
-        /// <summary>
-        /// Request metadata key (value <c>true</c>) that makes the interceptor pass the request on
-        /// without fetching or attaching a credential. Set by <see cref="OAuthClient"/> on its token
-        /// and discovery requests, which must not carry the access token and must not re-enter the
-        /// token provider (refresh deadlock).
-        /// </summary>
-        internal const string SkipAuthMetadataKey = "turbohttp.auth.skip";
 
         private static int s_nextInstanceId;
 
@@ -338,7 +336,7 @@ namespace TurboHTTP.Auth
         {
             var metadata = request.Metadata;
             return metadata != null &&
-                   metadata.TryGetValue(SkipAuthMetadataKey, out var raw) &&
+                   metadata.TryGetValue(RequestMetadataKeys.SkipAuth, out var raw) &&
                    raw is bool skip &&
                    skip;
         }

@@ -163,7 +163,7 @@ pooled memory can use `System.Buffers.ArrayPool<byte>.Shared` and hand the resul
 | `DetachedBufferedBody.DetachOwner` | Moves ownership without a visible trace. Only the response collector needs it. |
 | `ByteArrayPool`, `SegmentedBuffer`, `PooledArrayBufferWriter` | Pool ownership bugs corrupt other requests; publishing them freezes the buffer design. |
 | `ProjectJsonBridge`, `IJsonBridge`, `IJsonDomBridge` | Made internal on purpose by #77. |
-| `RedirectHopObservers`, `IRedirectHopRequestObserver`, `IRedirectResponseObserver`, `SkipAuthMetadataKey` | #793, not needed for retry or timeouts. Question 5. |
+| `RedirectHopObservers`, `IRedirectHopRequestObserver`, `IRedirectResponseObserver` | #793, not needed for retry or timeouts. Question 5. |
 | `UrlRedaction`, `SensitiveHeaders`, `RedactionDefaults` | Redaction policy must be free to become stricter in any release. |
 
 ## 4. Ownership and thread rules
