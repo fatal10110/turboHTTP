@@ -14,7 +14,8 @@ namespace TurboHTTP.Tests.Files
     /// <summary>
     /// A link planted below <see cref="FileDownloader.BasePath"/> after the first check (while the
     /// request runs) is not written through (#1497). The transport handler plants it: it runs after
-    /// the check and before the partial is opened.
+    /// the check and before the partial is opened. Each test first probes that links can be created,
+    /// because a skip raised inside the handler reaches the test as a failed request (#1643).
     /// </summary>
     public class FileDownloaderLinkRaceTests
     {
@@ -45,6 +46,7 @@ namespace TurboHTTP.Tests.Files
         [Test]
         public void NewPartial_LinkPlantedAfterTheCheck_IsReplacedNotWrittenThrough()
         {
+            FileDownloaderResumeBindingTests.ProbeSymlinkOrIgnore(_tempDir);
             AssertAsync.Run(async () =>
             {
                 var dest = Path.Combine(_basePath, "a.bin");
@@ -69,6 +71,7 @@ namespace TurboHTTP.Tests.Files
         [Test]
         public void NewSidecar_DanglingLinkPlantedAfterTheCheck_CreatesNothingOutside()
         {
+            FileDownloaderResumeBindingTests.ProbeSymlinkOrIgnore(_tempDir);
             AssertAsync.Run(async () =>
             {
                 var dest = Path.Combine(_basePath, "b.bin");
@@ -92,6 +95,7 @@ namespace TurboHTTP.Tests.Files
         [Test]
         public void ResumedPartial_SwappedForALinkAfterTheCheck_IsRefusedWithNothingAppended()
         {
+            FileDownloaderResumeBindingTests.ProbeSymlinkOrIgnore(_tempDir);
             var dest = Path.Combine(_basePath, "c.bin");
             var part = dest + FileDownloader.PartFileSuffix;
             var victim = Path.Combine(_outside, "victim.bin");
@@ -121,6 +125,7 @@ namespace TurboHTTP.Tests.Files
         [Test]
         public void ResumedPartial_ReplacedByADanglingLinkAfterTheCheck_CreatesNothingOutside()
         {
+            FileDownloaderResumeBindingTests.ProbeSymlinkOrIgnore(_tempDir);
             var dest = Path.Combine(_basePath, "e.bin");
             var part = dest + FileDownloader.PartFileSuffix;
             var target = Path.Combine(_outside, "created.bin");
@@ -150,6 +155,7 @@ namespace TurboHTTP.Tests.Files
         [Test]
         public void Directory_LinkedOutsideAfterTheCheck_IsRefusedWithNoBodyWrittenOutside()
         {
+            FileDownloaderResumeBindingTests.ProbeSymlinkOrIgnore(_tempDir);
             var dest = Path.Combine(_basePath, "skins", "d.bin");
             var downloader = CreateDownloader(() =>
                     FileDownloaderResumeBindingTests.CreateSymlinkOrIgnore(_outside, Path.Combine(_basePath, "skins")),

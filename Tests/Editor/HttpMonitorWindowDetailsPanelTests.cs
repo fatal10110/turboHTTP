@@ -22,6 +22,7 @@ namespace TurboHTTP.Tests.Editor
         private bool _savedCaptureEnabled;
         private bool _savedCaptureWithoutViewer;
         private HttpMonitorWindow _window;
+        private bool _windowShown;
 
         [SetUp]
         public void SetUp()
@@ -38,12 +39,15 @@ namespace TurboHTTP.Tests.Editor
         {
             if (_window != null)
             {
-                _window.Close();
+                // Close() throws in batch mode on a window that was never shown (#1642).
+                if (_windowShown)
+                    _window.Close();
                 if (_window != null)
                     Object.DestroyImmediate(_window);
             }
 
             _window = null;
+            _windowShown = false;
             MonitorInterceptor.ClearHistory();
             MonitorInterceptor.CaptureEnabled = _savedCaptureEnabled;
             MonitorInterceptor.CaptureWithoutViewer = _savedCaptureWithoutViewer;
@@ -78,6 +82,7 @@ namespace TurboHTTP.Tests.Editor
         {
             var events = CaptureRequests("https://example.test/only");
             _window = EditorWindow.GetWindow<HttpMonitorWindow>();
+            _windowShown = true;
             _window.SelectedEvent = events[0];
             _window.GetRawText();
             Assert.IsTrue(_window.HasCachedRawText);
