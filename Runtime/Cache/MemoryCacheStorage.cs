@@ -280,10 +280,10 @@ namespace TurboHTTP.Cache
                 return 0;
 
             long bytes = 0;
-            foreach (var name in headers.Names)
+            foreach (var field in headers.Fields)
             {
-                bytes += Encoding.UTF8.GetByteCount(name);
-                var values = headers.GetValues(name);
+                bytes += Encoding.UTF8.GetByteCount(field.Name);
+                var values = field.Values;
                 for (int i = 0; i < values.Count; i++)
                 {
                     bytes += 2; // ": "

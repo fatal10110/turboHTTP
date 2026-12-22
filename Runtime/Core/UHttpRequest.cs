@@ -656,15 +656,13 @@ namespace TurboHTTP.Core
 
             if (defaultHeaders != null)
             {
-                foreach (var name in defaultHeaders.Names)
+                foreach (var field in defaultHeaders.Fields)
                 {
+                    var name = field.Name;
                     if (copy._headers.Contains(name))
                         continue;
 
-                    var values = defaultHeaders.GetValues(name);
-                    if (values == null || values.Count == 0)
-                        continue;
-
+                    var values = field.Values;
                     copy._headers.Set(name, values[0]);
                     for (int i = 1; i < values.Count; i++)
                         copy._headers.Add(name, values[i]);
@@ -868,15 +866,14 @@ namespace TurboHTTP.Core
 
         private static void CopyHeaders(HttpHeaders source, HttpHeaders destination)
         {
-            if (source == null || destination == null)
+            // Copying a collection onto itself changes nothing, and Fields may not be walked while it changes.
+            if (source == null || destination == null || ReferenceEquals(source, destination))
                 return;
 
-            foreach (var name in source.Names)
+            foreach (var field in source.Fields)
             {
-                var values = source.GetValues(name);
-                if (values == null || values.Count == 0)
-                    continue;
-
+                var name = field.Name;
+                var values = field.Values;
                 destination.Set(name, values[0]);
                 for (int i = 1; i < values.Count; i++)
                     destination.Add(name, values[i]);

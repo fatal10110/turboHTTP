@@ -128,7 +128,7 @@ namespace TurboHTTP.Observability
             if (_logLevel >= LogLevel.Detailed && _logHeaders && request.Headers.Count > 0)
             {
                 messageBuilder.Append("\n  Headers:");
-                foreach (var header in request.Headers)
+                foreach (var header in request.Headers.Pairs)
                 {
                     var value = ShouldRedact(header.Key)
                         ? RedactionPolicy.RedactedValue
@@ -181,7 +181,7 @@ namespace TurboHTTP.Observability
 
             var builder = new StringBuilder();
             builder.Append("\n  Headers:");
-            foreach (var header in headers)
+            foreach (var header in headers.Pairs)
             {
                 var value = redactSensitiveHeaders && redactionPolicy.IsSensitiveHeader(header.Key)
                     ? RedactionPolicy.RedactedValue

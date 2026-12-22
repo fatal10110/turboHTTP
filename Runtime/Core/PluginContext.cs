@@ -214,10 +214,10 @@ namespace TurboHTTP.Core
                 unchecked
                 {
                     var hash = 17;
-                    foreach (var name in headers.Names)
+                    foreach (var field in headers.Fields)
                     {
-                        hash = (hash * 31) ^ StringComparer.OrdinalIgnoreCase.GetHashCode(name);
-                        var values = headers.GetValues(name);
+                        hash = (hash * 31) ^ StringComparer.OrdinalIgnoreCase.GetHashCode(field.Name);
+                        var values = field.Values;
                         for (int i = 0; i < values.Count; i++)
                             hash = (hash * 31) ^ StringComparer.Ordinal.GetHashCode(values[i]);
                     }

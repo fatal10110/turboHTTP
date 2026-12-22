@@ -1677,7 +1677,7 @@ namespace TurboHTTP.Transport
 
         private static bool RequestAsksToCloseConnection(UHttpRequest request)
         {
-            var values = request.Headers.GetValues("Connection");
+            var values = request.Headers.GetFieldValues("Connection");
             for (int i = 0; i < values.Count; i++)
             {
                 if (ExpectContinueHelper.HeaderValueContainsToken(values[i], "close"))

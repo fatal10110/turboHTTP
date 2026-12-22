@@ -95,9 +95,10 @@ namespace TurboHTTP.Testing
             if (headers == null)
                 return result;
 
-            foreach (var name in headers.Names)
+            foreach (var field in headers.Fields)
             {
-                var values = headers.GetValues(name);
+                var name = field.Name;
+                var values = field.Values;
                 var copiedValues = new List<string>(values.Count);
                 for (int i = 0; i < values.Count; i++)
                 {
