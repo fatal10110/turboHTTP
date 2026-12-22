@@ -228,7 +228,15 @@ A release candidate adds the certification matrix (item 8): the Win64 standalone
    appears or the player's process is gone (three complete answers without it, 20 s apart: about a minute;
    an empty, failed or truncated `pidof`/`ps` answer counts as unknown, never as gone, #412), and is capped by
    `TURBOHTTP_DEVICE_TEST_WAIT_MIN` (default 120). A player that wrote its results but did not quit is then
-   force-stopped. The device log of every run is kept as `logcat-Android-<tag>-<ts>.txt` in the cache. It is
+   force-stopped. A run that cannot end is stopped sooner with exit **6** (#1658): not a pass, not a test failure
+   and not a setup error, so rerun it. That happens when the device does not answer `adb shell echo` on
+   `TURBOHTTP_DEVICE_SHELL_CHECKS` checks in a row (default 15, each bounded by
+   `TURBOHTTP_DEVICE_SHELL_TIMEOUT_S`, default 30 s); when no heartbeat has named a running test
+   `TURBOHTTP_DEVICE_START_WAIT_S` (default 600) into the wait; or when a started run logs no new heartbeat for
+   `TURBOHTTP_DEVICE_HEARTBEAT_WAIT_S` (default 600). A slow run that keeps logging heartbeats is not stopped,
+   whatever its stall flags say. After the last two the player may still be running: stop it with `adb shell am force-stop`.
+   `run-emulator-tests.sh` records 6 for that level and goes on with the others. The device log of every run is
+   kept as `logcat-Android-<tag>-<ts>.txt` in the cache. It is
    polled through the wait for the device-side result file (`logcat -t <epoch time>` each check, #419). With
    `--serial` (and in every `run-emulator-tests.sh` level) that wait starts at the launch, so the log covers the
    run from the launch to the end even when the run logs more than the 16M ring buffer holds; each poll is a

@@ -18,6 +18,7 @@ namespace TurboHTTP.Tests.Transport.Http1
     public partial class RawSocketTransportProxyTunnelTests
     {
         [Test]
+        [Property(PoolLeakCheck.DeliberateAbandonProperty, "head read pending when the reused tunnel stays silent (#831)")]
         public void HttpsViaProxy_SilentReusedTunnel_IdempotentGet_IsRetriedOnNewTunnel()
         {
             AssertAsync.Run(async () =>

@@ -79,6 +79,7 @@ windows() {
 case "$*" in
   get-state) printf 'device\r\n' ;;
   devices) printf 'List of devices attached\r\n%s\tdevice\r\n' "$FAKE_SERIAL" ;;
+  'shell echo turbohttp-alive') printf 'turbohttp-alive\r\n' ;;
   'shell getprop ro.build.version.sdk') printf '%s\r\n' "$FAKE_SDK" ;;
   'shell pidof '*) proc pidof "$*" ;;
   'shell ps '*) proc ps "$*" ;;
@@ -301,9 +302,10 @@ class DeviceRunLivenessTests(unittest.TestCase):
     # --- review round 1: unknown answers after the launch, a player left behind the launcher, a dropped pull ---
 
     def test_adb_outage_right_after_the_launch_is_not_a_blocked_launch(self):
-        # 200 failed calls cover the whole launch window (30 checks x 5 tries, then the result and event checks).
+        # 200 failed calls outlast the launch checks, which hand a silent device over to the wait (#1658); the wait
+        # is given more unanswered checks than the outage has calls.
         self.plan("gone live live finish live*")
-        result = self.run_device(FAKE_DOWN_AFTER_LAUNCH="200")
+        result = self.run_device(FAKE_DOWN_AFTER_LAUNCH="200", TURBOHTTP_DEVICE_SHELL_CHECKS="300")
         self.assertGreaterEqual(len(self.calls("failed")), 160)
         self.assertNotIn("the player did not start", result.stderr)
         self.assertIn("adb did not answer every launch check", result.stdout)

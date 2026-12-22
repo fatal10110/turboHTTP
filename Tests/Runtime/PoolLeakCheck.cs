@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -23,10 +24,17 @@ namespace TurboHTTP.Tests
         public readonly long HeaderParseScratch;
         public readonly long Http2Streams;
         public readonly long UndisposedStreamingResponses;
+        public readonly long AbandonedByteArrays;
 
-        private PoolCounters(long byteArrays, long parsedResponses, long headerParseScratch, long http2Streams, long undisposedStreamingResponses)
+        private PoolCounters(
+            ByteArrayPoolDiagnostics byteArrays,
+            long parsedResponses,
+            long headerParseScratch,
+            long http2Streams,
+            long undisposedStreamingResponses)
         {
-            ByteArrays = byteArrays;
+            ByteArrays = byteArrays.ActiveCount;
+            AbandonedByteArrays = byteArrays.AbandonCount;
             ParsedResponses = parsedResponses;
             HeaderParseScratch = headerParseScratch;
             Http2Streams = http2Streams;
@@ -34,7 +42,7 @@ namespace TurboHTTP.Tests
         }
 
         public static PoolCounters Capture() => new PoolCounters(
-            ByteArrayPool.GetDiagnostics().ActiveCount,
+            ByteArrayPool.GetDiagnostics(),
             ParsedResponsePool.GetDiagnostics().ActiveCount,
             HeaderParseScratchPool.GetDiagnostics().ActiveCount,
             Http2StreamPool.GetDiagnostics().ActiveCount,
@@ -50,6 +58,17 @@ namespace TurboHTTP.Tests
             Append(ref growth, "Http2Stream instances outstanding", Http2Streams - begin.Http2Streams);
             Append(ref growth, "UHttpStreamingResponse instances finalized without Dispose", UndisposedStreamingResponses - begin.UndisposedStreamingResponses);
             return growth?.ToString();
+        }
+
+        /// <summary>
+        /// How many of the arrays rented since <paramref name="begin"/> were abandoned to the GC. An array that was
+        /// already outstanding at <paramref name="begin"/> and is gone now belongs to an earlier test's work that
+        /// finished during this one, so it is not counted.
+        /// </summary>
+        public long ArraysAbandonedSince(PoolCounters begin)
+        {
+            long earlierTestsArrays = Math.Max(0, begin.ByteArrays - ByteArrays);
+            return Math.Max(0, AbandonedByteArrays - begin.AbandonedByteArrays - earlierTestsArrays);
         }
 
         private static void Append(ref StringBuilder growth, string what, long delta)
@@ -81,6 +100,25 @@ namespace TurboHTTP.Tests
         /// the check for that test only; the issue removes the property with its fix.
         /// </summary>
         public const string KnownLeakProperty = "PoolLeakCheck.KnownLeak";
+
+        /// <summary>
+        /// NUnit property for a test in which the product abandons a pooled array on purpose, because a pending read
+        /// or write may still use it; the value says which:
+        /// <c>[Property(PoolLeakCheck.DeliberateAbandonProperty, "cancelled body read")]</c>.
+        /// <see cref="PoolLeakCheckedFixture"/> then skips only <see cref="AssertNoArrayAbandonedSince"/>; the other
+        /// counters are still compared. Never use it for a response the test did not dispose.
+        /// </summary>
+        public const string DeliberateAbandonProperty = "PoolLeakCheck.DeliberateAbandon";
+
+        // CoreCLR (the Unity-free unit job) finalizes every unreachable object in one collection. Unity's Mono and
+        // IL2CPP collector scans stacks conservatively, so there a dropped response may be finalized at any time.
+        private static readonly bool s_preciseGc =
+#if ENABLE_IL2CPP && !UNITY_EDITOR
+            false;
+#else
+            Type.GetType("Mono.Runtime") == null &&
+            RuntimeInformation.FrameworkDescription.StartsWith(".NET ", StringComparison.Ordinal);
+#endif
 
         internal static PoolCounters Begin()
         {
@@ -117,6 +155,27 @@ namespace TurboHTTP.Tests
             }
         }
 
+        /// <summary>
+        /// Fails the running test when it abandoned a pooled array to the GC. A response dropped without Dispose
+        /// passes <see cref="AssertNoLeakSince"/> once its finalizer abandoned the body array, and fails it where the
+        /// collector still sees a stale reference (#1646, the Linux player); this reports the drop on every run
+        /// (#1655). Call it after <see cref="AssertNoLeakSince"/>, which collects and waits until no array of this
+        /// test is still to be abandoned. No-op without a precise collector.
+        /// </summary>
+        internal static void AssertNoArrayAbandonedSince(PoolCounters begin)
+        {
+            if (!s_preciseGc)
+                return;
+
+            long abandoned = PoolCounters.Capture().ArraysAbandonedSince(begin);
+            if (abandoned != 0)
+            {
+                Assert.Fail("This test abandoned " + abandoned + " pooled array(s) to the GC (#1655). Either it dropped a "
+                    + "response with a body without Dispose (dispose it), or the product abandoned a buffer that pending "
+                    + "I/O may still write to (mark the test with PoolLeakCheck." + nameof(DeliberateAbandonProperty) + ").");
+            }
+        }
+
         private static void CollectAndFinalize()
         {
             GC.Collect();
@@ -142,10 +201,13 @@ namespace TurboHTTP.Tests
         [TearDown]
         public void AssertNoPoolLeak()
         {
-            if (TestContext.CurrentContext.Test.Properties.ContainsKey(PoolLeakCheck.KnownLeakProperty))
+            var properties = TestContext.CurrentContext.Test.Properties;
+            if (properties.ContainsKey(PoolLeakCheck.KnownLeakProperty))
                 return;
 
             PoolLeakCheck.AssertNoLeakSince(_poolCountersAtSetUp);
+            if (!properties.ContainsKey(PoolLeakCheck.DeliberateAbandonProperty))
+                PoolLeakCheck.AssertNoArrayAbandonedSince(_poolCountersAtSetUp);
         }
     }
 }

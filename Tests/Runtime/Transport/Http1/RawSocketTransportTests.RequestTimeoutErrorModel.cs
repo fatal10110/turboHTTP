@@ -12,6 +12,7 @@ namespace TurboHTTP.Tests.Transport.Http1
         // and from a stalled upload, never as an OperationCanceledException the caller did not ask for (the
         // buffered body phase is covered by RawSocketTransport_BufferedBodyRead_StillRespectsRequestTimeout).
         [Test]
+        [Property(PoolLeakCheck.DeliberateAbandonProperty, "head read pending when the request times out (#293)")]
         public void RawSocketTransport_StreamingResponseHeadNeverArrives_RequestTimeoutIsTimeout()
         {
             AssertAsync.Run(async () =>
