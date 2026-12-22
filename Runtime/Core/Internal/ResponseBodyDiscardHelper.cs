@@ -77,7 +77,7 @@ namespace TurboHTTP.Core.Internal
                 {
                     // One clause: under IL2CPP a rethrow from an earlier clause of a filtered try is
                     // caught by a later one, which here swallowed the caller's cancellation (#320).
-                    body.Abort();
+                    AbortQuietly(body);
                     aborted = true;
                     if (ex is OperationCanceledException && dispatchCancellationToken.IsCancellationRequested)
                         throw;
@@ -91,7 +91,7 @@ namespace TurboHTTP.Core.Internal
                 {
                     if (!drained && !aborted)
                     {
-                        body.Abort();
+                        AbortQuietly(body);
                         aborted = true;
                     }
 
@@ -100,16 +100,21 @@ namespace TurboHTTP.Core.Internal
                 catch
                 {
                     if (!aborted)
-                    {
-                        try
-                        {
-                            body.Abort();
-                        }
-                        catch
-                        {
-                        }
-                    }
+                        AbortQuietly(body);
                 }
+            }
+        }
+
+        // An abort that throws is the body's own failure: it must not reach the caller, replace the caller's
+        // cancellation or skip the dispose that follows.
+        private static void AbortQuietly(IResponseBodySource body)
+        {
+            try
+            {
+                body.Abort();
+            }
+            catch
+            {
             }
         }
 
@@ -123,13 +128,7 @@ namespace TurboHTTP.Core.Internal
             {
                 // A dispose that cannot complete releases the transport resources instead; an
                 // intermediate body's failure is not the caller's.
-                try
-                {
-                    body.Abort();
-                }
-                catch
-                {
-                }
+                AbortQuietly(body);
             }
         }
 

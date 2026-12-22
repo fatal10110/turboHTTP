@@ -34,9 +34,11 @@ public static class TurboHTTP.Core.ContentTypes
   public const string Png = "image/png"
   public const string Xml = "application/xml"
   public const string Zip = "application/zip"
-public readonly struct TurboHTTP.Core.DetachedBufferedBody
+public readonly struct TurboHTTP.Core.DetachedBufferedBody : System.IDisposable
   public .ctor(System.Buffers.ReadOnlySequence<byte> body, System.IDisposable owner = default)
   public .ctor(System.ReadOnlyMemory<byte> body, System.IDisposable owner = default)
+  public System.Buffers.ReadOnlySequence<byte> Sequence { get; }
+  public void Dispose()
 public delegate TurboHTTP.Core.DispatchFunc
   public .ctor(object object, System.IntPtr method)
   public virtual System.IAsyncResult BeginInvoke(TurboHTTP.Core.UHttpRequest request, TurboHTTP.Core.IHttpHandler handler, TurboHTTP.Core.RequestContext context, System.Threading.CancellationToken cancellationToken, System.AsyncCallback callback, object object)
@@ -80,6 +82,7 @@ public class TurboHTTP.Core.HttpHeaders : System.Collections.Generic.IEnumerable
   public bool Contains(string name)
   public bool Remove(string name)
   public int Count { get; }
+  public static bool TryParseHttpDate(string value, out System.DateTimeOffset date)
   public static readonly TurboHTTP.Core.HttpHeaders Empty
   public string Get(string name)
   public string GetCombined(string name)
@@ -221,6 +224,8 @@ public class TurboHTTP.Core.RequestContext
   public .ctor(TurboHTTP.Core.UHttpRequest request)
   public System.Collections.Generic.IReadOnlyDictionary<string, object> State { get; }
   public System.Collections.Generic.IReadOnlyList<TurboHTTP.Core.TimelineEvent> Timeline { get; }
+  public System.Threading.Tasks.Task DispatchDerivedAsync(TurboHTTP.Core.DispatchFunc next, TurboHTTP.Core.UHttpRequest request, TurboHTTP.Core.UHttpRequest derived, TurboHTTP.Core.IHttpHandler handler, System.Threading.CancellationToken cancellationToken)
+  public System.Threading.Tasks.ValueTask DiscardResponseBodyAsync(TurboHTTP.Core.IResponseBodySource body, System.TimeSpan timeout, System.Threading.CancellationToken cancellationToken)
   public System.TimeSpan Elapsed { get; }
   public System.TimeSpan Stop()
   public T GetState<T>(string key, T defaultValue = default)
@@ -382,6 +387,8 @@ public sealed class TurboHTTP.Core.UHttpRequest : System.IDisposable
   public TurboHTTP.Core.HttpMethod Method { get; }
   public TurboHTTP.Core.UHttpRequest AddHeaders(TurboHTTP.Core.HttpHeaders headers)
   public TurboHTTP.Core.UHttpRequest Clone()
+  public TurboHTTP.Core.UHttpRequest CreateDerived()
+  public TurboHTTP.Core.UHttpRequest CreateDerived(System.TimeSpan timeout)
   public TurboHTTP.Core.UHttpRequest WithBody(System.ReadOnlyMemory<byte> body)
   public TurboHTTP.Core.UHttpRequest WithBody(byte[] body)
   public TurboHTTP.Core.UHttpRequest WithBody(string body)

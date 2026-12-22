@@ -114,7 +114,10 @@ DEFINE_VARIANTS = {
 DEFINE_PACKAGES = {"TURBOHTTP_USE_SYSTEM_TEXT_JSON": [("System.Text.Json", "8.0.5")]}
 # Assemblies a variant must build (main() fails when one is skipped or dropped): the opt-in System.Text.Json
 # adapter (#1036) exists only behind TURBOHTTP_USE_SYSTEM_TEXT_JSON, so nothing else would notice it vanish.
-REQUIRED_ASSEMBLIES = {"editor-opt-in": ["TurboHTTP.JSON.SystemTextJson", "TurboHTTP.Tests.JSON.SystemTextJson"]}
+# TurboHTTP.Tests.PublicApi proves the extension API by compiling without a friend grant (#76), which only this
+# build does: the unit harness compiles its files into the friend assembly TurboHTTP.Tests.Runtime.
+REQUIRED_ASSEMBLIES = {"editor": ["TurboHTTP.Tests.PublicApi"],
+                       "editor-opt-in": ["TurboHTTP.JSON.SystemTextJson", "TurboHTTP.Tests.JSON.SystemTextJson"]}
 ALL_VARIANTS = list(VARIANTS) + list(DEFINE_VARIANTS)
 
 DIAG = re.compile(r"^(?P<file>[^(\n]+?)\((?P<line>\d+),\d+\): (?P<kind>warning|error) (?P<rule>[A-Z]+\d+): (?P<msg>.*?)(?: \[[^\]]+\])?$")

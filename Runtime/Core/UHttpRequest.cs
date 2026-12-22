@@ -194,6 +194,48 @@ namespace TurboHTTP.Core
         }
 
         /// <summary>
+        /// Creates a copy to pass to the next pipeline stage: its own headers and metadata, the same method, URI
+        /// and timeout, and the same body object. The body still belongs to this request.
+        /// </summary>
+        /// <remarks>
+        /// <para>For interceptors: send the copy with <see cref="RequestContext.DispatchDerivedAsync"/>. A copy
+        /// that will be sent as a request of its own is made with <see cref="Clone"/>.</para>
+        /// <para>Lifetime: the copy is valid only while this request is. Use it inside the dispatch that received
+        /// this request and do not store it. It holds nothing that needs disposing until it gets a body of its own
+        /// (<see cref="WithBody(byte[])"/>, <see cref="WithLeasedBody(IMemoryOwner{byte}, int)"/> and the other
+        /// body methods); it owns that one, and disposing the copy releases it.</para>
+        /// <para>Attempts: derive a new request for every attempt, and send a body again only when its
+        /// <see cref="UHttpRequestBody.Replayability"/> is not
+        /// <see cref="RequestBodyReplayability.NonReplayable"/>. Requests that share a body are sent one after
+        /// another, never in parallel: a body allows one read at a time.</para>
+        /// <para>Do not pass the copy to <see cref="UHttpClient.SendBufferedAsync"/> or
+        /// <see cref="UHttpClient.SendStreamingAsync"/>: a client treats it as a standalone request and replaces a
+        /// timeout the caller did not choose with its <see cref="UHttpClientOptions.DefaultTimeout"/>.</para>
+        /// <para>Do not call <see cref="WithRequestTrailers"/> on a copy that still shares its body: trailers are
+        /// stored on the body, so this request would send them too.</para>
+        /// </remarks>
+        /// <exception cref="ObjectDisposedException">This request was disposed.</exception>
+        public UHttpRequest CreateDerived()
+        {
+            ThrowIfDisposed();
+            return CreateDerivedCore(Timeout);
+        }
+
+        /// <summary>
+        /// Like <see cref="CreateDerived()"/>, with another timeout. The timeout is not marked as chosen by the
+        /// caller (<see cref="RequestMetadataKeys.ExplicitTimeout"/> keeps the value it has on this request).
+        /// </summary>
+        /// <remarks>The lifetime and body rules of <see cref="CreateDerived()"/> apply.</remarks>
+        /// <param name="timeout">Same range as <see cref="WithTimeout"/>.</param>
+        /// <exception cref="ArgumentOutOfRangeException">The timeout is out of range.</exception>
+        /// <exception cref="ObjectDisposedException">This request was disposed.</exception>
+        public UHttpRequest CreateDerived(TimeSpan timeout)
+        {
+            ThrowIfDisposed();
+            return CreateDerivedCore(ValidateTimeout(timeout, nameof(timeout)));
+        }
+
+        /// <summary>
         /// Adds or replaces a header on this request. Note: Mutates the request in-place.
         /// </summary>
         /// <remarks>
@@ -349,6 +391,10 @@ namespace TurboHTTP.Core
         /// HTTP/1.1 sends request trailers only on chunked bodies; zero-length bodies with request trailers
         /// are emitted as chunked requests so the terminal trailer block can still be written.
         /// </summary>
+        /// <remarks>
+        /// The trailers are stored on the body. On a request made with <see cref="CreateDerived()"/> that still
+        /// shares its body, this also changes the original request: give the derived request a body of its own first.
+        /// </remarks>
         public UHttpRequest WithRequestTrailers(
             IReadOnlyList<string> declaredNames,
             Func<HttpHeaders> provider)
@@ -725,17 +771,21 @@ namespace TurboHTTP.Core
             return this;
         }
 
+        // The name the built-in interceptors still use for CreateDerived() (#76).
         internal UHttpRequest CopyWithSharedContent()
         {
-            ThrowIfDisposed();
+            return CreateDerived();
+        }
 
+        private UHttpRequest CreateDerivedCore(TimeSpan timeout)
+        {
             return new UHttpRequest(
                 Method,
                 Uri,
                 _headers,
                 Content,
                 ownsContent: false,
-                Timeout,
+                timeout,
                 new Dictionary<string, object>(_metadata))
             {
                 _timeoutExplicit = _timeoutExplicit

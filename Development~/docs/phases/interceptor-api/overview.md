@@ -1,6 +1,7 @@
 # Interceptor extension API: design proposal (#76)
 
-**Status: proposed, waiting for owner approval. Nothing here is implemented.**
+**Status: approved (owner decision of 2026-12-22 on #76, every recommendation of section 9), being implemented.
+The lanes are in section 10. #1686, which had to come first, is fixed (#1692).**
 Base: `main` at `f1ed2a2b` (package 1.1.1). Line numbers refer to that commit.
 
 ## 1. The proposal in short

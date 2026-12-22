@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Threading;
+using System.Threading.Tasks;
+using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Core
 {
@@ -144,6 +146,92 @@ namespace TurboHTTP.Core
         public void UpdateRequest(UHttpRequest newRequest)
         {
             _request = newRequest ?? throw new ArgumentNullException(nameof(newRequest));
+        }
+
+        /// <summary>
+        /// Sends <paramref name="derived"/> through <paramref name="next"/> in place of <paramref name="request"/>.
+        /// <see cref="Request"/> is the derived request while <paramref name="next"/> runs and
+        /// <paramref name="request"/> again afterwards, on success, failure and cancellation. When
+        /// <paramref name="next"/> fails, the derived request is disposed. Passing the same instance twice is a
+        /// plain call of <paramref name="next"/>.
+        /// </summary>
+        /// <remarks>
+        /// <para>Ownership: after a successful dispatch the caller disposes a <paramref name="derived"/> that has a
+        /// body of its own; one that only shares the body of <paramref name="request"/> needs no disposal. Dispose
+        /// it only after the returned task has completed, never from a handler callback: the upload can still be
+        /// running when the response starts. The body of <paramref name="request"/> is never released here.</para>
+        /// <para>Attempts: call this once per attempt, with a new <see cref="UHttpRequest.CreateDerived()"/> each
+        /// time, and await one attempt before the next. Parallel attempts on one context are not supported:
+        /// <see cref="Request"/> holds one request, and a body allows one read at a time.</para>
+        /// <para><see cref="UHttpResponse.Request"/> is the request that reached the outermost
+        /// <see cref="IHttpHandler.OnRequestStart"/>. The response keeps the body of a client-created request until
+        /// it is disposed only when that is the client-created request itself; the body behind a derived one may
+        /// already be released. An interceptor that derives only to change the timeout should therefore forward
+        /// <paramref name="request"/>, not the derived request, to <see cref="IHttpHandler.OnRequestStart"/>. The
+        /// body stays readable for the dispatch itself either way.</para>
+        /// <para>Threads: handler callbacks and the continuation of the returned task may run on any thread; nothing
+        /// here switches to Unity's main thread. <see cref="IHttpInterceptor.Wrap"/> can be called more than once,
+        /// so keep per-send state in the dispatch function or the handler, not in the interceptor.</para>
+        /// <para>In a plugin, an interceptor that retries this way needs
+        /// <see cref="PluginCapabilities.MutateRequests"/>, <see cref="PluginCapabilities.AllowRedispatch"/> and
+        /// <see cref="PluginCapabilities.MutateResponses"/>.</para>
+        /// </remarks>
+        /// <param name="next">The next dispatch function in the pipeline.</param>
+        /// <param name="request">The request the interceptor received.</param>
+        /// <param name="derived">The request to send, made with <see cref="UHttpRequest.CreateDerived()"/>,
+        /// <see cref="UHttpRequest.CreateDerived(TimeSpan)"/> or <see cref="UHttpRequest.Clone"/>.</param>
+        /// <param name="handler">Receives the callbacks of this dispatch.</param>
+        /// <param name="cancellationToken">Passed to <paramref name="next"/>.</param>
+        /// <exception cref="ArgumentNullException">An argument is null.</exception>
+        public Task DispatchDerivedAsync(
+            DispatchFunc next,
+            UHttpRequest request,
+            UHttpRequest derived,
+            IHttpHandler handler,
+            CancellationToken cancellationToken)
+        {
+            if (next == null)
+                throw new ArgumentNullException(nameof(next));
+            if (request == null)
+                throw new ArgumentNullException(nameof(request));
+            if (derived == null)
+                throw new ArgumentNullException(nameof(derived));
+            if (handler == null)
+                throw new ArgumentNullException(nameof(handler));
+
+            return RequestRewriteDispatch.DispatchAsync(next, request, derived, handler, this, cancellationToken);
+        }
+
+        /// <summary>
+        /// Throws away a response body the caller will never see and disposes it. At most 64 KiB are read, within
+        /// <paramref name="timeout"/>, so that the connection can be reused; a longer or slower body is aborted.
+        /// The built-in transports drain bodies themselves, within their own bounds, and the body is then only
+        /// disposed.
+        /// A failure of the body itself is swallowed. A null <paramref name="body"/> is a no-op.
+        /// </summary>
+        /// <remarks>
+        /// Call it once per body, from <see cref="IHttpHandler.OnResponseStartAsync"/>, await it before that callback
+        /// returns, and do not touch the body afterwards. The body is disposed or aborted on every path except an
+        /// out-of-range <paramref name="timeout"/>, which throws before the body is touched.
+        /// </remarks>
+        /// <param name="body">The body to throw away.</param>
+        /// <param name="timeout">Positive and at most <see cref="int.MaxValue"/> milliseconds.</param>
+        /// <param name="cancellationToken">The token of the dispatch the body belongs to.</param>
+        /// <exception cref="ArgumentOutOfRangeException">The timeout is out of range.</exception>
+        /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled while
+        /// the body was being read; the body has been aborted.</exception>
+        public ValueTask DiscardResponseBodyAsync(
+            IResponseBodySource body,
+            TimeSpan timeout,
+            CancellationToken cancellationToken)
+        {
+            if (timeout <= TimeSpan.Zero || timeout.TotalMilliseconds > int.MaxValue)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(timeout), "Must be positive and at most Int32.MaxValue milliseconds.");
+            }
+
+            return ResponseBodyDiscardHelper.DiscardBoundedAsync(body, this, cancellationToken, timeout);
         }
 
         /// <summary>
