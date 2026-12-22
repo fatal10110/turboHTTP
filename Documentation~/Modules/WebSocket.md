@@ -25,6 +25,8 @@ ws.Dispose();
 
 A connect attempt that fails or is canceled is reported by the `ConnectAsync` task. `WebSocketClient` also raises `OnError` and `OnClosed` on a thread-pool thread, never inside the `ConnectAsync` call, and before its task completes. The exception is `Abort`, which raises `OnClosed` itself before it returns, also for a connect in progress. An attempt that another `ConnectAsync` replaces before its `OnClosed` is raised (such as one made from an `OnError` handler), or whose client is disposed during the attempt, may raise no `OnClosed`, so reconnect from `OnClosed`, not from `OnError`. An `OnClosed` handler may call `ConnectAsync`: it should not block on the task, it should limit or delay its attempts, and the new attempt's events may be raised on another thread before the handler returns. `ResilientWebSocketClient` reports a failed initial connect only through the task.
 
+On a connection that succeeds, `WebSocketClient` raises `OnMessage`, and the `OnClosed` of a connection that the server closes or that fails, only after the `OnConnected` handlers returned, and never on the stack of the `ConnectAsync` call. `OnClosed` can come earlier only when your own code ends the connection (`CloseAsync`, `Abort` or a new `ConnectAsync`) before those handlers returned. `OnError` is not ordered against `OnConnected`. No message is delivered while an `OnConnected` handler runs, so do not block on `ReceiveAsync` inside it (awaiting it is fine). `ResilientWebSocketClient` does not order `OnMessage` against `OnConnected`.
+
 The `TurboHTTP.Unity.WebSocket` module adds `client.WebSocket(url)` on `UHttpClient`, which connects a client that raises its events on the Unity main thread and inherits these settings of the HTTP client:
 
 <!-- snippet: with UHttpClient httpClient = null; -->
@@ -101,6 +103,21 @@ including work evicted by `DropOldest`.
 fails or times out (code 1006). `Connect` while a `Disconnect` is still closing the previous
 connection (for example pause, then resume) waits for that close; `Disconnect` during a connect
 cancels it. No UnityEvent is raised after the component is destroyed.
+
+`UnityWebSocketClient.ConfigureOptions` adjusts the options of each connect, for what the inspector does
+not offer: request headers, the TLS backend, a proxy, a reconnect policy, timeouts and limits. It gets new
+options that already hold the inspector settings, so what it sets wins. It runs synchronously inside
+`ConnectAsync`, on the thread that called it, once per connect attempt. It is not called when the component
+is already connected or connecting, and automatic reconnects (Auto Reconnect) reuse the options of the
+connect they follow without calling it again. Auto Connect connects in `OnEnable`, so for a component in a
+scene turn Auto Connect off and call `Connect()` after you set it. The callback is never serialized: set
+credentials in it, read at run time, rather than in a serialized field. If it throws, the connect fails with
+`InvalidOperationException`, whose inner exception is the one thrown; the logged error names only its type.
+
+The component's `OnClosed` (a C# event, not shown in the inspector) is raised on the main thread right after
+`OnDisconnectedEvent`, exactly as often. Its `UnityWebSocketCloseReason` has the close `Code` (1006 when the
+connection ended without a closing handshake) and a `Description`. The description can be text the server
+sent: treat it as untrusted input and do not show it to end users.
 
 `ReceiveAsCoroutine` returns a `UnityWebSocketReceiveCoroutine`. Unity does not dispose a coroutine
 it stops, so call `Dispose()` on the handle when you `StopCoroutine` it; destroying the callback owner
@@ -196,6 +213,22 @@ the timeout. The round-trip time in `WebSocketMetrics` is measured only from Pon
 
 **Metrics and quality events.** `WebSocketClient.OnMetricsUpdated` and `OnConnectionQualityChanged` (and `WebSocketConnection.MetricsUpdated` and `ConnectionQualityChanged`) are raised on a background diagnostics worker, never on the receive loop, so a slow handler no longer delays Pong replies or message reads. One handler runs at a time. Snapshots arrive in the order they were taken, and while a handler runs a newer snapshot replaces the pending ones, so a handler may see fewer updates than were taken; a quality change that a newer one supersedes is coalesced. Nothing posted after the close, or still pending when it happens, is raised; a value the worker had already taken may still be raised once. The Unity bridge still delivers on the main thread. `MetricsUpdateInterval` may be shorter than a millisecond: sub-millisecond intervals now work on Mono and IL2CPP.
 
+**Connection quality** (experimental, not yet device-verified on IL2CPP, #104). The link is rated only when `WebSocketConnectionOptions.EnableHealthMonitoring` is `true` (default `false`); otherwise `OnConnectionQualityChanged` is not raised. The average round-trip time and the jitter of the last 10 round trips are each placed in an absolute band, and the worse of the two is the `ConnectionQuality`. The default limits are inclusive:
+
+| `ConnectionQuality` | Average round trip | Jitter |
+| --- | --- | --- |
+| `Excellent` | up to 100 ms | up to 50 ms |
+| `Good` | up to 250 ms | up to 125 ms |
+| `Fair` | up to 500 ms | up to 250 ms |
+| `Poor` | up to 1 s | up to 500 ms |
+| `Critical` | above 1 s | above 500 ms |
+
+The trend is secondary. While the average is at least twice the connection's baseline (the mean of its first 3 round trips) and at least 50 ms above it, the round-trip band counts one worse, down to `Critical`. The trend does not move the jitter band and never improves the quality.
+
+The quality is `Unknown` until 3 round trips are measured. Only keep-alive Pings measure them, about one per `PingInterval` (default 25 s), so with the default interval the first verdict takes about 75 s. With `PingInterval` zero there is never a verdict.
+
+To change the limits, set `WebSocketConnectionOptions.QualityBands` (default `ConnectionQualityBands.Default`; `null` is rejected). The `ConnectionQualityBands` constructor takes eight optional `TimeSpan` limits, `excellentMaxRtt` to `poorMaxRtt` and `excellentMaxJitter` to `poorMaxJitter`. Each must be greater than zero and must not decrease from Excellent to Poor, or it throws `ArgumentOutOfRangeException`. Set all four jitter limits to `TimeSpan.MaxValue` to ignore jitter.
+
 `IdleTimeout` (default zero: disabled) closes a connection that sent and received no application message
 for that long, whatever `PingInterval` is; pings and pongs do not count as activity. The client sends a
 Close frame with 1001 (Going Away) and the connection ends with `WebSocketError.ConnectionClosed`; if the
@@ -210,6 +243,8 @@ Close cannot be written within `CloseHandshakeTimeout`, the connection is aborte
 ### Custom transports
 
 `WebSocketTransportFactory.Register(...)` installs your own `IWebSocketTransport` factory. It takes precedence over the built-in raw-socket default, and the startup bootstrap (`RawSocketWebSocketTransport.EnsureRegistered`) never replaces it; the last registration wins. The cleartext policy (`AllowCleartext` and the platform policy) is enforced by the connection before any transport is called, so a custom transport cannot open a `ws://` connection or an `http://` proxy leg that the policy refuses.
+
+The client calls the registered factory once per connect attempt and disposes the transport it got, so the factory must return a new transport from every call. It never disposes a transport that you pass to the `WebSocketClient` constructor or to `WebSocketClient.Create`. A custom `IWebSocketTransport` is not the way to support WebGL, because a browser WebSocket exposes no byte stream; WebGL is planned as a separate `IWebSocketClient` implementation (#130).
 
 ### Message size limits
 
@@ -242,7 +277,7 @@ reason when they are known.
 
 ## Reconnection & Resilience
 
-Set a `WebSocketReconnectPolicy` on the connection options and `WebSocketClient.Create` returns a `ResilientWebSocketClient` bound to those options, which reconnects with exponential backoff and jitter. The reconnect events are on `ResilientWebSocketClient`, not on `IWebSocketClient`, so subscribing to them needs the concrete type.
+Set a `WebSocketReconnectPolicy` on the connection options and `WebSocketClient.Create` returns a `ResilientWebSocketClient` bound to those options, which reconnects with exponential backoff and jitter. The reconnect events `OnReconnecting` and `OnReconnected` are not on `IWebSocketClient` but on `IWebSocketReconnectEvents`, which `ResilientWebSocketClient` implements. Test for that interface instead of casting to the concrete type, so a decorator that implements it keeps the events.
 
 <!-- snippet: with CancellationToken ct = default; -->
 ```csharp
@@ -252,10 +287,14 @@ var options = new WebSocketConnectionOptions
 {
     ReconnectPolicy = new WebSocketReconnectPolicy(maxRetries: 5, initialDelay: TimeSpan.FromSeconds(1))
 };
-var ws = (ResilientWebSocketClient)WebSocketClient.Create(options);
+IWebSocketClient ws = WebSocketClient.Create(options);
 
-ws.OnReconnecting += (attempt, delay) => Debug.Log($"Reconnecting (attempt {attempt}) in {delay.TotalSeconds:F1}s");
-ws.OnReconnected += () => Debug.Log("Reconnected!");
+if (ws is IWebSocketReconnectEvents reconnect)
+{
+    reconnect.OnReconnecting += (attempt, delay) => Debug.Log($"Reconnecting (attempt {attempt}) in {delay.TotalSeconds:F1}s");
+    reconnect.OnReconnected += () => Debug.Log("Reconnected!");
+}
+
 ws.OnClosed += (code, reason) => Debug.Log($"Closed: {code} {reason}");
 
 await ws.ConnectAsync(new Uri("wss://api.example.com/stream"), ct);

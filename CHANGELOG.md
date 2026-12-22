@@ -69,6 +69,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The Android background plugin declares the Gradle `namespace` and `lint {}` block that Unity 2022.3 (AGP 7.1.2 and 7.4.2) and
   Unity 6000 (AGP 8.x and 9.x) need; player builds are pending device validation (#266, #865).
 - BouncyCastle certificate verification on Apple platforms needs macOS 10.14 or iOS 12 or later.
+- WebSocket `ConnectionQuality` is rated against absolute round-trip time and jitter bands. A slow but steady
+  link that reported `Excellent` now reports its real band (a steady 2 s round trip is `Critical`), and small
+  rises on a fast link no longer lower the quality.
+- `PluginLifecycleState.Created` and `Initializing` are obsolete, because they are never reported.
+- `UnityWebSocketClient` closes with the reason "Client disconnected." (before: "Unity component disabled.").
 
 ### Added
 - `PluginContext.RegisterInterceptor(IHttpInterceptor, InterceptorPlacement)` and `InterceptorPlacement`.
@@ -91,6 +96,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   platform expires its background budget.
 - `PlatformConfig.RecommendedMaxConnectionsPerHost` (16, or 8 on iOS and Android players) is the default of
   `ConnectionPoolOptions.MaxConnectionsPerHost`.
+- `UHttpError.RedirectRefusal` and `RedirectRefusalReason` say why a redirect was refused.
+- `WebSocketConnectionOptions.QualityBands` (`ConnectionQualityBands`, experimental) sets the limits behind
+  `ConnectionQuality`.
+- `IWebSocketReconnectEvents` carries `OnReconnecting` and `OnReconnected`; `ResilientWebSocketClient` and
+  `UnityWebSocketBridge` implement it.
+- `UnityWebSocketClient.ConfigureOptions` adjusts the options of each connect, and its `OnClosed` event gives
+  the close code and description (`UnityWebSocketCloseReason`).
 
 ### Fixed
 - `PooledBuffer<T>.Memory` throws `ObjectDisposedException` after `Dispose` in release builds.
@@ -120,6 +132,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sending the shortened one.
 - `CacheInterceptor` no longer counts a `Last-Modified` that is not an HTTP-date as a validator: a stale entry
   with no `ETag` is refetched as a miss, also inside its `stale-while-revalidate` window.
+- `WebSocketClient` raises `OnMessage`, and the `OnClosed` of a connection that the server closes or that
+  fails, only after the `OnConnected` handlers returned, and never on the `ConnectAsync` stack. No message is
+  delivered while such a handler runs, so do not block on `ReceiveAsync` inside `OnConnected`.
+- A `ProxySettings` set directly in request metadata with credentials that Basic cannot send fails the request
+  with `InvalidRequest` instead of sending them.
+- A `Dispose` that overlaps `ConnectAsync` no longer leaves the factory's WebSocket transport undisposed.
+- HTTP/2 repeats a request once without `Expect: 100-continue` after an early 417, like HTTP/1.1 (#391).
 
 ## [1.1.1] - 2026-12-14
 
