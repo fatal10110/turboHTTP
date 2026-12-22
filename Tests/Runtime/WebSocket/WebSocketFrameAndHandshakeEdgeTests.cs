@@ -76,7 +76,7 @@ namespace TurboHTTP.Tests.WebSocket
                 }
 
                 using var stream = new MemoryStream(Concat(header, new byte[length]));
-                var reader = new WebSocketFrameReader(rejectMaskedServerFrames: false);
+                using var reader = new WebSocketFrameReader(rejectMaskedServerFrames: false);
 
                 using var lease = await reader.ReadAsync(stream, fragmentedMessageInProgress: false, CancellationToken.None)
                     .ConfigureAwait(false);
@@ -270,7 +270,7 @@ namespace TurboHTTP.Tests.WebSocket
             AssertAsync.Run(async () =>
             {
                 using var stream = new MemoryStream(bytes);
-                var reader = new WebSocketFrameReader(rejectMaskedServerFrames: false);
+                using var reader = new WebSocketFrameReader(rejectMaskedServerFrames: false);
 
                 try
                 {

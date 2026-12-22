@@ -149,7 +149,7 @@ namespace TurboHTTP.Tests.WebSocket
             {
                 await CompleteHandshakeAsync(stream, ct).ConfigureAwait(false);
 
-                var reader = new WebSocketFrameReader(rejectMaskedServerFrames: false);
+                using var reader = new WebSocketFrameReader(rejectMaskedServerFrames: false);
                 bool fragmentInProgress = false;
 
                 while (!ct.IsCancellationRequested)
