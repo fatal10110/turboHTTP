@@ -1,8 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <!--
     Soak and lossy-network harness (#114). Not a Unity assembly: Tools~ is ignored by Unity. It links the
-    shadow-build DLLs (Tools~/ci/shadow_build.py, editor variant) so it exercises the netstandard2.1
-    assemblies the analyzers checked. The assembly name matches the InternalsVisibleTo grants in
+    shadow-build DLLs (Tools~/ci/shadow_build.py, editor-harness variant) so it exercises the netstandard2.1
+    build of the sources the analyzers checked. The assembly name matches the TURBOHTTP_DEV_HARNESS grants in
     Runtime/Core/AssemblyInfo.cs and Runtime/Transport/AssemblyInfo.cs (pool counters only).
 
     One executable, two processes: `run` (the TurboHTTP client under test) starts `serve` (Kestrel from the
@@ -22,7 +22,7 @@
     <ServerGarbageCollection>false</ServerGarbageCollection>
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
     <RepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../'))</RepoRoot>
-    <ShadowBin Condition="'$(ShadowBin)' == ''">$(RepoRoot).build/shadow/editor/bin/Debug/netstandard2.1/</ShadowBin>
+    <ShadowBin Condition="'$(ShadowBin)' == ''">$(RepoRoot).build/shadow/editor-harness/bin/Debug/netstandard2.1/</ShadowBin>
     <UnityManaged Condition="'$(UnityManaged)' == ''">$(RepoRoot).tools/unity-managed/$([System.IO.File]::ReadAllText('$(RepoRoot)Tools~/ci/unity-version').Trim())/</UnityManaged>
   </PropertyGroup>
   <ItemGroup>

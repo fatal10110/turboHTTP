@@ -177,7 +177,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.nuget/packages
-          key: nuget-unit-${{ hashFiles('Tools~/ci/Shadow.props', 'Tools~/unit-tests/TurboHTTP.UnitTests.csproj') }}
+          key: nuget-unit-${{ hashFiles('Tools~/ci/Shadow.props', 'Tools~/unit-tests/**/*.csproj') }}
 
       - name: Unity-free NUnit tests
         run: '"Tools~/unit-tests/run.sh"'

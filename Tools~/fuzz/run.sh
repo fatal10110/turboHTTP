@@ -47,8 +47,8 @@ fi
 if [ -z "${UNITY_DLLS:-}${UNITY_PATH:-}" ] && [ ! -f ".tools/unity-managed/$(cat Tools~/ci/unity-version)/UnityEngine.dll" ]; then
   "Tools~/ci/fetch-unity-dlls.sh" >/dev/null
 fi
-if [ "$shadow" = 1 ] || [ ! -f .build/shadow/editor/bin/Debug/netstandard2.1/TurboHTTP.Transport.dll ]; then
-  python3 "Tools~/ci/shadow_build.py" --variant editor --no-tests
+if [ "$shadow" = 1 ] || [ ! -f .build/shadow/editor-harness/bin/Debug/netstandard2.1/TurboHTTP.Transport.dll ]; then
+  python3 "Tools~/ci/shadow_build.py" --variant editor-harness --no-tests
 fi
 
 out=".build/fuzz"
