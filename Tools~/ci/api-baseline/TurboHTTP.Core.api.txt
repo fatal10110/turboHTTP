@@ -6,7 +6,6 @@ public sealed class TurboHTTP.Core.BufferedRequestBody : TurboHTTP.Core.UHttpReq
   public override TurboHTTP.Core.RequestBodyReplayability Replayability { get; }
   public override bool IsEmpty { get; }
   public override bool TryGetBufferedData(out System.ReadOnlyMemory<byte> data)
-  public override int GetHashCode()
 public static class TurboHTTP.Core.CleartextTrafficPolicy
   public static System.Func<string, bool> PlatformPolicy { get; set; }
   public static bool DefaultAllowCleartext { get; }
@@ -157,7 +156,6 @@ public sealed class TurboHTTP.Core.OwnedMemoryRequestBody : TurboHTTP.Core.UHttp
   public override TurboHTTP.Core.RequestBodyReplayability Replayability { get; }
   public override bool IsEmpty { get; }
   public override bool TryGetBufferedData(out System.ReadOnlyMemory<byte> data)
-  public override int GetHashCode()
 public enum TurboHTTP.Core.PluginCapabilities : int
   AllowRedispatch = 64
   Diagnostics = 32
@@ -400,7 +398,6 @@ public sealed class TurboHTTP.Core.UHttpRequest : System.IDisposable
   public override string ToString()
   public void Dispose()
 public abstract class TurboHTTP.Core.UHttpRequestBody : System.IDisposable
-  protected static int ComputeStableHash(System.ReadOnlySpan<byte> data)
   protected virtual void DisposeCore()
   protected void ThrowIfDisposed()
   public abstract System.Nullable<long> Length { get; }

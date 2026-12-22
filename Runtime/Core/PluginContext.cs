@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -12,6 +13,11 @@ namespace TurboHTTP.Core
     /// cancelled; <see cref="RegisterInterceptor(IHttpInterceptor, InterceptorPlacement)"/> then throws
     /// <see cref="InvalidOperationException"/>.
     /// </summary>
+    /// <remarks>
+    /// The capabilities are a guard against accidents, not a security boundary (see
+    /// <see cref="PluginCapabilities"/>): a plugin is trusted code in the application's process. Register only
+    /// plugins you would also trust without the guard.
+    /// </remarks>
     public sealed class PluginContext
     {
         private readonly string _pluginName;
@@ -44,6 +50,10 @@ namespace TurboHTTP.Core
         /// Mutable plugin-local snapshot captured during initialization.
         /// Mutating this instance does not affect the owning client.
         /// </summary>
+        /// <remarks>
+        /// Every plugin gets the full snapshot, whatever its <see cref="Capabilities"/>: it includes the default
+        /// headers, the proxy credentials, the transport and the interceptor instances. Do not log it.
+        /// </remarks>
         public UHttpClientOptions OptionsSnapshot => _optionsSnapshot;
 
         /// <summary>The capabilities this plugin was granted.</summary>
@@ -69,7 +79,7 @@ namespace TurboHTTP.Core
             }
         }
 
-        /// <summary>Adds an interceptor to the client pipeline at <see cref="InterceptorPlacement.Innermost"/>, inside (after) the interceptors configured in <see cref="UHttpClientOptions.Interceptors"/>. When the plugin does not hold every mutation capability the interceptor is wrapped so it cannot change what it is not allowed to change. Call during initialization only: the context is sealed once <see cref="IHttpPlugin.InitializeAsync"/> completes, fails or is cancelled.</summary>
+        /// <summary>Adds an interceptor to the client pipeline at <see cref="InterceptorPlacement.Innermost"/>, inside (after) the interceptors configured in <see cref="UHttpClientOptions.Interceptors"/>. When the plugin does not hold every mutation capability the interceptor is wrapped in a guard that reports accidental use of a missing one as a <see cref="PluginException"/>; the guard is not a security boundary (<see cref="PluginCapabilities"/>). Call during initialization only: the context is sealed once <see cref="IHttpPlugin.InitializeAsync"/> completes, fails or is cancelled.</summary>
         /// <param name="interceptor">The interceptor to add.</param>
         /// <exception cref="InvalidOperationException">The context is sealed: <see cref="IHttpPlugin.InitializeAsync"/> has already completed, failed or been cancelled. Checked first, so a late call fails this way whatever its argument.</exception>
         /// <exception cref="ArgumentNullException"><paramref name="interceptor"/> is null.</exception>
@@ -79,8 +89,9 @@ namespace TurboHTTP.Core
             RegisterInterceptor(interceptor, InterceptorPlacement.Innermost);
         }
 
-        /// <summary>Adds an interceptor to the client pipeline at the given <paramref name="placement"/> relative to the interceptors configured in <see cref="UHttpClientOptions.Interceptors"/> (#562). When the plugin does not hold every mutation capability the interceptor is wrapped so it cannot change what it is not allowed to change. Call during initialization only: the context is sealed once <see cref="IHttpPlugin.InitializeAsync"/> completes, fails or is cancelled.</summary>
-        /// <remarks>The client validates the interceptor order (<see cref="InterceptorRole"/>) of the whole chain after placement, when the plugin's initialization completes; an unsafe order fails the registration with <see cref="PluginException"/> and shuts the plugin down. The ordering among several plugins and contributions is described on <see cref="InterceptorPlacement"/>.</remarks>
+        /// <summary>Adds an interceptor to the client pipeline at the given <paramref name="placement"/> relative to the interceptors configured in <see cref="UHttpClientOptions.Interceptors"/> (#562). When the plugin does not hold every mutation capability the interceptor is wrapped in a guard that reports accidental use of a missing one as a <see cref="PluginException"/>; the guard is not a security boundary (<see cref="PluginCapabilities"/>). Call during initialization only: the context is sealed once <see cref="IHttpPlugin.InitializeAsync"/> completes, fails or is cancelled.</summary>
+        /// <remarks><para>The guard calls <see cref="IHttpInterceptor.Wrap"/> when the pipeline is built and shares the result between requests. The interceptor must therefore pass at least one of the handler, the <see cref="RequestContext"/> or the request it received on to the next dispatch, so the guard can tell which request the call belongs to; a call that replaces all three fails with <see cref="PluginException"/>. Only when dispatches of the same context or request overlap does the guard call Wrap again, for the later one.</para>
+        /// <para>The client validates the interceptor order (<see cref="InterceptorRole"/>) of the whole chain after placement, when the plugin's initialization completes; an unsafe order fails the registration with <see cref="PluginException"/> and shuts the plugin down. The ordering among several plugins and contributions is described on <see cref="InterceptorPlacement"/>.</para></remarks>
         /// <param name="interceptor">The interceptor to add.</param>
         /// <param name="placement">Where the interceptor sits: <see cref="InterceptorPlacement.Innermost"/> (what <see cref="RegisterInterceptor(IHttpInterceptor)"/> uses) or <see cref="InterceptorPlacement.Outermost"/>.</param>
         /// <exception cref="InvalidOperationException">The context is sealed: <see cref="IHttpPlugin.InitializeAsync"/> has already completed, failed or been cancelled. Checked first, so a late call fails this way whatever its arguments.</exception>
@@ -191,8 +202,7 @@ namespace TurboHTTP.Core
                 if (next == null)
                     throw new ArgumentNullException(nameof(next));
 
-                return (request, handler, context, cancellationToken) =>
-                    new InvocationGuard(this, next, request, handler, context).InvokeAsync(cancellationToken);
+                return new GuardedLink(this, next).DispatchAsync;
             }
 
             // Shared by the request and the response signature. HttpHeaders stores a null value as "".
@@ -216,12 +226,147 @@ namespace TurboHTTP.Core
                 }
             }
 
+            /// <summary>
+            /// One guarded interceptor in one built pipeline: wraps the plugin's interceptor once (#546) and routes
+            /// each call of the shared <c>next</c> to the guard of the request it belongs to.
+            /// </summary>
+            private sealed class GuardedLink
+            {
+                private readonly CapabilityEnforcedInterceptor _owner;
+                private readonly DispatchFunc _next;
+                private readonly DispatchFunc _wrapped;
+                // Guards _firstActive and the ActivePrevious/ActiveNext links of the guards in the list.
+                private readonly object _gate = new object();
+                // The running dispatches that use _wrapped. No two of them share a context or a request.
+                private InvocationGuard _firstActive;
+
+                public GuardedLink(CapabilityEnforcedInterceptor owner, DispatchFunc next)
+                {
+                    _owner = owner;
+                    _next = next;
+                    _wrapped = owner._inner.Wrap(NextAsync);
+                    if (_wrapped == null)
+                    {
+                        // The pipeline's own null check would name this wrapper, not the plugin's interceptor.
+                        throw new ArgumentException(
+                            "Interceptor '" + owner._inner.GetType().FullName + "' returned a null dispatch function from Wrap.");
+                    }
+                }
+
+                public Task DispatchAsync(
+                    UHttpRequest request,
+                    IHttpHandler handler,
+                    RequestContext context,
+                    CancellationToken cancellationToken)
+                {
+                    return new InvocationGuard(_owner, this, _next, request, handler, context)
+                        .InvokeAsync(cancellationToken);
+                }
+
+                /// <summary>
+                /// Returns the dispatch function for <paramref name="guard"/>: the shared one, or one bound to the
+                /// guard when a running dispatch has the same context or request (an outer interceptor hedges, or
+                /// redispatches from a handler callback), because <see cref="NextAsync"/> could not tell them apart.
+                /// Pair with <see cref="Leave"/>.
+                /// </summary>
+                public DispatchFunc Enter(InvocationGuard guard)
+                {
+                    lock (_gate)
+                    {
+                        if (FindByContext_NoLock(guard.Context) == null && FindByRequest_NoLock(guard.Request) == null)
+                        {
+                            guard.IsActive = true;
+                            guard.ActiveNext = _firstActive;
+                            if (_firstActive != null)
+                                _firstActive.ActivePrevious = guard;
+                            _firstActive = guard;
+                            return _wrapped;
+                        }
+                    }
+
+                    return _owner._inner.Wrap(guard.GuardedNextAsync);
+                }
+
+                public void Leave(InvocationGuard guard)
+                {
+                    lock (_gate)
+                    {
+                        if (!guard.IsActive)
+                            return;
+
+                        guard.IsActive = false;
+                        if (guard.ActivePrevious != null)
+                            guard.ActivePrevious.ActiveNext = guard.ActiveNext;
+                        else
+                            _firstActive = guard.ActiveNext;
+                        if (guard.ActiveNext != null)
+                            guard.ActiveNext.ActivePrevious = guard.ActivePrevious;
+                        guard.ActivePrevious = null;
+                        guard.ActiveNext = null;
+                    }
+                }
+
+                // The handler the plugin received is the guard itself. A plugin that wraps the handler is matched by
+                // the context, or by the request when it also replaced the context. An AsyncLocal would not do: a
+                // handler callback may run on a connection's read loop, in the execution context of another request.
+                private Task NextAsync(
+                    UHttpRequest request,
+                    IHttpHandler handler,
+                    RequestContext context,
+                    CancellationToken cancellationToken)
+                {
+                    var guard = handler as InvocationGuard;
+                    if (guard == null || !ReferenceEquals(guard.Link, this))
+                    {
+                        lock (_gate)
+                        {
+                            guard = FindByContext_NoLock(context) ?? FindByRequest_NoLock(request);
+                        }
+                    }
+
+                    if (guard == null)
+                    {
+                        return Task.FromException(new PluginException(
+                            _owner._pluginName,
+                            "interceptor.request",
+                            "Plugin interceptor called next with a handler, context and request that belong to no running " +
+                            "dispatch: pass on at least one of those it received, before its dispatch completes."));
+                    }
+
+                    return guard.GuardedNextAsync(request, handler, context, cancellationToken);
+                }
+
+                private InvocationGuard FindByContext_NoLock(RequestContext context)
+                {
+                    if (context == null)
+                        return null;
+
+                    var guard = _firstActive;
+                    while (guard != null && !ReferenceEquals(guard.Context, context))
+                        guard = guard.ActiveNext;
+                    return guard;
+                }
+
+                private InvocationGuard FindByRequest_NoLock(UHttpRequest request)
+                {
+                    if (request == null)
+                        return null;
+
+                    var guard = _firstActive;
+                    while (guard != null && !ReferenceEquals(guard.Request, request))
+                        guard = guard.ActiveNext;
+                    return guard;
+                }
+            }
+
+            // The body is compared by reference and length; its bytes are never read (#542, #546). Bytes overwritten
+            // in place are therefore not noticed, which is accepted for a guard against accidents.
             private readonly struct RequestMutationSignature
             {
                 public readonly HttpMethod Method;
                 public readonly Uri Uri;
                 public readonly UHttpRequestBody Content;
-                public readonly int ContentHash;
+                public readonly long? ContentLength;
                 public readonly TimeSpan Timeout;
                 public readonly int HeaderCount;
                 public readonly int HeaderHash;
@@ -233,7 +378,7 @@ namespace TurboHTTP.Core
                     Method = request.Method;
                     Uri = request.Uri;
                     Content = request.Content;
-                    ContentHash = request.Content?.GetHashCode() ?? 0;
+                    ContentLength = request.Content?.Length;
                     Timeout = request.Timeout;
                     HeaderCount = request.Headers?.Count ?? 0;
                     HeaderHash = ComputeHeadersHash(request.Headers);
@@ -258,7 +403,7 @@ namespace TurboHTTP.Core
                     return Method == other.Method &&
                            Equals(Uri, other.Uri) &&
                            ReferenceEquals(Content, other.Content) &&
-                           ContentHash == other.ContentHash &&
+                           ContentLength == other.ContentLength &&
                            Timeout == other.Timeout &&
                            HeaderCount == other.HeaderCount &&
                            HeaderHash == other.HeaderHash &&
@@ -273,7 +418,8 @@ namespace TurboHTTP.Core
                         var hash = 17;
                         hash = (hash * 31) ^ (int)Method;
                         hash = (hash * 31) ^ (Uri?.GetHashCode() ?? 0);
-                        hash = (hash * 31) ^ ContentHash;
+                        hash = (hash * 31) ^ (Content != null ? RuntimeHelpers.GetHashCode(Content) : 0);
+                        hash = (hash * 31) ^ ContentLength.GetHashCode();
                         hash = (hash * 31) ^ Timeout.GetHashCode();
                         hash = (hash * 31) ^ HeaderCount;
                         hash = (hash * 31) ^ HeaderHash;
@@ -305,10 +451,12 @@ namespace TurboHTTP.Core
             private sealed class InvocationGuard : IHttpHandler
             {
                 private readonly CapabilityEnforcedInterceptor _owner;
+                private readonly GuardedLink _link;
                 private readonly DispatchFunc _next;
                 private readonly UHttpRequest _request;
                 private readonly RequestContext _context;
                 private readonly IHttpHandler _innerHandler;
+                // Captured only when the request guard is active (the plugin lacks MutateRequests).
                 private RequestMutationSignature _requestMutationBaseline;
                 private readonly object _responseGate = new object();
                 private readonly object _faultGate = new object();
@@ -323,22 +471,34 @@ namespace TurboHTTP.Core
 
                 public InvocationGuard(
                     CapabilityEnforcedInterceptor owner,
+                    GuardedLink link,
                     DispatchFunc next,
                     UHttpRequest request,
                     IHttpHandler handler,
                     RequestContext context)
                 {
                     _owner = owner ?? throw new ArgumentNullException(nameof(owner));
+                    _link = link ?? throw new ArgumentNullException(nameof(link));
                     _next = next ?? throw new ArgumentNullException(nameof(next));
                     _request = request;
                     _context = context;
                     _innerHandler = handler ?? throw new ArgumentNullException(nameof(handler));
-                    _requestMutationBaseline = RequestMutationSignature.Capture(request);
+                    if (!owner._canMutateRequest)
+                        _requestMutationBaseline = RequestMutationSignature.Capture(request);
                 }
+
+                public GuardedLink Link => _link;
+                public UHttpRequest Request => _request;
+                public RequestContext Context => _context;
+
+                // List state owned by GuardedLink, under its gate.
+                public bool IsActive;
+                public InvocationGuard ActivePrevious;
+                public InvocationGuard ActiveNext;
 
                 public async Task InvokeAsync(CancellationToken cancellationToken)
                 {
-                    var wrapped = _owner._inner.Wrap(GuardedNextAsync);
+                    var wrapped = _link.Enter(this);
 
                     try
                     {
@@ -369,11 +529,12 @@ namespace TurboHTTP.Core
                     }
                     finally
                     {
+                        _link.Leave(this);
                         ReleaseObservedBuffer();
                     }
                 }
 
-                private async Task GuardedNextAsync(
+                public async Task GuardedNextAsync(
                     UHttpRequest nextRequest,
                     IHttpHandler nextHandler,
                     RequestContext nextContext,
@@ -407,11 +568,14 @@ namespace TurboHTTP.Core
                     }
                     finally
                     {
-                        lock (_responseGate)
+                        if (!_owner._canMutateRequest)
                         {
-                            // Preserve downstream mutations as the new baseline so outer read-only plugins
-                            // are not blamed for request changes performed by inner plugins.
-                            _requestMutationBaseline = RequestMutationSignature.Capture(_request);
+                            lock (_responseGate)
+                            {
+                                // Preserve downstream mutations as the new baseline so outer read-only plugins
+                                // are not blamed for request changes performed by inner plugins.
+                                _requestMutationBaseline = RequestMutationSignature.Capture(_request);
+                            }
                         }
 
                         Interlocked.Decrement(ref _activeDispatchCount);
@@ -421,7 +585,8 @@ namespace TurboHTTP.Core
                 public void OnRequestStart(UHttpRequest request, RequestContext context)
                 {
                     ThrowIfUnauthorizedResponseInjection();
-                    RecordForwarded(ResponseEventSignature.ForRequestStart(request));
+                    if (!_owner._canMutateResponse)
+                        RecordForwarded(ResponseEventSignature.ForRequestStart(request));
                     _innerHandler.OnRequestStart(request, context);
                 }
 
@@ -432,14 +597,16 @@ namespace TurboHTTP.Core
                     RequestContext context)
                 {
                     ThrowIfUnauthorizedResponseInjection();
-                    RecordForwarded(ResponseEventSignature.ForResponseStart(statusCode, headers, body));
+                    if (!_owner._canMutateResponse)
+                        RecordForwarded(ResponseEventSignature.ForResponseStart(statusCode, headers, body));
                     return _innerHandler.OnResponseStartAsync(statusCode, headers, body, context);
                 }
 
                 public void OnResponseError(UHttpException error, RequestContext context)
                 {
                     ThrowIfUnauthorizedResponseInjection();
-                    RecordForwarded(ResponseEventSignature.ForResponseError(error));
+                    if (!_owner._canMutateResponse)
+                        RecordForwarded(ResponseEventSignature.ForResponseError(error));
                     _innerHandler.OnResponseError(error, context);
                 }
 
@@ -575,11 +742,9 @@ namespace TurboHTTP.Core
                     }
                 }
 
+                // Called by ObservedHandler, which exists only while the response guard is active.
                 private void RecordObserved(ResponseEventSignature signature)
                 {
-                    if (_owner._canMutateResponse)
-                        return;
-
                     lock (_responseGate)
                     {
                         ThrowIfObservedBufferReleased_NoLock();
@@ -590,11 +755,9 @@ namespace TurboHTTP.Core
                     }
                 }
 
+                // Callers check that the response guard is active before they build the signature (#546).
                 private void RecordForwarded(ResponseEventSignature signature)
                 {
-                    if (_owner._canMutateResponse)
-                        return;
-
                     lock (_responseGate)
                     {
                         ThrowIfObservedBufferReleased_NoLock();
@@ -680,7 +843,6 @@ namespace TurboHTTP.Core
 
                 private interface IObservedBodySignature
                 {
-                    int UnderlyingBodyTypeHash { get; }
                     int ObservationStateHash { get; }
                 }
 
@@ -721,7 +883,6 @@ namespace TurboHTTP.Core
                     private sealed class ObservedBodySource : IResponseBodySource, IObservedBodySignature
                     {
                         private readonly IResponseBodySource _innerBody;
-                        private readonly int _underlyingBodyTypeHash;
                         private long _bytesRead;
                         private int _completedNaturally;
                         private int _trailersFetched;
@@ -732,12 +893,9 @@ namespace TurboHTTP.Core
                         public ObservedBodySource(IResponseBodySource innerBody)
                         {
                             _innerBody = innerBody ?? throw new ArgumentNullException(nameof(innerBody));
-                            _underlyingBodyTypeHash = innerBody.GetType().GetHashCode();
                         }
 
                         public long? Length => _innerBody.Length;
-
-                        public int UnderlyingBodyTypeHash => _underlyingBodyTypeHash;
 
                         public int ObservationStateHash
                         {
@@ -746,7 +904,6 @@ namespace TurboHTTP.Core
                                 unchecked
                                 {
                                     var hash = 17;
-                                    hash = (hash * 31) ^ _underlyingBodyTypeHash;
                                     hash = (hash * 31) ^ Interlocked.Read(ref _bytesRead).GetHashCode();
                                     hash = (hash * 31) ^ Volatile.Read(ref _completedNaturally);
                                     hash = (hash * 31) ^ Volatile.Read(ref _trailersFetched);
@@ -879,7 +1036,7 @@ namespace TurboHTTP.Core
                             statusCode,
                             headers?.Count ?? 0,
                             ComputeHeadersHash(headers),
-                            ComputeBodyTypeHash(body),
+                            ComputeBodyIdentityHash(body),
                             ComputeBodyStateHash(body));
                     }
 
@@ -908,8 +1065,8 @@ namespace TurboHTTP.Core
                     // A Core-trusted pass-through wrapper (the Observability handlers' ObservedResponseBodySource)
                     // forwards its inner body unchanged, so the forwarded body is compared by what it wraps (#1235).
                     // A replaced, read or otherwise changed inner body still differs from the recorded one. The
-                    // depth bound only guards a pathological chain; a body still wrapped past it keeps the
-                    // wrapper's type, which does not match and is rejected.
+                    // depth bound only guards a pathological chain; a body still wrapped past it is compared as
+                    // the wrapper, which is not the recorded instance and is rejected.
                     private static IResponseBodySource UnwrapPassThrough(IResponseBodySource body)
                     {
                         for (int depth = 0; depth < MaxPassThroughDepth; depth++)
@@ -923,12 +1080,11 @@ namespace TurboHTTP.Core
                         return body;
                     }
 
-                    private static int ComputeBodyTypeHash(IResponseBodySource body)
+                    // Every response gets its own ObservedBodySource, so the instance also tells apart the bodies
+                    // of two requests (#542).
+                    private static int ComputeBodyIdentityHash(IResponseBodySource body)
                     {
-                        if (body is IObservedBodySignature observedBody)
-                            return observedBody.UnderlyingBodyTypeHash;
-
-                        return body?.GetType().GetHashCode() ?? 0;
+                        return body != null ? RuntimeHelpers.GetHashCode(body) : 0;
                     }
 
                     private static int ComputeBodyStateHash(IResponseBodySource body)
