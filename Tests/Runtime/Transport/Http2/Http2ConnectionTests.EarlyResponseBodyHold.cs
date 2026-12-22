@@ -175,7 +175,7 @@ namespace TurboHTTP.Tests.Transport.Http2
 
             using var client = new UHttpClient(options);
             const string url = "https://test.example.com/upload";
-            var request = (clientCreated ? client.Post(url) : new UHttpRequest(HttpMethod.POST, new Uri(url)))
+            using var request = (clientCreated ? client.Post(url) : new UHttpRequest(HttpMethod.POST, new Uri(url)))
                 .WithLeasedBody(sentFirst);
 
             var writeHeld = clientStream.BlockWrite(heldWrite);

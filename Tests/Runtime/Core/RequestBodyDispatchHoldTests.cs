@@ -95,7 +95,7 @@ namespace TurboHTTP.Tests.Core
                 });
                 using var client = CreateClient(transport, rewritingInterceptor: false);
                 var owner = new OverwritingMemoryOwner(BodyLength, BodyByte);
-                var request = CreateRequest(client, owner, clientCreated);
+                using var request = CreateRequest(client, owner, clientCreated);
 
                 Exception thrown = null;
                 try
@@ -105,7 +105,7 @@ namespace TurboHTTP.Tests.Core
                     else
                         (await client.SendBufferedAsync(request)).Dispose();
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is UHttpException || ex is OperationCanceledException)
                 {
                     thrown = ex;
                 }

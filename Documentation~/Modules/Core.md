@@ -91,7 +91,7 @@ Connection limits apply per origin through a proxy: `ConnectionPool.MaxConnectio
 
 ### Request bodies
 
-`WithBody` takes `byte[]`, `ReadOnlyMemory<byte>` or `string` (UTF-8). `WithJsonBody` (JSON module) and `WithFileBody` (Files module) are extension methods. For large uploads, `WithStreamBody` streams from a `Stream`, and `WithLeasedBody` / `WithBodyFactory` hand the request pooled or re-creatable bodies; a body that can be re-created lets retries and redirects replay it. Dispose the request (or the body) to close the stream or release the memory owner: a request that is dropped without being sent or disposed is no longer released by a finalizer, and development builds log "`<Type>` was not disposed".
+`WithBody` takes `byte[]`, `ReadOnlyMemory<byte>` or `string` (UTF-8). `WithJsonBody` (JSON module) and `WithFileBody` (Files module) are extension methods. For large uploads, `WithStreamBody` streams from a `Stream`, and `WithLeasedBody` / `WithBodyFactory` hand the request pooled or re-creatable bodies; a body that can be re-created lets retries and redirects replay it. Dispose the request (or the body) to close the stream or release the memory owner: a request that is dropped without being sent or disposed is no longer released by a finalizer, and development builds log "`<Type>` was not disposed". After a streaming send, the release can come shortly after `Dispose`, on another thread, because the send may still be finishing internally: do not rely on the file of a stream body being closed as soon as `Dispose` returns.
 
 <!-- snippet: with UHttpClient client = null; byte[] myByteArray = new byte[0]; -->
 ```csharp
