@@ -120,7 +120,7 @@ namespace TurboHTTP.Tests.WebSocket
 
                     using var stream = new MemoryStream();
                     using var writer = new WebSocketFrameWriter(fragmentationThreshold: 16);
-                    var reader = new WebSocketFrameReader(allowedRsvMask: 0x40, rejectMaskedServerFrames: false);
+                    using var reader = new WebSocketFrameReader(allowedRsvMask: 0x40, rejectMaskedServerFrames: false);
                     var assembler = new MessageAssembler(maxMessageSize: 1024 * 1024, maxFragmentCount: 512);
 
                     await writer.WriteMessageAsync(

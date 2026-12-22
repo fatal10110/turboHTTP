@@ -130,7 +130,7 @@ namespace TurboHTTP.Tests.WebSocket
         public void Reader_ControlFrameWithRsv1_RejectedEvenWhenDeflateIsNegotiated()
         {
             using var stream = new MemoryStream(new byte[] { 0x80 | 0x40 | (byte)WebSocketOpcode.Ping, 0x00 });
-            var reader = new WebSocketFrameReader(allowedRsvMask: 0x40);
+            using var reader = new WebSocketFrameReader(allowedRsvMask: 0x40);
 
             var ex = AssertAsync.ThrowsAsync<WebSocketProtocolException>(async () =>
                 await reader.ReadAsync(stream, fragmentedMessageInProgress: false, CancellationToken.None)

@@ -265,6 +265,9 @@ namespace TurboHTTP.WebSocket
             }
             finally
             {
+                // The loop owns the reader's receive buffer and no read is in flight here (#1147). FinalizeClose
+                // must not release it: a read may still be pending on the stream it just disposed.
+                _frameReader.Dispose();
                 ReleaseResources();
             }
         }

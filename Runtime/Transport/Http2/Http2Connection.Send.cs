@@ -157,12 +157,13 @@ namespace TurboHTTP.Transport.Http2
         /// SETTINGS ACK and GOAWAY, queued (<see cref="WriteQueuedControlFramesLockedAsync"/>) or written
         /// directly (<see cref="SendControlFrameAsync"/>, <see cref="SendGoAwayAsync"/>,
         /// <see cref="StartGoAwayOnDispose"/>). The caller holds <see cref="_writeLock"/>, which owns
-        /// <see cref="_controlFramePayload"/>: the struct's payload is encoded there, so no frame rents a
-        /// buffer or allocates a closure. Failure policy: <see cref="WriteFrameLockedAsync"/> (connection
-        /// token; a failed write fails the connection). The dispose GOAWAY (<paramref name="disposing"/>)
-        /// writes with <see cref="CancellationToken.None"/>, because Dispose cancelled the connection token
-        /// first, and leaves failing the streams to Dispose, which fails them with its own cause right
-        /// after (#693); the stream close that follows bounds the write.
+        /// <see cref="_controlFramePayload"/>: the struct's payload is encoded there, and the codec writes a
+        /// frame this small from its own buffer, so no frame rents a buffer or allocates a closure. Failure
+        /// policy: <see cref="WriteFrameLockedAsync"/> (connection token; a failed write fails the connection).
+        /// The dispose GOAWAY (<paramref name="disposing"/>) writes with <see cref="CancellationToken.None"/>,
+        /// because Dispose cancelled the connection token first, and leaves failing the streams to Dispose,
+        /// which fails them with its own cause right after (#693); the stream close that follows bounds the
+        /// write.
         /// </summary>
         private Task WriteControlFrameLockedAsync(in QueuedControlFrame frame, bool flush = true, bool disposing = false)
         {
@@ -457,36 +458,44 @@ namespace TurboHTTP.Transport.Http2
 
         // ValueTask: called once per streamed body chunk and normally completes synchronously; a Task<long>
         // result would be allocated per chunk (#1263, Http2StreamedUploadAllocationTests).
+        // With writeLockHeld the caller passes on the _writeLock hold it wrote HEADERS in, so the first DATA
+        // frame follows them with no other frame in between (#720); this method releases it on every path.
+        // The body is then not empty.
         private async ValueTask<long> SendBufferedDataAsync(
             int streamId,
             ReadOnlyMemory<byte> body,
             Http2Stream stream,
             bool endStreamOnFinalFrame,
-            CancellationToken ct)
+            CancellationToken ct,
+            bool writeLockHeld = false)
         {
             int offset = 0;
             long totalBytesSent = 0;
             while (offset < body.Length)
             {
-                // Stop when the stream was reset or abandoned; a started or completed response does not
-                // stop the upload while the peer grants window (RFC 9113 Section 8.1, #710).
-                if (stream.IsRequestBodyAborted)
-                    break;
-
-                int available = Math.Min(
-                    Interlocked.CompareExchange(ref _connectionSendWindow, 0, 0),
-                    SendableStreamWindow(stream));
-                available = Math.Min(available, Volatile.Read(ref _sendMaxFrameSize));
-                available = Math.Min(available, body.Length - offset);
-
-                if (available <= 0)
+                if (!writeLockHeld)
                 {
-                    await WaitForSendWindowAsync(streamId, stream, ct).ConfigureAwait(false);
-                    continue;
+                    // Stop when the stream was reset or abandoned; a started or completed response does not
+                    // stop the upload while the peer grants window (RFC 9113 Section 8.1, #710).
+                    if (stream.IsRequestBodyAborted)
+                        break;
+
+                    int available = Math.Min(
+                        Interlocked.CompareExchange(ref _connectionSendWindow, 0, 0),
+                        SendableStreamWindow(stream));
+                    available = Math.Min(available, Volatile.Read(ref _sendMaxFrameSize));
+                    available = Math.Min(available, body.Length - offset);
+
+                    if (available <= 0)
+                    {
+                        await WaitForSendWindowAsync(streamId, stream, ct).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+                    writeLockHeld = true;
                 }
 
-                await _writeLock.WaitAsync(ct).ConfigureAwait(false);
-                bool lockHeld = true;
                 int bytesSent = 0;
                 try
                 {
@@ -504,7 +513,7 @@ namespace TurboHTTP.Transport.Http2
 
                     if (actualAvailable <= 0)
                     {
-                        lockHeld = false;
+                        writeLockHeld = false;
                         await ReleaseWriteLockAsync().ConfigureAwait(false);
                         await WaitForSendWindowAsync(streamId, stream, ct).ConfigureAwait(false);
                         continue;
@@ -512,10 +521,9 @@ namespace TurboHTTP.Transport.Http2
 
                     bool isLast = endStreamOnFinalFrame && (offset + actualAvailable) >= body.Length;
 
-                    // Zero-copy: pass the body slice directly — no intermediate ArrayPool copy.
-                    // Http2FrameCodec.WriteFrameAsync accepts ReadOnlyMemory<byte> and writes
-                    // it straight to the network stream. The dispatch hold on the body keeps this
-                    // memory out of its pool, even when the request is disposed meanwhile (#1686).
+                    // The body slice goes to Http2FrameCodec.WriteFrameAsync as it is; the codec reads it
+                    // until the write ends. The dispatch hold on the body keeps this memory out of its
+                    // pool, even when the request is disposed meanwhile (#1686).
                     // Debit BEFORE the write, still under _writeLock (RFC 9113 Section 6.9.1). Once
                     // the frame is on the wire the peer may legally answer with a WINDOW_UPDATE for it;
                     // the read loop must see the debited window or a window already at 2^31-1 would
@@ -538,8 +546,11 @@ namespace TurboHTTP.Transport.Http2
                 }
                 finally
                 {
-                    if (lockHeld)
+                    if (writeLockHeld)
+                    {
+                        writeLockHeld = false;
                         await ReleaseWriteLockAsync().ConfigureAwait(false);
+                    }
                 }
 
                 offset += bytesSent;

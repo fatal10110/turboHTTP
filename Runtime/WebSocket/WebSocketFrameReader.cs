@@ -11,9 +11,16 @@ namespace TurboHTTP.WebSocket
     /// <summary>
     /// Reads individual WebSocket frames from a stream.
     /// This reader is protocol-stateless; callers provide current fragmentation state.
+    /// It reads ahead into a pooled receive buffer (#1147), so it is bound to one stream and owned by the single
+    /// loop that calls <see cref="ReadAsync"/>: that loop disposes it once no read is in flight.
     /// </summary>
-    internal sealed class WebSocketFrameReader
+    internal sealed class WebSocketFrameReader : IDisposable
     {
+        // One TLS record of plaintext (RFC 8446 section 5.1).
+        internal const int ReceiveBufferSize = 16 * 1024;
+
+        private const string PartialFrameEofMessage = "Unexpected end of stream while reading WebSocket frame.";
+
         private readonly int _maxFrameSize;
         private readonly int _maxMessageSize;
         private readonly byte _allowedRsvMask;
@@ -22,6 +29,13 @@ namespace TurboHTTP.WebSocket
         // Stopwatch timestamp of the last socket read that returned bytes (#1131): keep-alive liveness.
         // Written by the single reading loop with Interlocked, read by the keep-alive loop with Volatile.
         private long _lastBytesReceivedTimestamp;
+
+        // Bytes [_bufferStart, _bufferEnd) were read from the stream and not parsed yet. Rented by the first
+        // read, returned by Dispose; used by the reading loop only.
+        private byte[] _receiveBuffer;
+        private int _bufferStart;
+        private int _bufferEnd;
+        private bool _disposed;
 
         /// <summary>
         /// Creates a frame reader.
@@ -84,17 +98,25 @@ namespace TurboHTTP.WebSocket
             if (stream == null)
                 throw new ArgumentNullException(nameof(stream));
 
-            byte[] headerBuffer = ByteArrayPool.Rent(14);
+            if (_disposed)
+                throw new ObjectDisposedException(nameof(WebSocketFrameReader));
+
+            _receiveBuffer ??= ByteArrayPool.Rent(ReceiveBufferSize);
             byte[] payloadBuffer = null;
+
+            // A frame taken from the buffer counts as received now, as when each frame had its own reads: a
+            // slow consumer draining buffered frames does not make the peer look silent (#1131).
+            if (_bufferEnd - _bufferStart >= 2)
+                MarkBytesReceived();
 
             try
             {
-                bool hasHeader = await ReadExactAsync(stream, headerBuffer, 0, 2, ct).ConfigureAwait(false);
-                if (!hasHeader)
+                if (!await EnsureBufferedAsync(stream, 2, ct).ConfigureAwait(false))
                     return null;
 
-                byte first = headerBuffer[0];
-                byte second = headerBuffer[1];
+                byte first = _receiveBuffer[_bufferStart];
+                byte second = _receiveBuffer[_bufferStart + 1];
+                _bufferStart += 2;
                 int headerByteCount = 2;
 
                 bool isFinal = (first & 0x80) != 0;
@@ -135,11 +157,12 @@ namespace TurboHTTP.WebSocket
 
                 if (payloadLength == 126)
                 {
-                    if (!await ReadExactAsync(stream, headerBuffer, 0, 2, ct).ConfigureAwait(false))
+                    if (!await EnsureBufferedAsync(stream, 2, ct).ConfigureAwait(false))
                         throw new IOException("Unexpected end of stream while reading extended payload length.");
 
                     payloadLength = BinaryPrimitives.ReadUInt16BigEndian(
-                        new ReadOnlySpan<byte>(headerBuffer, 0, 2));
+                        new ReadOnlySpan<byte>(_receiveBuffer, _bufferStart, 2));
+                    _bufferStart += 2;
 
                     // The minimal number of bytes must encode the length (RFC 6455 section 5.2, #1148).
                     if (payloadLength < 126)
@@ -153,11 +176,12 @@ namespace TurboHTTP.WebSocket
                 }
                 else if (payloadLength == 127)
                 {
-                    if (!await ReadExactAsync(stream, headerBuffer, 0, 8, ct).ConfigureAwait(false))
+                    if (!await EnsureBufferedAsync(stream, 8, ct).ConfigureAwait(false))
                         throw new IOException("Unexpected end of stream while reading extended payload length.");
 
                     payloadLength = BinaryPrimitives.ReadUInt64BigEndian(
-                        new ReadOnlySpan<byte>(headerBuffer, 0, 8));
+                        new ReadOnlySpan<byte>(_receiveBuffer, _bufferStart, 8));
+                    _bufferStart += 8;
 
                     if ((payloadLength & 0x8000000000000000UL) != 0)
                     {
@@ -243,11 +267,12 @@ namespace TurboHTTP.WebSocket
                             "Server-to-client frame is masked, which violates RFC 6455.");
                     }
 
-                    if (!await ReadExactAsync(stream, headerBuffer, 0, 4, ct).ConfigureAwait(false))
+                    if (!await EnsureBufferedAsync(stream, 4, ct).ConfigureAwait(false))
                         throw new IOException("Unexpected end of stream while reading mask key.");
 
                     maskKey = BinaryPrimitives.ReadUInt32BigEndian(
-                        new ReadOnlySpan<byte>(headerBuffer, 0, 4));
+                        new ReadOnlySpan<byte>(_receiveBuffer, _bufferStart, 4));
+                    _bufferStart += 4;
                     headerByteCount += 4;
                 }
 
@@ -256,7 +281,7 @@ namespace TurboHTTP.WebSocket
                 if (payloadLengthInt > 0)
                 {
                     payloadBuffer = ByteArrayPool.Rent(payloadLengthInt);
-                    if (!await ReadExactAsync(stream, payloadBuffer, 0, payloadLengthInt, ct).ConfigureAwait(false))
+                    if (!await ReadPayloadAsync(stream, payloadBuffer, payloadLengthInt, ct).ConfigureAwait(false))
                         throw new IOException("Unexpected end of stream while reading frame payload.");
 
                     if (isMasked)
@@ -300,47 +325,124 @@ namespace TurboHTTP.WebSocket
 
                 throw;
             }
-            finally
-            {
-                ByteArrayPool.Return(headerBuffer);
-            }
+        }
+
+        /// <summary>Returns the receive buffer. Called by the reading loop, never while a read is in flight.</summary>
+        public void Dispose()
+        {
+            _disposed = true;
+            byte[] buffer = _receiveBuffer;
+            _receiveBuffer = null;
+            _bufferStart = 0;
+            _bufferEnd = 0;
+            ByteArrayPool.Return(buffer);
         }
 
         /// <summary>
-        /// Stopwatch timestamp of the last read that returned bytes, partial frames included (#1131); zero
-        /// before the first read.
+        /// Stopwatch timestamp of the last stream read that returned bytes, partial frames included, or of the
+        /// last frame taken from the receive buffer (#1131); zero before the first read.
         /// </summary>
         internal long LastBytesReceivedTimestamp => Interlocked.Read(ref _lastBytesReceivedTimestamp);
 
-        private async Task<bool> ReadExactAsync(
-            Stream stream,
-            byte[] buffer,
-            int offset,
-            int count,
-            CancellationToken ct)
+        private void MarkBytesReceived()
         {
-            int totalRead = 0;
-            while (totalRead < count)
+            Interlocked.Exchange(ref _lastBytesReceivedTimestamp, System.Diagnostics.Stopwatch.GetTimestamp());
+        }
+
+        /// <summary>
+        /// Makes at least <paramref name="count"/> unparsed bytes available in the receive buffer. False when the
+        /// stream ended before any of them.
+        /// </summary>
+        private ValueTask<bool> EnsureBufferedAsync(Stream stream, int count, CancellationToken ct)
+        {
+            return _bufferEnd - _bufferStart >= count
+                ? new ValueTask<bool>(true)
+                : FillAsync(stream, count, ct);
+        }
+
+        private async ValueTask<bool> FillAsync(Stream stream, int count, CancellationToken ct)
+        {
+            // At most a partial header field (7 bytes) moves to the front, so each read gets the whole buffer.
+            if (_bufferStart > 0)
+            {
+                int unparsed = _bufferEnd - _bufferStart;
+                Buffer.BlockCopy(_receiveBuffer, _bufferStart, _receiveBuffer, 0, unparsed);
+                _bufferStart = 0;
+                _bufferEnd = unparsed;
+            }
+
+            while (_bufferEnd < count)
             {
                 int read = await stream.ReadAsync(
-                    buffer,
-                    offset + totalRead,
-                    count - totalRead,
+                    _receiveBuffer,
+                    _bufferEnd,
+                    _receiveBuffer.Length - _bufferEnd,
                     ct).ConfigureAwait(false);
 
                 if (read == 0)
                 {
-                    if (totalRead == 0)
+                    if (_bufferEnd == 0)
                         return false;
 
-                    throw new IOException("Unexpected end of stream while reading WebSocket frame.");
+                    throw new IOException(PartialFrameEofMessage);
                 }
 
-                Interlocked.Exchange(ref _lastBytesReceivedTimestamp, System.Diagnostics.Stopwatch.GetTimestamp());
-                totalRead += read;
+                MarkBytesReceived();
+                _bufferEnd += read;
             }
 
             return true;
+        }
+
+        /// <summary>
+        /// Fills the payload buffer: buffered bytes first, then straight from the stream while a receive buffer
+        /// or more is missing; a shorter tail comes through the receive buffer together with the frames behind it.
+        /// False when the stream ended before any payload byte.
+        /// </summary>
+        private async ValueTask<bool> ReadPayloadAsync(
+            Stream stream,
+            byte[] payload,
+            int count,
+            CancellationToken ct)
+        {
+            int received = TakeBuffered(payload, 0, count);
+            while (received < count)
+            {
+                int missing = count - received;
+                int read;
+                if (missing >= _receiveBuffer.Length)
+                {
+                    read = await stream.ReadAsync(payload, received, missing, ct).ConfigureAwait(false);
+                    if (read > 0)
+                        MarkBytesReceived();
+                }
+                else
+                {
+                    read = await FillAsync(stream, 1, ct).ConfigureAwait(false)
+                        ? TakeBuffered(payload, received, missing)
+                        : 0;
+                }
+
+                if (read == 0)
+                {
+                    if (received == 0)
+                        return false;
+
+                    throw new IOException(PartialFrameEofMessage);
+                }
+
+                received += read;
+            }
+
+            return true;
+        }
+
+        private int TakeBuffered(byte[] destination, int offset, int count)
+        {
+            int taken = Math.Min(count, _bufferEnd - _bufferStart);
+            Buffer.BlockCopy(_receiveBuffer, _bufferStart, destination, offset, taken);
+            _bufferStart += taken;
+            return taken;
         }
 
         private static void ApplyMask(byte[] payload, int payloadLength, uint maskKey)

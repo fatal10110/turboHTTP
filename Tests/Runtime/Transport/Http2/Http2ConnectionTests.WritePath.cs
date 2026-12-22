@@ -227,9 +227,9 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var serverCodec = new Http2FrameCodec(serverStream);
                 var decoder = new HpackDecoder();
 
-                // Request X holds the write lock: its DATA payload write is held mid-frame.
+                // Request X holds the write lock: its DATA frame write is held.
                 var body = Enumerable.Repeat((byte)'x', 777).ToArray();
-                var payloadHeld = gate.BlockWrite(count => count == body.Length);
+                var payloadHeld = gate.BlockWrite(count => count == FrameHeaderBytes + body.Length);
                 var requestX = new UHttpRequest(HttpMethod.POST, new Uri("https://test.example.com/x"))
                     .WithBody(body);
                 var taskX = conn.SendRequestAsync(requestX, new RequestContext(requestX), cts.Token).AsTask();
@@ -281,7 +281,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 int initialConnectionWindow = ReadConnectionSendWindow(conn);
 
                 var body = Enumerable.Repeat((byte)'a', 777).ToArray();
-                var payloadHeld = gate.BlockWrite(count => count == body.Length);
+                var payloadHeld = gate.BlockWrite(count => count == FrameHeaderBytes + body.Length);
                 var requestA = new UHttpRequest(HttpMethod.POST, new Uri("https://test.example.com/upload"))
                     .WithBody(body);
                 var taskA = conn.SendRequestAsync(requestA, new RequestContext(requestA), requestCts.Token).AsTask();
@@ -289,7 +289,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var headersA = await ReadHeaderBlockAsync(serverCodec, cts.Token);
                 decoder.Decode(headersA.Block, 0, headersA.Block.Length);
 
-                // The DATA frame header is on the wire and its payload write is held: cancel now.
+                // The DATA frame write has started and is held: cancel now.
                 await WithWatchdog(payloadHeld, cts.Token);
                 requestCts.Cancel();
                 gate.Release();
@@ -335,7 +335,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.AreEqual(int.MaxValue, ReadConnectionSendWindow(conn));
 
                 var body = Enumerable.Repeat((byte)'b', 100).ToArray();
-                var payloadHeld = gate.BlockWrite(count => count == body.Length);
+                var payloadHeld = gate.BlockWrite(count => count == FrameHeaderBytes + body.Length);
                 var request = new UHttpRequest(HttpMethod.POST, new Uri("https://test.example.com/upload"))
                     .WithBody(body);
                 var task = conn.SendRequestAsync(request, new RequestContext(request), cts.Token).AsTask();
@@ -388,13 +388,13 @@ namespace TurboHTTP.Tests.Transport.Http2
                 bool sawFullFrame = false;
                 var continuationHeld = gate.BlockWrite(count =>
                 {
-                    if (count == 16384)
+                    if (count == FrameHeaderBytes + 16384)
                     {
                         sawFullFrame = true;
                         return false;
                     }
 
-                    return sawFullFrame && count > 9;
+                    return sawFullFrame;
                 });
 
                 var requestA = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/big"));
@@ -405,7 +405,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.AreEqual(Http2FrameType.Headers, first.Type);
                 Assert.IsFalse(first.HasFlag(Http2FrameFlags.EndHeaders));
 
-                // The CONTINUATION frame header is on the wire and its payload write is held.
+                // The CONTINUATION frame write has started and is held.
                 await WithWatchdog(continuationHeld, cts.Token);
                 requestCts.Cancel();
                 gate.Release();

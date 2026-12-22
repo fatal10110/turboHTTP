@@ -22,7 +22,7 @@ namespace TurboHTTP.Tests.WebSocket
         {
             // Header only: a reader that tried to buffer the payload would fail with an IOException (EOF).
             using var stream = new MemoryStream(BuildBinaryHeader(payloadLength: 2000, fin: true));
-            var reader = new WebSocketFrameReader(maxFrameSize: 1 << 20, maxMessageSize: 1024);
+            using var reader = new WebSocketFrameReader(maxFrameSize: 1 << 20, maxMessageSize: 1024);
 
             var ex = AssertAsync.ThrowsAsync<WebSocketProtocolException>(async () =>
                 await reader.ReadAsync(stream, fragmentedMessageInProgress: false, CancellationToken.None)
@@ -36,7 +36,7 @@ namespace TurboHTTP.Tests.WebSocket
         public void Reader_FirstFragmentOverMaxMessageSize_Rejected()
         {
             using var stream = new MemoryStream(BuildBinaryHeader(payloadLength: 2000, fin: false));
-            var reader = new WebSocketFrameReader(maxFrameSize: 1 << 20, maxMessageSize: 1024);
+            using var reader = new WebSocketFrameReader(maxFrameSize: 1 << 20, maxMessageSize: 1024);
 
             var ex = AssertAsync.ThrowsAsync<WebSocketProtocolException>(async () =>
                 await reader.ReadAsync(stream, fragmentedMessageInProgress: false, CancellationToken.None)
@@ -53,7 +53,7 @@ namespace TurboHTTP.Tests.WebSocket
                 var frame = new byte[4 + 2000];
                 Array.Copy(BuildBinaryHeader(2000, fin: true), frame, 4);
                 using var stream = new MemoryStream(frame);
-                var reader = new WebSocketFrameReader(maxFrameSize: 1 << 20, maxMessageSize: 1 << 20);
+                using var reader = new WebSocketFrameReader(maxFrameSize: 1 << 20, maxMessageSize: 1 << 20);
                 var assembler = new MessageAssembler(maxMessageSize: 1024, maxFragmentCount: 4);
 
                 var lease = await reader.ReadAsync(stream, fragmentedMessageInProgress: false, CancellationToken.None)

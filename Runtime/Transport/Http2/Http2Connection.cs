@@ -463,6 +463,16 @@ namespace TurboHTTP.Transport.Http2
                 await AcquireStreamSlotAsync(ct).ConfigureAwait(false);
                 slotReserved = true;
 
+                // A buffered body's first DATA frame goes out in the _writeLock hold of HEADERS (#720). Not with
+                // Expect: 100-continue (the body waits for the response), nor where caller code runs before the
+                // frame is known, which it never does under the lock: a streamed body (its source is read first)
+                // and trailers (their provider decides whether the last DATA frame carries END_STREAM).
+                ReadOnlyMemory<byte> bufferedBody = default;
+                bool sendFirstDataWithHeaders = hasBody && !shouldWaitForExpectContinue && !hasRequestTrailers &&
+                    content.TryGetBufferedData(out bufferedBody) && !bufferedBody.IsEmpty;
+                // True once SendBufferedDataAsync below owns the hold and its release.
+                bool writeLockPassedOn = false;
+
                 await _writeLock.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
@@ -559,20 +569,24 @@ namespace TurboHTTP.Transport.Http2
                     requestEndStreamSent = !hasBody;
                     if (!hasBody)
                         OnRequestEndStreamSent(stream);
+
+                    if (sendFirstDataWithHeaders)
+                    {
+                        // Before the DATA write, which a peer that stops reading can hold: a cancellation
+                        // must reach the stream meanwhile. Its RST_STREAM waits for this lock hold to end.
+                        RegisterRequestCancellation(stream, ct, callerToken, lifetimeToken);
+                        writeLockPassedOn = true;
+                    }
                 }
                 finally
                 {
-                    await ReleaseWriteLockAsync().ConfigureAwait(false);
+                    if (!writeLockPassedOn)
+                        await ReleaseWriteLockAsync().ConfigureAwait(false);
                 }
 
-                // Registered only once HEADERS are on the wire, so the cancellation RST_STREAM can
-                // never precede them (an RST_STREAM on an idle stream is a connection error,
-                // RFC 9113 Section 6.4). An already-cancelled token runs the callback here.
-                stream.SetRequestCancellationToken(ct, callerToken, lifetimeToken);
-                stream.SetCancellationRegistration(ct.Register(
-                    s_requestCancellationCallback,
-                    stream,
-                    useSynchronizationContext: false));
+                // Nothing may throw between here and SendBufferedDataAsync while the hold is passed on.
+                if (!writeLockPassedOn)
+                    RegisterRequestCancellation(stream, ct, callerToken, lifetimeToken);
 
                 if (hasBody)
                 {
@@ -590,8 +604,16 @@ namespace TurboHTTP.Transport.Http2
                         long requestBodyBytesSent = 0;
                         try
                         {
-                            requestBodyBytesSent = await SendDataAsync(streamId, content, stream, ct)
-                                .ConfigureAwait(false);
+                            requestBodyBytesSent = writeLockPassedOn
+                                ? await SendBufferedDataAsync(
+                                        streamId,
+                                        bufferedBody,
+                                        stream,
+                                        endStreamOnFinalFrame: true,
+                                        ct,
+                                        writeLockHeld: true)
+                                    .ConfigureAwait(false)
+                                : await SendDataAsync(streamId, content, stream, ct).ConfigureAwait(false);
                         }
                         catch (OperationCanceledException) when (
                             ct.IsCancellationRequested &&
@@ -734,6 +756,25 @@ namespace TurboHTTP.Transport.Http2
 
                 heldContent?.ReleaseDispatchHold();
             }
+        }
+
+        /// <summary>
+        /// Links the request token to <paramref name="stream"/>. Called only once HEADERS are on the wire, so
+        /// the cancellation RST_STREAM can never precede them (an RST_STREAM on an idle stream is a connection
+        /// error, RFC 9113 Section 6.4). An already-cancelled token runs the callback here. The callback never
+        /// blocks on <see cref="_writeLock"/>, so the caller may hold it.
+        /// </summary>
+        private static void RegisterRequestCancellation(
+            Http2Stream stream,
+            CancellationToken ct,
+            CancellationToken callerToken,
+            CancellationToken lifetimeToken)
+        {
+            stream.SetRequestCancellationToken(ct, callerToken, lifetimeToken);
+            stream.SetCancellationRegistration(ct.Register(
+                s_requestCancellationCallback,
+                stream,
+                useSynchronizationContext: false));
         }
 
         /// <summary>

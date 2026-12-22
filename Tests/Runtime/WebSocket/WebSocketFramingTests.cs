@@ -19,7 +19,7 @@ namespace TurboHTTP.Tests.WebSocket
             {
                 using var stream = new MemoryStream();
                 using var writer = new WebSocketFrameWriter(fragmentationThreshold: 1024);
-                var reader = new WebSocketFrameReader(rejectMaskedServerFrames: false);
+                using var reader = new WebSocketFrameReader(rejectMaskedServerFrames: false);
 
                 await writer.WriteTextAsync(stream, "hello", CancellationToken.None).ConfigureAwait(false);
                 stream.Position = 0;
@@ -41,7 +41,7 @@ namespace TurboHTTP.Tests.WebSocket
             {
                 using var stream = new MemoryStream();
                 using var writer = new WebSocketFrameWriter(fragmentationThreshold: int.MaxValue);
-                var reader = new WebSocketFrameReader(rejectMaskedServerFrames: false);
+                using var reader = new WebSocketFrameReader(rejectMaskedServerFrames: false);
 
                 var payload = new byte[70_000];
                 for (int i = 0; i < payload.Length; i++)
@@ -67,7 +67,7 @@ namespace TurboHTTP.Tests.WebSocket
             {
                 using var stream = new MemoryStream();
                 using var writer = new WebSocketFrameWriter(fragmentationThreshold: 4);
-                var reader = new WebSocketFrameReader(rejectMaskedServerFrames: false);
+                using var reader = new WebSocketFrameReader(rejectMaskedServerFrames: false);
 
                 byte[] payload = Encoding.UTF8.GetBytes("fragment-me");
                 await writer.WriteBinaryAsync(stream, payload, CancellationToken.None).ConfigureAwait(false);
@@ -96,7 +96,7 @@ namespace TurboHTTP.Tests.WebSocket
             {
                 using var stream = new MemoryStream();
                 using var writer = new WebSocketFrameWriter(fragmentationThreshold: 4);
-                var reader = new WebSocketFrameReader(allowedRsvMask: 0x40, rejectMaskedServerFrames: false);
+                using var reader = new WebSocketFrameReader(allowedRsvMask: 0x40, rejectMaskedServerFrames: false);
 
                 byte[] payload = Encoding.UTF8.GetBytes("fragment-me");
                 await writer.WriteMessageAsync(
@@ -132,7 +132,7 @@ namespace TurboHTTP.Tests.WebSocket
                     maskKey: 0,
                     rsvBits: 0x40));
 
-                var reader = new WebSocketFrameReader(allowedRsvMask: 0x40, rejectMaskedServerFrames: false);
+                using var reader = new WebSocketFrameReader(allowedRsvMask: 0x40, rejectMaskedServerFrames: false);
                 using var lease = await reader.ReadAsync(stream, false, CancellationToken.None).ConfigureAwait(false);
 
                 Assert.AreEqual(0x40, lease.Frame.RsvBits);
@@ -165,7 +165,7 @@ namespace TurboHTTP.Tests.WebSocket
                 await stream.WriteAsync(secondFrame, 0, secondFrame.Length).ConfigureAwait(false);
                 stream.Position = 0;
 
-                var reader = new WebSocketFrameReader(allowedRsvMask: 0x40, rejectMaskedServerFrames: false);
+                using var reader = new WebSocketFrameReader(allowedRsvMask: 0x40, rejectMaskedServerFrames: false);
                 var assembler = new MessageAssembler();
 
                 using var firstLease = await reader.ReadAsync(stream, fragmentedMessageInProgress: false, CancellationToken.None)
@@ -194,7 +194,7 @@ namespace TurboHTTP.Tests.WebSocket
                 masked: true,
                 maskKey: 0x01020304u));
 
-            var reader = new WebSocketFrameReader();
+            using var reader = new WebSocketFrameReader();
 
             var ex = AssertAsync.ThrowsAsync<WebSocketProtocolException>(async () =>
             {
@@ -210,7 +210,7 @@ namespace TurboHTTP.Tests.WebSocket
             var bytes = new byte[] { 0x83, 0x00 }; // FIN=1, opcode=0x3 reserved, len=0
             using var stream = new MemoryStream(bytes);
 
-            var reader = new WebSocketFrameReader();
+            using var reader = new WebSocketFrameReader();
 
             var ex = AssertAsync.ThrowsAsync<WebSocketProtocolException>(async () =>
             {
