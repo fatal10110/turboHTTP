@@ -160,6 +160,10 @@ namespace TurboHTTP.Core
         /// body of its own; one that only shares the body of <paramref name="request"/> needs no disposal. Dispose
         /// it only after the returned task has completed, never from a handler callback: the upload can still be
         /// running when the response starts. The body of <paramref name="request"/> is never released here.</para>
+        /// <para>Always await the returned task before the interceptor's own task ends, also when the interceptor
+        /// fails. The body is only sure to stay readable until the interceptor's own task ends; an upload that is
+        /// still running then can send memory that already belongs to another request. To give up on an attempt,
+        /// cancel <paramref name="cancellationToken"/> and then await the task; do not just stop waiting for it.</para>
         /// <para>Attempts: call this once per attempt, with a new <see cref="UHttpRequest.CreateDerived()"/> each
         /// time, and await one attempt before the next. Parallel attempts on one context are not supported:
         /// <see cref="Request"/> holds one request, and a body allows one read at a time.</para>
@@ -167,8 +171,7 @@ namespace TurboHTTP.Core
         /// <see cref="IHttpHandler.OnRequestStart"/>. The response keeps the body of a client-created request until
         /// it is disposed only when that is the client-created request itself; the body behind a derived one may
         /// already be released. An interceptor that derives only to change the timeout should therefore forward
-        /// <paramref name="request"/>, not the derived request, to <see cref="IHttpHandler.OnRequestStart"/>. The
-        /// body stays readable for the dispatch itself either way.</para>
+        /// <paramref name="request"/>, not the derived request, to <see cref="IHttpHandler.OnRequestStart"/>.</para>
         /// <para>Threads: handler callbacks and the continuation of the returned task may run on any thread; nothing
         /// here switches to Unity's main thread. <see cref="IHttpInterceptor.Wrap"/> can be called more than once,
         /// so keep per-send state in the dispatch function or the handler, not in the interceptor.</para>

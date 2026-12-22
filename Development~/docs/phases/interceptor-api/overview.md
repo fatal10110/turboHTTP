@@ -196,15 +196,17 @@ These go into the XML docs and the user guide.
    - **Buffered send:** the shared body may already be disposed when the caller reads `response.Request.Content`.
    - **Streaming send:** the caller's request is disposed as soon as the response starts, and a pooled body
      (`WithJsonBody`, `WithLeasedBody`) goes back to the pool. Over HTTP/2 the server may answer before the upload ends
-     (RFC 9113 section 8.1), and the upload then sends whatever the next renter wrote into that buffer. This is an
-     existing bug, #1686.
+     (RFC 9113 section 8.1), and the upload then sends whatever the next renter wrote into that buffer. This was an
+     existing bug, #1686, fixed by #1692.
 
    Forwarding the caller's request does not fully avoid this. An outer interceptor may already have derived it, a
    standalone request has no lease, and the hold ends with the response: when the server completes the response early
    and the caller disposes it, the upload goes on (`Http2Stream.cs:101-107`) from a released buffer, with no interceptor
    involved. So passing the hold on from the derived request to the body's owner is not enough. The body must be held
-   from before the dispatch starts until its task has ended, for every send. #1686 has to deliver that before lane 1;
-   third-party interceptors then need no rule for it.
+   from before the dispatch starts until its task has ended, for every send. #1692 delivered that. One rule is left for
+   interceptors: that task is the outermost interceptor's, so always await the task of `DispatchDerivedAsync` before the
+   interceptor's own task ends. To give up on an attempt, cancel its token and then await it. An interceptor that
+   returns early (`Task.WhenAny` with a timer) ends the hold while the upload may still be running.
 
 **Discarding**
 
