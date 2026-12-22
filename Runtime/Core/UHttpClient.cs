@@ -721,24 +721,7 @@ namespace TurboHTTP.Core
             UHttpRequest request,
             CancellationToken cancellationToken = default)
         {
-            if (request == null)
-                throw new ArgumentNullException(nameof(request));
-
-            ThrowIfDisposed();
-            var pipeline = AcquirePipelineOrThrow();
-
-            if (request.IsClientOwned && !request.IsOwnedBy(this))
-            {
-                throw new InvalidOperationException(
-                    "Cannot send a client-created request through a different client than the one that created it. " +
-                    "Use the client that created this request, or create a new request from this client.");
-            }
-
-            var sendRequest = PrepareForSend(request);
-            request.BeginSend();
-
-            var context = new RequestContext(sendRequest);
-            context.RecordEvent("RequestStart");
+            var pipeline = StartSend(request, out var sendRequest, out var context);
             UHttpResponse response = null;
 
             try
@@ -756,31 +739,17 @@ namespace TurboHTTP.Core
                 context.Stop();
                 return response;
             }
-            catch (UHttpException)
-            {
-                response?.Dispose();
-                context.RecordEvent("RequestFailed");
-                context.Stop();
-                throw;
-            }
-            catch (OperationCanceledException)
-            {
-                response?.Dispose();
-                context.RecordEvent("RequestCancelled");
-                context.Stop();
-                throw;
-            }
             catch (Exception ex)
             {
-                response?.Dispose();
-                context.RecordEvent("RequestFailed");
-                context.Stop();
-                throw new UHttpException(new UHttpError(UHttpErrorType.Unknown, ex.Message, ex));
+                var mapped = FailSend(ex, response, context);
+                if (mapped == null)
+                    throw;
+
+                throw mapped;
             }
             finally
             {
-                request.EndSend();
-                context.Clear();
+                EndSend(request, context, contextHandedToResponse: false);
             }
         }
 
@@ -793,24 +762,7 @@ namespace TurboHTTP.Core
             UHttpRequest request,
             CancellationToken cancellationToken = default)
         {
-            if (request == null)
-                throw new ArgumentNullException(nameof(request));
-
-            ThrowIfDisposed();
-            var pipeline = AcquirePipelineOrThrow();
-
-            if (request.IsClientOwned && !request.IsOwnedBy(this))
-            {
-                throw new InvalidOperationException(
-                    "Cannot send a client-created request through a different client than the one that created it. " +
-                    "Use the client that created this request, or create a new request from this client.");
-            }
-
-            var sendRequest = PrepareForSend(request);
-            request.BeginSend();
-
-            var context = new RequestContext(sendRequest);
-            context.RecordEvent("RequestStart");
+            var pipeline = StartSend(request, out var sendRequest, out var context);
             UHttpStreamingResponse response = null;
             var contextHandedToResponse = false;
 
@@ -829,33 +781,74 @@ namespace TurboHTTP.Core
                 contextHandedToResponse = true;
                 return response;
             }
-            catch (UHttpException)
-            {
-                response?.Dispose();
-                context.RecordEvent("RequestFailed");
-                context.Stop();
-                throw;
-            }
-            catch (OperationCanceledException)
-            {
-                response?.Dispose();
-                context.RecordEvent("RequestCancelled");
-                context.Stop();
-                throw;
-            }
             catch (Exception ex)
             {
-                response?.Dispose();
-                context.RecordEvent("RequestFailed");
-                context.Stop();
-                throw new UHttpException(new UHttpError(UHttpErrorType.Unknown, ex.Message, ex));
+                var mapped = FailSend(ex, response, context);
+                if (mapped == null)
+                    throw;
+
+                throw mapped;
             }
             finally
             {
-                request.EndSend();
-                if (!contextHandedToResponse)
-                    context.Clear();
+                EndSend(request, context, contextHandedToResponse);
             }
+        }
+
+        /// <summary>
+        /// The prologue of every send: checks the client and the request, takes the request's send lease and
+        /// starts the context. Returns the pipeline to dispatch to; once it has returned, the caller must end
+        /// the send with <see cref="EndSend"/>.
+        /// </summary>
+        private DispatchFunc StartSend(UHttpRequest request, out UHttpRequest sendRequest, out RequestContext context)
+        {
+            if (request == null)
+                throw new ArgumentNullException(nameof(request));
+
+            ThrowIfDisposed();
+            var pipeline = AcquirePipelineOrThrow();
+
+            if (request.IsClientOwned && !request.IsOwnedBy(this))
+            {
+                throw new InvalidOperationException(
+                    "Cannot send a client-created request through a different client than the one that created it. " +
+                    "Use the client that created this request, or create a new request from this client.");
+            }
+
+            sendRequest = PrepareForSend(request);
+            request.BeginSend();
+
+            context = new RequestContext(sendRequest);
+            context.RecordEvent("RequestStart");
+            return pipeline;
+        }
+
+        /// <summary>
+        /// The failure epilogue of every send: disposes a response that was already collected and closes the
+        /// context's timeline. Returns null when <paramref name="ex"/> is already what the caller must see
+        /// (rethrow it, which keeps its stack trace), otherwise the exception to throw instead.
+        /// </summary>
+        private static UHttpException FailSend(Exception ex, IDisposable response, RequestContext context)
+        {
+            response?.Dispose();
+            var cancelled = ex is OperationCanceledException;
+            context.RecordEvent(cancelled ? "RequestCancelled" : "RequestFailed");
+            context.Stop();
+
+            return cancelled || ex is UHttpException
+                ? null
+                : new UHttpException(new UHttpError(UHttpErrorType.Unknown, ex.Message, ex));
+        }
+
+        /// <summary>
+        /// The end of every send: returns the request's send lease and clears the context, unless a streaming
+        /// response now owns it (#70).
+        /// </summary>
+        private static void EndSend(UHttpRequest request, RequestContext context, bool contextHandedToResponse)
+        {
+            request.EndSend();
+            if (!contextHandedToResponse)
+                context.Clear();
         }
 
         /// <summary>
