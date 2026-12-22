@@ -467,7 +467,7 @@ namespace TurboHTTP.WebSocket
                 _metrics = new WebSocketMetricsCollector();
                 if (options.EnableHealthMonitoring)
                 {
-                    var healthMonitor = new WebSocketHealthMonitor();
+                    var healthMonitor = new WebSocketHealthMonitor(options.QualityBands);
                     healthMonitor.OnQualityChanged += HandleHealthQualityChanged;
                     Volatile.Write(ref _healthMonitor, healthMonitor);
                 }
