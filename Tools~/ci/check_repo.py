@@ -39,13 +39,17 @@ Checks (all on git-tracked files):
             Xcode link, a plugin without a caller ships dead native code. Unity 2021.3 ignores a native
             plugin's importer define constraints, so a plugin (.androidlib folders included) with one must
             be listed in GatedPluginPaths of Editor/TurboHttpBackgroundPluginGate.cs, which applies exactly
-            its Define, and every listed path must be such a plugin (#877)
+            its Define, and every listed path must be such a plugin (#877). The SecTrust evaluation written twice (the iOS
+            bridge and MacSecTrustVerifier.cs) must keep the same result codes (#278), errSec mapping, SecPolicy*/
+            SecTrust* calls with their arguments and certificate size cap; only the macOS test-anchor calls differ (#920).
+            A guard or branch added around these on one side is not seen
 
   namespace  every namespace in Runtime/ and Editor/ C# is its owning assembly's name or a child of it
             (architecture.md "Namespaces are TurboHTTP.<Module>"), except the reasoned NAMESPACE_EXCEPTIONS (#809)
 
 Usage: Tools~/ci/check_repo.py [meta|asmdef|json|unitynunit|ignores|reflect|il2cppfilter|swallowedassert|delayassert|coreapi|native|docs|namespace ...]   (default: all)
 """
+import collections
 import json
 import os
 import re
@@ -942,7 +946,7 @@ def check_native(files):
                 elif included and not called and uses:
                     errors.append(f"native: {plugin} ships to {where}, but no managed caller compiles there "
                                   "(disable that platform or the define constraint in its .meta, or extend the #if)")
-    return errors + check_plugin_gate(files, importers) + check_result_codes(files)
+    return errors + check_plugin_gate(files, importers) + check_result_codes(files) + check_sectrust_drift(files)
 
 
 def check_plugin_gate(files, importers):
@@ -997,6 +1001,129 @@ def check_result_codes(files):
                 errors.append(f"native: {where}: the Trusted result code must exist and be non-zero (#278)")
             if [n for n, v in codes.items() if v == 0] != ["NotSet"]:
                 errors.append(f"native: {where}: 0 must be the NotSet code and nothing else (#278)")
+    return errors
+
+
+# The SecTrust evaluation written twice (#920): the iOS bridge and the macOS P/Invoke verifier, which takes its
+# errSec mapping from AppleTrustVerifier.cs. (bridge, macOS verifier, C# mapping)
+SECTRUST_FILES = ("Plugins/iOS/TurboHttpSecTrustVerifier.mm",
+                  "Runtime/Transport/Tls/MacSecTrustVerifier.cs",
+                  "Runtime/Transport/Tls/AppleTrustVerifier.cs")
+
+# SecBase.h values of the errSec names the bridge switches on; C# declares its own numbers, so a new case
+# needs its value here.
+SECBASE_CODES = {"errSecCertificateExpired": -67818, "errSecCertificateNotValidYet": -67819,
+                 "errSecNotTrusted": -67843, "errSecCreateChainFailed": -25318}
+
+# The one difference allowed: calls only the macOS verifier makes, and only inside its test-anchor block
+# (loopback fixtures; production registers no anchors).
+SECTRUST_TEST_ANCHOR_GUARD = "if (testAnchors != null && testAnchors.Length > 0)"
+SECTRUST_TEST_ANCHOR_CALLS = ("SecTrustSetAnchorCertificates(trust, anchors)",
+                              "SecTrustSetAnchorCertificatesOnly(trust, 1)")
+
+# Spellings of one argument that differ between the Objective-C++ and the C# call.
+SECTRUST_ARGUMENT_ALIASES = {"true": "1", "false": "0", "IntPtr.Zero": "NULL", "certs": "certificates",
+                             "trustRef": "trust", "errorRef": "error"}
+
+
+def errsec_mapping(code):
+    """{errSec name or "default": result name} of MapEvaluationError in blanked code, or None when the function
+    is anything but one switch whose cases only return."""
+    function = re.search(r"\bMapEvaluationError\s*\([^()]*\)\s*\{", code)
+    if function is None:
+        return None
+    body = code[function.end():_closing(code, function.end() - 1, "{", "}")]
+    switch = re.search(r"\bswitch\s*\(\s*\w+\s*\)\s*\{", body)
+    if switch is None:
+        return None
+    close = _closing(body, switch.end() - 1, "{", "}")
+    if close < 0 or re.search(r"\b(if|return|switch)\b", body[:switch.start()] + body[close + 1:]):
+        return None
+    cases = body[switch.end():close]
+    group = re.compile(r"((?:(?:\bcase\s+-?\w+|\bdefault)\s*:\s*)+)return\s+(\w+)\s*;")
+    if group.sub("", cases).strip():
+        return None
+    mapping = {}
+    for labels, result in group.findall(cases):
+        for case, default in re.findall(r"\bcase\s+(-?\w+)|\b(default)\b", labels):
+            mapping[re.sub(r"^ErrSec", "errSec", case or default)] = re.sub(r"^(kTurboTrust|Result)", "", result)
+    return mapping if "default" in mapping else None
+
+
+def sectrust_calls(code):
+    """(offset, "Name(arguments)") of every SecPolicy*/SecTrust* call in blanked code, arguments normalized so
+    the two spellings of one call compare equal. P/Invoke declarations are not calls."""
+    calls = []
+    for m in re.finditer(r"\b(Sec(?:Policy|Trust)\w*)\s*\(", code):
+        statement = max(code.rfind(c, 0, m.start()) for c in ";{}]")
+        if re.search(r"\bextern\b", code[statement + 1:m.start()]):
+            continue
+        arguments = []
+        for argument in code[m.end():_closing(code, m.end() - 1, "(", ")")].split(","):
+            argument = re.sub(r"\(\s*(?:\w+Ref|IntPtr)\s*\)|\bout\s+(?:IntPtr\s+)?|&|\.ref\b|\s", "", argument)
+            arguments.append(SECTRUST_ARGUMENT_ALIASES.get(argument, argument))
+        calls.append((m.start(), f"{m.group(1)}({', '.join(arguments)})"))
+    return calls
+
+
+def check_sectrust_drift(files):
+    if any(f not in files for f in SECTRUST_FILES):
+        return [f"native: a SecTrust implementation file is missing: {', '.join(SECTRUST_FILES)}"]
+    native_path, mac_path, mapping_path = SECTRUST_FILES
+    sources = [open(os.path.join(ROOT, f), encoding="utf-8-sig", errors="replace").read() for f in SECTRUST_FILES]
+    native, mac, managed = (_blank_cs_literals(s) for s in sources)
+    errors = []
+
+    native_map, managed_map = errsec_mapping(native), errsec_mapping(managed)
+    for path, mapping in ((native_path, native_map), (mapping_path, managed_map)):
+        if mapping is None:
+            errors.append(f"native: {path}: MapEvaluationError must be one switch with a default whose cases only "
+                          "return, or the errSec mapping cannot be compared (#920)")
+    if native_map is not None and managed_map is not None:
+        if native_map != managed_map:
+            errors.append(f"native: errSec mappings differ between {native_path} {sorted(native_map.items())} "
+                          f"and {mapping_path} {sorted(managed_map.items())} (#920)")
+        declared = {"errSec" + n: int(v) for n, v in
+                    re.findall(r"\bconst\s+int\s+ErrSec(\w+)\s*=\s*(-?\d+)\s*;", managed)}
+        for name in sorted((set(native_map) | set(managed_map)) - {"default"}):
+            if name not in SECBASE_CODES:
+                errors.append(f"native: errSec mapping uses {name}; add its SecBase.h value to SECBASE_CODES (#920)")
+            elif name in managed_map and declared.get(name) != SECBASE_CODES[name]:
+                errors.append(f"native: {mapping_path}: {name} must be {SECBASE_CODES[name]} (SecBase.h), "
+                              f"is {declared.get(name)} (#920)")
+    # The bridge defines its function and must also call it; the macOS verifier calls the C# one.
+    if len(re.findall(r"\bMapEvaluationError\s*\(", native)) < 2:
+        errors.append(f"native: {native_path} must map evaluation errors with MapEvaluationError (#920)")
+    if not re.search(r"\bAppleTrustVerifier\.MapEvaluationError\s*\(", mac):
+        errors.append(f"native: {mac_path} must map evaluation errors with AppleTrustVerifier.MapEvaluationError (#920)")
+
+    anchor_block = range(0)
+    guard = mac.find(SECTRUST_TEST_ANCHOR_GUARD)
+    if guard >= 0:
+        brace = _skip_ws(mac, guard + len(SECTRUST_TEST_ANCHOR_GUARD))
+        if mac.startswith("{", brace):
+            anchor_block = range(brace, _closing(mac, brace, "{", "}"))
+    allowed = list(SECTRUST_TEST_ANCHOR_CALLS)
+    mac_calls = []
+    for offset, call in sectrust_calls(mac):
+        if offset in anchor_block and call in allowed:
+            allowed.remove(call)
+        else:
+            mac_calls.append(call)
+    native_calls = [call for _, call in sectrust_calls(native)]
+    only_native = sorted((collections.Counter(native_calls) - collections.Counter(mac_calls)).elements())
+    only_mac = sorted((collections.Counter(mac_calls) - collections.Counter(native_calls)).elements())
+    if only_native or only_mac:
+        errors.append(f"native: SecTrust evaluation options differ: only in {native_path} {only_native}, "
+                      f"only in {mac_path} {only_mac} (#920)")
+    if not any(call.startswith("SecTrustEvaluateWithError(") for call in native_calls):
+        errors.append(f"native: {native_path}: no SecTrustEvaluateWithError call found (#920)")
+
+    caps = [re.search(rf"\b{name}\s*=\s*([^;]+);", code) for name, code in
+            (("kTurboTrustMaxCertificateBytes", native), ("MaxCertificateBytes", mac))]
+    if None in caps or len({re.sub(r"\s", "", c.group(1)) for c in caps}) != 1:
+        errors.append(f"native: the certificate size cap differs between {native_path} and {mac_path} "
+                      f"({[c.group(1) if c else None for c in caps]}) (#920)")
     return errors
 
 

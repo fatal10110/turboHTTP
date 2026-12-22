@@ -28,6 +28,8 @@ TESTING = "Runtime/Testing/TurboHTTP.Testing.asmdef"
 ANDROIDLIB = "Plugins/Android/TurboHttpBackground.androidlib"
 IOS_BRIDGE = "Plugins/iOS/TurboHttpBackgroundTaskBridge.mm"
 IOS_TRUST = "Plugins/iOS/TurboHttpSecTrustVerifier.mm"
+MAC_TRUST = "Runtime/Transport/Tls/MacSecTrustVerifier.cs"
+APPLE_TRUST = "Runtime/Transport/Tls/AppleTrustVerifier.cs"
 GATE = "Editor/TurboHttpBackgroundPluginGate.cs"
 
 
@@ -55,7 +57,8 @@ class Fixture(unittest.TestCase):
                 wanted.append(f)
             elif f.startswith("Runtime/") and f.endswith(".cs") and not f.startswith("Runtime/Transport/BouncyCastle/Lib/"):
                 text = read(os.path.join(real_root, f))
-                if '"__Internal"' in text or any(f == pair[2] for pair in self.check.RESULT_CODE_PAIRS):
+                if ('"__Internal"' in text or f in self.check.SECTRUST_FILES
+                        or any(f == pair[2] for pair in self.check.RESULT_CODE_PAIRS)):
                     wanted.append(f)
         self.tmp = tempfile.mkdtemp(prefix="check-repo-asmdef-")
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -330,6 +333,77 @@ class NamespaceTests(unittest.TestCase):
         self.assertTrue([e for e in self.errors() if "Runtime/Loose.cs:1: namespace TurboHTTP.Loose is not TurboHTTP.Complete" in e])
         self.files.remove(COMPLETE)
         self.assertTrue([e for e in self.errors() if "Runtime/Loose.cs is in no assembly" in e])
+
+
+class SecTrustDriftTests(Fixture):
+    """The iOS bridge and the macOS verifier are two copies of one evaluation (#920)."""
+
+    def test_repository_implementations_pass(self):
+        self.assertEqual([], self.native_errors())
+
+    def test_case_missing_from_the_bridge_mapping_fails(self):
+        self.edit_text(IOS_TRUST, "            case errSecNotTrusted:\n", "")
+        self.assertReported(self.native_errors(), "errSec mappings differ", "errSecNotTrusted")
+
+    def test_case_mapped_to_another_result_in_csharp_fails(self):
+        self.edit_text(APPLE_TRUST, "return ResultNotTimeValid;", "return ResultInvalid;")
+        self.assertReported(self.native_errors(), "errSec mappings differ")
+
+    def test_changed_default_result_fails(self):
+        self.edit_text(APPLE_TRUST, "default:\n                    return ResultInvalid;",
+                       "default:\n                    return ResultUntrustedRoot;")
+        self.assertReported(self.native_errors(), "errSec mappings differ")
+
+    def test_wrong_csharp_errsec_value_fails(self):
+        self.edit_text(APPLE_TRUST, "ErrSecCreateChainFailed = -25318", "ErrSecCreateChainFailed = -25300")
+        self.assertReported(self.native_errors(), APPLE_TRUST, "errSecCreateChainFailed must be -25318")
+
+    def test_code_mapped_outside_the_switch_fails(self):
+        self.edit_text(APPLE_TRUST, "switch (errorCode)",
+                       "if (errorCode == -67901) return ResultUntrustedRoot;\n            switch (errorCode)")
+        self.assertReported(self.native_errors(), APPLE_TRUST, "must be one switch")
+
+    def test_macos_verifier_with_its_own_mapping_fails(self):
+        self.edit_text(MAC_TRUST, "AppleTrustVerifier.MapEvaluationError(errorCode)", "OwnMapping(errorCode)")
+        self.assertReported(self.native_errors(), MAC_TRUST, "AppleTrustVerifier.MapEvaluationError")
+
+    def test_bridge_not_using_its_mapping_fails(self):
+        self.edit_text(IOS_TRUST, "return MapEvaluationError(errorRef, outStatus);", "return kTurboTrustInvalid;")
+        self.assertReported(self.native_errors(), IOS_TRUST, "with MapEvaluationError")
+
+    def test_option_changed_on_macos_only_fails(self):
+        self.edit_text(MAC_TRUST, "SecTrustSetNetworkFetchAllowed(trust, 0);",
+                       "SecTrustSetNetworkFetchAllowed(trust, 1);")
+        self.assertReported(self.native_errors(), "options differ", "SecTrustSetNetworkFetchAllowed(trust, 1)")
+
+    def test_host_name_dropped_from_the_bridge_policy_fails(self):
+        self.edit_text(IOS_TRUST, "SecPolicyCreateSSL(true, (CFStringRef)hostName.ref)",
+                       "SecPolicyCreateSSL(true, NULL)")
+        self.assertReported(self.native_errors(), "options differ", "SecPolicyCreateSSL(1, NULL)")
+
+    def test_hardening_option_on_one_side_only_fails(self):
+        self.edit_text(IOS_TRUST, "        CFHolder date(",
+                       "        SecTrustSetOptions((SecTrustRef)trust.ref, kSecTrustOptionRequireRevPerCert);\n"
+                       "        CFHolder date(")
+        self.assertReported(self.native_errors(), "options differ",
+                            "SecTrustSetOptions(trust, kSecTrustOptionRequireRevPerCert)")
+
+    def test_hardening_option_on_both_sides_passes(self):
+        self.edit_text(IOS_TRUST, "        CFHolder date(",
+                       "        SecTrustSetNetworkFetchAllowed((SecTrustRef)trust.ref, false);\n        CFHolder date(")
+        self.edit_text(MAC_TRUST, "            double unixSeconds",
+                       "            SecTrustSetNetworkFetchAllowed(trust, 0);\n            double unixSeconds")
+        self.assertEqual([], self.native_errors())
+
+    def test_anchor_call_outside_the_test_anchor_block_fails(self):
+        call = "osStatus = SecTrustSetAnchorCertificatesOnly(trust, 1);"
+        self.edit_text(MAC_TRUST, call, "")
+        self.edit_text(MAC_TRUST, "double unixSeconds", call + "\n            double unixSeconds")
+        self.assertReported(self.native_errors(), "options differ", "SecTrustSetAnchorCertificatesOnly(trust, 1)")
+
+    def test_certificate_size_cap_changed_on_one_side_fails(self):
+        self.edit_text(MAC_TRUST, "MaxCertificateBytes = 64 * 1024", "MaxCertificateBytes = 128 * 1024")
+        self.assertReported(self.native_errors(), "certificate size cap differs")
 
 
 if __name__ == "__main__":
