@@ -13,10 +13,14 @@ namespace TurboHTTP.Core
     /// finalized without being disposed never disposes the owner: the detached body may still be read
     /// through a copied-out <see cref="UHttpResponse.Body"/>, so the owner and its buffers are left to
     /// the garbage collector.
+    /// Once <see cref="IResponseBodySource.TryDetachBufferedBody"/> returned <c>true</c>, exactly one party
+    /// releases the body: hand it on (as the <c>out</c> value of a wrapping source, or as the owner of a new
+    /// <see cref="DetachedBufferedBody"/> over other bytes), or call <see cref="Dispose"/>. After handing it on,
+    /// neither read it nor dispose it.
     /// Owner transfer state is shared through a reference-type token so defensive copies of this
     /// value remain safe even when methods are invoked through readonly fields or interface flows.
     /// </remarks>
-    public readonly struct DetachedBufferedBody
+    public readonly struct DetachedBufferedBody : IDisposable
     {
         private readonly ReadOnlyMemory<byte> _memory;
         private readonly ReadOnlySequence<byte> _sequence;
@@ -45,7 +49,11 @@ namespace TurboHTTP.Core
             _hasSequence = true;
         }
 
-        internal ReadOnlySequence<byte> Sequence =>
+        /// <summary>The body bytes. Valid until <see cref="Dispose"/>, or until the response that adopted this
+        /// body is disposed.</summary>
+        /// <remarks>Reading it while another thread disposes the body is a caller bug: the memory may already
+        /// belong to someone else.</remarks>
+        public ReadOnlySequence<byte> Sequence =>
             _hasSequence
                 ? _sequence
                 : (_memory.IsEmpty ? ReadOnlySequence<byte>.Empty : new ReadOnlySequence<byte>(_memory));
@@ -55,9 +63,19 @@ namespace TurboHTTP.Core
             return _ownerState?.DetachOwner();
         }
 
-        internal void DisposeOwnedResources()
+        /// <summary>Releases the memory behind the body. Runs once, whichever copy of this value it is called on.
+        /// Call it only when the body is not handed on.</summary>
+        /// <remarks>Safe to call from several threads: one call releases the memory, the others do nothing. A body
+        /// without an owner has nothing to release.</remarks>
+        public void Dispose()
         {
             _ownerState?.DisposeOwner();
+        }
+
+        // The name first-party code still uses for Dispose() (#76).
+        internal void DisposeOwnedResources()
+        {
+            Dispose();
         }
 
         private sealed class OwnershipState

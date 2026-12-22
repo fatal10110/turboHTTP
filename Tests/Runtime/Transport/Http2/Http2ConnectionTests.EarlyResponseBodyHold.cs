@@ -97,11 +97,12 @@ namespace TurboHTTP.Tests.Transport.Http2
 
         /// <summary>
         /// The server resets the stream during a DATA write and the caller gets the error; then the connection
-        /// closes, which fails the write. The dispatch must not offer the request for a replay: the caller was
-        /// told that it failed (the PUT would otherwise be sent again on another connection).
+        /// closes, which fails the write. The caller was told that the request failed, so the dispatch ends
+        /// without an exception: one would be reported a second time (#1688) or, if marked retryable, send the
+        /// PUT again on another connection (#1686).
         /// </summary>
         [Test]
-        public void StreamErrorReported_ThenConnectionCloses_DispatchFailureIsNotReplayable()
+        public void StreamErrorReported_ThenConnectionCloses_DispatchEndsWithNothingToReplay()
         {
             AssertAsync.Run(async () =>
             {
@@ -128,9 +129,7 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 conn.Dispose();
 
-                // The exact type: Http2RetryableRequestException derives from it.
-                await TestHelpers.AssertThrowsAsync<UHttpException>(
-                    () => WithWatchdog(transport.Dispatch, cts.Token));
+                await WithWatchdog(transport.Dispatch, cts.Token);
                 await WithWatchdog(owner.Released, cts.Token);
                 Assert.AreEqual(1, owner.DisposeCount);
             });

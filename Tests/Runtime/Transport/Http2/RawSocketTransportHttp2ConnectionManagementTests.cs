@@ -460,20 +460,25 @@ namespace TurboHTTP.Tests.Transport.Http2
             /// connection) and the server's SETTINGS carry <paramref name="serverSettings"/> (null: none).
             /// <paramref name="beforeHandshake"/> (optional) runs on the server end before the handshake:
             /// it can hold the handshake, or dispose the stream to make it fail.
+            /// <paramref name="wrapClientStream"/> (optional) decorates the client end, e.g. to hold a write.
             /// </summary>
             public void AddIdleConnection(
                 Func<Http2FrameCodec, Stream, CancellationToken, Task> serve,
                 byte[] serverSettings,
                 CancellationToken ct,
-                Func<Stream, CancellationToken, Task> beforeHandshake = null)
+                Func<Stream, CancellationToken, Task> beforeHandshake = null,
+                Func<Stream, Stream> wrapClientStream = null)
             {
                 var pair = LoopbackSocketPair.Create();
                 _resources.Add(pair);
                 var duplex = new TestDuplexStream();
-                var connection = new PooledConnection(pair.ClientSocket, duplex.ClientStream, Host, Port, true);
+                Stream clientStream = duplex.ClientStream;
+                if (wrapClientStream != null)
+                    clientStream = wrapClientStream(clientStream);
+                var connection = new PooledConnection(pair.ClientSocket, clientStream, Host, Port, true);
                 var poolKey = TcpConnectionPool.BuildConnectionKey(Host, Port, true);
                 connection.UpdateTransportBinding(
-                    duplex.ClientStream,
+                    clientStream,
                     Host,
                     Port,
                     isSecure: true,
