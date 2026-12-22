@@ -113,7 +113,7 @@ the complete run and is timing-dependent.
   android-il2cpp-x86_64-emulator. The certification metrics pass on every row.
 - standalone-macos and ios-il2cpp: needs-device-validation. webgl: policy-disabled.
 
-## 2026-12-21: Editor, Windows, Linux and Android emulator run (main 9be530c3)
+## 2026-12-21: Editor, Windows, Linux and Android run (main 9be530c3)
 
 This was the first full run since 2026-12-19. Since then, 80 commits had merged, and the suite grew from 5976 to 7615
 PlayMode tests. One Unity process at a time.
@@ -196,4 +196,24 @@ Failures, by issue:
 
 Not run:
 - **API 36:** its unfiltered level was replaced by the filtered retry, which never reached it.
-- **The phone (suite and smoke):** Windows did not see it on USB for the whole session.
+- **The phone, until 2026-12-22:** Windows did not see it on USB before then. Its section is below.
+
+### Phone (2026-12-22, same commit)
+
+OnePlus 7 (GM1903), Android 12 / API 31, arm64, IL2CPP Stripping High.
+
+- **Suite, crashed:** `run-device-tests.sh --serial <phone>` ran 19 minutes and produced no results. The player died
+  with the same stack overflow at `WebSocketClientReconnectTests.ReconnectFromOnClosed_NewConnectionReceivesMessages`
+  (#1648), after the same 33 WebSocket failures (#1649). The heartbeat shows a main probe max of 106 s and a pool
+  probe max of 1236 ms.
+- **Failures before the crash:** only names were captured, 62 in all.
+  - Also failing on the emulators: #1645, #1643, the #1519 symlink tests, #1515, #1518/#1263, #1513, #1511 and #1486.
+  - Seen on the phone and on Linux: #1646, 3 variants of `StreamLifecycle_ExpectContinueEarlyFinalWithBody`.
+  - Phone only, added to #1646: `TrailingHeaders_WithoutStatus_AreAccepted` (OneByte, Primes) and
+    `StreamLifecycle_FrameAfterEndStreamDuringUpload_ResetsStreamClosed` (3 cases).
+  - Phone only: #1667 (gzip decompression, proxy absolute-form).
+  - Intermittent: #1326.
+- **Player smoke, both PASS:**
+  - **`--network`:** 9 PASS, 10 SKIP; `tls-sslstream` example.com 200.
+  - **`--bouncycastle --network`:** 14 PASS, 5 SKIP; `tls-bouncycastle` 200 with `alpn=h2`.
+    - h2 rows: download 2 MiB in 2702 ms, upload 1 MiB in 1437 ms, 100 streams in 266 ms, cancel in 2504 ms.
