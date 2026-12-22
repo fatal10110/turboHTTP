@@ -64,6 +64,19 @@ namespace TurboHTTP.Tests.Middleware
             Assert.AreEqual(4, CopiesPerSend(MetadataEntries, Separate(Chain(Orders[0]))));
         }
 
+        // RetryOnUnauthorized needs the request as it was received for the second attempt, so Auth always copies.
+        [TestCase(true, 1)]
+        [TestCase(false, 2)]
+        public void UnauthorizedRetryEnabled_AuthMakesItsOwnCopy(bool authOutermost, int copies)
+        {
+            var auth = new AuthInterceptor(
+                new RotatingTokenProvider(), new AuthInterceptorOptions { RetryOnUnauthorized = true });
+            var chain = Chain("Defaults,Cookie,Decompression").ToList();
+            chain.Insert(authOutermost ? 0 : 1, auth);
+
+            Assert.AreEqual(copies, CopiesPerSend(MetadataEntries, chain.ToArray()));
+        }
+
         /// <summary>The numbers of the PR: a plain GET, with the copies of the old chain and with one.</summary>
         [Test]
         public void PlainGet_AllocatesLessThanWithACopyPerInterceptor()
