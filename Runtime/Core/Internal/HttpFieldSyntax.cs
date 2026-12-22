@@ -72,8 +72,8 @@ namespace TurboHTTP.Core.Internal
         }
 
         /// <summary>
-        /// Longest chunk-size line, CRLF excluded, that <see cref="TryParseChunkSizeLine(ReadOnlySpan{char}, out long)"/>
-        /// accepts: the cap the HTTP/1.1 body readers apply to the byte form.
+        /// Longest chunk-size line, CRLF excluded, that the HTTP/1.1 body readers accept; a caller of
+        /// <see cref="TryParseChunkSizeLine"/> applies it to the line it reads.
         /// </summary>
         internal const int MaxChunkSizeLineLength = 256;
 
@@ -143,29 +143,6 @@ namespace TurboHTTP.Core.Internal
 
             chunkSize = size;
             return true;
-        }
-
-        /// <summary>
-        /// The <see cref="TryParseChunkSizeLine(ReadOnlySpan{byte}, out long)"/> rule for a line already
-        /// decoded to text (the proxy CONNECT reply reader). A character above U+00FF, or a line longer
-        /// than <see cref="MaxChunkSizeLineLength"/>, fails.
-        /// </summary>
-        internal static bool TryParseChunkSizeLine(ReadOnlySpan<char> line, out long chunkSize)
-        {
-            chunkSize = 0;
-            if (line.Length > MaxChunkSizeLineLength)
-                return false;
-
-            Span<byte> bytes = stackalloc byte[MaxChunkSizeLineLength];
-            for (int i = 0; i < line.Length; i++)
-            {
-                char c = line[i];
-                if (c > 0xFF)
-                    return false;
-                bytes[i] = (byte)c;
-            }
-
-            return TryParseChunkSizeLine((ReadOnlySpan<byte>)bytes.Slice(0, line.Length), out chunkSize);
         }
 
         private static int HexValue(byte b)

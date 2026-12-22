@@ -22,20 +22,8 @@ namespace TurboHTTP.Tests.Transport
     [TestFixture]
     public class Http11ResponseParserStrictnessTests
     {
-        private static async Task<ParsedResponse> ParseAsync(string response, HttpMethod method = HttpMethod.GET)
-        {
-            var bytes = Encoding.ASCII.GetBytes(response);
-            using var ms = new MemoryStream(bytes);
-            var parsed = await Http11ResponseParser.ParseAsync(ms, method, CancellationToken.None);
-            if (parsed.SegmentedBody != null || parsed.BodyFromPool)
-            {
-                var copy = parsed.SegmentedBody != null ? parsed.SegmentedBody.ToArray() : parsed.Body.ToArray();
-                parsed.ReleaseBodyBuffers();
-                parsed.Body = copy;
-            }
-
-            return parsed;
-        }
+        private static Task<Http11TestResponse> ParseAsync(string response, HttpMethod method = HttpMethod.GET) =>
+            Http11TestResponse.ReadAsync(response, method);
 
         private static async Task<ParsedResponseHead> ParseHeadAsync(string response, RequestContext context = null)
         {
@@ -469,11 +457,11 @@ namespace TurboHTTP.Tests.Transport
         }
 
         [Test]
-        public void StreamingDecoder_ObsFoldInTrailer_IsUnfoldedLikeTheBufferedParser()
+        public void StreamingDecoder_ObsFoldInTrailer_IsUnfolded()
         {
             AssertAsync.Run(async () =>
             {
-                // Http11BodyDecoder reads the trailer section of streamed responses with the same rules.
+                // The decoder alone, below the body source.
                 var wire = "1\r\na\r\n0\r\nX-T: one\r\n\ttwo\r\nX-U: u\r\n\r\n";
                 var reader = new BufferedStreamReader(
                     new MemoryStream(Encoding.ASCII.GetBytes(wire), writable: false));

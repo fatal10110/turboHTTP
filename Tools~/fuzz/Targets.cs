@@ -93,10 +93,11 @@ namespace TurboHTTP.Tools.Fuzz
         // --- HTTP/1.1 (RFC 9112) ---
 
         /// <summary>
-        /// The whole buffered response path: status line, header fields (obs-fold, bare LF), 1xx
-        /// interim responses, framing (Content-Length / Transfer-Encoding) and the buffered body with
-        /// chunked trailers, for the request method the first byte picks (HEAD and 2xx framing differ), every
-        /// read capped at the size the second byte picks (<see cref="ReadSize"/>, #890).
+        /// The whole response as the transport reads it: ParseHeadAsync (status line, header fields with
+        /// obs-fold and bare LF, 1xx interim responses, framing by Content-Length / Transfer-Encoding), then
+        /// Http11ResponseBodySource over the same reader (body and chunked trailers), for the request method
+        /// the first byte picks (HEAD and 2xx framing differ). Every stream read, and the caller's body
+        /// buffer, is capped at the size the second byte picks (<see cref="ReadSize"/>, #890).
         /// Input: [method][read size][raw response bytes].
         /// </summary>
         private static async Task H1ResponseAsync(byte[] data)
@@ -106,24 +107,19 @@ namespace TurboHTTP.Tools.Fuzz
 
             var method = H1Methods[data[0] % H1Methods.Length];
             int bodyOffset = Math.Min(2, data.Length);
+            int readSize = data.Length > 1 ? ReadSize(data[1]) : 1;
             using var stream = new ReadLimitedStream(
-                new MemoryStream(data, bodyOffset, data.Length - bodyOffset, writable: false),
-                data.Length > 1 ? ReadSize(data[1]) : 1);
+                new MemoryStream(data, bodyOffset, data.Length - bodyOffset, writable: false), readSize);
             try
             {
-                var parsed = await Http11ResponseParser.ParseAsync(stream, method, CancellationToken.None)
+                using var head = await Http11ResponseParser.ParseHeadAsync(stream, method, CancellationToken.None)
                     .ConfigureAwait(false);
-                try
-                {
-                    if (parsed.Headers == null)
-                        throw new FuzzFindingException("parsed response without headers");
-                    if (parsed.SegmentedBody == null && parsed.Body.Length > data.Length)
-                        throw new FuzzFindingException($"body of {parsed.Body.Length} bytes from a {data.Length}-byte input");
-                }
-                finally
-                {
-                    parsed.ReleaseBodyBuffers();
-                }
+                if (head.Headers == null)
+                    throw new FuzzFindingException("parsed response without headers");
+
+                await using var source = new Http11ResponseBodySource(
+                    head, settleConnection: null, settleState: null, CancellationToken.None, TimeSpan.FromSeconds(30));
+                await ReadH1BodyAsync(source, readSize, data.Length).ConfigureAwait(false);
             }
             catch (Exception ex) when (IsH1Failure(ex))
             {
@@ -158,28 +154,34 @@ namespace TurboHTTP.Tools.Fuzz
                 head, settleConnection: null, settleState: null, CancellationToken.None, TimeSpan.FromSeconds(30));
             try
             {
-                var buffer = new byte[readSize];
-                long total = 0;
-                while (true)
-                {
-                    int read = await source.ReadAsync(buffer, CancellationToken.None).ConfigureAwait(false);
-                    if (read == 0)
-                        break;
-                    if (read < 0 || read > readSize)
-                        throw new FuzzFindingException($"ReadAsync returned {read} for a {readSize}-byte buffer");
-                    total += read;
-                    if (total > data.Length)
-                        throw new FuzzFindingException($"decoded {total} body bytes from a {data.Length}-byte input");
-                }
-
-                var trailers = await source.GetTrailersAsync(CancellationToken.None).ConfigureAwait(false);
-                if (trailers == null)
-                    throw new FuzzFindingException("GetTrailersAsync returned null after a complete body");
+                await ReadH1BodyAsync(source, readSize, data.Length).ConfigureAwait(false);
             }
             catch (Exception ex) when (IsH1Failure(ex))
             {
                 Expected(ex);
             }
+        }
+
+        // Reads the body to its end, then the trailers, through a caller buffer of readSize bytes.
+        private static async Task ReadH1BodyAsync(Http11ResponseBodySource source, int readSize, int inputLength)
+        {
+            var buffer = new byte[readSize];
+            long total = 0;
+            while (true)
+            {
+                int read = await source.ReadAsync(buffer, CancellationToken.None).ConfigureAwait(false);
+                if (read == 0)
+                    break;
+                if (read < 0 || read > readSize)
+                    throw new FuzzFindingException($"ReadAsync returned {read} for a {readSize}-byte buffer");
+                total += read;
+                if (total > inputLength)
+                    throw new FuzzFindingException($"decoded {total} body bytes from a {inputLength}-byte input");
+            }
+
+            var trailers = await source.GetTrailersAsync(CancellationToken.None).ConfigureAwait(false);
+            if (trailers == null)
+                throw new FuzzFindingException("GetTrailersAsync returned null after a complete body");
         }
 
         /// <summary>
@@ -779,7 +781,7 @@ namespace TurboHTTP.Tools.Fuzz
             if (reply.TryGetContentLength(out long length) && length < 0)
                 throw new FuzzFindingException($"Content-Length parsed as {length}");
             _ = reply.IsTunnelEstablished;
-            _ = reply.IsChunked;
+            _ = reply.HasTransferCoding;
             _ = reply.HasConnectionClose;
             _ = reply.CanRetryOnSameConnection;
         }

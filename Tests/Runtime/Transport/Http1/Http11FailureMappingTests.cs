@@ -372,32 +372,18 @@ namespace TurboHTTP.Tests.Transport.Http1
             AssertResponseFailure(ex, Http11FailureKind.MalformedResponse);
         }
 
-        [Test]
-        public void ConnectPath_UnsupportedTransferEncoding_IsUnsupportedFraming()
+        [TestCase("gzip")]
+        [TestCase("chunked")]
+        public void ConnectPath_TransferEncoding_IsUnsupportedFraming(string coding)
         {
             var headers = new HttpHeaders();
-            headers.Set("Transfer-Encoding", "gzip");
+            headers.Set("Transfer-Encoding", coding);
             var reply = new ConnectReply(407, headers);
 
             var ex = AssertAsync.ThrowsAsync<UHttpException>(
                 async () => await ConnectReplyReader.DrainBodyAsync(new MemoryStream(Array.Empty<byte>()), reply, CancellationToken.None));
 
             AssertResponseFailure(ex, Http11FailureKind.UnsupportedFraming);
-        }
-
-        [Test]
-        public void ConnectPath_InvalidChunkSize_IsMalformedResponseWithParserCause()
-        {
-            var headers = new HttpHeaders();
-            headers.Set("Transfer-Encoding", "chunked");
-            var reply = new ConnectReply(407, headers);
-            var body = new MemoryStream(Encoding.ASCII.GetBytes("zz\r\n"));
-
-            var ex = AssertAsync.ThrowsAsync<UHttpException>(
-                async () => await ConnectReplyReader.DrainBodyAsync(body, reply, CancellationToken.None));
-
-            AssertResponseFailure(ex, Http11FailureKind.MalformedResponse);
-            Assert.IsInstanceOf<Http11ResponseException>(ex.HttpError.InnerException.InnerException);
         }
 
         // --- Helpers ---

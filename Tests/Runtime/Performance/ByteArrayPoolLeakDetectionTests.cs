@@ -105,22 +105,22 @@ namespace TurboHTTP.Tests.Performance
         }
 
         [Test]
-        public void Http11FixedBody_NotReleased_IsReportedActive_ReleasedBackToBaseline()
+        public void Http11OpenBody_IsReportedActive_ReleasedBackToBaseline()
         {
             AssertAsync.Run(async () =>
             {
                 long baseline = Active();
-                var bytes = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
-                ParsedResponse parsed;
-                using (var stream = new MemoryStream(bytes))
-                    parsed = await Http11ResponseParser.ParseAsync(stream, HttpMethod.GET, CancellationToken.None);
+                using var stream = new MemoryStream(
+                    Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"));
+                using var head = await Http11ResponseParser.ParseHeadAsync(stream, HttpMethod.GET, CancellationToken.None);
+                await using var source = new Http11ResponseBodySource(
+                    head, settleConnection: null, settleState: null, CancellationToken.None, TimeSpan.FromSeconds(30));
 
-                Assert.That(parsed.BodyFromPool, Is.True, "fixed-length bodies are read into a pooled buffer");
                 Assert.That(Active() - baseline, Is.EqualTo(1),
-                    "the transport's pooled body buffer must be counted while the response holds it");
+                    "the reader's pooled buffer must be counted while the response body is open");
 
-                parsed.ReleaseBodyBuffers();
-                Assert.That(Active() - baseline, Is.EqualTo(0), "releasing the body must return the buffer");
+                source.Abort();
+                Assert.That(Active() - baseline, Is.EqualTo(0), "closing the body must return the buffer");
             });
         }
 

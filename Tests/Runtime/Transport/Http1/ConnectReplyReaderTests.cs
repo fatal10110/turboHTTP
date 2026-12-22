@@ -187,20 +187,25 @@ namespace TurboHTTP.Tests.Transport.Http1
             });
         }
 
-        [Test]
-        public void ProxyAuthWithNonChunkedTransferEncoding_CannotBeDrained()
+        // #673: a reply with any Transfer-Encoding is not reusable (CanRetryOnSameConnection), so its body, chunked
+        // or not, is refused rather than drained; the retry uses a new connection.
+        [TestCase("gzip")]
+        [TestCase("chunked")]
+        [TestCase("gzip, chunked")]
+        public void ProxyAuthWithTransferEncoding_CannotBeDrained(string coding)
         {
             AssertAsync.Run(async () =>
             {
-                using var stream = new MemoryStream(
-                    Ascii("HTTP/1.1 407 Proxy Authentication Required\r\n" +
-                          "Transfer-Encoding: gzip\r\nContent-Length: 3\r\n\r\nabc"),
-                    writable: false);
+                var head = "HTTP/1.1 407 Proxy Authentication Required\r\n" +
+                           "Transfer-Encoding: " + coding + "\r\nContent-Length: 3\r\n\r\n";
+                using var stream = new MemoryStream(Ascii(head + "3\r\nabc\r\n0\r\n\r\n"), writable: false);
 
                 var reply = await ConnectReplyReader.ReadAsync(stream, CancellationToken.None);
+                Assert.IsFalse(reply.CanRetryOnSameConnection);
                 var ex = AssertAsync.ThrowsAsync<UHttpException>(
                     () => ConnectReplyReader.DrainBodyAsync(stream, reply, CancellationToken.None));
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+                Assert.AreEqual(head.Length, stream.Position, "no body byte is read");
             });
         }
 
@@ -218,22 +223,6 @@ namespace TurboHTTP.Tests.Transport.Http1
                     () => ConnectReplyReader.DrainBodyAsync(stream, reply, CancellationToken.None));
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 Assert.AreEqual(head.Length, stream.Position);
-            });
-        }
-
-        [Test]
-        public void ProxyAuthChunkedBodyOverDrainCap_Fails()
-        {
-            AssertAsync.Run(async () =>
-            {
-                var head = "HTTP/1.1 407 Proxy Authentication Required\r\nTransfer-Encoding: chunked\r\n\r\n" +
-                           (ConnectReplyReader.MaxDrainBytes + 1).ToString("x") + "\r\n";
-                using var stream = new MemoryStream(Concat(Ascii(head), new byte[64]), writable: false);
-
-                var reply = await ConnectReplyReader.ReadAsync(stream, CancellationToken.None);
-                var ex = AssertAsync.ThrowsAsync<UHttpException>(
-                    () => ConnectReplyReader.DrainBodyAsync(stream, reply, CancellationToken.None));
-                Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
             });
         }
 

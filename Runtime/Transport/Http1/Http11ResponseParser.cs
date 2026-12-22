@@ -1,9 +1,7 @@
 #pragma warning disable UAL0010, UAL0013 // Unity 6.7 domain-reload analyzer (#1327)
 using System;
-using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -13,86 +11,6 @@ using TurboHTTP.Transport.Internal;
 
 namespace TurboHTTP.Transport.Http1
 {
-    /// <summary>
-    /// Parsed HTTP/1.1 response (internal to Transport assembly).
-    /// </summary>
-    internal class ParsedResponse
-    {
-        public int StatusCode { get; set; }
-        public HttpHeaders Headers { get; set; }
-
-        /// <summary>
-        /// Contiguous body slice. Non-null only when <see cref="SegmentedBody"/> is null
-        /// (fixed-length responses that fit in a single pooled rent).
-        /// </summary>
-        public ReadOnlyMemory<byte> Body { get; set; }
-
-        /// <summary>
-        /// Pool-ownership flag for the <see cref="Body"/> backing array.
-        /// </summary>
-        public bool BodyFromPool { get; set; }
-
-        /// <summary>
-        /// Segmented body for chunked and read-to-end responses. Owns pooled segment
-        /// arrays; the consumer is responsible for disposal. When non-null, <see cref="Body"/>
-        /// is <see cref="ReadOnlyMemory{T}.Empty"/> and <see cref="BodyFromPool"/> is false.
-        /// </summary>
-        public SegmentedBuffer SegmentedBody { get; set; }
-
-        public bool KeepAlive { get; set; }
-
-        public HttpHeaders Trailers { get; set; }
-
-        /// <summary>
-        /// Clears all fields so this instance can be safely returned to
-        /// <see cref="ParsedResponsePool"/> and rented again for a new response.
-        /// Returns any still-owned pooled buffers as a safety net in case the caller
-        /// did not transfer or release them before returning the object to the pool.
-        /// </summary>
-        public void Reset()
-        {
-            ReleaseBodyBuffers();
-            StatusCode = default;
-            Headers = null;
-            Trailers = null;
-            KeepAlive = false;
-        }
-
-        internal void ReleaseBodyBuffers()
-        {
-            // Fixed-body responses currently wrap a direct ByteArrayPool rent in
-            // ReadOnlyMemory<byte>, so TryGetArray succeeds here. If the storage model
-            // changes in a future phase, this release path must be updated too.
-            if (BodyFromPool &&
-                MemoryMarshal.TryGetArray(Body, out ArraySegment<byte> bodySegment) &&
-                bodySegment.Array != null)
-            {
-                ByteArrayPool.Return(bodySegment.Array);
-            }
-
-            SegmentedBody?.Dispose();
-            Body = default;
-            BodyFromPool = false;
-            SegmentedBody = null;
-        }
-
-        internal IEnumerable<ReadOnlyMemory<byte>> EnumerateBodySegments()
-        {
-            if (SegmentedBody != null)
-            {
-                var sequence = SegmentedBody.AsSequence();
-                var enumerator = sequence.GetEnumerator();
-                while (enumerator.MoveNext())
-                    yield return enumerator.Current;
-
-                yield break;
-            }
-
-            if (!Body.IsEmpty)
-                yield return Body;
-        }
-    }
-
     internal enum Http11ResponseBodyKind
     {
         Empty,
@@ -183,7 +101,6 @@ namespace TurboHTTP.Transport.Http1
         internal const int MaxHeaderFieldCount = 512;
 
         internal const string InvalidChunkSizeMessage = "Invalid chunk size";
-        private const int MaxResponseBodySize = 100 * 1024 * 1024; // 100MB, buffered parse paths only
         internal const int Max1xxResponses = 10;
 
         /// <summary>
@@ -199,18 +116,10 @@ namespace TurboHTTP.Transport.Http1
         private const string Http11Version = "HTTP/1.1";
 
         /// <summary>
-        /// Parse an HTTP/1.1 response from the stream.
+        /// Reads the final response head from <paramref name="stream"/>, skipping interim 1xx heads. The
+        /// returned head owns a reader positioned at the body; <see cref="Http11ResponseBodySource"/>
+        /// takes the reader over and decodes the body.
         /// </summary>
-        /// <param name="stream">The network stream to read from.</param>
-        /// <param name="requestMethod">The HTTP method of the originating request (needed for HEAD handling).</param>
-        /// <param name="ct">Cancellation token.</param>
-        public static async Task<ParsedResponse> ParseAsync(
-            Stream stream, HttpMethod requestMethod, CancellationToken ct)
-        {
-            using var head = await ParseHeadAsync(stream, requestMethod, ct).ConfigureAwait(false);
-            return await CompleteBufferedResponseAsync(head, ct).ConfigureAwait(false);
-        }
-
         internal static async Task<ParsedResponseHead> ParseHeadAsync(
             Stream stream,
             HttpMethod requestMethod,
@@ -404,84 +313,6 @@ namespace TurboHTTP.Transport.Http1
             }
         }
 
-        internal static async Task<ParsedResponse> CompleteBufferedResponseAsync(
-            ParsedResponseHead head,
-            CancellationToken ct)
-        {
-            if (head == null)
-                throw new ArgumentNullException(nameof(head));
-
-            ParsedResponse parsedResult = null;
-            try
-            {
-                parsedResult = ParsedResponsePool.Rent();
-                var bodyResult = await ReadBufferedBodyAsync(head, ct).ConfigureAwait(false);
-                parsedResult.StatusCode = head.StatusCode;
-                parsedResult.Headers = head.Headers;
-                parsedResult.Body = bodyResult.Body;
-                parsedResult.BodyFromPool = bodyResult.BodyFromPool;
-                parsedResult.SegmentedBody = bodyResult.SegmentedBody;
-                parsedResult.Trailers = bodyResult.Trailers;
-                parsedResult.KeepAlive = head.KeepAlive;
-
-                var toReturn = parsedResult;
-                parsedResult = null;
-                return toReturn;
-            }
-            finally
-            {
-                if (parsedResult != null)
-                    ParsedResponsePool.Return(parsedResult);
-            }
-        }
-
-        private static async Task<(
-            ReadOnlyMemory<byte> Body,
-            bool BodyFromPool,
-            SegmentedBuffer SegmentedBody,
-            HttpHeaders Trailers)>
-            ReadBufferedBodyAsync(
-            ParsedResponseHead head,
-            CancellationToken ct)
-        {
-            switch (head.BodyKind)
-            {
-                case Http11ResponseBodyKind.Empty:
-                    return (ReadOnlyMemory<byte>.Empty, false, null, HttpHeaders.Empty);
-
-                case Http11ResponseBodyKind.Chunked:
-                    var chunkedBody = await ReadChunkedBodyAsync(head.Reader, ct).ConfigureAwait(false);
-                    return (
-                        ReadOnlyMemory<byte>.Empty,
-                        false,
-                        chunkedBody.Body,
-                        chunkedBody.Trailers);
-
-                case Http11ResponseBodyKind.ContentLength:
-                    if (head.ContentLength.GetValueOrDefault() == 0)
-                        return (ReadOnlyMemory<byte>.Empty, false, null, HttpHeaders.Empty);
-                    if (head.ContentLength.Value > MaxResponseBodySize)
-                        throw new IOException("Response body exceeds maximum size");
-
-                    var fixedBody = await ReadFixedBodyAsync(
-                            head.Reader,
-                            checked((int)head.ContentLength.Value),
-                            ct)
-                        .ConfigureAwait(false);
-                    return (fixedBody.Body, fixedBody.BodyFromPool, null, HttpHeaders.Empty);
-
-                case Http11ResponseBodyKind.ReadToEnd:
-                    return (
-                        ReadOnlyMemory<byte>.Empty,
-                        false,
-                        await ReadToEndAsync(head.Reader, ct).ConfigureAwait(false),
-                        HttpHeaders.Empty);
-
-                default:
-                    throw new InvalidOperationException($"Unsupported HTTP/1.1 body kind: {head.BodyKind}");
-            }
-        }
-
         /// <summary>The framing <see cref="DetermineBodyKind"/> decided for one response head.</summary>
         internal readonly struct BodyFraming
         {
@@ -644,8 +475,8 @@ namespace TurboHTTP.Transport.Http1
                     contentLength = 0;
                     return false;
                 case ContentLengthParseResult.Valid:
-                    // No size cap here: the head also frames streamed bodies, which never accumulate. The
-                    // buffered paths below cap what they collect.
+                    // No size cap here: the head also frames streamed bodies, which never accumulate. A
+                    // buffered response is capped where it is collected (MaxBufferedResponseBodySize).
                     return true;
                 case ContentLengthParseResult.Conflicting:
                     throw Http11ResponseException.Malformed("Conflicting Content-Length values");
@@ -763,39 +594,25 @@ namespace TurboHTTP.Transport.Http1
             }
         }
 
-        /// <summary>
-        /// Parses one trailer field line into <paramref name="trailers"/>. A malformed line throws
-        /// <see cref="Http11FailureKind.MalformedResponse"/> exactly as in the header section; a
-        /// well-formed prohibited trailer is dropped (<see cref="ResponseFieldValidator"/>).
-        /// Returns true when the field was kept.
-        /// </summary>
-        internal static bool AddResponseTrailer(HttpHeaders trailers, string line)
-        {
-            if (trailers == null)
-                throw new ArgumentNullException(nameof(trailers));
-
-            ParseFieldLine(line, ResponseFieldSection.Trailer, out var name, out var value);
-            return AddResponseTrailerField(trailers, name, value);
-        }
-
-        private static bool AddResponseTrailerField(HttpHeaders trailers, string name, string value)
+        // A well-formed prohibited trailer is dropped (ResponseFieldValidator); a rejected one fails the response.
+        private static void AddResponseTrailerField(HttpHeaders trailers, string name, string value)
         {
             switch (ResponseFieldValidator.Validate(name, value, ResponseFieldProtocol.Http11,
                         ResponseFieldSection.Trailer, out var reason))
             {
                 case ResponseFieldVerdict.Accept:
                     trailers.Add(name, value);
-                    return true;
+                    return;
                 case ResponseFieldVerdict.Drop:
-                    return false;
+                    return;
                 default:
                     throw Http11ResponseException.Malformed("Response trailer " + reason);
             }
         }
 
         /// <summary>
-        /// The trailer section of one chunked response (RFC 9112 Section 7.1.2), shared by the
-        /// buffered parser and <see cref="Http11BodyDecoder"/>. Trailer field lines follow the header
+        /// The trailer section of one chunked response (RFC 9112 Section 7.1.2), read by
+        /// <see cref="Http11BodyDecoder"/>. Trailer field lines follow the header
         /// rules: an obs-fold continuation line is joined to the previous trailer with SP before the
         /// value is validated (Section 5.2, #1430), so it never creates a field, and it is not counted
         /// against <see cref="MaxHeaderFieldCount"/>; every line's bytes plus CRLF count against
@@ -874,172 +691,6 @@ namespace TurboHTTP.Transport.Http1
                 _pendingFolded = false;
                 _trailers ??= new HttpHeaders();
                 AddResponseTrailerField(_trailers, name, value);
-            }
-        }
-
-        /// <summary>
-        /// Parses a chunk-size line whose CRLF the caller has already checked and removed (the proxy
-        /// CONNECT reply reader). Same rule as the body readers: RFC 9112 Section 7.1
-        /// <c>chunk-size [ chunk-ext ]</c> and nothing else (<see cref="HttpFieldSyntax.TryParseChunkSizeLine(ReadOnlySpan{char}, out long)"/>, #661).
-        /// The message never echoes the line (#650).
-        /// </summary>
-        internal static long ParseChunkSizeLine(string sizeLine)
-        {
-            if (sizeLine == null || !HttpFieldSyntax.TryParseChunkSizeLine(sizeLine.AsSpan(), out var chunkSize))
-                throw Http11ResponseException.Malformed(InvalidChunkSizeMessage);
-
-            return chunkSize;
-        }
-
-        /// <returns>
-        /// A tuple containing the reassembled body (or <c>null</c> for an empty chunked body)
-        /// and any parsed response trailers.
-        /// </returns>
-        private static async Task<(SegmentedBuffer Body, HttpHeaders Trailers)> ReadChunkedBodyAsync(
-            BufferedStreamReader reader,
-            CancellationToken ct)
-        {
-            long totalBodyBytes = 0;
-            // Read 8KB at a time into a temporary rent; copy directly into the segmented buffer.
-            byte[] readBuf = ByteArrayPool.Rent(8192);
-            var segBuffer = new SegmentedBuffer();
-
-            try
-            {
-                while (true)
-                {
-                    var chunkSize = await reader.ReadChunkSizeAsync(ct, maxLength: HttpFieldSyntax.MaxChunkSizeLineLength).ConfigureAwait(false);
-
-                    if (chunkSize == 0)
-                        break;
-
-                    if (chunkSize > MaxResponseBodySize)
-                        throw new IOException("Response body exceeds maximum size");
-
-                    totalBodyBytes += chunkSize;
-                    if (totalBodyBytes > MaxResponseBodySize)
-                        throw new IOException("Response body exceeds maximum size");
-
-                    if (chunkSize > int.MaxValue)
-                        throw new IOException("Chunk size exceeds supported range");
-
-                    int remaining = (int)chunkSize;
-                    while (remaining > 0)
-                    {
-                        int toRead = Math.Min(remaining, readBuf.Length);
-                        await reader.ReadExactAsync(readBuf, 0, toRead, ct).ConfigureAwait(false);
-                        // Write directly into the segmented buffer — no contiguous copy amplification.
-                        segBuffer.Write(new ReadOnlySpan<byte>(readBuf, 0, toRead));
-                        remaining -= toRead;
-                    }
-
-                    // Read and validate trailing CRLF after chunk data (RFC 9112 Section 7.1)
-                    await reader.ReadExpectedCrlfAsync(ct).ConfigureAwait(false);
-                }
-
-                var trailers = await ReadChunkedTrailersAsync(reader, ct).ConfigureAwait(false);
-
-                if (segBuffer.IsEmpty)
-                {
-                    segBuffer.Dispose();
-                    return (null, trailers);
-                }
-
-                return (segBuffer, trailers);
-            }
-            catch
-            {
-                segBuffer.Dispose();
-                throw;
-            }
-            finally
-            {
-                ByteArrayPool.Return(readBuf);
-            }
-        }
-
-        private static async Task<HttpHeaders> ReadChunkedTrailersAsync(
-            BufferedStreamReader reader,
-            CancellationToken ct)
-        {
-            // Caps, obs-fold unfolding and ResponseFieldValidator verdicts: ResponseTrailerSection.
-            var section = default(ResponseTrailerSection);
-            while (true)
-            {
-                // RFC 9112 Section 7.1: the trailer section ends with an empty line.
-                var line = await reader.ReadLineAsync(ct, MaxHeaderLineLength).ConfigureAwait(false);
-                if (line.Length == 0)
-                    return section.Complete();
-
-                section.AddLine(line);
-            }
-        }
-
-        private static async Task<(ReadOnlyMemory<byte> Body, bool BodyFromPool)> ReadFixedBodyAsync(
-            BufferedStreamReader reader,
-            int length,
-            CancellationToken ct)
-        {
-            if (length > MaxResponseBodySize)
-                throw new IOException("Response body exceeds maximum size");
-
-            var buffer = ByteArrayPool.Rent(length);
-            try
-            {
-                await reader.ReadExactAsync(buffer, 0, length, ct).ConfigureAwait(false);
-                return (new ReadOnlyMemory<byte>(buffer, 0, length), true);
-            }
-            catch
-            {
-                ByteArrayPool.Return(buffer);
-                throw;
-            }
-        }
-
-        /// <returns>
-        /// A <see cref="SegmentedBuffer"/> containing the body, or <c>null</c> if the
-        /// server closed the connection without sending any body bytes.
-        /// Callers must check for null before use.
-        /// </returns>
-        private static async Task<SegmentedBuffer> ReadToEndAsync(
-            BufferedStreamReader reader,
-            CancellationToken ct)
-        {
-            byte[] readBuffer = ByteArrayPool.Rent(8192);
-            var segBuffer = new SegmentedBuffer();
-            long totalRead = 0;
-
-            try
-            {
-                while (true)
-                {
-                    int read = await reader.ReadAsync(readBuffer, 0, readBuffer.Length, ct).ConfigureAwait(false);
-                    if (read == 0)
-                        break;
-
-                    totalRead += read;
-                    if (totalRead > MaxResponseBodySize)
-                        throw new IOException("Response body exceeds maximum size");
-
-                    segBuffer.Write(new ReadOnlySpan<byte>(readBuffer, 0, read));
-                }
-
-                if (segBuffer.IsEmpty)
-                {
-                    segBuffer.Dispose();
-                    return null;
-                }
-
-                return segBuffer;
-            }
-            catch
-            {
-                segBuffer.Dispose();
-                throw;
-            }
-            finally
-            {
-                ByteArrayPool.Return(readBuffer);
             }
         }
     }
