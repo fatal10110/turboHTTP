@@ -72,7 +72,7 @@ namespace TurboHTTP.Middleware
                         {
                             var name = field.Name;
                             if (!boundOrigin &&
-                                (IsCredentialHeader(name) ||
+                                (SensitiveHeaders.IsOriginBound(name) ||
                                  RedirectInterceptor.IsListedCrossOriginStrippedHeader(request.Metadata, name)))
                                 continue;
 
@@ -107,17 +107,6 @@ namespace TurboHTTP.Middleware
                     .ConfigureAwait(false);
             };
             return self;
-        }
-
-        /// <summary>
-        /// Headers that carry credentials and must stay with the origin they were configured for
-        /// (the same set <see cref="RedirectInterceptor"/> strips on a cross-origin hop).
-        /// </summary>
-        private static bool IsCredentialHeader(string name)
-        {
-            return string.Equals(name, "Authorization", StringComparison.OrdinalIgnoreCase) ||
-                   string.Equals(name, "Proxy-Authorization", StringComparison.OrdinalIgnoreCase) ||
-                   string.Equals(name, "Cookie", StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>
