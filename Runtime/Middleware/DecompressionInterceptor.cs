@@ -97,18 +97,17 @@ namespace TurboHTTP.Middleware
                     !request.Headers.Contains("Range") &&
                     !request.Headers.Contains("If-Range"))
                 {
-                    requestForNext = request.CopyWithSharedContent();
+                    requestForNext = request.CreateDerived();
                     requestForNext.WithHeader("Accept-Encoding", "gzip, deflate");
                 }
 
                 // Copy on the context while it is dispatched, caller's request restored after, copy
                 // disposed when next() fails (#758).
-                await RequestRewriteDispatch.DispatchAsync(
+                await context.DispatchDerivedAsync(
                     next,
                     request,
                     requestForNext,
                     new DecompressionHandler(handler, _maxDecompressedBodySizeBytes, cancellationToken),
-                    context,
                     cancellationToken).ConfigureAwait(false);
             }
         }

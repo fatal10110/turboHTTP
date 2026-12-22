@@ -55,7 +55,7 @@ namespace TurboHTTP.Unity.Mobile
                 var adaptedTimeout = AdaptTimeout(request.Timeout, timeoutMultiplier, _policy.MinTimeout, _policy.MaxTimeout);
                 if (adaptedTimeout != request.Timeout)
                 {
-                    requestForNext = request.CopyWithSharedContent();
+                    requestForNext = request.CreateDerived();
                     requestForNext.SetTimeoutInternal(adaptedTimeout);
                 }
             }

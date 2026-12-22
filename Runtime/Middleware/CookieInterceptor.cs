@@ -82,7 +82,7 @@ namespace TurboHTTP.Middleware
                     if (!string.IsNullOrEmpty(jarCookieHeader))
                     {
                         var merged = MergeCookieHeaders(request.Headers.Get("Cookie"), jarCookieHeader);
-                        requestForNext = request.CopyWithSharedContent();
+                        requestForNext = request.CreateDerived();
                         try
                         {
                             requestForNext.WithHeader("Cookie", merged);
@@ -99,12 +99,11 @@ namespace TurboHTTP.Middleware
 
                 // Copy on the context while it is dispatched, caller's request restored after, copy
                 // disposed when next() fails (#758).
-                await RequestRewriteDispatch.DispatchAsync(
+                await context.DispatchDerivedAsync(
                     next,
                     request,
                     requestForNext,
                     new CookieHandler(handler, _jar, requestForNext.Uri),
-                    context,
                     cancellationToken).ConfigureAwait(false);
             };
         }

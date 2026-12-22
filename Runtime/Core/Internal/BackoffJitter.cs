@@ -5,7 +5,8 @@ using System.Threading;
 namespace TurboHTTP.Core.Internal
 {
     /// <summary>
-    /// Shared source of backoff jitter for retry and reconnect policies.
+    /// Source of backoff jitter for reconnect policies. The Retry module has its own copy, <c>RetryJitter</c>,
+    /// because it sees no Core internals (#76).
     /// <para>Each thread owns its own <see cref="Random"/> (<see cref="ThreadStaticAttribute"/>), so
     /// no lock is taken per call. Seeds combine a process-wide <see cref="Interlocked"/> counter
     /// with a GUID-derived value, so threads created on the same tick (or processes started on the

@@ -252,7 +252,7 @@ namespace TurboHTTP.Transport.Proxy
             }
 
             return request
-                .CopyWithSharedContent()
+                .CreateDerived()
                 .WithHeaders(headers)
                 .WithMetadata(metadata);
         }
@@ -271,7 +271,7 @@ namespace TurboHTTP.Transport.Proxy
             var headers = request.Headers.Clone();
             headers.Remove("Proxy-Authorization");
             return request
-                .CopyWithSharedContent()
+                .CreateDerived()
                 .WithHeaders(headers);
         }
 
@@ -286,7 +286,7 @@ namespace TurboHTTP.Transport.Proxy
             headers.Remove("Proxy-Authorization");
 
             return request
-                .CopyWithSharedContent()
+                .CreateDerived()
                 .WithHeaders(headers)
                 .WithMetadata(metadata);
         }
