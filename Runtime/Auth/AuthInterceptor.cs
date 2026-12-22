@@ -170,8 +170,12 @@ namespace TurboHTTP.Auth
             if (next == null)
                 throw new ArgumentNullException(nameof(next));
 
-            return async (request, handler, context, cancellationToken) =>
+            DispatchFunc self = null;
+            self = async (request, handler, context, cancellationToken) =>
             {
+                // A copy the interceptor before this one made for us is changed in place (#785).
+                var ownsRequest = request.TryTakeHandOff(self);
+
                 // Bind the redirect guard first, even for a request that is passed through: a skipped
                 // first hop (e.g. caller-set Authorization) must still pin the origin, or a later
                 // cross-origin redirect hop would bind to the other host and receive the token.
@@ -182,6 +186,8 @@ namespace TurboHTTP.Auth
                     !IsAllowedOrigin(request.Uri) ||
                     !IsProtectedTarget(request.Uri))
                 {
+                    if (ownsRequest)
+                        request.HandOffTo(next);
                     await next(request, handler, context, cancellationToken).ConfigureAwait(false);
                     return;
                 }
@@ -192,15 +198,19 @@ namespace TurboHTTP.Auth
                 if (_invalidator == null || string.IsNullOrEmpty(token) ||
                     request.Content.Replayability == RequestBodyReplayability.NonReplayable)
                 {
-                    await DispatchWithTokenAsync(next, request, token, handler, context, cancellationToken)
+                    await DispatchWithTokenAsync(
+                        next, request, ownsRequest, token, handler, context, cancellationToken)
                         .ConfigureAwait(false);
                     return;
                 }
 
                 // RFC 6750 section 3.1 / RFC 9110 section 15.5.2: a 401 to a request that carried the
                 // token refuses that token. Replace it once and resend; the second answer is final.
+                // Each attempt sends its own copy, also of a request that was handed over: the second attempt
+                // needs the request as it was received, without the first attempt's token and cookies.
                 var detector = new UnauthorizedRetryHandler(handler, request.Uri, cancellationToken);
-                await DispatchWithTokenAsync(next, request, token, detector, context, cancellationToken)
+                await DispatchWithTokenAsync(
+                    next, request, ownsRequest: false, token, detector, context, cancellationToken)
                     .ConfigureAwait(false);
                 if (!detector.Rejected)
                     return;
@@ -208,14 +218,17 @@ namespace TurboHTTP.Auth
                 var replacement = await GetProviderTokenAsync(request, token, cancellationToken)
                     .ConfigureAwait(false);
                 detector.BeginFinalAttempt();
-                await DispatchWithTokenAsync(next, request, replacement, detector, context, cancellationToken)
+                await DispatchWithTokenAsync(
+                    next, request, ownsRequest: false, replacement, detector, context, cancellationToken)
                     .ConfigureAwait(false);
             };
+            return self;
         }
 
         private async Task DispatchWithTokenAsync(
             DispatchFunc next,
             UHttpRequest request,
+            bool ownsRequest,
             string token,
             IHttpHandler handler,
             RequestContext context,
@@ -230,14 +243,17 @@ namespace TurboHTTP.Auth
                     throw new ArgumentException("Auth token must not contain CR or LF characters");
 
                 authorization = BuildAuthorizationValue(token);
-                requestForNext = request.CreateDerived();
+                if (!ownsRequest)
+                    requestForNext = request.CreateDerived();
                 try
                 {
                     requestForNext.WithHeader("Authorization", authorization);
                 }
                 catch
                 {
-                    requestForNext.Dispose();
+                    // A handed-over request is disposed by the interceptor that made it.
+                    if (!ownsRequest)
+                        requestForNext.Dispose();
                     throw;
                 }
             }
@@ -252,6 +268,9 @@ namespace TurboHTTP.Auth
                 if (authorization != null)
                     RedirectHopObservers.Add(context, this);
             }
+
+            if (ownsRequest || !ReferenceEquals(requestForNext, request))
+                requestForNext.HandOffTo(next);
 
             // Copy on the context while it is dispatched, caller's request restored after (also
             // before a 401 retry), copy disposed when next() fails (#758).

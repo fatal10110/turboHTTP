@@ -66,13 +66,21 @@ namespace TurboHTTP.Middleware
             if (next == null)
                 throw new ArgumentNullException(nameof(next));
 
-            return (request, handler, context, cancellationToken) =>
+            DispatchFunc self = null;
+            self = (request, handler, context, cancellationToken) =>
             {
+                // A copy the interceptor before this one made for us is changed in place (#785).
+                var ownsRequest = request.TryTakeHandOff(self);
                 if (!_automaticDecompression || IsDecompressionDisabled(request))
+                {
+                    if (ownsRequest)
+                        request.HandOffTo(next);
                     return next(request, handler, context, cancellationToken);
+                }
 
-                return InvokeAsync(request, handler, context, cancellationToken);
+                return InvokeAsync(request, ownsRequest, handler, context, cancellationToken);
             };
+            return self;
 
             // A request that opted out (the file downloader's resumable downloads, #1026) keeps the
             // representation's wire bytes: a byte offset into a decoded body names no wire byte.
@@ -85,6 +93,7 @@ namespace TurboHTTP.Middleware
 
             async Task InvokeAsync(
                 UHttpRequest request,
+                bool ownsRequest,
                 IHttpHandler handler,
                 RequestContext context,
                 CancellationToken cancellationToken)
@@ -97,9 +106,13 @@ namespace TurboHTTP.Middleware
                     !request.Headers.Contains("Range") &&
                     !request.Headers.Contains("If-Range"))
                 {
-                    requestForNext = request.CreateDerived();
+                    if (!ownsRequest)
+                        requestForNext = request.CreateDerived();
                     requestForNext.WithHeader("Accept-Encoding", "gzip, deflate");
                 }
+
+                if (ownsRequest || !ReferenceEquals(requestForNext, request))
+                    requestForNext.HandOffTo(next);
 
                 // Copy on the context while it is dispatched, caller's request restored after, copy
                 // disposed when next() fails (#758).
