@@ -379,7 +379,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 var queue = idle.GetOrAdd(key, _ => new ConcurrentQueue<PooledConnection>());
                 queue.Enqueue(failingConn);
 
-                var responseResult = await client.Get($"http://127.0.0.1:{server.Port}/").SendBufferedAsync();
+                using var responseResult = await client.Get($"http://127.0.0.1:{server.Port}/").SendBufferedAsync();
                 Assert.AreEqual(HttpStatusCode.OK, responseResult.StatusCode);
                 Assert.GreaterOrEqual(server.AcceptCount, 2);
             });
@@ -1257,7 +1257,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                     DisposeTransport = true
                 });
 
-                var warmup = await client.Get($"http://127.0.0.1:{server.Port}/").SendBufferedAsync();
+                using var warmup = await client.Get($"http://127.0.0.1:{server.Port}/").SendBufferedAsync();
                 Assert.AreEqual(HttpStatusCode.OK, warmup.StatusCode);
 
                 var payload = new byte[256 * 1024];
@@ -1696,6 +1696,7 @@ namespace TurboHTTP.Tests.Transport.Http1
         }
 
         [Test]
+        [Property(PoolLeakCheck.DeliberateAbandonProperty, "body read pending when the request times out (#345)")]
         public void RawSocketTransport_BufferedBodyRead_StillRespectsRequestTimeout()
         {
             AssertAsync.Run(async () =>
@@ -1797,6 +1798,7 @@ namespace TurboHTTP.Tests.Transport.Http1
         }
 
         [Test]
+        [Property(PoolLeakCheck.DeliberateAbandonProperty, "body read pending when the caller cancels (#345)")]
         public void RawSocketTransport_StreamingBodyRead_UserCancellation_ClosesConnection()
         {
             AssertAsync.Run(async () =>
@@ -1903,8 +1905,8 @@ namespace TurboHTTP.Tests.Transport.Http1
                     DisposeTransport = true
                 });
 
-                var first = await client.Get($"http://127.0.0.1:{server.Port}/").SendBufferedAsync();
-                var second = await client.Get($"http://127.0.0.1:{server.Port}/").SendBufferedAsync();
+                using var first = await client.Get($"http://127.0.0.1:{server.Port}/").SendBufferedAsync();
+                using var second = await client.Get($"http://127.0.0.1:{server.Port}/").SendBufferedAsync();
 
                 Assert.AreEqual(HttpStatusCode.OK, first.StatusCode);
                 Assert.AreEqual(HttpStatusCode.OK, second.StatusCode);
@@ -1945,7 +1947,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                     Proxy = proxySettings
                 });
 
-                var response = await client.Get("http://origin.example.com/resource?id=42").SendBufferedAsync();
+                using var response = await client.Get("http://origin.example.com/resource?id=42").SendBufferedAsync();
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
                 Assert.AreEqual("GET http://origin.example.com/resource?id=42 HTTP/1.1", requestLine);
                 Assert.IsNull(proxyAuth);

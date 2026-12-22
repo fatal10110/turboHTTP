@@ -495,8 +495,9 @@ namespace TurboHTTP.WebSocket
                 // (and disposed the stream): report it instead of starting the loops on it (#1135).
                 lifecycleToken.ThrowIfCancellationRequested();
 
-                // The captured token: an abort from here on clears _lifecycleCts. The loop can run to its end
-                // synchronously (a Close frame and EOF right behind the 101), finalizing before it returns.
+                // The captured token: an abort from here on clears _lifecycleCts. The loop runs on the pool
+                // (#1652) and can reach its end (a Close frame and EOF right behind the 101) before the rest of
+                // this method does, so the connection may already be finalized below.
                 Volatile.Write(ref _receiveLoopTask, ReceiveLoopAsync(lifecycleToken));
 
                 // The idle timer runs on its own, so IdleTimeout holds with PingInterval zero (#1137). Both

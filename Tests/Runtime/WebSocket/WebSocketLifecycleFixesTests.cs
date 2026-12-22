@@ -33,8 +33,9 @@ namespace TurboHTTP.Tests.WebSocket
             GC.Collect();
         }
 
-        // #1138: the receive loop runs to its end synchronously (Close frame and EOF right behind the 101), so
-        // FinalizeClose runs before ConnectAsync starts the timers. The timer source must not outlive it.
+        // #1138: the receive loop runs to its end without waiting (Close frame and EOF right behind the 101), on the
+        // pool (#1652), so FinalizeClose runs before, while or after ConnectAsync starts the timers. The timer
+        // source must not outlive it in any of these orders.
         [Test]
         public void Connect_CloseAndEofBehind101_ReportsPeerStatus_AndReleasesTimerSource()
         {
@@ -48,12 +49,21 @@ namespace TurboHTTP.Tests.WebSocket
                 var connection = new WebSocketConnection();
                 Exception error = null;
                 connection.Error += (_, ex) => error = ex;
+                var closed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                connection.StateChanged += (_, state) =>
+                {
+                    if (state == WebSocketState.Closed)
+                        closed.TrySetResult(true);
+                };
                 try
                 {
                     await connection.ConnectAsync(TestUri, transport, options, CancellationToken.None)
                         .ConfigureAwait(false);
+                    await WebSocketReceiveBackpressureTests.WaitWithTimeout(
+                            closed.Task, TimeSpan.FromSeconds(10), "The connection did not close.")
+                        .ConfigureAwait(false);
 
-                    Assert.IsTrue(transport.Stream.EndOfStreamRead, "The receive loop did not reach EOF in the connect.");
+                    Assert.IsTrue(transport.Stream.EndOfStreamRead, "The receive loop did not reach EOF.");
                     Assert.AreEqual(WebSocketState.Closed, connection.State);
                     Assert.AreEqual((WebSocketCloseCode)4001, connection.CloseStatus?.Code);
                     Assert.AreEqual("bye", connection.CloseStatus?.Reason);

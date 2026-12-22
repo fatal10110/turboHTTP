@@ -250,6 +250,10 @@ namespace TurboHTTP.WebSocket
 
         private async Task ReceiveLoopAsync(CancellationToken ct)
         {
+            // #1652: a transport whose reads complete at once would otherwise run the loop, and with it the close
+            // events, on the stack of the ConnectAsync call that starts it. Once per connection, not per frame.
+            await new ThreadPoolHop();
+
             // The loop holds a resource reference so FinalizeClose on another thread cannot dispose the
             // extensions or reset the assembler while a frame is being processed (#84).
             if (!TryAcquireResources())
