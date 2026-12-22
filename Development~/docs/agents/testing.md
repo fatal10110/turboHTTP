@@ -64,7 +64,7 @@ in `tooling.md`.
   checks the policy before it calls the transport (#1649): call `AllowLoopbackCleartext()` on its
   `WebSocketConnectionOptions`, or on the `UHttpClientOptions` when it connects through the client. Only
   tests of the policy itself set `AllowCleartext` directly on WebSocket options. Without the opt-in the
-  test passes only in the Editor, and CI does not catch it: `unit` runs with the Editor default.
+  test fails only on iOS and Android players, and CI does not catch it: the default is true everywhere else.
 - Player-safe test data (#321): write files under `TestTempPath.Root` or `TestTempPath.NewDirectory`
   (`Tests/Runtime/Support/TestTempPath.cs`), never `Path.GetTempPath()`, which is the unwritable
   `/data/local/tmp` in an Android player. Build NUL-containing strings at run time
