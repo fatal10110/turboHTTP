@@ -40,12 +40,6 @@ namespace TurboHTTP.Transport.Http1
         /// </summary>
         internal bool HasTransferCoding => HttpFieldList.HasMembers(Headers.GetValues("Transfer-Encoding"));
 
-        /// <summary>
-        /// True when the final transfer coding of the combined list is <c>chunked</c>, whatever
-        /// precedes it: the drain only needs the framing (RFC 9112 section 6.3 rule 4).
-        /// </summary>
-        public bool IsChunked => HttpFieldList.LastMemberIs(Headers.GetValues("Transfer-Encoding"), "chunked");
-
         /// <summary>True when the reply carries a Content-Length field.</summary>
         public bool HasContentLength => Headers.Contains("Content-Length");
 
@@ -281,8 +275,8 @@ namespace TurboHTTP.Transport.Http1
         /// whether such a connection can be reused.
         /// </summary>
         /// <exception cref="UHttpException">
-        /// <see cref="UHttpErrorType.NetworkError"/> on EOF inside the body, invalid framing, a
-        /// non-chunked Transfer-Encoding, or a body larger than <see cref="MaxDrainBytes"/>.
+        /// <see cref="UHttpErrorType.NetworkError"/> on EOF inside the body, invalid framing, any
+        /// Transfer-Encoding, or a body larger than <see cref="MaxDrainBytes"/>.
         /// </exception>
         /// <remarks>Cancellation abandons a pending read as <see cref="ReadAsync"/> does (#293).</remarks>
         public static Task DrainBodyAsync(Stream stream, ConnectReply reply, CancellationToken ct)
@@ -299,27 +293,20 @@ namespace TurboHTTP.Transport.Http1
 
         private static async Task DrainBodyCoreAsync(Stream stream, ConnectReply reply, CancellationToken ct)
         {
-
-            const string drainLimitMessage = "Proxy CONNECT response body is too large to drain.";
+            // RFC 9112 section 6.3: Transfer-Encoding overrides Content-Length, so that length does not
+            // delimit the body. CanRetryOnSameConnection refuses such a reply; the retry uses a new connection.
             if (reply.HasTransferCoding)
             {
-                // RFC 9112 section 6.3: Transfer-Encoding overrides Content-Length; a final coding
-                // other than chunked means the body runs to connection close.
-                if (!reply.IsChunked)
-                {
-                    throw Fail(
-                        Http11FailureKind.UnsupportedFraming,
-                        "Proxy CONNECT response used an unsupported Transfer-Encoding. " +
-                        "The connection cannot be safely reused.");
-                }
-
-                using var chunkedReader = new LineReader(stream, MaxDrainBytes, drainLimitMessage);
-                await DrainChunkedAsync(chunkedReader, ct).ConfigureAwait(false);
-                return;
+                throw Fail(
+                    Http11FailureKind.UnsupportedFraming,
+                    "Proxy CONNECT response used an unsupported Transfer-Encoding. " +
+                    "The connection cannot be safely reused.");
             }
 
             if (!reply.HasContentLength)
                 return;
+
+            const string drainLimitMessage = "Proxy CONNECT response body is too large to drain.";
 
             // Every value counts: a non-decimal or conflicting Content-Length fails (#624).
             if (!reply.TryGetContentLength(out var length))
@@ -333,56 +320,8 @@ namespace TurboHTTP.Transport.Http1
             await reader.SkipAsync((int)length, ct).ConfigureAwait(false);
         }
 
-        private static async Task DrainChunkedAsync(LineReader reader, CancellationToken ct)
-        {
-            while (true)
-            {
-                // RFC 9112 section 7.1: chunk-size and delimiter lines end in CRLF (#661).
-                var sizeLine = await reader.ReadLineAsync(ct, requireCrlf: true).ConfigureAwait(false);
-                if (sizeLine == null)
-                    throw Fail("Unexpected EOF while draining proxy CONNECT response body.");
-
-                long chunkSize;
-                try
-                {
-                    chunkSize = Http11ResponseParser.ParseChunkSizeLine(sizeLine);
-                }
-                catch (Http11ResponseException ex)
-                {
-                    throw Http11Failure.ResponseFailure(
-                        Http11FailureKind.MalformedResponse,
-                        "Invalid chunked proxy CONNECT response body.",
-                        ex);
-                }
-
-                if (chunkSize < 0 || chunkSize > MaxDrainBytes)
-                    throw Fail("Proxy CONNECT response body is too large to drain.");
-
-                if (chunkSize == 0)
-                {
-                    // Trailer section, ended by a blank line.
-                    while (true)
-                    {
-                        var trailer = await reader.ReadLineAsync(ct).ConfigureAwait(false);
-                        if (trailer == null)
-                            throw Fail("Unexpected EOF while draining proxy CONNECT response body.");
-                        if (trailer.Length == 0)
-                            return;
-                    }
-                }
-
-                await reader.SkipAsync((int)chunkSize, ct).ConfigureAwait(false);
-
-                var delimiter = await reader.ReadLineAsync(ct, requireCrlf: true).ConfigureAwait(false);
-                if (delimiter == null || delimiter.Length != 0)
-                    throw Fail(ChunkedFramingMessage);
-            }
-        }
-
         // Every reply fault maps through the shared HTTP/1.1 mapping (#669): a NetworkError whose
         // inner Http11ResponseException carries the kind.
-        private const string ChunkedFramingMessage = "Invalid chunked proxy CONNECT response body framing.";
-
         private static readonly string HeaderBudgetMessage =
             "Proxy CONNECT response header block exceeded " + MaxHeaderBytes + " bytes.";
 
@@ -417,10 +356,9 @@ namespace TurboHTTP.Transport.Http1
             /// Reads one line without its terminator. Returns null on EOF before the first byte of
             /// the line; EOF inside a line is an error. A bare CR (a CR not followed by LF) fails as
             /// MalformedResponse, the same verdict as the main HTTP/1.1 parser (RFC 9112 section 2.2
-            /// allows rejecting it; #624). With <paramref name="requireCrlf"/> (chunk-size and
-            /// chunk-data delimiter lines, RFC 9112 section 7.1) a bare LF fails as well.
+            /// allows rejecting it; #624).
             /// </summary>
-            public async Task<string> ReadLineAsync(CancellationToken ct, bool requireCrlf = false)
+            public async Task<string> ReadLineAsync(CancellationToken ct)
             {
                 var count = 0;
                 var pendingCr = false;
@@ -437,9 +375,6 @@ namespace TurboHTTP.Transport.Http1
 
                     Charge(1);
                     var b = _single[0];
-                    if (requireCrlf && (b == (byte)'\n') != pendingCr)
-                        throw Fail(ChunkedFramingMessage);
-
                     if (b == (byte)'\n')
                         return count == 0 ? string.Empty : EncodingHelper.Latin1.GetString(_line, 0, count);
 

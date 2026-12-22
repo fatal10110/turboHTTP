@@ -61,7 +61,7 @@ namespace TurboHTTP.Tests.Transport
                 var bytes = Encoding.ASCII.GetBytes(sb.ToString());
                 using var stream = new CountingReadStream(bytes);
 
-                var parsed = await Http11ResponseParser.ParseAsync(stream, HttpMethod.GET, CancellationToken.None);
+                var parsed = await Http11TestResponse.ReadAsync(stream);
 
                 Assert.AreEqual((int)HttpStatusCode.OK, parsed.StatusCode);
                 Assert.AreEqual("Hello", Encoding.ASCII.GetString(parsed.Body.Span));

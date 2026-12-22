@@ -114,20 +114,9 @@ namespace TurboHTTP.Tests.Transport.Tls
 
         private static async Task<string> ParseBodyAsync(Stream stream)
         {
-            var parsed = await Http11ResponseParser.ParseAsync(stream, HttpMethod.GET, CancellationToken.None)
-                .ConfigureAwait(false);
-            try
-            {
-                Assert.AreEqual((int)HttpStatusCode.OK, parsed.StatusCode);
-                var collected = new MemoryStream();
-                foreach (var segment in parsed.EnumerateBodySegments())
-                    collected.Write(segment.ToArray(), 0, segment.Length);
-                return Encoding.ASCII.GetString(collected.ToArray());
-            }
-            finally
-            {
-                parsed.ReleaseBodyBuffers();
-            }
+            var parsed = await Http11TestResponse.ReadAsync(stream).ConfigureAwait(false);
+            Assert.AreEqual((int)HttpStatusCode.OK, parsed.StatusCode);
+            return Encoding.ASCII.GetString(parsed.Body.Span);
         }
 
         /// <summary>

@@ -13,7 +13,7 @@ namespace TurboHTTP.Tests.Transport
     /// <summary>
     /// HTTP/1.1 response parser hardening: the head budget charges every line its bytes plus CRLF
     /// and caps the field count (#647); errors never echo peer bytes (#650); chunk-size lines follow
-    /// RFC 9112 Section 7.1 exactly, in the body readers and the proxy CONNECT reply reader (#661).
+    /// RFC 9112 Section 7.1 exactly (#661).
     /// </summary>
     [TestFixture]
     public class Http11ParserHardeningTests
@@ -21,23 +21,11 @@ namespace TurboHTTP.Tests.Transport
         private const string ChunkedHead = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
         private const int HeadBudget = 102400;
 
-        private static async Task<ParsedResponse> ParseAsync(string response)
-        {
-            using var ms = new MemoryStream(Encoding.ASCII.GetBytes(response));
-            var parsed = await Http11ResponseParser.ParseAsync(ms, HttpMethod.GET, CancellationToken.None);
-            if (parsed.SegmentedBody != null || parsed.BodyFromPool)
-            {
-                var copy = parsed.SegmentedBody != null ? parsed.SegmentedBody.ToArray() : parsed.Body.ToArray();
-                parsed.ReleaseBodyBuffers();
-                parsed.Body = copy;
-            }
+        private static Task<Http11TestResponse> ParseAsync(string response) => Http11TestResponse.ReadAsync(response);
 
-            return parsed;
-        }
-
-        private static ParsedResponse AssertParses(string response)
+        private static Http11TestResponse AssertParses(string response)
         {
-            ParsedResponse parsed = null;
+            Http11TestResponse parsed = null;
             AssertAsync.Run(async () => parsed = await ParseAsync(response));
             Assert.IsNotNull(parsed);
             return parsed;
@@ -142,7 +130,7 @@ namespace TurboHTTP.Tests.Transport
         }
 
         [Test]
-        public void Trailers_FieldCountCapped_BufferedParser()
+        public void Trailers_FieldCountCapped_WholeResponse()
         {
             var cap = Http11ResponseParser.MaxHeaderFieldCount;
             AssertParses(ChunkedHead + "1\r\nA\r\n0\r\n" + Repeat("a:\r\n", cap) + "\r\n");
@@ -206,8 +194,8 @@ namespace TurboHTTP.Tests.Transport
             Assert.AreEqual("Invalid chunk size", ex.Message);
             AssertNoPeerBytes(Http11Failure.TryMap(ex).HttpError.Message);
 
-            var lineEx = Assert.Throws<Http11ResponseException>(
-                () => Http11ResponseParser.ParseChunkSizeLine("fffffffffffffffffffff\u0001"));
+            var lineEx = AssertAsync.ThrowsAsync<Http11ResponseException>(
+                () => Http11TestResponse.ReadChunkSizeAsync("fffffffffffffffffffff\u0001"));
             Assert.AreEqual("Invalid chunk size", lineEx.Message);
         }
 
@@ -227,6 +215,7 @@ namespace TurboHTTP.Tests.Transport
         [TestCase("5;a\u0001\r\nhello\r\n0\r\n\r\n", TestName = "ChunkLine_ControlInExtension_Rejected")]
         [TestCase("5;a b\r\nhello\r\n0\r\n\r\n", TestName = "ChunkLine_ExtensionGarbage_Rejected")]
         [TestCase("5\r\nhello\r\n0\n\r\n", TestName = "ChunkLine_LastChunkBareLf_Rejected")]
+        [TestCase("5\r\nhello\n0\r\n\r\n", TestName = "ChunkDelimiter_BareLf_Rejected")]
         public void ChunkSizeLine_MalformedShape_IsRejected(string body)
         {
             AssertMalformed(ChunkedHead + body);
@@ -238,6 +227,7 @@ namespace TurboHTTP.Tests.Transport
         [TestCase("5;a=b;c\r\n", TestName = "ChunkLine_TwoExtensions_Accepted")]
         [TestCase("5 ; a = b\r\n", TestName = "ChunkLine_BwsAroundExtension_Accepted")]
         [TestCase("5\t;a=\"x;y\\\"z\"\r\n", TestName = "ChunkLine_QuotedExtensionValue_Accepted")]
+        [TestCase("5 ;a=\"b\"\r\n", TestName = "ChunkLine_BwsBeforeQuotedExtension_Accepted")]
         public void ChunkSizeLine_ValidShape_IsAccepted(string sizeLine)
         {
             var parsed = AssertParses(ChunkedHead + sizeLine + "hello\r\n0\r\n\r\n");
@@ -256,35 +246,6 @@ namespace TurboHTTP.Tests.Transport
                 reader.BeginBody();
                 await reader.ReadChunkSizeAsync(CancellationToken.None, 256);
             });
-        }
-
-        [TestCase("5\nhello\r\n0\r\n\r\n", TestName = "ConnectChunkLine_BareLf_Rejected")]
-        [TestCase("5\r;x\r\nhello\r\n0\r\n\r\n", TestName = "ConnectChunkLine_BareCr_Rejected")]
-        [TestCase(" 5\r\nhello\r\n0\r\n\r\n", TestName = "ConnectChunkLine_LeadingSpace_Rejected")]
-        [TestCase("5 6\r\nhello\r\n0\r\n\r\n", TestName = "ConnectChunkLine_TrailingGarbage_Rejected")]
-        [TestCase("5\r\nhello\n0\r\n\r\n", TestName = "ConnectChunkLine_DelimiterBareLf_Rejected")]
-        public void ConnectReply_MalformedChunkSizeLine_IsRejected(string body)
-        {
-            var ex = AssertAsync.ThrowsAsync<UHttpException>(() => DrainConnectBodyAsync(body));
-            var cause = ex.HttpError.InnerException as Http11ResponseException;
-            Assert.IsNotNull(cause, "expected a response fault");
-            Assert.AreEqual(Http11FailureKind.MalformedResponse, cause.Kind);
-            AssertNoPeerBytes(ex.HttpError.Message);
-        }
-
-        [Test]
-        public void ConnectReply_ValidChunkedBody_IsDrained()
-        {
-            AssertAsync.Run(() => DrainConnectBodyAsync("5 ;a=\"b\"\r\nhello\r\n0\r\nX-T: y\r\n\r\n"));
-        }
-
-        private static Task DrainConnectBodyAsync(string body)
-        {
-            var headers = new HttpHeaders();
-            headers.Set("Transfer-Encoding", "chunked");
-            var reply = new ConnectReply(407, headers);
-            return ConnectReplyReader.DrainBodyAsync(
-                new MemoryStream(Encoding.ASCII.GetBytes(body)), reply, CancellationToken.None);
         }
     }
 }

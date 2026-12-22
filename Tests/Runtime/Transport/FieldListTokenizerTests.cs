@@ -148,13 +148,11 @@ namespace TurboHTTP.Tests.Transport
         }
 
         [Test]
-        public void ConnectReply_FinalCoding_UsesListRule()
+        public void ConnectReply_HasTransferCoding_UsesListRule()
         {
-            // Before #654 the final coding was the text after the last comma, trimmed with
-            // string.Trim: an empty last member hid "chunked", and U+00A0 was stripped.
-            Assert.IsTrue(Reply("Transfer-Encoding", "chunked,").IsChunked);
-            Assert.IsTrue(Reply("Transfer-Encoding", "gzip, chunked").IsChunked);
-            Assert.IsFalse(Reply("Transfer-Encoding", "chunked\u00A0").IsChunked);
+            // An empty list member is no coding (RFC 9110 section 5.6.1). LastMemberIs_ReadsTheCombinedList covers the final coding.
+            Assert.IsTrue(Reply("Transfer-Encoding", "chunked,").HasTransferCoding);
+            Assert.IsTrue(Reply("Transfer-Encoding", "gzip, chunked").HasTransferCoding);
             Assert.IsFalse(Reply("Transfer-Encoding", " , ").HasTransferCoding);
         }
 

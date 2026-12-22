@@ -204,7 +204,7 @@ namespace TurboHTTP.Transport.Http1
             CancellationToken readToken,
             CancellationToken callerToken)
         {
-            // Same section rules as the buffered parser: caps (#647), obs-fold unfolding (#1430) and
+            // ResponseTrailerSection applies the caps (#647), obs-fold unfolding (#1430) and
             // ResponseFieldValidator verdicts (a malformed line throws, a prohibited trailer is dropped).
             var section = default(Http11ResponseParser.ResponseTrailerSection);
             while (true)

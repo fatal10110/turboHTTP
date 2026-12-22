@@ -54,7 +54,7 @@ namespace TurboHTTP.Tests.Transport
                         "final CONNECT reply with status " + reply.StatusCode);
                     if (reply.TryGetContentLength(out long length))
                         Assert.GreaterOrEqual(length, 0L);
-                    _ = reply.IsChunked;
+                    _ = reply.HasTransferCoding;
                     _ = reply.CanRetryOnSameConnection;
                 }
             }));

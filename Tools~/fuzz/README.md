@@ -6,7 +6,7 @@ does not import this folder.
 
 | Target | Code under test | Input | Accepted failures |
 | --- | --- | --- | --- |
-| `h1-response` | `Http11ResponseParser.ParseAsync`: status line, fields, obs-fold, 1xx, framing, buffered chunked body and trailers (RFC 9112) | `[method][read size][raw response]`, the first byte picks GET, POST, PUT, DELETE, PATCH, HEAD or OPTIONS | `IOException`, `FormatException`, `NotSupportedException`, alone or wrapped in `UHttpException` |
+| `h1-response` | `Http11ResponseParser.ParseHeadAsync`, then `Http11ResponseBodySource`: status line, fields, obs-fold, 1xx, framing, body and trailers (RFC 9112) | `[method][read size][raw response]`, the first byte picks GET, POST, PUT, DELETE, PATCH, HEAD or OPTIONS | `IOException`, `FormatException`, `NotSupportedException`, alone or wrapped in `UHttpException` |
 | `h1-chunked-body` | `Http11ResponseBodySource`: the streaming chunked decoder and trailers | `[read size][chunked body]` | same as above |
 | `hpack` | `HpackDecoder` + Huffman + integer codec + dynamic table (RFC 7541) | `[u16 len][block]...` on one decoder | `HpackDecodingException` |
 | `h2-frames` | `Http2FrameCodec.ReadFrameLeaseAsync`, `Http2Settings.ParsePayload`/`Apply` (RFC 9113 4.1, 4.2, 6.5) | `[read size][server frame stream]` | `IOException` (EOF), `Http2ProtocolException` |

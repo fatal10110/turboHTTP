@@ -343,28 +343,6 @@ namespace TurboHTTP.Transport.Http1
                 throw Http11ResponseException.Malformed("Unexpected data after chunk body (expected CRLF)");
         }
 
-        public async Task ReadExactAsync(byte[] target, int offset, int count, CancellationToken ct)
-        {
-            int copied = 0;
-            while (copied < count)
-            {
-                int read = await ReadAsync(target, offset + copied, count - copied, ct).ConfigureAwait(false);
-                if (read == 0)
-                    throw CreateTruncatedMessageException();
-                copied += read;
-            }
-        }
-
-        public Task<int> ReadAsync(byte[] target, int offset, int count, CancellationToken ct)
-        {
-            if (target == null)
-                throw new ArgumentNullException(nameof(target));
-            if (offset < 0 || count < 0 || offset + count > target.Length)
-                throw new ArgumentOutOfRangeException();
-
-            return ReadAsync(new Memory<byte>(target, offset, count), ct).AsTask();
-        }
-
         public async ValueTask<int> ReadAsync(Memory<byte> destination, CancellationToken ct)
         {
             ThrowIfInHead();

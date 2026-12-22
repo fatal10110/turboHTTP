@@ -1,6 +1,5 @@
 #pragma warning disable UAL0010, UAL0013 // Unity 6.7 domain-reload analyzer (#1327)
 using System;
-using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
@@ -289,10 +288,6 @@ namespace TurboHTTP.Transport
                 throw;
             }
         }
-
-        private static UHttpException MapException(Exception ex) =>
-            ex as UHttpException ??
-            new UHttpException(new UHttpError(UHttpErrorType.NetworkError, ex.Message, ex));
 
         // Replays of one request after HTTP/2 failures that RFC 9113 Section 8.7 marks as unprocessed
         // (REFUSED_STREAM, above a GOAWAY last-stream-id). Bounded so a peer that refuses every stream
@@ -1411,57 +1406,6 @@ namespace TurboHTTP.Transport
             ProxyConnector.TryDrainProxyChallengeBodyAsync(head, ct);
 
         /// <summary>
-        /// Execute a single send attempt on the given lease. Returns the parsed response.
-        /// Caller is responsible for lease disposal.
-        /// </summary>
-        private static async Task<bool> EmitParsedResponseAsync(
-            ParsedResponse parsed,
-            IHttpHandler handler,
-            RequestContext context)
-        {
-            if (parsed == null)
-                throw new ArgumentNullException(nameof(parsed));
-            if (handler == null)
-                throw new ArgumentNullException(nameof(handler));
-            if (context == null)
-                throw new ArgumentNullException(nameof(context));
-
-            var keepAlive = parsed.KeepAlive;
-            var statusCode = parsed.StatusCode;
-            var headers = parsed.Headers;
-
-            var safeHandler = HandlerCallbackSafetyWrapper.Wrap(handler, context);
-            BufferedResponseBodySource bodySource;
-            if (parsed.SegmentedBody != null)
-            {
-                var trailers = parsed.Trailers ?? HttpHeaders.Empty;
-                var copied = parsed.SegmentedBody.AsSequence().ToArray();
-                parsed.ReleaseBodyBuffers();
-                ParsedResponsePool.Return(parsed);
-                bodySource = new BufferedResponseBodySource(copied, trailers);
-            }
-            else
-            {
-                bodySource = new BufferedResponseBodySource(
-                    parsed.Body,
-                    parsed.Trailers ?? HttpHeaders.Empty,
-                    () =>
-                    {
-                        parsed.ReleaseBodyBuffers();
-                        ParsedResponsePool.Return(parsed);
-                    });
-            }
-
-            await safeHandler.OnResponseStartAsync(
-                    statusCode,
-                    headers,
-                    bodySource,
-                    context)
-                .ConfigureAwait(false);
-            return keepAlive;
-        }
-
-        /// <summary>
         /// Raised by <see cref="DispatchOnLeaseAsync"/> for a 417 that <see cref="DispatchCoreAsync"/>
         /// repeats without <c>Expect</c> (#214). A <see cref="UHttpException"/> that is not a network
         /// error, so <see cref="MapDispatchAttemptFailure"/> passes it through unchanged and it still
@@ -1646,20 +1590,6 @@ namespace TurboHTTP.Transport
                 : LeaseDispatchResult.ResponseDelivered;
         }
 
-        private static async Task<bool> DispatchOnStreamAsync(
-            Stream stream,
-            UHttpRequest request,
-            IHttpHandler handler,
-            RequestContext context,
-            Http11RequestWriteState requestWriteState,
-            CancellationToken ct,
-            StreamingOptions streamingOptions)
-        {
-            var parsed = await SendOnStreamAsync(stream, request, context, requestWriteState, ct, streamingOptions)
-                .ConfigureAwait(false);
-            return await EmitParsedResponseAsync(parsed, handler, context).ConfigureAwait(false);
-        }
-
         private static async Task EmitParsedResponseHeadAsync(
             ParsedResponseHead head,
             ConnectionLease lease,
@@ -1781,38 +1711,6 @@ namespace TurboHTTP.Transport
             }
 
             return false;
-        }
-
-        private static async Task<ParsedResponse> SendOnStreamAsync(
-            Stream stream,
-            UHttpRequest request,
-            RequestContext context,
-            Http11RequestWriteState requestWriteState,
-            CancellationToken ct,
-            StreamingOptions streamingOptions)
-        {
-            context.RecordEvent("TransportSending");
-            try
-            {
-                await Http11RequestSerializer.SerializeAsync(
-                        request,
-                        stream,
-                        ct,
-                        requestWriteState,
-                        streamingOptions)
-                    .ConfigureAwait(false);
-            }
-            finally
-            {
-                Http11Exchange.RecordRequestBodyBytesSent(context, requestWriteState);
-            }
-
-            context.RecordEvent("TransportReceiving");
-            var parsed = await Http11ResponseParser.ParseAsync(stream, request.Method, ct)
-                .ConfigureAwait(false);
-
-            context.RecordEvent("TransportComplete");
-            return parsed;
         }
 
         internal bool HasHttp2Connection(string host, int port)

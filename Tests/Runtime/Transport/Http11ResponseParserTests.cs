@@ -15,57 +15,13 @@ namespace TurboHTTP.Tests.Transport
     [TestFixture]
     public class Http11ResponseParserTests
     {
-        private static ParsedResponse NormalizeBodyForAssertions(ParsedResponse parsed)
-        {
-            if (parsed == null)
-                return parsed;
+        private static Task<Http11TestResponse> ParseAsync(string response, HttpMethod method = HttpMethod.GET) =>
+            Http11TestResponse.ReadAsync(response, method);
 
-            if (parsed.SegmentedBody == null && !parsed.BodyFromPool)
-                return parsed;
-
-            var copiedBody = parsed.SegmentedBody != null
-                ? parsed.SegmentedBody.ToArray()
-                : parsed.Body.ToArray();
-
-            parsed.ReleaseBodyBuffers();
-            parsed.Body = copiedBody;
-
-            return parsed;
-        }
-
-        private static async Task<ParsedResponse> ParseAsync(string response, HttpMethod method = HttpMethod.GET)
-        {
-            var bytes = Encoding.ASCII.GetBytes(response);
-            using var ms = new MemoryStream(bytes);
-            var parsed = await Http11ResponseParser.ParseAsync(ms, method, CancellationToken.None);
-            return NormalizeBodyForAssertions(parsed);
-        }
-
-        private static async Task<ParsedResponse> ParseAsync(byte[] responseBytes, HttpMethod method = HttpMethod.GET)
-        {
-            using var ms = new MemoryStream(responseBytes);
-            var parsed = await Http11ResponseParser.ParseAsync(ms, method, CancellationToken.None);
-            return NormalizeBodyForAssertions(parsed);
-        }
-
-        private static async Task<ParsedResponse> ParseFragmentedAsync(
-            byte[] responseBytes,
-            int[] chunkSizes,
-            HttpMethod method = HttpMethod.GET)
+        private static async Task<Http11TestResponse> ParseFragmentedAsync(byte[] responseBytes, int[] chunkSizes)
         {
             using var stream = new FragmentedReadStream(responseBytes, chunkSizes);
-            var parsed = await Http11ResponseParser.ParseAsync(stream, method, CancellationToken.None);
-            return NormalizeBodyForAssertions(parsed);
-        }
-
-        private static async Task<ParsedResponse> ParseViaHeadStagesAsync(
-            byte[] responseBytes,
-            HttpMethod method = HttpMethod.GET)
-        {
-            using var ms = new MemoryStream(responseBytes);
-            using var head = await Http11ResponseParser.ParseHeadAsync(ms, method, CancellationToken.None);
-            var parsed = await Http11ResponseParser.CompleteBufferedResponseAsync(head, CancellationToken.None);
-            return NormalizeBodyForAssertions(parsed);
+            return await Http11TestResponse.ReadAsync(stream);
         }
 
         private sealed class FragmentedReadStream : Stream
@@ -638,20 +594,54 @@ namespace TurboHTTP.Tests.Transport
             }).GetAwaiter().GetResult();
         }
 
-        [Test]
-        public void Parse_ContentLength_ParsedAsLong()
+        // The head frames a length past int.MaxValue without narrowing it. No cap applies here: streamed bodies
+        // never accumulate, and a buffered body is capped where it is collected (BufferedResponseCapTests).
+        [TestCase("104857601", 104857601L)]
+        [TestCase("3000000000", 3000000000L)]
+        public void ParseHead_LargeContentLength_IsKeptAsLong(string value, long expected)
         {
-            var response = "HTTP/1.1 200 OK\r\nContent-Length: 3000000000\r\n\r\n";
-            AssertAsync.ThrowsAsync<IOException>(async () => await ParseAsync(response));
+            AssertAsync.Run(async () =>
+            {
+                using var ms = new MemoryStream(Encoding.ASCII.GetBytes(
+                    "HTTP/1.1 200 OK\r\nContent-Length: " + value + "\r\n\r\n"));
+                using var head = await Http11ResponseParser.ParseHeadAsync(ms, HttpMethod.GET, CancellationToken.None);
+                Assert.AreEqual(Http11ResponseBodyKind.ContentLength, head.BodyKind);
+                Assert.AreEqual(expected, head.ContentLength);
+
+                await using var source = new Http11ResponseBodySource(
+                    head, settleConnection: null, settleState: null, CancellationToken.None, TimeSpan.FromSeconds(30));
+                Assert.AreEqual(expected, source.Length);
+            });
         }
 
-        [Test]
-        public void Parse_ChunkedBody_LargeChunkSizeHex_ParsedAsLong()
+        // The wire after the size line is chunk data up to EOF: a size narrowed to int (B2D05E00 is negative)
+        // or treated as 0 would not deliver it.
+        [TestCase("06400001")]
+        [TestCase("B2D05E00")]
+        public void Parse_ChunkedBody_LargeChunkSize_IsKeptAsLong(string sizeLine)
         {
-            var response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" +
-                           "B2D05E00\r\n" +
-                           "0\r\n\r\n";
-            AssertAsync.ThrowsAsync<IOException>(async () => await ParseAsync(response));
+            AssertAsync.Run(async () =>
+            {
+                using var ms = new MemoryStream(Encoding.ASCII.GetBytes(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + sizeLine + "\r\n0\r\n\r\n"));
+                using var head = await Http11ResponseParser.ParseHeadAsync(ms, HttpMethod.GET, CancellationToken.None);
+                await using var source = new Http11ResponseBodySource(
+                    head, settleConnection: null, settleState: null, CancellationToken.None, TimeSpan.FromSeconds(30));
+
+                var data = new byte[5];
+                int filled = 0;
+                while (filled < data.Length)
+                {
+                    int read = await source.ReadAsync(data.AsMemory(filled), CancellationToken.None);
+                    Assert.Greater(read, 0, "the chunk ended early");
+                    filled += read;
+                }
+
+                Assert.AreEqual("0\r\n\r\n", Encoding.ASCII.GetString(data));
+                var ex = AssertAsync.ThrowsAsync<UHttpException>(
+                    async () => await source.ReadAsync(data, CancellationToken.None));
+                Assert.IsInstanceOf<IOException>(ex.HttpError.InnerException, "the chunk is cut off by EOF");
+            });
         }
 
         [Test]
@@ -680,33 +670,6 @@ namespace TurboHTTP.Tests.Transport
         }
 
         [Test]
-        public void Parse_ChunkedBody_ExceedsMaxBodySize_ThrowsIOException()
-        {
-            var response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" +
-                           "06400001\r\n" +
-                           "0\r\n\r\n";
-            AssertAsync.ThrowsAsync<IOException>(async () => await ParseAsync(response));
-        }
-
-        [Test]
-        public void Parse_ContentLength_ExceedsMaxBodySize_ThrowsIOException()
-        {
-            var response = "HTTP/1.1 200 OK\r\nContent-Length: 104857601\r\n\r\n";
-            AssertAsync.ThrowsAsync<IOException>(async () => await ParseAsync(response));
-        }
-
-#if TURBOHTTP_INTEGRATION_TESTS
-        [Test]
-        public void Parse_ReadToEnd_ExceedsMaxBodySize_ThrowsIOException()
-        {
-            var header = "HTTP/1.1 200 OK\r\n\r\n";
-            var body = new string('a', 104857601);
-            var response = header + body;
-            AssertAsync.ThrowsAsync<IOException>(async () => await ParseAsync(response));
-        }
-#endif
-
-        [Test]
         public void Parse_MultipleSetCookieHeaders_AllPreservedViaAdd()
         {
             Task.Run(async () =>
@@ -727,22 +690,6 @@ namespace TurboHTTP.Tests.Transport
                 var parsed = await ParseAsync(response);
                 Assert.IsFalse(parsed.KeepAlive);
             }).GetAwaiter().GetResult();
-        }
-
-        [Test]
-        public void Parse_ChunkedBody_SingleChunkExceedsMaxBodySize_ThrowsIOException()
-        {
-            var response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" +
-                           "06400001\r\n" +
-                           "0\r\n\r\n";
-            AssertAsync.ThrowsAsync<IOException>(async () => await ParseAsync(response));
-        }
-
-        [Test]
-        public void Parse_ContentLength_NarrowedToInt_AfterMaxBodySizeCheck()
-        {
-            var response = "HTTP/1.1 200 OK\r\nContent-Length: 3000000000\r\n\r\n";
-            AssertAsync.ThrowsAsync<IOException>(async () => await ParseAsync(response));
         }
 
         [Test]
@@ -775,12 +722,12 @@ namespace TurboHTTP.Tests.Transport
         }
 
         [Test]
-        public void ParseHead_CompletesBufferedParse_WithPrefetchedBodyBytesIntact()
+        public void Parse_BodyBytesReadWithTheHead_StayIntact()
         {
             Task.Run(async () =>
             {
                 var raw = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Test: value\r\n\r\nHello";
-                var parsed = await ParseViaHeadStagesAsync(Encoding.ASCII.GetBytes(raw));
+                var parsed = await ParseAsync(raw);
 
                 Assert.AreEqual((int)HttpStatusCode.OK, parsed.StatusCode);
                 Assert.AreEqual("value", parsed.Headers.Get("X-Test"));

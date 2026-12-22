@@ -34,7 +34,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 try
                 {
                     var one = new byte[1];
-                    Assert.AreEqual(1, await reader.ReadAsync(one, 0, 1, CancellationToken.None));
+                    Assert.AreEqual(1, await reader.ReadAsync(one, CancellationToken.None));
                     Assert.AreEqual((byte)'0', one[0]);
                     Assert.IsTrue(reader.HasBufferedData, "the rest of the payload must be buffered");
 
@@ -53,7 +53,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                     };
 
                     var copied = new byte[4];
-                    int read = await reader.ReadAsync(copied, 0, copied.Length, CancellationToken.None);
+                    int read = await reader.ReadAsync(copied, CancellationToken.None);
 
                     Assert.AreEqual(0, returnedInsideTheCopy,
                         "Dispose returned the reader's buffer to the pool while a copy still read it");
@@ -70,7 +70,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                     // releases nothing.
                     reader.BeforeBufferedCopyForTest = null;
                     Assert.IsInstanceOf<ObjectDisposedException>(
-                        await CaptureAsync(() => reader.ReadAsync(copied, 0, 1, CancellationToken.None)));
+                        await CaptureAsync(() => reader.ReadAsync(copied, CancellationToken.None).AsTask()));
                     reader.Dispose();
                     Assert.AreEqual(1, ByteArrayPool.GetDiagnostics().ReturnCount - before.ReturnCount);
                 }
@@ -129,7 +129,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                     new MemoryStream(Encoding.ASCII.GetBytes("ab"), writable: false));
                 reader.BeginBody();
                 var one = new byte[1];
-                Assert.AreEqual(1, await reader.ReadAsync(one, 0, 1, CancellationToken.None));
+                Assert.AreEqual(1, await reader.ReadAsync(one, CancellationToken.None));
 
                 var before = ByteArrayPool.GetDiagnostics();
                 reader.Dispose();

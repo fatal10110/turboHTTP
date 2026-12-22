@@ -8,18 +8,15 @@ namespace TurboHTTP.Core.Internal
     {
         private ReadOnlyMemory<byte> _data;
         private HttpHeaders _trailers;
-        private Action _onDispose;
         private int _offset;
         private int _disposed;
 
         internal BufferedResponseBodySource(
             ReadOnlyMemory<byte> data,
-            HttpHeaders trailers = null,
-            Action onDispose = null)
+            HttpHeaders trailers = null)
         {
             _data = data;
             _trailers = trailers?.Clone() ?? HttpHeaders.Empty;
-            _onDispose = onDispose;
         }
 
         public long? Length => ThrowIfDisposedAndGetLength();
@@ -35,7 +32,7 @@ namespace TurboHTTP.Core.Internal
         {
             ThrowIfDisposed();
 
-            if (_offset != 0 || _onDispose != null || _trailers.Count != 0)
+            if (_offset != 0 || _trailers.Count != 0)
             {
                 body = default;
                 return false;
@@ -106,7 +103,6 @@ namespace TurboHTTP.Core.Internal
             _offset = _data.Length;
             _data = default;
             _trailers = HttpHeaders.Empty;
-            Interlocked.Exchange(ref _onDispose, null)?.Invoke();
         }
 
         private void ThrowIfDisposed()

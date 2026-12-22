@@ -2389,35 +2389,6 @@ namespace TurboHTTP.Tests.Transport.Http1
         }
 
         [Test]
-        public void Connect407_ChunkedBodyDrain_PreservesNextConnectResponse()
-        {
-            AssertAsync.Run(async () =>
-            {
-                var responseBytes = Encoding.ASCII.GetBytes(
-                    "HTTP/1.1 407 Proxy Authentication Required\r\n" +
-                    "Transfer-Encoding: chunked\r\n" +
-                    "Connection: keep-alive\r\n\r\n" +
-                    "3\r\nabc\r\n" +
-                    "0\r\n" +
-                    "Proxy-Authenticate: Basic realm=\"proxy\"\r\n\r\n" +
-                    "HTTP/1.1 200 Connection Established\r\n" +
-                    "Content-Length: 0\r\n" +
-                    "Connection: close\r\n\r\n");
-
-                using var stream = new MemoryStream(responseBytes, writable: false);
-
-                var firstResponse = await ConnectReplyReader.ReadAsync(stream, CancellationToken.None);
-                Assert.AreEqual(407, firstResponse.StatusCode);
-
-                await ConnectReplyReader.DrainBodyAsync(stream, firstResponse, CancellationToken.None);
-
-                var secondResponse = await ConnectReplyReader.ReadAsync(stream, CancellationToken.None);
-                Assert.AreEqual(200, secondResponse.StatusCode);
-                Assert.AreEqual(stream.Length, stream.Position);
-            });
-        }
-
-        [Test]
         public void Connect407_NoCredentialsFails()
         {
             AssertAsync.Run(async () =>
