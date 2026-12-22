@@ -41,7 +41,7 @@ namespace TurboHTTP.Tests.Transport.Http1
 
                 using var head = await SendAsync(stream, request, writeState);
 
-                Assert.AreEqual(HttpStatusCode.OK, head.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.OK, head.StatusCode);
                 Assert.IsTrue(head.KeepAlive);
                 string written = stream.WrittenText;
                 StringAssert.StartsWith("POST /upload HTTP/1.1\r\n", written);
@@ -68,7 +68,7 @@ namespace TurboHTTP.Tests.Transport.Http1
 
                 using var head = await SendAsync(stream, Post(), new Http11RequestWriteState());
 
-                Assert.AreEqual(HttpStatusCode.OK, head.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.OK, head.StatusCode);
             }, Guard);
         }
 
@@ -107,7 +107,7 @@ namespace TurboHTTP.Tests.Transport.Http1
 
                 using var head = await SendAsync(stream, request, writeState);
 
-                Assert.AreEqual(HttpStatusCode.OK, head.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.OK, head.StatusCode);
                 Assert.IsTrue(head.KeepAlive);
                 StringAssert.Contains("Expect: 100-continue", headOnly);
                 StringAssert.EndsWith("\r\n\r\n", headOnly);
@@ -151,7 +151,7 @@ namespace TurboHTTP.Tests.Transport.Http1
 
                 using var head = await SendAsync(stream, request, writeState);
 
-                Assert.AreEqual(HttpStatusCode.ExpectationFailed, head.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.ExpectationFailed, head.StatusCode);
                 Assert.IsFalse(head.KeepAlive);
                 StringAssert.DoesNotContain(Body, stream.WrittenText);
                 // The transport's 417 rule (RFC 9110 Section 10.1.1) applies to the exchange's head.
@@ -216,7 +216,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                     writeState,
                     expectContinueTimeoutMs: 1);
 
-                Assert.AreEqual(HttpStatusCode.OK, head.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.OK, head.StatusCode);
                 Assert.IsTrue(head.KeepAlive);
                 StringAssert.EndsWith("\r\n\r\n" + Body, stream.WrittenText);
             }, Guard);
@@ -233,7 +233,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 var atBound = new ScriptedDuplexStream();
                 atBound.Enqueue(Repeat(EarlyHints, max - 1) + Continue + Ok);
                 using (var head = await SendAsync(atBound, Post().WithExpectContinue(), new Http11RequestWriteState()))
-                    Assert.AreEqual(HttpStatusCode.OK, head.StatusCode);
+                    Assert.AreEqual((int)HttpStatusCode.OK, head.StatusCode);
 
                 // One more interim after the 100 crosses it: the count carries into the final head read.
                 var overBound = new ScriptedDuplexStream();
@@ -321,7 +321,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 useAbortCallback ? stream : null);
             return Http11Exchange.SendAsync(
                 stream,
-                new Http11ResponseParser.BufferedStreamReader(stream),
+                new BufferedStreamReader(stream),
                 request,
                 options,
                 context ?? new RequestContext(request),

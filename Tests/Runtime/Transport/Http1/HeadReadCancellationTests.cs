@@ -52,7 +52,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             {
                 var stream = new StuckReadStream();
                 using var cts = new CancellationTokenSource();
-                var reader = new Http11ResponseParser.BufferedStreamReader(stream);
+                var reader = new BufferedStreamReader(stream);
                 var wait = reader.EnsureBufferedAsync(cts.Token);
 
                 await stream.ReadPending.ConfigureAwait(false);
@@ -137,7 +137,7 @@ namespace TurboHTTP.Tests.Transport.Http1
         {
             var stream = new StuckReadStream();
             using var cts = new CancellationTokenSource();
-            var reader = new Http11ResponseParser.BufferedStreamReader(stream);
+            var reader = new BufferedStreamReader(stream);
             var wait = reader.EnsureBufferedAsync(cts.Token);
 
             cts.Cancel();

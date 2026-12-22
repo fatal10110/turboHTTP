@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Net;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
@@ -131,9 +130,11 @@ namespace TurboHTTP.Tests.Transport
                 int readSize = (data[0] % 64) + 1;
                 using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
                 using var stream = new MemoryStream(data, 1, data.Length - 1, writable: false);
-                using var head = new ParsedResponseHead(new Http11ResponseParser.BufferedStreamReader(stream))
+                var reader = new BufferedStreamReader(stream);
+                reader.BeginBody();
+                using var head = new ParsedResponseHead(reader)
                 {
-                    StatusCode = HttpStatusCode.OK,
+                    StatusCode = 200,
                     Headers = HttpHeaders.Empty,
                     KeepAlive = false,
                     BodyKind = Http11ResponseBodyKind.Chunked

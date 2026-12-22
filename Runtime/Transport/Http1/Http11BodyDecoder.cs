@@ -11,7 +11,7 @@ namespace TurboHTTP.Transport.Http1
     /// <summary>
     /// The HTTP/1.1 response body framing decoder (RFC 9112 Sections 6 and 7): Content-Length,
     /// chunked (with its trailer section) and close-delimited bodies, read from a
-    /// <see cref="Http11ResponseParser.BufferedStreamReader"/>. It knows no connection, pool, lease,
+    /// <see cref="BufferedStreamReader"/>. It knows no connection, pool, lease,
     /// drain or timeout policy: <see cref="Http11ResponseBodySource"/> owns those and settles the
     /// connection once <see cref="IsComplete"/> turns true or the body is closed.
     /// </summary>
@@ -24,7 +24,7 @@ namespace TurboHTTP.Transport.Http1
     {
         private const int MaxChunkLineLength = HttpFieldSyntax.MaxChunkSizeLineLength;
 
-        private readonly Http11ResponseParser.BufferedStreamReader _reader;
+        private readonly BufferedStreamReader _reader;
         private readonly Http11ResponseBodyKind _bodyKind;
 
         private long _remainingContentLength; // Interlocked: the owner's dispose-drain policy reads it
@@ -34,9 +34,12 @@ namespace TurboHTTP.Transport.Http1
         private HttpHeaders _trailers;
         private int _complete; // 1 once the framing reached the end of the message; Volatile
 
-        /// <summary>Creates a decoder that takes ownership of <paramref name="reader"/>.</summary>
+        /// <summary>
+        /// Creates a decoder that takes ownership of <paramref name="reader"/>, which must be in its body
+        /// phase (<see cref="BufferedStreamReader.BeginBody"/>).
+        /// </summary>
         internal Http11BodyDecoder(
-            Http11ResponseParser.BufferedStreamReader reader,
+            BufferedStreamReader reader,
             Http11ResponseBodyKind bodyKind,
             long? contentLength)
         {
@@ -120,7 +123,7 @@ namespace TurboHTTP.Transport.Http1
             var read = await ReadFromReaderAsync(destination.Slice(0, toRead), readToken, callerToken)
                 .ConfigureAwait(false);
             if (read == 0)
-                throw new IOException("Unexpected end of stream");
+                throw BufferedStreamReader.CreateTruncatedMessageException();
 
             if (Interlocked.Add(ref _remainingContentLength, -read) == 0)
                 Volatile.Write(ref _complete, 1);
@@ -141,7 +144,7 @@ namespace TurboHTTP.Transport.Http1
                     var read = await ReadFromReaderAsync(destination.Slice(0, toRead), readToken, callerToken)
                         .ConfigureAwait(false);
                     if (read == 0)
-                        throw new IOException("Unexpected end of stream");
+                        throw BufferedStreamReader.CreateTruncatedMessageException();
 
                     _chunkBytesRemaining -= read;
                     if (_chunkBytesRemaining == 0)
@@ -206,17 +209,12 @@ namespace TurboHTTP.Transport.Http1
             var section = default(Http11ResponseParser.ResponseTrailerSection);
             while (true)
             {
+                // RFC 9112 Section 7.1: the trailer section ends with an empty line.
                 var line = await AwaitReaderOperationAsync(
-                        new ValueTask<string>(_reader.ReadLineAsync(readToken, Http11ResponseParser.MaxHeaderLineLength)),
+                        _reader.ReadLineAsync(readToken, Http11ResponseParser.MaxHeaderLineLength),
                         readToken,
                         callerToken)
                     .ConfigureAwait(false);
-                if (line == null)
-                {
-                    // RFC 9112 Sections 7.1, 8: the trailer section ends with an empty line.
-                    throw new IOException("Unexpected end of stream in HTTP response trailers");
-                }
-
                 if (line.Length == 0)
                     return section.Complete();
 

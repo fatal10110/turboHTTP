@@ -1,6 +1,5 @@
 using System;
 using System.IO;
-using System.Net;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -169,9 +168,11 @@ namespace TurboHTTP.Tests.Transport
         private static Http11ResponseBodySource CreateChunkedBodySource(string wire)
         {
             var stream = new MemoryStream(Encoding.ASCII.GetBytes(wire), writable: false);
-            var head = new ParsedResponseHead(new Http11ResponseParser.BufferedStreamReader(stream))
+            var reader = new BufferedStreamReader(stream);
+            reader.BeginBody();
+            var head = new ParsedResponseHead(reader)
             {
-                StatusCode = HttpStatusCode.OK,
+                StatusCode = 200,
                 Headers = HttpHeaders.Empty,
                 KeepAlive = false,
                 BodyKind = Http11ResponseBodyKind.Chunked,
@@ -250,8 +251,9 @@ namespace TurboHTTP.Tests.Transport
         {
             AssertAsync.ThrowsAsync<IOException>(async () =>
             {
-                using var reader = new Http11ResponseParser.BufferedStreamReader(
+                using var reader = new BufferedStreamReader(
                     new MemoryStream(Encoding.ASCII.GetBytes(wire)));
+                reader.BeginBody();
                 await reader.ReadChunkSizeAsync(CancellationToken.None, 256);
             });
         }

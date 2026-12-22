@@ -61,14 +61,14 @@ namespace TurboHTTP.Tests.Transport.Http1
 
                 using var head = await Http11Exchange.SendAsync(
                     stream,
-                    new Http11ResponseParser.BufferedStreamReader(stream),
+                    new BufferedStreamReader(stream),
                     request,
                     new Http11ExchangeOptions(new StreamingOptions(), earlyResponseSocket: client),
                     context,
                     writeState,
                     CancellationToken.None);
 
-                Assert.AreEqual(HttpStatusCode.RequestEntityTooLarge, head.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.RequestEntityTooLarge, head.StatusCode);
                 Assert.IsFalse(head.KeepAlive, "the request on the wire is incomplete: the connection closes");
                 Assert.IsTrue(writeState.StoppedForEarlyResponse);
                 Assert.IsFalse(writeState.HasWrittenCompleteMessage);
@@ -104,14 +104,14 @@ namespace TurboHTTP.Tests.Transport.Http1
 
                 using var head = await Http11Exchange.SendAsync(
                     stream,
-                    new Http11ResponseParser.BufferedStreamReader(stream),
+                    new BufferedStreamReader(stream),
                     request,
                     new Http11ExchangeOptions(new StreamingOptions(), earlyResponseSocket: client),
                     new RequestContext(request),
                     writeState,
                     CancellationToken.None);
 
-                Assert.AreEqual(HttpStatusCode.OK, head.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.OK, head.StatusCode);
                 Assert.IsTrue(head.KeepAlive);
                 Assert.IsFalse(writeState.StoppedForEarlyResponse);
                 Assert.IsTrue(writeState.HasWrittenCompleteMessage);
@@ -234,7 +234,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 client.Connect(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
                 accepted = listener.AcceptSocket();
                 stream = new NetworkStream(client, ownsSocket: false);
-                using var reader = new Http11ResponseParser.BufferedStreamReader(stream);
+                using var reader = new BufferedStreamReader(stream);
                 using var request = new UHttpRequest(HttpMethod.POST, new Uri("https://localhost/upload"))
                     .WithBody(new byte[1024 * 1024]);
                 var check = Http11TlsEarlyResponseRead.CreateFor(

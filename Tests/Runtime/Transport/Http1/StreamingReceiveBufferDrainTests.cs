@@ -1,6 +1,5 @@
 using System;
 using System.IO;
-using System.Net;
 using System.Threading;
 using NUnit.Framework;
 using TurboHTTP.Core;
@@ -87,10 +86,11 @@ namespace TurboHTTP.Tests.Transport.Http1
 
         private static Http11ResponseBodySource NewSource(byte[] body, StreamingOptions options)
         {
-            var reader = new Http11ResponseParser.BufferedStreamReader(new MemoryStream(body));
+            var reader = new BufferedStreamReader(new MemoryStream(body));
+            reader.BeginBody();
             var head = new ParsedResponseHead(reader)
             {
-                StatusCode = HttpStatusCode.OK,
+                StatusCode = 200,
                 Headers = HttpHeaders.Empty,
                 KeepAlive = false,
                 BodyKind = Http11ResponseBodyKind.ContentLength,

@@ -3,13 +3,10 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
-using System.Net;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Threading.Tasks.Sources;
 using TurboHTTP.Core;
 using TurboHTTP.Core.Internal;
 using TurboHTTP.Transport.Internal;
@@ -21,11 +18,7 @@ namespace TurboHTTP.Transport.Http1
     /// </summary>
     internal class ParsedResponse
     {
-        /// <summary>
-        /// HTTP status code. May be cast from a non-standard int (e.g., 451, 425).
-        /// Consumers should use integer range checks rather than enum comparisons.
-        /// </summary>
-        public HttpStatusCode StatusCode { get; set; }
+        public int StatusCode { get; set; }
         public HttpHeaders Headers { get; set; }
 
         /// <summary>
@@ -108,17 +101,28 @@ namespace TurboHTTP.Transport.Http1
         ReadToEnd
     }
 
+    /// <summary>
+    /// A response head and the reader positioned after it. <see cref="Http11ResponseParser.ParseNextHeadAsync"/>
+    /// fills it, once per head it reads: an interim head is overwritten by the next one. Creating it does
+    /// not change the reader's phase; whoever accepts the head as final calls
+    /// <see cref="BufferedStreamReader.BeginBody"/>.
+    /// </summary>
     internal sealed class ParsedResponseHead : IDisposable
     {
-        private Http11ResponseParser.BufferedStreamReader _reader;
+        private BufferedStreamReader _reader;
 
-        internal ParsedResponseHead(Http11ResponseParser.BufferedStreamReader reader)
+        internal ParsedResponseHead(BufferedStreamReader reader)
         {
             _reader = reader ?? throw new ArgumentNullException(nameof(reader));
-            _reader.MarkHeadComplete();
         }
 
-        public HttpStatusCode StatusCode { get; internal set; }
+        public int StatusCode { get; internal set; }
+
+        /// <summary>
+        /// True for a 1xx head another head follows. 101 is final: the connection changes protocol
+        /// after it (RFC 9110 Section 15.2.2).
+        /// </summary>
+        internal bool IsInterim => StatusCode >= 100 && StatusCode < 200 && StatusCode != 101;
 
         public HttpHeaders Headers { get; internal set; }
 
@@ -134,10 +138,10 @@ namespace TurboHTTP.Transport.Http1
 
         public long? ContentLength { get; internal set; }
 
-        internal Http11ResponseParser.BufferedStreamReader Reader =>
+        internal BufferedStreamReader Reader =>
             _reader ?? throw new ObjectDisposedException(nameof(ParsedResponseHead));
 
-        internal Http11ResponseParser.BufferedStreamReader TransferReaderOwnership()
+        internal BufferedStreamReader TransferReaderOwnership()
         {
             var reader = _reader;
             if (reader == null)
@@ -178,7 +182,7 @@ namespace TurboHTTP.Transport.Http1
         /// </summary>
         internal const int MaxHeaderFieldCount = 512;
 
-        private const string InvalidChunkSizeMessage = "Invalid chunk size";
+        internal const string InvalidChunkSizeMessage = "Invalid chunk size";
         private const int MaxResponseBodySize = 100 * 1024 * 1024; // 100MB, buffered parse paths only
         internal const int Max1xxResponses = 10;
 
@@ -193,37 +197,6 @@ namespace TurboHTTP.Transport.Http1
         internal const string ClosedBeforeStatusLineMessage = "Connection closed before the HTTP status line";
         private const string Http10Version = "HTTP/1.0";
         private const string Http11Version = "HTTP/1.1";
-
-        internal readonly struct ParsedResponseHeadData
-        {
-            public ParsedResponseHeadData(
-                HttpStatusCode statusCode,
-                HttpHeaders headers,
-                bool keepAlive,
-                Http11ResponseBodyKind bodyKind,
-                long? contentLength,
-                bool isHttp10 = false)
-            {
-                StatusCode = statusCode;
-                Headers = headers;
-                KeepAlive = keepAlive;
-                BodyKind = bodyKind;
-                ContentLength = contentLength;
-                IsHttp10 = isHttp10;
-            }
-
-            public bool IsHttp10 { get; }
-
-            public HttpStatusCode StatusCode { get; }
-
-            public HttpHeaders Headers { get; }
-
-            public bool KeepAlive { get; }
-
-            public Http11ResponseBodyKind BodyKind { get; }
-
-            public long? ContentLength { get; }
-        }
 
         /// <summary>
         /// Parse an HTTP/1.1 response from the stream.
@@ -276,14 +249,16 @@ namespace TurboHTTP.Transport.Http1
             if (reader == null)
                 throw new ArgumentNullException(nameof(reader));
 
+            var head = new ParsedResponseHead(reader);
             int interim1xxCount = initialInterim1xxCount;
             while (true)
             {
-                var data = await ParseNextHeadDataAsync(reader, requestMethod, ct, context)
-                    .ConfigureAwait(false);
-                var statusCode = (int)data.StatusCode;
-                if (statusCode == 101 || statusCode < 100 || statusCode >= 200)
-                    return CreateParsedResponseHead(reader, data);
+                await ParseNextHeadAsync(head, requestMethod, ct, context).ConfigureAwait(false);
+                if (!head.IsInterim)
+                {
+                    reader.BeginBody();
+                    return head;
+                }
 
                 interim1xxCount++;
                 if (interim1xxCount > Max1xxResponses)
@@ -291,34 +266,41 @@ namespace TurboHTTP.Transport.Http1
             }
         }
 
-        internal static async Task<ParsedResponseHeadData> ParseNextHeadDataAsync(
-            BufferedStreamReader reader,
+        /// <summary>
+        /// Reads the next head, interim or final, from the head's reader into <paramref name="head"/>. Its
+        /// values are set together once the whole head is valid. The caller ends the head phase
+        /// (<see cref="BufferedStreamReader.BeginBody"/>) when it accepts the head as final.
+        /// </summary>
+        internal static async Task ParseNextHeadAsync(
+            ParsedResponseHead head,
             HttpMethod requestMethod,
             CancellationToken ct,
             RequestContext context = null)
         {
-            if (reader == null)
-                throw new ArgumentNullException(nameof(reader));
+            if (head == null)
+                throw new ArgumentNullException(nameof(head));
 
+            var reader = head.Reader;
             var scratch = HeaderParseScratchPool.Rent();
             try
             {
                 // RFC 9112 Section 2.2: empty lines before the start-line are ignored, at most
-                // MaxLeadingEmptyLines of them (#646). null = the peer closed before sending any byte
-                // other than those CRLFs: no response started, so the kind, not the message, makes
-                // RawSocketTransport retry it as a stale reused connection (RFC 9112 Section 9.3.1, #669).
+                // MaxLeadingEmptyLines of them (#646). A stream that ends here sent no byte other than
+                // those CRLFs: no response started, so it is not a truncated message, and the kind, not
+                // the message, makes RawSocketTransport retry it as a stale reused connection
+                // (RFC 9112 Section 9.3.1, #669).
                 int leadingEmptyLines = 0;
                 string statusLine;
                 while (true)
                 {
-                    statusLine = await reader.ReadLineAsync(ct, MaxHeaderLineLength).ConfigureAwait(false);
-                    if (statusLine == null)
+                    if (!await reader.EnsureBufferedAsync(ct).ConfigureAwait(false))
                     {
                         throw new Http11ResponseException(
                             Http11FailureKind.ClosedBeforeStatusLine,
                             ClosedBeforeStatusLineMessage);
                     }
 
+                    statusLine = await reader.ReadLineAsync(ct, MaxHeaderLineLength).ConfigureAwait(false);
                     if (statusLine.Length != 0)
                         break;
 
@@ -346,12 +328,6 @@ namespace TurboHTTP.Transport.Http1
                 while (true)
                 {
                     var line = await reader.ReadLineAsync(ct, MaxHeaderLineLength).ConfigureAwait(false);
-                    if (line == null)
-                    {
-                        // RFC 9112 Section 8: a head cut off before the empty line is incomplete.
-                        throw new IOException("Unexpected end of stream in HTTP response headers");
-                    }
-
                     if (line.Length == 0)
                         break;
 
@@ -401,17 +377,13 @@ namespace TurboHTTP.Transport.Http1
                     headers.Add(n, v);
 
                 bool isHttp10 = string.Equals(httpVersion, Http10Version, StringComparison.Ordinal);
-                var bodyKind = DetermineBodyKind(
-                    requestMethod,
-                    statusCode,
-                    isHttp10,
-                    headers,
-                    context,
-                    out var contentLength,
-                    out var faultyFraming);
+                RecordDualFraming(headers, context);
+                var framing = DetermineBodyKind(requestMethod, statusCode, isHttp10, headers);
+                if (framing.DiscardsContentLength)
+                    headers.Remove("Content-Length");
 
                 bool keepAlive = IsKeepAlive(httpVersion, headers);
-                if (bodyKind == Http11ResponseBodyKind.ReadToEnd || faultyFraming)
+                if (framing.Kind == Http11ResponseBodyKind.ReadToEnd || framing.IsFaulty)
                     keepAlive = false;
 
                 // RFC 9110 sec 15.2.2 / sec 7.8: after a 101 the connection speaks the protocol
@@ -419,36 +391,17 @@ namespace TurboHTTP.Transport.Http1
                 if (statusCode == 101)
                     keepAlive = false;
 
-                return new ParsedResponseHeadData(
-                    (HttpStatusCode)statusCode,
-                    headers,
-                    keepAlive,
-                    bodyKind,
-                    contentLength,
-                    isHttp10);
+                head.StatusCode = statusCode;
+                head.Headers = headers;
+                head.KeepAlive = keepAlive;
+                head.IsHttp10 = isHttp10;
+                head.BodyKind = framing.Kind;
+                head.ContentLength = framing.ContentLength;
             }
             finally
             {
                 HeaderParseScratchPool.Return(scratch);
             }
-        }
-
-        internal static ParsedResponseHead CreateParsedResponseHead(
-            BufferedStreamReader reader,
-            ParsedResponseHeadData data)
-        {
-            if (reader == null)
-                throw new ArgumentNullException(nameof(reader));
-
-            return new ParsedResponseHead(reader)
-            {
-                StatusCode = data.StatusCode,
-                Headers = data.Headers,
-                KeepAlive = data.KeepAlive,
-                IsHttp10 = data.IsHttp10,
-                BodyKind = data.BodyKind,
-                ContentLength = data.ContentLength
-            };
         }
 
         internal static async Task<ParsedResponse> CompleteBufferedResponseAsync(
@@ -529,40 +482,73 @@ namespace TurboHTTP.Transport.Http1
             }
         }
 
+        /// <summary>The framing <see cref="DetermineBodyKind"/> decided for one response head.</summary>
+        internal readonly struct BodyFraming
+        {
+            internal BodyFraming(
+                Http11ResponseBodyKind kind,
+                bool isFaulty,
+                long? contentLength = null,
+                bool discardsContentLength = false)
+            {
+                Kind = kind;
+                IsFaulty = isFaulty;
+                ContentLength = contentLength;
+                DiscardsContentLength = discardsContentLength;
+            }
+
+            internal Http11ResponseBodyKind Kind { get; }
+
+            /// <summary>
+            /// True when the connection must be closed after the response even though the body itself is
+            /// delimited: Transfer-Encoding together with Content-Length (RFC 9112 Section 6.1, 6.3
+            /// item 3) or Transfer-Encoding in an HTTP/1.0 response (Section 6.1).
+            /// </summary>
+            internal bool IsFaulty { get; }
+
+            /// <summary>The validated length of a <see cref="Http11ResponseBodyKind.ContentLength"/> body, else null.</summary>
+            internal long? ContentLength { get; }
+
+            /// <summary>
+            /// True when a Content-Length was received that does not frame the body: it must be removed
+            /// from the headers so callers never see it.
+            /// </summary>
+            internal bool DiscardsContentLength { get; }
+        }
+
+        // Before DetermineBodyKind, which throws for framing it refuses: the event covers that response too.
+        private static void RecordDualFraming(HttpHeaders headers, RequestContext context)
+        {
+            if (context == null)
+                return;
+
+            var contentLength = headers.Get("Content-Length");
+            if (contentLength == null || headers.Get("Transfer-Encoding") == null)
+                return;
+
+            context.RecordEvent(
+                "Http11DualFramingHeaders",
+                new Dictionary<string, object>
+                {
+                    ["transfer_encoding"] = string.Join(", ", headers.GetValues("Transfer-Encoding")),
+                    ["content_length"] = contentLength
+                });
+        }
+
         /// <summary>
-        /// Message body length per RFC 9112 Section 6.3 for a response.
-        /// <paramref name="faultyFraming"/> is true when the connection must be closed after the
-        /// response even though the body itself is delimited: Transfer-Encoding together with
-        /// Content-Length (Section 6.1, 6.3 item 3) or Transfer-Encoding in an HTTP/1.0 response
-        /// (Section 6.1). In both cases Content-Length is removed from <paramref name="headers"/>
-        /// so callers never see a length that did not frame the body.
+        /// Message body length per RFC 9112 Section 6.3 for a response. Pure: it only reads
+        /// <paramref name="headers"/>, and the caller applies the decision.
         /// </summary>
-        private static Http11ResponseBodyKind DetermineBodyKind(
+        internal static BodyFraming DetermineBodyKind(
             HttpMethod requestMethod,
             int statusCode,
             bool isHttp10,
-            HttpHeaders headers,
-            RequestContext context,
-            out long? contentLength,
-            out bool faultyFraming)
+            HttpHeaders headers)
         {
-            contentLength = null;
-
             var transferEncodingValues = headers.GetValues("Transfer-Encoding");
             bool hasTransferEncoding = transferEncodingValues.Count > 0;
             bool hasContentLength = headers.Get("Content-Length") != null;
-            faultyFraming = hasTransferEncoding && (isHttp10 || hasContentLength);
-
-            if (hasTransferEncoding && hasContentLength)
-            {
-                context?.RecordEvent(
-                    "Http11DualFramingHeaders",
-                    new Dictionary<string, object>
-                    {
-                        ["transfer_encoding"] = string.Join(", ", transferEncodingValues),
-                        ["content_length"] = headers.Get("Content-Length")
-                    });
-            }
+            bool isFaulty = hasTransferEncoding && (isHttp10 || hasContentLength);
 
             if (requestMethod == HttpMethod.HEAD ||
                 statusCode == 101 ||
@@ -570,18 +556,14 @@ namespace TurboHTTP.Transport.Http1
                 statusCode == 204 ||
                 statusCode == 304)
             {
-                return Http11ResponseBodyKind.Empty;
+                return new BodyFraming(Http11ResponseBodyKind.Empty, isFaulty);
             }
 
             if (!hasTransferEncoding)
             {
-                if (TryGetValidatedContentLength(headers, out var length))
-                {
-                    contentLength = length;
-                    return Http11ResponseBodyKind.ContentLength;
-                }
-
-                return Http11ResponseBodyKind.ReadToEnd;
+                return TryGetValidatedContentLength(headers, out var length)
+                    ? new BodyFraming(Http11ResponseBodyKind.ContentLength, isFaulty, length)
+                    : new BodyFraming(Http11ResponseBodyKind.ReadToEnd, isFaulty);
             }
 
             var transferCoding = ClassifyTransferEncoding(transferEncodingValues);
@@ -590,10 +572,9 @@ namespace TurboHTTP.Transport.Http1
                 // RFC 9112 Section 6.1: an HTTP/1.0 message with Transfer-Encoding has faulty
                 // framing "even if a Content-Length is present". With no coding to decode, the body
                 // is delimited by connection close. A chunked final coding still frames the body
-                // (Section 6.3 item 4, #649); faultyFraming closes the connection after either.
-                if (hasContentLength)
-                    headers.Remove("Content-Length");
-                return Http11ResponseBodyKind.ReadToEnd;
+                // (Section 6.3 item 4, #649); IsFaulty closes the connection after either.
+                return new BodyFraming(
+                    Http11ResponseBodyKind.ReadToEnd, isFaulty, discardsContentLength: hasContentLength);
             }
 
             switch (transferCoding)
@@ -601,19 +582,14 @@ namespace TurboHTTP.Transport.Http1
                 case TransferCodingKind.IdentityOnly:
                     // "identity" (RFC 2616, no transformation) is treated as absent; the
                     // connection still closes afterwards when Content-Length was also sent.
-                    if (TryGetValidatedContentLength(headers, out var identityLength))
-                    {
-                        contentLength = identityLength;
-                        return Http11ResponseBodyKind.ContentLength;
-                    }
-
-                    return Http11ResponseBodyKind.ReadToEnd;
+                    return TryGetValidatedContentLength(headers, out var identityLength)
+                        ? new BodyFraming(Http11ResponseBodyKind.ContentLength, isFaulty, identityLength)
+                        : new BodyFraming(Http11ResponseBodyKind.ReadToEnd, isFaulty);
 
                 case TransferCodingKind.Chunked:
                     // RFC 9112 Section 6.3 item 3: Transfer-Encoding overrides Content-Length.
-                    if (hasContentLength)
-                        headers.Remove("Content-Length");
-                    return Http11ResponseBodyKind.Chunked;
+                    return new BodyFraming(
+                        Http11ResponseBodyKind.Chunked, isFaulty, discardsContentLength: hasContentLength);
 
                 default:
                     // Other transfer codings (gzip, deflate, ...) are never decoded here, and a
@@ -990,13 +966,8 @@ namespace TurboHTTP.Transport.Http1
             var section = default(ResponseTrailerSection);
             while (true)
             {
+                // RFC 9112 Section 7.1: the trailer section ends with an empty line.
                 var line = await reader.ReadLineAsync(ct, MaxHeaderLineLength).ConfigureAwait(false);
-                if (line == null)
-                {
-                    // RFC 9112 Sections 7.1, 8: the trailer section ends with an empty line.
-                    throw new IOException("Unexpected end of stream in HTTP response trailers");
-                }
-
                 if (line.Length == 0)
                     return section.Complete();
 
@@ -1069,753 +1040,6 @@ namespace TurboHTTP.Transport.Http1
             finally
             {
                 ByteArrayPool.Return(readBuffer);
-            }
-        }
-
-        internal sealed class BufferedStreamReader : IDisposable, IValueTaskSource<int>
-        {
-            private const int DefaultBufferSize = 4096;
-            private const int MaxBodyReadBufferBytes = 64 * 1024;
-
-            private const int BodyReadIdle = 0;
-            private const int BodyReadPending = 1;
-            private const int BodyReadAbandoned = 2;
-            private const int BodyReadStarting = 3;
-
-            private static readonly Action<object> s_abandonBodyRead =
-                static state => ((BufferedStreamReader)state).AbandonBodyRead();
-
-            private static readonly WaitCallback s_failAbandonedBodyRead =
-                static state => ((BufferedStreamReader)state).FailAbandonedBodyRead();
-
-            private readonly Stream _stream;
-            private readonly byte[] _buffer;
-            private int _start;
-            private int _end;
-            private int _disposed;
-            private bool _headComplete;
-            private Task<int> _raceRead;
-
-            // Body phase (#345, #656): every pending body read is raced, without a per-read Task,
-            // closure or TaskCompletionSource, against its token and against Dispose. This reader is
-            // the IValueTaskSource of the race; the reading flow owns _bodyReadCore/_bodyReadAwaiter/
-            // _bodyReadToken/_bodyReadRegistration from Idle->Starting until the read's completion,
-            // and _bodyReadState (Interlocked) decides whether the read's completion, the token or
-            // Dispose wins. Starting/Pending also mean "a read owns the reader": a second read is
-            // refused (#639) and Dispose leaves the buffers to the GC (#656).
-            private ManualResetValueTaskSourceCore<int> _bodyReadCore;
-            private ConfiguredTaskAwaitable<int>.ConfiguredTaskAwaiter _bodyReadAwaiter;
-            private CancellationToken _bodyReadToken;
-            private CancellationTokenRegistration _bodyReadRegistration;
-            private Action _onBodyReadCompleted;
-            private int _bodyReadState;
-
-            // Written by whichever of AbandonBodyRead/Dispose wins the Pending->Abandoned CAS, before it
-            // queues FailAbandonedBodyRead (the queue publishes it).
-            private bool _bodyReadAbandonedByDispose;
-
-            // #369: the abandoned body read's entry in AbandonedSocketIo. Interlocked: AbandonBodyRead
-            // (token callback) stores it, the read's completion swaps in Entry.Ended and ends it;
-            // whichever of the two runs second ends the entry.
-            private AbandonedSocketIo.Entry _abandonedBodyRead;
-
-            // Reader-owned target for large body reads that can be abandoned: an abandoned read must
-            // never write into caller memory (often a pooled buffer the caller returns on cancel).
-            private byte[] _bodyBuffer;
-
-            // #1176: reader methods running now (Interlocked), and whether the buffers were released
-            // (Interlocked; Dispose or the last running method's exit releases them, once).
-            private int _activeOperations;
-            private int _buffersReleased;
-
-            /// <summary>
-            /// Test seam (#1176): runs inside <see cref="ReadAsync(Memory{byte}, CancellationToken)"/>
-            /// after the operation entered and right before bytes already buffered are copied out.
-            /// Null outside tests.
-            /// </summary>
-            internal Action BeforeBufferedCopyForTest;
-
-            public BufferedStreamReader(Stream stream, int bufferSize = DefaultBufferSize)
-            {
-                _stream = stream ?? throw new ArgumentNullException(nameof(stream));
-                if (bufferSize <= 0)
-                    throw new ArgumentOutOfRangeException(nameof(bufferSize), bufferSize, "Must be > 0.");
-                _buffer = ByteArrayPool.Rent(bufferSize);
-            }
-
-            /// <summary>
-            /// True when bytes were read from the stream but not consumed yet. After a response whose
-            /// length the framing defined, such bytes mean the connection state is unknown (RFC 9112
-            /// Section 9.3), so it must not be reused (#643). Read it before <see cref="Dispose"/>.
-            /// </summary>
-            internal bool HasBufferedData => _end > _start;
-
-            /// <summary>
-            /// Releases the buffers. A body read still pending (#656) is failed with
-            /// <see cref="ObjectDisposedException"/> at once, even when the platform never ends the
-            /// socket read: it may still write into the reader's buffers, so they go to the GC instead
-            /// of the pool, and its later end disposes the stream. Safe to call while another thread
-            /// reads: while a reader method still runs (a buffered copy included, #1176) the pool
-            /// return is left to that method's exit, so no method ever touches a returned buffer.
-            /// The buffers are released exactly once.
-            /// </summary>
-            public void Dispose()
-            {
-                // Full fence: an operation that enters after this sees _disposed (EnterOperation), or
-                // this sees its count below; a body read that starts after this sees _disposed, or
-                // this sees its state.
-                if (Interlocked.Exchange(ref _disposed, 1) != 0)
-                    return;
-
-                bool abandon = TryAbandonBodyReadOnDispose();
-
-                // A head read raced against its token (#293) and still pending may never end on Mono
-                // or IL2CPP: its buffer goes to the GC now (as before #1176) rather than waiting for
-                // the token or the socket. Decided once here: a race read that completes after this
-                // check must not turn the release into a pool return while its method still copies.
-                var raceRead = Volatile.Read(ref _raceRead);
-                if (raceRead != null && !raceRead.IsCompleted)
-                    abandon = true;
-
-                // A buffer that goes to the GC is safe at once even while a method still reads it;
-                // a pool return waits for the last running method (ExitOperation).
-                if (abandon)
-                    ReleaseBuffers(abandon: true);
-                else if (Volatile.Read(ref _activeOperations) == 0)
-                    ReleaseBuffers(abandon: false);
-            }
-
-            // Runs once, from Dispose or from the exit of the last operation that was running when
-            // Dispose ran. Whoever loses the race does nothing.
-            private void ReleaseBuffers(bool abandon)
-            {
-                if (Interlocked.Exchange(ref _buffersReleased, 1) != 0)
-                    return;
-
-                // A head read (#293) or body read (#345, #656) abandoned on cancellation or dispose may
-                // still write into the reader's buffers: they go to the GC instead of the pool.
-                var raceRead = _raceRead;
-                if (abandon ||
-                    (raceRead != null && !raceRead.IsCompleted) ||
-                    Volatile.Read(ref _bodyReadState) != BodyReadIdle)
-                {
-                    ByteArrayPool.Abandon(_buffer);
-                    ByteArrayPool.Abandon(_bodyBuffer);
-                    return;
-                }
-
-                ByteArrayPool.Return(_buffer);
-                if (_bodyBuffer != null)
-                    ByteArrayPool.Return(_bodyBuffer);
-            }
-
-            // #1176: every method that reads or writes _buffer/_bodyBuffer runs between these two.
-            // Interlocked full fence, then the _disposed check (Dekker with Dispose): either this sees
-            // _disposed and refuses to start, or Dispose sees the count and leaves the pool return to
-            // the last ExitOperation. Two Interlocked operations per call, no allocation.
-            private void EnterOperation()
-            {
-                Interlocked.Increment(ref _activeOperations);
-                if (Volatile.Read(ref _disposed) != 0)
-                {
-                    ExitOperation();
-                    throw CreateAbandonedReadException();
-                }
-            }
-
-            private void ExitOperation()
-            {
-                if (Interlocked.Decrement(ref _activeOperations) == 0 && Volatile.Read(ref _disposed) != 0)
-                    ReleaseBuffers(abandon: false);
-            }
-
-            private bool TryAbandonBodyReadOnDispose()
-            {
-                int state = Volatile.Read(ref _bodyReadState);
-                while (state == BodyReadPending || state == BodyReadStarting)
-                {
-                    int seen = Interlocked.CompareExchange(ref _bodyReadState, BodyReadAbandoned, state);
-                    if (seen != state)
-                    {
-                        state = seen;
-                        continue;
-                    }
-
-                    // A read that was still starting sees Abandoned and fails itself without
-                    // touching the stream; a pending one is failed here.
-                    if (state == BodyReadPending)
-                        BeginAbandonedBodyRead(byDispose: true);
-                    return true;
-                }
-
-                return state == BodyReadAbandoned;
-            }
-
-            /// <summary>
-            /// Called when a <see cref="ParsedResponseHead"/> takes the reader: from here on reads are
-            /// body reads, raced against a cancellable token without a per-read allocation
-            /// (<see cref="ReadBodyAsync"/>) instead of the head-phase <see cref="AbandonableTask"/>.
-            /// </summary>
-            internal void MarkHeadComplete()
-            {
-                _headComplete = true;
-            }
-
-            /// <summary>
-            /// Waits until at least one byte is buffered. Returns false when the stream ended first.
-            /// </summary>
-            public async Task<bool> EnsureBufferedAsync(CancellationToken ct)
-            {
-                EnterOperation();
-                try
-                {
-                    if (_end > _start)
-                        return true;
-
-                    return await FillBufferAsync(ct).ConfigureAwait(false) > 0;
-                }
-                finally
-                {
-                    ExitOperation();
-                }
-            }
-
-            /// <summary>
-            /// Reads one CRLF- (or bare LF-) terminated line without the terminator.
-            /// Returns <c>""</c> for an empty line, <c>null</c> when the stream ended before any
-            /// byte of the line, and throws <see cref="IOException"/> when it ended mid-line.
-            /// </summary>
-            public async Task<string> ReadLineAsync(CancellationToken ct, int maxLength)
-            {
-                if (maxLength <= 0)
-                    throw new ArgumentOutOfRangeException(nameof(maxLength), maxLength, "Must be > 0.");
-
-                byte[] accumulator = null;
-                int accumulatorCount = 0;
-
-                EnterOperation();
-                try
-                {
-                    while (true)
-                    {
-                        int lfIndex = IndexOfLf();
-                        if (lfIndex >= 0)
-                        {
-                            int segmentLength = lfIndex - _start + 1;
-
-                            if (accumulator == null)
-                            {
-                                var line = DecodeLineFromBuffer(_buffer, _start, segmentLength, maxLength);
-                                _start = lfIndex + 1;
-                                return line;
-                            }
-
-                            if (accumulatorCount + segmentLength > maxLength + 2)
-                                throw Http11ResponseException.Malformed("HTTP header line exceeds maximum length");
-
-                            EnsureCapacity(ref accumulator, accumulatorCount + segmentLength, accumulatorCount);
-                            Buffer.BlockCopy(_buffer, _start, accumulator, accumulatorCount, segmentLength);
-                            accumulatorCount += segmentLength;
-                            _start = lfIndex + 1;
-
-                            return DecodeLineFromBuffer(accumulator, 0, accumulatorCount, maxLength);
-                        }
-
-                        int available = _end - _start;
-                        if (available > 0)
-                        {
-                            if (accumulatorCount + available > maxLength + 2)
-                                throw Http11ResponseException.Malformed("HTTP header line exceeds maximum length");
-
-                            EnsureCapacity(ref accumulator, accumulatorCount + available, accumulatorCount);
-                            Buffer.BlockCopy(_buffer, _start, accumulator, accumulatorCount, available);
-                            accumulatorCount += available;
-                            _start = _end;
-                        }
-
-                        int read = await FillBufferAsync(ct).ConfigureAwait(false);
-                        if (read == 0)
-                        {
-                            // EOF is never an empty line: null when no byte of the line was
-                            // read, and a partial (unterminated) line is an incomplete message.
-                            if (accumulatorCount == 0)
-                                return null;
-
-                            throw new IOException("Unexpected end of stream inside an HTTP line");
-                        }
-                    }
-                }
-                finally
-                {
-                    ExitOperation();
-                    if (accumulator != null)
-                        // clearArray: true — accumulator may contain sensitive header values
-                        // (Authorization, Cookie, etc.). Clearing before pool return prevents
-                        // stale data from being visible to the next renter.
-                        ByteArrayPool.Return(accumulator, clearArray: true);
-                }
-            }
-
-            public async ValueTask<long> ReadChunkSizeAsync(CancellationToken ct, int maxLength)
-            {
-                if (maxLength <= 0)
-                    throw new ArgumentOutOfRangeException(nameof(maxLength), maxLength, "Must be > 0.");
-
-                byte[] accumulator = null;
-                int accumulatorCount = 0;
-
-                EnterOperation();
-                try
-                {
-                    while (true)
-                    {
-                        int lfIndex = IndexOfLf();
-                        if (lfIndex >= 0)
-                        {
-                            int segmentLength = lfIndex - _start + 1;
-                            if (accumulator == null)
-                            {
-                                var chunkSize = ParseChunkSizeFromBuffer(_buffer, _start, segmentLength, maxLength);
-                                _start = lfIndex + 1;
-                                return chunkSize;
-                            }
-
-                            if (accumulatorCount + segmentLength > maxLength + 2)
-                                throw Http11ResponseException.Malformed("HTTP header line exceeds maximum length");
-
-                            EnsureCapacity(ref accumulator, accumulatorCount + segmentLength, accumulatorCount);
-                            Buffer.BlockCopy(_buffer, _start, accumulator, accumulatorCount, segmentLength);
-                            accumulatorCount += segmentLength;
-                            _start = lfIndex + 1;
-                            return ParseChunkSizeFromBuffer(accumulator, 0, accumulatorCount, maxLength);
-                        }
-
-                        int available = _end - _start;
-                        if (available > 0)
-                        {
-                            if (accumulatorCount + available > maxLength + 2)
-                                throw Http11ResponseException.Malformed("HTTP header line exceeds maximum length");
-
-                            EnsureCapacity(ref accumulator, accumulatorCount + available, accumulatorCount);
-                            Buffer.BlockCopy(_buffer, _start, accumulator, accumulatorCount, available);
-                            accumulatorCount += available;
-                            _start = _end;
-                        }
-
-                        int read = await FillBufferAsync(ct).ConfigureAwait(false);
-                        if (read == 0)
-                        {
-                            // RFC 9112 Section 8: a chunked body that ends before a chunk-size
-                            // line's CRLF is incomplete; the partial line is never parsed (#661).
-                            throw new IOException("Unexpected end of stream in a chunk-size line");
-                        }
-                    }
-                }
-                finally
-                {
-                    ExitOperation();
-                    if (accumulator != null)
-                        ByteArrayPool.Return(accumulator, clearArray: true);
-                }
-            }
-
-            public async ValueTask ReadExpectedCrlfAsync(CancellationToken ct)
-            {
-                byte first;
-                byte second;
-                EnterOperation();
-                try
-                {
-                    first = await ReadRequiredByteAsync(ct).ConfigureAwait(false);
-                    second = await ReadRequiredByteAsync(ct).ConfigureAwait(false);
-                }
-                finally
-                {
-                    ExitOperation();
-                }
-
-                if (first != (byte)'\r' || second != (byte)'\n')
-                    throw Http11ResponseException.Malformed("Unexpected data after chunk body (expected CRLF)");
-            }
-
-            public async Task ReadExactAsync(byte[] target, int offset, int count, CancellationToken ct)
-            {
-                int copied = 0;
-                while (copied < count)
-                {
-                    int read = await ReadAsync(target, offset + copied, count - copied, ct).ConfigureAwait(false);
-                    if (read == 0)
-                        throw new IOException("Unexpected end of stream");
-                    copied += read;
-                }
-            }
-
-            public Task<int> ReadAsync(byte[] target, int offset, int count, CancellationToken ct)
-            {
-                if (target == null)
-                    throw new ArgumentNullException(nameof(target));
-                if (offset < 0 || count < 0 || offset + count > target.Length)
-                    throw new ArgumentOutOfRangeException();
-
-                return ReadAsync(new Memory<byte>(target, offset, count), ct).AsTask();
-            }
-
-            public async ValueTask<int> ReadAsync(Memory<byte> destination, CancellationToken ct)
-            {
-                if (destination.IsEmpty)
-                    return 0;
-
-                // One state machine: a nested async layer would box a second ValueTask per read.
-                EnterOperation();
-                try
-                {
-                    int available = _end - _start;
-                    if (available > 0)
-                    {
-                        BeforeBufferedCopyForTest?.Invoke();
-                        int toCopy = Math.Min(available, destination.Length);
-                        new ReadOnlyMemory<byte>(_buffer, _start, toCopy).CopyTo(destination);
-                        _start += toCopy;
-                        return toCopy;
-                    }
-
-                    if (destination.Length >= _buffer.Length)
-                    {
-                        if (!_headComplete)
-                            return await _stream.ReadAsync(destination, ct).ConfigureAwait(false);
-
-                        // Every body read can be abandoned (token or Dispose, #656), so it targets
-                        // reader-owned memory, never the caller's.
-                        var bodyBuffer = _bodyBuffer ??= ByteArrayPool.Rent(
-                            Math.Min(destination.Length, MaxBodyReadBufferBytes));
-                        int direct = await ReadBodyAsync(
-                            bodyBuffer,
-                            Math.Min(destination.Length, bodyBuffer.Length),
-                            ct).ConfigureAwait(false);
-                        if (direct > 0)
-                            new ReadOnlySpan<byte>(bodyBuffer, 0, direct).CopyTo(destination.Span);
-                        return direct;
-                    }
-
-                    int read = await FillBufferAsync(ct).ConfigureAwait(false);
-                    if (read == 0)
-                        return 0;
-
-                    int copy = Math.Min(read, destination.Length);
-                    new ReadOnlyMemory<byte>(_buffer, _start, copy).CopyTo(destination);
-                    _start += copy;
-                    return copy;
-                }
-                finally
-                {
-                    ExitOperation();
-                }
-            }
-
-            private int IndexOfLf()
-            {
-                for (int i = _start; i < _end; i++)
-                {
-                    if (_buffer[i] == (byte)'\n')
-                        return i;
-                }
-
-                return -1;
-            }
-
-            private async ValueTask<byte> ReadRequiredByteAsync(CancellationToken ct)
-            {
-                if (_start < _end)
-                    return _buffer[_start++];
-
-                int read = await FillBufferAsync(ct).ConfigureAwait(false);
-                if (read == 0)
-                    throw new IOException("Unexpected end of stream");
-
-                return _buffer[_start++];
-            }
-
-            private async Task<int> FillBufferAsync(CancellationToken ct)
-            {
-                _start = 0;
-                _end = 0;
-
-                int read;
-                if (_headComplete)
-                {
-                    read = await ReadBodyAsync(_buffer, _buffer.Length, ct).ConfigureAwait(false);
-                    if (read > 0)
-                        _end = read;
-
-                    return read;
-                }
-
-                var pending = _stream.ReadAsync(_buffer, 0, _buffer.Length, ct);
-                if (!ct.CanBeCanceled || pending.IsCompleted)
-                {
-                    read = await pending.ConfigureAwait(false);
-                }
-                else
-                {
-                    // Head phase (#293): Mono and IL2CPP may never end a pending socket read after
-                    // the token fired and the transport disposed the connection, so the token wins
-                    // the race and the read is abandoned. The abandoned read keeps the buffer
-                    // (Dispose leaves it to the GC) and its end disposes the stream.
-                    // Published before the await so a concurrent Dispose sees it (Volatile: ARM64).
-                    Volatile.Write(ref _raceRead, pending);
-                    read = await AbandonableTask.WaitAsync(pending, ct, _stream).ConfigureAwait(false);
-                    _raceRead = null;
-                }
-
-                if (read > 0)
-                    _end = read;
-
-                return read;
-            }
-
-            /// <summary>
-            /// One body-phase read into reader-owned <paramref name="buffer"/> (#345, #656). A read
-            /// that completes synchronously is returned as is. A pending read is raced against its
-            /// token (when it can fire) and against <see cref="Dispose"/>: Mono and IL2CPP may never
-            /// end a pending socket read after the token fired or the connection was disposed (#293),
-            /// so the token or Dispose wins and the read is abandoned. The abandoned read keeps the
-            /// reader's buffers out of the pool, its fault is observed and its end disposes the
-            /// stream. Only one body read owns the reader at a time: a second one is refused (#639).
-            /// No allocation beyond the token registration the body source used to make per read.
-            /// </summary>
-            private ValueTask<int> ReadBodyAsync(byte[] buffer, int count, CancellationToken ct)
-            {
-                int state = Interlocked.CompareExchange(ref _bodyReadState, BodyReadStarting, BodyReadIdle);
-                if (state == BodyReadAbandoned)
-                    throw CreateAbandonedReadException();
-                if (state != BodyReadIdle)
-                    throw new InvalidOperationException("Another HTTP/1.1 body read is already in progress.");
-
-                // Full fence above: Dispose either sees Starting (and abandons) or is seen here.
-                if (Volatile.Read(ref _disposed) != 0)
-                {
-                    Interlocked.CompareExchange(ref _bodyReadState, BodyReadIdle, BodyReadStarting);
-                    throw CreateAbandonedReadException();
-                }
-
-                // Owned by this flow until the read completes; set before Pending is published so the
-                // winner of the race completes the right operation.
-                _bodyReadCore.Reset();
-                _bodyReadToken = ct;
-                if (Interlocked.CompareExchange(ref _bodyReadState, BodyReadPending, BodyReadStarting) != BodyReadStarting)
-                    throw CreateAbandonedReadException(); // Dispose won before the stream was touched.
-
-                // From here Dispose may abandon the read at any time; it then fails _bodyReadCore and
-                // leaves `buffer` to the GC, so starting the stream read below is still safe.
-                // A stream that throws synchronously (a closed socket racing the read start) goes
-                // through the completed/abandoned paths below like any other fault, so an abandon that
-                // already began is ended and the state goes back to Idle.
-                Task<int> pending;
-                try
-                {
-                    pending = _stream.ReadAsync(buffer, 0, count, ct);
-                }
-                catch (Exception ex)
-                {
-                    pending = Task.FromException<int>(ex);
-                }
-
-                if (pending.IsCompleted &&
-                    Interlocked.CompareExchange(ref _bodyReadState, BodyReadIdle, BodyReadPending) == BodyReadPending)
-                {
-                    _bodyReadToken = default;
-                    return new ValueTask<int>(pending);
-                }
-
-                _bodyReadAwaiter = pending.ConfigureAwait(false).GetAwaiter();
-
-                // A token that already fired runs AbandonBodyRead inline here.
-                if (ct.CanBeCanceled)
-                    _bodyReadRegistration = ct.Register(s_abandonBodyRead, this);
-                _bodyReadAwaiter.UnsafeOnCompleted(_onBodyReadCompleted ??= OnBodyReadCompleted);
-                return new ValueTask<int>(this, _bodyReadCore.Version);
-            }
-
-            private ObjectDisposedException CreateAbandonedReadException() =>
-                new ObjectDisposedException(
-                    nameof(BufferedStreamReader),
-                    Volatile.Read(ref _disposed) != 0
-                        ? "The HTTP/1.1 response body was closed."
-                        : "A body read was abandoned on cancellation.");
-
-            // Runs as the read's continuation, so GetResult never blocks (the awaiter pattern `await` uses).
-            private void OnBodyReadCompleted()
-            {
-                var read = _bodyReadAwaiter;
-                if (Interlocked.CompareExchange(ref _bodyReadState, BodyReadIdle, BodyReadPending) == BodyReadPending)
-                {
-                    // Waits only for a token callback that is running right now and lost the race.
-                    _bodyReadRegistration.Dispose();
-                    _bodyReadRegistration = default;
-                    _bodyReadAwaiter = default;
-                    _bodyReadToken = default;
-
-                    int result;
-                    try
-                    {
-                        result = read.GetResult();
-                    }
-                    catch (Exception ex)
-                    {
-                        _bodyReadCore.SetException(ex);
-                        return;
-                    }
-
-                    _bodyReadCore.SetResult(result);
-                    return;
-                }
-
-                // Abandoned: the caller already saw the cancellation. Drop the token registration
-                // (after Dispose it is the caller's own, possibly long-lived token, whose callback
-                // list would otherwise root this reader), observe the outcome and drop the stream,
-                // which can no longer be read in order. _bodyReadToken stays: the queued
-                // FailAbandonedBodyRead may still read it.
-                _bodyReadRegistration.Dispose();
-                _bodyReadRegistration = default;
-                _bodyReadAwaiter = default;
-                try
-                {
-                    read.GetResult();
-                }
-                catch
-                {
-                    // Observed: the result of an abandoned read is discarded.
-                }
-
-                try
-                {
-                    _stream.Dispose();
-                }
-                catch
-                {
-                    // Best effort.
-                }
-
-                // The read ended, so the platform no longer holds its socket job: new sockets may be
-                // created again (#369).
-                Interlocked.Exchange(ref _abandonedBodyRead, AbandonedSocketIo.Entry.Ended)?.End();
-            }
-
-            private void AbandonBodyRead()
-            {
-                if (Interlocked.CompareExchange(ref _bodyReadState, BodyReadAbandoned, BodyReadPending) != BodyReadPending)
-                    return;
-
-                BeginAbandonedBodyRead(byDispose: false);
-            }
-
-            // Runs once, on the side that won the Pending->Abandoned CAS.
-            private void BeginAbandonedBodyRead(bool byDispose)
-            {
-                _bodyReadAbandonedByDispose = byDispose;
-
-                // Recorded before the caller sees the cancellation, so its next socket waits for this
-                // read (#369). A completion that already ran left Entry.Ended: end the entry at once.
-                var entry = AbandonedSocketIo.Begin();
-                if (Interlocked.CompareExchange(ref _abandonedBodyRead, entry, null) != null)
-                    entry.End();
-
-                // Not inline: the caller's continuation must not run inside CancellationTokenSource.Cancel.
-                ThreadPool.QueueUserWorkItem(s_failAbandonedBodyRead, this);
-            }
-
-            private void FailAbandonedBodyRead()
-            {
-                if (_bodyReadAbandonedByDispose)
-                {
-                    _bodyReadCore.SetException(new ObjectDisposedException(
-                        nameof(BufferedStreamReader),
-                        "The HTTP/1.1 response body was closed while a read was pending."));
-                    return;
-                }
-
-                _bodyReadCore.SetException(new OperationCanceledException(
-                    "HTTP/1.1 body read was cancelled.",
-                    _bodyReadToken));
-            }
-
-            int IValueTaskSource<int>.GetResult(short token) => _bodyReadCore.GetResult(token);
-
-            ValueTaskSourceStatus IValueTaskSource<int>.GetStatus(short token) => _bodyReadCore.GetStatus(token);
-
-            void IValueTaskSource<int>.OnCompleted(
-                Action<object> continuation,
-                object state,
-                short token,
-                ValueTaskSourceOnCompletedFlags flags) =>
-                _bodyReadCore.OnCompleted(continuation, state, token, flags);
-
-            private static string DecodeLineFromBuffer(byte[] source, int offset, int length, int maxLength)
-            {
-                if (length == 0)
-                    return string.Empty;
-
-                int end = offset + length;
-                if (source[end - 1] == (byte)'\n')
-                    end--;
-                if (end > offset && source[end - 1] == (byte)'\r')
-                    end--;
-
-                int payloadLength = end - offset;
-                if (payloadLength > maxLength)
-                    throw Http11ResponseException.Malformed("HTTP header line exceeds maximum length");
-                if (payloadLength == 0)
-                    return string.Empty;
-
-                return EncodingHelper.Latin1.GetString(source, offset, payloadLength);
-            }
-
-            /// <summary>
-            /// Parses the chunk-size line in <paramref name="source"/>, whose last byte is its LF.
-            /// RFC 9112 Section 7.1 requires CRLF: the bare-LF tolerance of Section 2.2 covers the
-            /// start-line and fields only, so a bare LF fails, and a CR anywhere but before the LF
-            /// fails the grammar (#661). Messages never echo the line (#650).
-            /// </summary>
-            private static long ParseChunkSizeFromBuffer(byte[] source, int offset, int length, int maxLength)
-            {
-                if (length < 2 || source[offset + length - 2] != (byte)'\r')
-                    throw Http11ResponseException.Malformed("Chunk-size line is not terminated by CRLF");
-
-                int payloadLength = length - 2;
-                if (payloadLength > maxLength)
-                    throw Http11ResponseException.Malformed("HTTP header line exceeds maximum length");
-
-                if (!HttpFieldSyntax.TryParseChunkSizeLine(new ReadOnlySpan<byte>(source, offset, payloadLength), out var chunkSize))
-                    throw Http11ResponseException.Malformed(InvalidChunkSizeMessage);
-
-                return chunkSize;
-            }
-
-            private static void EnsureCapacity(ref byte[] buffer, int required, int bytesToCopy)
-            {
-                if (buffer == null)
-                {
-                    buffer = ByteArrayPool.Rent(Math.Max(256, required));
-                    return;
-                }
-
-                if (buffer.Length >= required)
-                    return;
-
-                var resized = ByteArrayPool.Rent(Math.Max(required, buffer.Length * 2));
-                try
-                {
-                    if (bytesToCopy > 0)
-                        Buffer.BlockCopy(buffer, 0, resized, 0, bytesToCopy);
-                }
-                catch
-                {
-                    ByteArrayPool.Return(resized);
-                    throw;
-                }
-
-                ByteArrayPool.Return(buffer);
-                buffer = resized;
             }
         }
     }
