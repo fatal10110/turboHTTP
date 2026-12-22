@@ -436,10 +436,13 @@ namespace TurboHTTP.Transport.Http2
                 bool shouldWaitForExpectContinue = ExpectContinueHelper.ShouldAwaitExpectContinue(request);
                 // One body-mode decision with the HTTP/1.1 serializer (RequestBodyFraming): it sets both
                 // END_STREAM on HEADERS and the only content-length sent (RFC 9113 Section 8.1.1).
-                var bodyWriteMode = RequestBodyFraming.Resolve(request.Content);
+                // Read once: a complete early response lets the caller dispose the request, whose Content then
+                // throws, before the upload starts. The dispatch bridge keeps the body itself readable (#1686).
+                var content = request.Content;
+                var bodyWriteMode = RequestBodyFraming.Resolve(content);
                 bool hasBody = shouldWaitForExpectContinue || bodyWriteMode.Kind != RequestBodyWriteKind.None;
                 long contentLengthHeader = RequestBodyFraming.GetContentLengthHeaderValue(request.Method, bodyWriteMode);
-                bool hasRequestTrailers = request.Content != null && request.Content.TrailerProvider != null;
+                bool hasRequestTrailers = content != null && content.TrailerProvider != null;
 
                 // The request token only gates acquiring the write lock. Stream-id allocation and the
                 // HEADERS write share one _writeLock hold so ids reach the wire in increasing order
@@ -531,7 +534,7 @@ namespace TurboHTTP.Transport.Http2
                     }
 
                     if (hasRequestTrailers)
-                        AppendRequestTrailerDeclarationHeader(_headerListScratch, request.Content.DeclaredTrailerNames);
+                        AppendRequestTrailerDeclarationHeader(_headerListScratch, content.DeclaredTrailerNames);
 
                     if (contentLengthHeader != RequestBodyFraming.NoContentLength)
                     {
@@ -582,7 +585,7 @@ namespace TurboHTTP.Transport.Http2
                         long requestBodyBytesSent = 0;
                         try
                         {
-                            requestBodyBytesSent = await SendDataAsync(streamId, request.Content, stream, ct)
+                            requestBodyBytesSent = await SendDataAsync(streamId, content, stream, ct)
                                 .ConfigureAwait(false);
                         }
                         catch (OperationCanceledException) when (

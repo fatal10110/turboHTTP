@@ -1,0 +1,124 @@
+using System;
+using System.Linq;
+using System.Net;
+using System.Threading;
+using System.Threading.Tasks;
+using NUnit.Framework;
+using TurboHTTP.Core;
+using TurboHTTP.Middleware;
+using TurboHTTP.Tests.Core;
+using TurboHTTP.Tests.Transport.Http2.Helpers;
+using TurboHTTP.Transport.Http2;
+
+namespace TurboHTTP.Tests.Transport.Http2
+{
+    /// <summary>
+    /// #1686: the upload continues after a complete early response (RFC 9113 Section 8.1), so its bytes must
+    /// still be the caller's after the request and the response were disposed.
+    /// </summary>
+    public partial class Http2ConnectionTests
+    {
+        private const int HeldBodyLength = 200 * 1024;
+        private const byte HeldBodyByte = 0x5A;
+
+        /// <summary>The response arrives while the first DATA write is held.</summary>
+        [Test]
+        public void EarlyResponse_RequestAndResponseDisposedDuringUpload_ServerReceivesTheCallersBytes(
+            [Values] bool clientCreated,
+            [Values] bool rewritingInterceptor)
+        {
+            AssertAsync.Run(() => UploadSurvivesDisposeAsync(
+                clientCreated, rewritingInterceptor, count => count > 1024));
+        }
+
+        /// <summary>
+        /// The response arrives while the HEADERS write is held: the request is disposed before the upload
+        /// starts to read the body.
+        /// </summary>
+        [Test]
+        public void EarlyResponse_RequestAndResponseDisposedBeforeUploadStarts_ServerReceivesTheCallersBytes(
+            [Values] bool clientCreated,
+            [Values] bool rewritingInterceptor)
+        {
+            AssertAsync.Run(() => UploadSurvivesDisposeAsync(clientCreated, rewritingInterceptor, _ => true));
+        }
+
+        private async Task UploadSurvivesDisposeAsync(
+            bool clientCreated, bool rewritingInterceptor, Func<int, bool> heldWrite)
+        {
+            using var cts = new CancellationTokenSource(10000);
+            GatedWriteStream clientStream = null;
+            var (conn, serverStream, _) = await CreateInitializedConnectionAsync(
+                cts.Token, wrapClientStream: inner => clientStream = new GatedWriteStream(inner));
+            var serverCodec = new Http2FrameCodec(serverStream);
+
+            // Enough window for the whole body: a complete response with no window left ends the upload (#710).
+            await serverCodec.WriteFrameAsync(BuildWindowUpdateFrame(0, HeldBodyLength), cts.Token);
+            await WriteSettingsAndReadAckAsync(
+                serverCodec, BuildSettingsPayload(Http2SettingId.InitialWindowSize, HeldBodyLength), cts.Token);
+
+            var options = new UHttpClientOptions
+            {
+                Transport = new ConnectionTransport(conn),
+                DisposeTransport = true
+            };
+            if (rewritingInterceptor)
+            {
+                var defaults = new HttpHeaders();
+                defaults.Set("X-Rewritten", "1");
+                options.Interceptors.Add(new DefaultHeadersInterceptor(defaults));
+            }
+
+            using var client = new UHttpClient(options);
+            var owner = new OverwritingMemoryOwner(HeldBodyLength, HeldBodyByte);
+            const string url = "https://test.example.com/upload";
+            var request = (clientCreated ? client.Post(url) : new UHttpRequest(HttpMethod.POST, new Uri(url)))
+                .WithLeasedBody(owner);
+
+            var writeHeld = clientStream.BlockWrite(heldWrite);
+            var send = clientCreated
+                ? request.SendStreamingAsync(cts.Token).AsTask()
+                : client.SendStreamingAsync(request, cts.Token);
+            await WithWatchdog(writeHeld, cts.Token);
+            int streamId = GetActiveStreams(conn).Keys.Single();
+            await serverCodec.WriteFrameAsync(
+                BuildResponseHeadersFrame(streamId, 200, endStream: true), cts.Token);
+
+            using (var response = await WithWatchdogResult(send, cts.Token))
+                Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            request.Dispose();
+            clientStream.Release();
+
+            int received = 0;
+            bool ended = false;
+            while (!ended)
+            {
+                var frame = await ReadFrameMatchingAsync(
+                    serverCodec, f => f.Type == Http2FrameType.Data || f.Type == Http2FrameType.RstStream, cts.Token);
+                Assert.AreEqual(Http2FrameType.Data, frame.Type, "the upload must not be reset");
+                Assert.IsTrue(
+                    frame.Payload.Take(frame.Length).All(b => b == HeldBodyByte),
+                    $"foreign bytes in the DATA frame at offset {received}");
+                received += frame.Length;
+                ended = frame.HasFlag(Http2FrameFlags.EndStream);
+            }
+
+            Assert.AreEqual(HeldBodyLength, received);
+            await WithWatchdog(owner.Released, cts.Token);
+            Assert.AreEqual(1, owner.DisposeCount);
+        }
+
+        private sealed class ConnectionTransport : IHttpTransport
+        {
+            private readonly Http2Connection _connection;
+
+            public ConnectionTransport(Http2Connection connection) => _connection = connection;
+
+            public Task DispatchAsync(
+                UHttpRequest request, IHttpHandler handler, RequestContext context, CancellationToken cancellationToken)
+                => _connection.DispatchAsync(request, handler, context, cancellationToken);
+
+            public void Dispose() => _connection.Dispose();
+        }
+    }
+}

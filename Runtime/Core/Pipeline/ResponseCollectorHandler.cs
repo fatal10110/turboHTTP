@@ -47,6 +47,8 @@ namespace TurboHTTP.Core
         /// </summary>
         public Task<UHttpResponse> ResponseTask => _tcs.Task;
 
+        public UHttpRequestBody HeldRequestBody { get; set; }
+
         public void OnRequestStart(UHttpRequest request, RequestContext context)
         {
             if (request != null)

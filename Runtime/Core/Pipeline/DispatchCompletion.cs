@@ -10,6 +10,13 @@ namespace TurboHTTP.Core
     /// </summary>
     internal interface IDispatchCollector : IHttpHandler
     {
+        /// <summary>
+        /// The request body held for this dispatch. Storage of <see cref="DispatchCompletion"/>, which writes it
+        /// before the dispatch starts and releases it when the dispatch ends; it is here so that the hold
+        /// allocates nothing.
+        /// </summary>
+        UHttpRequestBody HeldRequestBody { get; set; }
+
         /// <summary>Fails the response task with the classified <paramref name="ex"/>.</summary>
         void Fail(Exception ex);
 
@@ -45,7 +52,9 @@ namespace TurboHTTP.Core
 
         /// <summary>
         /// Starts the dispatch. Its synchronous throw, fault, cancellation or end without a response resolves
-        /// <paramref name="collector"/>.
+        /// <paramref name="collector"/>. The request body is held from before the dispatch starts until its
+        /// task has ended: an upload may outlive the response, and the caller may dispose the request as soon
+        /// as it has the response or an error (#1686).
         /// </summary>
         internal static void Run<TCollector>(
             DispatchFunc dispatch,
@@ -56,6 +65,7 @@ namespace TurboHTTP.Core
             where TCollector : class, IDispatchCollector
         {
             var safeCollector = HandlerCallbackSafetyWrapper.Wrap(collector, context);
+            collector.HeldRequestBody = request.HoldContentForDispatch();
             Task dispatchTask;
             try
             {
@@ -63,6 +73,7 @@ namespace TurboHTTP.Core
             }
             catch (Exception ex)
             {
+                ReleaseRequestBody(collector);
                 collector.Fail(ex);
                 return;
             }
@@ -106,7 +117,10 @@ namespace TurboHTTP.Core
             where TCollector : class, IDispatchCollector
         {
             if (dispatchTask == null)
+            {
+                ReleaseRequestBody(collector);
                 throw new ArgumentNullException(nameof(dispatchTask));
+            }
 
             // The collector travels as the state object, so the static lambda allocates no closure.
             _ = dispatchTask.ContinueWith(
@@ -117,9 +131,20 @@ namespace TurboHTTP.Core
                 TaskScheduler.Default);
         }
 
+        // Before the collector is resolved, so a caller that then disposes the request releases the body itself.
+        private static void ReleaseRequestBody<TCollector>(TCollector collector)
+            where TCollector : class, IDispatchCollector
+        {
+            var body = collector.HeldRequestBody;
+            collector.HeldRequestBody = null;
+            body?.ReleaseDispatchHold();
+        }
+
         private static void Complete<TCollector>(Task task, TCollector collector)
             where TCollector : class, IDispatchCollector
         {
+            ReleaseRequestBody(collector);
+
             if (task.IsFaulted)
             {
                 // Read even when the response is already delivered (a late fault), so it is observed.

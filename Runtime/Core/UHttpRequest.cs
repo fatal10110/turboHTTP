@@ -641,6 +641,17 @@ namespace TurboHTTP.Core
             TryCompleteLease();
         }
 
+        /// <summary>
+        /// Takes a dispatch hold on the body this request sends (<see cref="UHttpRequestBody.TryHoldForDispatch"/>)
+        /// and returns the body, or null when the content is released already. The hold is on the body, not
+        /// on this request, because copies of a request share its body and only one of them owns it (#1686).
+        /// </summary>
+        internal UHttpRequestBody HoldContentForDispatch()
+        {
+            var content = _content;
+            return content != null && content.TryHoldForDispatch() ? content : null;
+        }
+
         internal void RetainForResponse()
         {
             if (_leaseOwner == null)
