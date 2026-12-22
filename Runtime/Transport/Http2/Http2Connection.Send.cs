@@ -966,7 +966,7 @@ namespace TurboHTTP.Transport.Http2
             var headers = request.Headers;
             if (headers.Contains("Host"))
             {
-                var values = headers.GetValues("Host");
+                var values = headers.GetFieldValues("Host");
                 if (values.Count > 1)
                 {
                     // As on HTTP/1.1 (RFC 9112 Section 3.2, #669): one Host, so one :authority.

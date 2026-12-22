@@ -798,7 +798,7 @@ namespace TurboHTTP.Transport.Http1
         {
             if (request.Headers.Contains("Host"))
             {
-                var values = request.Headers.GetValues("Host");
+                var values = request.Headers.GetFieldValues("Host");
                 if (values.Count > 1)
                 {
                     // The caller's fault, InvalidRequest (#669): RFC 9112 Section 3.2 allows one Host.

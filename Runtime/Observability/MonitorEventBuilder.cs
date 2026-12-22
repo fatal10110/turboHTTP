@@ -220,7 +220,7 @@ namespace TurboHTTP.Observability
             foreach (var name in headers.Names)
             {
                 var headerKey = name ?? string.Empty;
-                var values = headers.GetValues(name);
+                var values = headers.GetFieldValues(name);
                 if (values.Count == 0)
                 {
                     continue;
@@ -236,7 +236,7 @@ namespace TurboHTTP.Observability
                     // Set-Cookie must not be comma-folded (RFC 6265).
                     var separator = string.Equals(name, "Set-Cookie", StringComparison.OrdinalIgnoreCase)
                         ? "; " : ", ";
-                    value = string.Join(separator, values);
+                    value = values.Join(separator);
                 }
 
                 // Policy first: a throwing transform below then leaves the redacted value in place.

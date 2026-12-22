@@ -376,7 +376,7 @@ namespace TurboHTTP.Transport.Http1
             bool isHttp10,
             HttpHeaders headers)
         {
-            var transferEncodingValues = headers.GetValues("Transfer-Encoding");
+            var transferEncodingValues = headers.GetFieldValues("Transfer-Encoding");
             bool hasTransferEncoding = transferEncodingValues.Count > 0;
             bool hasContentLength = headers.Get("Content-Length") != null;
             bool isFaulty = hasTransferEncoding && (isHttp10 || hasContentLength);
@@ -443,7 +443,7 @@ namespace TurboHTTP.Transport.Http1
         /// order (RFC 9110 Section 5.3 list combination). Only a list that is exactly
         /// "chunked" (ignoring "identity" members) is <see cref="TransferCodingKind.Chunked"/>.
         /// </summary>
-        private static TransferCodingKind ClassifyTransferEncoding(IReadOnlyList<string> values)
+        private static TransferCodingKind ClassifyTransferEncoding(HttpHeaders.FieldValues values)
         {
             int chunkedCount = 0;
             var codings = new HttpFieldListTokenizer(values);
@@ -469,7 +469,7 @@ namespace TurboHTTP.Transport.Http1
         // (RFC 9110 Section 8.6), anything else is unrecoverable framing (RFC 9112 Section 6.3 rule 5).
         private static bool TryGetValidatedContentLength(HttpHeaders headers, out long contentLength)
         {
-            switch (HttpFieldList.ParseContentLength(headers.GetValues("Content-Length"), out contentLength))
+            switch (HttpFieldList.ParseContentLength(headers.GetFieldValues("Content-Length"), out contentLength))
             {
                 case ContentLengthParseResult.Absent:
                     contentLength = 0;
@@ -488,7 +488,7 @@ namespace TurboHTTP.Transport.Http1
         private static bool IsKeepAlive(string httpVersion, HttpHeaders headers)
         {
             bool sawKeepAliveToken = false;
-            var options = new HttpFieldListTokenizer(headers.GetValues("Connection"));
+            var options = new HttpFieldListTokenizer(headers.GetFieldValues("Connection"));
             while (options.MoveNext())
             {
                 var token = options.Current;

@@ -33,6 +33,20 @@ namespace TurboHTTP.Core.Internal
             _skippedEmpty = false;
         }
 
+        /// <summary>
+        /// Iterates the members of every value of one header, as <see cref="HttpHeaders.GetFieldValues"/>
+        /// returns them (<c>default</c> is no line). The collection must not change meanwhile.
+        /// </summary>
+        public HttpFieldListTokenizer(HttpHeaders.FieldValues values)
+        {
+            values.Read(out var single, out _lines);
+            _nextLine = 0;
+            _rest = single.AsSpan();
+            _inLine = single != null;
+            _current = default;
+            _skippedEmpty = false;
+        }
+
         /// <summary>Iterates the members of one field value.</summary>
         public HttpFieldListTokenizer(ReadOnlySpan<char> value)
         {
@@ -138,7 +152,7 @@ namespace TurboHTTP.Core.Internal
         }
     }
 
-    /// <summary>Outcome of <see cref="HttpFieldList.ParseContentLength"/>.</summary>
+    /// <summary>Outcome of <see cref="HttpFieldList.ParseContentLength(IReadOnlyList{string}, out long)"/>.</summary>
     internal enum ContentLengthParseResult
     {
         /// <summary>No Content-Length field line.</summary>
@@ -167,26 +181,26 @@ namespace TurboHTTP.Core.Internal
         /// </summary>
         internal static bool ContainsToken(IReadOnlyList<string> lines, string token)
         {
-            if (lines == null || string.IsNullOrEmpty(token))
-                return false;
+            return ContainsToken(new HttpFieldListTokenizer(lines), token);
+        }
 
-            var tokenizer = new HttpFieldListTokenizer(lines);
-            while (tokenizer.MoveNext())
-            {
-                if (tokenizer.Current.Equals(token.AsSpan(), StringComparison.OrdinalIgnoreCase))
-                    return true;
-            }
-
-            return false;
+        /// <summary>The <see cref="ContainsToken(IReadOnlyList{string}, string)"/> rule for one header's values.</summary>
+        internal static bool ContainsToken(HttpHeaders.FieldValues values, string token)
+        {
+            return ContainsToken(new HttpFieldListTokenizer(values), token);
         }
 
         /// <summary>The <see cref="ContainsToken(IReadOnlyList{string}, string)"/> rule for one field value.</summary>
         internal static bool ContainsToken(string value, string token)
         {
-            if (value == null || string.IsNullOrEmpty(token))
+            return ContainsToken(new HttpFieldListTokenizer(value.AsSpan()), token);
+        }
+
+        private static bool ContainsToken(HttpFieldListTokenizer tokenizer, string token)
+        {
+            if (string.IsNullOrEmpty(token))
                 return false;
 
-            var tokenizer = new HttpFieldListTokenizer(value.AsSpan());
             while (tokenizer.MoveNext())
             {
                 if (tokenizer.Current.Equals(token.AsSpan(), StringComparison.OrdinalIgnoreCase))
@@ -233,12 +247,32 @@ namespace TurboHTTP.Core.Internal
         /// </summary>
         internal static ContentLengthParseResult ParseContentLength(IReadOnlyList<string> lines, out long length)
         {
-            length = -1;
             if (lines == null || lines.Count == 0)
+            {
+                length = -1;
                 return ContentLengthParseResult.Absent;
+            }
 
+            return ParseContentLength(new HttpFieldListTokenizer(lines), out length);
+        }
+
+        /// <summary>The <see cref="ParseContentLength(IReadOnlyList{string}, out long)"/> rule for one header's values.</summary>
+        internal static ContentLengthParseResult ParseContentLength(HttpHeaders.FieldValues values, out long length)
+        {
+            if (values.Count == 0)
+            {
+                length = -1;
+                return ContentLengthParseResult.Absent;
+            }
+
+            return ParseContentLength(new HttpFieldListTokenizer(values), out length);
+        }
+
+        // At least one field line.
+        private static ContentLengthParseResult ParseContentLength(HttpFieldListTokenizer tokenizer, out long length)
+        {
+            length = -1;
             bool conflicting = false;
-            var tokenizer = new HttpFieldListTokenizer(lines);
             while (tokenizer.MoveNext())
             {
                 if (!TryParseDecimal(tokenizer.Current, out var parsed))

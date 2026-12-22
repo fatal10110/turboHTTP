@@ -13,9 +13,9 @@ namespace TurboHTTP.Tests.Transport
     [TestFixture]
     public sealed class HttpHeadersTransportAllocationTests
     {
-        // 3000 B on .NET 8: the name and value strings, the presized collection and the framing lookups. The
-        // margin stays below one smallest object (24 B) per field. A list per name took 4168 B.
-        private const long TenFieldBudgetBytes = 3200;
+        // 2976 B on .NET 8: the name and value strings and the presized collection; the framing lookups add
+        // nothing. A list per name took 4168 B.
+        private const long TenFieldBudgetBytes = 3100;
 
         private static readonly string[] ResponseFields =
         {
@@ -54,10 +54,28 @@ namespace TurboHTTP.Tests.Transport
             Assert.LessOrEqual(full - empty, TenFieldBudgetBytes);
         }
 
+        [Test]
+        public void DetermineBodyKind_ContentLengthResponse_AllocatesNothing()
+        {
+            var headers = new HttpHeaders();
+            foreach (var field in ResponseFields)
+            {
+                int colon = field.IndexOf(':');
+                headers.Add(field.Substring(0, colon), field.Substring(colon + 2));
+            }
+
+            long? length = 0;
+            long bytes = ThreadAllocations.PerRun(() =>
+                length = Http11ResponseParser.DetermineBodyKind(HttpMethod.GET, 200, false, headers).ContentLength);
+
+            Assert.AreEqual(1234, length);
+            Assert.AreEqual(0, bytes);
+        }
+
         private static void ParseHead(byte[] head)
         {
             using var stream = new MemoryStream(head);
-            var parse = Http11ResponseParser.ParseHeadAsync(stream, HttpMethod.HEAD, CancellationToken.None);
+            var parse = Http11ResponseParser.ParseHeadAsync(stream, HttpMethod.GET, CancellationToken.None);
             Assert.IsTrue(parse.IsCompletedSuccessfully);
             parse.Result.Dispose();
         }

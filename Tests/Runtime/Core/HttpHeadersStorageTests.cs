@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using NUnit.Framework;
 using TurboHTTP.Core;
+using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Tests.Core
 {
@@ -124,6 +125,53 @@ namespace TurboHTTP.Tests.Core
             AssertWalksMatch(HttpHeaders.Empty);
         }
 
+        // The field lines of one header, separated by "|"; null is an absent header.
+        [TestCase(null)]
+        [TestCase("")]
+        [TestCase("a")]
+        [TestCase(" a ,, \"x,y\"\t")]
+        [TestCase("close|keep-alive")]
+        [TestCase("a, b||CLOSE")]
+        [TestCase("7")]
+        [TestCase("7, 7")]
+        [TestCase("7,")]
+        [TestCase("7|7")]
+        [TestCase("7|8")]
+        [TestCase("7|")]
+        public void GetFieldValues_ReadsLikeGetValues(string joinedLines)
+        {
+            var lines = joinedLines?.Split('|') ?? Array.Empty<string>();
+            var headers = new HttpHeaders();
+            headers.Add("X-Other", "other");
+            foreach (var line in lines)
+                headers.Add("X-Test", line);
+
+            var expected = headers.GetValues("X-Test");
+            var actual = headers.GetFieldValues("x-test");
+
+            var values = new List<string>();
+            for (int i = 0; i < actual.Count; i++)
+                values.Add(actual[i]);
+            CollectionAssert.AreEqual(lines, values);
+
+            var expectedMembers = new HttpFieldListTokenizer(expected);
+            var actualMembers = new HttpFieldListTokenizer(actual);
+            while (expectedMembers.MoveNext())
+            {
+                Assert.IsTrue(actualMembers.MoveNext());
+                Assert.AreEqual(expectedMembers.Current.ToString(), actualMembers.Current.ToString());
+            }
+
+            Assert.IsFalse(actualMembers.MoveNext());
+            Assert.AreEqual(expectedMembers.SkippedEmptyMember, actualMembers.SkippedEmptyMember);
+            Assert.AreEqual(
+                HttpFieldList.ContainsToken(expected, "close"), HttpFieldList.ContainsToken(actual, "close"));
+            Assert.AreEqual(
+                HttpFieldList.ParseContentLength(expected, out var expectedLength),
+                HttpFieldList.ParseContentLength(actual, out var actualLength));
+            Assert.AreEqual(expectedLength, actualLength);
+        }
+
         [Test]
         public void Empty_StaysFrozen()
         {
@@ -157,6 +205,32 @@ namespace TurboHTTP.Tests.Core
                     length += pair.Key.Length + pair.Value.Length;
             }), "Pairs");
             Assert.Greater(length, 0);
+        }
+
+        [Test]
+        public void GetFieldValues_LookupAndTokenizer_AllocateNothing()
+        {
+            var headers = new HttpHeaders();
+            headers.Add("X-One", "a, b");
+            headers.Add("X-Many", "a");
+            headers.Add("X-Many", "b, c");
+
+            int members = 0;
+            Assert.AreEqual(0, ThreadAllocations.PerRun(() =>
+            {
+                members = CountMembers(headers, "X-Absent") + (10 * CountMembers(headers, "X-One")) +
+                    (100 * CountMembers(headers, "X-Many"));
+            }));
+            Assert.AreEqual(320, members);
+        }
+
+        private static int CountMembers(HttpHeaders headers, string name)
+        {
+            int count = 0;
+            var tokenizer = new HttpFieldListTokenizer(headers.GetFieldValues(name));
+            while (tokenizer.MoveNext())
+                count++;
+            return count;
         }
 #endif
 

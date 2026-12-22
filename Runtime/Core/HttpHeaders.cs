@@ -315,6 +315,16 @@ namespace TurboHTTP.Core
         }
 
         /// <summary>
+        /// <see cref="GetValues"/> without allocating, for first-party readers: the stored values, or
+        /// <c>default</c> (no values) when the header is not present. Not a snapshot: valid only until the
+        /// collection changes.
+        /// </summary>
+        internal FieldValues GetFieldValues(string name)
+        {
+            return _headers.TryGetValue(name, out var values) ? values : default;
+        }
+
+        /// <summary>
         /// Check if a header exists.
         /// </summary>
         public bool Contains(string name)
@@ -580,6 +590,17 @@ namespace TurboHTTP.Core
                 }
             }
 
+            /// <summary>
+            /// How the values are held, for a reader that treats one value and several differently: the
+            /// single value (<paramref name="lines"/> is null), or the list of two or more
+            /// (<paramref name="value"/> is null). Both are null for <c>default</c>.
+            /// </summary>
+            internal void Read(out string value, out IReadOnlyList<string> lines)
+            {
+                value = _value as string;
+                lines = _value as FieldList;
+            }
+
             /// <summary>The same values for a second holder; a list becomes shared (never changed again).</summary>
             internal FieldValues Share()
             {
@@ -654,8 +675,9 @@ namespace TurboHTTP.Core
         /// Two or more values of one name (or a names snapshot), copy-on-write. Once shared (handed out by
         /// <see cref="GetValues"/> or <see cref="Names"/>, or held by two collections after
         /// <see cref="Clone"/>) an instance is never changed again: <see cref="AppendRange"/> returns a
-        /// private copy instead. Only the owning collection's single writer appends; the shared flag only ever goes from false to true, so concurrent readers
-        /// setting it race benignly. Private, so no caller can reach a mutator by a cast.
+        /// private copy instead. Only the owning collection's single writer appends; the shared flag only
+        /// ever goes from false to true, so concurrent readers setting it race benignly. Private, so no
+        /// caller can reach a mutator by a cast.
         /// </summary>
         private sealed class FieldList : IReadOnlyList<string>
         {
