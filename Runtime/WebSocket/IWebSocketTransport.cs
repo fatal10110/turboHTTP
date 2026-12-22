@@ -31,6 +31,18 @@ namespace TurboHTTP.WebSocket
     /// </list>
     /// <para>The cleartext policy (<see cref="WebSocketConnectionOptions.AllowCleartext"/>) is applied by the
     /// connection before <see cref="ConnectAsync"/> is called (#1140).</para>
+    /// <para>Lifetime (#1570): the side that obtained a transport disposes it. A client without a supplied transport
+    /// calls <see cref="WebSocketTransportFactory.Create"/> for each connect (each reconnect attempt of a
+    /// <see cref="ResilientWebSocketClient"/> included) and disposes that transport once: when the connect fails, at
+    /// its next connect, or when the client is disposed. A registered factory therefore returns a new transport from
+    /// every call. A transport the caller supplied to a client is used for all its connects and never disposed by
+    /// the client; the caller disposes it after the last client that uses it. A transport per connect is kept
+    /// because it is cheap (the built-in transport holds no connection of its own) and because a custom factory's
+    /// transports may hold resources that rely on this disposal.</para>
+    /// <para>WebGL: this interface is not the extension point for a browser WebSocket. It returns the raw byte
+    /// stream on which the connection performs the RFC 6455 handshake and framing itself; the browser API does both
+    /// internally and exposes no byte stream. WebGL support is planned (#130) as a separate
+    /// <see cref="IWebSocketClient"/> implementation over the browser API.</para>
     /// </remarks>
     public interface IWebSocketTransport : IDisposable
     {
