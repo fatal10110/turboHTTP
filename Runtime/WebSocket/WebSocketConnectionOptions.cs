@@ -132,6 +132,14 @@ namespace TurboHTTP.WebSocket
         public bool EnableHealthMonitoring { get; set; }
 
         /// <summary>
+        /// Round-trip time and jitter limits that rate <see cref="ConnectionQuality"/> when
+        /// <see cref="EnableHealthMonitoring"/> is on. Default <see cref="ConnectionQualityBands.Default"/>; must not
+        /// be null.
+        /// </summary>
+        /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
+        public ConnectionQualityBands QualityBands { get; set; } = ConnectionQualityBands.Default;
+
+        /// <summary>
         /// Maximum time without an application message sent or received before the connection is closed as idle
         /// (default <see cref="TimeSpan.Zero"/>: disabled). It runs on its own timer, independent of
         /// <see cref="PingInterval"/>: on expiry the client sends a Close frame with 1001 (Going Away) and the
@@ -277,7 +285,7 @@ namespace TurboHTTP.WebSocket
             return WithExtension(() => PerMessageDeflateExtension.CreateWithConnectionLimit(effectiveOptions));
         }
 
-        /// <summary>Returns a copy. Lists and <see cref="CustomHeaders"/> are copied; <see cref="TlsProvider"/>, <see cref="ProxySettings"/> and <see cref="ReconnectPolicy"/> are shared (the settings and policy are immutable).</summary>
+        /// <summary>Returns a copy. Lists and <see cref="CustomHeaders"/> are copied; <see cref="TlsProvider"/>, <see cref="ProxySettings"/>, <see cref="ReconnectPolicy"/> and <see cref="QualityBands"/> are shared (the settings, policy and bands are immutable).</summary>
         public WebSocketConnectionOptions Clone()
         {
             return new WebSocketConnectionOptions
@@ -296,6 +304,7 @@ namespace TurboHTTP.WebSocket
                 MetricsUpdateMessageInterval = MetricsUpdateMessageInterval,
                 MetricsUpdateInterval = MetricsUpdateInterval,
                 EnableHealthMonitoring = EnableHealthMonitoring,
+                QualityBands = QualityBands,
                 IdleTimeout = IdleTimeout,
                 DnsTimeoutMs = DnsTimeoutMs,
                 ConnectTimeout = ConnectTimeout,
@@ -382,6 +391,9 @@ namespace TurboHTTP.WebSocket
 
             if (ReconnectPolicy == null)
                 throw new ArgumentNullException(nameof(ReconnectPolicy), "Reconnect policy cannot be null.");
+
+            if (QualityBands == null)
+                throw new ArgumentNullException(nameof(QualityBands), "QualityBands cannot be null.");
 
             if (ProxySettings == null)
                 throw new ArgumentNullException(nameof(ProxySettings), "ProxySettings cannot be null.");

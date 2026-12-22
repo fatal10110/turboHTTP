@@ -18,6 +18,7 @@ namespace TurboHTTP.Tests.WebSocket
         private static readonly string[] ExpectedPublicTypes =
         {
             "TurboHTTP.WebSocket.ConnectionQuality",
+            "TurboHTTP.WebSocket.ConnectionQualityBands",
             "TurboHTTP.WebSocket.IWebSocketClient",
             "TurboHTTP.WebSocket.IWebSocketExtension",
             "TurboHTTP.WebSocket.IWebSocketLimitAwareExtension",
