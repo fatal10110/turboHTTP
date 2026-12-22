@@ -91,11 +91,10 @@ namespace TurboHTTP.Tests.Transport
                 await using var client = new WebSocketClient(new RawSocketWebSocketTransport());
                 var options = new WebSocketConnectionOptions
                 {
-                    AllowCleartext = true,
                     HandshakeTimeout = TimeSpan.FromSeconds(10),
                     CloseHandshakeTimeout = TimeSpan.FromMilliseconds(500),
                     PingInterval = TimeSpan.Zero
-                };
+                }.AllowLoopbackCleartext();
 
                 await client.ConnectAsync(
                     new Uri("ws://turbohttp-322.localhost:" + server.Port + "/echo"), options, CancellationToken.None);

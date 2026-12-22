@@ -70,7 +70,6 @@ namespace TurboHTTP.Tests.WebSocket
                     int port = ((IPEndPoint)listener.LocalEndpoint).Port;
                     using var transport = new RawSocketWebSocketTransport();
                     var options = CreateOptions(TimeSpan.FromMilliseconds(300));
-                    options.AllowCleartext = true;
 
                     var error = await ConnectExpectingFailureAsync(
                         new Uri("ws://127.0.0.1:" + port + "/silent"), transport, options).ConfigureAwait(false);
@@ -354,7 +353,7 @@ namespace TurboHTTP.Tests.WebSocket
                 CloseHandshakeTimeout = TimeSpan.FromMilliseconds(500),
                 PingInterval = TimeSpan.Zero,
                 IdleTimeout = TimeSpan.Zero
-            };
+            }.AllowLoopbackCleartext();
         }
 
         /// <summary>First connect over loopback TCP; every later one fails TLS authentication.</summary>

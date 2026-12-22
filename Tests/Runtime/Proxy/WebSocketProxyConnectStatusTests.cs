@@ -116,11 +116,10 @@ namespace TurboHTTP.Tests.Proxy
             var proxyUri = new Uri("http://127.0.0.1:" + proxyPort);
             var options = new WebSocketConnectionOptions
             {
-                AllowCleartext = true,
                 ProxySettings = withCredentials
                     ? new WebSocketProxySettings(proxyUri, new ProxyCredentials("user", "pass"))
                     : new WebSocketProxySettings(proxyUri)
-            };
+            }.AllowLoopbackCleartext();
 
             using var transport = new RawSocketWebSocketTransport();
             try

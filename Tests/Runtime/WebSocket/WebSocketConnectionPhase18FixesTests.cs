@@ -74,7 +74,7 @@ namespace TurboHTTP.Tests.WebSocket
                     PingInterval = TimeSpan.FromSeconds(1),
                     PongTimeout = TimeSpan.FromSeconds(3),
                     IdleTimeout = TimeSpan.Zero
-                };
+                }.AllowLoopbackCleartext();
 
                 var connection = new WebSocketConnection();
                 using var transport = new LoopbackWebSocketTransport(TimeSpan.Zero, pongsToSignal: 2);

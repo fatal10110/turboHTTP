@@ -289,7 +289,7 @@ namespace TurboHTTP.Tests.WebSocket
                 PingInterval = TimeSpan.Zero,
                 IdleTimeout = TimeSpan.Zero,
                 ReceiveQueueCapacity = capacity
-            };
+            }.AllowLoopbackCleartext();
         }
 
         internal static async Task WaitWithTimeout(Task task, TimeSpan timeout, string message)

@@ -117,7 +117,7 @@ namespace TurboHTTP.Tests.WebSocket
                 PingInterval = TimeSpan.Zero,
                 PongTimeout = TimeSpan.FromMilliseconds(200),
                 ReceiveQueueCapacity = 4
-            };
+            }.AllowLoopbackCleartext();
         }
 
         /// <summary>Holds the listener inside the first <c>OnMessage</c> call until released.</summary>

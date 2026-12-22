@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Testing;
+using TurboHTTP.WebSocket;
 
 namespace TurboHTTP.Tests
 {
@@ -42,12 +43,33 @@ namespace TurboHTTP.Tests
         /// Opts a request dispatched straight to a transport into cleartext. Loopback fixtures talk
         /// http:// and ws:// to in-process servers, and <c>AllowCleartext</c> defaults to false in iOS
         /// and Android players (true in the Editor, #85), so they opt in explicitly to behave the same
-        /// on both (#321): <c>AllowCleartext = true</c> on <see cref="UHttpClientOptions"/> or the
-        /// WebSocket connection options, or this for a request that bypasses the client.
+        /// on both (#321): <c>AllowCleartext = true</c> on <see cref="UHttpClientOptions"/>, this for a
+        /// request that bypasses the client, or the overloads below for a WebSocket connect.
         /// </summary>
         public static UHttpRequest AllowLoopbackCleartext(UHttpRequest request)
         {
             return request.WithMetadata(RequestMetadataKeys.AllowCleartext, true);
+        }
+
+        /// <summary>
+        /// Opts WebSocket options into <c>ws://</c> and returns the same instance. Every test that connects to
+        /// <c>ws://</c> needs it, mock transports included: the connection checks the policy before it calls the
+        /// transport (#1649). Only tests of the policy itself set <c>AllowCleartext</c> directly.
+        /// </summary>
+        public static WebSocketConnectionOptions AllowLoopbackCleartext(this WebSocketConnectionOptions options)
+        {
+            options.AllowCleartext = true;
+            return options;
+        }
+
+        /// <summary>
+        /// The same opt-in for a client whose <c>WebSocket(...)</c> extensions connect to <c>ws://</c>: the
+        /// connection inherits <c>AllowCleartext</c> from the client options.
+        /// </summary>
+        public static UHttpClientOptions AllowLoopbackCleartext(this UHttpClientOptions options)
+        {
+            options.AllowCleartext = true;
+            return options;
         }
 
         public static UHttpRequest CreateRequest(

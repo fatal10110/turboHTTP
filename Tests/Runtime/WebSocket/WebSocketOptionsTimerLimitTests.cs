@@ -119,7 +119,8 @@ namespace TurboHTTP.Tests.WebSocket
             var connection = new WebSocketConnection();
             try
             {
-                var options = new WebSocketConnectionOptions { CloseHandshakeTimeout = TimeSpan.MaxValue };
+                var options = new WebSocketConnectionOptions { CloseHandshakeTimeout = TimeSpan.MaxValue }
+                    .AllowLoopbackCleartext();
 
                 var error = AssertAsync.ThrowsAsync<ArgumentOutOfRangeException>(
                     () => connection.ConnectAsync(TestUri, transport, options, CancellationToken.None), Guard);
@@ -185,7 +186,7 @@ namespace TurboHTTP.Tests.WebSocket
                 CloseHandshakeTimeout = Limit,
                 PingInterval = TimeSpan.Zero,
                 IdleTimeout = TimeSpan.Zero
-            };
+            }.AllowLoopbackCleartext();
         }
 
         private static void Set(WebSocketConnectionOptions options, string option, TimeSpan value)

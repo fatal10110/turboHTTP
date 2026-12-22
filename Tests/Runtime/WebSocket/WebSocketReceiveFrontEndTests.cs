@@ -56,7 +56,8 @@ namespace TurboHTTP.Tests.WebSocket
                 var closed = new TaskCompletionSource<WebSocketCloseCode>(TaskCreationOptions.RunContinuationsAsynchronously);
                 client.OnClosed += (code, _) => closed.TrySetResult(code);
 
-                await client.ConnectAsync(TestUri, new WebSocketConnectionOptions(), CancellationToken.None)
+                await client.ConnectAsync(
+                        TestUri, new WebSocketConnectionOptions().AllowLoopbackCleartext(), CancellationToken.None)
                     .ConfigureAwait(false);
 
                 // Server close frame (unmasked): code 4001 (0x0FA1), reason "bye".
