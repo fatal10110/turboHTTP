@@ -235,6 +235,31 @@ namespace TurboHTTP.Tests.Middleware
             }
         }
 
+        // Mono throws IndexOutOfRangeException from Uri.IdnHost for these names. Whether the bad entry
+        // itself is stored is not asserted: .NET accepts the names as hosts.
+        [TestCase("xn--1.com")]
+        [TestCase("xn--zz.example")]
+        [TestCase("xn--99999999.com")]
+        public void MalformedPunycodeHost_DoesNotThrow_AndTheRestIsRestored(string host)
+        {
+            var jar = Jar(T0);
+
+            Assert.DoesNotThrow(() => jar.RestoreSnapshot(new[]
+            {
+                Entry(name: "before"),
+                Entry(name: "bad", domain: host),
+                Entry(name: "bad", domain: host, hostOnly: false),
+                Entry(name: "after")
+            }));
+
+            var header = Header(jar, "https://example.com/", T0);
+            StringAssert.Contains("before=1", header);
+            StringAssert.Contains("after=1", header);
+
+            Assert.DoesNotThrow(() => Store(jar, "https://" + host + "/", "sid=1; Path=/"));
+            Assert.DoesNotThrow(() => Header(jar, "https://" + host + "/", T0));
+        }
+
         [Test]
         public void DomainCookieOnASuffixTheListLearnedLater_IsSkipped()
         {

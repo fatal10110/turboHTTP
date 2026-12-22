@@ -1270,6 +1270,13 @@ namespace TurboHTTP.Middleware
                 host = null;
                 return false;
             }
+            catch (IndexOutOfRangeException)
+            {
+                // Mono decodes an "xn--" label inside IdnHost and indexes out of range when the
+                // punycode is malformed ("xn--1.com"); .NET returns such a name unchanged.
+                host = null;
+                return false;
+            }
 
             // Unity Mono can return the Unicode form; TryToALabels converts it (as WireHost does).
             return TryToALabels(NormalizeDomain(idnHost), out host);
