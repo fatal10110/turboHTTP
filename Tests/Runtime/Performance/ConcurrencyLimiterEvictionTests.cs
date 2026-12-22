@@ -22,7 +22,7 @@ namespace TurboHTTP.Tests.Performance
         [Test]
         public void HeldPermit_SurvivesHostChurn_AndStillBlocksTheSameHost()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var limiter = new ConcurrencyLimiter(maxConnectionsPerHost: 1, maxTotalConnections: 4096);
 
@@ -49,13 +49,13 @@ namespace TurboHTTP.Tests.Performance
                 Assert.DoesNotThrow(() => limiter.Release("victim"));
 
                 Assert.LessOrEqual(limiter.HostEntryCount, ConcurrencyLimiter.MaxHostSemaphoreEntries);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CancelledWaiter_UnpinsItsEntry_SoChurnCanEvictIt()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var limiter = new ConcurrencyLimiter(maxConnectionsPerHost: 1, maxTotalConnections: 4096);
 
@@ -91,13 +91,13 @@ namespace TurboHTTP.Tests.Performance
                 limiter.Release("victim");
                 await blocked;
                 limiter.Release("victim");
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void HostChurnStress_NeverThrowsSemaphoreFull_AndNeverExceedsPerHostLimit()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 const int perHost = 2;
                 using var limiter = new ConcurrencyLimiter(maxConnectionsPerHost: perHost, maxTotalConnections: 4096);
@@ -152,7 +152,7 @@ namespace TurboHTTP.Tests.Performance
                 for (int i = 0; i < hotHosts.Length; i++)
                     Assert.AreEqual(0, violations[i], $"{hotHosts[i]} exceeded its per-host limit");
                 Assert.LessOrEqual(limiter.HostEntryCount, ConcurrencyLimiter.MaxHostSemaphoreEntries);
-            }).GetAwaiter().GetResult();
+            });
         }
     }
 }

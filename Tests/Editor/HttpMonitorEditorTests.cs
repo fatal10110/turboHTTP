@@ -4,7 +4,6 @@ using System.Net;
 using System.Reflection;
 using System.Text;
 using System.Threading;
-using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Editor;
@@ -213,14 +212,13 @@ namespace TurboHTTP.Tests.Editor
                     requestHeaders,
                     Encoding.UTF8.GetBytes("abcdefghi"));
 
-                // The Editor test assembly has no async test runner helper; run the request off the
-                // Unity sync context and wait for it, as AssertAsync.Run does for the runtime tests.
-                Task.Run(async () =>
+                // Off the Unity sync context, as AssertAsync.Run does for the runtime tests.
+                BoundedRun.Run(async () =>
                 {
                     using (await client.SendBufferedAsync(request).ConfigureAwait(false))
                     {
                     }
-                }).GetAwaiter().GetResult();
+                });
             }
 
             var snapshot = new List<HttpMonitorEvent>();

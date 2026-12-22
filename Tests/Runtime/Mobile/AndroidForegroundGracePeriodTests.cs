@@ -36,7 +36,7 @@ namespace TurboHTTP.Tests.Mobile
         [Test]
         public void ForegroundScope_BudgetBelowGrace_RequestRunsUnqueued()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var config = new AndroidBackgroundWorkConfig { BackgroundBudgetMilliseconds = 1000 };
                 var bridge = new ReadCountingBridge(new AndroidBackgroundWorkBridge(
@@ -78,7 +78,7 @@ namespace TurboHTTP.Tests.Mobile
                 Assert.AreEqual(0, interceptor.Expired);
                 Assert.AreEqual(0, interceptor.Dropped);
                 interceptor.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private sealed class ReadCountingBridge : IBackgroundExecutionBridge

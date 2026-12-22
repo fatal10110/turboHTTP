@@ -1,7 +1,6 @@
 using System;
 using System.Net;
 using System.Text;
-using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Cache;
 using TurboHTTP.Core;
@@ -53,7 +52,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void CacheInterceptor_KeyNormalization_EmptyPathSegmentIsSeparateCacheEntry()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = new MemoryCacheStorage() });
                 var headers = new HttpHeaders();
@@ -70,7 +69,7 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual(2, transport.RequestCount);
                 Assert.AreNotEqual("HIT", second.Headers.Get("X-Cache"));
                 middleware.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
     }
 }

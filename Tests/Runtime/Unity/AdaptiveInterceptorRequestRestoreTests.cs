@@ -22,7 +22,7 @@ namespace TurboHTTP.Tests.UnityModule
         [Test]
         public void AsynchronousFault_RestoresOriginal_AndDisposesCopy()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var run = Start(out var request, out var context, out var gate);
                 using (request)
@@ -33,13 +33,13 @@ namespace TurboHTTP.Tests.UnityModule
 
                     AssertRestoredAndCopyDisposed(request, context, run);
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void AsynchronousCancellation_RestoresOriginal_AndDisposesCopy()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var run = Start(out var request, out var context, out var gate);
                 using (request)
@@ -50,13 +50,13 @@ namespace TurboHTTP.Tests.UnityModule
 
                     AssertRestoredAndCopyDisposed(request, context, run);
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Success_RestoresOriginal()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var run = Start(out var request, out var context, out var gate);
                 using (request)
@@ -71,7 +71,7 @@ namespace TurboHTTP.Tests.UnityModule
                     // response; it shares the caller's body and owns none.
                     Assert.DoesNotThrow(() => run.Sent.ThrowIfDisposed());
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // Dispatches a request on a poor network (the timeout is lengthened, so a copy is sent) to a

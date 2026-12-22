@@ -18,7 +18,7 @@ namespace TurboHTTP.Tests.Integration
         [Test]
         public void FullPipeline_AllInterceptorsExecute()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var logs = new List<string>();
                 var metricsMiddleware = new MetricsInterceptor();
@@ -58,13 +58,13 @@ namespace TurboHTTP.Tests.Integration
                 // Verify auth header was applied
                 Assert.AreEqual("Bearer test-token",
                     transport.LastRequest.Headers.Get("Authorization"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void NoMiddlewares_WorksLikeDirectTransport()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new MockTransport();
                 var options = new UHttpClientOptions { Transport = transport };
@@ -74,13 +74,13 @@ namespace TurboHTTP.Tests.Integration
 
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
                 Assert.AreEqual(1, transport.RequestCount);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void RetryOnTimeoutException_RetriesWhenTransportTimesOut()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 int callCount = 0;
                 // Simulate transport throwing UHttpException(Timeout) on first attempt,
@@ -119,7 +119,7 @@ namespace TurboHTTP.Tests.Integration
 
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
                 Assert.AreEqual(2, callCount); // First attempt timed out, second succeeded
-            }).GetAwaiter().GetResult();
+            });
         }
     }
 }

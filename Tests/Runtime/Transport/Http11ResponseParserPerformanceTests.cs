@@ -44,7 +44,7 @@ namespace TurboHTTP.Tests.Transport
         [Category("Benchmark")]
         public void Performance_ParserDoesNotIssueSingleByteReads()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var sb = new StringBuilder();
                 sb.Append("HTTP/1.1 200 OK\r\n");
@@ -69,7 +69,7 @@ namespace TurboHTTP.Tests.Transport
                     "Parser regression: single-byte read requests reintroduced.");
                 Assert.LessOrEqual(stream.ReadCallCount, 64,
                     "Unexpected read call count suggests buffering regression.");
-            }).GetAwaiter().GetResult();
+            });
         }
     }
 }

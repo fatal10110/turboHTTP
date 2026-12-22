@@ -17,7 +17,7 @@ namespace TurboHTTP.Tests.Core
         [Test]
         public void SendAsync_TransportThrowsUHttpException_NotDoubleWrapped()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var expected = new UHttpException(new UHttpError(UHttpErrorType.NetworkError, "boom"));
                 var transport = new TrackingTransport
@@ -34,13 +34,13 @@ namespace TurboHTTP.Tests.Core
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
                 var ex = AssertAsync.ThrowsAsync<UHttpException>(async () => await client.SendBufferedAsync(request));
                 Assert.AreSame(expected, ex);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SendAsync_TransportThrowsIOException_WrappedInUHttpException()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new TrackingTransport
                 {
@@ -56,7 +56,7 @@ namespace TurboHTTP.Tests.Core
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
                 var ex = AssertAsync.ThrowsAsync<UHttpException>(async () => await client.SendBufferedAsync(request));
                 Assert.AreEqual(UHttpErrorType.Unknown, ex.HttpError.Type);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -258,7 +258,7 @@ namespace TurboHTTP.Tests.Core
         [Test]
         public void SendAsync_ClearsRequestContextAfterCompletion()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 RequestContext capturedContext = null;
                 var transport = new TrackingTransport
@@ -290,13 +290,13 @@ namespace TurboHTTP.Tests.Core
                 Assert.IsNotNull(capturedContext);
                 Assert.AreEqual(0, capturedContext.Timeline.Count);
                 Assert.AreEqual(0, capturedContext.State.Count);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SendAsync_CancelledTransport_PropagatesOperationCanceledExceptionWithoutHandlerError()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 UHttpException observedError = null;
                 using var client = new UHttpClient(new UHttpClientOptions
@@ -320,13 +320,13 @@ namespace TurboHTTP.Tests.Core
                 });
 
                 Assert.IsNull(observedError);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SendBufferedAsync_KeepsRequestLeaseActiveUntilResponseDisposed()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var client = new UHttpClient(new UHttpClientOptions
                 {
@@ -351,13 +351,13 @@ namespace TurboHTTP.Tests.Core
                 var next = client.Get("https://example.test/next");
                 Assert.AreNotSame(request, next);
                 next.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SendStreamingAsync_KeepsRequestLeaseActiveUntilResponseDisposed()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var client = new UHttpClient(new UHttpClientOptions
                 {
@@ -382,13 +382,13 @@ namespace TurboHTTP.Tests.Core
                 var next = client.Get("https://example.test/next");
                 Assert.AreNotSame(request, next);
                 next.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SendAsync_CancelledRecordReplayPassthrough_PropagatesOperationCanceledExceptionWithoutHandlerError()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 UHttpException observedError = null;
                 using var innerTransport = new MockTransport(
@@ -419,13 +419,13 @@ namespace TurboHTTP.Tests.Core
                 });
 
                 Assert.IsNull(observedError);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SendAsync_RelativeUri_ThrowsUHttpException()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new RawSocketTransport();
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("relative", UriKind.Relative));
@@ -439,7 +439,7 @@ namespace TurboHTTP.Tests.Core
                         CancellationToken.None));
 
                 Assert.AreEqual(UHttpErrorType.InvalidRequest, ex.HttpError.Type);
-            }).GetAwaiter().GetResult();
+            });
         }
     }
 }

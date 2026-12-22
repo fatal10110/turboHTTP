@@ -34,7 +34,7 @@ namespace TurboHTTP.Tests.Files
         [Test]
         public void Download_WritesBodyToFile()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var content = Encoding.UTF8.GetBytes("Hello, downloaded file!");
                 var transport = new MockTransport(HttpStatusCode.OK, body: content);
@@ -51,13 +51,13 @@ namespace TurboHTTP.Tests.Files
 
                 var written = File.ReadAllBytes(dest);
                 Assert.AreEqual(content, written);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Download_Resume_AppendsToExistingFile()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var dest = Path.Combine(_tempDir, "resume.bin");
                 var part1 = new byte[] { 1, 2, 3, 4, 5 };
@@ -92,13 +92,13 @@ namespace TurboHTTP.Tests.Files
                 Assert.AreEqual("\"v1\"", transport.LastRequest.Headers.Get("If-Range"));
                 Assert.IsFalse(File.Exists(dest + ".part"));
                 Assert.IsFalse(File.Exists(dest + ".part.validator"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Download_ResumeNotSupported_StartsFromScratch()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var dest = Path.Combine(_tempDir, "noresume.bin");
                 var partial = new byte[] { 1, 2, 3 };
@@ -119,13 +119,13 @@ namespace TurboHTTP.Tests.Files
 
                 var final = File.ReadAllBytes(dest);
                 Assert.AreEqual(fullContent, final);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Download_Checksum_MD5_Valid_Passes()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var content = Encoding.UTF8.GetBytes("checksum test");
                 var md5 = ComputeMd5(content);
@@ -143,7 +143,7 @@ namespace TurboHTTP.Tests.Files
                     });
 
                 Assert.AreEqual(content.Length, result.FileSize);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -172,7 +172,7 @@ namespace TurboHTTP.Tests.Files
         [Test]
         public void Download_Checksum_SHA256_Valid_Passes()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var content = Encoding.UTF8.GetBytes("sha256 test");
                 var sha256 = ComputeSha256(content);
@@ -190,13 +190,13 @@ namespace TurboHTTP.Tests.Files
                     });
 
                 Assert.AreEqual(content.Length, result.FileSize);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Download_ProgressReported()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var content = Encoding.UTF8.GetBytes("progress data here");
                 var headers = new HttpHeaders();
@@ -218,13 +218,13 @@ namespace TurboHTTP.Tests.Files
                 Assert.IsNotNull(lastProgress);
                 Assert.AreEqual(content.Length, lastProgress.BytesDownloaded);
                 Assert.AreEqual(content.Length, lastProgress.TotalBytes);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Download_StreamingResponse_ReportsProgressPerChunk()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var headers = new HttpHeaders();
                 headers.Set("Content-Length", "9");
@@ -265,7 +265,7 @@ namespace TurboHTTP.Tests.Files
                 Assert.AreEqual(9, reports[reports.Count - 1].BytesDownloaded);
                 Assert.AreEqual(9, reports[reports.Count - 1].TotalBytes);
                 Assert.AreEqual("abcdefghi", Encoding.UTF8.GetString(File.ReadAllBytes(dest)));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -290,7 +290,7 @@ namespace TurboHTTP.Tests.Files
         [Test]
         public void Download_CreatesDirectoryIfNotExists()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var content = new byte[] { 0x42 };
                 var transport = new MockTransport(HttpStatusCode.OK, body: content);
@@ -303,7 +303,7 @@ namespace TurboHTTP.Tests.Files
 
                 Assert.IsTrue(File.Exists(dest));
                 Assert.AreEqual(1, result.FileSize);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -315,7 +315,7 @@ namespace TurboHTTP.Tests.Files
         [Test]
         public void Download_416_RetriesFromScratch()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var dest = Path.Combine(_tempDir, "range416.bin");
                 var partial = new byte[] { 1, 2, 3 };
@@ -348,13 +348,13 @@ namespace TurboHTTP.Tests.Files
 
                 var final = File.ReadAllBytes(dest);
                 Assert.AreEqual(fullContent, final);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Download_ContentRange_Mismatch_StartsFromScratch()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var dest = Path.Combine(_tempDir, "rangemismatch.bin");
                 var partial = new byte[] { 1, 2, 3, 4, 5 };
@@ -392,13 +392,13 @@ namespace TurboHTTP.Tests.Files
                 Assert.AreEqual(2, callCount);
                 Assert.IsNull(secondRange);
                 Assert.AreEqual(fullBody, File.ReadAllBytes(dest));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Download_Resume_WithStreamingChecksum_SeedsExistingFileHash()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var dest = Path.Combine(_tempDir, "resume-checksum.bin");
                 var prefix = Encoding.UTF8.GetBytes("hello ");
@@ -440,7 +440,7 @@ namespace TurboHTTP.Tests.Files
                 Assert.AreEqual(full.Length, result.FileSize);
                 Assert.AreEqual("bytes=6-", transport.LastRangeHeader);
                 Assert.AreEqual("hello world", Encoding.UTF8.GetString(File.ReadAllBytes(dest)));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -466,7 +466,7 @@ namespace TurboHTTP.Tests.Files
         [Test]
         public void Download_BasePath_MixedCaseBehavior_IsPlatformAware()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var content = new byte[] { 0x7A };
                 var transport = new MockTransport(HttpStatusCode.OK, body: content);
@@ -489,7 +489,7 @@ namespace TurboHTTP.Tests.Files
                     AssertAsync.ThrowsAsync<ArgumentException>(async () =>
                         await downloader.DownloadFileAsync("https://test.com/file.bin", destination));
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // --- Helpers ---

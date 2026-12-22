@@ -1,6 +1,5 @@
 using System;
 using System.Threading;
-using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Testing;
@@ -14,7 +13,7 @@ namespace TurboHTTP.Tests.Mobile
         [Test]
         public void PolicyDisabled_NoBehaviorChange()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var interceptor = new BackgroundNetworkingInterceptor(new BackgroundNetworkingPolicy
                 {
@@ -33,7 +32,7 @@ namespace TurboHTTP.Tests.Mobile
 
                 Assert.IsTrue(response.IsSuccessStatusCode);
                 Assert.AreEqual(0, interceptor.Queued);
-            }).GetAwaiter().GetResult();
+            });
         }
     }
 }

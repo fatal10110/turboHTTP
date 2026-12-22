@@ -41,7 +41,7 @@ namespace TurboHTTP.Tests.UnityModule
         [TestCase("PATCH")]
         public void NonIdempotent_CancelledAfterSend_WithoutOptIn_IsNotQueued(string method)
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var interceptor = CreateInterceptor(requireReplayableBody: true);
                 var raised = 0;
@@ -61,13 +61,13 @@ namespace TurboHTTP.Tests.UnityModule
                 Assert.AreEqual(0, raised);
                 Assert.IsFalse(interceptor.TryDequeueReplayable(out var none));
                 Assert.IsNull(none);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Post_CancelledAfterSend_WithOptIn_IsQueued_AndMayHaveReachedServer()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var interceptor = CreateInterceptor(requireReplayableBody: true);
                 using var request = new UHttpRequest(HttpMethod.POST, new Uri(Target))
@@ -85,7 +85,7 @@ namespace TurboHTTP.Tests.UnityModule
                     Assert.AreEqual(HttpMethod.POST, replay.Method);
                     Assert.IsTrue(replay.BackgroundReplayMayHaveReachedServer());
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [TestCase("GET")]
@@ -93,7 +93,7 @@ namespace TurboHTTP.Tests.UnityModule
         [TestCase("DELETE")]
         public void Idempotent_CancelledAfterSend_IsQueuedWithoutOptIn_AndMayHaveReachedServer(string method)
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var interceptor = CreateInterceptor(requireReplayableBody: true);
                 using var request = new UHttpRequest(ParseMethod(method), new Uri(Target));
@@ -108,14 +108,14 @@ namespace TurboHTTP.Tests.UnityModule
                     Assert.AreEqual(ParseMethod(method), replay.Method);
                     Assert.IsTrue(replay.BackgroundReplayMayHaveReachedServer());
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [TestCase("POST")]
         [TestCase("PUT")]
         public void StreamBody_OptionFalse_IsDropped_WithoutEscapingException(string method)
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var interceptor = CreateInterceptor(requireReplayableBody: false);
                 using var stream = new NonSeekableStream(Encoding.UTF8.GetBytes("upload"));
@@ -130,13 +130,13 @@ namespace TurboHTTP.Tests.UnityModule
                 Assert.AreEqual(0, interceptor.Queued);
                 Assert.AreEqual(1, interceptor.Expired);
                 Assert.AreEqual(1, interceptor.Dropped);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CloneFailure_IsDropped_WithoutEscapingException()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var interceptor = CreateInterceptor(requireReplayableBody: true);
                 using var request = UHttpRequest.CreateDerived(
@@ -154,7 +154,7 @@ namespace TurboHTTP.Tests.UnityModule
                 Assert.IsInstanceOf<OperationCanceledException>(failure.InnerException);
                 Assert.AreEqual(0, interceptor.Queued);
                 Assert.AreEqual(1, interceptor.Dropped);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]

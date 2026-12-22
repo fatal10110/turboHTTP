@@ -14,7 +14,7 @@ namespace TurboHTTP.Tests.Extensibility
         [Test]
         public void ReadOnlyCapability_AllowsObserverInterceptor()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new MockTransport((request, context, ct) =>
                 {
@@ -37,7 +37,7 @@ namespace TurboHTTP.Tests.Extensibility
 
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
                 Assert.AreEqual(1, client.GetRegisteredPlugins().Count);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private sealed class ObserverPlugin : IHttpPlugin

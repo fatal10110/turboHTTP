@@ -15,7 +15,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void CacheInterceptor_CachesSuccessfulGetRequests()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage();
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -39,13 +39,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("HIT", response2.Headers.Get("X-Cache"));
                 Assert.AreEqual("payload", response2.GetBodyAsString());
                 Assert.AreEqual(1, await storage.GetCountAsync());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_CacheHit_SetsAgeHeader()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage();
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -66,13 +66,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("HIT", cached.Headers.Get("X-Cache"));
                 Assert.IsTrue(int.TryParse(cached.Headers.Get("Age"), out var ageSeconds));
                 Assert.GreaterOrEqual(ageSeconds, 0);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_CacheHit_UsesIndependentBodySnapshot()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage();
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -94,13 +94,13 @@ namespace TurboHTTP.Tests.Cache
                 var hit = await pipeline.ExecuteAsync(request, new RequestContext(request));
                 Assert.AreEqual("HIT", hit.Headers.Get("X-Cache"));
                 Assert.AreEqual("payload", hit.GetBodyAsString());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_RespectsNoStore()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage();
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -120,13 +120,13 @@ namespace TurboHTTP.Tests.Cache
 
                 Assert.AreEqual(2, transport.RequestCount);
                 Assert.AreEqual(0, await storage.GetCountAsync());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_RevalidatesWithETag_On304()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage();
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -169,13 +169,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual(HttpStatusCode.OK, revalidated.StatusCode);
                 Assert.AreEqual("REVALIDATED", revalidated.Headers.Get("X-Cache"));
                 Assert.AreEqual("payload", revalidated.GetBodyAsString());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_RevalidationFailure_RestoresOriginalRequestContext()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 int callCount = 0;
                 var storage = new MemoryCacheStorage();
@@ -219,13 +219,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 Assert.AreSame(secondRequest, secondContext.Request);
                 Assert.IsFalse(secondContext.Request.Headers.Contains("If-None-Match"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_RequestNoCache_ForcesRevalidationOfFreshEntry()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 int callCount = 0;
                 var storage = new MemoryCacheStorage();
@@ -270,13 +270,13 @@ namespace TurboHTTP.Tests.Cache
 
                 Assert.AreEqual(2, callCount);
                 Assert.AreEqual("REVALIDATED", second.Headers.Get("X-Cache"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_ResponseNoCacheFieldName_ForcesRevalidation()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 int callCount = 0;
                 var storage = new MemoryCacheStorage();
@@ -317,13 +317,13 @@ namespace TurboHTTP.Tests.Cache
 
                 Assert.AreEqual(2, callCount);
                 Assert.AreEqual("REVALIDATED", second.Headers.Get("X-Cache"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_RevalidateModifiedWithNoStore_EvictsOldEntry()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 int callCount = 0;
                 var storage = new MemoryCacheStorage();
@@ -386,13 +386,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("v3", third.GetBodyAsString());
 
                 Assert.AreEqual(3, callCount);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_Revalidation304_MergesAllResponseHeaders()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 int callCount = 0;
                 var storage = new MemoryCacheStorage();
@@ -436,7 +436,7 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("REVALIDATED", second.Headers.Get("X-Cache"));
                 Assert.AreEqual("initial", second.Headers.Get("X-Origin"));
                 Assert.AreEqual("applied", second.Headers.Get("X-Revalidated"));
-            }).GetAwaiter().GetResult();
+            });
         }
     }
 }

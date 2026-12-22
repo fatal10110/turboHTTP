@@ -156,7 +156,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 sendCloseNotify.SetValue(settings, true);
             }
 
-            ssl.ShutdownAsync().GetAwaiter().GetResult();
+            AssertAsync.Wait(ssl.ShutdownAsync());
         }
 
         public static async Task ReadExactAsync(Stream stream, byte[] buffer, int count)

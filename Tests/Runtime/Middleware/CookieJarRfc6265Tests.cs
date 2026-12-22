@@ -23,7 +23,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void Handler_JarDisposedBeforeResponse_ForwardsResponseAndDropsCookies()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var jar = new CookieJar();
                 var inner = new RecordingHandler();
@@ -39,13 +39,13 @@ namespace TurboHTTP.Tests.Middleware
                 Assert.AreEqual(1, inner.ResponseStarts);
                 Assert.AreEqual(0, inner.Errors);
                 Assert.Throws<ObjectDisposedException>(() => _ = jar.Count);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Interceptor_JarDisposedWhileRequestInFlight_ResponseSucceeds()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var jar = new CookieJar();
                 var transport = new MockTransport((req, ctx, ct) =>
@@ -64,7 +64,7 @@ namespace TurboHTTP.Tests.Middleware
                 var response = await pipeline.ExecuteAsync(request, new RequestContext(request));
 
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -119,7 +119,7 @@ namespace TurboHTTP.Tests.Middleware
                 release.Set();
             }
 
-            Assert.DoesNotThrow(() => store.GetAwaiter().GetResult());
+            Assert.DoesNotThrow(() => AssertAsync.Wait(store));
             Assert.Throws<ObjectDisposedException>(() => Header(jar, "https://www.example.com/", T0));
         }
 

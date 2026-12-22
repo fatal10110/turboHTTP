@@ -25,7 +25,7 @@ namespace TurboHTTP.Tests.Integration
         [Test]
         public void Deterministic_GetFlow_WithMockTransport()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new MockTransport();
                 transport.ClearQueuedResponses();
@@ -46,13 +46,13 @@ namespace TurboHTTP.Tests.Integration
                 Assert.AreEqual("ok", response.GetBodyAsString());
                 Assert.AreEqual(1, transport.RequestCount);
                 Assert.AreEqual("https://example.test/ping", transport.LastRequest.Uri.ToString());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Deterministic_JsonPostRoundTrip_WithMockTransport()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 ReadOnlyMemory<byte> echoedRequestBody = ReadOnlyMemory<byte>.Empty;
                 var transport = new MockTransport((request, context, ct) =>
@@ -88,13 +88,13 @@ namespace TurboHTTP.Tests.Integration
                 Assert.IsNotNull(echoed);
                 Assert.AreEqual("phase7", echoed["name"].ToString());
                 Assert.AreEqual("2", echoed["count"].ToString());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Deterministic_Http404_StatusHandling()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new MockTransport(HttpStatusCode.NotFound);
                 using var client = new UHttpClient(new UHttpClientOptions
@@ -108,13 +108,13 @@ namespace TurboHTTP.Tests.Integration
                 Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode);
                 Assert.IsFalse(response.IsSuccessStatusCode);
                 Assert.Throws<UHttpException>(() => response.EnsureSuccessStatusCode());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Deterministic_MockTransport_CapturesRequestOrder()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new MockTransport();
                 transport.ClearQueuedResponses();
@@ -134,13 +134,13 @@ namespace TurboHTTP.Tests.Integration
                 Assert.AreEqual(2, captured.Count);
                 Assert.AreEqual("https://example.test/first", captured[0].Uri.ToString());
                 Assert.AreEqual("https://example.test/second", captured[1].Uri.ToString());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Deterministic_MockTransport_DelayHonorsCancellation()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new MockTransport();
                 transport.ClearQueuedResponses();
@@ -159,13 +159,13 @@ namespace TurboHTTP.Tests.Integration
                 {
                     await client.Get("https://example.test/slow").SendBufferedAsync(cts.Token);
                 });
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Deterministic_MockTransport_JsonAndErrorHelpers()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new MockTransport();
                 transport.ClearQueuedResponses();
@@ -194,13 +194,13 @@ namespace TurboHTTP.Tests.Integration
 
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 Assert.AreEqual(HttpStatusCode.ServiceUnavailable, ex.HttpError.StatusCode);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Deterministic_RecordThenReplay_ReturnsEquivalentResponse()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var recordingPath = Path.Combine(
                     TestTempPath.Root,
@@ -263,13 +263,13 @@ namespace TurboHTTP.Tests.Integration
                     {
                     }
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Deterministic_ReplayStrictMismatch_Throws()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var recordingPath = Path.Combine(
                     TestTempPath.Root,
@@ -330,13 +330,13 @@ namespace TurboHTTP.Tests.Integration
                     {
                     }
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Deterministic_RecordReplay_AppliesRedactionPolicy()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var recordingPath = Path.Combine(
                     TestTempPath.Root,
@@ -391,13 +391,13 @@ namespace TurboHTTP.Tests.Integration
                     {
                     }
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Deterministic_ReplayParallelRequests_ConsumeRecordedQueueSafely()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 const int sampleCount = 20;
                 var recordingPath = Path.Combine(
@@ -477,13 +477,13 @@ namespace TurboHTTP.Tests.Integration
                     {
                     }
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Deterministic_Phase10_RedirectCookieCacheRevalidationFlow()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 int startHits = 0;
                 int resourceHits = 0;
@@ -568,7 +568,7 @@ namespace TurboHTTP.Tests.Integration
                 Assert.AreEqual(2, startHits);
                 Assert.AreEqual(2, resourceHits);
                 Assert.AreEqual(4, transport.RequestCount);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // #439: the target must chain to a root Android 6 (API 23) trusts. httpbin.org ends at an
@@ -581,7 +581,7 @@ namespace TurboHTTP.Tests.Integration
         [Category("ExternalNetwork")]
         public void ExternalNetwork_HttpBin_Get()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var client = new UHttpClient(new UHttpClientOptions
                 {
@@ -594,7 +594,7 @@ namespace TurboHTTP.Tests.Integration
                     .SendBufferedAsync();
 
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -602,7 +602,7 @@ namespace TurboHTTP.Tests.Integration
         [Category("ExternalNetwork")]
         public void Http2IntegrationCoverage_Phase9_ValidatesAlpnNegotiation()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var pool = new TcpConnectionPool(tlsBackend: TlsBackend.Auto);
                 using var transport = new RawSocketTransport(pool);
@@ -622,7 +622,7 @@ namespace TurboHTTP.Tests.Integration
                 string negotiatedAlpn = TryGetNegotiatedAlpn(pool, TrustedHost);
                 // #413: h2 where the pool's provider can negotiate ALPN, else the asserted HTTP/1.1 fallback.
                 AlpnAssert.UsedHttp2(PoolProvider(pool, TrustedHost), negotiatedAlpn, usedHttp2, TrustedHost);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static ITlsProvider PoolProvider(TcpConnectionPool pool, string hostFragment)

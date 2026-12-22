@@ -76,7 +76,7 @@ namespace TurboHTTP.Tests.Performance
             UHttpStreamingResponse response = null;
             try
             {
-                response = client.Get("https://phase22a.local/deflate").SendStreamingAsync().GetAwaiter().GetResult();
+                response = AssertAsync.Wait(client.Get("https://phase22a.local/deflate").SendStreamingAsync().AsTask());
                 Assert.IsNull(
                     response.Headers.Get("Content-Encoding"),
                     "the decoded response must not keep the deflate content coding");
@@ -95,7 +95,7 @@ namespace TurboHTTP.Tests.Performance
                 DecompressionChunkBytes,
                 buffer =>
                 {
-                    var read = bodySource.ReadAsync(buffer, CancellationToken.None).GetAwaiter().GetResult();
+                    var read = bodySource.ReadAsync(buffer, CancellationToken.None).GetAwaiter().GetResult(); // blocking-ok: measured read
                     decoded += read;
                     return read;
                 },
@@ -104,7 +104,7 @@ namespace TurboHTTP.Tests.Performance
                     try
                     {
                         Assert.AreEqual(s_decompressedPayload.Length, decoded, "deflate decoded length");
-                        response.DisposeAsync().GetAwaiter().GetResult();
+                        AssertAsync.Wait(response.DisposeAsync().AsTask());
                     }
                     finally
                     {

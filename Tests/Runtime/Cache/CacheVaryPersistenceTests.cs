@@ -25,7 +25,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void Restart_StoredAcceptEncodingVariants_AreHits()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage(maxEntries: 100);
                 var transport = CreateTransport();
@@ -50,13 +50,13 @@ namespace TurboHTTP.Tests.Cache
 
                 Assert.AreEqual(2, transport.RequestCount, "Both variants were served from the store after the restart.");
                 await DrainAndDisposeAsync(second);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Restart_UnsafeMethod_InvalidatesEveryVariant_AndNoPrePostVariantIsServed()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage(maxEntries: 100);
                 var transport = CreateTransport();
@@ -84,13 +84,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("v5:br", br.GetBodyAsString());
                 Assert.AreEqual(5, transport.RequestCount);
                 await DrainAndDisposeAsync(second);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Restart_NewVariantStore_KeepsPreRestartVariantsRecorded()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage(maxEntries: 100);
                 var transport = CreateTransport();
@@ -124,13 +124,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("v5:gzip", gzipAfterPost.GetBodyAsString());
                 await DrainAndDisposeAsync(fourth);
                 Assert.AreEqual(5, transport.RequestCount);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Restart_RecordReadFault_OnStore_DoesNotOverwriteRecord()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new RecordFaultStorage();
                 var transport = CreateTransport();
@@ -161,13 +161,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("v5:gzip", gzip.GetBodyAsString());
                 await DrainAndDisposeAsync(third);
                 Assert.AreEqual(5, transport.RequestCount);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void RecordReadFault_OnInvalidation_StillRemovesIndexedVariants()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new RecordFaultStorage();
                 var transport = CreateTransport();
@@ -196,13 +196,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreNotEqual("HIT", br.Headers.Get("X-Cache"));
                 Assert.AreEqual("v5:br", br.GetBodyAsString());
                 await DrainAndDisposeAsync(interceptor);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Restart_RecordOverVariantLimit_IsTrimmedOnLoad()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage(maxEntries: 100);
                 var transport = CreateTransport();
@@ -235,7 +235,7 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("v6:br", await SendGetAsync(thirdPipeline, "br"));
                 await DrainAndDisposeAsync(third);
                 Assert.AreEqual(6, transport.RequestCount);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // GET answers "v<request number>:<Accept-Encoding>" with Vary: Accept-Encoding; POST answers 201.

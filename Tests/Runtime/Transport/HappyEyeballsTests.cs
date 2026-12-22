@@ -15,7 +15,7 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void IPv6Healthy_WinsWhenFaster()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var options = new HappyEyeballsOptions
                 {
@@ -44,13 +44,13 @@ namespace TurboHTTP.Tests.Transport
                     dialer);
 
                 Assert.AreEqual(AddressFamily.InterNetworkV6, winner.AddressFamily);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void IPv6Stalled_IPv4Fallback()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var options = new HappyEyeballsOptions
                 {
@@ -79,13 +79,13 @@ namespace TurboHTTP.Tests.Transport
                     dialer);
 
                 Assert.AreEqual(AddressFamily.InterNetwork, winner.AddressFamily);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void BothFamiliesFail_AggregatesErrors()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var options = new HappyEyeballsOptions
                 {
@@ -117,13 +117,13 @@ namespace TurboHTTP.Tests.Transport
                 });
 
                 Assert.IsTrue(ex.InnerExceptions.Count >= 2);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Cancellation_StopsAllAttempts()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var options = new HappyEyeballsOptions
                 {
@@ -153,13 +153,13 @@ namespace TurboHTTP.Tests.Transport
                         cts.Token,
                         dialer);
                 });
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SingleFamily_NoRaceRegression()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var options = new HappyEyeballsOptions
                 {
@@ -186,13 +186,13 @@ namespace TurboHTTP.Tests.Transport
 
                 Assert.AreEqual(AddressFamily.InterNetwork, winner.AddressFamily);
                 Assert.LessOrEqual(stats.MaxConcurrentAttempts, 1);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void LargeDnsSet_BoundedConcurrency()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var options = new HappyEyeballsOptions
                 {
@@ -236,7 +236,7 @@ namespace TurboHTTP.Tests.Transport
 
                 Assert.AreEqual(AddressFamily.InterNetwork, winner.AddressFamily);
                 Assert.LessOrEqual(stats.MaxConcurrentAttempts, 2);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static Func<IPAddress, int, CancellationToken, Task<Socket>> CreateDialer(

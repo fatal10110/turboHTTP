@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Net;
-using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Editor;
@@ -91,14 +90,13 @@ namespace TurboHTTP.Tests.Editor
             };
             using (var client = new UHttpClient(options))
             {
-                // The Editor test assembly has no async test runner helper; the capture (and so the window's
-                // OnRequestCaptured) runs on a pool thread, as with a real transport.
-                Task.Run(async () =>
+                // The capture (and so the window's OnRequestCaptured) runs on a pool thread, as with a real transport.
+                BoundedRun.Run(async () =>
                 {
                     using (await client.Get("https://example.test/pool").SendBufferedAsync().ConfigureAwait(false))
                     {
                     }
-                }).GetAwaiter().GetResult();
+                });
             }
 
             Assert.AreEqual(1, MonitorInterceptor.HistoryCount, "the request was captured");

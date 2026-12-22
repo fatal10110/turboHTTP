@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Observability;
@@ -68,7 +67,7 @@ namespace TurboHTTP.Tests.Observability
             var middleware = new LoggingInterceptor(logs.Add, level);
             var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.com/api"));
 
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var pipeline = new TestInterceptorPipeline(new IHttpInterceptor[] { middleware }, transport);
                 try
@@ -79,7 +78,7 @@ namespace TurboHTTP.Tests.Observability
                 {
                     // Error-path tests check the logged error line.
                 }
-            }).GetAwaiter().GetResult();
+            });
 
             return logs;
         }

@@ -1,7 +1,6 @@
 using System.IO;
 using System.Text;
 using System.Threading;
-using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Transport.Http1;
@@ -32,7 +31,7 @@ namespace TurboHTTP.Tests.Transport.Http1
         [TestCase("1a", 26)]
         public void ChunkedBody_WithHexChunkSize_ParsesExactByteCount(string sizeToken, int expectedLength)
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var payload = new byte[expectedLength];
                 for (int i = 0; i < payload.Length; i++)
@@ -46,7 +45,7 @@ namespace TurboHTTP.Tests.Transport.Http1
 
                 var parsed = await Http11TestResponse.ReadAsync(wire);
                 CollectionAssert.AreEqual(payload, parsed.Body.ToArray());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static void WriteAscii(Stream stream, string text)

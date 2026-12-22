@@ -2,7 +2,6 @@ using System;
 using System.IO;
 using System.Net;
 using System.Text;
-using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Testing;
@@ -26,9 +25,9 @@ namespace TurboHTTP.Tests.UnityModule
             });
 
             var relativePath = Path.Combine("turbohttp-tests", Guid.NewGuid().ToString("N"), "payload.bin");
-            var writtenPath = client.DownloadToPersistentDataAsync(
+            var writtenPath = AssertAsync.Wait(client.DownloadToPersistentDataAsync(
                 "https://example.test/resource",
-                relativePath).GetAwaiter().GetResult();
+                relativePath));
 
             try
             {
@@ -82,7 +81,7 @@ namespace TurboHTTP.Tests.UnityModule
         [Test]
         public void CreateUnityClient_AppliesDefaultUserAgent_AndAllowsOverride()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var defaultTransport = new MockTransport(HttpStatusCode.OK);
                 using (var defaultClient = UnityExtensions.CreateUnityClient(options =>
@@ -108,7 +107,7 @@ namespace TurboHTTP.Tests.UnityModule
                     await overrideClient.Get("https://example.test/override").SendBufferedAsync();
                     Assert.AreEqual("Custom-UA", overrideTransport.LastRequest.Headers.Get("User-Agent"));
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static string EnsureTrailingSeparator(string path)

@@ -18,7 +18,7 @@ namespace TurboHTTP.Tests.Mobile
         [Test]
         public void QueueOnAppPauseDisabled_ExpiredScope_FailsWithUHttpException()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var interceptor = new BackgroundNetworkingInterceptor(new BackgroundNetworkingPolicy
                 {
@@ -40,13 +40,13 @@ namespace TurboHTTP.Tests.Mobile
                 AssertExpiryFault(failure);
                 Assert.AreEqual(0, interceptor.Queued);
                 Assert.AreEqual(0, interceptor.Expired);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void QueueFull_ExpiredScope_FailsWithUHttpException()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var interceptor = new BackgroundNetworkingInterceptor(new BackgroundNetworkingPolicy
                 {
@@ -82,13 +82,13 @@ namespace TurboHTTP.Tests.Mobile
 
                 Assert.IsTrue(interceptor.TryDequeueReplayable(out var replay));
                 replay.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CallerCancellation_WithExpiredScope_StaysOperationCanceled()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var interceptor = new BackgroundNetworkingInterceptor(new BackgroundNetworkingPolicy
                 {
@@ -115,7 +115,7 @@ namespace TurboHTTP.Tests.Mobile
                 Assert.IsNotInstanceOf<BackgroundRequestQueuedException>(cancellation);
                 Assert.AreEqual(0, interceptor.Queued);
                 Assert.AreEqual(0, interceptor.Dropped);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static void AssertExpiryFault(UHttpException failure)

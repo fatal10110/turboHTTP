@@ -21,7 +21,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void CacheInterceptor_VaryVariants_PerRequestHeaderValue_StaysBoundedPerBaseKey()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage(maxEntries: 20000, maxSizeBytes: 512L * 1024 * 1024);
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -44,13 +44,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.LessOrEqual(await storage.GetCountAsync(), CacheInterceptor.DefaultMaxVariantsPerBaseKey + 1);
                 Assert.AreEqual(1, middleware.VariantIndexCount);
                 middleware.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_VaryVariants_OverTheBound_EvictsTheOldestVariantFromStorage()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage(maxEntries: 1000);
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -76,13 +76,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreNotEqual("HIT", oldest.Headers.Get("X-Cache"));
                 Assert.AreEqual(4, transport.RequestCount, "The oldest variant was evicted and refetched.");
                 middleware.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_VaryVariants_RepeatedEvictions_RefuseNewVariantsButKeepExistingOnes()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage(maxEntries: 1000);
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -117,13 +117,13 @@ namespace TurboHTTP.Tests.Cache
                     "Background cache mutations did not drain.");
                 Assert.AreEqual(3, await storage.GetCountAsync(), "Two variants and their variant record (#470).");
                 middleware.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_VaryVariants_EvictionOn304Merge_RemovesEvictedVariantDespiteRequestCancel()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var requestCts = new CancellationTokenSource();
                 // The third SetAsync is the 304-merged variant, stored on the request token; it evicts "b".
@@ -186,7 +186,7 @@ namespace TurboHTTP.Tests.Cache
                     "The evicted variant left the index, so it must leave storage too.");
                 Assert.LessOrEqual(middleware.GetVariantCount(HttpMethod.GET, VaryBoundUri), 2);
                 middleware.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // Cancels a token right after the Nth SetAsync of a response entry (variant records are not

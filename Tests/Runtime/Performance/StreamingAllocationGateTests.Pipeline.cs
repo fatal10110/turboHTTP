@@ -181,7 +181,7 @@ namespace TurboHTTP.Tests.Performance
             try
             {
                 prime?.Invoke(client);
-                response = client.Get(url).SendStreamingAsync().GetAwaiter().GetResult();
+                response = AssertAsync.Wait(client.Get(url).SendStreamingAsync().AsTask());
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, name);
                 assertPath();
             }
@@ -196,12 +196,12 @@ namespace TurboHTTP.Tests.Performance
             return new MeasuredReadTarget(
                 name,
                 PipelineChunkBytes,
-                buffer => bodySource.ReadAsync(buffer, CancellationToken.None).GetAwaiter().GetResult(),
+                buffer => bodySource.ReadAsync(buffer, CancellationToken.None).GetAwaiter().GetResult(), // blocking-ok: measured read
                 () =>
                 {
                     try
                     {
-                        response.DisposeAsync().GetAwaiter().GetResult();
+                        AssertAsync.Wait(response.DisposeAsync().AsTask());
                     }
                     finally
                     {
@@ -260,12 +260,12 @@ namespace TurboHTTP.Tests.Performance
             return new MeasuredReadTarget(
                 "http11_chunked_streaming_body_source_read",
                 Http11ChunkBytes,
-                buffer => source.ReadAsync(buffer, CancellationToken.None).GetAwaiter().GetResult(),
+                buffer => source.ReadAsync(buffer, CancellationToken.None).GetAwaiter().GetResult(), // blocking-ok: measured read
                 () =>
                 {
                     try
                     {
-                        source.DisposeAsync().GetAwaiter().GetResult();
+                        AssertAsync.Wait(source.DisposeAsync().AsTask());
                     }
                     finally
                     {
@@ -328,7 +328,7 @@ namespace TurboHTTP.Tests.Performance
                 _request.WithStreamBody(
                     new DeterministicBodyStream(s_uploadPayload),
                     knownLength ? s_uploadPayload.Length : (long?)null);
-                _session = _request.Content.OpenReadSessionAsync(CancellationToken.None).GetAwaiter().GetResult();
+                _session = AssertAsync.Wait(_request.Content.OpenReadSessionAsync(CancellationToken.None).AsTask());
             }
 
             internal int Writes => _sink.Writes;
@@ -342,7 +342,7 @@ namespace TurboHTTP.Tests.Performance
                         CancellationToken.None,
                         writeState: null,
                         streamingOptions: options)
-                    .GetAwaiter()
+                    .GetAwaiter() // blocking-ok: measured write
                     .GetResult();
             }
 

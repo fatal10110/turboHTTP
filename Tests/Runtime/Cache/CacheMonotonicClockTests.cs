@@ -21,7 +21,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void WallClockSetBack_DoesNotExtendFreshness()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var fixture = CreateFixture();
                 (await fixture.SendAsync()).Response.Dispose();
@@ -38,13 +38,13 @@ namespace TurboHTTP.Tests.Cache
                 }
 
                 fixture.Cache.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void WallClockSetBack_AgeKeepsCounting()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var fixture = CreateFixture();
                 (await fixture.SendAsync()).Response.Dispose();
@@ -60,13 +60,13 @@ namespace TurboHTTP.Tests.Cache
                 }
 
                 fixture.Cache.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void StoppedMonotonicClock_WallClockStillAgesEntry()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 // A suspended device: the wall clock moves on, the monotonic clock does not.
                 var fixture = CreateFixture();
@@ -81,13 +81,13 @@ namespace TurboHTTP.Tests.Cache
                 }
 
                 fixture.Cache.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void EntryRebuiltByCustomStorage_AgesByWallClock()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 // A storage that rebuilds entries field by field (as a persistent one does) has no monotonic anchor:
                 // only the wall clock ages its entries.
@@ -105,7 +105,7 @@ namespace TurboHTTP.Tests.Cache
                 }
 
                 fixture.Cache.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private sealed class RebuildingStorage : ICacheStorage

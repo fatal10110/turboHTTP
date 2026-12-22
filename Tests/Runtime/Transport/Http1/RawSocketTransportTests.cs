@@ -2820,7 +2820,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                     return 0;
 
                 if (_delayPerRead > TimeSpan.Zero)
-                    Task.Delay(_delayPerRead).GetAwaiter().GetResult();
+                    Task.Delay(_delayPerRead).GetAwaiter().GetResult(); // blocking-ok: a synchronous Stream.Read has to block
 
                 int bytesToCopy = Math.Min(Math.Min(count, _chunkSize), _bytes.Length - _position);
                 Buffer.BlockCopy(_bytes, _position, buffer, offset, bytesToCopy);

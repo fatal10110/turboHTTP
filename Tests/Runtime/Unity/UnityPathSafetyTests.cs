@@ -86,7 +86,7 @@ namespace TurboHTTP.Tests.UnityModule
 
             try
             {
-                PathSafety.WriteAtomicAsync(path, payload, options, default).GetAwaiter().GetResult();
+                AssertAsync.Wait(PathSafety.WriteAtomicAsync(path, payload, options, default));
                 CollectionAssert.AreEqual(payload, File.ReadAllBytes(path));
             }
             finally

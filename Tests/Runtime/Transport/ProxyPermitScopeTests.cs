@@ -30,7 +30,7 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void TunnelsToDifferentOrigins_DoNotShareThePerHostPermit()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var proxy = new ListeningServer();
                 using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1);
@@ -42,13 +42,13 @@ namespace TurboHTTP.Tests.Transport
                     "A tunnel to another origin waited for the first origin's per-host permit.");
                 using var lease = await second;
                 Assert.IsNotNull(lease.Connection);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void TunnelsToTheSameOrigin_KeepThePerHostCap()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var proxy = new ListeningServer();
                 using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1);
@@ -62,13 +62,13 @@ namespace TurboHTTP.Tests.Transport
                 first.Dispose();
                 using var lease = await second;
                 Assert.IsNotNull(lease.Connection);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ProxyEndpointCap_BoundsTunnelsAcrossOrigins()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var proxy = new ListeningServer();
                 using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1, maxConnectionsPerProxy: 2);
@@ -87,13 +87,13 @@ namespace TurboHTTP.Tests.Transport
                 using var lease = await c;
                 Assert.IsNotNull(lease.Connection);
                 Assert.AreEqual(0, pool.PermitWaiterCount);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ProxyEndpointPermit_IsReturnedWithTheLeaseToThePool()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var proxy = new ListeningServer();
                 using var pool = new TcpConnectionPool(maxConnectionsPerHost: 4, maxConnectionsPerProxy: 1);
@@ -106,13 +106,13 @@ namespace TurboHTTP.Tests.Transport
                 Assert.AreEqual(0, pool.PermitWaiterCount, "ReturnToPool kept the proxy endpoint permit.");
                 using var lease = await b;
                 Assert.IsNotNull(lease.Connection);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CancelledProxyEndpointWait_GivesThePerKeyPermitBack()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var proxy = new ListeningServer();
                 using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1, maxConnectionsPerProxy: 1);
@@ -142,13 +142,13 @@ namespace TurboHTTP.Tests.Transport
                 Assert.AreEqual(0, pool.PermitWaiterCount, "The cancelled endpoint wait leaked its per-key permit.");
                 using var lease = await again;
                 Assert.IsNotNull(lease.Connection);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void DirectConnections_KeepThePerHostCap_AndNeverTakeTheProxyCap()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var proxy = new ListeningServer();
                 using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1, maxConnectionsPerProxy: 1);
@@ -167,7 +167,7 @@ namespace TurboHTTP.Tests.Transport
                 directLease.Dispose();
                 using var lease = await overCap;
                 Assert.IsNotNull(lease.Connection);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]

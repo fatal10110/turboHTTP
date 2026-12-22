@@ -19,7 +19,7 @@ namespace TurboHTTP.Tests.Core
         [Test]
         public void Snapshot_DuringConcurrentAddSample_IsAlwaysOneCompleteSampleState()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 // Window 1 and alpha 1: the ratios equal the last sample and the latency the last
                 // successful one (a failed sample has no response latency, #976). The writer cycles
@@ -59,7 +59,7 @@ namespace TurboHTTP.Tests.Core
                 });
 
                 await Task.WhenAll(writer, reader);
-            }).GetAwaiter().GetResult();
+            });
         }
     }
 }

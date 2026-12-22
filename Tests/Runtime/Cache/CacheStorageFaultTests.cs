@@ -38,7 +38,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void FailedLookup_IsMiss_AndRequestGoesToNetwork()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var storage = new FaultInjectingCacheStorage { FailGet = true };
                 using var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -55,13 +55,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual(1, transport.RequestCount);
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
                 Assert.AreEqual("network", response.GetBodyAsString());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Post201_WithFailingInvalidation_StillReturns201()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var storage = new FaultInjectingCacheStorage { FailRemove = true };
                 using var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -80,13 +80,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual(1, transport.RequestCount);
                 // The GET and HEAD keys are both attempted: one failed removal does not stop the rest.
                 Assert.AreEqual(2, storage.FailedRemoveCalls);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void NotModified_WithFailingMergeStore_StillServesStoredEntry()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var storage = new FaultInjectingCacheStorage();
                 using var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -116,13 +116,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual(HttpStatusCode.OK, revalidated.StatusCode);
                 Assert.AreEqual("REVALIDATED", revalidated.Headers.Get("X-Cache"));
                 Assert.AreEqual("stored", revalidated.GetBodyAsString());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ModifiedRevalidation_WithFailingRemoval_DeliversFreshResponse()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var storage = new FaultInjectingCacheStorage();
                 using var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -150,13 +150,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.GreaterOrEqual(storage.FailedRemoveCalls, 1, "The revalidation removal must have been attempted.");
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
                 Assert.AreEqual("fresh", response.GetBodyAsString());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void StaleUnrevalidatableEntry_WithFailingRemoval_GoesToNetwork()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var storage = new FaultInjectingCacheStorage();
                 using var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -184,13 +184,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.GreaterOrEqual(storage.FailedRemoveCalls, 1, "The stale-entry removal must have been attempted.");
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
                 Assert.AreEqual("network", response.GetBodyAsString());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Post201_CallerCancelledDuringInvalidation_PropagatesCancellationAndAbortsBody()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var requestCts = new CancellationTokenSource();
                 using var storage = new FaultInjectingCacheStorage
@@ -237,13 +237,13 @@ namespace TurboHTTP.Tests.Cache
                 // may still be running, so wait for the interceptor's queued and background work to drain first.
                 await WaitUntilDrainedAsync(middleware);
                 Assert.AreEqual(2, storage.RemoveHookCalls, "Caller cancellation stopped the remaining invalidation keys (GET and HEAD).");
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Post201_StorageInternalCancellation_IsFault_AndStillReturns201()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var storage = new FaultInjectingCacheStorage
                 {
@@ -264,7 +264,7 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
                 Assert.AreEqual("created", response.GetBodyAsString());
                 Assert.AreEqual(2, storage.RemoveHookCalls, "The GET and HEAD keys are both attempted.");
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // Runs the first request and waits until its (background) store has reached storage, so a fault switched

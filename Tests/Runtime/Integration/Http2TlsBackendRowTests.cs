@@ -71,7 +71,7 @@ namespace TurboHTTP.Tests.Integration
         public void Download2MiB(TlsBackend backend)
         {
             var server = RequireServer(backend);
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var pool = new TcpConnectionPool(tlsBackend: backend);
                 using var transport = new RawSocketTransport(pool);
@@ -79,7 +79,7 @@ namespace TurboHTTP.Tests.Integration
 
                 await GetLargeAsync(client, server, CancellationToken.None).ConfigureAwait(false);
                 AssertProtocol(backend, pool, transport, server);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // 1 MiB against the server's receive windows, echoed back.
@@ -90,7 +90,7 @@ namespace TurboHTTP.Tests.Integration
         public void Upload1MiB(TlsBackend backend)
         {
             var server = RequireServer(backend);
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var pool = new TcpConnectionPool(tlsBackend: backend);
                 using var transport = new RawSocketTransport(pool);
@@ -106,7 +106,7 @@ namespace TurboHTTP.Tests.Integration
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
                 AssertSameBytes(body, response.Body.ToArray(), "upload echo");
                 AssertProtocol(backend, pool, transport, server);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // 100 concurrent streams on the connection the first request opened (MAX_CONCURRENT_STREAMS 100 on the
@@ -118,7 +118,7 @@ namespace TurboHTTP.Tests.Integration
         public void Concurrent100Streams(TlsBackend backend)
         {
             var server = RequireServer(backend);
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var pool = new TcpConnectionPool(tlsBackend: backend);
                 using var transport = new RawSocketTransport(pool);
@@ -139,7 +139,7 @@ namespace TurboHTTP.Tests.Integration
                 }
 
                 AssertProtocol(backend, pool, transport, server);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // A streaming read cancelled mid-body, then the response disposed (RST_STREAM on h2): the connection
@@ -151,7 +151,7 @@ namespace TurboHTTP.Tests.Integration
         public void StreamingReadWithCancel(TlsBackend backend)
         {
             var server = RequireServer(backend);
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var pool = new TcpConnectionPool(tlsBackend: backend);
                 using var transport = new RawSocketTransport(pool);
@@ -210,7 +210,7 @@ namespace TurboHTTP.Tests.Integration
 
                 await GetLargeAsync(client, server, CancellationToken.None).ConfigureAwait(false);
                 AssertProtocol(backend, pool, transport, server);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static UHttpClient NewClient(RawSocketTransport transport)

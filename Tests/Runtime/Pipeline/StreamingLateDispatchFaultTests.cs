@@ -59,7 +59,7 @@ namespace TurboHTTP.Tests.Pipeline
             dispatch.SetException(marker);
 
             var status = responseTask.Status;
-            responseTask.GetAwaiter().GetResult().Dispose();
+            AssertAsync.Wait(responseTask).Dispose();
             return status;
         }
     }

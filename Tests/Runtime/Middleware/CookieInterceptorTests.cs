@@ -15,7 +15,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void CookieInterceptor_AttachesMatchingCookies()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 int callCount = 0;
                 var transport = new MockTransport((req, ctx, ct) =>
@@ -53,13 +53,13 @@ namespace TurboHTTP.Tests.Middleware
                 await pipeline.ExecuteAsync(second, new RequestContext(second));
 
                 Assert.AreEqual(2, callCount);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CookieInterceptor_ExcludesDomainAndPathMismatches()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 int callCount = 0;
                 var transport = new MockTransport((req, ctx, ct) =>
@@ -94,13 +94,13 @@ namespace TurboHTTP.Tests.Middleware
 
                 await pipeline.ExecuteAsync(first, new RequestContext(first));
                 await pipeline.ExecuteAsync(second, new RequestContext(second));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CookieInterceptor_DoesNotSendExpiredCookies()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 int callCount = 0;
                 var transport = new MockTransport((req, ctx, ct) =>
@@ -135,7 +135,7 @@ namespace TurboHTTP.Tests.Middleware
 
                 await pipeline.ExecuteAsync(first, new RequestContext(first));
                 await pipeline.ExecuteAsync(second, new RequestContext(second));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -167,7 +167,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void CookieInterceptor_HonorsSecureAttribute()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 int callCount = 0;
                 var transport = new MockTransport((req, ctx, ct) =>
@@ -202,7 +202,7 @@ namespace TurboHTTP.Tests.Middleware
 
                 await pipeline.ExecuteAsync(first, new RequestContext(first));
                 await pipeline.ExecuteAsync(second, new RequestContext(second));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -337,7 +337,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void CookieInterceptor_RespectsSameSiteForCrossSiteRequests()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 int callCount = 0;
                 var transport = new MockTransport((req, ctx, ct) =>
@@ -379,7 +379,7 @@ namespace TurboHTTP.Tests.Middleware
                     new Uri("https://example.test/resource"),
                     metadata: metadata);
                 await pipeline.ExecuteAsync(second, new RequestContext(second));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -506,7 +506,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void CookieInterceptor_DoesNotDuplicateCookieNamesWhenMergingExistingHeader()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 int callCount = 0;
                 var transport = new MockTransport((req, ctx, ct) =>
@@ -558,7 +558,7 @@ namespace TurboHTTP.Tests.Middleware
                 secondHeaders.Set("Cookie", "sid=manual; theme=dark");
                 var second = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/profile"), secondHeaders);
                 await pipeline.ExecuteAsync(second, new RequestContext(second));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]

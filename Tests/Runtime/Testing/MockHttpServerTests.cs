@@ -17,7 +17,7 @@ namespace TurboHTTP.Tests.Testing
         [Test]
         public void RoutePriority_HighestWins()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var server = new MockHttpServer();
                 server.When(HttpMethod.GET, "/users/*")
@@ -33,13 +33,13 @@ namespace TurboHTTP.Tests.Testing
 
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
                 Assert.AreEqual("high", response.GetBodyAsString());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void OneShotRoute_Expires()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var server = new MockHttpServer();
                 server.When(HttpMethod.GET, "/one-shot")
@@ -57,13 +57,13 @@ namespace TurboHTTP.Tests.Testing
 
                 Assert.AreEqual(HttpStatusCode.OK, first.StatusCode);
                 Assert.AreEqual(HttpStatusCode.Gone, second.StatusCode);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SequenceResponses_Ordered()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var server = new MockHttpServer();
                 server.When(HttpMethod.GET, "/sequence")
@@ -81,13 +81,13 @@ namespace TurboHTTP.Tests.Testing
                 Assert.AreEqual(HttpStatusCode.OK, r1.StatusCode);
                 Assert.AreEqual(HttpStatusCode.Created, r2.StatusCode);
                 Assert.AreEqual(HttpStatusCode.Accepted, r3.StatusCode);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void HeaderBodyMatchers_FilterCorrectly()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var server = new MockHttpServer();
                 server.When(HttpMethod.POST, "/match")
@@ -109,13 +109,13 @@ namespace TurboHTTP.Tests.Testing
 
                 Assert.AreEqual(HttpStatusCode.OK, matched.StatusCode);
                 Assert.AreEqual(HttpStatusCode.NotFound, notMatched.StatusCode);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void InjectedDelay_RespectsCancellation()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var server = new MockHttpServer();
                 server.When(HttpMethod.GET, "/slow")
@@ -128,13 +128,13 @@ namespace TurboHTTP.Tests.Testing
                 {
                     await client.Get("https://example.test/slow").SendBufferedAsync(cts.Token);
                 });
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void HistoryBounded_OldestEvicted()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var server = new MockHttpServer(historyCapacity: 2);
                 server.When(HttpMethod.GET, "/a").Respond(r => r.Status(200));
@@ -150,13 +150,13 @@ namespace TurboHTTP.Tests.Testing
                 Assert.AreEqual(2, history.Count);
                 Assert.AreEqual("/b", history[0].Path);
                 Assert.AreEqual("/c", history[1].Path);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ParallelRequests_NoStateCorruption()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var server = new MockHttpServer();
                 var lockObject = new object();
@@ -193,7 +193,7 @@ namespace TurboHTTP.Tests.Testing
                 Assert.AreEqual(40, history.Count);
                 Assert.AreEqual(40, ids.Count);
                 server.AssertNoUnexpectedRequests();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static UHttpClient CreateClient(MockHttpServer server)

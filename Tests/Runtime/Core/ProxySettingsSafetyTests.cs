@@ -1,7 +1,6 @@
 using System;
 using System.Net;
 using System.Threading;
-using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Testing;
@@ -39,7 +38,7 @@ namespace TurboHTTP.Tests.Core
             options.Interceptors.Add(interceptor);
 
             using var client = new UHttpClient(options);
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using (await client.Get("http://host.example/first").SendBufferedAsync())
                 {
@@ -48,7 +47,7 @@ namespace TurboHTTP.Tests.Core
                 using (await client.Get("http://host.example/second").SendBufferedAsync())
                 {
                 }
-            }).GetAwaiter().GetResult();
+            });
 
             Assert.AreEqual(2, interceptor.Calls);
             var proxy = RequestProxyResolver.ResolveForDispatch(transport.LastRequest);

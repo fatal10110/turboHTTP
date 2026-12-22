@@ -39,7 +39,7 @@ namespace TurboHTTP.Tests.Transport.Tls
         [Category("Integration")]
         [Category("ExternalNetwork")]
         public void HttpClient_WithSslStream_CanFetchGoogle()        {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var client = new UHttpClient(new UHttpClientOptions
                 {
@@ -49,7 +49,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 var response = await SendWithGuardedTimeoutAsync(client, "https://www.google.com");
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
                 Assert.Greater(response.Body.Length, 0);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -58,7 +58,7 @@ namespace TurboHTTP.Tests.Transport.Tls
         public void HttpClient_WithBouncyCastle_CanFetchGoogle()        {
             TestRequirements.RequireBouncyCastle();
 
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var client = new UHttpClient(new UHttpClientOptions
                 {
@@ -68,14 +68,14 @@ namespace TurboHTTP.Tests.Transport.Tls
                 var response = await SendWithGuardedTimeoutAsync(client, BouncyFetchUrl);
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
                 Assert.Greater(response.Body.Length, 0);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         [Category("Integration")]
         [Category("ExternalNetwork")]
         public void HttpClient_Auto_SelectsCorrectProvider()        {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var pool = new TcpConnectionPool(tlsBackend: TlsBackend.Auto);
                 using var transport = new RawSocketTransport(pool);
@@ -101,14 +101,14 @@ namespace TurboHTTP.Tests.Transport.Tls
                 // Auto never switches provider (#34), with or without SslStream ALPN (#418).
                 Assert.AreEqual("SslStream", providerName);
 #endif
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         [Category("Integration")]
         [Category("ExternalNetwork")]
         public void HttpClient_Http2_Works()        {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var pool = new TcpConnectionPool(tlsBackend: TlsBackend.Auto);
                 using var transport = new RawSocketTransport(pool);
@@ -125,7 +125,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 string negotiatedAlpn = TryGetNegotiatedAlpn(pool, ValidChainHost);
                 // #413: h2 where the pool's provider can negotiate ALPN, else the asserted HTTP/1.1 fallback.
                 AlpnAssert.UsedHttp2(PoolProvider(pool, ValidChainHost), negotiatedAlpn, usedHttp2, ValidChainHost);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static async Task<UHttpResponse> SendWithGuardedTimeoutAsync(UHttpClient client, string url)

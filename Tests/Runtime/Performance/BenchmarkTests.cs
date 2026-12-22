@@ -24,7 +24,7 @@ namespace TurboHTTP.Tests.Performance
         [Category("Benchmark")]
         public void Throughput_MockTransport_1000Requests_WithinBudget()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new MockTransport(HttpStatusCode.OK, body: Array.Empty<byte>());
                 using var client = new UHttpClient(new UHttpClientOptions
@@ -48,14 +48,14 @@ namespace TurboHTTP.Tests.Performance
                     ThroughputMaxDuration,
                     $"Throughput regression: {ThroughputRequestCount} requests took {sw.Elapsed.TotalMilliseconds:F0}ms.");
                 Assert.AreEqual(ThroughputRequestCount, transport.RequestCount);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         [Category("Benchmark")]
         public void RepeatedBenchmarkLoops_NoLeakSignal()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new MockTransport(HttpStatusCode.OK, body: Array.Empty<byte>());
                 using var client = new UHttpClient(new UHttpClientOptions
@@ -87,7 +87,7 @@ namespace TurboHTTP.Tests.Performance
                     growth,
                     MaxLeakGrowthBytes,
                     $"Potential memory leak trend detected. Heap growth={growth} bytes.");
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static void ForceGc()

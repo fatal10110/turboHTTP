@@ -543,7 +543,7 @@ namespace TurboHTTP.Tests.Middleware
                         var pending = _inner.OnResponseStartAsync(statusCode, headers, body, context ?? _context);
                         if (pending.IsCompletedSuccessfully)
                         {
-                            pending.GetAwaiter().GetResult();
+                            AssertAsync.Wait(pending.AsTask());
                             Interlocked.Exchange(ref _terminated, 1);
                             return default;
                         }

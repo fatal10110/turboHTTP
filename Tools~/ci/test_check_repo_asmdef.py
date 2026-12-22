@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Tests for the asmdef settings, native plugin gate and namespace invariants of check_repo.py (#877, #866, #809).
+"""Tests for the asmdef settings, native plugin gate, namespace and blocking-wait invariants of check_repo.py
+(#877, #866, #809, #896).
 
 PR CI has no Unity license, so Tests/Editor/ModuleAutoReferenceTests.cs and
 BackgroundPluginPackagingTests.cs never run there; check_repo.py mirrors them. Each test copies the
@@ -404,6 +405,52 @@ class SecTrustDriftTests(Fixture):
     def test_certificate_size_cap_changed_on_one_side_fails(self):
         self.edit_text(MAC_TRUST, "MaxCertificateBytes = 64 * 1024", "MaxCertificateBytes = 128 * 1024")
         self.assertReported(self.native_errors(), "certificate size cap differs")
+
+
+class BlockingWaitTests(unittest.TestCase):
+    """The unitynunit rule against unbounded .GetAwaiter().GetResult() waits in Tests/ (#896)."""
+
+    def setUp(self):
+        warnings.simplefilter("ignore", ResourceWarning)
+        self.check = load_check_repo()
+
+    def errors(self, path, text):
+        self.check.ROOT = tempfile.mkdtemp(prefix="check-repo-blocking-")
+        self.addCleanup(shutil.rmtree, self.check.ROOT, True)
+        full = os.path.join(self.check.ROOT, path)
+        os.makedirs(os.path.dirname(full))
+        with open(full, "w", encoding="utf-8") as f:
+            f.write(text)
+        return self.check.check_unity_nunit([path])
+
+    def test_repository_passes(self):
+        self.assertEqual([], self.check.check_unity_nunit(self.check.tracked()))
+
+    def test_unbounded_wait_fails(self):
+        errors = self.errors("Tests/Runtime/Transport/XTests.cs",
+                             "Task.Run(async () =>\n{\n    await x;\n}).GetAwaiter().GetResult();\n")
+        self.assertEqual(1, len(errors), errors)
+        self.assertIn("Tests/Runtime/Transport/XTests.cs:4: .GetAwaiter().GetResult() waits without a bound", errors[0])
+
+    def test_wait_split_over_lines_fails(self):
+        self.assertEqual([1], self.check.blocking_waits("x.GetAwaiter()\n    .GetResult();\n"))
+        self.assertEqual([1], self.check.blocking_waits("x.GetAwaiter() // why\n    .GetResult();\n"))
+
+    def test_only_the_helper_file_is_exempt(self):
+        wait = "task.GetAwaiter().GetResult();\n"
+        self.assertEqual([], self.errors("Tests/Runtime/AssertAsync.cs", wait))
+        self.assertEqual(1, len(self.errors("Tests/Editor/AssertAsync.cs", wait)))
+
+    def test_marker_with_a_reason_passes(self):
+        waits = self.check.blocking_waits
+        self.assertEqual([], waits("x.GetAwaiter().GetResult(); // blocking-ok: a synchronous Read\n"))
+        self.assertEqual([], waits("// blocking-ok: a synchronous Read\nx.GetAwaiter().GetResult();\n"))
+        self.assertEqual([1], waits("x.GetAwaiter().GetResult(); // blocking-ok:\n"))
+        self.assertEqual([3], waits("// blocking-ok: a synchronous Read\n\nx.GetAwaiter().GetResult();\n"))
+
+    def test_strings_and_comments_are_ignored(self):
+        self.assertEqual([], self.check.blocking_waits(
+            'Contains("x.GetAwaiter().GetResult()"); // x.GetAwaiter().GetResult()\n'))
 
 
 if __name__ == "__main__":

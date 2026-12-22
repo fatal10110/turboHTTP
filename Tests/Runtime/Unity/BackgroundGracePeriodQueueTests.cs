@@ -26,7 +26,7 @@ namespace TurboHTTP.Tests.UnityModule
         [Test]
         public void BudgetBelowGraceAtStart_QueuesBeforeTheExpiryTokenIsCancelled()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var bridge = new BudgetScopeBridge(TimeSpan.FromSeconds(1));
                 var interceptor = CreateInterceptor(bridge, TimeSpan.FromSeconds(2));
@@ -43,13 +43,13 @@ namespace TurboHTTP.Tests.UnityModule
                 Assert.AreEqual(1, interceptor.Expired);
                 Assert.AreEqual(0, interceptor.Dropped);
                 DrainAndDispose(interceptor);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void BudgetFallsBelowGraceMidFlight_CancelsAndQueuesTheRunningRequest()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var bridge = new BudgetScopeBridge(TimeSpan.FromSeconds(10));
                 var interceptor = CreateInterceptor(bridge, TimeSpan.FromSeconds(2));
@@ -72,7 +72,7 @@ namespace TurboHTTP.Tests.UnityModule
                 Assert.AreEqual(1, interceptor.Expired);
                 Assert.IsTrue(bridge.LastScope.Disposed);
                 DrainAndDispose(interceptor);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [TestCase(10000L, TestName = "BudgetAboveGrace_RequestRunsUnqueued")]
@@ -109,7 +109,7 @@ namespace TurboHTTP.Tests.UnityModule
         [Test]
         public void NonReplayableRequest_BudgetInsideGrace_RunsToCompletionWhileAReplayableOneIsQueued()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 // A POST without the replay opt-in (#986) would be dropped, so the grace period leaves
                 // it running; the GET beside it shows the window was reached.
@@ -144,13 +144,13 @@ namespace TurboHTTP.Tests.UnityModule
                 Assert.AreEqual(0, interceptor.Dropped);
                 Assert.AreEqual(0, postScope.Reads.Count, "the POST's budget is never read");
                 DrainAndDispose(interceptor);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void BudgetReadBlocked_RequestCompletesWithoutWaitingForIt()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 // The iOS read waits for the main thread (dispatch_sync); a request must not wait for
                 // it, or a main thread that waits for the request deadlocks.
@@ -195,13 +195,13 @@ namespace TurboHTTP.Tests.UnityModule
                 });
                 Assert.AreEqual(1, interceptor.Queued);
                 DrainAndDispose(interceptor);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ConcurrentRequests_ShareOneBudgetReadPerInterval()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var bridge = new BudgetScopeBridge(TimeSpan.FromSeconds(10));
                 var interceptor = CreateInterceptor(bridge, TimeSpan.FromSeconds(2));
@@ -255,13 +255,13 @@ namespace TurboHTTP.Tests.UnityModule
                 Assert.AreEqual(0, interceptor.Queued);
                 Assert.AreEqual(0, interceptor.Expired);
                 interceptor.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CallerCancelled_BudgetInsideGrace_StaysCallerCancellation()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var bridge = new BudgetScopeBridge(TimeSpan.FromSeconds(1));
                 var interceptor = CreateInterceptor(bridge, TimeSpan.FromSeconds(2));
@@ -281,13 +281,13 @@ namespace TurboHTTP.Tests.UnityModule
                 Assert.AreEqual(0, interceptor.Queued);
                 Assert.AreEqual(0, interceptor.Expired);
                 interceptor.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ExpiryTokenCancelled_LaterReadReportsFullBudget_StillQueuedAndCounted()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 // Android after resume: the expiry timer cancelled the token, then the signal reports
                 // budget again before the request's catch block runs (#989).
@@ -304,7 +304,7 @@ namespace TurboHTTP.Tests.UnityModule
                 Assert.AreEqual(1, interceptor.Expired);
                 Assert.AreEqual(0, interceptor.Dropped);
                 DrainAndDispose(interceptor);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static void AssertRunsUnqueued(
@@ -313,7 +313,7 @@ namespace TurboHTTP.Tests.UnityModule
             bool queueOnAppPause,
             bool expectBudgetReads)
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var interceptor = CreateInterceptor(bridge, gracePeriod, queueOnAppPause);
                 using var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/grace-outside"));
@@ -339,7 +339,7 @@ namespace TurboHTTP.Tests.UnityModule
                     Assert.AreEqual(0, bridge.LastScope.Reads.Count, "no budget poll runs");
 
                 interceptor.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // Reads run one at a time, so once the second read starts the first one's outcome is applied.

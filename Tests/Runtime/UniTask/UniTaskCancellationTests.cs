@@ -27,7 +27,7 @@ namespace TurboHTTP.Tests.UniTaskAdapter
         [Test]
         public void AsUniTask_CancellingTheToken_CancelsTheInFlightRequest()
         {
-            Task.Run(async () =>
+            BoundedRun.Run(async () =>
             {
                 var started = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
                 var transport = new MockTransport(async (req, ctx, ct) =>
@@ -55,7 +55,7 @@ namespace TurboHTTP.Tests.UniTaskAdapter
 
                 Assert.That(transportToken.IsCancellationRequested, Is.True, "the transport's token");
                 Assert.That(failure, Is.InstanceOf<OperationCanceledException>());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [UnityTest]

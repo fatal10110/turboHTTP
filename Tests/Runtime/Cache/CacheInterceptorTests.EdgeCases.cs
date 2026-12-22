@@ -16,7 +16,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void CacheInterceptor_CachesRfc9111DefaultCacheable404Responses()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage();
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -38,13 +38,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual(HttpStatusCode.NotFound, second.StatusCode);
                 Assert.AreEqual("HIT", second.Headers.Get("X-Cache"));
                 Assert.AreEqual(1, transport.RequestCount);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_IgnoresSMaxAgeForPrivateCache()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage();
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -64,13 +64,13 @@ namespace TurboHTTP.Tests.Cache
 
                 Assert.AreEqual(1, transport.RequestCount);
                 Assert.AreEqual("HIT", second.Headers.Get("X-Cache"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_SubtractsUpstreamAgeFromFreshnessLifetime()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 int callCount = 0;
                 var storage = new MemoryCacheStorage();
@@ -111,13 +111,13 @@ namespace TurboHTTP.Tests.Cache
 
                 Assert.AreEqual(2, callCount);
                 Assert.AreEqual("REVALIDATED", second.Headers.Get("X-Cache"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_TreatsExpiresZeroAsExpiredImmediately()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 int callCount = 0;
                 var storage = new MemoryCacheStorage();
@@ -157,13 +157,13 @@ namespace TurboHTTP.Tests.Cache
 
                 Assert.AreEqual(2, callCount);
                 Assert.AreEqual("REVALIDATED", second.Headers.Get("X-Cache"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_AuthorizedRequest_CachesWhenResponseIsPublic()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage();
                 var middleware = new CacheInterceptor(new CachePolicy
@@ -194,13 +194,13 @@ namespace TurboHTTP.Tests.Cache
 
                 Assert.AreEqual(1, transport.RequestCount);
                 Assert.AreEqual("HIT", second.Headers.Get("X-Cache"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_DoesNotReorderDuplicateQueryParameters()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 int callCount = 0;
                 var storage = new MemoryCacheStorage();
@@ -228,13 +228,13 @@ namespace TurboHTTP.Tests.Cache
 
                 Assert.AreEqual(2, callCount);
                 Assert.IsNull(second.Headers.Get("X-Cache"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_HandlesConcurrentRequests_WithoutCorruptingCache()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage();
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -270,7 +270,7 @@ namespace TurboHTTP.Tests.Cache
                 var finalRequest = new UHttpRequest(HttpMethod.GET, uri);
                 var cached = await pipeline.ExecuteAsync(finalRequest, new RequestContext(finalRequest));
                 Assert.AreEqual("HIT", cached.Headers.Get("X-Cache"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]

@@ -258,7 +258,7 @@ namespace TurboHTTP.Tests.Performance
         [Test]
         public void ThroughputScenarios_ReportRpsAndLatency()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var sequential = await RunHttp11SequentialThroughputAsync().ConfigureAwait(false);
                 var concurrent = await RunHttp11ConcurrentThroughputAsync().ConfigureAwait(false);
@@ -271,7 +271,7 @@ namespace TurboHTTP.Tests.Performance
 
                 Assert.Greater(sequential.RequestsPerSecond, 0.0d);
                 Assert.Greater(concurrent.RequestsPerSecond, 0.0d);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static AllocationScenario CreateHttp11WarmRequestScenario()
@@ -485,12 +485,12 @@ namespace TurboHTTP.Tests.Performance
                     var pending = scenario.Operation(i);
                     if (pending.IsCompleted)
                     {
-                        pending.GetAwaiter().GetResult();
+                        pending.GetAwaiter().GetResult(); // blocking-ok: measured, and completed
                         continue;
                     }
 
                     completedSynchronously = false;
-                    pending.AsTask().GetAwaiter().GetResult();
+                    pending.AsTask().GetAwaiter().GetResult(); // blocking-ok: measured operation
                 }
 
                 return completedSynchronously;

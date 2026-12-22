@@ -95,7 +95,7 @@ namespace TurboHTTP.Tests.Performance
         [Test]
         public void Pool_IsThreadSafe_UnderContention()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var pool = new ObjectPool<object>(() => new object(), capacity: 16);
                 var tasks = new List<Task>();
@@ -116,13 +116,13 @@ namespace TurboHTTP.Tests.Performance
                 await Task.WhenAll(tasks);
 
                 Assert.LessOrEqual(pool.Count, 16, "Pool should not exceed capacity");
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Pool_EnforcesCapacity_UnderHighContention()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 const int capacity = 8;
                 var pool = new ObjectPool<object>(() => new object(), capacity: capacity);
@@ -145,13 +145,13 @@ namespace TurboHTTP.Tests.Performance
 
                 Assert.LessOrEqual(pool.Count, capacity,
                     "Pool count must never exceed capacity");
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Pool_DoesNotStrandItemsBeyondCount_UnderContention()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var pool = new ObjectPool<object>(() => new object(), capacity: 32);
                 var tasks = new List<Task>();
@@ -187,7 +187,7 @@ namespace TurboHTTP.Tests.Performance
                     Assert.IsNull(items[i],
                         $"Found stranded pooled item in slot {i} beyond count {count}.");
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
     }
 }

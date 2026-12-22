@@ -62,7 +62,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void CacheInterceptor_VariantIndexCapacity_DecoratedStorage_EvictsOnlyBeyondThePolicyBound()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var inner = new MemoryCacheStorage(maxEntries: 1000);
                 var storage = new RemoveCountingStorage(inner);
@@ -96,7 +96,7 @@ namespace TurboHTTP.Tests.Cache
                 {
                     middleware.Dispose();
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static Task DrainVariantCapacityAsync(CacheInterceptor middleware, string path)

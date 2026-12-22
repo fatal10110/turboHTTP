@@ -29,7 +29,7 @@ namespace TurboHTTP.Tests.Performance
         [Test]
         public void AcquireAsync_ThrowsOnNullHost()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var limiter = new ConcurrencyLimiter();
 
@@ -42,7 +42,7 @@ namespace TurboHTTP.Tests.Performance
                 {
                     // Expected
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -55,7 +55,7 @@ namespace TurboHTTP.Tests.Performance
         [Test]
         public void AcquireAndRelease_BasicFlow()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var limiter = new ConcurrencyLimiter(maxConnectionsPerHost: 2);
 
@@ -68,13 +68,13 @@ namespace TurboHTTP.Tests.Performance
                 // Should be able to acquire again after releasing
                 await limiter.AcquireAsync("host1");
                 limiter.Release("host1");
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void AcquireAsync_EnforcesPerHostLimit()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var limiter = new ConcurrencyLimiter(maxConnectionsPerHost: 2, maxTotalConnections: 100);
 
@@ -96,13 +96,13 @@ namespace TurboHTTP.Tests.Performance
 
                 limiter.Release("host1");
                 limiter.Release("host1");
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void AcquireAsync_EnforcesGlobalLimit()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var limiter = new ConcurrencyLimiter(maxConnectionsPerHost: 10, maxTotalConnections: 3);
 
@@ -126,13 +126,13 @@ namespace TurboHTTP.Tests.Performance
                 limiter.Release("host1");
                 limiter.Release("host2");
                 limiter.Release("host3");
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void AcquireAsync_Cancellation_DoesNotLeakPermit()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var limiter = new ConcurrencyLimiter(maxConnectionsPerHost: 1, maxTotalConnections: 1);
 
@@ -154,7 +154,7 @@ namespace TurboHTTP.Tests.Performance
                 using var cts2 = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
                 await limiter.AcquireAsync("host1", cts2.Token);
                 limiter.Release("host1");
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -168,7 +168,7 @@ namespace TurboHTTP.Tests.Performance
         [Test]
         public void Dispose_DoesNotBreakInFlightRelease()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var limiter = new ConcurrencyLimiter(maxConnectionsPerHost: 1, maxTotalConnections: 1);
 
@@ -176,13 +176,13 @@ namespace TurboHTTP.Tests.Performance
                 Assert.DoesNotThrow(() => limiter.Dispose());
                 Assert.DoesNotThrow(() => limiter.Release("host1"));
                 Assert.DoesNotThrow(() => limiter.Dispose());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Dispose_CancelsWaitingAcquire_WithObjectDisposedException()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var limiter = new ConcurrencyLimiter(maxConnectionsPerHost: 1, maxTotalConnections: 1);
                 await limiter.AcquireAsync("host1");
@@ -204,13 +204,13 @@ namespace TurboHTTP.Tests.Performance
 
                 Assert.DoesNotThrow(() => limiter.Release("host1"));
                 Assert.DoesNotThrow(() => limiter.Dispose());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void AcquireAsync_ThrowsAfterDispose()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var limiter = new ConcurrencyLimiter();
                 limiter.Dispose();
@@ -224,7 +224,7 @@ namespace TurboHTTP.Tests.Performance
                 {
                     // Expected
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [UnityTest]
@@ -253,7 +253,7 @@ namespace TurboHTTP.Tests.Performance
         [Test]
         public void AcquireRelease_ManyHosts_EvictsIdleHostEntriesBeyondCap()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var limiter = new ConcurrencyLimiter(maxConnectionsPerHost: 1, maxTotalConnections: 2048);
 
@@ -264,13 +264,13 @@ namespace TurboHTTP.Tests.Performance
                 }
 
                 Assert.LessOrEqual(limiter.HostEntryCount, ConcurrencyLimiter.MaxHostSemaphoreEntries);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ConcurrentAcquireRelease_IsThreadSafe()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var limiter = new ConcurrencyLimiter(maxConnectionsPerHost: 4, maxTotalConnections: 16);
                 var tasks = new List<Task>();
@@ -291,7 +291,7 @@ namespace TurboHTTP.Tests.Performance
 
                 await Task.WhenAll(tasks);
                 // If we get here without deadlock or exception, the test passes
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static void RethrowIfFaulted(Task task)

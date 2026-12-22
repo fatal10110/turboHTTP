@@ -37,7 +37,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void CacheInterceptor_VariantIndex_AutomaticDefault_CustomStorageGetsNoRemovals()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 const int uriCount = CacheInterceptor.DefaultVariantIndexCapacity + 4;
                 using var inner = new MemoryCacheStorage(maxEntries: 3 * uriCount);
@@ -62,13 +62,13 @@ namespace TurboHTTP.Tests.Cache
                 {
                     middleware.Dispose();
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_VariantIndex_IndexOnlyEviction_LookupAndInvalidationReachEveryVariant()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var inner = new MemoryCacheStorage(maxEntries: 100);
                 using var storage = new GatedRemoveCountingStorage(inner);
@@ -117,7 +117,7 @@ namespace TurboHTTP.Tests.Cache
                 {
                     middleware.Dispose();
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // #1387 under index-only eviction: other URIs push the index past its bound while /a's store of a second
@@ -126,7 +126,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void CacheInterceptor_VariantIndex_IndexOnlyEviction_HeldStoreKeepsEveryVariantInTheRecord()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var inner = new MemoryCacheStorage(maxEntries: 100);
                 using var storage = new GatedRemoveCountingStorage(inner);
@@ -185,7 +185,7 @@ namespace TurboHTTP.Tests.Cache
                 await SendVaryRequestAsync(restartedPipeline, "/a", "text/plain");
                 await SendVaryRequestAsync(restartedPipeline, "/a", "application/json");
                 Assert.AreEqual(3, restartedTransport.RequestCount, "An invalidated variant of /a was served.");
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // A bucket whose record write failed may list a variant the record misses: its eviction removes that variant,
@@ -193,7 +193,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void CacheInterceptor_VariantIndex_IndexOnlyEviction_RemovesVariantsOfAStaleRecord()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var inner = new MemoryCacheStorage(maxEntries: 100);
                 using var storage = new GatedRemoveCountingStorage(inner);
@@ -223,7 +223,7 @@ namespace TurboHTTP.Tests.Cache
                 {
                     middleware.Dispose();
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // A mutation that registers a variant and throws before its record write (here: the removal of the variant
@@ -232,7 +232,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void CacheInterceptor_VariantIndex_IndexOnlyEviction_RemovesVariantRegisteredBeforeAFailedRecordWrite()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var inner = new MemoryCacheStorage(maxEntries: 100);
                 using var storage = new GatedRemoveCountingStorage(inner);
@@ -277,7 +277,7 @@ namespace TurboHTTP.Tests.Cache
                 {
                     middleware.Dispose();
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static async Task SendVaryRequestAsync(TestInterceptorPipeline pipeline, string path, string accept)

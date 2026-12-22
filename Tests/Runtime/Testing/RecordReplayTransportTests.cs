@@ -17,7 +17,7 @@ namespace TurboHTTP.Tests.Testing
         [Test]
         public void DispatchAsync_RecordMode_WritesRecordingAndForwardsCallbacks()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var recordingPath = Path.Combine(
                     TestTempPath.Root,
@@ -55,13 +55,13 @@ namespace TurboHTTP.Tests.Testing
                     if (File.Exists(recordingPath))
                         File.Delete(recordingPath);
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void DispatchAsync_ReplayMode_CallsRequestStartBeforeReplayedCallbacks()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var recordingPath = Path.Combine(
                     TestTempPath.Root,
@@ -114,13 +114,13 @@ namespace TurboHTTP.Tests.Testing
                     if (File.Exists(recordingPath))
                         File.Delete(recordingPath);
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void DispatchAsync_ReplayStrictMismatch_CallsRequestStartThenResponseError()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var recordingPath = Path.Combine(
                     TestTempPath.Root,
@@ -173,7 +173,7 @@ namespace TurboHTTP.Tests.Testing
                     if (File.Exists(recordingPath))
                         File.Delete(recordingPath);
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]

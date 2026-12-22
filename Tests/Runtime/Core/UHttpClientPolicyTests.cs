@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
-using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Testing;
@@ -100,7 +99,7 @@ namespace TurboHTTP.Tests.Core
         [Test]
         public void SendBufferedAsync_StandaloneRequest_GetsClientPolicy_OriginalUntouched()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new MockTransport();
                 using var client = new UHttpClient(CreatePolicyOptions(transport));
@@ -119,13 +118,13 @@ namespace TurboHTTP.Tests.Core
                 Assert.IsFalse(request.Headers.Contains("X-Api-Key"), "the caller's request is not mutated");
                 Assert.AreEqual(0, request.Metadata.Count, "the caller's request is not mutated");
                 request.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SendStreamingAsync_StandaloneRequest_GetsClientPolicy()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new MockTransport();
                 using var client = new UHttpClient(CreatePolicyOptions(transport));
@@ -140,13 +139,13 @@ namespace TurboHTTP.Tests.Core
                 AssertClientPolicy(sent);
                 Assert.AreEqual(TimeSpan.FromSeconds(7), sent.Timeout);
                 Assert.AreEqual("key-1", sent.Headers.Get("X-Api-Key"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SendBufferedAsync_StandaloneRequest_RequestValuesOverrideClientPolicy()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new MockTransport();
                 using var client = new UHttpClient(CreatePolicyOptions(transport));
@@ -176,13 +175,13 @@ namespace TurboHTTP.Tests.Core
                 Assert.IsFalse(sent.Metadata.ContainsKey(RequestMetadataKeys.ClientProxyPolicy), "ProxyDisabled suppresses the client proxy");
                 Assert.AreEqual(TimeSpan.FromSeconds(3), sent.Timeout);
                 Assert.AreEqual("mine", sent.Headers.Get("X-Api-Key"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SendBufferedAsync_StandaloneRequest_WithTimeout_KeepsRequestTimeout()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new MockTransport();
                 using var client = new UHttpClient(CreatePolicyOptions(transport));
@@ -194,13 +193,13 @@ namespace TurboHTTP.Tests.Core
                 }
 
                 Assert.AreEqual(TimeSpan.FromSeconds(11), transport.LastRequest.Timeout);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SendBufferedAsync_SameStandaloneRequestThroughTwoClients_EachAppliesItsOwnPolicy()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var permissiveTransport = new MockTransport();
                 var strictTransport = new MockTransport();
@@ -225,13 +224,13 @@ namespace TurboHTTP.Tests.Core
                 Assert.AreEqual(TimeSpan.FromSeconds(20), permissiveTransport.LastRequest.Timeout);
                 AssertClientPolicy(strictTransport.LastRequest);
                 Assert.AreEqual(TimeSpan.FromSeconds(7), strictTransport.LastRequest.Timeout);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ClientRequest_WithMetadataDictionary_KeepsClientPolicy()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new MockTransport();
                 using var client = new UHttpClient(CreatePolicyOptions(transport));
@@ -247,7 +246,7 @@ namespace TurboHTTP.Tests.Core
                 }
 
                 AssertClientPolicy(transport.LastRequest);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]

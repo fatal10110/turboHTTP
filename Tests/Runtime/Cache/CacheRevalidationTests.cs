@@ -145,7 +145,7 @@ namespace TurboHTTP.Tests.Cache
         [TestCase(301)]
         public void Revalidation_NonReplacingStatus_ForwardsResponseAndKeepsEntry(int status)
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var origin = new Origin
                 {
@@ -170,7 +170,7 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("REVALIDATED", revalidated.Headers.Get("X-Cache"));
                 Assert.AreEqual("stored", revalidated.GetBodyAsString());
                 cache.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // #461: a full successful response or a "gone" status still removes the stored entry.
@@ -179,7 +179,7 @@ namespace TurboHTTP.Tests.Cache
         [TestCase(410)]
         public void Revalidation_ReplacingStatus_RemovesEntry(int status)
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var origin = new Origin
                 {
@@ -196,14 +196,14 @@ namespace TurboHTTP.Tests.Cache
                 await WaitUntilAsync(() => cache.PendingMutationCount == 0, "Storage mutations did not drain.");
                 Assert.AreEqual(0, await storage.GetCountAsync(), "The stored entry is removed.");
                 cache.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // #461 (RFC 5861 section 3): a failing background revalidation leaves the stale entry for later requests.
         [Test]
         public void StaleWhileRevalidate_BackgroundRevalidation503_KeepsEntry()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var origin = new Origin
                 {
@@ -230,14 +230,14 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("stored", later.GetBodyAsString());
                 await WaitUntilAsync(() => cache.BackgroundRevalidationCount == 0, "The second revalidation did not finish.");
                 cache.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // #485: a 304 naming another representation updates nothing; the resource is refetched unconditionally.
         [Test]
         public void NotModified_WithMismatchedETag_DropsEntryAndRefetchesUnconditionally()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var origin = new Origin
                 {
@@ -264,14 +264,14 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("\"v2\"", origin.IfNoneMatchOf(4), "The refetched response replaced the entry.");
                 Assert.AreEqual("fresh", next.GetBodyAsString());
                 cache.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // #485: a stored entry without an ETag is not selected by a 304 that carries one (RFC 9111 section 4.3.4).
         [Test]
         public void NotModified_WithETagWhenStoredEntryHasNone_RefetchesUnconditionally()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var origin = new Origin
                 {
@@ -291,7 +291,7 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("fresh", answered.GetBodyAsString());
                 Assert.AreNotEqual("REVALIDATED", answered.Headers.Get("X-Cache"));
                 cache.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // #485 review round 1: when disposing the mismatched 304's body fails and the safety wrapper reports it through
@@ -299,7 +299,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void NotModified_MismatchedETagBodyDisposeFails_DoesNotRefetch()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var origin = new Origin
                 {
@@ -333,7 +333,7 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual(1, recorder.RequestStarts, "The caller sees one lifecycle.");
                 Assert.AreEqual(0, recorder.ResponseStarts);
                 Assert.AreEqual(1, recorder.ResponseErrors);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         /// <summary>Counts the lifecycle callbacks the caller's handler receives (outside the cache).</summary>
@@ -465,7 +465,7 @@ namespace TurboHTTP.Tests.Cache
         [TestCase(null)]
         public void NotModified_WithMatchingOrAbsentETag_Merges(string notModifiedETag)
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var origin = new Origin
                 {
@@ -490,7 +490,7 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("HIT", hit.Headers.Get("X-Cache"), "The 304's max-age was merged into the entry.");
                 Assert.AreEqual(1, await storage.GetCountAsync());
                 cache.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [TestCase("W/\"a\"", "\"a\"", true)]
@@ -516,7 +516,7 @@ namespace TurboHTTP.Tests.Cache
             bool allowPrivate,
             bool authorized)
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var origin = new Origin
                 {
@@ -540,7 +540,7 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("stored", answered.GetBodyAsString(), "The stored body answers this request.");
                 Assert.AreEqual(0, await storage.GetCountAsync(), "The unstorable merged response is removed.");
                 cache.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // #487 with #495: the storage rules see the conditional request as it left the pipeline, so an Authorization
@@ -548,7 +548,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void NotModified_AuthorizationAddedInsideCache_RemovesEntry()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var origin = new Origin
                 {
@@ -572,7 +572,7 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("REVALIDATED", answered.Headers.Get("X-Cache"));
                 Assert.AreEqual("stored", answered.GetBodyAsString());
                 Assert.AreEqual(0, await storage.GetCountAsync(), "The response to an authorized request is not stored.");
-            }).GetAwaiter().GetResult();
+            });
         }
 
         /// <summary>Adds Authorization to conditional requests only, so the unconditional prime is still stored.</summary>

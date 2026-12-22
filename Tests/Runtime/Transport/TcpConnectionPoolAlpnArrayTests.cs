@@ -46,7 +46,7 @@ namespace TurboHTTP.Tests.Transport
                 int port = ((IPEndPoint)listener.LocalEndpoint).Port;
                 var provider = new RecordingTlsProvider();
 
-                Task.Run(async () =>
+                AssertAsync.Run(async () =>
                 {
                     using var pool = new TcpConnectionPool(_ => provider, TlsBackend.SslStream);
                     using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -62,7 +62,7 @@ namespace TurboHTTP.Tests.Transport
                         {
                         }
                     }
-                }).GetAwaiter().GetResult();
+                });
 
                 Assert.AreEqual(2, provider.Offers.Count);
                 foreach (var offer in provider.Offers)

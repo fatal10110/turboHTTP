@@ -3,7 +3,6 @@ using System;
 using System.Net;
 using System.Reflection;
 using System.Threading;
-using System.Threading.Tasks;
 using TurboHTTP.Core;
 using TurboHTTP.Transport;
 using TurboHTTP.Transport.Tcp;
@@ -110,7 +109,7 @@ namespace TurboHTTP.Tests.Platform
         [Category("ExternalNetwork")]
         public void NetworkReachability_External_Google_RequestSucceeds()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var client = new UHttpClient(new UHttpClientOptions
                 {
@@ -144,7 +143,7 @@ namespace TurboHTTP.Tests.Platform
                 Assert.Fail(
                     $"External network probe failed for all known endpoints on {PlatformInfo.GetPlatformDescription()}: " +
                     $"{lastError?.Message}");
-            }).GetAwaiter().GetResult();
+            });
         }
     }
 }

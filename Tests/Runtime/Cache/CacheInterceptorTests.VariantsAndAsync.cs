@@ -18,7 +18,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void CacheInterceptor_KeyNormalization_QueryParameterOrderIsSignificant()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage();
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -42,13 +42,13 @@ namespace TurboHTTP.Tests.Cache
                 // syntax-based equivalence (RFC 3986 section 6.2.2), so each order is its own entry.
                 Assert.AreEqual(2, transport.RequestCount);
                 Assert.AreNotEqual("HIT", second.Headers.Get("X-Cache"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_SeparatesAcceptEncodingVariants()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage();
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -88,13 +88,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual(2, transport.RequestCount);
                 Assert.AreEqual("HIT", gzipCached.Headers.Get("X-Cache"));
                 Assert.AreEqual("gzip-body", gzipCached.GetBodyAsString());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_StripsHopByHopHeadersBeforeStorage()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage();
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -128,13 +128,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.IsFalse(second.Headers.Contains("Transfer-Encoding"));
                 Assert.IsFalse(second.Headers.Contains("X-Hop"));
                 Assert.AreEqual("persisted", second.Headers.Get("X-Stable"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_DoesNotStore_WhenVaryHeaderCountExceedsLimit()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage();
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -170,13 +170,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual(2, transport.RequestCount);
                 Assert.IsNull(second.Headers.Get("X-Cache"));
                 Assert.AreEqual(0, await storage.GetCountAsync());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_InvalidatesOnUnsafeMethodForSameUri()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 int getVersion = 0;
                 var storage = new MemoryCacheStorage();
@@ -220,13 +220,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("v1", second.GetBodyAsString());
                 Assert.AreEqual("v2", third.GetBodyAsString());
                 Assert.AreEqual(3, transport.RequestCount);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_UnsafeInvalidation_AlsoInvalidatesLocationAndContentLocation()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 int profileVersion = 0;
                 int summaryVersion = 0;
@@ -299,13 +299,13 @@ namespace TurboHTTP.Tests.Cache
 
                 Assert.AreEqual("profile-v2", profileAfter.GetBodyAsString());
                 Assert.AreEqual("summary-v2", summaryAfter.GetBodyAsString());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_RevalidatesExpiredEntries_ThatHaveValidators()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 int callCount = 0;
                 var storage = new MemoryCacheStorage();
@@ -346,13 +346,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual(2, callCount);
                 Assert.AreEqual("REVALIDATED", second.Headers.Get("X-Cache"));
                 Assert.AreEqual("payload", second.GetBodyAsString());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_StaleWhileRevalidate_ServesStaleAndUsesBackgroundContext()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 int callCount = 0;
                 var storage = new MemoryCacheStorage();
@@ -413,13 +413,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreNotSame(secondContext, backgroundContext);
                 Assert.AreNotSame(secondContext.Request, backgroundContext.Request);
                 Assert.AreEqual(2, callCount);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_QueuesStoreAfterInnerResponseEndReturns()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new BlockingCacheStorage();
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -457,13 +457,13 @@ namespace TurboHTTP.Tests.Cache
                     storage.SetCompleted.Task,
                     TimeSpan.FromSeconds(1),
                     "Background cache store did not finish after release.");
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_WaitsForPendingStoreBeforeServingNextLookup()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var storage = new DelayedSetCacheStorage();
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -501,13 +501,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual(1, transport.RequestCount);
                 Assert.AreEqual("HIT", second.Headers.Get("X-Cache"));
                 Assert.AreEqual("payload", second.GetBodyAsString());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_FaultedPendingStore_DoesNotAbortNextLookup()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var storage = new FailingDelayedSetCacheStorage();
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -545,13 +545,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual(2, transport.RequestCount);
                 Assert.AreEqual(HttpStatusCode.OK, second.StatusCode);
                 Assert.AreEqual("payload", second.GetBodyAsString());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_Dispose_CancelsBackgroundRevalidation()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 int callCount = 0;
                 var storage = new MemoryCacheStorage();
@@ -617,7 +617,7 @@ namespace TurboHTTP.Tests.Cache
                     backgroundCanceled.Task,
                     TimeSpan.FromSeconds(1),
                     "Background revalidation was not canceled on dispose.");
-            }).GetAwaiter().GetResult();
+            });
         }
     }
 }
