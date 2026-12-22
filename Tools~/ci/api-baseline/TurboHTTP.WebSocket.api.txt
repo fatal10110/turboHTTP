@@ -41,6 +41,9 @@ public interface TurboHTTP.WebSocket.IWebSocketMessageSerializer<T>
   public System.ReadOnlyMemory<byte> Serialize(T message)
   public T Deserialize(TurboHTTP.WebSocket.WebSocketMessage raw)
   public TurboHTTP.WebSocket.WebSocketOpcode MessageType { get; }
+public interface TurboHTTP.WebSocket.IWebSocketReconnectEvents
+  public event System.Action OnReconnected
+  public event System.Action<int, System.TimeSpan> OnReconnecting
 public interface TurboHTTP.WebSocket.IWebSocketTransport : System.IDisposable
   public System.Threading.Tasks.Task<System.IO.Stream> ConnectAsync(System.Uri uri, TurboHTTP.WebSocket.WebSocketConnectionOptions options, System.Threading.CancellationToken ct)
 public sealed class TurboHTTP.WebSocket.JsonWebSocketSerializer<T> : TurboHTTP.WebSocket.IWebSocketMessageSerializer<T> where T : class
@@ -77,7 +80,7 @@ public sealed class TurboHTTP.WebSocket.RawStringSerializer : TurboHTTP.WebSocke
   public TurboHTTP.WebSocket.WebSocketOpcode MessageType { get; }
   public static readonly TurboHTTP.WebSocket.RawStringSerializer Instance
   public string Deserialize(TurboHTTP.WebSocket.WebSocketMessage raw)
-public sealed class TurboHTTP.WebSocket.ResilientWebSocketClient : System.IAsyncDisposable, System.IDisposable, TurboHTTP.WebSocket.IWebSocketClient
+public sealed class TurboHTTP.WebSocket.ResilientWebSocketClient : System.IAsyncDisposable, System.IDisposable, TurboHTTP.WebSocket.IWebSocketClient, TurboHTTP.WebSocket.IWebSocketReconnectEvents
   public .ctor()
   public .ctor(TurboHTTP.WebSocket.IWebSocketTransport transport)
   public System.Collections.Generic.IAsyncEnumerable<TurboHTTP.WebSocket.WebSocketMessage> ReceiveAllAsync(System.Threading.CancellationToken ct = default)

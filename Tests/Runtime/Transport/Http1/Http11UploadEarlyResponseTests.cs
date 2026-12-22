@@ -101,14 +101,14 @@ namespace TurboHTTP.Tests.Transport.Http1
 
                 using var head = await Http11Exchange.SendAsync(
                     stream,
-                    new Http11ResponseParser.BufferedStreamReader(stream),
+                    new BufferedStreamReader(stream),
                     request,
                     new Http11ExchangeOptions(new StreamingOptions(), earlyResponseSocket: client),
                     context,
                     writeState,
                     CancellationToken.None);
 
-                Assert.AreEqual(HttpStatusCode.RequestEntityTooLarge, head.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.RequestEntityTooLarge, head.StatusCode);
                 Assert.IsFalse(head.KeepAlive, "the request on the wire is incomplete: the connection closes");
                 Assert.IsTrue(writeState.StoppedForEarlyResponse);
                 Assert.IsFalse(writeState.HasWrittenCompleteMessage);
@@ -150,7 +150,7 @@ namespace TurboHTTP.Tests.Transport.Http1
 
                 using var head = await Http11Exchange.SendAsync(
                     client.Tls,
-                    new Http11ResponseParser.BufferedStreamReader(client.Tls),
+                    new BufferedStreamReader(client.Tls),
                     request,
                     new Http11ExchangeOptions(
                         new StreamingOptions(), earlyResponseSocket: client.Socket, earlyResponseOverTls: true),
@@ -158,7 +158,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                     writeState,
                     CancellationToken.None);
 
-                Assert.AreEqual(HttpStatusCode.RequestEntityTooLarge, head.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.RequestEntityTooLarge, head.StatusCode);
                 Assert.IsFalse(head.KeepAlive, "the request on the wire is incomplete: the connection closes");
                 Assert.IsTrue(writeState.StoppedForEarlyResponse);
                 Assert.IsFalse(writeState.HasWrittenCompleteMessage);
@@ -198,14 +198,14 @@ namespace TurboHTTP.Tests.Transport.Http1
 
                 using var head = await Http11Exchange.SendAsync(
                     stream,
-                    new Http11ResponseParser.BufferedStreamReader(stream),
+                    new BufferedStreamReader(stream),
                     request,
                     new Http11ExchangeOptions(new StreamingOptions(), earlyResponseSocket: client, earlyResponseOverTls: true),
                     new RequestContext(request),
                     writeState,
                     CancellationToken.None);
 
-                Assert.AreEqual(HttpStatusCode.OK, head.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.OK, head.StatusCode);
                 Assert.IsTrue(head.KeepAlive);
                 Assert.IsFalse(writeState.StoppedForEarlyResponse);
                 Assert.IsTrue(writeState.HasWrittenCompleteMessage);
@@ -249,7 +249,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 // A reused connection: the first-byte watchdog is armed; its abort only records the call.
                 using var head = await Http11Exchange.SendAsync(
                     stream,
-                    new Http11ResponseParser.BufferedStreamReader(stream),
+                    new BufferedStreamReader(stream),
                     request,
                     new Http11ExchangeOptions(
                         new StreamingOptions(),
@@ -262,7 +262,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                     writeState,
                     CancellationToken.None);
 
-                Assert.AreEqual(HttpStatusCode.OK, head.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.OK, head.StatusCode);
                 Assert.IsFalse(watchdogAborted.Task.IsCompleted, "the interim response was the reused connection's first byte");
                 Assert.IsTrue(writeState.HasWrittenCompleteMessage);
                 Assert.Less(stream.ProducedAtFirstRead, bodyBytes, "the interim response started the head read during the upload");

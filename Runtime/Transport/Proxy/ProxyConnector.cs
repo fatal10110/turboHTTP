@@ -688,7 +688,7 @@ namespace TurboHTTP.Transport.Proxy
         /// <summary>True for a 407 that offers the Basic scheme (RFC 9110 section 11.7.1, RFC 7617).</summary>
         internal static bool IsBasicProxyChallenge(ParsedResponseHead head)
         {
-            return (int)head.StatusCode == 407 &&
+            return head.StatusCode == 407 &&
                 AuthChallengeParser.OffersScheme(head.Headers.GetValues("Proxy-Authenticate"), "Basic");
         }
 

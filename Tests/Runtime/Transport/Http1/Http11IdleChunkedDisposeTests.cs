@@ -107,11 +107,11 @@ namespace TurboHTTP.Tests.Transport.Http1
 
         private static ParsedResponseHead CreateChunkedHead(Stream stream)
         {
-            var reader = new Http11ResponseParser.BufferedStreamReader(stream);
-            reader.MarkHeadComplete();
+            var reader = new BufferedStreamReader(stream);
+            reader.BeginBody();
             return new ParsedResponseHead(reader)
             {
-                StatusCode = HttpStatusCode.OK,
+                StatusCode = 200,
                 Headers = HttpHeaders.Empty,
                 KeepAlive = true,
                 BodyKind = Http11ResponseBodyKind.Chunked

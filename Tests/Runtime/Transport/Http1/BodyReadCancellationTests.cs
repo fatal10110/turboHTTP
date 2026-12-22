@@ -1,6 +1,5 @@
 using System;
 using System.Buffers;
-using System.Net;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Threading;
@@ -146,9 +145,11 @@ namespace TurboHTTP.Tests.Transport.Http1
             {
                 var stream = new AbandonedReadStream();
                 using var cts = new CancellationTokenSource();
-                var head = new ParsedResponseHead(new Http11ResponseParser.BufferedStreamReader(stream))
+                var reader = new BufferedStreamReader(stream);
+                reader.BeginBody();
+                var head = new ParsedResponseHead(reader)
                 {
-                    StatusCode = (HttpStatusCode)407,
+                    StatusCode = 407,
                     Headers = HttpHeaders.Empty,
                     KeepAlive = true,
                     BodyKind = Http11ResponseBodyKind.ContentLength,
@@ -225,9 +226,11 @@ namespace TurboHTTP.Tests.Transport.Http1
             long? contentLength,
             CancellationToken transportReadToken = default)
         {
-            var head = new ParsedResponseHead(new Http11ResponseParser.BufferedStreamReader(stream))
+            var reader = new BufferedStreamReader(stream);
+            reader.BeginBody();
+            var head = new ParsedResponseHead(reader)
             {
-                StatusCode = HttpStatusCode.OK,
+                StatusCode = 200,
                 Headers = HttpHeaders.Empty,
                 KeepAlive = false,
                 BodyKind = kind,

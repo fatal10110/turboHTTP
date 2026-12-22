@@ -277,7 +277,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 using var ms = new MemoryStream(bytes);
                 using var head = await Http11ResponseParser.ParseHeadAsync(ms, HttpMethod.GET, CancellationToken.None);
 
-                Assert.AreEqual(HttpStatusCode.SwitchingProtocols, head.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.SwitchingProtocols, head.StatusCode);
                 Assert.IsFalse(head.KeepAlive);
             });
         }

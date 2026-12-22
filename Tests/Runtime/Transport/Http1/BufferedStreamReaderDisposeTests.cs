@@ -10,7 +10,7 @@ using TurboHTTP.Transport.Http1;
 namespace TurboHTTP.Tests.Transport.Http1
 {
     /// <summary>
-    /// #1176: <see cref="Http11ResponseParser.BufferedStreamReader.Dispose"/> may run on another
+    /// #1176: <see cref="BufferedStreamReader.Dispose"/> may run on another
     /// thread while a reader method still copies out of (or reads into) the reader's buffers. The
     /// buffers must not go back to the pool before that method is done, so it never touches an array
     /// another renter owns, and they must still be released exactly once. Each test disposes the
@@ -28,8 +28,8 @@ namespace TurboHTTP.Tests.Transport.Http1
             AssertAsync.Run(async () =>
             {
                 var payload = Encoding.ASCII.GetBytes("0123456789");
-                var reader = new Http11ResponseParser.BufferedStreamReader(new MemoryStream(payload, writable: false));
-                reader.MarkHeadComplete();
+                var reader = new BufferedStreamReader(new MemoryStream(payload, writable: false));
+                reader.BeginBody();
                 byte[] otherRenter = null;
                 try
                 {
@@ -88,7 +88,7 @@ namespace TurboHTTP.Tests.Transport.Http1
         {
             AssertAsync.Run(async () =>
             {
-                Http11ResponseParser.BufferedStreamReader reader = null;
+                BufferedStreamReader reader = null;
                 long returnedWhileReading = -1;
                 long returnsBefore = 0;
                 var stream = new ScriptedStream(
@@ -102,7 +102,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                     });
 
                 long activeBefore = ByteArrayPool.GetDiagnostics().ActiveCount;
-                reader = new Http11ResponseParser.BufferedStreamReader(stream);
+                reader = new BufferedStreamReader(stream);
                 returnsBefore = ByteArrayPool.GetDiagnostics().ReturnCount;
 
                 var line = await reader.ReadLineAsync(CancellationToken.None, 8192);
@@ -116,7 +116,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 reader.Dispose();
                 Assert.AreEqual(activeBefore, ByteArrayPool.GetDiagnostics().ActiveCount);
                 Assert.IsInstanceOf<ObjectDisposedException>(
-                    await CaptureAsync(() => reader.ReadLineAsync(CancellationToken.None, 8192)));
+                    await CaptureAsync(() => reader.ReadLineAsync(CancellationToken.None, 8192).AsTask()));
             });
         }
 
@@ -125,9 +125,9 @@ namespace TurboHTTP.Tests.Transport.Http1
         {
             AssertAsync.Run(async () =>
             {
-                var reader = new Http11ResponseParser.BufferedStreamReader(
+                var reader = new BufferedStreamReader(
                     new MemoryStream(Encoding.ASCII.GetBytes("ab"), writable: false));
-                reader.MarkHeadComplete();
+                reader.BeginBody();
                 var one = new byte[1];
                 Assert.AreEqual(1, await reader.ReadAsync(one, 0, 1, CancellationToken.None));
 
@@ -150,10 +150,10 @@ namespace TurboHTTP.Tests.Transport.Http1
                 // (ActiveCount is the soak harness's leak oracle).
                 var stream = new NeverEndingStream();
                 long activeBefore = ByteArrayPool.GetDiagnostics().ActiveCount;
-                var reader = new Http11ResponseParser.BufferedStreamReader(stream);
+                var reader = new BufferedStreamReader(stream);
                 using (var cts = new CancellationTokenSource())
                 {
-                    var lineTask = reader.ReadLineAsync(cts.Token, 8192);
+                    var lineTask = reader.ReadLineAsync(cts.Token, 8192).AsTask();
                     Assert.IsTrue(stream.ReadStarted, "the head read must be pending in the stream");
                     Assert.IsFalse(lineTask.IsCompleted);
 
