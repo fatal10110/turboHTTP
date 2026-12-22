@@ -3,6 +3,7 @@
   "rootNamespace": "TurboHTTP.Tests.PublicApi",
   "references": [
     "TurboHTTP.Core",
+    "TurboHTTP.Auth",
     "TurboHTTP.Tests.Runtime",
     "UnityEngine.TestRunner",
     "UnityEditor.TestRunner"

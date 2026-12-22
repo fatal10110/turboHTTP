@@ -363,7 +363,7 @@ namespace TurboHTTP.Auth
 
             // No redirects (#752): RFC 8414 section 3.3 binds the issuer to the URL the metadata came from.
             using var response = await _client.Get(discoveryEndpoint.OriginalString)
-                .WithMetadata(AuthInterceptor.SkipAuthMetadataKey, true)
+                .WithMetadata(RequestMetadataKeys.SkipAuth, true)
                 .WithMetadata(RequestMetadataKeys.FollowRedirects, false)
                 .SendBufferedAsync(ct)
                 .ConfigureAwait(false);
@@ -682,7 +682,7 @@ namespace TurboHTTP.Auth
                 .WithBody(formBody)
                 // Never attach (or fetch) the access token on token-endpoint requests: an OAuth
                 // AuthInterceptor on _client would re-enter the refresh gate held by the caller.
-                .WithMetadata(AuthInterceptor.SkipAuthMetadataKey, true)
+                .WithMetadata(RequestMetadataKeys.SkipAuth, true)
                 // A 307/308 would replay the code or refresh token to the Location (#752); the
                 // grant is only ever sent to the configured token endpoint (RFC 6749 section 10.4).
                 .WithMetadata(RequestMetadataKeys.FollowRedirects, false)

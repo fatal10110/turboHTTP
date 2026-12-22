@@ -1,15 +1,17 @@
 using System;
+using System.Buffers;
 using System.IO;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 
-namespace TurboHTTP.Core.Internal
+namespace TurboHTTP.Unity
 {
     /// <summary>
     /// Streams a body into a new file through one pooled transfer buffer, feeding every chunk to an
     /// optional incremental hash, so a download to disk never holds the whole body in memory (#1003).
-    /// The caller owns <c>source</c> and the hash; the transfer buffer is returned on every path.
+    /// The caller owns <c>source</c> and the hash; the transfer buffer is returned on every path. It comes from
+    /// <see cref="ArrayPool{T}.Shared"/>, not from Core's internal pool, so its counters do not include it (#978).
     /// </summary>
     internal static class StreamingFileWriter
     {
@@ -41,7 +43,7 @@ namespace TurboHTTP.Core.Internal
                 TransferBufferSize,
                 FileOptions.Asynchronous))
             {
-                byte[] buffer = ByteArrayPool.Rent(TransferBufferSize);
+                byte[] buffer = ArrayPool<byte>.Shared.Rent(TransferBufferSize);
                 try
                 {
                     while (true)
@@ -64,7 +66,7 @@ namespace TurboHTTP.Core.Internal
                 }
                 finally
                 {
-                    ByteArrayPool.Return(buffer);
+                    ArrayPool<byte>.Shared.Return(buffer);
                 }
 
                 await file.FlushAsync(cancellationToken).ConfigureAwait(false);
