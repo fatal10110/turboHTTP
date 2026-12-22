@@ -168,7 +168,10 @@ namespace TurboHTTP.WebSocket
         /// </summary>
         /// <remarks>
         /// A failed attempt raises <see cref="OnError"/> and <see cref="OnClosed"/> before the returned task
-        /// completes, never on the stack of this call, so an <see cref="OnClosed"/> handler may connect again.
+        /// completes, never on the stack of this call, so an <see cref="OnClosed"/> handler may connect again. A
+        /// successful one raises <see cref="OnConnected"/> before the task completes, possibly on the stack of this
+        /// call, and <see cref="OnMessage"/> and <see cref="OnClosed"/> only after its handlers returned, never on
+        /// that stack.
         /// </remarks>
         public Task ConnectAsync(Uri uri, CancellationToken ct = default)
         {
@@ -308,9 +311,14 @@ namespace TurboHTTP.WebSocket
             // awaiting it keeps its last OnMessage ahead of this connection's OnConnected.
             await ObservePreviousListenerAsync(previousListener, previousListenerCts).ConfigureAwait(false);
 
+            // #1652: the listener is published first, so a close or reconnect from an OnConnected handler stops and
+            // awaits it, but it receives nothing until those handlers returned (or it is canceled).
+            TaskCompletionSource<bool> connectedRaised = null;
             if (!_passThrough)
             {
-                var listenerTask = RunReceiveListenerAsync(connection, queue, closedEventGate, listenerToken);
+                connectedRaised = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var listenerTask = RunReceiveListenerAsync(
+                    connection, queue, closedEventGate, connectedRaised, listenerToken);
                 lock (_sync)
                 {
                     if (ReferenceEquals(_listenerCts, listenerCts))
@@ -320,6 +328,7 @@ namespace TurboHTTP.WebSocket
 
             // #1116: a throwing handler does not turn the completed connect into a failure.
             WebSocketCallbacks.Invoke(OnConnected, "[TurboHTTP] A WebSocket OnConnected handler threw.");
+            connectedRaised?.TrySetResult(true);
         }
 
         /// <inheritdoc />
@@ -523,17 +532,33 @@ namespace TurboHTTP.WebSocket
         /// Pumps <paramref name="connection"/> into <paramref name="queue"/>, the queue created with it
         /// (#208): a listener outliving a reconnect never touches the next connection's queue. Its end is the
         /// listener's arrival at <paramref name="closedEventGate"/> (#1336): an OnClosed the Closed transition
-        /// deferred is raised here, after the last OnMessage.
+        /// deferred is raised here, after the last OnMessage. It starts on the thread pool, once
+        /// <paramref name="connectedRaised"/> completes or <paramref name="ct"/> is canceled, so OnConnected comes
+        /// before OnMessage and before a deferred OnClosed (#1652).
         /// </summary>
         private async Task RunReceiveListenerAsync(
             WebSocketConnection connection,
             BoundedAsyncQueue<WebSocketMessage> queue,
             ClosedEventGate closedEventGate,
+            TaskCompletionSource<bool> connectedRaised,
             CancellationToken ct)
         {
             WebSocketException completionError = null;
             try
             {
+                // The hop comes first: with ct already canceled the wait below does not suspend, and the rest would
+                // run on the ConnectAsync caller's stack. Cancellation ends the wait because an OnConnected handler
+                // may block on a CloseAsync that awaits this listener.
+                await new ThreadPoolHop();
+                using (ct.Register(
+                    static state => ((TaskCompletionSource<bool>)state).TrySetResult(true),
+                    connectedRaised))
+                {
+                    await connectedRaised.Task.ConfigureAwait(false);
+                }
+
+                closedEventGate.MarkListenerStarted();
+
                 // #1336: while the pump waits for room in the pull queue (no OnMessage handler took the message),
                 // the listener is away from the gate, so a deferred OnClosed is not held behind a queue that only
                 // a puller drains (a handler removed, or added, after the Closed transition deferred it).
@@ -588,8 +613,14 @@ namespace TurboHTTP.WebSocket
             // so OnClosed waits for the listener's end; whichever of the two arrives second raises it. A pull
             // consumer's messages stay readable after OnClosed (#217), so it is raised at once then: the listener
             // may be waiting on a full queue that only the consumer drains.
-            if (!_passThrough && _receiver.HasMessageHandlers && !closedEventGate.Arrive())
+            // #1652: until the listener started, OnConnected is still to come (or the connect failed), so OnClosed
+            // is left to the listener (or the failed connect's cleanup) for a pull consumer too.
+            if (!_passThrough &&
+                (_receiver.HasMessageHandlers || !closedEventGate.ListenerStarted) &&
+                !closedEventGate.Arrive())
+            {
                 return;
+            }
 
             RaiseClosedFromConnection(connection, closedEventGate);
         }
@@ -827,9 +858,18 @@ namespace TurboHTTP.WebSocket
         {
             private int _arrivals;
             private int _raised;
+            private int _listenerStarted;
 
             // Owned by the listener's sequential flow (pump callbacks, then its finally): never shared.
             private bool _listenerArrived;
+
+            /// <summary>False until the listener may raise events, which is after OnConnected (#1652).</summary>
+            internal bool ListenerStarted => Volatile.Read(ref _listenerStarted) != 0;
+
+            internal void MarkListenerStarted()
+            {
+                Volatile.Write(ref _listenerStarted, 1);
+            }
 
             /// <summary>Records one party; true for the second, which raises OnClosed.</summary>
             internal bool Arrive()

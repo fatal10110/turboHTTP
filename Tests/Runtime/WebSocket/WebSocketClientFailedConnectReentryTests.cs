@@ -37,8 +37,8 @@ namespace TurboHTTP.Tests.WebSocket
             {
                 await using var client = new WebSocketClient(new SynchronouslyFailingTransport());
 
-                // The two raise paths: with an OnMessage handler the failed connect's cleanup raises OnClosed,
-                // without one the connection's Closed transition does.
+                // With and without an OnMessage handler: the Closed transition reads that before it leaves OnClosed
+                // to the failed connect's cleanup.
                 if (withOnMessageHandler)
                     client.OnMessage += message => message.Dispose();
 
