@@ -2,22 +2,145 @@ using System;
 
 namespace TurboHTTP.WebSocket
 {
-    /// <summary>Connection quality derived from keep-alive round-trip time measurements.</summary>
-    /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
+    /// <summary>Quality of the link to the peer, derived from keep-alive round-trip time measurements.</summary>
+    /// <remarks>
+    /// <para>The average and the jitter (<see cref="WebSocketHealthSnapshot.AverageRtt"/>,
+    /// <see cref="WebSocketHealthSnapshot.RttJitter"/>) of the last 10 round trips are each placed in an absolute band
+    /// of <see cref="WebSocketConnectionOptions.QualityBands"/>, and the worse of the two is the quality. The trend is
+    /// secondary: while the average is at least twice the connection's baseline (the mean of its first 3 round trips)
+    /// and at least 50 ms above it, the quality is one value worse, down to <see cref="Critical"/>. A trend never
+    /// improves the quality. Lost pongs are not scored: a missed pong ends the connection
+    /// (<see cref="WebSocketConnectionOptions.PongTimeout"/>), and with that timeout disabled it only adds no
+    /// measurement. The limits named below are the defaults.</para>
+    /// <para>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</para>
+    /// </remarks>
     public enum ConnectionQuality
     {
-        /// <summary>Not enough measurements yet.</summary>
+        /// <summary>
+        /// Fewer than 3 round trips measured. One is measured per <see cref="WebSocketConnectionOptions.PingInterval"/>,
+        /// so with the default 25 s the first verdict takes about 75 s; with pings disabled it never arrives.
+        /// </summary>
         Unknown = 0,
-        /// <summary>Excellent.</summary>
+        /// <summary>Average round trip up to 100 ms and jitter up to 50 ms.</summary>
         Excellent = 1,
-        /// <summary>Good.</summary>
+        /// <summary>Average round trip up to 250 ms and jitter up to 125 ms.</summary>
         Good = 2,
-        /// <summary>Fair.</summary>
+        /// <summary>Average round trip up to 500 ms and jitter up to 250 ms: interactive use notices the delay.</summary>
         Fair = 3,
-        /// <summary>Poor.</summary>
+        /// <summary>Average round trip up to 1 s and jitter up to 500 ms: interactive use suffers.</summary>
         Poor = 4,
-        /// <summary>Critical.</summary>
+        /// <summary>Average round trip above 1 s or jitter above 500 ms: the link is barely usable interactively.</summary>
         Critical = 5
+    }
+
+    /// <summary>
+    /// Upper limits (inclusive) of the round-trip time and jitter bands behind <see cref="ConnectionQuality"/>. A value
+    /// above the Poor limit is <see cref="ConnectionQuality.Critical"/>. Immutable, so one instance can be shared.
+    /// </summary>
+    /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
+    public sealed class ConnectionQualityBands
+    {
+        private const int DefaultExcellentMaxRttMs = 100;
+        private const int DefaultGoodMaxRttMs = 250;
+        private const int DefaultFairMaxRttMs = 500;
+        private const int DefaultPoorMaxRttMs = 1000;
+
+        // Half the RTT limit of the same band.
+        private const int DefaultExcellentMaxJitterMs = 50;
+        private const int DefaultGoodMaxJitterMs = 125;
+        private const int DefaultFairMaxJitterMs = 250;
+        private const int DefaultPoorMaxJitterMs = 500;
+
+        /// <summary>Round-trip limits 100, 250, 500 and 1000 ms; jitter limits 50, 125, 250 and 500 ms.</summary>
+        public static readonly ConnectionQualityBands Default = new ConnectionQualityBands();
+
+        /// <summary>
+        /// Creates bands; an omitted limit keeps its <see cref="Default"/> value. Limits must be greater than zero and
+        /// must not decrease from Excellent to Poor (equal limits leave the worse band empty), or
+        /// <see cref="ArgumentOutOfRangeException"/> is thrown. Set all four jitter limits to
+        /// <see cref="TimeSpan.MaxValue"/> to ignore jitter.
+        /// </summary>
+        public ConnectionQualityBands(
+            TimeSpan? excellentMaxRtt = null,
+            TimeSpan? goodMaxRtt = null,
+            TimeSpan? fairMaxRtt = null,
+            TimeSpan? poorMaxRtt = null,
+            TimeSpan? excellentMaxJitter = null,
+            TimeSpan? goodMaxJitter = null,
+            TimeSpan? fairMaxJitter = null,
+            TimeSpan? poorMaxJitter = null)
+        {
+            ExcellentMaxRtt = excellentMaxRtt ?? TimeSpan.FromMilliseconds(DefaultExcellentMaxRttMs);
+            GoodMaxRtt = goodMaxRtt ?? TimeSpan.FromMilliseconds(DefaultGoodMaxRttMs);
+            FairMaxRtt = fairMaxRtt ?? TimeSpan.FromMilliseconds(DefaultFairMaxRttMs);
+            PoorMaxRtt = poorMaxRtt ?? TimeSpan.FromMilliseconds(DefaultPoorMaxRttMs);
+            ExcellentMaxJitter = excellentMaxJitter ?? TimeSpan.FromMilliseconds(DefaultExcellentMaxJitterMs);
+            GoodMaxJitter = goodMaxJitter ?? TimeSpan.FromMilliseconds(DefaultGoodMaxJitterMs);
+            FairMaxJitter = fairMaxJitter ?? TimeSpan.FromMilliseconds(DefaultFairMaxJitterMs);
+            PoorMaxJitter = poorMaxJitter ?? TimeSpan.FromMilliseconds(DefaultPoorMaxJitterMs);
+
+            if (ExcellentMaxRtt <= TimeSpan.Zero)
+                throw new ArgumentOutOfRangeException(nameof(excellentMaxRtt), "Must be > 0.");
+            ThrowIfBelow(GoodMaxRtt, ExcellentMaxRtt, nameof(goodMaxRtt), "Excellent");
+            ThrowIfBelow(FairMaxRtt, GoodMaxRtt, nameof(fairMaxRtt), "Good");
+            ThrowIfBelow(PoorMaxRtt, FairMaxRtt, nameof(poorMaxRtt), "Fair");
+
+            if (ExcellentMaxJitter <= TimeSpan.Zero)
+                throw new ArgumentOutOfRangeException(nameof(excellentMaxJitter), "Must be > 0.");
+            ThrowIfBelow(GoodMaxJitter, ExcellentMaxJitter, nameof(goodMaxJitter), "Excellent");
+            ThrowIfBelow(FairMaxJitter, GoodMaxJitter, nameof(fairMaxJitter), "Good");
+            ThrowIfBelow(PoorMaxJitter, FairMaxJitter, nameof(poorMaxJitter), "Fair");
+        }
+
+        /// <summary>Largest average round trip rated <see cref="ConnectionQuality.Excellent"/> (default 100 ms).</summary>
+        public TimeSpan ExcellentMaxRtt { get; }
+
+        /// <summary>Largest average round trip rated <see cref="ConnectionQuality.Good"/> (default 250 ms).</summary>
+        public TimeSpan GoodMaxRtt { get; }
+
+        /// <summary>Largest average round trip rated <see cref="ConnectionQuality.Fair"/> (default 500 ms).</summary>
+        public TimeSpan FairMaxRtt { get; }
+
+        /// <summary>Largest average round trip rated <see cref="ConnectionQuality.Poor"/> (default 1 s); above it is <see cref="ConnectionQuality.Critical"/>.</summary>
+        public TimeSpan PoorMaxRtt { get; }
+
+        /// <summary>Largest jitter rated <see cref="ConnectionQuality.Excellent"/> (default 50 ms).</summary>
+        public TimeSpan ExcellentMaxJitter { get; }
+
+        /// <summary>Largest jitter rated <see cref="ConnectionQuality.Good"/> (default 125 ms).</summary>
+        public TimeSpan GoodMaxJitter { get; }
+
+        /// <summary>Largest jitter rated <see cref="ConnectionQuality.Fair"/> (default 250 ms).</summary>
+        public TimeSpan FairMaxJitter { get; }
+
+        /// <summary>Largest jitter rated <see cref="ConnectionQuality.Poor"/> (default 500 ms); above it is <see cref="ConnectionQuality.Critical"/>.</summary>
+        public TimeSpan PoorMaxJitter { get; }
+
+        internal ConnectionQuality RateRtt(TimeSpan averageRtt) =>
+            Rate(averageRtt, ExcellentMaxRtt, GoodMaxRtt, FairMaxRtt, PoorMaxRtt);
+
+        internal ConnectionQuality RateJitter(TimeSpan jitter) =>
+            Rate(jitter, ExcellentMaxJitter, GoodMaxJitter, FairMaxJitter, PoorMaxJitter);
+
+        private static ConnectionQuality Rate(
+            TimeSpan value,
+            TimeSpan excellentMax,
+            TimeSpan goodMax,
+            TimeSpan fairMax,
+            TimeSpan poorMax)
+        {
+            if (value <= excellentMax) return ConnectionQuality.Excellent;
+            if (value <= goodMax) return ConnectionQuality.Good;
+            if (value <= fairMax) return ConnectionQuality.Fair;
+            if (value <= poorMax) return ConnectionQuality.Poor;
+            return ConnectionQuality.Critical;
+        }
+
+        private static void ThrowIfBelow(TimeSpan limit, TimeSpan betterLimit, string name, string betterBand)
+        {
+            if (limit < betterLimit)
+                throw new ArgumentOutOfRangeException(name, "Must be >= the " + betterBand + " limit.");
+        }
     }
 
     /// <summary>Point-in-time connection health: round-trip times, throughput and the derived quality.</summary>
@@ -53,13 +176,13 @@ namespace TurboHTTP.WebSocket
         /// <summary>Average round-trip time over the recent sample window.</summary>
         public TimeSpan AverageRtt { get; }
 
-        /// <summary>Standard deviation of the recent round-trip times.</summary>
+        /// <summary>Standard deviation of the round-trip times in the recent sample window.</summary>
         public TimeSpan RttJitter { get; }
 
         /// <summary>Bytes per second, sent plus received, since the previous metrics sample.</summary>
         public double RecentThroughput { get; }
 
-        /// <summary>Quality derived from the round-trip measurements.</summary>
+        /// <summary>Quality derived from <see cref="AverageRtt"/>, <see cref="RttJitter"/> and the round-trip trend; see <see cref="ConnectionQuality"/>.</summary>
         public ConnectionQuality Quality { get; }
     }
 
@@ -67,8 +190,21 @@ namespace TurboHTTP.WebSocket
     {
         private static readonly double StopwatchFrequency = System.Diagnostics.Stopwatch.Frequency;
 
+        /// <summary>Round trips averaged; also what a single outlier is diluted by.</summary>
+        private const int RttWindowSize = 10;
+
+        /// <summary>First round trips that form the trend baseline; quality is Unknown until they are in.</summary>
+        private const int BaselineSampleTarget = 3;
+
+        /// <summary>Average RTT over baseline RTT from which the trend counts as degraded.</summary>
+        private const double TrendDegradedRatio = 2d;
+
+        /// <summary>Rise over the baseline (50 ms) below which the ratio is ignored: 5 ms to 15 ms is no worse link.</summary>
+        private const long TrendMinimumRiseTicks = 50 * TimeSpan.TicksPerMillisecond;
+
         private readonly object _gate = new object();
-        private readonly TimeSpan[] _rttWindow = new TimeSpan[10];
+        private readonly ConnectionQualityBands _bands;
+        private readonly TimeSpan[] _rttWindow = new TimeSpan[RttWindowSize];
 
         private int _rttWindowCount;
         private int _rttWindowWriteIndex;
@@ -84,23 +220,23 @@ namespace TurboHTTP.WebSocket
         private long _lastThroughputStopwatchTimestamp;
         private double _recentThroughput;
 
+        public WebSocketHealthMonitor(ConnectionQualityBands bands = null)
+        {
+            _bands = bands ?? ConnectionQualityBands.Default;
+        }
+
         public event Action<ConnectionQuality> OnQualityChanged;
 
+        /// <summary>Updates the throughput estimate. Quality depends on round trips only, so it never changes here.</summary>
         public void RecordMetricsSnapshot(WebSocketMetrics metrics)
         {
-            ConnectionQuality? changedQuality = null;
-
             lock (_gate)
             {
                 UpdateThroughput(metrics);
-                changedQuality = UpdateQuality_NoLock(metrics);
             }
-
-            if (changedQuality.HasValue)
-                OnQualityChanged?.Invoke(changedQuality.Value);
         }
 
-        public void RecordRttSample(TimeSpan rtt, WebSocketMetrics metrics)
+        public void RecordRttSample(TimeSpan rtt)
         {
             if (rtt < TimeSpan.Zero)
                 rtt = TimeSpan.Zero;
@@ -116,7 +252,7 @@ namespace TurboHTTP.WebSocket
                     _rttWindowCount++;
 
                 RecomputeRttStatistics_NoLock();
-                if (_baselineSampleCount < 3)
+                if (_baselineSampleCount < BaselineSampleTarget)
                 {
                     _baselineSampleCount++;
                     if (_baselineSampleCount == 1)
@@ -131,7 +267,7 @@ namespace TurboHTTP.WebSocket
                     }
                 }
 
-                changedQuality = UpdateQuality_NoLock(metrics);
+                changedQuality = UpdateQuality_NoLock();
             }
 
             if (changedQuality.HasValue)
@@ -218,9 +354,9 @@ namespace TurboHTTP.WebSocket
             return TimeSpan.FromTicks((long)ticks);
         }
 
-        private ConnectionQuality? UpdateQuality_NoLock(WebSocketMetrics metrics)
+        private ConnectionQuality? UpdateQuality_NoLock()
         {
-            var nextQuality = ComputeQuality_NoLock(metrics);
+            var nextQuality = ComputeQuality_NoLock();
             if (nextQuality == _quality)
                 return null;
 
@@ -228,38 +364,29 @@ namespace TurboHTTP.WebSocket
             return nextQuality;
         }
 
-        private ConnectionQuality ComputeQuality_NoLock(WebSocketMetrics metrics)
+        /// <summary>The worse of the absolute RTT and jitter bands, one worse while the RTT trend is degraded (#1154).</summary>
+        private ConnectionQuality ComputeQuality_NoLock()
         {
-            if (_baselineSampleCount < 3)
+            if (_baselineSampleCount < BaselineSampleTarget)
                 return ConnectionQuality.Unknown;
 
-            double baselineMs = Math.Max(1d, _baselineRtt.TotalMilliseconds);
-            double avgMs = Math.Max(1d, _averageRtt.TotalMilliseconds);
-            double rttRatio = avgMs / baselineMs;
-            double rttScore = Clamp01(1d / rttRatio);
+            var rttQuality = _bands.RateRtt(_averageRtt);
+            var jitterQuality = _bands.RateJitter(_rttJitter);
 
-            long pings = metrics.PingsSent;
-            long pongs = metrics.PongsReceived;
-            double lossRate = pings <= 0
-                ? 0d
-                : Clamp01((double)Math.Max(0L, pings - pongs) / pings);
+            // The enum grows from Excellent to Critical, so the larger value is the worse one.
+            var quality = rttQuality > jitterQuality ? rttQuality : jitterQuality;
+            if (quality < ConnectionQuality.Critical && IsRttTrendDegraded_NoLock())
+                quality++;
 
-            double qualityScore = (0.6d * rttScore) + (0.4d * (1d - lossRate));
-
-            if (qualityScore >= 0.9d) return ConnectionQuality.Excellent;
-            if (qualityScore >= 0.7d) return ConnectionQuality.Good;
-            if (qualityScore >= 0.5d) return ConnectionQuality.Fair;
-            if (qualityScore >= 0.3d) return ConnectionQuality.Poor;
-            return ConnectionQuality.Critical;
+            return quality;
         }
 
-        private static double Clamp01(double value)
+        private bool IsRttTrendDegraded_NoLock()
         {
-            if (value < 0d)
-                return 0d;
-            if (value > 1d)
-                return 1d;
-            return value;
+            double averageTicks = _averageRtt.Ticks;
+            double baselineTicks = _baselineRtt.Ticks;
+            return averageTicks >= baselineTicks * TrendDegradedRatio
+                && averageTicks - baselineTicks >= TrendMinimumRiseTicks;
         }
     }
 }

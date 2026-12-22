@@ -347,7 +347,7 @@ namespace TurboHTTP.WebSocket
             // Under the dispatcher lock (never held by a handler), so snapshots are taken, recorded by the health
             // monitor and posted in one order. Lock order: dispatcher, then the collector's or the monitor's own
             // lock; neither calls out while holding its lock (the monitor raises OnQualityChanged after its lock,
-            // which re-enters this lock to post the quality before the snapshot).
+            // from RecordRttSample on the receive loop, which takes this lock to post the quality).
             lock (_diagnostics.SyncRoot)
             {
                 if (!metrics.ShouldPublishSnapshot(
