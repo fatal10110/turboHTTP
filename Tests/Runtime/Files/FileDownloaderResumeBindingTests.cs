@@ -390,6 +390,18 @@ namespace TurboHTTP.Tests.Files
             });
         }
 
+        /// <summary>
+        /// Skips here, before a download starts, when links cannot be created. A test that plants its link
+        /// from the request handler cannot skip there: the client wraps the IgnoreException in a
+        /// UHttpException and the test fails (#1643).
+        /// </summary>
+        internal static void ProbeSymlinkOrIgnore(string directory)
+        {
+            var target = Path.Combine(directory, "link-probe-target");
+            File.WriteAllBytes(target, Array.Empty<byte>());
+            CreateSymlinkOrIgnore(target, Path.Combine(directory, "link-probe"));
+        }
+
         internal static void CreateSymlinkOrIgnore(string target, string link)
         {
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
@@ -407,7 +419,7 @@ namespace TurboHTTP.Tests.Files
                 return;
             }
 
-            Assert.AreEqual(0, result, "symlink(2) failed, errno " + Marshal.GetLastWin32Error());
+            Assert.AreEqual(0, result, "symlink(2) failed, errno " + Marshal.GetLastWin32Error() + " for " + link);
         }
 
         private static class PosixSymlink

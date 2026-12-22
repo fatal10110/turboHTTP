@@ -9,7 +9,8 @@ namespace TurboHTTP.Tests.JSON
     /// Enum and integer targets reject values outside the target's range, fractions and non-numbers on
     /// every scripting backend (#1515: <c>LiteJsonTypeSupportTests.Enum_OutOfUnderlyingRange_Fraction_OrName_Throws</c>
     /// passed on Mono and failed on IL2CPP players). One case per input, so a player run names the input it
-    /// accepts; the <c>Probe_</c> tests pin the runtime behaviour the old conversion path relied on.
+    /// accepts; the <c>Probe_</c> tests pin the runtime behaviour the old conversion path relied on,
+    /// including where IL2CPP players differ from Mono.
     /// </summary>
     public class LiteJsonEnumRangeTests
     {
@@ -140,13 +141,26 @@ namespace TurboHTTP.Tests.JSON
             Assert.AreEqual(ulong.MaxValue, Lite.Deserialize<ulong?>("18446744073709551615"));
         }
 
-        // Platform probes (#1515): the runtime behaviour the pre-fix enum path depended on. They pass on
-        // Mono and .NET; a failure on a player run names the IL2CPP difference.
+        // Platform probes (#1515): the runtime behaviour the pre-fix enum path depended on. A failure on a
+        // player run names an IL2CPP difference that is not recorded here yet.
+        //
+        // Recorded difference: IL2CPP players (Unity 2022.3.62f3, Win64 and Android x86_64 emulators) miss
+        // the negative-to-unsigned overflow check, so checked((byte)-1L) throws nothing. 256L still throws.
+        // Range-check before converting a signed value to an unsigned type; do not rely on checked().
 
         [TestCase(256L)]
         [TestCase(-1L)]
         public void Probe_CheckedByteConversion_ThrowsOverflow(long value)
         {
+#if ENABLE_IL2CPP && !UNITY_EDITOR
+            if (value < 0)
+            {
+                Assert.DoesNotThrow(() => GC.KeepAlive(checked((byte)value)),
+                    "IL2CPP now checks negative-to-unsigned conversions: update this probe (#1515)");
+                return;
+            }
+
+#endif
             Assert.Throws<OverflowException>(() => GC.KeepAlive(checked((byte)value)));
         }
 
