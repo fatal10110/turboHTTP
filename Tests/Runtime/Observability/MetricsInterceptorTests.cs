@@ -18,7 +18,7 @@ namespace TurboHTTP.Tests.Observability
         [Test]
         public void TracksSuccessfulRequest()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var middleware = new MetricsInterceptor();
                 var transport = new MockTransport();
@@ -32,13 +32,13 @@ namespace TurboHTTP.Tests.Observability
                 Assert.AreEqual(1, middleware.Metrics.TotalRequests);
                 Assert.AreEqual(1, middleware.Metrics.SuccessfulRequests);
                 Assert.AreEqual(0, middleware.Metrics.FailedRequests);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void TracksFailedRequest()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var middleware = new MetricsInterceptor();
                 var transport = new MockTransport(HttpStatusCode.InternalServerError);
@@ -52,13 +52,13 @@ namespace TurboHTTP.Tests.Observability
                 Assert.AreEqual(1, middleware.Metrics.TotalRequests);
                 Assert.AreEqual(0, middleware.Metrics.SuccessfulRequests);
                 Assert.AreEqual(1, middleware.Metrics.FailedRequests);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void TracksByHost()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var middleware = new MetricsInterceptor();
                 var transport = new MockTransport();
@@ -72,13 +72,13 @@ namespace TurboHTTP.Tests.Observability
 
                 Assert.AreEqual(1, middleware.Metrics.RequestsByHost["api.example.com"]);
                 Assert.AreEqual(1, middleware.Metrics.RequestsByHost["other.com"]);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void TracksByStatusCode()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var middleware = new MetricsInterceptor();
                 var transport = new MockTransport();
@@ -90,13 +90,13 @@ namespace TurboHTTP.Tests.Observability
                 await pipeline.ExecuteAsync(request, context);
 
                 Assert.AreEqual(1, middleware.Metrics.RequestsByStatusCode[200]);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void TracksBytesSent()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var middleware = new MetricsInterceptor();
                 var transport = new MockTransport();
@@ -110,13 +110,13 @@ namespace TurboHTTP.Tests.Observability
                 await pipeline.ExecuteAsync(request, context);
 
                 Assert.AreEqual(body.Length, middleware.Metrics.TotalBytesSent);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void TracksBytesReceived()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var responseBody = Encoding.UTF8.GetBytes("{\"status\": \"ok\"}");
                 var middleware = new MetricsInterceptor();
@@ -130,13 +130,13 @@ namespace TurboHTTP.Tests.Observability
                 await pipeline.ExecuteAsync(request, context);
 
                 Assert.AreEqual(responseBody.Length, middleware.Metrics.TotalBytesReceived);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Reset_ClearsAllMetrics()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var middleware = new MetricsInterceptor();
                 var transport = new MockTransport();
@@ -156,7 +156,7 @@ namespace TurboHTTP.Tests.Observability
                 Assert.AreEqual(0, middleware.Metrics.FailedRequests);
                 Assert.IsEmpty(middleware.Metrics.RequestsByHost);
                 Assert.IsEmpty(middleware.Metrics.RequestsByStatusCode);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -184,7 +184,7 @@ namespace TurboHTTP.Tests.Observability
         [Test]
         public void RedirectStatus_IsNotCountedAsFailure()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var middleware = new MetricsInterceptor();
                 var transport = new MockTransport(HttpStatusCode.Found);
@@ -199,13 +199,13 @@ namespace TurboHTTP.Tests.Observability
                 Assert.AreEqual(1, middleware.Metrics.SuccessfulRequests);
                 Assert.AreEqual(0, middleware.Metrics.FailedRequests);
                 Assert.AreEqual(1, middleware.Metrics.RequestsByStatusCode[302]);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void StreamingResponse_CountsConsumedBytes_AndFinalizesOnDispose()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var middleware = new MetricsInterceptor();
                 var transport = new CallbackTransport((req, handler, ctx, ct) =>
@@ -255,7 +255,7 @@ namespace TurboHTTP.Tests.Observability
                 Assert.AreEqual(1, middleware.Metrics.SuccessfulRequests);
                 Assert.AreEqual(0, middleware.Metrics.FailedRequests);
                 Assert.AreEqual(4, middleware.Metrics.TotalBytesReceived);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -346,7 +346,7 @@ namespace TurboHTTP.Tests.Observability
         [Test]
         public void StreamingRequestBody_UsesTransportReportedBytesSent()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var middleware = new MetricsInterceptor();
                 var transport = new CallbackTransport((req, handler, ctx, ct) =>
@@ -369,13 +369,13 @@ namespace TurboHTTP.Tests.Observability
                 await pipeline.ExecuteAsync(request, new RequestContext(request));
 
                 Assert.AreEqual(7, middleware.Metrics.TotalBytesSent);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void StreamingResponseReadFailure_IsTrackedAsFailure()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var middleware = new MetricsInterceptor();
                 var transport = new CallbackTransport((req, handler, ctx, ct) =>
@@ -415,7 +415,7 @@ namespace TurboHTTP.Tests.Observability
                 Assert.AreEqual(0, middleware.Metrics.SuccessfulRequests);
                 Assert.AreEqual(1, middleware.Metrics.FailedRequests);
                 Assert.AreEqual(3, middleware.Metrics.TotalBytesReceived);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private sealed class CallbackTransport : IHttpTransport

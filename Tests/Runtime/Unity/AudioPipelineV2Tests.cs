@@ -43,7 +43,7 @@ namespace TurboHTTP.Tests.UnityModule
             var wav = BuildPcm16Wav(sampleRate: 8000, channels: 1, samples: new short[] { 0, 16384, -16384, 0 });
             var decoder = new WavPcmDecoder();
 
-            var decoded = decoder.DecodeAsync(wav, default).GetAwaiter().GetResult();
+            var decoded = AssertAsync.Wait(decoder.DecodeAsync(wav, default));
 
             Assert.AreEqual(1, decoded.Channels);
             Assert.AreEqual(8000, decoded.SampleRate);

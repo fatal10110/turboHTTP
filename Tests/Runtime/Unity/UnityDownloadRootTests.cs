@@ -53,10 +53,9 @@ namespace TurboHTTP.Tests.UnityModule
             var payload = Encoding.UTF8.GetBytes("persistent");
 
             using var client = CreateClient(payload);
-            var written = Task.Run(() => client.DownloadToPersistentDataAsync(
+            var written = AssertAsync.Run(() => client.DownloadToPersistentDataAsync(
                     "https://example.test/a",
-                    Path.Combine("sub", "a.bin")))
-                .GetAwaiter().GetResult();
+                    Path.Combine("sub", "a.bin")));
 
             Assert.AreEqual(Path.GetFullPath(Path.Combine(persistentRoot, "sub", "a.bin")), Path.GetFullPath(written));
             CollectionAssert.AreEqual(payload, File.ReadAllBytes(written));
@@ -70,11 +69,10 @@ namespace TurboHTTP.Tests.UnityModule
             var payload = Encoding.UTF8.GetBytes("cache");
 
             using var client = CreateClient(payload);
-            var written = Task.Run(() => client.DownloadToTempCacheAsync(
+            var written = AssertAsync.Run(() => client.DownloadToTempCacheAsync(
                     "https://example.test/b",
                     "b.bin",
-                    new UnityAtomicWriteOptions()))
-                .GetAwaiter().GetResult();
+                    new UnityAtomicWriteOptions()));
 
             Assert.AreEqual(Path.GetFullPath(Path.Combine(cacheRoot, "b.bin")), Path.GetFullPath(written));
             CollectionAssert.AreEqual(payload, File.ReadAllBytes(written));
@@ -87,12 +85,11 @@ namespace TurboHTTP.Tests.UnityModule
             UnityExtensions.CachedTemporaryCachePath = null;
 
             using var client = CreateClient(new byte[] { 1 });
-            var tasks = Task.Run(() => new[]
+            var tasks = AssertAsync.Wait(Task.Run(() => new[]
                 {
                     client.DownloadToPersistentDataAsync("https://example.test/c", "c.bin"),
                     client.DownloadToTempCacheAsync("https://example.test/d", "d.bin")
-                })
-                .GetAwaiter().GetResult();
+                }));
 
             for (var i = 0; i < tasks.Length; i++)
             {

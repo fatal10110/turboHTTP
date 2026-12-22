@@ -16,7 +16,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void CacheInterceptor_VariantIndex_StaysBoundedByMemoryStorageCapacity()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage(maxEntries: 100);
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -43,13 +43,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.LessOrEqual(middleware.VariantIndexCount, 100);
                 Assert.LessOrEqual(await storage.GetCountAsync(), 100);
                 middleware.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheInterceptor_VariantIndex_EvictedVaryVariantIsRemovedFromStorage()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage(maxEntries: 1000);
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -78,7 +78,7 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual(4, await storage.GetCountAsync());
                 middleware.Dispose();
                 storage.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // #1387: a bucket evicted by another base key's store while its own store is between the record
@@ -86,7 +86,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void CacheInterceptor_VariantIndex_BucketEvictedDuringItsStoreKeepsVariantRecord()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new HeldVariantSetStorage("GET https://example.test/a|");
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -135,7 +135,7 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual(4, await storage.GetCountAsync());
                 middleware.Dispose();
                 storage.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static MockTransport CreateVaryAcceptTransport()
@@ -237,7 +237,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void CacheInterceptor_Lifecycle_DisposeReleasesStoreQueuedBehindPendingMutation()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new DelayedSetCacheStorage();
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -275,7 +275,7 @@ namespace TurboHTTP.Tests.Cache
                 Assert.IsTrue(token.IsCancellationRequested);
                 Assert.Throws<ObjectDisposedException>(() => { var _ = token.WaitHandle; });
                 storage.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static bool IsSegmentedBufferDisposed(SegmentedBuffer buffer)

@@ -45,6 +45,51 @@ public static class AssertAsync
     }
 
     /// <summary>
+    /// Runs <paramref name="asyncDelegate"/> and returns its result; fails when it does not complete
+    /// within <see cref="DefaultBound"/>.
+    /// </summary>
+    public static TResult Run<TResult>(Func<Task<TResult>> asyncDelegate)
+    {
+        if (asyncDelegate == null)
+            throw new ArgumentNullException(nameof(asyncDelegate));
+
+        return Wait(Task.Run(asyncDelegate));
+    }
+
+    /// <summary>
+    /// Waits for a task the test already started, for an operation that must start on the calling
+    /// thread (<see cref="Run(Func{Task})"/> starts its body on the thread pool). Fails when the task
+    /// does not complete within <see cref="DefaultBound"/>.
+    /// </summary>
+    public static void Wait(Task task)
+    {
+        Wait(task, DefaultBound);
+    }
+
+    /// <summary>Waits for a started task; fails when it does not complete within <paramref name="bound"/>.</summary>
+    public static void Wait(Task task, TimeSpan bound)
+    {
+        if (task == null)
+            throw new ArgumentNullException(nameof(task));
+
+        WaitBounded(task, bound);
+        task.GetAwaiter().GetResult();
+    }
+
+    /// <summary>
+    /// Waits for a started task and returns its result; fails when it does not complete within
+    /// <see cref="DefaultBound"/>.
+    /// </summary>
+    public static TResult Wait<TResult>(Task<TResult> task)
+    {
+        if (task == null)
+            throw new ArgumentNullException(nameof(task));
+
+        WaitBounded(task, DefaultBound);
+        return task.GetAwaiter().GetResult();
+    }
+
+    /// <summary>
     /// Expects exactly <typeparamref name="T"/>: a subclass of <typeparamref name="T"/> fails the
     /// test (use <see cref="ThrowsInstanceOfAsync{T}(Func{Task})"/> for a base type).
     /// </summary>
@@ -163,7 +208,7 @@ public static class AssertAsync
     // Before every type check: a hang fails the test even for ThrowsInstanceOfAsync<Exception>.
     private static void WaitBounded(Task task, TimeSpan bound)
     {
-        if (!((IAsyncResult)task).AsyncWaitHandle.WaitOne(bound))
+        if (!task.IsCompleted && !((IAsyncResult)task).AsyncWaitHandle.WaitOne(bound))
         {
             throw new AssertAsyncTimeoutException(
                 "The asynchronous test body did not complete within " + bound.TotalSeconds +

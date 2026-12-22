@@ -1,5 +1,4 @@
 using System;
-using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Cache;
 
@@ -13,7 +12,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void MutatingPolicyAfterConstruction_DoesNotChangeInterceptor()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage();
                 var policy = new CachePolicy { Storage = storage };
@@ -33,7 +32,7 @@ namespace TurboHTTP.Tests.Cache
                 }
 
                 fixture.Cache.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -52,7 +51,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void StorageCreatedByPolicy_IsDisposedWithInterceptor()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var policy = new CachePolicy();
                 var storage = policy.Storage;
@@ -63,13 +62,13 @@ namespace TurboHTTP.Tests.Cache
                 var count = storage.GetCountAsync();
                 Assert.IsTrue(count.IsFaulted, "the policy's own storage is disposed with its interceptor");
                 Assert.IsInstanceOf<ObjectDisposedException>(count.Exception.InnerException);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void StorageCreatedByPolicy_HasOneOwner()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var policy = new CachePolicy();
                 var storage = policy.Storage;
@@ -81,13 +80,13 @@ namespace TurboHTTP.Tests.Cache
 
                 await owner.DisposeAsync();
                 Assert.IsTrue(storage.GetCountAsync().IsFaulted);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void StorageAssignedByCaller_IsNotDisposed()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage();
                 var cache = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -96,7 +95,7 @@ namespace TurboHTTP.Tests.Cache
 
                 Assert.AreEqual(0, await storage.GetCountAsync());
                 storage.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
     }
 }

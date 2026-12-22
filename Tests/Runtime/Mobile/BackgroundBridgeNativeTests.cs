@@ -67,7 +67,7 @@ namespace TurboHTTP.Tests.Mobile
 
             Assert.IsFalse(scope.ExpirationToken.IsCancellationRequested);
             Assert.AreEqual(TimeSpan.MaxValue, scope.RemainingBudget);
-            scope.DisposeAsync().GetAwaiter().GetResult();
+            AssertAsync.Wait(scope.DisposeAsync().AsTask());
         }
 
         [Test]
@@ -80,14 +80,14 @@ namespace TurboHTTP.Tests.Mobile
 
             Assert.IsTrue(scope.ExpirationToken.IsCancellationRequested);
             Assert.AreEqual(TimeSpan.Zero, scope.RemainingBudget);
-            scope.DisposeAsync().GetAwaiter().GetResult();
+            AssertAsync.Wait(scope.DisposeAsync().AsTask());
             Assert.AreEqual(1, native.TasksEnded, "the native task is ended exactly once");
         }
 
         [Test]
         public void IosNativeExpiration_QueuesTheInFlightRequest()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var native = new FakeIosNative { RemainingSeconds = double.MaxValue };
                 var interceptor = new BackgroundNetworkingInterceptor(
@@ -111,7 +111,7 @@ namespace TurboHTTP.Tests.Mobile
 
                 Assert.AreEqual(1, interceptor.Queued);
                 Assert.AreEqual(1, native.TasksEnded);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -166,7 +166,7 @@ namespace TurboHTTP.Tests.Mobile
 
         private static IBackgroundExecutionScope Acquire(IBackgroundExecutionBridge bridge)
         {
-            return bridge.AcquireAsync(NewContext(), CancellationToken.None).AsTask().GetAwaiter().GetResult();
+            return AssertAsync.Wait(bridge.AcquireAsync(NewContext(), CancellationToken.None).AsTask());
         }
 
         private static RequestContext NewContext()

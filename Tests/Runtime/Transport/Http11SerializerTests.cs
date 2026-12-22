@@ -100,40 +100,40 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void SerializeGet_ProducesCorrectRequestLine()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/path"));
                 var result = await SerializeAsync(request);
                 Assert.IsTrue(result.Headers.StartsWith("GET /path HTTP/1.1\r\n"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SerializeGet_AutoAddsHostHeader()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
                 var result = await SerializeAsync(request);
                 Assert.IsTrue(result.Headers.Contains("Host: example.com"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SerializeGet_NonDefaultPort_IncludesPortInHost()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com:8080/"));
                 var result = await SerializeAsync(request);
                 Assert.IsTrue(result.Headers.Contains("Host: example.com:8080"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SerializeGet_UserSetHostHeader_Preserved()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var headers = new HttpHeaders();
                 headers.Set("Host", "custom.example.com");
@@ -141,24 +141,24 @@ namespace TurboHTTP.Tests.Transport
                 var result = await SerializeAsync(request);
                 Assert.IsTrue(result.Headers.Contains("Host: custom.example.com"));
                 Assert.IsFalse(result.Headers.Contains("Host: example.com"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SerializeGet_AutoAddsConnectionKeepAlive()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
                 var result = await SerializeAsync(request);
                 Assert.IsTrue(result.Headers.Contains("Connection: keep-alive"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SerializeGet_UserSetConnectionHeader_NotOverridden()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var headers = new HttpHeaders();
                 headers.Set("Connection", "close");
@@ -166,13 +166,13 @@ namespace TurboHTTP.Tests.Transport
                 var result = await SerializeAsync(request);
                 Assert.IsTrue(result.Headers.Contains("Connection: close"));
                 Assert.IsFalse(result.Headers.Contains("Connection: keep-alive"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SerializePost_AutoAddsContentLength()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var request = new UHttpRequest(
                     HttpMethod.POST,
@@ -180,25 +180,25 @@ namespace TurboHTTP.Tests.Transport
                     body: Encoding.UTF8.GetBytes("hello"));
                 var result = await SerializeAsync(request);
                 Assert.IsTrue(result.Headers.Contains("Content-Length: 5"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SerializePost_WritesBody()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var body = Encoding.UTF8.GetBytes("hello");
                 var request = new UHttpRequest(HttpMethod.POST, new Uri("http://example.com/"), body: body);
                 var result = await SerializeAsync(request);
                 Assert.IsTrue(result.Body.SequenceEqual(body));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SerializePost_BufferedBody_TracksCommittedBodyBytes()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var request = new UHttpRequest(
                     HttpMethod.POST,
@@ -209,13 +209,13 @@ namespace TurboHTTP.Tests.Transport
 
                 Assert.AreEqual(5, result.WriteState.BodyBytesWritten);
                 Assert.IsTrue(result.WriteState.HasCommittedBodyBytes);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SerializePost_KnownLengthFactoryBody_WritesContentLengthAndBody()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var body = Encoding.UTF8.GetBytes("stream-body");
                 var request = new UHttpRequest(HttpMethod.POST, new Uri("http://example.com/"))
@@ -227,13 +227,13 @@ namespace TurboHTTP.Tests.Transport
                 Assert.IsTrue(result.Headers.Contains("Content-Length: 11"));
                 Assert.IsFalse(result.Headers.Contains("Transfer-Encoding:"));
                 Assert.IsTrue(result.Body.SequenceEqual(body));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SerializePost_UnknownLengthFactoryBody_UsesChunkedTransferEncoding()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var body = Encoding.UTF8.GetBytes("hello");
                 var request = new UHttpRequest(HttpMethod.POST, new Uri("http://example.com/"))
@@ -243,7 +243,7 @@ namespace TurboHTTP.Tests.Transport
                 Assert.IsTrue(result.Headers.Contains("Transfer-Encoding: chunked"));
                 Assert.IsFalse(result.Headers.Contains("Content-Length:"));
                 Assert.AreEqual("5\r\nhello\r\n0\r\n\r\n", Encoding.ASCII.GetString(result.Body));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -392,7 +392,7 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void SerializePost_UnknownLengthFactoryBody_TracksCommittedBodyBytes()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var body = Encoding.UTF8.GetBytes("hello");
                 var request = new UHttpRequest(HttpMethod.POST, new Uri("http://example.com/"))
@@ -402,7 +402,7 @@ namespace TurboHTTP.Tests.Transport
 
                 Assert.AreEqual(5, result.WriteState.BodyBytesWritten);
                 Assert.IsTrue(result.WriteState.HasCommittedBodyBytes);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static Func<HttpHeaders> CreateDigestTrailerProvider()
@@ -418,7 +418,7 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void Serialize_MultiValueHeaders_EmitsSeparateLines()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var headers = new HttpHeaders();
                 headers.Add("Set-Cookie", "a=1");
@@ -427,7 +427,7 @@ namespace TurboHTTP.Tests.Transport
                 var result = await SerializeAsync(request);
                 Assert.IsTrue(result.Headers.Contains("Set-Cookie: a=1"));
                 Assert.IsTrue(result.Headers.Contains("Set-Cookie: b=2"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -487,31 +487,31 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void Serialize_HeaderNameWithValidRfc9110TChars_AcceptsRequest()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var headers = new HttpHeaders();
                 headers.Set("X-Test_!#$%&'*+-.^`|~", "value");
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"), headers);
                 var result = await SerializeAsync(request);
                 Assert.IsTrue(result.Headers.Contains("X-Test_!#$%&'*+-.^`|~: value"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Serialize_NoBody_NoContentLength()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
                 var result = await SerializeAsync(request);
                 Assert.IsFalse(result.Headers.Contains("Content-Length:"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Serialize_UserSetContentLength_Mismatch_IsNormalizedToActualBodyLength()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var headers = new HttpHeaders();
                 headers.Set("Content-Length", "4");
@@ -524,13 +524,13 @@ namespace TurboHTTP.Tests.Transport
                 var result = await SerializeAsync(request);
                 Assert.IsTrue(result.Headers.Contains("Content-Length: 5"));
                 Assert.IsFalse(result.Headers.Contains("Content-Length: 4"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Serialize_UserSetContentLength_Correct_Preserved()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var headers = new HttpHeaders();
                 headers.Set("Content-Length", "5");
@@ -542,13 +542,13 @@ namespace TurboHTTP.Tests.Transport
 
                 var result = await SerializeAsync(request);
                 Assert.IsTrue(result.Headers.Contains("Content-Length: 5"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Serialize_DuplicateContentLength_ConflictingValues_AreReplacedByTransportValue()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var headers = new HttpHeaders();
                 headers.Add("Content-Length", "5");
@@ -562,13 +562,13 @@ namespace TurboHTTP.Tests.Transport
                 var result = await SerializeAsync(request);
                 Assert.IsTrue(result.Headers.Contains("Content-Length: 5"));
                 Assert.IsFalse(result.Headers.Contains("Content-Length: 6"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Serialize_DuplicateContentLength_IdenticalValues_AcceptsRequest()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var headers = new HttpHeaders();
                 headers.Add("Content-Length", "5");
@@ -581,13 +581,13 @@ namespace TurboHTTP.Tests.Transport
 
                 var result = await SerializeAsync(request);
                 Assert.IsTrue(result.Headers.Contains("Content-Length: 5"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Serialize_CommaSeparatedContentLength_IdenticalValues_AcceptsRequest()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var headers = new HttpHeaders();
                 headers.Set("Content-Length", "5, 5");
@@ -600,13 +600,13 @@ namespace TurboHTTP.Tests.Transport
                 var result = await SerializeAsync(request);
                 Assert.IsTrue(result.Headers.Contains("Content-Length: 5"));
                 Assert.IsFalse(result.Headers.Contains("Content-Length: 5, 5"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Serialize_CommaSeparatedContentLength_ConflictingValues_AreReplacedByTransportValue()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var headers = new HttpHeaders();
                 headers.Set("Content-Length", "5, 6");
@@ -619,13 +619,13 @@ namespace TurboHTTP.Tests.Transport
                 var result = await SerializeAsync(request);
                 Assert.IsTrue(result.Headers.Contains("Content-Length: 5"));
                 Assert.IsFalse(result.Headers.Contains("Content-Length: 5, 6"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Serialize_TransferEncodingAndContentLength_OnEmptyRequest_AreStripped()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var headers = new HttpHeaders();
                 headers.Set("Transfer-Encoding", "gzip");
@@ -635,24 +635,24 @@ namespace TurboHTTP.Tests.Transport
                 var result = await SerializeAsync(request);
                 Assert.IsFalse(result.Headers.Contains("Transfer-Encoding:"));
                 Assert.IsFalse(result.Headers.Contains("Content-Length:"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Serialize_AutoAddsUserAgent()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
                 var result = await SerializeAsync(request);
                 Assert.IsTrue(result.Headers.Contains("User-Agent: TurboHTTP/1.0"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Serialize_UserSetUserAgent_NotOverridden()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var headers = new HttpHeaders();
                 headers.Set("User-Agent", "Custom");
@@ -660,13 +660,13 @@ namespace TurboHTTP.Tests.Transport
                 var result = await SerializeAsync(request);
                 Assert.IsTrue(result.Headers.Contains("User-Agent: Custom"));
                 Assert.IsFalse(result.Headers.Contains("User-Agent: TurboHTTP/1.0"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Serialize_TransferEncodingSet_OnEmptyRequest_IsStripped()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var headers = new HttpHeaders();
                 headers.Set("Transfer-Encoding", "gzip");
@@ -675,13 +675,13 @@ namespace TurboHTTP.Tests.Transport
                 var result = await SerializeAsync(request);
                 Assert.IsFalse(result.Headers.Contains("Transfer-Encoding:"));
                 Assert.IsFalse(result.Headers.Contains("Content-Length:"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Serialize_TransferEncodingAny_WithKnownLengthBody_IsStrippedAndContentLengthIsSet()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var headers = new HttpHeaders();
                 headers.Set("Transfer-Encoding", "gzip");
@@ -694,13 +694,13 @@ namespace TurboHTTP.Tests.Transport
                 var result = await SerializeAsync(request);
                 Assert.IsFalse(result.Headers.Contains("Transfer-Encoding:"));
                 Assert.IsTrue(result.Headers.Contains("Content-Length: 5"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Serialize_ContentLengthOnUnknownLengthBody_IsStrippedAndChunkedIsApplied()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var headers = new HttpHeaders();
                 headers.Set("Content-Length", "999");
@@ -711,7 +711,7 @@ namespace TurboHTTP.Tests.Transport
                 Assert.IsTrue(result.Headers.Contains("Transfer-Encoding: chunked"));
                 Assert.IsFalse(result.Headers.Contains("Content-Length:"));
                 Assert.AreEqual("3\r\nabc\r\n0\r\n\r\n", Encoding.ASCII.GetString(result.Body));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -726,40 +726,40 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void Serialize_PathAndQuery_EmptyFallsBackToSlash()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.com"));
                 var result = await SerializeAsync(request);
                 Assert.IsTrue(result.Headers.StartsWith("GET / HTTP/1.1\r\n"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Serialize_IPv6Host_WrappedInBrackets()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("http://[::1]/"));
                 var result = await SerializeAsync(request);
                 Assert.IsTrue(result.Headers.Contains("Host: [::1]"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Serialize_IPv6Host_NonDefaultPort_IncludesPortAfterBrackets()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("http://[::1]:8080/"));
                 var result = await SerializeAsync(request);
                 Assert.IsTrue(result.Headers.Contains("Host: [::1]:8080"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Serialize_ProxyAbsoluteForm_UsesAbsoluteRequestTarget()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var metadata = new System.Collections.Generic.Dictionary<string, object>
                 {
@@ -773,7 +773,7 @@ namespace TurboHTTP.Tests.Transport
 
                 var result = await SerializeAsync(request);
                 Assert.IsTrue(result.Headers.StartsWith("GET http://example.com/api/users?x=1 HTTP/1.1\r\n"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -846,7 +846,7 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void SerializePost_SmallBufferedBodyWithinThreshold_UsesSingleWrite()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var request = new UHttpRequest(
                     HttpMethod.POST,
@@ -867,13 +867,13 @@ namespace TurboHTTP.Tests.Transport
                 var result = ParseSerializedBytes(stream.ToArray());
                 Assert.AreEqual(1, stream.WriteCount);
                 Assert.AreEqual("hello", Encoding.UTF8.GetString(result.Body));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SerializePost_BufferedBodyAboveThreshold_UsesSeparateHeaderAndBodyWrites()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var body = Encoding.UTF8.GetBytes("buffered-body");
                 var request = new UHttpRequest(
@@ -895,7 +895,7 @@ namespace TurboHTTP.Tests.Transport
                 var result = ParseSerializedBytes(stream.ToArray());
                 Assert.AreEqual(2, stream.WriteCount);
                 Assert.IsTrue(result.Body.SequenceEqual(body));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private sealed class CountingWriteStream : Stream

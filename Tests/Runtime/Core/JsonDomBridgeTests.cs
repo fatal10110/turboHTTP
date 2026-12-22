@@ -154,9 +154,8 @@ namespace TurboHTTP.Tests.Core
         private static (UHttpException Error, string Body) Dispatch(RecordReplayTransport transport, UHttpRequest request)
         {
             var handler = new BodyCollector();
-            Task.Run(async () =>
-                await transport.DispatchAsync(request, handler, new RequestContext(request), CancellationToken.None))
-                .GetAwaiter().GetResult();
+            AssertAsync.Run(async () =>
+                await transport.DispatchAsync(request, handler, new RequestContext(request), CancellationToken.None));
             return (handler.Error, handler.Body);
         }
 

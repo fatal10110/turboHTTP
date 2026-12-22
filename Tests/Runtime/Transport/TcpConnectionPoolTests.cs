@@ -192,20 +192,20 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void GetConnection_CreatesNewConnection()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 using var pool = new TcpConnectionPool();
                 using var lease = await pool.GetConnectionAsync("127.0.0.1", server.Port, false, CancellationToken.None);
                 Assert.IsNotNull(lease.Connection);
                 Assert.IsFalse(lease.Connection.IsReused);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ReturnConnection_ConnectionReused()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1);
@@ -218,13 +218,13 @@ namespace TurboHTTP.Tests.Transport
                 using var lease2 = await pool.GetConnectionAsync("127.0.0.1", server.Port, false, CancellationToken.None);
                 Assert.AreSame(conn1, lease2.Connection);
                 Assert.IsTrue(lease2.Connection.IsReused);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void GetConnection_WithPoolKeyOverride_ReuseIsScopedToTunnelKey()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 using var pool = new TcpConnectionPool(maxConnectionsPerHost: 2);
@@ -263,7 +263,7 @@ namespace TurboHTTP.Tests.Transport
                 await WaitForAcceptCountAsync(server, 2);
                 Assert.AreEqual(2, server.AcceptCount);
                 Assert.AreNotSame(lease2.Connection, lease3.Connection);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -274,7 +274,7 @@ namespace TurboHTTP.Tests.Transport
             // there (ProxyPermitScopeTests.TunnelsToDifferentOrigins_DoNotShareThePerHostPermit). The permit the
             // physical endpoint shares across all override keys is the proxy endpoint cap; with that cap at 1,
             // the second tunnel key waits for the first lease.
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1, maxConnectionsPerProxy: 1);
@@ -305,13 +305,13 @@ namespace TurboHTTP.Tests.Transport
                 await WaitForAcceptCountAsync(server, 2);
                 Assert.AreEqual(2, server.AcceptCount);
                 Assert.IsFalse(lease2.Connection.IsReused);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ReturnConnection_StaleConnection_Disposed()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1);
@@ -364,13 +364,13 @@ namespace TurboHTTP.Tests.Transport
                 using var lease2 = await pool.GetConnectionAsync("127.0.0.1", server.Port, false, CancellationToken.None);
                 Assert.AreNotSame(conn1, lease2.Connection);
                 Assert.IsFalse(conn1.IsAlive);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Dispose_DrainsAllConnections()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 var pool = new TcpConnectionPool();
@@ -389,13 +389,13 @@ namespace TurboHTTP.Tests.Transport
                 {
                     lease?.Dispose();
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void MaxConnectionsPerHost_BlocksWhenAtLimit()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1);
@@ -410,13 +410,13 @@ namespace TurboHTTP.Tests.Transport
                 lease1.Dispose();
                 using var lease2 = await task;
                 Assert.IsNotNull(lease2.Connection);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void MaxConnectionsPerHost_WaitThenProceed()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 using var pool = new TcpConnectionPool(maxConnectionsPerHost: 2);
@@ -432,13 +432,13 @@ namespace TurboHTTP.Tests.Transport
                 lease1.Dispose();
                 using var lease3 = await task;
                 Assert.IsNotNull(lease3.Connection);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void DisposedPool_ReturnConnection_DisposesConnection()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 var pool = new TcpConnectionPool();
@@ -451,13 +451,13 @@ namespace TurboHTTP.Tests.Transport
                 lease.Dispose();
 
                 Assert.IsFalse(conn.IsAlive);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CaseInsensitiveHostKey_SharesPool()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1);
@@ -469,26 +469,26 @@ namespace TurboHTTP.Tests.Transport
 
                 using var lease2 = await pool.GetConnectionAsync("localhost", server.Port, false, CancellationToken.None);
                 Assert.AreSame(conn, lease2.Connection);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void PooledConnection_IsReused_FalseForNewConnection()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 using var pool = new TcpConnectionPool();
 
                 using var lease = await pool.GetConnectionAsync("127.0.0.1", server.Port, false, CancellationToken.None);
                 Assert.IsFalse(lease.Connection.IsReused);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void PooledConnection_IsReused_TrueAfterPoolDequeue()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1);
@@ -499,13 +499,13 @@ namespace TurboHTTP.Tests.Transport
 
                 using var lease2 = await pool.GetConnectionAsync("127.0.0.1", server.Port, false, CancellationToken.None);
                 Assert.IsTrue(lease2.Connection.IsReused);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ConnectionLease_Dispose_AlwaysReleasesSemaphore()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1);
@@ -515,13 +515,13 @@ namespace TurboHTTP.Tests.Transport
 
                 using var lease2 = await pool.GetConnectionAsync("127.0.0.1", server.Port, false, CancellationToken.None);
                 Assert.IsNotNull(lease2.Connection);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ConnectionLease_ReturnToPool_ThenDispose_DoesNotDisposeConnection()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1);
@@ -534,13 +534,13 @@ namespace TurboHTTP.Tests.Transport
                 using var lease2 = await pool.GetConnectionAsync("127.0.0.1", server.Port, false, CancellationToken.None);
                 Assert.AreSame(conn, lease2.Connection);
                 Assert.IsTrue(lease2.Connection.IsAlive);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ConnectionLease_NoReturnToPool_ThenDispose_DisposesConnection()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 using var pool = new TcpConnectionPool();
@@ -550,13 +550,13 @@ namespace TurboHTTP.Tests.Transport
                 lease.Dispose();
 
                 Assert.IsFalse(conn.IsAlive);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ConnectionLease_ExceptionPath_SemaphoreReleased()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1);
@@ -574,26 +574,26 @@ namespace TurboHTTP.Tests.Transport
 
                 using var lease2 = await pool.GetConnectionAsync("127.0.0.1", server.Port, false, CancellationToken.None);
                 Assert.IsNotNull(lease2.Connection);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ConnectionLease_DoubleDispose_Idempotent()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 using var pool = new TcpConnectionPool();
                 var lease = await pool.GetConnectionAsync("127.0.0.1", server.Port, false, CancellationToken.None);
                 lease.Dispose();
                 Assert.DoesNotThrow(() => lease.Dispose());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void PooledConnection_IsAlive_AfterDispose_ReturnsFalse()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 using var pool = new TcpConnectionPool();
@@ -601,26 +601,26 @@ namespace TurboHTTP.Tests.Transport
                 var conn = lease.Connection;
                 conn.Dispose();
                 Assert.IsFalse(conn.IsAlive);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ConnectionLease_Dispose_AfterPoolDispose_DoesNotThrow()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 var pool = new TcpConnectionPool();
                 var lease = await pool.GetConnectionAsync("127.0.0.1", server.Port, false, CancellationToken.None);
                 pool.Dispose();
                 Assert.DoesNotThrow(() => lease.Dispose());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ConnectionLease_ConcurrentReturnAndDispose_NoRace()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1);
@@ -632,7 +632,7 @@ namespace TurboHTTP.Tests.Transport
 
                 using var lease2 = await pool.GetConnectionAsync("127.0.0.1", server.Port, false, CancellationToken.None);
                 Assert.IsNotNull(lease2.Connection);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -673,7 +673,7 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void EnqueueConnection_AfterPoolDispose_DisposesConnection()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 var pool = new TcpConnectionPool();
@@ -686,13 +686,13 @@ namespace TurboHTTP.Tests.Transport
 
                 Assert.IsFalse(conn.IsAlive);
                 lease.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SemaphoreCapEviction_DrainsIdleConnections_BeforeRemoval()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1);
@@ -726,13 +726,13 @@ namespace TurboHTTP.Tests.Transport
                 using var lease2 = await pool.GetConnectionAsync("127.0.0.1", server.Port, false, CancellationToken.None);
 
                 Assert.IsFalse(conn.IsAlive);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SemaphoreCapEviction_NeverEvictsCurrentKey()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1);
@@ -752,13 +752,13 @@ namespace TurboHTTP.Tests.Transport
 
                 var currentKey = $"127.0.0.1:{server.Port}:";
                 Assert.IsTrue(semaphores.ContainsKey(currentKey));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SemaphoreCapEviction_DoesNotDisposeSemaphores()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
                 using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1);
@@ -782,7 +782,7 @@ namespace TurboHTTP.Tests.Transport
                 bool waited = tracked.Wait(0);
                 if (waited)
                     tracked.Release();
-            }).GetAwaiter().GetResult();
+            });
         }
 
 #if TURBOHTTP_INTEGRATION_TESTS
@@ -791,7 +791,7 @@ namespace TurboHTTP.Tests.Transport
         [Category("ExternalNetwork")]
         public void PooledConnection_TlsVersion_SetAfterTlsHandshake()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
                 using var pool = new TcpConnectionPool(
@@ -822,7 +822,7 @@ namespace TurboHTTP.Tests.Transport
                 {
                     lease?.Dispose();
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -830,7 +830,7 @@ namespace TurboHTTP.Tests.Transport
         [Category("ExternalNetwork")]
         public void ITlsProvider_WrapAsync_ReturnsTlsResult_WithNegotiatedProtocol()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
                 Socket socket = null;
@@ -868,7 +868,7 @@ namespace TurboHTTP.Tests.Transport
                     try { stream?.Dispose(); } catch { }
                     try { socket?.Dispose(); } catch { }
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -876,7 +876,7 @@ namespace TurboHTTP.Tests.Transport
         [Category("ExternalNetwork")]
         public void ITlsProvider_TlsBelowMinimum_ThrowsAuthenticationException()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
                 Socket socket = null;
@@ -907,7 +907,7 @@ namespace TurboHTTP.Tests.Transport
                     try { stream?.Dispose(); } catch { }
                     try { socket?.Dispose(); } catch { }
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static void RethrowIfFaulted(Task task)

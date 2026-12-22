@@ -85,7 +85,7 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual(2, Volatile.Read(ref callCount));
                 Assert.AreEqual("\"v1\"", Volatile.Read(ref revalidationIfNoneMatch));
 
-                var response = revalidated.GetAwaiter().GetResult();
+                var response = AssertAsync.Wait(revalidated);
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
                 Assert.AreEqual("v2", response.GetBodyAsString());
 
@@ -104,7 +104,7 @@ namespace TurboHTTP.Tests.Cache
                     "Library work was posted to the caller's SynchronizationContext.");
 
                 response.Dispose();
-                primed.GetAwaiter().GetResult().Dispose();
+                AssertAsync.Wait(primed).Dispose();
             }
             finally
             {

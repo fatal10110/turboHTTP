@@ -17,7 +17,7 @@ namespace TurboHTTP.Tests.Core
         [Test]
         public void PolicyDisabled_NoBehaviorChange()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var interceptor = new BackgroundNetworkingInterceptor(new BackgroundNetworkingPolicy
                 {
@@ -37,13 +37,13 @@ namespace TurboHTTP.Tests.Core
                 Assert.IsTrue(response.IsSuccessStatusCode);
                 Assert.AreEqual(0, interceptor.Queued);
                 Assert.AreEqual(0, interceptor.Expired);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ReplayUnsafeBody_Rejected()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var bridge = new FakeBackgroundExecutionBridge(expireImmediately: true);
                 var interceptor = new BackgroundNetworkingInterceptor(new BackgroundNetworkingPolicy
@@ -79,13 +79,13 @@ namespace TurboHTTP.Tests.Core
                 {
                     request.Dispose();
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void NoBridge_Cancellation_DoesNotQueue()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var interceptor = new BackgroundNetworkingInterceptor(new BackgroundNetworkingPolicy
                 {
@@ -109,13 +109,13 @@ namespace TurboHTTP.Tests.Core
                 Assert.AreEqual(0, interceptor.Queued);
                 Assert.AreEqual(0, interceptor.Expired);
                 Assert.AreEqual(0, interceptor.Dropped);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void IosExpiration_TriggersQueue()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var bridge = new FakeBackgroundExecutionBridge(expireImmediately: true);
                 var interceptor = new BackgroundNetworkingInterceptor(new BackgroundNetworkingPolicy
@@ -146,13 +146,13 @@ namespace TurboHTTP.Tests.Core
                 interceptor.CompleteReplay(replay);
                 replay.Dispose();
                 Assert.AreEqual(1, interceptor.Replayed);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void UserCancellation_DoesNotQueueWhenScopeActive()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var bridge = new FakeBackgroundExecutionBridge(expireImmediately: false);
                 var interceptor = new BackgroundNetworkingInterceptor(new BackgroundNetworkingPolicy
@@ -181,7 +181,7 @@ namespace TurboHTTP.Tests.Core
                 });
 
                 Assert.AreEqual(0, interceptor.Queued);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -202,7 +202,7 @@ namespace TurboHTTP.Tests.Core
         [Test]
         public void ClientSendAsync_PreservesQueuedBackgroundException()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var bridge = new FakeBackgroundExecutionBridge(expireImmediately: true);
                 var interceptor = new BackgroundNetworkingInterceptor(new BackgroundNetworkingPolicy
@@ -230,13 +230,13 @@ namespace TurboHTTP.Tests.Core
                 Assert.AreEqual(BackgroundNetworkingInterceptor.ComputeDefaultReplayDedupeKey(HttpMethod.GET, new Uri("https://example.test/client-queue")), ex.ReplayDedupeKey);
                 Assert.IsTrue(interceptor.TryDequeueReplayable(out var replay));
                 Assert.AreEqual(HttpMethod.GET, replay.Method);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void DeferredBridge_ReceivesEnqueueAndReplaySignals()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var bridge = new FakeDeferredBridge();
                 var interceptor = new BackgroundNetworkingInterceptor(new BackgroundNetworkingPolicy
@@ -270,7 +270,7 @@ namespace TurboHTTP.Tests.Core
                 interceptor.CompleteReplay(replay);
                 replay.Dispose();
                 Assert.AreEqual(1, bridge.CompleteCalls);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private sealed class FakeBackgroundExecutionBridge : IBackgroundExecutionBridge

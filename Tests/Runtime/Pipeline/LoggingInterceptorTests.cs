@@ -18,7 +18,7 @@ namespace TurboHTTP.Tests.Pipeline
         [Test]
         public void LogsRequestAndResponse()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var logs = new List<string>();
                 var middleware = new LoggingInterceptor(msg => logs.Add(msg));
@@ -34,13 +34,13 @@ namespace TurboHTTP.Tests.Pipeline
                 Assert.That(logs[0], Does.Contain("GET"));
                 Assert.That(logs[0], Does.Contain("test.com"));
                 Assert.That(logs[1], Does.Contain("200"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void LogLevelNone_NoLogs()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var logs = new List<string>();
                 var middleware = new LoggingInterceptor(
@@ -55,13 +55,13 @@ namespace TurboHTTP.Tests.Pipeline
                 await pipeline.ExecuteAsync(request, context);
 
                 Assert.IsEmpty(logs);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void NonSuccessStatus_LogsWarn()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var logs = new List<string>();
                 var middleware = new LoggingInterceptor(msg => logs.Add(msg));
@@ -74,7 +74,7 @@ namespace TurboHTTP.Tests.Pipeline
                 await pipeline.ExecuteAsync(request, context);
 
                 Assert.That(logs, Has.Some.Contains("[WARN]"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -103,7 +103,7 @@ namespace TurboHTTP.Tests.Pipeline
         [Test]
         public void DetailedLogging_StreamingRequestBody_LogsMetadataWithoutBuffering()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var logs = new List<string>();
                 var middleware = new LoggingInterceptor(
@@ -126,13 +126,13 @@ namespace TurboHTTP.Tests.Pipeline
                 Assert.That(logs[0], Does.Contain("length=11"));
                 Assert.That(logs[0], Does.Contain("replayability=NonReplayable"));
                 Assert.That(logs[0], Does.Not.Contain("stream-body"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void DetailedLogging_StreamingResponse_CompletesOnDispose()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var logs = new List<string>();
                 var middleware = new LoggingInterceptor(
@@ -185,13 +185,13 @@ namespace TurboHTTP.Tests.Pipeline
                 Assert.That(logs[2], Does.Contain("completed in"));
                 Assert.That(logs[2], Does.Contain("(5 bytes)"));
                 Assert.That(logs[2], Does.Contain("hello"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void DetailedLogging_StreamingResponseReadFailure_LogsErrorOnDispose()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var logs = new List<string>();
                 var middleware = new LoggingInterceptor(
@@ -239,7 +239,7 @@ namespace TurboHTTP.Tests.Pipeline
                 Assert.That(logs[2], Does.Contain("[ERROR]"));
                 Assert.That(logs[2], Does.Contain("stream broke"));
                 Assert.That(logs[2], Does.Not.Contain("completed in"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private sealed class CallbackTransport : IHttpTransport

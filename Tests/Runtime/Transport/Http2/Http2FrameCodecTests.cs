@@ -16,7 +16,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         [Test]
         public void DataFrame_RoundTrip()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 await AssertFrameRoundTrip(new Http2Frame
                 {
@@ -26,13 +26,13 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Payload = new byte[] { 0x48, 0x65, 0x6C, 0x6C, 0x6F },
                     Length = 5
                 });
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void HeadersFrame_RoundTrip()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 await AssertFrameRoundTrip(new Http2Frame
                 {
@@ -42,13 +42,13 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Payload = new byte[] { 0x82, 0x86, 0x84 },
                     Length = 3
                 });
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SettingsFrame_RoundTrip()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var payload = new byte[] { 0x00, 0x02, 0x00, 0x00, 0x00, 0x00 }; // ENABLE_PUSH=0
                 await AssertFrameRoundTrip(new Http2Frame
@@ -59,13 +59,13 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Payload = payload,
                     Length = 6
                 });
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void PingFrame_RoundTrip()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var payload = new byte[] { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08 };
                 await AssertFrameRoundTrip(new Http2Frame
@@ -76,13 +76,13 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Payload = payload,
                     Length = 8
                 });
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void GoAwayFrame_RoundTrip()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var payload = new byte[8];
                 payload[3] = 5; // Last-Stream-ID = 5
@@ -94,13 +94,13 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Payload = payload,
                     Length = 8
                 });
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void WindowUpdateFrame_RoundTrip()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var payload = new byte[] { 0x00, 0x00, 0xFF, 0xFF };
                 await AssertFrameRoundTrip(new Http2Frame
@@ -111,13 +111,13 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Payload = payload,
                     Length = 4
                 });
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void RstStreamFrame_RoundTrip()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var payload = new byte[] { 0x00, 0x00, 0x00, 0x08 }; // CANCEL
                 await AssertFrameRoundTrip(new Http2Frame
@@ -128,13 +128,13 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Payload = payload,
                     Length = 4
                 });
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ContinuationFrame_RoundTrip()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 await AssertFrameRoundTrip(new Http2Frame
                 {
@@ -144,13 +144,13 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Payload = new byte[] { 0x01, 0x02 },
                     Length = 2
                 });
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void StreamId_31BitMasking_HighBitCleared()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var ms = new MemoryStream();
                 var codec = new Http2FrameCodec(ms);
@@ -168,13 +168,13 @@ namespace TurboHTTP.Tests.Transport.Http2
                 ms.Position = 0;
                 var read = await codec.ReadFrameAsync(Http2Constants.DefaultMaxFrameSize, CancellationToken.None);
                 Assert.AreEqual(int.MaxValue, read.StreamId);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void StreamId_Zero_ConnectionLevel()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 await AssertFrameRoundTrip(new Http2Frame
                 {
@@ -183,13 +183,13 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Payload = Array.Empty<byte>(),
                     Length = 0
                 });
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ZeroPayload_EmptyArray()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var ms = new MemoryStream();
                 var codec = new Http2FrameCodec(ms);
@@ -208,13 +208,13 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.AreEqual(0, read.Length);
                 Assert.IsNotNull(read.Payload);
                 Assert.AreEqual(0, read.Payload.Length);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void WriteFrameAsync_UsesFrameLengthNotPayloadBufferLength()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var ms = new MemoryStream();
                 var codec = new Http2FrameCodec(ms);
@@ -237,13 +237,13 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.AreEqual(1, written[9]);
                 Assert.AreEqual(2, written[10]);
                 Assert.AreEqual(3, written[11]);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void WriteFrameAsync_LengthExceedsPayload_Throws()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var ms = new MemoryStream();
                 var codec = new Http2FrameCodec(ms);
@@ -258,13 +258,13 @@ namespace TurboHTTP.Tests.Transport.Http2
                         Payload = payload,
                         Length = 4
                     }, CancellationToken.None));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void WriteFrameAsync_FlushFalse_DefersFlush()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var stream = new FlushCountingStream();
                 var codec = new Http2FrameCodec(stream);
@@ -291,13 +291,13 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 // Some runtimes implement FlushAsync by calling Flush internally, so count can be 1 or 2.
                 Assert.GreaterOrEqual(stream.FlushCount, 1);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void FrameSizeValidation_RejectsOversized()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var ms = new MemoryStream();
                 // Write a raw frame header with length > maxFrameSize
@@ -314,13 +314,13 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var codec = new Http2FrameCodec(ms);
                 AssertAsync.ThrowsAsync<Http2ProtocolException>(
                     () => codec.ReadFrameAsync(Http2Constants.DefaultMaxFrameSize, CancellationToken.None));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void WritePrefaceAsync_Correct24Bytes()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var ms = new MemoryStream();
                 var codec = new Http2FrameCodec(ms);
@@ -329,7 +329,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var written = ms.ToArray();
                 Assert.AreEqual(Http2Constants.ConnectionPreface.Length, written.Length);
                 Assert.AreEqual(Http2Constants.ConnectionPreface, written);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]

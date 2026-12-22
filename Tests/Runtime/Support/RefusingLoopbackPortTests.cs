@@ -33,7 +33,7 @@ namespace TurboHTTP.Tests
                 if (await Task.WhenAny(connect, Task.Delay(ConnectBound)).ConfigureAwait(false) != connect)
                     Assert.Fail($"The connect to the refusing port neither failed nor completed within {ConnectBound.TotalSeconds} s.");
 
-                var ex = Assert.Throws<SocketException>(() => connect.GetAwaiter().GetResult());
+                var ex = Assert.Throws<SocketException>(() => AssertAsync.Wait(connect));
                 TestContext.WriteLine($"Refused after {watch.ElapsedMilliseconds} ms: {Describe(ex)}");
                 // IL2CPP players report the raw errno instead of the mapped value: ECONNREFUSED 111 on
                 // Android (#1290), 61 on Darwin (#1287). The product compares through the normalizer too.

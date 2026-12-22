@@ -39,7 +39,7 @@ namespace TurboHTTP.Tests.UnityModule
         [Test]
         public void ExpiredRequest_RaisesRequestQueued_WithKeyAndScope()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var interceptor = CreateInterceptor(new RecordingDeferredBridge());
                 var raised = new List<BackgroundRequestQueuedEventArgs>();
@@ -60,13 +60,13 @@ namespace TurboHTTP.Tests.UnityModule
                 Assert.IsNotNull(raised[0].ScopeId);
                 Assert.AreEqual(queued.ScopeId, raised[0].ScopeId);
                 Assert.AreEqual(1, interceptor.Queued);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void RequestQueuedHandlerThrows_RequestStillQueued()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var interceptor = CreateInterceptor(new RecordingDeferredBridge());
                 interceptor.RequestQueued += (s, e) => throw new InvalidOperationException("handler bug");
@@ -75,13 +75,13 @@ namespace TurboHTTP.Tests.UnityModule
                 await ExpireAsync<BackgroundRequestQueuedException>(interceptor, request);
 
                 Assert.AreEqual(1, interceptor.Queued);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ExpiredRequestNotQueued_DoesNotRaiseRequestQueued()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var interceptor = CreateInterceptor(new RecordingDeferredBridge(), maxQueued: 1);
                 var raised = 0;
@@ -93,13 +93,13 @@ namespace TurboHTTP.Tests.UnityModule
                 await ExpireAsync<UHttpException>(interceptor, second);
 
                 Assert.AreEqual(1, raised);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Dequeue_KeepsDeferredWork_CompleteReplayReleasesIt()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var bridge = new RecordingDeferredBridge();
                 using var interceptor = CreateInterceptor(bridge);
@@ -121,13 +121,13 @@ namespace TurboHTTP.Tests.UnityModule
                 CollectionAssert.AreEqual(new[] { BackgroundNetworkingInterceptor.ComputeDefaultReplayDedupeKey(HttpMethod.GET, new Uri("https://example.test/complete")) }, bridge.Completed);
                 Assert.AreEqual(1, interceptor.Replayed);
                 Assert.Throws<ArgumentNullException>(() => interceptor.CompleteReplay(null));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Dispose_DisposesQueuedCopies_AndReleasesTheirDeferredWork()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var bridge = new RecordingDeferredBridge();
                 var interceptor = CreateInterceptor(bridge);
@@ -152,13 +152,13 @@ namespace TurboHTTP.Tests.UnityModule
                 CollectionAssert.AreEquivalent(
                     new[] { BackgroundNetworkingInterceptor.ComputeDefaultReplayDedupeKey(HttpMethod.POST, new Uri("https://example.test/a")), BackgroundNetworkingInterceptor.ComputeDefaultReplayDedupeKey(HttpMethod.POST, new Uri("https://example.test/b")) },
                     bridge.Completed);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ExpiryAfterDispose_IsNotQueued_AndTheCopyIsDisposed()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var interceptor = CreateInterceptor(new RecordingDeferredBridge());
                 var raised = 0;
@@ -173,13 +173,13 @@ namespace TurboHTTP.Tests.UnityModule
                 Assert.AreEqual(1, interceptor.Dropped);
                 Assert.AreEqual(0, raised);
                 Assert.AreEqual(tracker.Clones, tracker.ClonesDisposed);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void QueueFull_RefusedCopyIsDisposed()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var interceptor = CreateInterceptor(new RecordingDeferredBridge(), maxQueued: 1);
                 var tracker = new BodyTracker();
@@ -192,13 +192,13 @@ namespace TurboHTTP.Tests.UnityModule
                 Assert.AreEqual(1, interceptor.Queued);
                 Assert.AreEqual(2, tracker.Clones);
                 Assert.AreEqual(1, tracker.ClonesDisposed, "the refused copy is disposed, the queued one kept");
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ClientDispose_WithDisposeInterceptors_DisposesQueuedCopies()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var options = new UHttpClientOptions
                 {
@@ -228,7 +228,7 @@ namespace TurboHTTP.Tests.UnityModule
 
                 Assert.AreEqual(1, tracker.ClonesDisposed);
                 Assert.AreEqual(0, interceptor.Queued);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static BackgroundNetworkingInterceptor CreateInterceptor(

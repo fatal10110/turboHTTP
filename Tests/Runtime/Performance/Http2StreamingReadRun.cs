@@ -74,7 +74,7 @@ namespace TurboHTTP.Tests.Performance
 
         /// <summary>One body read: the bytes read, 0 at the end of the body.</summary>
         internal int Read(Memory<byte> buffer) =>
-            _source.ReadAsync(buffer, CancellationToken.None).GetAwaiter().GetResult();
+            _source.ReadAsync(buffer, CancellationToken.None).GetAwaiter().GetResult(); // blocking-ok: measured read
 
         public void Dispose()
         {
@@ -82,11 +82,11 @@ namespace TurboHTTP.Tests.Performance
             {
                 if (_withTrailers)
                 {
-                    var received = _source.GetTrailersAsync(CancellationToken.None).GetAwaiter().GetResult();
+                    var received = AssertAsync.Wait(_source.GetTrailersAsync(CancellationToken.None).AsTask());
                     Assert.AreEqual(TrailerValue, received.Get(TrailerName), "the trailers must reach the reader");
                 }
 
-                _source.DisposeAsync().GetAwaiter().GetResult();
+                AssertAsync.Wait(_source.DisposeAsync().AsTask());
             }
             finally
             {

@@ -22,7 +22,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void Concurrency_GetInFlightAcrossUnsafeInvalidation_DoesNotStoreOlderResponse()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new ConcurrencyProbeStorage();
                 var clock = new ConcurrencyClock(ConcurrencyEpoch);
@@ -67,13 +67,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("new", Encoding.UTF8.GetString(stored.Body.ToArray()));
                 await middleware.DisposeAsync();
                 storage.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Concurrency_GetStartedInSameClockTickAsInvalidation_DoesNotStoreResponse()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new ConcurrencyProbeStorage();
                 var clock = new ConcurrencyClock(ConcurrencyEpoch);
@@ -104,13 +104,13 @@ namespace TurboHTTP.Tests.Cache
                     "A GET stamped in the same clock tick as the invalidation stored its response (RFC 9111 section 4.4).");
                 await middleware.DisposeAsync();
                 storage.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Concurrency_CallerCancelledAfterUnsafeResponseStatus_StillInvalidates()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new ConcurrencyProbeStorage();
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -147,13 +147,13 @@ namespace TurboHTTP.Tests.Cache
                     "Caller cancellation after a 2xx to an unsafe method skipped the invalidation (RFC 9111 section 4.4).");
                 await middleware.DisposeAsync();
                 storage.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Concurrency_StaleWhileRevalidate_CallerDisposingRequestOnResponse_StillRevalidates()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new ConcurrencyProbeStorage();
                 var clock = new ConcurrencyClock(ConcurrencyEpoch);
@@ -177,13 +177,13 @@ namespace TurboHTTP.Tests.Cache
                 await DrainConcurrencyAsync(middleware);
                 await middleware.DisposeAsync();
                 storage.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Concurrency_StaleWhileRevalidate_ServingThrows_ReleasesSlotWithoutRevalidating()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new ConcurrencyProbeStorage();
                 var clock = new ConcurrencyClock(ConcurrencyEpoch);
@@ -217,7 +217,7 @@ namespace TurboHTTP.Tests.Cache
                 request.Dispose();
                 await middleware.DisposeAsync();
                 storage.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -236,7 +236,7 @@ namespace TurboHTTP.Tests.Cache
         // validation response (304 or a no-store 200) must act only on v1, which is no longer stored (#477).
         private static void RunLateValidationResponseScenario(bool lateNotModified)
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new ConcurrencyProbeStorage();
                 var clock = new ConcurrencyClock(ConcurrencyEpoch);
@@ -286,13 +286,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("two", Encoding.UTF8.GetString(stored.Body.ToArray()));
                 await middleware.DisposeAsync();
                 storage.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Concurrency_StorageIsNeverCalledUnderAnInterceptorLock()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new ConcurrencyProbeStorage();
                 var clock = new ConcurrencyClock(ConcurrencyEpoch);
@@ -327,13 +327,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual(0, storage.LockedCalls, "ICacheStorage was called while the interceptor held one of its locks.");
                 await middleware.DisposeAsync();
                 storage.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Concurrency_StorageBlockingInRemove_DoesNotStallOtherKeys()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new ConcurrencyProbeStorage();
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -375,13 +375,13 @@ namespace TurboHTTP.Tests.Cache
                 await DrainConcurrencyAsync(middleware);
                 await middleware.DisposeAsync();
                 storage.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Concurrency_Dispose_DisposesOwnedStorageOnlyAfterInFlightStore()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new ConcurrencyProbeStorage { HoldSetPrefix = "GET " + ConcurrencyOrigin + "/held" };
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage }, ownsStorage: true);
@@ -401,13 +401,13 @@ namespace TurboHTTP.Tests.Cache
                     "Owned storage was not disposed after the background store finished.");
                 Assert.AreEqual(0, storage.CallsAfterDispose, "A background store reached the disposed storage.");
                 Assert.AreEqual(0, middleware.BackgroundWorkCount);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Concurrency_DisposeAsync_WaitsForInFlightStoreBeforeDisposingOwnedStorage()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new ConcurrencyProbeStorage { HoldSetPrefix = "GET " + ConcurrencyOrigin + "/held" };
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage }, ownsStorage: true);
@@ -426,13 +426,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.IsTrue(storage.IsDisposed, "Owned storage was not disposed.");
                 Assert.AreEqual(0, storage.CallsAfterDispose, "A background store reached the disposed storage.");
                 Assert.IsTrue(middleware.DisposeAsync().AsTask().IsCompleted, "A repeated DisposeAsync did not return the completed dispose.");
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Concurrency_DisposeAsync_DisposesOwnedStorageWhenDrainBoundElapses()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new ConcurrencyProbeStorage { HoldSetPrefix = "GET " + ConcurrencyOrigin + "/held" };
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage }, ownsStorage: true)
@@ -456,7 +456,7 @@ namespace TurboHTTP.Tests.Cache
                 {
                     storage.ReleaseHeldSet();
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static Func<UHttpRequest, RequestContext, CancellationToken, Task<UHttpResponse>> Handler(

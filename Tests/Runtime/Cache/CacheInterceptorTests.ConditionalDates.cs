@@ -39,7 +39,7 @@ namespace TurboHTTP.Tests.Cache
         // returns the If-Modified-Since of the revalidation request.
         private static string RevalidateWithLastModified(string lastModified, string eTag = null)
         {
-            return Task.Run(async () =>
+            return AssertAsync.Run(async () =>
             {
                 using var storage = new MemoryCacheStorage(maxEntries: 10);
                 using var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -91,7 +91,7 @@ namespace TurboHTTP.Tests.Cache
                     Assert.IsNull(sentIfModifiedSince[0], "The priming request carried a validator.");
                     return sentIfModifiedSince[1];
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
     }
 }

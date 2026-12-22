@@ -10,7 +10,11 @@ Checks (all on git-tracked files):
             entry, and an assembly builds on no platform an assembly it references excludes (#877)
   json      every .json/.asmdef parses; package.json has the required UPM fields
   unitynunit  tests use only what Unity 2022.3's NUnit (com.unity.ext.nunit 1.0.6) provides; PR CI
-            cannot compile the Unity test assemblies without a license, so this is the only guard
+            cannot compile the Unity test assemblies without a license, so this is the only guard. Nor does
+            a test wait with `.GetAwaiter().GetResult()` outside Tests/Runtime/AssertAsync.cs (#896): it has no
+            bound, so a body that never completes blocks the Unity main thread and ends the run. Use
+            AssertAsync.Run/Wait; a wait that has to stay (a synchronous stream double, an allocation-measured
+            call) says so in a `// blocking-ok: <reason>` comment on its line or the line above it
   ignores   every skipped test says why: Assert.Ignore/Assert.Inconclusive/[Ignore] carry an issue reference
             (#123) or the [env] marker (TestRequirements.IgnoreEnvironment adds it) in their message (#190)
   reflect   no runtime code names a TurboHTTP type by assembly-qualified string (a by-name lookup
@@ -369,6 +373,24 @@ def _async_task_tests(text):
             yield m.start()
 
 
+_BLOCKING_WAIT = re.compile(r"\.\s*GetAwaiter\s*\(\s*\)\s*\.\s*GetResult\s*\(\s*\)")
+_BLOCKING_OK = re.compile(r"//\s*blocking-ok:\s*\S")
+ASSERT_ASYNC = "Tests/Runtime/AssertAsync.cs"  # the bounded wait itself
+
+
+def blocking_waits(src):
+    """Line of every `.GetAwaiter().GetResult()` (one statement may split it over lines) without a
+    `// blocking-ok: <reason>` comment on the line of its GetAwaiter or the line above."""
+    if "GetResult" not in src:
+        return []
+    code, lines, found = _blank_cs_literals(src), src.split("\n"), []
+    for m in _BLOCKING_WAIT.finditer(code):
+        line = code.count("\n", 0, m.start()) + 1
+        if not any(_BLOCKING_OK.search(lines[n - 1]) for n in (line, line - 1) if n > 0):
+            found.append(line)
+    return found
+
+
 def check_unity_nunit(files):
     errors = []
     for f in files:
@@ -382,6 +404,10 @@ def check_unity_nunit(files):
         for pos in _async_task_tests(text):
             errors.append(f"unitynunit: {f}:{line(pos)}: async Task test methods do not run in "
                           "Unity's NUnit; write a void test that wraps the body in AssertAsync.Run")
+        for n in blocking_waits(text) if f != ASSERT_ASYNC else ():
+            errors.append(f"unitynunit: {f}:{n}: .GetAwaiter().GetResult() waits without a bound, so a hang blocks "
+                          "the whole run (#896); use AssertAsync.Run, or AssertAsync.Wait for a started task, or "
+                          "justify a wait that must stay with `// blocking-ok: <reason>`")
     return errors
 
 

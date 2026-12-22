@@ -23,19 +23,19 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void SharedMaxAgeAlone_GivesNoFreshness()
         {
-            Assert.AreEqual(2, Task.Run(() => OriginCallsAfterTwoRequestsAsync("s-maxage=3600")).GetAwaiter().GetResult());
+            Assert.AreEqual(2, AssertAsync.Run(() => OriginCallsAfterTwoRequestsAsync("s-maxage=3600")));
         }
 
         [Test]
         public void SharedMaxAge_DoesNotOverrideStaleMaxAge()
         {
-            Assert.AreEqual(2, Task.Run(() => OriginCallsAfterTwoRequestsAsync("max-age=0, s-maxage=3600")).GetAwaiter().GetResult());
+            Assert.AreEqual(2, AssertAsync.Run(() => OriginCallsAfterTwoRequestsAsync("max-age=0, s-maxage=3600")));
         }
 
         [Test]
         public void InvalidSharedMaxAge_DoesNotMakeResponseStale()
         {
-            Assert.AreEqual(1, Task.Run(() => OriginCallsAfterTwoRequestsAsync("s-maxage=soon, max-age=60")).GetAwaiter().GetResult());
+            Assert.AreEqual(1, AssertAsync.Run(() => OriginCallsAfterTwoRequestsAsync("s-maxage=soon, max-age=60")));
         }
     }
 }

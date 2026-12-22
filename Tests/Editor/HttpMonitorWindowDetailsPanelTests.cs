@@ -1,6 +1,5 @@
 using System.Collections.Generic;
 using System.Net;
-using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Editor;
@@ -106,8 +105,7 @@ namespace TurboHTTP.Tests.Editor
             };
             using (var client = new UHttpClient(options))
             {
-                // The Editor test assembly has no async test runner helper (see HttpMonitorWindowRefreshTests).
-                Task.Run(async () =>
+                BoundedRun.Run(async () =>
                 {
                     foreach (var url in urls)
                     {
@@ -115,7 +113,7 @@ namespace TurboHTTP.Tests.Editor
                         {
                         }
                     }
-                }).GetAwaiter().GetResult();
+                });
             }
 
             var history = new List<HttpMonitorEvent>();

@@ -48,7 +48,7 @@ namespace TurboHTTP.Tests.Transport.Tls
         [Category("ExternalNetwork")]
         public void WrapAsync_ValidServer_Succeeds()        {
             string version = null;
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 TestRequirements.RequireBouncyCastle();
 
@@ -58,7 +58,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 Assert.AreEqual("BouncyCastle", result.ProviderName);
                 Assert.That(result.TlsVersion, Is.EqualTo("1.2").Or.EqualTo("1.3"));
                 version = result.TlsVersion;
-            }).GetAwaiter().GetResult();
+            });
 
             // #607: the negotiated version per backend and runtime, for PlatformNotes.
             TestContext.WriteLine("TLS BouncyCastle host=www.google.com version=" + version);
@@ -92,9 +92,9 @@ namespace TurboHTTP.Tests.Transport.Tls
 
             try
             {
-                Task.Run(async () =>
+                AssertAsync.Run(async () =>
                     await WrapAsync("expired.badssl.com", "expired.badssl.com", Array.Empty<string>(), CancellationToken.None)
-                ).GetAwaiter().GetResult();
+                );
 
                 Assert.Fail("Expected certificate validation failure.");
             }
@@ -109,7 +109,7 @@ namespace TurboHTTP.Tests.Transport.Tls
         [Category("Integration")]
         [Category("ExternalNetwork")]
         public void WrapAsync_WildcardCert_Succeeds()        {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 TestRequirements.RequireBouncyCastle();
 
@@ -118,7 +118,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 var result = await WrapAsync("docs.google.com", "docs.google.com", new[] { "h2", "http/1.1" }, CancellationToken.None);
                 Assert.IsNotNull(result.SecureStream);
                 Assert.AreEqual("BouncyCastle", result.ProviderName);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -132,14 +132,14 @@ namespace TurboHTTP.Tests.Transport.Tls
         [Category("Integration")]
         [Category("ExternalNetwork")]
         public void WrapAsync_SniSent_ServerAcceptsConnection()        {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 TestRequirements.RequireBouncyCastle();
 
                 // Test SNI by connecting to a server that requires it
                 var result = await WrapAsync("www.google.com", "www.google.com", new[] { "h2", "http/1.1" }, CancellationToken.None);
                 Assert.IsNotNull(result.SecureStream, "SNI should allow successful handshake");
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -149,7 +149,7 @@ namespace TurboHTTP.Tests.Transport.Tls
         {
             TestRequirements.RequireBouncyCastle();
 
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 // Connect to google.com but claim we wanted example.com.
                 // This should fail certificate validation due to hostname mismatch.
@@ -162,14 +162,14 @@ namespace TurboHTTP.Tests.Transport.Tls
                 {
                     // Expected
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 #endif
 
         [Test]
         public void WrapAsync_PreCancelledToken_ThrowsOperationCancelledException()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 TestRequirements.RequireBouncyCastle();
 
@@ -182,7 +182,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 // Should throw immediately without attempting handshake
                 AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(async () =>
                     await provider.WrapAsync(memoryStream, "example.com", new[] { "h2" }, cts.Token));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]

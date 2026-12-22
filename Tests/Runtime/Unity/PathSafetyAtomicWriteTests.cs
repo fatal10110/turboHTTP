@@ -44,8 +44,7 @@ namespace TurboHTTP.Tests.UnityModule
             var ops = new FailingOps(_path, failMoveIntoDestination: true);
 
             Assert.Throws<IOException>(() =>
-                PathSafety.WriteAtomicAsync(_path, Encoding.UTF8.GetBytes("new"), null, ops, default)
-                    .GetAwaiter().GetResult());
+                AssertAsync.Wait(PathSafety.WriteAtomicAsync(_path, Encoding.UTF8.GetBytes("new"), null, ops, default)));
 
             Assert.AreEqual(1, ops.ReplaceCalls);
             Assert.AreEqual("old", File.ReadAllText(_path, Encoding.UTF8));
@@ -58,8 +57,7 @@ namespace TurboHTTP.Tests.UnityModule
             File.WriteAllText(_path, "old", Encoding.UTF8);
             var ops = new FailingOps(_path, failMoveIntoDestination: false);
 
-            PathSafety.WriteAtomicAsync(_path, Encoding.UTF8.GetBytes("new"), null, ops, default)
-                .GetAwaiter().GetResult();
+            AssertAsync.Wait(PathSafety.WriteAtomicAsync(_path, Encoding.UTF8.GetBytes("new"), null, ops, default));
 
             Assert.AreEqual(1, ops.ReplaceCalls);
             Assert.AreEqual("new", File.ReadAllText(_path, Encoding.UTF8));
@@ -100,8 +98,7 @@ namespace TurboHTTP.Tests.UnityModule
             CreateFile("other.bin.tmp-" + StaleId);
             CreateFile("payload.bin.tmp-keep");
 
-            PathSafety.WriteAtomicAsync(_path, Encoding.UTF8.GetBytes("new"), null, default)
-                .GetAwaiter().GetResult();
+            AssertAsync.Wait(PathSafety.WriteAtomicAsync(_path, Encoding.UTF8.GetBytes("new"), null, default));
 
             Assert.AreEqual("new", File.ReadAllText(_path, Encoding.UTF8));
             CollectionAssert.AreEquivalent(
@@ -116,8 +113,7 @@ namespace TurboHTTP.Tests.UnityModule
 
             using (var source = new MemoryStream(Encoding.UTF8.GetBytes("streamed")))
             {
-                PathSafety.WriteAtomicFromStreamAsync(_root, _path, source, null, 0, default)
-                    .GetAwaiter().GetResult();
+                AssertAsync.Wait(PathSafety.WriteAtomicFromStreamAsync(_root, _path, source, null, 0, default));
             }
 
             Assert.AreEqual("streamed", File.ReadAllText(_path, Encoding.UTF8));
@@ -133,16 +129,14 @@ namespace TurboHTTP.Tests.UnityModule
             {
                 IntegrityValidator = _ =>
                 {
-                    PathSafety.WriteAtomicAsync(_path, Encoding.UTF8.GetBytes("inner"), null, default)
-                        .GetAwaiter().GetResult();
+                    AssertAsync.Wait(PathSafety.WriteAtomicAsync(_path, Encoding.UTF8.GetBytes("inner"), null, default));
                     return true;
                 }
             };
 
             using (var source = new MemoryStream(Encoding.UTF8.GetBytes("outer")))
             {
-                PathSafety.WriteAtomicFromStreamAsync(_root, _path, source, options, 0, default)
-                    .GetAwaiter().GetResult();
+                AssertAsync.Wait(PathSafety.WriteAtomicFromStreamAsync(_root, _path, source, options, 0, default));
             }
 
             Assert.AreEqual("outer", File.ReadAllText(_path, Encoding.UTF8));

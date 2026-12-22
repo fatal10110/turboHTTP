@@ -110,7 +110,7 @@ namespace TurboHTTP.Tests.Performance
             var measurement = MeasureResponseStartBytes(() =>
             {
                 primeNext.Value = true;
-                using (client.Get(url).SendBufferedAsync().GetAwaiter().GetResult())
+                using (AssertAsync.Wait(client.Get(url).SendBufferedAsync().AsTask()))
                 {
                 }
 
@@ -128,7 +128,7 @@ namespace TurboHTTP.Tests.Performance
             var request = createRequest();
             PrepareForMeasurement(counter);
             var before = counter.Read();
-            var response = request.SendStreamingAsync().GetAwaiter().GetResult();
+            var response = request.SendStreamingAsync().GetAwaiter().GetResult(); // blocking-ok: measured response start
             try
             {
                 var after = counter.Read();
@@ -142,7 +142,7 @@ namespace TurboHTTP.Tests.Performance
 
         private static void SendStreamingAndDrain(UHttpRequest request)
         {
-            DrainAndDispose(request.SendStreamingAsync().GetAwaiter().GetResult());
+            DrainAndDispose(AssertAsync.Wait(request.SendStreamingAsync().AsTask()));
         }
 
         private static void DrainAndDispose(UHttpStreamingResponse response)
@@ -151,13 +151,13 @@ namespace TurboHTTP.Tests.Performance
             {
                 var body = ExtractBodySource(response);
                 var buffer = new byte[16 * 1024];
-                while (body.ReadAsync(buffer, CancellationToken.None).GetAwaiter().GetResult() != 0)
+                while (AssertAsync.Wait(body.ReadAsync(buffer, CancellationToken.None).AsTask()) != 0)
                 {
                 }
             }
             finally
             {
-                response.DisposeAsync().GetAwaiter().GetResult();
+                AssertAsync.Wait(response.DisposeAsync().AsTask());
             }
         }
 
@@ -383,12 +383,12 @@ namespace TurboHTTP.Tests.Performance
             return new MeasuredReadTarget(
                 "http11_streaming_body_source_read",
                 Http11ChunkBytes,
-                buffer => source.ReadAsync(buffer, CancellationToken.None).GetAwaiter().GetResult(),
+                buffer => source.ReadAsync(buffer, CancellationToken.None).GetAwaiter().GetResult(), // blocking-ok: measured read
                 () =>
                 {
                     try
                     {
-                        source.DisposeAsync().GetAwaiter().GetResult();
+                        AssertAsync.Wait(source.DisposeAsync().AsTask());
                     }
                     finally
                     {
@@ -439,22 +439,19 @@ namespace TurboHTTP.Tests.Performance
                 }
             });
 
-            var response = client.Get("https://phase22a.local/gzip")
-                .SendStreamingAsync()
-                .GetAwaiter()
-                .GetResult();
+            var response = AssertAsync.Wait(client.Get("https://phase22a.local/gzip").SendStreamingAsync().AsTask());
 
             var bodySource = ExtractBodySource(response);
 
             return new MeasuredReadTarget(
                 "decompression_streaming_body_source_read",
                 DecompressionChunkBytes,
-                buffer => bodySource.ReadAsync(buffer, CancellationToken.None).GetAwaiter().GetResult(),
+                buffer => bodySource.ReadAsync(buffer, CancellationToken.None).GetAwaiter().GetResult(), // blocking-ok: measured read
                 () =>
                 {
                     try
                     {
-                        response.DisposeAsync().GetAwaiter().GetResult();
+                        AssertAsync.Wait(response.DisposeAsync().AsTask());
                     }
                     finally
                     {

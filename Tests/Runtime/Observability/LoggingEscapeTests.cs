@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Net;
 using System.Text;
-using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Observability;
@@ -189,12 +188,12 @@ namespace TurboHTTP.Tests.Observability
                 logBody: true);
             var pipeline = new TestInterceptorPipeline(new[] { interceptor }, transport);
 
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using (var response = await pipeline.ExecuteAsync(request, new RequestContext(request)))
                 {
                 }
-            }).GetAwaiter().GetResult();
+            });
 
             return logs;
         }

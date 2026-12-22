@@ -187,7 +187,7 @@ namespace TurboHTTP.Tests.Core
         [Test]
         public void JsonRoundTrip_WithJsonBody_ThenAsJson_ProducesEquivalentObject()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 // Simulate a JSON round-trip: serialize with WithJsonBody, capture body,
                 // feed it into a response, and deserialize with AsJson
@@ -218,7 +218,7 @@ namespace TurboHTTP.Tests.Core
                 Assert.IsNotNull(deserialized);
                 Assert.AreEqual("Bob", deserialized["Name"].ToString());
                 Assert.AreEqual("42", deserialized["Count"].ToString());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // --- GetJsonAsync / PostJsonAsync via MockTransport ---
@@ -226,7 +226,7 @@ namespace TurboHTTP.Tests.Core
         [Test]
         public void GetJsonAsync_ReturnsDeserialized()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var json = "{\"Id\":1,\"Title\":\"Test\"}";
                 var body = Encoding.UTF8.GetBytes(json);
@@ -238,7 +238,7 @@ namespace TurboHTTP.Tests.Core
 
                 Assert.IsNotNull(result);
                 Assert.AreEqual("Test", result["Title"].ToString());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -260,7 +260,7 @@ namespace TurboHTTP.Tests.Core
         [Test]
         public void PostJsonAsync_SendsAndDeserializes()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var responseJson = "{\"Id\":99,\"Created\":true}";
                 var responseBody = Encoding.UTF8.GetBytes(responseJson);
@@ -283,7 +283,7 @@ namespace TurboHTTP.Tests.Core
                 // Verify request was sent with JSON content type
                 Assert.AreEqual("application/json",
                     transport.LastRequest.Headers.Get("Content-Type"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // --- Helper ---

@@ -51,7 +51,7 @@ namespace TurboHTTP.Tests.Transport.Tls
         private static void AssertValidServerHandshake()
         {
             string version = null;
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var result = await WrapAsync("www.google.com", "www.google.com", new[] { "h2", "http/1.1" }, CancellationToken.None);
 
@@ -59,7 +59,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 Assert.That(result.TlsVersion, Is.EqualTo("1.2").Or.EqualTo("1.3"));
                 version = result.TlsVersion;
                 Assert.AreEqual("SslStream", result.ProviderName);
-            }).GetAwaiter().GetResult();
+            });
 
             // #607: the negotiated version per backend and runtime, for PlatformNotes.
             TestContext.WriteLine("TLS SslStream host=www.google.com version=" + version);
@@ -70,7 +70,7 @@ namespace TurboHTTP.Tests.Transport.Tls
         [Category("ExternalNetwork")]
         public void WrapAsync_ExpiredCert_ThrowsAuthenticationException()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 try
                 {
@@ -81,7 +81,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 {
                     // Expected
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -105,7 +105,7 @@ namespace TurboHTTP.Tests.Transport.Tls
         [Category("Integration")]
         [Category("ExternalNetwork")]
         public void WrapAsync_WithAlpn_NegotiatesHttp11()        {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var provider = TlsProviderSelector.GetProvider(TlsBackend.SslStream);
                 var result = await WrapAsync("example.com", "example.com", new[] { "http/1.1" }, CancellationToken.None);
@@ -116,7 +116,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 {
                     Assert.That(result.NegotiatedAlpn, Is.EqualTo("http/1.1").Or.Null);
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -131,7 +131,7 @@ namespace TurboHTTP.Tests.Transport.Tls
         [Category("Integration")]
         [Category("ExternalNetwork")]
         public void WrapAsync_CancellationRequested_ThrowsOperationCanceledException()        {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
 
@@ -145,7 +145,7 @@ namespace TurboHTTP.Tests.Transport.Tls
 
                 AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(async () =>
                     await provider.WrapAsync(stream, "www.google.com", new[] { "h2" }, cts.Token));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static async Task<TlsResult> WrapAsync(

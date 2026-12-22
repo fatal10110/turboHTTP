@@ -108,7 +108,7 @@ namespace TurboHTTP.Tests.Transport.Tls
             const int requestCount = 50;
             var provider = BouncyCastleLoopbackServer.GetProviderOrFail();
             using var server = BouncyCastleLoopbackServer.TryStartTls(stream =>
-                ServeHttp2Async(stream).GetAwaiter().GetResult());
+                AssertAsync.Wait(ServeHttp2Async(stream)));
             if (server == null)
             {
                 TestRequirements.IgnoreEnvironment("The committed test certificate (TestLocalhostCertificate) could not be loaded in this runtime.");

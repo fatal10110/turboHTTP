@@ -53,6 +53,32 @@ namespace TurboHTTP.Tests
         }
 
         [Test]
+        [Timeout(10000)]
+        public void Wait_TaskNeverCompletes_FailsWithinTheBound()
+        {
+            var never = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            Assert.Throws<AssertAsyncTimeoutException>(() => AssertAsync.Wait(never.Task, ShortBound));
+        }
+
+        [Test]
+        public void RunAndWait_ReturnTheResultOrThrowTheOriginalException()
+        {
+            Assert.AreEqual(7, AssertAsync.Run(async () =>
+            {
+                await Task.Yield();
+                return 7;
+            }));
+            Assert.AreEqual("x", AssertAsync.Wait(Task.FromResult("x")));
+
+            var fault = new InvalidOperationException("boom");
+            Assert.AreSame(fault, Assert.Throws<InvalidOperationException>(
+                () => AssertAsync.Wait(Task.FromException(fault))));
+            Assert.AreSame(fault, Assert.Throws<InvalidOperationException>(
+                () => AssertAsync.Wait(Task.FromException<int>(fault))));
+        }
+
+        [Test]
         public void DefaultBound_IsFiniteAndAboveTheSlowestBoundedBody()
         {
             Assert.Greater(AssertAsync.DefaultBound, TimeSpan.FromSeconds(60));

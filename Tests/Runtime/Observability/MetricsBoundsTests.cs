@@ -19,7 +19,7 @@ namespace TurboHTTP.Tests.Observability
         [Test]
         public void RequestsByHost_MoreHostsThanCap_CountsRestUnderOtherKey()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var middleware = new MetricsInterceptor();
                 var pipeline = new TestInterceptorPipeline(new[] { middleware }, new MockTransport());
@@ -40,13 +40,13 @@ namespace TurboHTTP.Tests.Observability
                 Assert.IsFalse(byHost.ContainsKey("host" + HttpMetrics.MaxTrackedHosts + ".example.com"));
                 Assert.AreEqual(ExtraHosts + 1, byHost[HttpMetrics.OtherHostsKey]);
                 Assert.AreEqual(middleware.Metrics.TotalRequests, byHost.Values.Sum());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void RequestsByHost_ConcurrentDistinctHosts_StaysWithinBound()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var middleware = new MetricsInterceptor();
                 var pipeline = new TestInterceptorPipeline(new[] { middleware }, new MockTransport());
@@ -65,13 +65,13 @@ namespace TurboHTTP.Tests.Observability
                 Assert.AreEqual(HttpMetrics.MaxTrackedHosts + 1, byHost.Count);
                 Assert.AreEqual(requests - HttpMetrics.MaxTrackedHosts, byHost[HttpMetrics.OtherHostsKey]);
                 Assert.AreEqual(requests, byHost.Values.Sum());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Reset_ClearsOtherKeyAndRestartsHostCount()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var middleware = new MetricsInterceptor();
                 var pipeline = new TestInterceptorPipeline(new[] { middleware }, new MockTransport());
@@ -89,7 +89,7 @@ namespace TurboHTTP.Tests.Observability
                 var byHost = middleware.Metrics.RequestsByHost;
                 Assert.AreEqual(HttpMetrics.MaxTrackedHosts, byHost.Count);
                 Assert.IsFalse(byHost.ContainsKey(HttpMetrics.OtherHostsKey));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static async Task SendAsync(TestInterceptorPipeline pipeline, string host)

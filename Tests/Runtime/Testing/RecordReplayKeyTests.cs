@@ -218,9 +218,8 @@ namespace TurboHTTP.Tests.Testing
             using (var transport = RecordTransport(inner))
             {
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://stream.example.test/big"));
-                Task.Run(async () =>
-                        await transport.DispatchAsync(request, handler, new RequestContext(request), cts.Token))
-                    .GetAwaiter().GetResult();
+                AssertAsync.Run(async () =>
+                        await transport.DispatchAsync(request, handler, new RequestContext(request), cts.Token));
                 transport.SaveRecordings();
             }
 
@@ -325,9 +324,8 @@ namespace TurboHTTP.Tests.Testing
             using (var transport = RecordTransport(new CancelledErrorTransport(cts)))
             {
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://stream.example.test/cancel"));
-                Task.Run(async () =>
-                        await transport.DispatchAsync(request, handler, new RequestContext(request), cts.Token))
-                    .GetAwaiter().GetResult();
+                AssertAsync.Run(async () =>
+                        await transport.DispatchAsync(request, handler, new RequestContext(request), cts.Token));
                 transport.SaveRecordings();
             }
 
@@ -422,9 +420,8 @@ namespace TurboHTTP.Tests.Testing
         private static Collector Dispatch(RecordReplayTransport transport, UHttpRequest request)
         {
             var handler = new Collector();
-            Task.Run(async () =>
-                    await transport.DispatchAsync(request, handler, new RequestContext(request), CancellationToken.None))
-                .GetAwaiter().GetResult();
+            AssertAsync.Run(async () =>
+                    await transport.DispatchAsync(request, handler, new RequestContext(request), CancellationToken.None));
             return handler;
         }
 

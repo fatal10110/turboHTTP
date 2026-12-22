@@ -16,7 +16,7 @@ namespace TurboHTTP.Tests.Core
         [Test]
         public void Register_InitializeOnce()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var client = CreateClient();
                 var plugin = new InterceptorPlugin("dup", new RecordingInterceptor("P"));
@@ -27,13 +27,13 @@ namespace TurboHTTP.Tests.Core
                 {
                     await client.RegisterPluginAsync(plugin);
                 });
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void InitFailure_RollsBackContributions()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var recorder = new List<string>();
                 using var client = CreateClient(recorder);
@@ -52,13 +52,13 @@ namespace TurboHTTP.Tests.Core
 
                 Assert.IsEmpty(recorder);
                 Assert.AreEqual(0, client.GetRegisteredPlugins().Count);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CapabilityGating_BlocksForbiddenAccess()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var client = CreateClient();
                 var plugin = new InterceptorPlugin(
@@ -70,13 +70,13 @@ namespace TurboHTTP.Tests.Core
                 {
                     await client.RegisterPluginAsync(plugin);
                 });
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ReadOnlyCapability_AllowsObserverInterceptor()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var recorder = new List<string>();
                 using var client = CreateClient(recorder);
@@ -89,13 +89,13 @@ namespace TurboHTTP.Tests.Core
                 await client.Get("https://example.test/observe").SendBufferedAsync();
 
                 CollectionAssert.AreEqual(new[] { "Observer:req", "Observer:res" }, recorder);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ReadOnlyCapability_BlocksMutationAtRuntime()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var client = CreateClient();
                 var plugin = new InterceptorPlugin(
@@ -112,13 +112,13 @@ namespace TurboHTTP.Tests.Core
                 Assert.AreEqual(UHttpErrorType.Unknown, ex.HttpError.Type);
                 Assert.IsInstanceOf<PluginException>(ex.HttpError.InnerException);
                 StringAssert.Contains("MutateRequests capability", ex.HttpError.Message);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Unregister_RemovesHooks()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var recorder = new List<string>();
                 using var client = CreateClient(recorder);
@@ -134,13 +134,13 @@ namespace TurboHTTP.Tests.Core
 
                 Assert.AreEqual(2, recorder.Count);
                 Assert.AreEqual(0, client.GetRegisteredPlugins().Count);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Ordering_Deterministic()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var recorder = new List<string>();
                 using var client = CreateClient(recorder);
@@ -162,13 +162,13 @@ namespace TurboHTTP.Tests.Core
                         "A:res"
                     },
                     recorder);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ReadOnlyPlugin_NotBlamedForDownstreamMutation()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var client = CreateClient();
 
@@ -183,26 +183,26 @@ namespace TurboHTTP.Tests.Core
 
                 using var response = await client.Get("https://example.test/ordered-capabilities").SendBufferedAsync();
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void NoPlugins_FastPath()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var client = CreateClient();
                 var response = await client.Get("https://example.test/no-plugins").SendBufferedAsync();
 
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
                 Assert.AreEqual(0, client.GetRegisteredPlugins().Count);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ShutdownTimeout_Handled()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var client = new UHttpClient(new UHttpClientOptions
                 {
@@ -219,13 +219,13 @@ namespace TurboHTTP.Tests.Core
                 });
 
                 Assert.AreEqual(0, client.GetRegisteredPlugins().Count);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void OptionsSnapshot_IsolatedFromClientOptions()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var client = new UHttpClient(new UHttpClientOptions
                 {
@@ -239,7 +239,7 @@ namespace TurboHTTP.Tests.Core
 
                 Assert.IsTrue(plugin.MutationPersistedWithinPluginContext);
                 Assert.AreEqual(TimeSpan.FromSeconds(30), client.GetOptionsSnapshot().DefaultTimeout);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // ---- #559: the lifecycle gate is not held during InitializeAsync; caller cancellation passes through ----
@@ -249,7 +249,7 @@ namespace TurboHTTP.Tests.Core
         [Test]
         public void Register_CallerCancelsDuringInitialize_ThrowsOperationCanceled_AndDoesNotRegister()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var client = CreateClient();
                 using var cts = new CancellationTokenSource();
@@ -266,13 +266,13 @@ namespace TurboHTTP.Tests.Core
                 Assert.Throws<InvalidOperationException>(
                     () => plugin.Context.RegisterInterceptor(new RecordingInterceptor("late")),
                     "a cancelled initialization seals the context (#543)");
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Register_PluginOwnCancellation_WithoutCallerCancellation_IsStillPluginException()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var client = CreateClient();
                 var plugin = new ControlledPlugin("own-cancel") { ThrowOwnCancellation = true };
@@ -282,13 +282,13 @@ namespace TurboHTTP.Tests.Core
                     () => client.RegisterPluginAsync(plugin));
 
                 Assert.IsInstanceOf<OperationCanceledException>(error.InnerException);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Register_FromOwnInitialize_IsSupported_AndDoesNotDeadlock()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var recorder = new List<string>();
                 using var client = CreateClient();
@@ -314,13 +314,13 @@ namespace TurboHTTP.Tests.Core
                 Assert.AreEqual(
                     new[] { "Dependency:req", "Composite:req", "Composite:res", "Dependency:res" },
                     recorder.ToArray());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Register_WhileAnotherPluginInitializes_IsNotBlocked_AndSameNameIsRejected()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var client = CreateClient();
                 var slow = new ControlledPlugin("slow");
@@ -341,13 +341,13 @@ namespace TurboHTTP.Tests.Core
                 slow.ReleaseInitialize();
                 await TestHelpers.AssertCompletesWithinAsync(slowRegister, Bound, "registration did not end");
                 Assert.AreEqual(2, client.GetRegisteredPlugins().Count);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Unregister_WhileRegistrationInitializes_Throws_AndRegistrationStillCompletes()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var client = CreateClient();
                 var slow = new ControlledPlugin("slow");
@@ -367,7 +367,7 @@ namespace TurboHTTP.Tests.Core
                 await client.UnregisterPluginAsync("slow");
                 await client.UnregisterPluginAsync("slow");
                 Assert.AreEqual(0, client.GetRegisteredPlugins().Count);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // ---- #543: the context is sealed once InitializeAsync ends ----
@@ -375,7 +375,7 @@ namespace TurboHTTP.Tests.Core
         [Test]
         public void LateRegisterInterceptor_Throws_AndInstallsNoInterceptor()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var recorder = new List<string>();
                 using var client = CreateClient();
@@ -395,13 +395,13 @@ namespace TurboHTTP.Tests.Core
                 await client.Get("https://example.test/late").SendBufferedAsync();
 
                 Assert.AreEqual(new[] { "Keeper:req", "Keeper:res" }, recorder.ToArray());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void FailedInitialize_SealsTheContext()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var client = CreateClient();
                 var plugin = new ControlledPlugin("failing") { FailInitialize = true };
@@ -411,7 +411,7 @@ namespace TurboHTTP.Tests.Core
 
                 Assert.Throws<InvalidOperationException>(
                     () => plugin.Context.RegisterInterceptor(new RecordingInterceptor("late")));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static UHttpClient CreateClient(List<string> recorder = null)

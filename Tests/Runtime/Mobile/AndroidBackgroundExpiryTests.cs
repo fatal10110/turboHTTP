@@ -34,7 +34,7 @@ namespace TurboHTTP.Tests.Mobile
         [Test]
         public void ExpiredScope_ReplayableRequest_IsQueuedAndHandedToWorkManager()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var plugin = new FakeAndroidPlugin();
                 var signal = new FakeExpirySignal();
@@ -61,13 +61,13 @@ namespace TurboHTTP.Tests.Mobile
                 Assert.AreEqual(1, interceptor.Expired);
                 CollectionAssert.Contains(plugin.Calls, "enqueue:" + BackgroundNetworkingInterceptor.ComputeDefaultReplayDedupeKey(HttpMethod.GET, new Uri("https://example.test/expire")));
                 CollectionAssert.Contains(plugin.Calls, "end");
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ExpiredScope_NonReplayableRequest_FailsAndIsNotHandedToWorkManager()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var plugin = new FakeAndroidPlugin();
                 var signal = new FakeExpirySignal();
@@ -104,7 +104,7 @@ namespace TurboHTTP.Tests.Mobile
                 Assert.AreEqual(0, interceptor.Queued);
                 Assert.AreEqual(1, interceptor.Dropped);
                 Assert.IsFalse(plugin.Calls.Exists(call => call.StartsWith("enqueue:", StringComparison.Ordinal)));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]

@@ -37,7 +37,7 @@ namespace TurboHTTP.Tests.UnityModule
         [Test]
         public void DefaultKey_UrlWithQueryTokenAndUserInfo_IsNotExposedOrPersisted()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var bridge = new RecordingDeferredBridge();
                 using var interceptor = CreateInterceptor(bridge);
@@ -61,13 +61,13 @@ namespace TurboHTTP.Tests.UnityModule
 
                 CollectionAssert.AreEqual(bridge.Enqueued, bridge.Completed,
                     "the replay must release the deferred work by the same key");
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void DefaultKey_SameMethodAndUrl_GivesSameKey()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var bridge = new RecordingDeferredBridge();
                 using var interceptor = CreateInterceptor(bridge);
@@ -80,7 +80,7 @@ namespace TurboHTTP.Tests.UnityModule
                 Assert.AreEqual(firstQueued.ReplayDedupeKey, secondQueued.ReplayDedupeKey);
                 Assert.AreEqual(2, bridge.Enqueued.Count);
                 Assert.AreEqual(bridge.Enqueued[0], bridge.Enqueued[1]);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -112,7 +112,7 @@ namespace TurboHTTP.Tests.UnityModule
         [Test]
         public void ExplicitKey_IsUsedAsGiven()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var bridge = new RecordingDeferredBridge();
                 using var interceptor = CreateInterceptor(bridge);
@@ -123,7 +123,7 @@ namespace TurboHTTP.Tests.UnityModule
 
                 Assert.AreEqual("sync-inbox", queued.ReplayDedupeKey);
                 CollectionAssert.AreEqual(new[] { "sync-inbox" }, bridge.Enqueued);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static void AssertCarriesNoUrl(string key)

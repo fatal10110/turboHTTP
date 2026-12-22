@@ -93,13 +93,12 @@ namespace TurboHTTP.Tests
                     : Array.Empty<byte>();
                 // Test-only sync shim: the compat path always hands off a buffered in-memory source.
                 // Do not use this helper with handlers that require an actual asynchronous response start.
-                handler.OnResponseStartAsync(
+                AssertAsync.Wait(handler.OnResponseStartAsync(
                         pending.StatusCode,
                         pending.Headers,
                         new BufferedResponseBodySource(body, trailers ?? HttpHeaders.Empty),
                         context)
-                    .GetAwaiter()
-                    .GetResult();
+                    .AsTask());
             }
             finally
             {

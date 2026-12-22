@@ -21,14 +21,14 @@ namespace TurboHTTP.Tests.Transport
         [TestCase(HttpMethod.PATCH)]
         public void NoBody_MethodWithContent_SendsContentLengthZero(HttpMethod method)
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var head = await SerializeHeadAsync(new UHttpRequest(method, new Uri("http://example.com/")));
 
                 Assert.AreEqual(1, CountOccurrences(head, "\r\nContent-Length: 0\r\n"), head);
                 Assert.AreEqual(1, CountOccurrences(head, "Content-Length:"), head);
                 Assert.IsFalse(head.Contains("Transfer-Encoding:"), head);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [TestCase(HttpMethod.POST)]
@@ -36,14 +36,14 @@ namespace TurboHTTP.Tests.Transport
         [TestCase(HttpMethod.PATCH)]
         public void EmptyBufferedBody_MethodWithContent_SendsContentLengthZero(HttpMethod method)
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var request = new UHttpRequest(method, new Uri("http://example.com/"), body: Array.Empty<byte>());
                 var head = await SerializeHeadAsync(request);
 
                 Assert.AreEqual(1, CountOccurrences(head, "\r\nContent-Length: 0\r\n"), head);
                 Assert.AreEqual(1, CountOccurrences(head, "Content-Length:"), head);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [TestCase(HttpMethod.POST)]
@@ -51,7 +51,7 @@ namespace TurboHTTP.Tests.Transport
         [TestCase(HttpMethod.PATCH)]
         public void CallerContentLengthZero_MethodWithContent_SentExactlyOnce(HttpMethod method)
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var headers = new HttpHeaders();
                 headers.Set("Content-Length", "0");
@@ -61,7 +61,7 @@ namespace TurboHTTP.Tests.Transport
 
                 Assert.AreEqual(1, CountOccurrences(head, "\r\nContent-Length: 0\r\n"), head);
                 Assert.AreEqual(1, CountOccurrences(head, "Content-Length:"), head);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [TestCase(HttpMethod.GET)]
@@ -70,7 +70,7 @@ namespace TurboHTTP.Tests.Transport
         [TestCase(HttpMethod.OPTIONS)]
         public void NoBody_MethodWithoutContent_SendsNoFramingHeader(HttpMethod method)
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var headers = new HttpHeaders();
                 headers.Set("Content-Length", "0");
@@ -80,13 +80,13 @@ namespace TurboHTTP.Tests.Transport
 
                 Assert.IsFalse(head.Contains("Content-Length:"), head);
                 Assert.IsFalse(head.Contains("Transfer-Encoding:"), head);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void NonEmptyBody_Post_KeepsItsRealLength()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var headers = new HttpHeaders();
                 headers.Set("Content-Length", "0");
@@ -100,7 +100,7 @@ namespace TurboHTTP.Tests.Transport
 
                 Assert.AreEqual(1, CountOccurrences(head, "Content-Length:"), head);
                 Assert.IsTrue(head.Contains("\r\nContent-Length: 5\r\n"), head);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         /// <summary>Returns the serialized head including the request line and the final CRLF pair.</summary>

@@ -1,4 +1,3 @@
-using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
 
@@ -23,7 +22,7 @@ namespace TurboHTTP.Tests.Core
         public void AsyncRow_AwaitsValueTasksThroughResponseBodySource()
         {
             // Run on the pool: the probe awaits Task.Yield, which would post back to a caller's synchronization context.
-            var completed = Task.Run(() => IL2CPPCompatibility.RunValueTaskAwaitsAsync()).GetAwaiter().GetResult();
+            var completed = AssertAsync.Run(() => IL2CPPCompatibility.RunValueTaskAwaitsAsync());
 
             Assert.AreEqual(IL2CPPCompatibility.ValueTaskAwaitCount, completed);
             Assert.IsTrue(IL2CPPCompatibility.CheckAsyncAwait());

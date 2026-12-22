@@ -102,8 +102,12 @@ namespace TurboHTTP.Tests.Transport
         {
             try
             {
-                task.GetAwaiter().GetResult();
+                AssertAsync.Wait(task);
                 return null;
+            }
+            catch (AssertAsyncTimeoutException)
+            {
+                throw;
             }
             catch (Exception ex)
             {

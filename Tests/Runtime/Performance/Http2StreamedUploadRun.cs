@@ -84,7 +84,7 @@ namespace TurboHTTP.Tests.Performance
             if (!send.IsCompleted)
                 throw new InvalidOperationException("The HTTP/2 upload did not complete synchronously.");
 
-            _bytesSent = send.GetAwaiter().GetResult();
+            _bytesSent = send.GetAwaiter().GetResult(); // blocking-ok: measured, and completed (checked above)
         }
 
         internal void AssertFraming()

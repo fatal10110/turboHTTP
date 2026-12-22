@@ -90,12 +90,12 @@ namespace TurboHTTP.Tests.UniTaskAdapter
 
         private static void OnWorkerThread(Func<AsyncCompletionClient, Task> body)
         {
-            Task.Run(async () =>
+            BoundedRun.Run(async () =>
             {
                 Assert.That(SynchronizationContext.Current, Is.Null, "a thread-pool thread has no SynchronizationContext");
                 using var client = new AsyncCompletionClient();
                 await body(client);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         /// <summary>

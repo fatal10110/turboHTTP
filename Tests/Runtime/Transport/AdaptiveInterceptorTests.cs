@@ -13,7 +13,7 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void ColdStart_UsesBaseline()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var detector = new NetworkQualityDetector();
                 var transport = new MockTransport();
@@ -35,13 +35,13 @@ namespace TurboHTTP.Tests.Transport
                 using var request = client.Get("https://example.test/cold");
                 await client.SendBufferedAsync(request);
                 Assert.AreEqual(TimeSpan.FromSeconds(10), transport.LastRequest.Timeout);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void PoorNetwork_IncreasesTimeout()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var detector = new NetworkQualityDetector();
                 for (int i = 0; i < 16; i++)
@@ -75,13 +75,13 @@ namespace TurboHTTP.Tests.Transport
                 await client.SendBufferedAsync(request);
 
                 Assert.Greater(transport.LastRequest.Timeout, baselineTimeout);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ExplicitTimeout_NotOverridden()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var detector = new NetworkQualityDetector();
                 for (int i = 0; i < 16; i++)
@@ -114,13 +114,13 @@ namespace TurboHTTP.Tests.Transport
                     .SendBufferedAsync();
 
                 Assert.AreEqual(TimeSpan.FromSeconds(3), transport.LastRequest.Timeout);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void PoorNetwork_RespectsConfiguredMaxTimeout()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var detector = new NetworkQualityDetector();
                 for (int i = 0; i < 16; i++)
@@ -152,7 +152,7 @@ namespace TurboHTTP.Tests.Transport
                 await client.Get("https://example.test/max-timeout").SendBufferedAsync();
 
                 Assert.AreEqual(TimeSpan.FromSeconds(20), transport.LastRequest.Timeout);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -220,7 +220,7 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void NullResponseBody_DoesNotThrow()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var detector = new NetworkQualityDetector();
                 var transport = new MockTransport((request, context, ct) =>
@@ -243,7 +243,7 @@ namespace TurboHTTP.Tests.Transport
 
                 var response = await client.Get("https://example.test/null-body").SendBufferedAsync();
                 Assert.AreEqual(System.Net.HttpStatusCode.OK, response.StatusCode);
-            }).GetAwaiter().GetResult();
+            });
         }
     }
 }

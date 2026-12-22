@@ -100,7 +100,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void MustRevalidate_FreshEntry_IsServedAsHit_AndRevalidatedOnceStale()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var clock = new ManualClock();
                 var storage = new MemoryCacheStorage();
@@ -130,13 +130,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("payload", stale.Body);
                 Assert.AreEqual(2, origin.Calls, "A stale must-revalidate response must be validated before reuse.");
                 Assert.AreEqual("\"v1\"", origin.IfNoneMatch[1]);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void MustRevalidate_StaleEntryWithoutValidator_IsNotServed()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var clock = new ManualClock();
                 var storage = new MemoryCacheStorage();
@@ -160,13 +160,13 @@ namespace TurboHTTP.Tests.Cache
                 var after = await GetAsync(pipeline, uri);
                 Assert.AreEqual("body-2", after.Body, "An expired must-revalidate entry without a validator must not be served.");
                 Assert.AreEqual(2, origin.Calls);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void MustRevalidate_WithStaleWhileRevalidate_IsNotServedStale()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var clock = new ManualClock();
                 var storage = new MemoryCacheStorage();
@@ -189,7 +189,7 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreNotEqual("STALE", result.Cache, "must-revalidate forbids stale-while-revalidate (RFC 9111 4.2.4).");
                 Assert.AreEqual(2, origin.Calls, "The stale entry must be validated in the foreground.");
                 Assert.AreEqual(0, cache.BackgroundRevalidationCount);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // A must-revalidate response with a validator is stored with a zero lifetime and validated before every use.
@@ -200,7 +200,7 @@ namespace TurboHTTP.Tests.Cache
         [TestCase(true, false)]
         public void MustRevalidate_WithoutExplicitFreshness_IsNeverAPermanentHit(bool heuristic, bool doNotCacheWithoutFreshness)
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var clock = new ManualClock();
                 var storage = new MemoryCacheStorage();
@@ -234,13 +234,13 @@ namespace TurboHTTP.Tests.Cache
                 var later = await GetAsync(pipeline, uri);
                 Assert.AreNotEqual("HIT", later.Cache);
                 Assert.AreEqual(3, origin.Calls, "A stale must-revalidate response must be validated.");
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void NoCache_FreshEntry_IsRevalidatedOnEveryUse()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var clock = new ManualClock();
                 var storage = new MemoryCacheStorage();
@@ -262,13 +262,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("payload", second.Body);
                 Assert.AreEqual(2, origin.Calls);
                 Assert.AreEqual("\"v1\"", origin.IfNoneMatch[1]);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void CacheEntry_ValidationFlags_AreSeparate_AndSurviveCopies()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var legacy = new CacheEntry(
                     "k", HttpStatusCode.OK, null, EntryBody, Start, Start.AddHours(1), "\"v\"", null, EntryUri, null, null,
@@ -303,7 +303,7 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("other-key", stored.Key);
                 Assert.IsFalse(stored.AlwaysValidate);
                 Assert.IsTrue(stored.NoStaleReuse);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static readonly byte[] EntryBody = Encoding.UTF8.GetBytes("payload");
@@ -368,7 +368,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void StaleWhileRevalidate_ConcurrentStaleHits_StartOneBackgroundRevalidationPerKey()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var origin = new GatedOrigin();
                 var (cache, storage, pipeline, clock) = CreateSwrPipeline(origin);
@@ -399,13 +399,13 @@ namespace TurboHTTP.Tests.Cache
                 await WaitUntilAsync(() => cache.BackgroundRevalidationCount == 0, "The second revalidation did not finish.");
                 Assert.AreEqual(3, origin.Calls);
                 cache.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void StaleWhileRevalidate_GlobalBound_LimitsBackgroundRevalidations()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var origin = new GatedOrigin();
                 var (cache, storage, pipeline, clock) = CreateSwrPipeline(origin);
@@ -432,13 +432,13 @@ namespace TurboHTTP.Tests.Cache
                 await WaitUntilAsync(() => cache.BackgroundRevalidationCount == 0, "The revalidation slots were not released.");
                 Assert.AreEqual(5, origin.Calls, "The third stale hit must not start a revalidation past the bound.");
                 cache.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void StaleWhileRevalidate_FailedRevalidation_ReleasesTheSlot()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var origin = new GatedOrigin { Gated = false, FailRevalidations = true };
                 var (cache, storage, pipeline, clock) = CreateSwrPipeline(origin);
@@ -458,13 +458,13 @@ namespace TurboHTTP.Tests.Cache
                     () => origin.Calls == 3 && cache.BackgroundRevalidationCount == 0,
                     "The freed slot did not admit a new revalidation.");
                 cache.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void StaleWhileRevalidate_Dispose_CancelsAndReleasesTheSlot()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var origin = new GatedOrigin();
                 var (cache, storage, pipeline, clock) = CreateSwrPipeline(origin);
@@ -483,7 +483,7 @@ namespace TurboHTTP.Tests.Cache
                     () => cache.BackgroundRevalidationCount == 0,
                     "Dispose did not release the in-flight revalidation slot.");
                 Assert.AreEqual(2, origin.Calls);
-            }).GetAwaiter().GetResult();
+            });
         }
     }
 }

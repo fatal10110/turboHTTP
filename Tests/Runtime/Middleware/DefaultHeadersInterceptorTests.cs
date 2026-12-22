@@ -1,6 +1,5 @@
 using System;
 using System.Net;
-using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Middleware;
@@ -13,7 +12,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void AddsDefaultHeaders()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var defaults = new HttpHeaders();
                 defaults.Set("X-Custom", "DefaultValue");
@@ -30,13 +29,13 @@ namespace TurboHTTP.Tests.Middleware
 
                 Assert.AreEqual("DefaultValue", transport.LastRequest.Headers.Get("X-Custom"));
                 Assert.AreEqual("application/json", transport.LastRequest.Headers.Get("Accept"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void DoesNotOverrideExistingHeaders()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var defaults = new HttpHeaders();
                 defaults.Set("Accept", "application/json");
@@ -55,13 +54,13 @@ namespace TurboHTTP.Tests.Middleware
 
                 // Request header takes precedence
                 Assert.AreEqual("text/html", transport.LastRequest.Headers.Get("Accept"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void OverridesWhenConfigured()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var defaults = new HttpHeaders();
                 defaults.Set("Accept", "application/json");
@@ -79,13 +78,13 @@ namespace TurboHTTP.Tests.Middleware
                 await pipeline.ExecuteAsync(request, context);
 
                 Assert.AreEqual("application/json", transport.LastRequest.Headers.Get("Accept"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void ClonesRequestWhenInjectingHeaders()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var defaults = new HttpHeaders();
                 defaults.Set("X-Added", "value");
@@ -102,7 +101,7 @@ namespace TurboHTTP.Tests.Middleware
                 Assert.IsNull(request.Headers.Get("X-Added"));
                 Assert.AreSame(request, context.Request, "the caller's request is back on the context after dispatch (#758)");
                 Assert.AreEqual("value", transport.LastRequest.Headers.Get("X-Added"));
-            }).GetAwaiter().GetResult();
+            });
         }
     }
 }

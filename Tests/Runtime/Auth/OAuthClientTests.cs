@@ -51,7 +51,7 @@ namespace TurboHTTP.Tests.Auth
         [Test]
         public void InMemoryTokenStore_Dispose_ClearsTokens()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var store = new InMemoryTokenStore();
                 await store.SetAsync(
@@ -64,13 +64,13 @@ namespace TurboHTTP.Tests.Auth
                 store.Dispose();
                 var stored = await store.GetAsync("key-1", CancellationToken.None);
                 Assert.IsNull(stored);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void AuthCodeExchange_ParsesToken()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new MockTransport((request, context, ct) =>
                 {
@@ -104,13 +104,13 @@ namespace TurboHTTP.Tests.Auth
                 Assert.AreEqual("Bearer", token.TokenType);
                 Assert.AreEqual(IdToken, token.IdToken);
                 Assert.Greater(token.ExpiresAtUtc, DateTime.UtcNow);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Refresh_SingleFlight()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var refreshCalls = 0;
                 var transport = new MockTransport(
@@ -159,13 +159,13 @@ namespace TurboHTTP.Tests.Auth
                 Assert.AreEqual("fresh", tokens[0].AccessToken);
                 Assert.AreEqual("fresh", tokens[1].AccessToken);
                 Assert.AreEqual("fresh", tokens[2].AccessToken);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Refresh_InvalidGrant_ClearsToken()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new MockTransport((request, context, ct) =>
                 {
@@ -208,7 +208,7 @@ namespace TurboHTTP.Tests.Auth
 
                 var stored = await store.GetAsync(key, CancellationToken.None);
                 Assert.IsNull(stored);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -223,7 +223,7 @@ namespace TurboHTTP.Tests.Auth
         [Test]
         public void Discovery_OverridesEndpoints()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new MockTransport((request, context, ct) =>
                 {
@@ -258,13 +258,13 @@ namespace TurboHTTP.Tests.Auth
                 Assert.AreEqual("https://id.example.com/token", resolved.TokenEndpoint.ToString());
                 Assert.AreEqual(originalAuth, config.AuthorizationEndpoint);
                 Assert.AreEqual(originalToken, config.TokenEndpoint);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Discovery_InsecureDiscoveredEndpoint_IsRejected()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new MockTransport((request, context, ct) =>
                 {
@@ -295,13 +295,13 @@ namespace TurboHTTP.Tests.Auth
                         new Uri("https://id.example.com/.well-known/openid-configuration"),
                         CancellationToken.None);
                 });
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Discovery_IssuerMismatch_IsRejected()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new MockTransport((request, context, ct) =>
                 {
@@ -332,13 +332,13 @@ namespace TurboHTTP.Tests.Auth
                         new Uri("https://id.example.com/.well-known/openid-configuration"),
                         CancellationToken.None);
                 });
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void Discovery_HttpLoopbackEndpoint_Allowed()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new MockTransport((request, context, ct) =>
                 {
@@ -369,13 +369,13 @@ namespace TurboHTTP.Tests.Auth
 
                 Assert.AreEqual("http://127.0.0.1:9000/auth", resolved.AuthorizationEndpoint.ToString());
                 Assert.AreEqual("http://127.0.0.1:9000/token", resolved.TokenEndpoint.ToString());
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void AuthCodeExchange_NonBearerTokenType_IsRejected()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new MockTransport((request, context, ct) =>
                 {
@@ -404,13 +404,13 @@ namespace TurboHTTP.Tests.Auth
                         CodeVerifier = PkceUtility.GenerateCodeVerifier()
                     }, CancellationToken.None);
                 });
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void SensitiveData_NotLogged()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var transport = new MockTransport((request, context, ct) =>
                 {
@@ -441,7 +441,7 @@ namespace TurboHTTP.Tests.Auth
                 });
 
                 StringAssert.DoesNotContain("secret-token", ex.Message);
-            }).GetAwaiter().GetResult();
+            });
         }
 
         // exp 4102444800 = 2100-01-01: ExchangeCodeAsync validates the ID token claims (#754).

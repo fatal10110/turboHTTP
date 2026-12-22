@@ -16,7 +16,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void CacheInterceptor_StaleEntryWithValidator_SurvivesLaterStoresAndIsRevalidated()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var storage = new MemoryCacheStorage();
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
@@ -70,13 +70,13 @@ namespace TurboHTTP.Tests.Cache
                 Assert.AreEqual("REVALIDATED", revalidated.Headers.Get("X-Cache"));
                 Assert.AreEqual("payload", revalidated.GetBodyAsString());
                 middleware.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void MemoryCacheStorage_ExpiredEntries_AreKeptUntilTheBoundsEvictThem()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 using var storage = new MemoryCacheStorage(maxEntries: 4);
                 var past = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
@@ -98,7 +98,7 @@ namespace TurboHTTP.Tests.Cache
                 Assert.IsNull(await storage.GetAsync("no-cache-etag"));
                 Assert.IsNotNull(await storage.GetAsync("max-age-0-etag"));
                 Assert.IsNotNull(await storage.GetAsync("fifth"));
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static CacheEntry CreateStoredEntry(

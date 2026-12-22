@@ -183,9 +183,8 @@ namespace TurboHTTP.Tests.Testing
         private static byte[] DispatchAndRead(RecordReplayTransport transport, UHttpRequest request, out UHttpException error)
         {
             var handler = new StreamReadingHandler();
-            Task.Run(async () =>
-                await transport.DispatchAsync(request, handler, new RequestContext(request), CancellationToken.None))
-                .GetAwaiter().GetResult();
+            AssertAsync.Run(async () =>
+                await transport.DispatchAsync(request, handler, new RequestContext(request), CancellationToken.None));
             error = handler.Error;
             return handler.Body;
         }

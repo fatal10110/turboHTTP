@@ -34,7 +34,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void DisposeDuringContendedGetAndSet_NoOperationHangsOrFailsOtherwise()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 for (int iteration = 0; iteration < 50; iteration++)
                 {
@@ -81,7 +81,7 @@ namespace TurboHTTP.Tests.Cache
                     Assert.AreSame(all, finished, "an operation racing Dispose never completed (iteration " + iteration + ")");
                     await all.ConfigureAwait(false);
                 }
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]

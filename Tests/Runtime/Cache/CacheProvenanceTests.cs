@@ -1,4 +1,3 @@
-using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Cache;
 
@@ -12,7 +11,7 @@ namespace TurboHTTP.Tests.Cache
         [Test]
         public void OriginXCacheField_IsNotOverwritten()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var fixture = new ClockedCacheFixture(
                     new CachePolicy { Storage = new MemoryCacheStorage() },
@@ -29,13 +28,13 @@ namespace TurboHTTP.Tests.Cache
                 }
 
                 fixture.Cache.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void XCacheHeaderTurnedOff_ProvenanceStaysInContext()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var fixture = new ClockedCacheFixture(
                     new CachePolicy { Storage = new MemoryCacheStorage(), AddXCacheHeader = false },
@@ -55,13 +54,13 @@ namespace TurboHTTP.Tests.Cache
                 }
 
                 fixture.Cache.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
         public void OnlyIfCachedGatewayTimeout_ReportsMiss()
         {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var fixture = new ClockedCacheFixture(
                     new CachePolicy { Storage = new MemoryCacheStorage(), AddXCacheHeader = false },
@@ -77,7 +76,7 @@ namespace TurboHTTP.Tests.Cache
                 }
 
                 fixture.Cache.Dispose();
-            }).GetAwaiter().GetResult();
+            });
         }
     }
 }

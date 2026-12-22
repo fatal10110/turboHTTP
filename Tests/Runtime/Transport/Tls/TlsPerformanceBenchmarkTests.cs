@@ -16,11 +16,11 @@ namespace TurboHTTP.Tests.Transport.Tls
         [Category("Performance")]
         [Category("ExternalNetwork")]
         public void Benchmark_SslStream_HandshakeTime()        {
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var elapsed = await MeasureHandshakeTime(TlsBackend.SslStream, iterations: 3);
                 TestContext.Progress.WriteLine($"SslStream handshake benchmark (3x): {elapsed}ms");
-            }).GetAwaiter().GetResult();
+            });
         }
 
         [Test]
@@ -29,11 +29,11 @@ namespace TurboHTTP.Tests.Transport.Tls
         public void Benchmark_BouncyCastle_HandshakeTime()        {
             TestRequirements.RequireBouncyCastle();
 
-            Task.Run(async () =>
+            AssertAsync.Run(async () =>
             {
                 var elapsed = await MeasureHandshakeTime(TlsBackend.BouncyCastle, iterations: 3);
                 TestContext.Progress.WriteLine($"BouncyCastle handshake benchmark (3x): {elapsed}ms");
-            }).GetAwaiter().GetResult();
+            });
         }
 
         private static async Task<long> MeasureHandshakeTime(TlsBackend backend, int iterations)

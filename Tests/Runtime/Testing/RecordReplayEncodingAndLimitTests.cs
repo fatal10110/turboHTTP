@@ -373,9 +373,8 @@ namespace TurboHTTP.Tests.Testing
         private static DispatchResult Dispatch(RecordReplayTransport transport, UHttpRequest request)
         {
             var handler = new BodyCollector();
-            Task.Run(async () =>
-                await transport.DispatchAsync(request, handler, new RequestContext(request), CancellationToken.None))
-                .GetAwaiter().GetResult();
+            AssertAsync.Run(async () =>
+                await transport.DispatchAsync(request, handler, new RequestContext(request), CancellationToken.None));
             return new DispatchResult(handler.Error, handler.Body);
         }
 
