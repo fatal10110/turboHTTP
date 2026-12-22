@@ -21,7 +21,9 @@ await ws.CloseAsync(WebSocketCloseCode.NormalClosure, "bye", ct);
 ws.Dispose();
 ```
 
-`ConnectAsync` throws `ArgumentException` for a relative URI or one whose scheme is not `ws` or `wss`. That is an argument error: it raises neither `OnError` nor `OnClosed`.
+`ConnectAsync` throws `ArgumentException` for a relative URI or one whose scheme is not `ws` or `wss`. That is an argument error: it raises neither `OnError` nor `OnClosed`. No call rejected for its arguments, its options or the client's state raises either event.
+
+A connect attempt that fails or is canceled is reported by the `ConnectAsync` task. `WebSocketClient` also raises `OnError` and `OnClosed` on a thread-pool thread, never inside the `ConnectAsync` call, and before its task completes. The exception is `Abort`, which raises `OnClosed` itself before it returns, also for a connect in progress. An attempt that another `ConnectAsync` replaces before its `OnClosed` is raised (such as one made from an `OnError` handler), or whose client is disposed during the attempt, may raise no `OnClosed`, so reconnect from `OnClosed`, not from `OnError`. An `OnClosed` handler may call `ConnectAsync`: it should not block on the task, it should limit or delay its attempts, and the new attempt's events may be raised on another thread before the handler returns. `ResilientWebSocketClient` reports a failed initial connect only through the task.
 
 The `TurboHTTP.Unity.WebSocket` module adds `client.WebSocket(url)` on `UHttpClient`, which connects a client that raises its events on the Unity main thread and inherits these settings of the HTTP client:
 
