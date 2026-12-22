@@ -37,6 +37,9 @@ namespace TurboHTTP.Unity.WebSocket
         private static readonly List<UnityWebSocketClient> ActiveClients = new List<UnityWebSocketClient>();
         private static int _quittingHookRegistered;
 
+        // Sent with GoingAway on every close the component starts (disconnect, pause, disable), so it names none.
+        private const string CloseDescription = "Client disconnected.";
+
         [SerializeField]
         private string _uri;
 
@@ -71,6 +74,13 @@ namespace TurboHTTP.Unity.WebSocket
         public UnityWebSocketIntEvent OnDisconnectedEvent = new UnityWebSocketIntEvent();
         /// <summary>Invoked on the main thread with the error message when the connection reports an error.</summary>
         public UnityWebSocketStringEvent OnErrorEvent = new UnityWebSocketStringEvent();
+
+        /// <summary>
+        /// Raised on the main thread when the connection closes, right after <see cref="OnDisconnectedEvent"/> and
+        /// exactly as often, with the close description as well as the code. Code only: it is not shown in the
+        /// inspector.
+        /// </summary>
+        public event Action<UnityWebSocketCloseReason> OnClosed;
 
         // Guards the connection/lifecycle fields below. Unity messages run on the main thread; connect and
         // disconnect continuations run on the thread pool (#91).
@@ -121,6 +131,29 @@ namespace TurboHTTP.Unity.WebSocket
             get => _allowCleartext;
             set => _allowCleartext = value;
         }
+
+        /// <summary>
+        /// Adjusts the options of each connect, for what the inspector does not offer: request headers
+        /// (<see cref="WebSocketConnectionOptions.CustomHeaders"/>), the TLS backend
+        /// (<see cref="WebSocketConnectionOptions.TlsBackend"/>), a proxy
+        /// (<see cref="WebSocketConnectionOptions.ProxySettings"/>), a reconnect policy, timeouts and limits.
+        /// <see langword="null"/> (the default) uses the inspector settings alone.
+        /// </summary>
+        /// <remarks>
+        /// <para>Called once per connect attempt, with new options that already hold the inspector settings, so
+        /// what it sets wins. It runs synchronously inside <see cref="ConnectAsync"/>, on the thread that called
+        /// it: the main thread for Auto Connect, for the connect after a pause, and for a
+        /// <see cref="Connect"/> made there. It is not called when the component is already connected or
+        /// connecting. Automatic reconnects (Auto Reconnect) reuse the options of the connect they
+        /// follow and do not call it again.</para>
+        /// <para>Set it before the connect: Auto Connect connects in <c>OnEnable</c>, so for a component in a
+        /// scene turn Auto Connect off and call <see cref="Connect"/> after setting it.</para>
+        /// <para>It is never serialized. Keep credentials here, read from where the app stores them at run time,
+        /// rather than in a serialized field, which would put them in the scene and in the build. If it throws, the
+        /// connect fails with an <see cref="InvalidOperationException"/> whose inner exception is the one thrown;
+        /// the error the component logs names only that exception's type, not its message.</para>
+        /// </remarks>
+        public Action<WebSocketConnectionOptions> ConfigureOptions { get; set; }
 
         // Internal for tests (#964).
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
@@ -263,6 +296,11 @@ namespace TurboHTTP.Unity.WebSocket
                     // after it so the two connections' events stay ordered.
                     supersededConnect = _connectTask;
                 }
+                else if (IsLive(_connection) && (_disconnectTask == null || _disconnectTask.IsCompleted))
+                {
+                    // Nothing to connect, so ConfigureOptions is not called either.
+                    return Task.CompletedTask;
+                }
 
                 pendingDisconnect = _disconnectTask;
                 generation = _generation;
@@ -374,6 +412,10 @@ namespace TurboHTTP.Unity.WebSocket
             int generation,
             CancellationToken ct)
         {
+            // Before the first await: ConfigureOptions runs on the thread that called ConnectAsync, outside
+            // _stateGate, and what it throws faults the connect task.
+            var options = BuildConnectionOptions();
+
             await AwaitQuietly(supersededConnect).ConfigureAwait(false);
             await AwaitQuietly(pendingDisconnect).ConfigureAwait(false);
 
@@ -385,8 +427,7 @@ namespace TurboHTTP.Unity.WebSocket
                 var current = _connection;
                 if (current != null)
                 {
-                    var state = current.Client.State;
-                    if (state == WebSocketState.Open || state == WebSocketState.Connecting)
+                    if (IsLive(current))
                         return;
 
                     // Closed by the peer or failed: replace it.
@@ -396,7 +437,7 @@ namespace TurboHTTP.Unity.WebSocket
             }
 
             if (stale != null)
-                await ReleaseConnectionAsync(stale, WebSocketCloseCode.AbnormalClosure).ConfigureAwait(false);
+                await ReleaseConnectionAsync(stale, AbnormalClose).ConfigureAwait(false);
 
             if (!Uri.TryCreate(_uri, UriKind.Absolute, out var targetUri))
                 throw new InvalidOperationException("WebSocket URI is invalid.");
@@ -414,7 +455,6 @@ namespace TurboHTTP.Unity.WebSocket
             Connection connection;
             try
             {
-                var options = BuildConnectionOptions();
                 var factory = ClientFactory;
                 var client = factory != null ? factory(options) : WebSocketClient.Create(options);
                 connection = new Connection(client, new UnityWebSocketBridge(client), this);
@@ -460,6 +500,15 @@ namespace TurboHTTP.Unity.WebSocket
             // A Disconnect or destroy ran while the handshake was in flight: close the client it never saw.
             await CloseConnectionAsync(connection, CancellationToken.None).ConfigureAwait(false);
             throw new OperationCanceledException("The WebSocket connect was superseded by a disconnect.");
+        }
+
+        private static bool IsLive(Connection connection)
+        {
+            if (connection == null)
+                return false;
+
+            var state = connection.Client.State;
+            return state == WebSocketState.Open || state == WebSocketState.Connecting;
         }
 
         private static void CompleteFrom(Task source, TaskCompletionSource<bool> target)
@@ -518,18 +567,18 @@ namespace TurboHTTP.Unity.WebSocket
         /// </summary>
         private async Task CloseConnectionAsync(Connection connection, CancellationToken ct)
         {
-            var closeCode = WebSocketCloseCode.GoingAway;
+            var closeReason = new UnityWebSocketCloseReason(WebSocketCloseCode.GoingAway, CloseDescription);
             try
             {
                 using var linked = CreateLinkedToken(ct);
                 await connection.Client.CloseAsync(
-                    WebSocketCloseCode.GoingAway,
-                    "Unity component disabled.",
+                    closeReason.Code,
+                    closeReason.Description,
                     linked.Token).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
-                closeCode = WebSocketCloseCode.AbnormalClosure;
+                closeReason = AbnormalClose;
 
                 // OnDestroy cancels and aborts an in-flight close on purpose; that is not a failure.
                 if (Volatile.Read(ref _disposed) == 0)
@@ -545,14 +594,14 @@ namespace TurboHTTP.Unity.WebSocket
                 }
             }
 
-            await ReleaseConnectionAsync(connection, closeCode).ConfigureAwait(false);
+            await ReleaseConnectionAsync(connection, closeReason).ConfigureAwait(false);
         }
 
         /// <summary>
         /// Unwires and disposes one connection, then raises its <see cref="OnDisconnectedEvent"/> if the
         /// client's own close event has not (an aborted or failed close raises none).
         /// </summary>
-        private async Task ReleaseConnectionAsync(Connection connection, WebSocketCloseCode fallbackCode)
+        private async Task ReleaseConnectionAsync(Connection connection, UnityWebSocketCloseReason fallbackReason)
         {
             connection.Unwire(this);
 
@@ -578,9 +627,12 @@ namespace TurboHTTP.Unity.WebSocket
             // wins when it exists.
             if (!connection.DisconnectRaised)
                 UnityWebSocketBridge.DispatchLifecycle(
-                    () => RaiseDisconnected(connection, fallbackCode),
+                    () => RaiseDisconnected(connection, fallbackReason),
                     "OnDisconnected");
         }
+
+        private static UnityWebSocketCloseReason AbnormalClose =>
+            new UnityWebSocketCloseReason(WebSocketCloseCode.AbnormalClosure, null);
 
         private WebSocketConnectionOptions BuildConnectionOptions()
         {
@@ -604,6 +656,22 @@ namespace TurboHTTP.Unity.WebSocket
             // Unchecked keeps the platform default (CleartextTrafficPolicy.DefaultAllowCleartext).
             if (_allowCleartext)
                 options.AllowCleartext = true;
+
+            var configure = ConfigureOptions;
+            if (configure != null)
+            {
+                try
+                {
+                    configure(options);
+                }
+                catch (Exception ex)
+                {
+                    // ObserveTask logs the message of this exception; the callback's own message could quote a
+                    // credential it was handling, so only its type is named.
+                    throw new InvalidOperationException(
+                        nameof(ConfigureOptions) + " threw " + ex.GetType().Name + "; see the inner exception.", ex);
+                }
+            }
 
             return options;
         }
@@ -649,7 +717,7 @@ namespace TurboHTTP.Unity.WebSocket
             OnErrorEvent?.Invoke(error?.Message ?? "WebSocket error.");
         }
 
-        private void RaiseDisconnected(Connection connection, WebSocketCloseCode code)
+        private void RaiseDisconnected(Connection connection, UnityWebSocketCloseReason reason)
         {
             if (!connection.TryMarkDisconnected())
                 return;
@@ -657,7 +725,8 @@ namespace TurboHTTP.Unity.WebSocket
             if (Volatile.Read(ref _disposed) != 0)
                 return;
 
-            OnDisconnectedEvent?.Invoke((int)code);
+            OnDisconnectedEvent?.Invoke((int)reason.Code);
+            OnClosed?.Invoke(reason);
         }
 
         private static void AbortAndDispose(Connection connection)
@@ -854,7 +923,7 @@ namespace TurboHTTP.Unity.WebSocket
             {
                 Client = client;
                 Bridge = bridge;
-                _closedHandler = (code, reason) => owner.RaiseDisconnected(this, code);
+                _closedHandler = (code, reason) => owner.RaiseDisconnected(this, new UnityWebSocketCloseReason(code, reason));
             }
 
             public IWebSocketClient Client { get; }

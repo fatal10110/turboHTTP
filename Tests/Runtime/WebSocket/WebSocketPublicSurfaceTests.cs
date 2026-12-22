@@ -22,6 +22,7 @@ namespace TurboHTTP.Tests.WebSocket
             "TurboHTTP.WebSocket.IWebSocketExtension",
             "TurboHTTP.WebSocket.IWebSocketLimitAwareExtension",
             "TurboHTTP.WebSocket.IWebSocketMessageSerializer`1",
+            "TurboHTTP.WebSocket.IWebSocketReconnectEvents",
             "TurboHTTP.WebSocket.IWebSocketTransport",
             "TurboHTTP.WebSocket.JsonWebSocketSerializer`1",
             "TurboHTTP.WebSocket.PerMessageDeflateExtension",
