@@ -88,6 +88,43 @@ namespace TurboHTTP.Tests.Transport.Http2
         }
 
         [Test]
+        public void StreamOutcome_FailAfterRetryableFail_KeepsTheFailureReplayable()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var (stream, handler, connection) = CreateOutcomeStream();
+
+                stream.Fail(new Http2RetryableRequestException(
+                    new UHttpError(UHttpErrorType.NetworkError, "refused"), requestNotProcessed: true));
+                stream.Fail(new UHttpException(new UHttpError(UHttpErrorType.NetworkError, "second failure")));
+
+                Assert.IsTrue(stream.TryClaimUnreportedFailure(), "the dispatch still owns the report or the replay");
+                AssertAsync.ThrowsAsync<Http2RetryableRequestException>(async () => await stream.CompletionTask);
+                Assert.AreEqual(0, handler.ErrorCount);
+                connection.Dispose();
+                await Task.CompletedTask;
+            });
+        }
+
+        [Test]
+        public void StreamOutcome_RetryableFailAfterFail_HandlerGetsTheFirstFailure()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var (stream, handler, connection) = CreateOutcomeStream();
+
+                stream.Fail(new UHttpException(new UHttpError(UHttpErrorType.NetworkError, "stream failed")));
+                stream.Fail(new Http2RetryableRequestException(
+                    new UHttpError(UHttpErrorType.NetworkError, "connection lost"), requestNotProcessed: false));
+
+                Assert.IsFalse(stream.TryClaimUnreportedFailure(), "the first failure is reported by the stream");
+                await stream.CompletionTask;
+                Assert.AreEqual(1, handler.ErrorCount);
+                connection.Dispose();
+            });
+        }
+
+        [Test]
         public void StreamOutcome_FailAfterResponseStart_FaultsTheBodyAndSkipsOnResponseError()
         {
             AssertAsync.Run(async () =>

@@ -646,16 +646,17 @@ namespace TurboHTTP.Transport.Http2
                 await AwaitResponseCompletionOrCancellationAsync(stream)
                     .ConfigureAwait(false);
             }
-            // A request cancellation (or a cancel while the connection still runs) passes through the
-            // filter instead of a `catch (OperationCanceledException) { throw; }` clause: under IL2CPP a
-            // rethrow from an earlier clause of a filtered try is caught by the next clause (#320).
-            catch (Exception ex) when (
-                !(ex is OperationCanceledException &&
-                  (ct.IsCancellationRequested || !_cts.IsCancellationRequested)))
+            // One clause without a filter: under IL2CPP a rethrow from an earlier clause of a filtered try
+            // is caught by the next clause (#320).
+            catch (Exception ex)
             {
-                // Includes an OperationCanceledException raised by the connection token (the
-                // connection was failed or disposed): mapped to a network error below.
-                if (stream != null &&
+                // A request cancellation (or a cancel while the connection still runs) leaves unchanged
+                // below. An OperationCanceledException raised by the connection token (the connection was
+                // failed or disposed) is a failure, mapped to a network error below.
+                bool cancelled = ex is OperationCanceledException &&
+                    (ct.IsCancellationRequested || !_cts.IsCancellationRequested);
+                if (!cancelled &&
+                    stream != null &&
                     requestHeadersSent &&
                     !requestEndStreamSent &&
                     !ct.IsCancellationRequested)
@@ -700,17 +701,22 @@ namespace TurboHTTP.Transport.Http2
                     throw;
                 }
 
-                var failure = ClassifyDispatchFailure(ex, stream);
-                if (failure is Http2RetryableRequestException retryable &&
-                    stream != null &&
-                    !stream.TryClaimUnreportedFailure())
+                // Fail already queued OnResponseError for an earlier stream error: whatever ended the
+                // dispatch since (the faulted 100-continue wait, a DATA write failed by the closing
+                // connection, the request deadline), throwing it would report the request a second time or
+                // replay one the caller knows as failed (#1686, #1688). The completion says how the report
+                // went: delivered, the handler threw (HandlerCallbackException), or a cancellation came
+                // first and is still to be reported (OperationCanceledException).
+                if (stream != null && !stream.TryClaimUnreportedFailure())
                 {
-                    // The handler was told of an earlier stream error: a replay would send a request the
-                    // caller knows as failed (#1686).
-                    throw new UHttpException(retryable.HttpError);
+                    await stream.CompletionTask.ConfigureAwait(false);
+                    return;
                 }
 
-                throw failure;
+                if (cancelled)
+                    throw;
+
+                throw ClassifyDispatchFailure(ex, stream);
             }
             finally
             {
