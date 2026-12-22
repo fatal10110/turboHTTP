@@ -337,7 +337,7 @@ namespace TurboHTTP.Tests.WebSocket
                 IdleTimeout = TimeSpan.Zero,
                 MetricsUpdateMessageInterval = 1,
                 MetricsUpdateInterval = TimeSpan.Zero
-            };
+            }.AllowLoopbackCleartext();
         }
 
         private static async Task WithGuard(Task task, string message)

@@ -135,7 +135,7 @@ namespace TurboHTTP.Tests.WebSocket
                 ReceiveQueueCapacity = 32,
                 MetricsUpdateMessageInterval = 1,
                 MetricsUpdateInterval = TimeSpan.Zero
-            };
+            }.AllowLoopbackCleartext();
         }
 
         private static async Task<T> WaitWithTimeout<T>(Task<T> task, TimeSpan timeout, string errorMessage)

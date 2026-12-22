@@ -211,9 +211,8 @@ namespace TurboHTTP.Tests.WebSocket
                 CloseHandshakeTimeout = TimeSpan.FromMilliseconds(500),
                 PingInterval = TimeSpan.Zero,
                 PongTimeout = TimeSpan.FromMilliseconds(200),
-                ReceiveQueueCapacity = 4,
-                AllowCleartext = true
-            };
+                ReceiveQueueCapacity = 4
+            }.AllowLoopbackCleartext();
         }
 
         private sealed class StreamTransport : IWebSocketTransport

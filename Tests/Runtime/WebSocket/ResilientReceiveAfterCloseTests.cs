@@ -33,7 +33,8 @@ namespace TurboHTTP.Tests.WebSocket
                 await using var client = new ResilientWebSocketClient(peer);
                 var closed = WatchClosed(client);
 
-                await client.ConnectAsync(TestUri, new WebSocketConnectionOptions(), CancellationToken.None)
+                await client.ConnectAsync(
+                        TestUri, new WebSocketConnectionOptions().AllowLoopbackCleartext(), CancellationToken.None)
                     .ConfigureAwait(false);
 
                 // Nobody pulls until OnClosed: every message is queued when the connection ends.

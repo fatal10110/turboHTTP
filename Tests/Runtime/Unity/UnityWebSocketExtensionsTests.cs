@@ -427,10 +427,9 @@ namespace TurboHTTP.Tests.UnityModule
             {
                 Transport = new MockTransport(useDefaultFallback: true),
                 DisposeTransport = true,
-                AllowCleartext = true,
                 // No proxy from the machine's HTTP(S)_PROXY variables.
                 Proxy = new ProxySettings { UseEnvironmentVariables = false }
-            };
+            }.AllowLoopbackCleartext();
         }
 
         private static UHttpClient CreateClient() => new UHttpClient(CreateOptions());

@@ -200,7 +200,8 @@ namespace TurboHTTP.Tests.WebSocket
                 // Safety bound only: the refusal happens before the token is observed.
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                 var ex = AssertAsync.ThrowsAsync<WebSocketException>(
-                    () => connection.ConnectAsync(uri, transport, new WebSocketConnectionOptions(), cts.Token));
+                    () => connection.ConnectAsync(
+                        uri, transport, new WebSocketConnectionOptions().AllowLoopbackCleartext(), cts.Token));
 
                 Assert.AreEqual(WebSocketError.HandshakeFailed, ex.Error, ex.ToString());
                 Assert.IsFalse(ex.IsRetryable());
@@ -237,9 +238,8 @@ namespace TurboHTTP.Tests.WebSocket
             int port = ((IPEndPoint)listener.LocalEndpoint).Port;
             return new WebSocketConnectionOptions
             {
-                AllowCleartext = true,
                 ProxySettings = new WebSocketProxySettings(new Uri("http://127.0.0.1:" + port)),
-            };
+            }.AllowLoopbackCleartext();
         }
 
         // .NET and Unity Mono parse every InvalidUriHosts entry, so the client, not the Uri parser, must

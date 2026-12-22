@@ -147,7 +147,8 @@ namespace TurboHTTP.Tests.WebSocket
                 // The close-code predicate throws inside the loop's ShouldReconnect check: an unexpected fault the
                 // loop does not handle itself. (A delay above Task.Delay's limit no longer reaches the loop: the
                 // policy rejects it, #1142.)
-                var options = new WebSocketConnectionOptions().WithReconnection(new WebSocketReconnectPolicy(
+                var options = new WebSocketConnectionOptions().AllowLoopbackCleartext()
+                    .WithReconnection(new WebSocketReconnectPolicy(
                     maxRetries: 1,
                     initialDelay: TimeSpan.FromMilliseconds(1),
                     maxDelay: TimeSpan.FromMilliseconds(1),
@@ -173,7 +174,8 @@ namespace TurboHTTP.Tests.WebSocket
 
         private static WebSocketConnectionOptions CreateOptions(int maxRetries, TimeSpan delay)
         {
-            return new WebSocketConnectionOptions().WithReconnection(new WebSocketReconnectPolicy(
+            return new WebSocketConnectionOptions().AllowLoopbackCleartext()
+                .WithReconnection(new WebSocketReconnectPolicy(
                 maxRetries: maxRetries,
                 initialDelay: delay,
                 maxDelay: delay,

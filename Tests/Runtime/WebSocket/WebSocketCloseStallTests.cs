@@ -180,7 +180,7 @@ namespace TurboHTTP.Tests.WebSocket
                 CloseHandshakeTimeout = TimeSpan.FromSeconds(30),
                 PingInterval = TimeSpan.Zero,
                 IdleTimeout = TimeSpan.Zero
-            };
+            }.AllowLoopbackCleartext();
         }
 
         private static async Task AssertCompletesAsync(Task task, string what)

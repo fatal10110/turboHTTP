@@ -31,7 +31,7 @@ namespace TurboHTTP.Tests.WebSocket
                 using var peer = new InMemoryWebSocketPeer(clientReads: Http2FrameCodecSplitReadTests.Create(schedule));
                 using var client = new WebSocketClient(peer);
                 using var cts = new CancellationTokenSource(Guard);
-                await client.ConnectAsync(TestUri, new WebSocketConnectionOptions(), cts.Token);
+                await client.ConnectAsync(TestUri, new WebSocketConnectionOptions().AllowLoopbackCleartext(), cts.Token);
 
                 var medium = Pattern(300);    // 16-bit extended length (126)
                 var large = Pattern(70000);   // 64-bit extended length (127)
@@ -64,7 +64,7 @@ namespace TurboHTTP.Tests.WebSocket
                 using var cts = new CancellationTokenSource(Guard);
                 var closed = new TaskCompletionSource<WebSocketCloseCode>(TaskCreationOptions.RunContinuationsAsynchronously);
                 client.OnClosed += (code, _) => closed.TrySetResult(code);
-                await client.ConnectAsync(TestUri, new WebSocketConnectionOptions(), cts.Token);
+                await client.ConnectAsync(TestUri, new WebSocketConnectionOptions().AllowLoopbackCleartext(), cts.Token);
 
                 // Text, then continuation, then a final continuation; a Ping and an unsolicited Pong between the
                 // fragments (control frames may interleave, RFC 6455 section 5.4).

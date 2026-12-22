@@ -170,9 +170,8 @@ namespace TurboHTTP.Tests.WebSocket
                 CloseHandshakeTimeout = TimeSpan.FromMilliseconds(500),
                 PingInterval = TimeSpan.Zero,
                 PongTimeout = TimeSpan.FromMilliseconds(200),
-                ReceiveQueueCapacity = 4,
-                AllowCleartext = true
-            };
+                ReceiveQueueCapacity = 4
+            }.AllowLoopbackCleartext();
         }
 
         /// <summary>Returns one <see cref="TokenIgnoringStream"/>; writes succeed, reads never answer.</summary>

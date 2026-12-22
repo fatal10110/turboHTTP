@@ -130,7 +130,7 @@ namespace TurboHTTP.Tests.WebSocket
                     // Far beyond the guard: the old code waited for this and then lost the status.
                     HandshakeTimeout = TimeSpan.FromSeconds(60),
                     PingInterval = TimeSpan.Zero
-                };
+                }.AllowLoopbackCleartext();
 
                 var connection = new WebSocketConnection();
                 try
@@ -212,7 +212,7 @@ namespace TurboHTTP.Tests.WebSocket
                     HandshakeTimeout = TimeSpan.FromSeconds(30),
                     CloseHandshakeTimeout = TimeSpan.FromMilliseconds(500),
                     PingInterval = TimeSpan.Zero
-                };
+                }.AllowLoopbackCleartext();
                 options.WithReconnection(new WebSocketReconnectPolicy(
                     maxRetries: 5,
                     initialDelay: TimeSpan.FromMilliseconds(10),

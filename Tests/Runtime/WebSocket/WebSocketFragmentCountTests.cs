@@ -174,7 +174,7 @@ namespace TurboHTTP.Tests.WebSocket
                 CloseHandshakeTimeout = TimeSpan.FromMilliseconds(500),
                 PingInterval = TimeSpan.Zero,
                 IdleTimeout = TimeSpan.Zero
-            };
+            }.AllowLoopbackCleartext();
         }
     }
 }

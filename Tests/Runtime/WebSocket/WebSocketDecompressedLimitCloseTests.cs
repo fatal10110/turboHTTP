@@ -33,7 +33,7 @@ namespace TurboHTTP.Tests.WebSocket
                     CloseHandshakeTimeout = TimeSpan.FromMilliseconds(500),
                     PingInterval = TimeSpan.Zero,
                     IdleTimeout = TimeSpan.Zero
-                }.WithExtension(() => new PerMessageDeflateExtension(
+                }.AllowLoopbackCleartext().WithExtension(() => new PerMessageDeflateExtension(
                     new PerMessageDeflateOptions(compressionThreshold: 0),
                     maxMessageSize: 64));
 
