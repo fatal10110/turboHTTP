@@ -32,6 +32,28 @@ namespace TurboHTTP.Tests.Core
         }
 
         [Test]
+        public void AbandonedByteArray_IsCountedAndReturnedOneIsNot()
+        {
+            var begin = PoolLeakCheck.Begin();
+            ByteArrayPool.Return(ByteArrayPool.Rent(256));
+            Assert.AreEqual(0, PoolCounters.Capture().ArraysAbandonedSince(begin));
+
+            ByteArrayPool.Abandon(ByteArrayPool.Rent(256));
+            Assert.AreEqual(1, PoolCounters.Capture().ArraysAbandonedSince(begin),
+                "a dropped response's finalizer leaves this trace (#1655)");
+        }
+
+        [Test]
+        public void ArrayOfAnEarlierTestAbandonedLater_IsNotCounted()
+        {
+            var earlierTestsArray = ByteArrayPool.Rent(256);
+            var begin = PoolLeakCheck.Begin();
+            ByteArrayPool.Abandon(earlierTestsArray);
+
+            Assert.AreEqual(0, PoolCounters.Capture().ArraysAbandonedSince(begin));
+        }
+
+        [Test]
         public void ArrayReturnedByBackgroundWork_SettlesWithinTheBound()
         {
             AssertAsync.Run(async () =>
