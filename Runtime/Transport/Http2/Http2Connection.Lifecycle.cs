@@ -385,6 +385,11 @@ namespace TurboHTTP.Transport.Http2
             if (!TrackAndRemoveActiveStreamForReset(streamId, stream))
                 return; // Another path already ended the stream (and sent its RST_STREAM).
 
+            // The reset ends the upload too (RFC 9113 Section 5.1). Before it is written, so no DATA follows
+            // it, and it wakes a sender that waits for window: nothing else would, and the dispatch keeps the
+            // request body from being released until it ends (#1686).
+            stream.AbortRequestBody();
+
             try
             {
                 await SendRstStreamAsync(streamId, Http2ErrorCode.Cancel).ConfigureAwait(false);

@@ -109,6 +109,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A final non-2xx response during an HTTP/1.1 upload now stops the body over TLS and for large buffered
   bodies, not only for streamed cleartext bodies. Connections to HTTP/1.0 peers are closed after each
   response.
+- A leased or stream request body is kept until its send has finished internally, so an HTTP/2 upload that goes
+  on after an early response no longer sends bytes of a buffer that is back in its pool. After a streaming send
+  the body may be released shortly after `Dispose`, on another thread. Disposing an incomplete HTTP/2 response
+  ends an upload that waits for window, and a request whose error was reported is not sent again (#1686).
 - HTTP/2 ends an upload blocked on flow control after a complete response with `RST_STREAM(NO_ERROR)`, and a
   `Host` header sets `:authority` (two values or an invalid one fail with `InvalidRequest`).
 - `Dispose()` of a streaming response drains an unread HTTP/1.1 body like `DisposeAsync()`.

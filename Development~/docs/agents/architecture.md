@@ -63,6 +63,11 @@ recorded in the PR and in this table.
   pooled, #62), and `Dispose`/`SendBufferedAsync` end the lease. The lease completes (owned body disposed)
   exactly once, after dispose, the end of the send and every response hold (#148); a stale reference
   always throws `ObjectDisposedException`.
+- The request body is held per dispatch, on the body itself (`TryHoldForDispatch`, taken and released by
+  `DispatchCompletion`, and by the HTTP/2 dispatch for the body it uploads, which an interceptor may have
+  replaced): an upload may outlive the response, and copies of a request share its body, so a
+  disposed body stays readable and keeps its pooled memory until the dispatch task has ended (#1686). An
+  interceptor's task must therefore not end before the dispatches it started with that body.
 
 ## Transport
 

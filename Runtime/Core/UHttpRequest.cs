@@ -534,7 +534,10 @@ namespace TurboHTTP.Core
         /// <summary>
         /// Releases the request. For a client-created request this ends the lease: owned body content is
         /// disposed once the in-flight send (if any) has finished and every response referencing the request
-        /// has been disposed. Calling it more than once is a no-op.
+        /// has been disposed. For any request, the content is also kept until the send has finished internally.
+        /// A streaming send returns its response before that, over HTTP/1.1 and HTTP/2 and even when the whole
+        /// body was sent, so a stream or a leased buffer may be released shortly after this call, on another
+        /// thread. Calling it more than once is a no-op.
         /// </summary>
         public void Dispose()
         {
@@ -639,6 +642,17 @@ namespace TurboHTTP.Core
 
             Interlocked.Exchange(ref _sendInProgress, 0);
             TryCompleteLease();
+        }
+
+        /// <summary>
+        /// Takes a dispatch hold on the body this request sends (<see cref="UHttpRequestBody.TryHoldForDispatch"/>)
+        /// and returns the body, or null when the content is released already. The hold is on the body, not
+        /// on this request, because copies of a request share its body and only one of them owns it (#1686).
+        /// </summary>
+        internal UHttpRequestBody HoldContentForDispatch()
+        {
+            var content = _content;
+            return content != null && content.TryHoldForDispatch() ? content : null;
         }
 
         internal void RetainForResponse()

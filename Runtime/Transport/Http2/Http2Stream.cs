@@ -672,6 +672,14 @@ namespace TurboHTTP.Transport.Http2
             ThreadPool.QueueUserWorkItem(s_invokeResponseError, this);
         }
 
+        /// <summary>
+        /// Called by the dispatch before it leaves with a failure the transport may answer with a replay.
+        /// Returns false when <see cref="Fail"/> already queued OnResponseError for the handler: the caller is
+        /// told that the request failed, so it must not be sent again. Otherwise the claim stands, and a later
+        /// <see cref="Fail"/> reports nothing.
+        /// </summary>
+        public bool TryClaimUnreportedFailure() => Interlocked.Exchange(ref _responseErrorQueued, 1) == 0;
+
         void IValueTaskSource.GetResult(short token) => _completionSource.GetResult(token);
 
         ValueTaskSourceStatus IValueTaskSource.GetStatus(short token) => _completionSource.GetStatus(token);

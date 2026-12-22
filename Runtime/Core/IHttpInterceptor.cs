@@ -13,6 +13,8 @@ namespace TurboHTTP.Core
         /// constructor validates the chain before it creates a transport, and every plugin
         /// registration or unregistration recomposes the pipeline. Implementations must therefore
         /// be side-effect free and return an equivalent dispatch function on every call.
+        /// The task of the returned dispatch function must not complete before every dispatch it started
+        /// through <paramref name="next"/> has: the request body is released once it completes.
         /// </remarks>
         /// <param name="next">The next dispatch function in the pipeline.</param>
         /// <returns>

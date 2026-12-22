@@ -11,8 +11,8 @@ namespace TurboHTTP.Core
 {
     /// <summary>
     /// Body of a <see cref="UHttpRequest"/>. A body is single-owner: the request that holds it disposes it.
-    /// Disposing it while a send is reading it is safe: the release of its resources is deferred until
-    /// the read session ends. Implementations are <see cref="EmptyRequestBody"/>, <see cref="BufferedRequestBody"/>,
+    /// Disposing it while a send still uses it is safe: the release of its resources is deferred until
+    /// that send no longer reads it. Implementations are <see cref="EmptyRequestBody"/>, <see cref="BufferedRequestBody"/>,
     /// <see cref="OwnedMemoryRequestBody"/>, <see cref="StreamRequestBody"/> and <see cref="FactoryRequestBody"/>.
     /// </summary>
     /// <remarks>
@@ -26,6 +26,12 @@ namespace TurboHTTP.Core
         private static readonly string[] EmptyDeclaredTrailerNames = Array.Empty<string>();
         private int _activeSession;
         private int _openedNonReplayable;
+
+        // #1686: dispatches that may still read this body, whichever request (the caller's, or a copy that
+        // shares the body) they were given. Dispose, the end of a read session and the end of a dispatch each
+        // write their own field with a full fence (Interlocked) and only then read the other two, so the last
+        // of them sees the body disposed and unused and releases it; DisposeCoreOnce runs once at most.
+        private int _dispatchHolds;
         private int _disposed;
         private int _resourcesDisposed;
         private int _sessionFaulted;
@@ -185,6 +191,41 @@ namespace TurboHTTP.Core
             }
         }
 
+        /// <summary>
+        /// Called before a dispatch that may read this body starts: until the matching
+        /// <see cref="ReleaseDispatchHold"/> the body stays readable and keeps its resources, even when its
+        /// owner disposes it (#1686: an upload may outlive the response, RFC 9113 Section 8.1). Returns
+        /// <c>false</c>, taking no hold, when the body is disposed already.
+        /// </summary>
+        internal bool TryHoldForDispatch()
+        {
+            Interlocked.Increment(ref _dispatchHolds);
+            if (Volatile.Read(ref _disposed) == 0)
+                return true;
+
+            // Dispose may have seen this hold and left the release to it.
+            ReleaseDispatchHold();
+            return false;
+        }
+
+        /// <summary>
+        /// Ends one hold of <see cref="TryHoldForDispatch"/>. Releases the resources when the body was
+        /// disposed meanwhile and nothing else uses it. Never throws: the owner that disposed the body has
+        /// returned, so no caller is left to report a failing release to.
+        /// </summary>
+        internal void ReleaseDispatchHold()
+        {
+            Interlocked.Decrement(ref _dispatchHolds);
+            try
+            {
+                ReleaseResourcesIfUnused();
+            }
+            catch (Exception ex)
+            {
+                TurboDiagnostics.Log("[TurboHTTP] Releasing a request body after its dispatch failed", ex);
+            }
+        }
+
         internal RequestBodyReadSession CreateReadSession(
             Stream stream,
             long? contentLength,
@@ -198,25 +239,27 @@ namespace TurboHTTP.Core
                 FailSession);
         }
 
-        /// <summary>Disposes the body. Idempotent; when a send is reading the body, the release of its resources waits until that read ends.</summary>
+        /// <summary>Disposes the body. Idempotent; while a send may still read the body, the release of its resources waits until that send has ended.</summary>
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
                 return;
 
-            if (Volatile.Read(ref _activeSession) == 0)
-                DisposeCoreOnce();
+            ReleaseResourcesIfUnused();
         }
 
-        /// <summary>Releases resources the body owns. Called at most once, after the last read session has ended.</summary>
+        /// <summary>Releases resources the body owns. Called at most once, after the last send that may read the body has ended.</summary>
         protected virtual void DisposeCore()
         {
         }
 
-        /// <summary>Throws <see cref="ObjectDisposedException"/> when the body was disposed.</summary>
+        /// <summary>
+        /// Throws <see cref="ObjectDisposedException"/> when the body was disposed, unless a send that started
+        /// before that may still read it.
+        /// </summary>
         protected void ThrowIfDisposed()
         {
-            if (Volatile.Read(ref _disposed) != 0)
+            if (Volatile.Read(ref _disposed) != 0 && Volatile.Read(ref _dispatchHolds) == 0)
                 throw new ObjectDisposedException(GetType().Name);
         }
 
@@ -305,9 +348,18 @@ namespace TurboHTTP.Core
         private void ReleaseSession()
         {
             Interlocked.Exchange(ref _activeSession, 0);
+            ReleaseResourcesIfUnused();
+        }
 
-            if (Volatile.Read(ref _disposed) != 0)
+        // Called right after an Interlocked write to _disposed, _activeSession or _dispatchHolds.
+        private void ReleaseResourcesIfUnused()
+        {
+            if (Volatile.Read(ref _disposed) != 0 &&
+                Volatile.Read(ref _activeSession) == 0 &&
+                Volatile.Read(ref _dispatchHolds) == 0)
+            {
                 DisposeCoreOnce();
+            }
         }
 
         private void FailSession()

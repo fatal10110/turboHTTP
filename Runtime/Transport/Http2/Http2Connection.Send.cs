@@ -514,8 +514,8 @@ namespace TurboHTTP.Transport.Http2
 
                     // Zero-copy: pass the body slice directly — no intermediate ArrayPool copy.
                     // Http2FrameCodec.WriteFrameAsync accepts ReadOnlyMemory<byte> and writes
-                    // it straight to the network stream. Request body ownership stays on
-                    // UHttpRequest until the outer request lifecycle ends.
+                    // it straight to the network stream. The dispatch hold on the body keeps this
+                    // memory out of its pool, even when the request is disposed meanwhile (#1686).
                     // Debit BEFORE the write, still under _writeLock (RFC 9113 Section 6.9.1). Once
                     // the frame is on the wire the peer may legally answer with a WINDOW_UPDATE for it;
                     // the read loop must see the debited window or a window already at 2^31-1 would
