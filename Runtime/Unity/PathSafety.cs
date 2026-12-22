@@ -6,7 +6,6 @@ using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
-using TurboHTTP.Core.Internal;
 using UnityEngine;
 
 namespace TurboHTTP.Unity

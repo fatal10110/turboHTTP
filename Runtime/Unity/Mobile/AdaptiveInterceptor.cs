@@ -54,10 +54,7 @@ namespace TurboHTTP.Unity.Mobile
             {
                 var adaptedTimeout = AdaptTimeout(request.Timeout, timeoutMultiplier, _policy.MinTimeout, _policy.MaxTimeout);
                 if (adaptedTimeout != request.Timeout)
-                {
-                    requestForNext = request.CreateDerived();
-                    requestForNext.SetTimeoutInternal(adaptedTimeout);
-                }
+                    requestForNext = request.CreateDerived(adaptedTimeout);
             }
 
             context.SetState("adaptive.quality", snapshot.Quality);
@@ -69,12 +66,11 @@ namespace TurboHTTP.Unity.Mobile
 
             // Copy on the context while it is dispatched, caller's request restored after on every
             // path, copy disposed when next() fails synchronously, faults or is cancelled (#758, #980).
-            await RequestRewriteDispatch.DispatchAsync(
+            await context.DispatchDerivedAsync(
                 next,
                 request,
                 requestForNext,
                 adaptiveHandler,
-                context,
                 cancellationToken).ConfigureAwait(false);
         }
 
@@ -83,7 +79,8 @@ namespace TurboHTTP.Unity.Mobile
         /// the timeout itself: <paramref name="maxTimeout"/> caps a lengthened timeout but never
         /// shortens one (a non-positive value means no fixed cap), and <paramref name="minTimeout"/>
         /// floors a shortened timeout but never lengthens one. So a multiplier &gt;= 1 never returns
-        /// less than <paramref name="timeout"/>. Infinite (<see cref="Timeout.InfiniteTimeSpan"/>)
+        /// less than <paramref name="timeout"/>, and a positive timeout never becomes zero, which is not
+        /// a valid request timeout. Infinite (<see cref="Timeout.InfiniteTimeSpan"/>)
         /// and other non-positive timeouts are returned unchanged.
         /// </summary>
         internal static TimeSpan AdaptTimeout(TimeSpan timeout, double multiplier, TimeSpan minTimeout, TimeSpan maxTimeout)
@@ -108,7 +105,9 @@ namespace TurboHTTP.Unity.Mobile
                 return upper;
             if (scaledTicks <= lower.Ticks)
                 return lower;
-            return TimeSpan.FromTicks((long)scaledTicks);
+
+            // Truncating less than one tick gives zero when minTimeout is not positive.
+            return TimeSpan.FromTicks(Math.Max(1L, (long)scaledTicks));
         }
 
         private static double GetTimeoutMultiplier(NetworkQuality quality)
