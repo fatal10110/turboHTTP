@@ -216,7 +216,7 @@ namespace TurboHTTP.Tests.Core
                 Assert.IsTrue(source.TryDetachBufferedBody(out var body));
 
                 await source.DisposeAsync();
-                body.DisposeOwnedResources();
+                body.Dispose();
 
                 Assert.AreEqual(0, source.DisposeAsyncCount);
             });

@@ -232,7 +232,7 @@ namespace TurboHTTP.Auth
                     throw new ArgumentException("Auth token must not contain CR or LF characters");
 
                 authorization = BuildAuthorizationValue(token);
-                requestForNext = request.CopyWithSharedContent();
+                requestForNext = request.CreateDerived();
                 try
                 {
                     requestForNext.WithHeader("Authorization", authorization);
@@ -257,7 +257,7 @@ namespace TurboHTTP.Auth
 
             // Copy on the context while it is dispatched, caller's request restored after (also
             // before a 401 retry), copy disposed when next() fails (#758).
-            await RequestRewriteDispatch.DispatchAsync(next, request, requestForNext, handler, context, cancellationToken)
+            await context.DispatchDerivedAsync(next, request, requestForNext, handler, cancellationToken)
                 .ConfigureAwait(false);
         }
 
@@ -481,8 +481,8 @@ namespace TurboHTTP.Auth
                     Rejected = true;
                     // RFC 9110 section 11.6.1: the challenge's content is not the caller's. Bounded
                     // in bytes as well as time (#1494).
-                    await ResponseBodyDiscardHelper
-                        .DiscardBoundedAsync(body, context, _dispatchCancellationToken, RejectedResponseDiscardTimeout)
+                    await context
+                        .DiscardResponseBodyAsync(body, RejectedResponseDiscardTimeout, _dispatchCancellationToken)
                         .ConfigureAwait(false);
                     return;
                 }

@@ -3,7 +3,6 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using TurboHTTP.Core;
-using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Retry
 {
@@ -13,11 +12,11 @@ namespace TurboHTTP.Retry
     /// </summary>
     public class RetryPolicy
     {
-        // The default set is Core's (UHttpError.DefaultRetryableStatusCodes: 500, 502, 503, 504), so
-        // UHttpError.IsRetryable and the policy agree (#512). The arrays are never mutated after
-        // assignment, so copies share them safely. They stay above DefaultPolicy: static
-        // initializers run in textual order.
-        private static readonly int[] DefaultRetryableStatusCodes = UHttpError.DefaultRetryableStatusCodes;
+        // RFC 9110 section 15.6: these can pass on a retry; 501, 505 and 511 do not (#513). The same set
+        // UHttpError.IsRetryable uses (#512); Retry sees no Core internals (#76), so a test keeps the two
+        // equal. The arrays are never mutated after assignment, so copies share them safely. They stay
+        // above DefaultPolicy: static initializers run in textual order.
+        private static readonly int[] DefaultRetryableStatusCodes = { 500, 502, 503, 504 };
         private static readonly ReadOnlyCollection<int> DefaultRetryableStatusCodesView =
             Array.AsReadOnly(DefaultRetryableStatusCodes);
 
@@ -259,7 +258,7 @@ namespace TurboHTTP.Retry
             if (UseJitter && delayMs > 0d)
             {
                 double halfDelayMs = delayMs / 2d;
-                delayMs = halfDelayMs + (BackoffJitter.NextDouble() * halfDelayMs);
+                delayMs = halfDelayMs + (RetryJitter.NextDouble() * halfDelayMs);
             }
 
             if (minimumDelayOverride.HasValue && minimumDelayOverride.Value > TimeSpan.Zero)

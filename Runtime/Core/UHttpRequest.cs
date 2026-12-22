@@ -150,6 +150,8 @@ namespace TurboHTTP.Core
             _timeoutExplicit = timeout.HasValue;
         }
 
+        // Copies the headers and the metadata it is given: they stay the caller's. The fields are validated
+        // unless they come from another request (#573).
         private UHttpRequest(
             HttpMethod method,
             Uri uri,
@@ -158,17 +160,40 @@ namespace TurboHTTP.Core
             bool ownsContent,
             TimeSpan? timeout,
             IReadOnlyDictionary<string, object> metadata)
+            : this(
+                method,
+                uri ?? throw new ArgumentNullException(nameof(uri)),
+                HttpHeaders.CreateRequestFields(headers),
+                content,
+                ownsContent,
+                timeout ?? TimeSpan.FromSeconds(30),
+                metadata != null
+                    ? new Dictionary<string, object>(metadata)
+                    : new Dictionary<string, object>(),
+                timeoutExplicit: false)
+        {
+        }
+
+        // Takes ownership of the headers (a request-field collection) and the metadata dictionary without
+        // copying them (#569): the caller passes fresh copies and keeps no reference to either.
+        private UHttpRequest(
+            HttpMethod method,
+            Uri uri,
+            HttpHeaders ownedHeaders,
+            UHttpRequestBody content,
+            bool ownsContent,
+            TimeSpan timeout,
+            Dictionary<string, object> ownedMetadata,
+            bool timeoutExplicit)
         {
             Method = method;
-            Uri = uri ?? throw new ArgumentNullException(nameof(uri));
-            // Copies the fields, validating them unless they come from another request (#573).
-            _headers = HttpHeaders.CreateRequestFields(headers);
+            Uri = uri;
+            _headers = ownedHeaders;
             _content = content ?? new EmptyRequestBody();
             _ownsContent = ownsContent;
-            Timeout = timeout ?? TimeSpan.FromSeconds(30);
-            _metadata = metadata != null
-                ? new Dictionary<string, object>(metadata)
-                : new Dictionary<string, object>();
+            Timeout = timeout;
+            _metadata = ownedMetadata;
+            _timeoutExplicit = timeoutExplicit;
             _hasManagedTrailerHeader = _content != null && _content.TrailerProvider != null ? 1 : 0;
             if (_hasManagedTrailerHeader != 0)
                 SyncManagedTrailerHeader();
@@ -183,14 +208,12 @@ namespace TurboHTTP.Core
             return new UHttpRequest(
                 Method,
                 Uri,
-                _headers,
+                HttpHeaders.CreateRequestFields(_headers),
                 Content.CloneDetached(),
                 ownsContent: true,
                 Timeout,
-                new Dictionary<string, object>(_metadata))
-            {
-                _timeoutExplicit = _timeoutExplicit
-            };
+                new Dictionary<string, object>(_metadata),
+                _timeoutExplicit);
         }
 
         /// <summary>
@@ -771,25 +794,17 @@ namespace TurboHTTP.Core
             return this;
         }
 
-        // The name the built-in interceptors still use for CreateDerived() (#76).
-        internal UHttpRequest CopyWithSharedContent()
-        {
-            return CreateDerived();
-        }
-
         private UHttpRequest CreateDerivedCore(TimeSpan timeout)
         {
             return new UHttpRequest(
                 Method,
                 Uri,
-                _headers,
+                HttpHeaders.CreateRequestFields(_headers),
                 Content,
                 ownsContent: false,
                 timeout,
-                new Dictionary<string, object>(_metadata))
-            {
-                _timeoutExplicit = _timeoutExplicit
-            };
+                new Dictionary<string, object>(_metadata),
+                _timeoutExplicit);
         }
 
         internal static UHttpRequest CreateDerived(
