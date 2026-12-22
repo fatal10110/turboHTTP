@@ -207,6 +207,12 @@ public sealed class TurboHTTP.Core.ProxySettings
   public bool AllowPlaintextProxyAuth { get; set; }
   public bool UseEnvironmentVariables { get; set; }
   public void Validate()
+public enum TurboHTTP.Core.RedirectRefusalReason : int
+  HopLimitExceeded = 0
+  HttpsDowngrade = 2
+  InvalidLocation = 4
+  LoopDetected = 1
+  NonReplayableBody = 3
 public enum TurboHTTP.Core.RequestBodyReplayability : int
   NonReplayable = 2
   Replayable = 0
@@ -345,6 +351,7 @@ public class TurboHTTP.Core.UHttpError
   public .ctor(TurboHTTP.Core.UHttpErrorType type, string message, System.Exception innerException, System.Nullable<System.Net.HttpStatusCode> statusCode, TurboHTTP.Core.HttpHeaders responseHeaders)
   public System.Exception InnerException { get; }
   public System.Nullable<System.Net.HttpStatusCode> StatusCode { get; }
+  public System.Nullable<TurboHTTP.Core.RedirectRefusalReason> RedirectRefusal { get; }
   public TurboHTTP.Core.HttpHeaders ResponseHeaders { get; }
   public TurboHTTP.Core.UHttpErrorType Type { get; }
   public bool IsRetryable()

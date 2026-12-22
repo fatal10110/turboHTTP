@@ -20,7 +20,6 @@ namespace TurboHTTP.WebSocket
         private readonly WebSocketConnectionOptions _boundOptions;
 
         private IWebSocketTransport _transport;
-        private bool _ownsTransport;
         private WebSocketConnection _connection;
         private WebSocketConnectionOptions _options;
         private CancellationTokenSource _listenerCts;
@@ -57,13 +56,13 @@ namespace TurboHTTP.WebSocket
         /// <inheritdoc />
         public event Action<ConnectionQuality> OnConnectionQualityChanged;
 
-        /// <summary>Creates a client that uses the transport registered with <see cref="WebSocketTransportFactory"/>; that transport is created at connect and disposed by the client.</summary>
+        /// <summary>Creates a client that uses the transport registered with <see cref="WebSocketTransportFactory"/>; each connect creates its own transport, which the client disposes (see the lifetime remarks of <see cref="IWebSocketTransport"/>).</summary>
         public WebSocketClient()
             : this(null, null)
         {
         }
 
-        /// <summary>Creates a client over <paramref name="transport"/>; the caller keeps ownership of the transport.</summary>
+        /// <summary>Creates a client over <paramref name="transport"/>; the caller keeps ownership of the transport, and the client never disposes it.</summary>
         public WebSocketClient(IWebSocketTransport transport)
             : this(transport ?? throw new ArgumentNullException(nameof(transport)), null)
         {
@@ -245,8 +244,7 @@ namespace TurboHTTP.WebSocket
                     _connection = null;
                 }
 
-                if (_ownsTransport)
-                    DisposeTransportIfOwned();
+                DisposeTransportIfOwned();
 
                 // #208: a new delivery queue per connection; the previous one is released here. The pass-through
                 // inner client of a resilient client has none (#1099).
@@ -274,18 +272,15 @@ namespace TurboHTTP.WebSocket
                 connection.ConnectionQualityChanged += HandleConnectionQualityChanged;
                 _connection = connection;
 
-                if (_providedTransport != null)
-                {
-                    transport = _providedTransport;
-                    _ownsTransport = false;
-                }
-                else
-                {
-                    transport = CreateDefaultTransport(options.TlsBackend);
-                    _ownsTransport = true;
-                }
-
+                // #1570: a factory transport serves this connect only and is disposed by this client; a supplied one
+                // is the caller's to dispose.
+                transport = _providedTransport ?? CreateDefaultTransport(options.TlsBackend);
                 _transport = transport;
+
+                // #1570: Dispose does not take _sync. It sets _disposed and then takes _transport, so one that missed
+                // the transport published above is seen here (a full fence on both sides) and it is released now.
+                if (Interlocked.CompareExchange(ref _disposed, 0, 0) != 0)
+                    DisposeTransportIfOwned();
             }
 
             // Outside the lock: a canceled listener may resume inline and run user callbacks.
@@ -293,6 +288,8 @@ namespace TurboHTTP.WebSocket
 
             try
             {
+                ThrowIfDisposed();
+
                 // #1099: the connection's queue is a one-message hand-off; the delivery queue holds the budget.
                 await connection.ConnectAsync(
                     uri,
@@ -803,12 +800,9 @@ namespace TurboHTTP.WebSocket
 
         private void DisposeTransportIfOwned()
         {
-            if (!_ownsTransport)
-                return;
-
-            var transport = Interlocked.Exchange(ref _transport, null);
-            _ownsTransport = false;
-            transport?.Dispose();
+            // A supplied transport is the caller's. The exchange makes the disposal of a factory transport once-only.
+            if (_providedTransport == null)
+                Interlocked.Exchange(ref _transport, null)?.Dispose();
         }
 
         private void CompleteAndDrainQueue(Exception error)

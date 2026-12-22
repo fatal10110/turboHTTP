@@ -13,6 +13,8 @@ namespace TurboHTTP.Core
         /// was exceeded on the wire. A buffered response over
         /// <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/> or the HTTP/2
         /// <see cref="Http2Options.MaxResponseBodySize"/> cap is <see cref="LimitExceeded"/> instead.
+        /// Also malformed response content: a compressed body that is truncated or corrupt fails with this
+        /// type, like a truncated uncompressed one. Retryable.
         /// </summary>
         NetworkError,
 
@@ -39,7 +41,11 @@ namespace TurboHTTP.Core
         /// </summary>
         Cancelled,
 
-        /// <summary>Invalid request configuration</summary>
+        /// <summary>
+        /// Not retryable. Invalid request configuration, or a redirect the redirect interceptor of the
+        /// Middleware module refused to follow. Only a redirect refusal sets
+        /// <see cref="UHttpError.RedirectRefusal"/>, which says why.
+        /// </summary>
         InvalidRequest,
 
         /// <summary>Unexpected exception</summary>
@@ -47,11 +53,34 @@ namespace TurboHTTP.Core
 
         /// <summary>
         /// Not retryable. A size limit configured on the client was exceeded, for example a buffered
-        /// response body larger than <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. The
+        /// response body larger than <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/> or a
+        /// compressed body over a size limit of the Middleware module's decompression interceptor. The
         /// same request would exceed it again, so retrying only repeats the download; raise the limit or
         /// use a streaming API instead.
         /// </summary>
         LimitExceeded
+    }
+
+    /// <summary>
+    /// Why a redirect response was not followed (<see cref="UHttpError.RedirectRefusal"/>). New reasons may
+    /// be added, so handle an unknown value like any other refusal.
+    /// </summary>
+    public enum RedirectRefusalReason
+    {
+        /// <summary>The chain already followed the configured maximum number of redirects.</summary>
+        HopLimitExceeded,
+
+        /// <summary>The chain came back to a target it had already followed with the same method.</summary>
+        LoopDetected,
+
+        /// <summary>The redirect leads from <c>https</c> to <c>http</c> and downgrades are not allowed.</summary>
+        HttpsDowngrade,
+
+        /// <summary>The redirect must resend the request body, and the body can be sent only once.</summary>
+        NonReplayableBody,
+
+        /// <summary>The <c>Location</c> header of the redirect is not a valid URI reference.</summary>
+        InvalidLocation
     }
 
     /// <summary>
@@ -92,6 +121,15 @@ namespace TurboHTTP.Core
         /// response yourself (<c>SendBufferedAsync</c>) when you need the exact body.
         /// </summary>
         public string ResponseBody { get; }
+
+        /// <summary>
+        /// Why the redirect interceptor of the Middleware module refused to follow a redirect, or null
+        /// when this error is not such a refusal. When set, <see cref="Type"/> is
+        /// <see cref="UHttpErrorType.InvalidRequest"/>. A redirect chain that runs out of time is a
+        /// <see cref="UHttpErrorType.Timeout"/>, and an error of a hop that was followed (for example a
+        /// target scheme the transport does not support) is that hop's own error; both leave this null.
+        /// </summary>
+        public RedirectRefusalReason? RedirectRefusal { get; }
 
         /// <summary>
         /// Initializes a new instance of the <see cref="UHttpError"/> class.
@@ -136,6 +174,16 @@ namespace TurboHTTP.Core
             : this(type, message, null, statusCode)
         {
             ResponseBody = responseBody;
+        }
+
+        /// <summary>
+        /// A refused redirect (<see cref="RedirectRefusal"/>). The message carries no user-info, query or
+        /// raw <c>Location</c> value.
+        /// </summary>
+        internal UHttpError(RedirectRefusalReason redirectRefusal, string message, Exception innerException)
+            : this(UHttpErrorType.InvalidRequest, message, innerException)
+        {
+            RedirectRefusal = redirectRefusal;
         }
 
         // RFC 9110 section 15.6: 500, 502, 503 and 504 describe conditions that can pass; 501, 505
