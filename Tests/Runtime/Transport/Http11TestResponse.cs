@@ -45,14 +45,12 @@ namespace TurboHTTP.Tests.Transport
         }
 
         /// <summary>
-        /// Reads a response, the body <paramref name="readSize"/> bytes at a time. The body source reports a
-        /// fault as a NetworkError; this checks that mapping and rethrows the fault itself, so a test names one
-        /// exception type whether the head or the body is at fault.
+        /// Reads a response. The body source reports a fault as a NetworkError; this checks that mapping and
+        /// rethrows the fault itself, so a test names one exception type whether the head or the body is at fault.
         /// </summary>
         internal static async Task<Http11TestResponse> ReadAsync(
             Stream stream,
-            HttpMethod method = HttpMethod.GET,
-            int readSize = 4096)
+            HttpMethod method = HttpMethod.GET)
         {
             using var head = await Http11ResponseParser.ParseHeadAsync(stream, method, CancellationToken.None)
                 .ConfigureAwait(false);
@@ -62,7 +60,7 @@ namespace TurboHTTP.Tests.Transport
             try
             {
                 var body = new MemoryStream();
-                var buffer = new byte[readSize];
+                var buffer = new byte[4096];
                 int read;
                 while ((read = await source.ReadAsync(buffer, CancellationToken.None).ConfigureAwait(false)) > 0)
                     body.Write(buffer, 0, read);
