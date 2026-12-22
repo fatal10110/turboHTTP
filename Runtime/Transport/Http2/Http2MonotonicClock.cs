@@ -30,7 +30,10 @@ namespace TurboHTTP.Transport.Http2
             return elapsedTimestampTicks >= ToTimestampTicks(timeoutMilliseconds);
         }
 
-        private static long ToTimestampTicks(long milliseconds)
+        /// <summary>The timestamp ticks of a duration, rounded up: 0 only for zero or less.</summary>
+        internal static long ToTimestampTicks(TimeSpan duration) => ToTimestampTicks(duration.TotalMilliseconds);
+
+        private static long ToTimestampTicks(double milliseconds)
         {
             if (milliseconds <= 0)
                 return 0;

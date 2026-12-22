@@ -120,10 +120,9 @@ namespace TurboHTTP.Transport.Internal
                         UHttpErrorType.NetworkError,
                         DescribeResponseFailure(response),
                         response));
-                case IOException io:
-                    return new UHttpException(new UHttpError(UHttpErrorType.NetworkError, io.Message, io));
-                case SocketException socketError:
-                    return new UHttpException(new UHttpError(UHttpErrorType.NetworkError, socketError.Message, socketError));
+                case IOException _:
+                case SocketException _:
+                    return TransportFailure.NetworkError(ex);
                 default:
                     return null;
             }

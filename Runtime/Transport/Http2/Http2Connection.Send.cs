@@ -801,7 +801,7 @@ namespace TurboHTTP.Transport.Http2
             List<(string Name, string Value)> fields = null;
             foreach (var name in trailers.Names)
             {
-                if (TrailerFieldValidator.IsProhibitedRequestTrailer(name))
+                if (TrailerFieldValidator.IsProhibitedTrailer(name))
                     continue;
 
                 var lowerName = ToLowerAsciiHeaderName(name);

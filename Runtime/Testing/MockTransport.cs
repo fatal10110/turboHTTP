@@ -361,7 +361,7 @@ namespace TurboHTTP.Testing
                         }
                         catch (OperationCanceledException) when (deadline.Expired)
                         {
-                            safeHandler.OnResponseError(CreateTimeout(request), context);
+                            safeHandler.OnResponseError(RequestTimeoutError.Create(request.Timeout), context);
                             return;
                         }
                     }
@@ -410,7 +410,7 @@ namespace TurboHTTP.Testing
                     if (ex is OperationCanceledException)
                     {
                         // The handler observed the deadline token (#1074).
-                        safeHandler.OnResponseError(CreateTimeout(request), context);
+                        safeHandler.OnResponseError(RequestTimeoutError.Create(request.Timeout), context);
                     }
                     else if (ex is UHttpException httpError)
                     {
@@ -503,15 +503,8 @@ namespace TurboHTTP.Testing
             if (!deadlineExpired)
                 return false;
 
-            handler.OnResponseError(CreateTimeout(request), context);
+            handler.OnResponseError(RequestTimeoutError.Create(request.Timeout), context);
             return true;
-        }
-
-        private static UHttpException CreateTimeout(UHttpRequest request)
-        {
-            return new UHttpException(new UHttpError(
-                UHttpErrorType.Timeout,
-                $"Request timed out after {request.Timeout.TotalSeconds}s"));
         }
 
         private static UHttpResponse CreateResponse(

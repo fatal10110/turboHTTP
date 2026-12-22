@@ -299,7 +299,7 @@ namespace TurboHTTP.Files
             if (s.Length == 0) return false;
             foreach (var c in s)
             {
-                if (!IsTChar(c)) return false;
+                if (!HttpFieldSyntax.IsTokenChar(c)) return false;
             }
 
             return true;
@@ -362,7 +362,7 @@ namespace TurboHTTP.Files
         private static bool SkipToken(string s, ref int i)
         {
             var start = i;
-            while (i < s.Length && IsTChar(s[i])) i++;
+            while (i < s.Length && HttpFieldSyntax.IsTokenChar(s[i])) i++;
             return i > start;
         }
 
@@ -394,35 +394,6 @@ namespace TurboHTTP.Files
             }
 
             return false; // unterminated
-        }
-
-        // RFC 9110 section 5.6.2 tchar.
-        private static bool IsTChar(char c)
-        {
-            if (c >= 'A' && c <= 'Z') return true;
-            if (c >= 'a' && c <= 'z') return true;
-            if (c >= '0' && c <= '9') return true;
-            switch (c)
-            {
-                case '!':
-                case '#':
-                case '$':
-                case '%':
-                case '&':
-                case '\'':
-                case '*':
-                case '+':
-                case '-':
-                case '.':
-                case '^':
-                case '_':
-                case '`':
-                case '|':
-                case '~':
-                    return true;
-                default:
-                    return false;
-            }
         }
 
         /// <summary>
