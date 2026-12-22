@@ -11,6 +11,7 @@ namespace TurboHTTP.Tests.Core
     /// <summary>
     /// #1382: an explicit proxy address with user information is rejected without echoing it.
     /// #1089: proxy credentials that Basic cannot send (RFC 7617 section 2) are rejected.
+    /// #1659: a ProxySettings set directly in the request metadata gets the same check at the send.
     /// #551: an unusable environment proxy fails the send, not the request builder, and the
     /// environment is read once per client.
     /// </summary>
@@ -156,6 +157,108 @@ namespace TurboHTTP.Tests.Core
 
             using var request = new UHttpRequest(HttpMethod.GET, new Uri("http://api-1513.example/x"));
             AssertRejectedWithoutEcho(() => request.WithProxy(settings));
+        }
+
+        // ---- #1659: a ProxySettings set directly in the metadata skips Validate() ----
+
+        [TestCase("al:ice", "raw-secret-1659")]
+        [TestCase("alice\r\nX-Injected: 1", "raw-secret-1659")]
+        [TestCase("alice", "raw-secret\u007F-1659")]
+        public void RawMetadataSettings_CredentialsBasicCannotSend_FailTheSendWithoutEcho(string user, string password)
+        {
+            AssertRawSendRejectedWithoutEcho(new NetworkCredential(user, password));
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void RawMetadataSettings_NulInCredentials_FailTheSendWithoutEcho(bool inUserName)
+        {
+            AssertRawSendRejectedWithoutEcho(inUserName
+                ? new NetworkCredential("al" + Nul + "ice", "raw-secret-1659")
+                : new NetworkCredential("alice", "raw-secret" + Nul + "-1659"));
+        }
+
+        [Test]
+        public void RawMetadataSettings_PasswordCutAtNul_FailTheSendWithoutEcho()
+        {
+            // As in PasswordCutAtNul_IsRejectedByEveryEntryPoint: Password returns "raw-secret" on every runtime.
+            using var secure = new SecureString();
+            foreach (var c in "raw-secret" + Nul + "-1659")
+                secure.AppendChar(c);
+
+            AssertRawSendRejectedWithoutEcho(new NetworkCredential("alice", secure));
+        }
+
+        [Test]
+        public void RawMetadataSettings_UnsendableCredentials_AreRejectedLikeValidate_BypassedOrWithoutConsent()
+        {
+            var bypassed = NulSettings(new NetworkCredential("al:ice", "raw-secret-1659"));
+            bypassed.BypassList = new[] { "api-1659.example" };
+            AssertDispatchRejectedWithoutEcho(bypassed);
+
+            var withoutConsent = NulSettings(new NetworkCredential("al:ice", "raw-secret-1659"));
+            withoutConsent.AllowPlaintextProxyAuth = false;
+            AssertDispatchRejectedWithoutEcho(withoutConsent);
+        }
+
+        [Test]
+        public void RawMetadataSettings_SendableOrNoCredentials_AreHonoured()
+        {
+            var withCredentials = NulSettings(new NetworkCredential("alice", "p:\u00E4ss"));
+            Assert.AreSame(withCredentials, ResolveMetadataValue(withCredentials));
+
+            var withoutCredentials = NulSettings(null);
+            Assert.AreSame(withoutCredentials, ResolveMetadataValue(withoutCredentials));
+        }
+
+        [Test]
+        public void WithProxyOverride_CredentialsAreNotCheckedAgainAtDispatch()
+        {
+            // WithProxy never stores unsendable credentials. Building the override by hand shows that the
+            // dispatch does no credential check for it: WithProxy has already validated the copy.
+            var settings = NulSettings(new NetworkCredential("al:ice", "raw-secret-1659"));
+
+            Assert.AreSame(settings, ResolveMetadataValue(new RequestProxyOverride(settings)));
+        }
+
+        private static ProxySettings ResolveMetadataValue(object value)
+        {
+            using var request = new UHttpRequest(HttpMethod.GET, new Uri("http://api-1659.example/x"));
+            request.WithMetadata(RequestMetadataKeys.ProxySettings, value);
+            return RequestProxyResolver.ResolveForDispatch(request);
+        }
+
+        private static void AssertDispatchRejectedWithoutEcho(ProxySettings settings)
+        {
+            AssertInvalidRequestWithoutEcho(Assert.Throws<UHttpException>(() => ResolveMetadataValue(settings)));
+        }
+
+        private static void AssertRawSendRejectedWithoutEcho(NetworkCredential credential)
+        {
+            using var client = new UHttpClient(new UHttpClientOptions
+            {
+                Transport = new RawSocketTransport(),
+                DisposeTransport = true
+            });
+
+            // Loopback, so that a missing check cannot reach a public network.
+            var settings = NulSettings(credential);
+            settings.Address = new Uri("http://127.0.0.1:9");
+            using var request = client.Get("http://api-1659.example/x");
+            request.WithMetadata(RequestMetadataKeys.ProxySettings, settings);
+
+            AssertInvalidRequestWithoutEcho(
+                AssertAsync.ThrowsAsync<UHttpException>(async () => await request.SendBufferedAsync()));
+        }
+
+        private static void AssertInvalidRequestWithoutEcho(UHttpException ex)
+        {
+            Assert.AreEqual(UHttpErrorType.InvalidRequest, ex.HttpError.Type, ex.HttpError.Message);
+            StringAssert.Contains("RFC 7617", ex.HttpError.Message);
+            StringAssert.DoesNotContain("alice", ex.ToString());
+            StringAssert.DoesNotContain("al:ice", ex.ToString());
+            StringAssert.DoesNotContain("al" + Nul + "ice", ex.ToString());
+            StringAssert.DoesNotContain("raw-secret", ex.ToString());
         }
 
         [TestCase("p\u00E4ss:w\u00F6rd \u20AC")]

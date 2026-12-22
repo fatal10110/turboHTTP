@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
+using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.WebSocket
 {
@@ -596,12 +597,12 @@ namespace TurboHTTP.WebSocket
             }
             finally
             {
-                EndConnectEvent();
+                await EndConnectEventAsync().ConfigureAwait(false);
             }
         }
 
         // Clears the in-flight connect event and raises the OnClosed a close deferred while it ran (#1103).
-        private void EndConnectEvent()
+        private async Task EndConnectEventAsync()
         {
             bool raiseDeferred;
             WebSocketCloseCode code;
@@ -617,11 +618,18 @@ namespace TurboHTTP.WebSocket
             }
 
             if (raiseDeferred)
+            {
+                await new ThreadPoolHop(); // #1652: this can still be the ConnectAsync caller's stack.
                 InvokeClosed(code, reason);
+            }
         }
 
         private async Task RunReceivePumpAsync(IWebSocketClient client, CancellationToken ct)
         {
+            // #1652: messages (or the close) already received would otherwise raise OnMessage and OnClosed on the
+            // stack of the ConnectAsync call that starts the pump. Once per connection, not per message.
+            await new ThreadPoolHop();
+
             // The session's queue, swapped only by a ConnectAsync that first waits for this pump to end (#1100).
             var terminalError = await _receiver
                 .PumpAsync(client.ReceiveAsync, _receiver.Queue, ResetReconnectAttempts, ct)
