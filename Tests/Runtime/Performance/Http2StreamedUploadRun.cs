@@ -19,7 +19,7 @@ namespace TurboHTTP.Tests.Performance
     /// completes synchronously and the whole upload runs on the calling thread. The request, its read session,
     /// the connection and the stream are created outside the measured section. Engine-free: the Unity gate
     /// (<c>StreamingAllocationGateTests.Http2Upload.cs</c>) and the .NET harness
-    /// (<see cref="Http2StreamedUploadAllocationTests"/>) share it.
+    /// (<c>Http2StreamedUploadAllocationTests</c>) share it.
     /// </summary>
     internal sealed class Http2StreamedUploadRun : IDisposable
     {

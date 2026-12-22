@@ -1,8 +1,6 @@
+#if NETCOREAPP
 using System;
-using System.Reflection;
-using System.Runtime.InteropServices;
 using NUnit.Framework;
-using TurboHTTP.Tests.Transport;
 
 namespace TurboHTTP.Tests.Performance
 {
@@ -10,9 +8,9 @@ namespace TurboHTTP.Tests.Performance
     /// #1263, engine-free half of the HTTP/2 streamed-upload allocation gate: on .NET (the Unity-free
     /// <c>unit</c> job) <c>GC.GetAllocatedBytesForCurrentThread</c> counts exactly the calling thread, so the
     /// upload must allocate nothing per DATA frame (the precise budget of the HTTP/1.1 upload gates; code
-    /// compiled without optimization has the documented state-machine budget below). Unity
-    /// runtimes skip it: the Unity gates in <c>StreamingAllocationGateTests.Http2Upload.cs</c> measure there
-    /// with the meter that runtime supports.
+    /// compiled without optimization has the documented state-machine budget below). Compiled for .NET only,
+    /// so it is not a counted skip on Unity runtimes: the Unity gates in
+    /// <c>StreamingAllocationGateTests.Http2Upload.cs</c> measure there with the meter that runtime supports.
     /// </summary>
     [TestFixture]
     public sealed class Http2StreamedUploadAllocationTests
@@ -30,8 +28,6 @@ namespace TurboHTTP.Tests.Performance
         [TestCase(false)]
         public void Http2StreamedUpload_DotNet_AllocatesNothingPerDataFrame(bool knownLength)
         {
-            var counter = PreciseThreadCounter();
-
             using (var warmup = new Http2StreamedUploadRun(knownLength))
             {
                 warmup.Send();
@@ -42,9 +38,9 @@ namespace TurboHTTP.Tests.Performance
             for (var round = 0; round < Rounds; round++)
             {
                 using var run = new Http2StreamedUploadRun(knownLength);
-                long start = counter();
+                long start = GC.GetAllocatedBytesForCurrentThread();
                 run.Send();
-                long allocated = counter() - start;
+                long allocated = GC.GetAllocatedBytesForCurrentThread() - start;
 
                 run.AssertFraming();
                 rounds.AddRound(allocated, run.DataFrames);
@@ -62,42 +58,6 @@ namespace TurboHTTP.Tests.Performance
                 " bytes per DATA frame (smallest of " + Rounds + " rounds, budget " + budget + "), " +
                 rounds.Describe());
         }
-
-        /// <summary>
-        /// The per-thread allocation counter of .NET, or a skip: Unity's Mono returns 0 there and IL2CPP before
-        /// Unity 6 rounds it and counts other threads (#426, #438), and both are measured by the Unity gate.
-        /// </summary>
-        private static Func<long> PreciseThreadCounter()
-        {
-#if ENABLE_IL2CPP && !UNITY_EDITOR
-            TestRequirements.IgnoreEnvironment(
-                "IL2CPP players are measured by the Unity gate StreamingAllocationGateTests.Http2StreamedUpload*.");
-#endif
-            if (Type.GetType("Mono.Runtime") != null ||
-                !RuntimeInformation.FrameworkDescription.StartsWith(".NET ", StringComparison.Ordinal))
-            {
-                TestRequirements.IgnoreEnvironment(
-                    "Only .NET has an exact per-thread allocation counter; the Unity gate " +
-                    "StreamingAllocationGateTests.Http2StreamedUpload* measures this runtime.");
-            }
-
-            var method = typeof(GC).GetMethod(
-                "GetAllocatedBytesForCurrentThread",
-                BindingFlags.Public | BindingFlags.Static,
-                null,
-                Type.EmptyTypes,
-                null);
-            if (method == null)
-                TestRequirements.IgnoreEnvironment("GC.GetAllocatedBytesForCurrentThread is not available.");
-
-            var counter = (Func<long>)Delegate.CreateDelegate(typeof(Func<long>), method);
-            long before = counter();
-            var probe = new byte[1024];
-            GC.KeepAlive(probe);
-            if (counter() - before < probe.Length)
-                TestRequirements.IgnoreEnvironment("GC.GetAllocatedBytesForCurrentThread does not count here.");
-
-            return counter;
-        }
     }
 }
+#endif

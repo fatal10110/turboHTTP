@@ -38,8 +38,24 @@ namespace TurboHTTP.Transport.Http2
         /// write lock was taken (<see cref="SendControlFrameAsync"/>); the caller then withdraws the
         /// credit it applied.
         /// </summary>
-        private Task<bool> SendStreamWindowUpdateAsync(int streamId, int increment) =>
+        private Task<bool> SendStreamWindowUpdateAsync(int streamId, int increment)
+        {
+            // Tested here, not in OnStreamChunkConsumedAsync: awaiting the hook there adds 24 bytes to a state
+            // machine that unoptimized (development) builds allocate for every consumed chunk (#1518).
+            var hook = Volatile.Read(ref TestHookBeforeStreamWindowUpdate);
+            return hook == null
+                ? SendStreamWindowUpdateFrameAsync(streamId, increment)
+                : SendStreamWindowUpdateAfterHookAsync(hook, streamId, increment);
+        }
+
+        private Task<bool> SendStreamWindowUpdateFrameAsync(int streamId, int increment) =>
             SendControlFrameAsync(CreateWindowUpdateFrame(streamId, increment), skipIfStreamClosedForReceive: true);
+
+        private async Task<bool> SendStreamWindowUpdateAfterHookAsync(Func<int, Task> hook, int streamId, int increment)
+        {
+            await hook(streamId).ConfigureAwait(false);
+            return await SendStreamWindowUpdateFrameAsync(streamId, increment).ConfigureAwait(false);
+        }
 
         /// <summary>
         /// The read loop's GOAWAY before it fails the connection on a connection error (RFC 9113
@@ -323,10 +339,6 @@ namespace TurboHTTP.Transport.Http2
                 bool sent;
                 try
                 {
-                    var hook = Volatile.Read(ref TestHookBeforeStreamWindowUpdate);
-                    if (hook != null)
-                        await hook(streamId).ConfigureAwait(false);
-
                     sent = await SendStreamWindowUpdateAsync(streamId, flowControlledLength).ConfigureAwait(false);
                 }
                 catch (Exception ex)
@@ -349,9 +361,9 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// Test seam (#1565): awaited by <see cref="OnStreamChunkConsumedAsync"/> with the stream id after
-        /// its early closed-for-receive check and before the WINDOW_UPDATE is sent, so a test can reset
-        /// the stream in that gap. Always null outside tests.
+        /// Test seam (#1565): awaited by <see cref="SendStreamWindowUpdateAsync"/> with the stream id, after the
+        /// early closed-for-receive check in <see cref="OnStreamChunkConsumedAsync"/> and before the
+        /// WINDOW_UPDATE is sent, so a test can reset the stream in that gap. Always null outside tests.
         /// </summary>
         internal Func<int, Task> TestHookBeforeStreamWindowUpdate;
 

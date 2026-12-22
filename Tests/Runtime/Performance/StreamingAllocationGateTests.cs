@@ -14,7 +14,6 @@ using TurboHTTP.Core;
 using TurboHTTP.Middleware;
 using TurboHTTP.Testing;
 using TurboHTTP.Tests.Transport;
-using TurboHTTP.Tests.Transport.Http2.Helpers;
 using TurboHTTP.Transport.Http1;
 using TurboHTTP.Transport.Http2;
 using TurboHTTP.Transport.Tcp;
@@ -28,13 +27,10 @@ namespace TurboHTTP.Tests.Performance
     {
         private const int Http11ChunkBytes = 1024;
         private const int Http11ChunkCount = 1024;
-        private const int Http2ChunkBytes = 1024;
-        private const int Http2ChunkCount = 512;
         private const int DecompressionChunkBytes = 4096;
         private const int MeasurementRounds = 5;
 
         private static readonly byte[] s_http11Payload = CreatePatternBytes(Http11ChunkBytes * Http11ChunkCount);
-        private static readonly byte[] s_http2Chunk = CreatePatternBytes(Http2ChunkBytes);
         private static readonly byte[] s_decompressedPayload = CreatePatternBytes(512 * 1024);
         private static readonly byte[] s_compressedPayload = CompressGzip(s_decompressedPayload);
         private const int CacheStreamingBodyBytes = 2 * 1024 * 1024;
@@ -45,8 +41,8 @@ namespace TurboHTTP.Tests.Performance
         // new per-read allocation still fails them; restore 32 / 32 / 768 once #434 removes those allocations.
         // The unoptimized budgets are what the Test Runner's development players measure (#438): with the
         // optimizer off every async method on the read path allocates its state machine, 72 B per call on the
-        // Linux Mono player and about 98 on arm64 IL2CPP. Linux Mono: 694 B/read here, 1349 chunked, 394 HTTP/2,
-        // 4327-4348 decompression (#434). arm64 IL2CPP: 705, 1371, 411, 4104-4127 (#416).
+        // Linux Mono player and about 98 on arm64 IL2CPP. Linux Mono: 694 B/read here, 1349 chunked,
+        // 4327-4348 decompression (#434). arm64 IL2CPP: 705, 1371, 4104-4127 (#416). HTTP/2: Http2ReadBudget.
         [UnityTest]
         public IEnumerator Http11StreamingRead_SteadyStateManagedBytesPerRead_StaysWithinBudget()
         {
@@ -58,10 +54,27 @@ namespace TurboHTTP.Tests.Performance
         [UnityTest]
         public IEnumerator Http2StreamingRead_SteadyStateManagedBytesPerRead_StaysWithinBudget()
         {
-            return MeasureScenario(
-                CreateHttp2Target,
-                new AllocationBudget(precise: 0, optimizedFrame: 32, unoptimizedMonoFrame: 416, unoptimizedIl2CppFrame: 432));
+            return MeasureScenario(CreateHttp2Target, Http2ReadBudget);
         }
+
+        // HTTP/2 reads, with and without trailers (#1518). The unoptimized cost is three state machines per read;
+        // their object sizes, from the fields and each runtime's async builder layout, in bytes:
+        //                                Mono   IL2CPP
+        //   ReadAsync                    184    192
+        //   CompleteDetachedChunkAsync    96     96
+        //   OnStreamChunkConsumedAsync   104    112
+        //   sum                          384    400
+        // The same sums are 416 / 432 for 2026-12-19 and 440 / 464 for 2026-12-21, when the Win64 players measured
+        // 419 / 436 and 443 / 468, 3-4 B per read more (on .NET the end-of-body read adds 2.9 B per read). So
+        // 387 / 404 is expected here; no player has measured this version yet, the next host run confirms it. The
+        // margin (13 / 12 B) is below the smallest managed object (24 B). The growth it replaces was a second await
+        // expression in ReadAsync (32 B, #1455) and a test hook awaited in OnStreamChunkConsumedAsync (24 B Mono,
+        // 32 B IL2CPP, #1575); Http2StreamingReadAllocationTests now fails on such a step on .NET.
+        private static readonly AllocationBudget Http2ReadBudget = new AllocationBudget(
+            precise: 0,
+            optimizedFrame: 32,
+            unoptimizedMonoFrame: 400,
+            unoptimizedIl2CppFrame: 416);
 
         [UnityTest]
         public IEnumerator DecompressionStreamingRead_KnownAllocationPoint_StaysWithinBudget()
@@ -384,60 +397,13 @@ namespace TurboHTTP.Tests.Performance
 
         private static MeasuredReadTarget CreateHttp2Target()
         {
-            var request = new UHttpRequest(HttpMethod.GET, new Uri("https://phase22a.local/http2"));
-            var context = new RequestContext(request);
-            var connection = new Http2Connection(
-                Stream.Null,
-                new Http2Options(),
-                new StreamingOptions
-                {
-                    DefaultHttp2PerStreamReceiveBufferBytes = Http2ChunkBytes * Http2ChunkCount
-                });
-            var stream = new Http2Stream();
-            stream.Initialize(
-                1,
-                request,
-                NoOpHttpHandler.Instance,
-                context,
-                65535,
-                65535,
-                connection);
+            return CreateHttp2Target("http2_streaming_body_source_read", withTrailers: false);
+        }
 
-            var source = new Http2ResponseBodySource(
-                connection,
-                stream,
-                Http2ChunkBytes * (long)Http2ChunkCount,
-                completed: false);
-
-            for (var i = 0; i < Http2ChunkCount; i++)
-            {
-                Assert.AreEqual(
-                    Http2ResponseBodyEnqueueResult.Accepted,
-                    source.TryEnqueueData(
-                        s_http2Chunk,
-                        0,
-                        s_http2Chunk.Length,
-                        flowControlledLength: 0));
-            }
-
-            source.Complete();
-
-            return new MeasuredReadTarget(
-                "http2_streaming_body_source_read",
-                Http2ChunkBytes,
-                buffer => source.ReadAsync(buffer, CancellationToken.None).GetAwaiter().GetResult(),
-                () =>
-                {
-                    try
-                    {
-                        source.DisposeAsync().GetAwaiter().GetResult();
-                    }
-                    finally
-                    {
-                        request.Dispose();
-                        connection.Dispose();
-                    }
-                });
+        private static MeasuredReadTarget CreateHttp2Target(string name, bool withTrailers)
+        {
+            var run = new Http2StreamingReadRun(withTrailers);
+            return new MeasuredReadTarget(name, Http2StreamingReadRun.ChunkBytes, run.Read, run.Dispose);
         }
 
         private static MeasuredReadTarget CreateDecompressionTarget()
