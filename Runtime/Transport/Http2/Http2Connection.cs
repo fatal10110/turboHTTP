@@ -700,7 +700,17 @@ namespace TurboHTTP.Transport.Http2
                     throw;
                 }
 
-                throw ClassifyDispatchFailure(ex, stream);
+                var failure = ClassifyDispatchFailure(ex, stream);
+                if (failure is Http2RetryableRequestException retryable &&
+                    stream != null &&
+                    !stream.TryClaimUnreportedFailure())
+                {
+                    // The handler was told of an earlier stream error: a replay would send a request the
+                    // caller knows as failed (#1686).
+                    throw new UHttpException(retryable.HttpError);
+                }
+
+                throw failure;
             }
             finally
             {

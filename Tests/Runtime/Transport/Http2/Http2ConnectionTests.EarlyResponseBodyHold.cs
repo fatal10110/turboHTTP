@@ -57,6 +57,85 @@ namespace TurboHTTP.Tests.Transport.Http2
                 owner => new BodyReplacingInterceptor(owner)));
         }
 
+        /// <summary>
+        /// The caller disposes an incomplete response while the upload waits for window the server never grants:
+        /// that ends the upload, so its body is released without another frame from the server.
+        /// </summary>
+        [Test]
+        public void IncompleteResponseDisposed_UploadBlockedOnWindow_EndsDispatchAndReleasesBody()
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var cts = new CancellationTokenSource(10000);
+                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token);
+                var serverCodec = new Http2FrameCodec(serverStream);
+                await WriteSettingsAndReadAckAsync(
+                    serverCodec, BuildSettingsPayload(Http2SettingId.InitialWindowSize, 0), cts.Token);
+                var transport = new ConnectionTransport(conn);
+                using var client = new UHttpClient(
+                    new UHttpClientOptions { Transport = transport, DisposeTransport = true });
+                var owner = new OverwritingMemoryOwner(4096, HeldBodyByte);
+
+                var send = client.Post("https://test.example.com/upload").WithLeasedBody(owner)
+                    .SendStreamingAsync(cts.Token).AsTask();
+                var headers = await ReadFrameMatchingAsync(
+                    serverCodec, f => f.Type == Http2FrameType.Headers, cts.Token);
+                await serverCodec.WriteFrameAsync(BuildResponseHeadersFrame(headers.StreamId, 200), cts.Token);
+                var response = await WithWatchdogResult(send, cts.Token);
+                await WaitForConditionAsync(
+                    () => ReadConnectionField<TaskCompletionSource<bool>>(conn, "_sendWindowSignal") != null, cts.Token);
+
+                response.Dispose();
+
+                await AssertResetAsync(serverCodec, headers.StreamId, Http2ErrorCode.Cancel, cts.Token);
+                await WithWatchdog(transport.Dispatch, cts.Token);
+                await WithWatchdog(owner.Released, cts.Token);
+                Assert.AreEqual(1, owner.DisposeCount);
+                Assert.IsTrue(conn.IsAlive);
+            });
+        }
+
+        /// <summary>
+        /// The server resets the stream during a DATA write and the caller gets the error; then the connection
+        /// closes, which fails the write. The dispatch must not offer the request for a replay: the caller was
+        /// told that it failed (the PUT would otherwise be sent again on another connection).
+        /// </summary>
+        [Test]
+        public void StreamErrorReported_ThenConnectionCloses_DispatchFailureIsNotReplayable()
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var cts = new CancellationTokenSource(10000);
+                GatedWriteStream clientStream = null;
+                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(
+                    cts.Token, wrapClientStream: inner => clientStream = new GatedWriteStream(inner));
+                var serverCodec = new Http2FrameCodec(serverStream);
+                var transport = new ConnectionTransport(conn);
+                using var client = new UHttpClient(
+                    new UHttpClientOptions { Transport = transport, DisposeTransport = true });
+                var owner = new OverwritingMemoryOwner(4096, HeldBodyByte);
+
+                var dataHeld = clientStream.BlockWrite(count => count > 1024);
+                var send = client.Put("https://test.example.com/upload").WithLeasedBody(owner)
+                    .SendBufferedAsync(cts.Token).AsTask();
+                await WithWatchdog(dataHeld, cts.Token);
+                int streamId = GetActiveStreams(conn).Keys.Single();
+                await serverCodec.WriteFrameAsync(
+                    BuildRstStreamFrame(streamId, Http2ErrorCode.InternalError), cts.Token);
+                await TestHelpers.AssertThrowsAsync<UHttpException>(() => WithWatchdog(send, cts.Token));
+                Assert.IsFalse(transport.Dispatch.IsCompleted, "the DATA write is still held");
+                Assert.AreEqual(0, owner.DisposeCount, "the held write reads the body");
+
+                conn.Dispose();
+
+                // The exact type: Http2RetryableRequestException derives from it.
+                await TestHelpers.AssertThrowsAsync<UHttpException>(
+                    () => WithWatchdog(transport.Dispatch, cts.Token));
+                await WithWatchdog(owner.Released, cts.Token);
+                Assert.AreEqual(1, owner.DisposeCount);
+            });
+        }
+
         private async Task UploadSurvivesDisposeAsync(
             bool clientCreated,
             bool rewritingInterceptor,
@@ -150,9 +229,11 @@ namespace TurboHTTP.Tests.Transport.Http2
 
             public ConnectionTransport(Http2Connection connection) => _connection = connection;
 
+            public Task Dispatch { get; private set; }
+
             public Task DispatchAsync(
                 UHttpRequest request, IHttpHandler handler, RequestContext context, CancellationToken cancellationToken)
-                => _connection.DispatchAsync(request, handler, context, cancellationToken);
+                => Dispatch = _connection.DispatchAsync(request, handler, context, cancellationToken);
 
             public void Dispose() => _connection.Dispose();
         }
