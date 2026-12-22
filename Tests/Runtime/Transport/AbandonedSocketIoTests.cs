@@ -174,8 +174,8 @@ namespace TurboHTTP.Tests.Transport
             var stream = new AbandonedReadStream();
             RunOrderingTest(stream, async () =>
             {
-                var reader = new Http11ResponseParser.BufferedStreamReader(stream);
-                reader.MarkHeadComplete();
+                var reader = new BufferedStreamReader(stream);
+                reader.BeginBody();
                 using var cts = new CancellationTokenSource();
                 var read = reader.EnsureBufferedAsync(cts.Token);
                 await AssertCompletesAsync(stream.ReadPending, "the body read never started");
@@ -192,9 +192,11 @@ namespace TurboHTTP.Tests.Transport
             RunOrderingTest(stream, async () =>
             {
                 using var cts = new CancellationTokenSource();
-                var head = new ParsedResponseHead(new Http11ResponseParser.BufferedStreamReader(stream))
+                var reader = new BufferedStreamReader(stream);
+                reader.BeginBody();
+                var head = new ParsedResponseHead(reader)
                 {
-                    StatusCode = (HttpStatusCode)407,
+                    StatusCode = 407,
                     Headers = HttpHeaders.Empty,
                     KeepAlive = true,
                     BodyKind = Http11ResponseBodyKind.ContentLength,

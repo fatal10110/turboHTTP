@@ -406,19 +406,20 @@ namespace TurboHTTP.Tests.Transport.Http1
             Http11ResponseBodyKind kind,
             long? contentLength,
             bool keepAlive = false) =>
-            NewSource(new Http11ResponseParser.BufferedStreamReader(stream), stream, socket, kind, contentLength, keepAlive);
+            NewSource(new BufferedStreamReader(stream), stream, socket, kind, contentLength, keepAlive);
 
         private static Http11ResponseBodySource NewSource(
-            Http11ResponseParser.BufferedStreamReader reader,
+            BufferedStreamReader reader,
             AbandonedReadStream stream,
             Socket socket,
             Http11ResponseBodyKind kind,
             long? contentLength,
             bool keepAlive)
         {
+            reader.BeginBody();
             var head = new ParsedResponseHead(reader)
             {
-                StatusCode = HttpStatusCode.OK,
+                StatusCode = 200,
                 Headers = HttpHeaders.Empty,
                 KeepAlive = keepAlive,
                 BodyKind = kind,

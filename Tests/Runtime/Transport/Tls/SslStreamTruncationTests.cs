@@ -118,7 +118,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 .ConfigureAwait(false);
             try
             {
-                Assert.AreEqual(HttpStatusCode.OK, parsed.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.OK, parsed.StatusCode);
                 var collected = new MemoryStream();
                 foreach (var segment in parsed.EnumerateBodySegments())
                     collected.Write(segment.ToArray(), 0, segment.Length);

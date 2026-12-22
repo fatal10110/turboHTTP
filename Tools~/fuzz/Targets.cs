@@ -144,9 +144,11 @@ namespace TurboHTTP.Tools.Fuzz
 
             int readSize = ReadSize(data[0]);
             using var stream = new MemoryStream(data, 1, data.Length - 1, writable: false);
-            using var head = new ParsedResponseHead(new Http11ResponseParser.BufferedStreamReader(stream))
+            var reader = new BufferedStreamReader(stream);
+            reader.BeginBody();
+            using var head = new ParsedResponseHead(reader)
             {
-                StatusCode = HttpStatusCode.OK,
+                StatusCode = 200,
                 Headers = HttpHeaders.Empty,
                 KeepAlive = false,
                 BodyKind = Http11ResponseBodyKind.Chunked

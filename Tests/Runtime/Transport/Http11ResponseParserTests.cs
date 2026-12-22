@@ -126,7 +126,7 @@ namespace TurboHTTP.Tests.Transport
             {
                 var response = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Test: A\r\n\r\nHello";
                 var parsed = await ParseAsync(response);
-                Assert.AreEqual(HttpStatusCode.OK, parsed.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.OK, parsed.StatusCode);
                 Assert.AreEqual("A", parsed.Headers.Get("X-Test"));
                 Assert.AreEqual("Hello", Encoding.ASCII.GetString(parsed.Body.Span));
             }).GetAwaiter().GetResult();
@@ -139,7 +139,7 @@ namespace TurboHTTP.Tests.Transport
             {
                 var response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
                 var parsed = await ParseAsync(response);
-                Assert.AreEqual(HttpStatusCode.NotFound, parsed.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.NotFound, parsed.StatusCode);
             }).GetAwaiter().GetResult();
         }
 
@@ -150,7 +150,7 @@ namespace TurboHTTP.Tests.Transport
             {
                 var response = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
                 var parsed = await ParseAsync(response);
-                Assert.AreEqual(HttpStatusCode.InternalServerError, parsed.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.InternalServerError, parsed.StatusCode);
             }).GetAwaiter().GetResult();
         }
 
@@ -365,7 +365,7 @@ namespace TurboHTTP.Tests.Transport
                 var response = "HTTP/1.1 100 Continue\r\n\r\n" +
                                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
                 var parsed = await ParseAsync(response);
-                Assert.AreEqual(HttpStatusCode.OK, parsed.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.OK, parsed.StatusCode);
             }).GetAwaiter().GetResult();
         }
 
@@ -453,7 +453,7 @@ namespace TurboHTTP.Tests.Transport
             var line = new string('a', 8200) + "\r\n";
             var bytes = Encoding.ASCII.GetBytes(line);
             using var ms = new MemoryStream(bytes);
-            using var reader = new Http11ResponseParser.BufferedStreamReader(ms);
+            using var reader = new BufferedStreamReader(ms);
             AssertAsync.ThrowsAsync<Http11ResponseException>(async () =>
                 await reader.ReadLineAsync(CancellationToken.None, Http11ResponseParser.MaxHeaderLineLength));
         }
@@ -612,7 +612,7 @@ namespace TurboHTTP.Tests.Transport
             {
                 var response = "HTTP/1.1 200\r\nContent-Length: 0\r\n\r\n";
                 var parsed = await ParseAsync(response);
-                Assert.AreEqual(HttpStatusCode.OK, parsed.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.OK, parsed.StatusCode);
             }).GetAwaiter().GetResult();
         }
 
@@ -623,7 +623,7 @@ namespace TurboHTTP.Tests.Transport
             {
                 var response = "HTTP/1.1 200 \r\nContent-Length: 0\r\n\r\n";
                 var parsed = await ParseAsync(response);
-                Assert.AreEqual(HttpStatusCode.OK, parsed.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.OK, parsed.StatusCode);
             }).GetAwaiter().GetResult();
         }
 
@@ -634,7 +634,7 @@ namespace TurboHTTP.Tests.Transport
             {
                 var response = "HTTP/1.1 200 All Good Here\r\nContent-Length: 0\r\n\r\n";
                 var parsed = await ParseAsync(response);
-                Assert.AreEqual(HttpStatusCode.OK, parsed.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.OK, parsed.StatusCode);
             }).GetAwaiter().GetResult();
         }
 
@@ -767,7 +767,7 @@ namespace TurboHTTP.Tests.Transport
                 var raw = "HTTP/1.1 200 OK\r\nX-One: A\r\nX-Two: B\r\nContent-Length: 5\r\n\r\nHello";
                 var parsed = await ParseFragmentedAsync(Encoding.ASCII.GetBytes(raw), new[] { 2, 3, 1, 4 });
 
-                Assert.AreEqual(HttpStatusCode.OK, parsed.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.OK, parsed.StatusCode);
                 Assert.AreEqual("A", parsed.Headers.Get("X-One"));
                 Assert.AreEqual("B", parsed.Headers.Get("X-Two"));
                 Assert.AreEqual("Hello", Encoding.ASCII.GetString(parsed.Body.Span));
@@ -782,7 +782,7 @@ namespace TurboHTTP.Tests.Transport
                 var raw = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Test: value\r\n\r\nHello";
                 var parsed = await ParseViaHeadStagesAsync(Encoding.ASCII.GetBytes(raw));
 
-                Assert.AreEqual(HttpStatusCode.OK, parsed.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.OK, parsed.StatusCode);
                 Assert.AreEqual("value", parsed.Headers.Get("X-Test"));
                 Assert.AreEqual("Hello", Encoding.ASCII.GetString(parsed.Body.Span));
             }).GetAwaiter().GetResult();
@@ -797,7 +797,7 @@ namespace TurboHTTP.Tests.Transport
                 // Forces boundaries inside CR/LF delimiters.
                 var parsed = await ParseFragmentedAsync(Encoding.ASCII.GetBytes(raw), new[] { 1, 1, 1, 1, 2, 1, 3 });
 
-                Assert.AreEqual(HttpStatusCode.OK, parsed.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.OK, parsed.StatusCode);
                 Assert.AreEqual("value", parsed.Headers.Get("X-Test"));
                 Assert.AreEqual("OK", Encoding.ASCII.GetString(parsed.Body.Span));
             }).GetAwaiter().GetResult();
@@ -816,7 +816,7 @@ namespace TurboHTTP.Tests.Transport
                     + "Content-Length: 0\r\n\r\n";
 
                 var parsed = await ParseFragmentedAsync(Encoding.ASCII.GetBytes(response), new[] { 512, 256, 128, 64 });
-                Assert.AreEqual(HttpStatusCode.OK, parsed.StatusCode);
+                Assert.AreEqual((int)HttpStatusCode.OK, parsed.StatusCode);
                 Assert.AreEqual(0, parsed.Body.Length);
             }).GetAwaiter().GetResult();
         }
