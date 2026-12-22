@@ -401,21 +401,6 @@ namespace TurboHTTP.Core
                 // No caller is left to report to: the request was disposed before the write ended.
             }
         }
-
-        /// <summary>Computes a content hash that does not change between runs, for <see cref="object.GetHashCode"/> of buffered bodies.</summary>
-        protected static int ComputeStableHash(ReadOnlySpan<byte> data)
-        {
-            unchecked
-            {
-                var hash = 17;
-                for (int i = 0; i < data.Length; i++)
-                {
-                    hash = (hash * 31) ^ data[i];
-                }
-
-                return hash;
-            }
-        }
     }
 
     /// <summary>A zero-length request body. Always replayable.</summary>
@@ -500,12 +485,6 @@ namespace TurboHTTP.Core
                 ? (UHttpRequestBody)new EmptyRequestBody()
                 : new BufferedRequestBody(_data.ToArray());
         }
-
-        /// <inheritdoc/>
-        public override int GetHashCode()
-        {
-            return ComputeStableHash(_data.Span);
-        }
     }
 
     /// <summary>A request body held in memory the body owns (typically pooled). Disposing the body disposes the owner. Always replayable.</summary>
@@ -579,15 +558,6 @@ namespace TurboHTTP.Core
             ReportUndisposedFromFinalizer();
         }
 #endif
-
-        /// <inheritdoc/>
-        public override int GetHashCode()
-        {
-            var owner = Volatile.Read(ref _owner);
-            return owner == null
-                ? 0
-                : ComputeStableHash(owner.Memory.Span.Slice(0, _length));
-        }
     }
 
     /// <summary>

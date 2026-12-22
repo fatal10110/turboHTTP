@@ -1,7 +1,6 @@
 using System;
 using System.Buffers;
 using System.Net;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using TurboHTTP.Core.Internal;
@@ -77,8 +76,6 @@ namespace TurboHTTP.Core
         public UHttpError Error { get; }
 
         private ReadOnlySequence<byte> _body;
-        private readonly byte[] _pooledBodyBuffer;
-        private readonly bool _bodyBufferRented;
         private IDisposable _segmentedBodyOwner;
         private readonly object _disposeCallbackGate = new object();
         private Action _onDispose;
@@ -88,7 +85,20 @@ namespace TurboHTTP.Core
 
         private static readonly object UnsupportedCharset = new object();
 
-        /// <summary>Creates a buffered response. With <paramref name="bodyFromPool"/> the response owns <paramref name="body"/> and returns its array to the pool on <see cref="Dispose()"/>.</summary>
+        /// <summary>
+        /// Creates a buffered response over <paramref name="body"/>. The memory stays the caller's: it is not
+        /// copied and never returned to a pool, so it must not change while the response is in use.
+        /// </summary>
+        /// <param name="statusCode">The HTTP status code.</param>
+        /// <param name="headers">The response headers, or null for none.</param>
+        /// <param name="body">The response body.</param>
+        /// <param name="elapsedTime">The time the request took.</param>
+        /// <param name="request">The request this response answers.</param>
+        /// <param name="error">The error that occurred during the request, if any.</param>
+        /// <param name="bodyFromPool">Obsolete and ignored: <paramref name="body"/> is never returned to a pool,
+        /// whatever the value. Do not pass it; it is kept for compatibility and will be removed in v1.2.</param>
+        /// <param name="trailers">The trailer headers, or null for none.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="request"/> is null.</exception>
         public UHttpResponse(
             HttpStatusCode statusCode,
             HttpHeaders headers,
@@ -108,21 +118,12 @@ namespace TurboHTTP.Core
             ElapsedTime = elapsedTime;
             _request = request ?? throw new ArgumentNullException(nameof(request));
             Error = error;
-
-            if (bodyFromPool && !body.IsEmpty)
-            {
-                if (!MemoryMarshal.TryGetArray(body, out var segment) || segment.Array == null)
-                {
-                    throw new ArgumentException(
-                        "Body must be array-backed when bodyFromPool is true.",
-                        nameof(body));
-                }
-
-                _pooledBodyBuffer = segment.Array;
-                _bodyBufferRented = true;
-            }
         }
 
+        /// <summary>
+        /// Creates a response that owns its body: <paramref name="segmentedBodyOwner"/> is disposed with the
+        /// response. A pooled array goes in through an <see cref="ArrayPoolMemoryOwner{T}"/>.
+        /// </summary>
         internal UHttpResponse(
             HttpStatusCode statusCode,
             HttpHeaders headers,
@@ -479,17 +480,10 @@ namespace TurboHTTP.Core
                 // returning them would let another rent overwrite the bytes under it. Pooled arrays
                 // are counted with ByteArrayPool.Abandon so the #292 leak counter stays exact, then
                 // left to the GC. An owner that cannot abandon is dropped, never disposed here.
-                if (_bodyBufferRented && _pooledBodyBuffer != null)
-                    ByteArrayPool.Abandon(_pooledBodyBuffer);
-
                 var abandoned = Interlocked.Exchange(ref _segmentedBodyOwner, null);
                 (abandoned as IAbandonableBufferOwner)?.AbandonToGc();
                 return;
             }
-
-            // Explicit Dispose: return the pooled byte[] through the counting ByteArrayPool (#292).
-            if (_bodyBufferRented && _pooledBodyBuffer != null)
-                ByteArrayPool.Return(_pooledBodyBuffer);
 
             // Release the detached body owner (for example SegmentedBuffer or an
             // ArrayPool-backed response-body owner).
