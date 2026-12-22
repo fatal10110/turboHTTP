@@ -57,11 +57,14 @@ in `tooling.md`.
   `unit` job, so it must also pass on .NET 8. Keep engine calls out of shared helpers, or the helpers'
   users drop out of `unit` (see "Unity-free unit job").
 - Tests also run as iOS/Android players (the device runs under "Host-editor gates", #99), where
-  `AllowCleartext` defaults to false (#85). A test that sends `http://` or `ws://` through
-  `RawSocketTransport` or `RawSocketWebSocketTransport` to a loopback server opts in:
-  `AllowCleartext = true` on `UHttpClientOptions` / `WebSocketConnectionOptions`, or
+  `AllowCleartext` defaults to false (#85). A test that sends `http://` through `RawSocketTransport`
+  opts in with `AllowCleartext = true` on `UHttpClientOptions`, or with
   `TestHelpers.AllowLoopbackCleartext(request)` for a request dispatched straight to the transport
-  (#321). Without it the test passes only in the Editor.
+  (#321). Every test that connects to `ws://` opts in, mock transports included, because the connection
+  checks the policy before it calls the transport (#1649): call `AllowLoopbackCleartext()` on its
+  `WebSocketConnectionOptions`, or on the `UHttpClientOptions` when it connects through the client. Only
+  tests of the policy itself set `AllowCleartext` directly on WebSocket options. Without the opt-in the
+  test fails only on iOS and Android players, and CI does not catch it: the default is true everywhere else.
 - Player-safe test data (#321): write files under `TestTempPath.Root` or `TestTempPath.NewDirectory`
   (`Tests/Runtime/Support/TestTempPath.cs`), never `Path.GetTempPath()`, which is the unwritable
   `/data/local/tmp` in an Android player. Build NUL-containing strings at run time
@@ -178,7 +181,7 @@ A release candidate adds the certification matrix (item 8): the Win64 standalone
 
 1. **Full suites and the skip gate.** Only this run may omit `--filter`. `summarize_results.py` exits 4
    when a skipped test has no `#issue` or `[env]` reason, or when an unfiltered run skips more tests
-   than `Tools~/unity/skip-baseline.txt` allows for its run target (`EditMode 0`, `PlayMode 3`: the
+   than `Tools~/unity/skip-baseline.txt` allows for its run target (`EditMode` and `PlayMode`: the
    permanent host skips, #319; `Player-Android` for `run-device-tests.sh`/`run-emulator-tests.sh`, whose
    players skip more platform-scoped `[env]` tests, #341; `Player-iOS` records the iOS simulator run, which
    no script gates yet, #365; the file lists each skip with its issue or platform reason); a filtered or category run does not apply the baseline.
@@ -414,8 +417,7 @@ A release candidate adds the certification matrix (item 8): the Win64 standalone
    player connection. Mono builds at Unity's default stripping (Disabled), IL2CPP at High and needs the
    Windows IL2CPP module and the Visual Studio C++ toolchain. The player opens a window, so the host needs
    a desktop session; it is not headless. Its gates use the `Player-StandaloneWindows64` entries of
-   `skip-baseline.txt`, recorded from a complete Mono run (#1219); the IL2CPP backend's first complete run, which
-   needs the Windows 10 SDK and MSVC (#1225), checks them. Tiers:
+   `skip-baseline.txt`, which both backends share (#1219). Tiers:
    - **Per PR:** the scoped `--filter` run of the tests the change touches (CLAUDE.md section 5), never the
      whole suite. CI runs no Unity (#188).
    - **Periodic host-editor run** (the list above): full EditMode and PlayMode suites with the skip and
