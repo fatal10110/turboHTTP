@@ -302,7 +302,7 @@ namespace TurboHTTP.Tests.WebSocket
                     return;
                 }
 
-                var frameReader = new WebSocketFrameReader(
+                using var frameReader = new WebSocketFrameReader(
                     allowedRsvMask: allowedRsvMask,
                     rejectMaskedServerFrames: false);
                 var assembler = new MessageAssembler();

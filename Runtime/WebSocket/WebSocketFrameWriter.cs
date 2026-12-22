@@ -15,13 +15,18 @@ namespace TurboHTTP.WebSocket
     /// </summary>
     internal sealed class WebSocketFrameWriter : IDisposable
     {
-        private const int DefaultMaskingChunkSize = 8 * 1024;
+        private const int MaxHeaderLength = 14;
+
+        /// <summary>
+        /// Payload bytes masked and written at once (#1149): a frame up to the default fragmentation threshold is
+        /// one stream write. It caps the pooled write buffer, whatever threshold the connection is configured with.
+        /// </summary>
+        internal const int MaxPayloadBytesPerWrite = WebSocketConstants.DefaultFragmentationThreshold;
+
         private const int MaskKeyBatchByteSize = 256; // 64 mask keys * 4 bytes
 
         private readonly RandomNumberGenerator _rng;
         private readonly byte[] _maskKeyBatchBuffer;
-        private readonly byte[] _maskingChunkBuffer;
-        private readonly byte[] _headerBuffer;
 
         // Used only by the message helpers below (tests and the test server); the connection fragments through
         // its own path (WebSocketConnection.WriteMessageFramesAsync) so control frames interleave (#86, #1134).
@@ -30,8 +35,7 @@ namespace TurboHTTP.WebSocket
         private int _disposed;
 
         public WebSocketFrameWriter(
-            int fragmentationThreshold = WebSocketConstants.DefaultFragmentationThreshold,
-            int maskingChunkSize = DefaultMaskingChunkSize)
+            int fragmentationThreshold = WebSocketConstants.DefaultFragmentationThreshold)
         {
             if (fragmentationThreshold < 1)
             {
@@ -41,14 +45,6 @@ namespace TurboHTTP.WebSocket
                     "Fragmentation threshold must be at least 1 byte.");
             }
 
-            if (maskingChunkSize < 1)
-            {
-                throw new ArgumentOutOfRangeException(
-                    nameof(maskingChunkSize),
-                    maskingChunkSize,
-                    "Masking chunk size must be at least 1 byte.");
-            }
-
             _rng = RandomNumberGenerator.Create();
             if (_rng == null)
                 throw new PlatformNotSupportedException("Random number generator is unavailable.");
@@ -56,8 +52,6 @@ namespace TurboHTTP.WebSocket
             _fragmentationThreshold = fragmentationThreshold;
             _maskKeyBatchBuffer = new byte[MaskKeyBatchByteSize];
             _maskKeyBatchOffset = _maskKeyBatchBuffer.Length;
-            _maskingChunkBuffer = new byte[maskingChunkSize];
-            _headerBuffer = new byte[14];
         }
 
         /// <summary>Test helper: writes a text message through <see cref="WriteMessageAsync"/>.</summary>
@@ -296,15 +290,7 @@ namespace TurboHTTP.WebSocket
             }
 
             var maskKey = NextMaskKey();
-            int headerLength = BuildHeader(_headerBuffer, opcode, isFinal, rsvBits, payload.Length, maskKey);
-
-            if (!await TryWriteSmallFrameSingleWriteAsync(stream, headerLength, payload, maskKey, ct)
-                .ConfigureAwait(false))
-            {
-                await stream.WriteAsync(_headerBuffer, 0, headerLength, ct).ConfigureAwait(false);
-                await WriteMaskedPayloadAsync(stream, payload, maskKey, ct).ConfigureAwait(false);
-            }
-
+            await WriteMaskedFrameAsync(stream, opcode, isFinal, rsvBits, payload, maskKey, ct).ConfigureAwait(false);
             await stream.FlushAsync(ct).ConfigureAwait(false);
         }
 
@@ -316,50 +302,41 @@ namespace TurboHTTP.WebSocket
             _rng.Dispose();
         }
 
-        private async Task WriteMaskedPayloadAsync(
+        /// <summary>
+        /// Writes the header together with the first payload chunk, then any payload beyond
+        /// <see cref="MaxPayloadBytesPerWrite"/> in further chunks. The write buffer is held for this frame only.
+        /// </summary>
+        private static async Task WriteMaskedFrameAsync(
             Stream stream,
+            WebSocketOpcode opcode,
+            bool isFinal,
+            byte rsvBits,
             ReadOnlyMemory<byte> payload,
             uint maskKey,
             CancellationToken ct)
         {
-            if (payload.Length == 0)
-                return;
-
-            int offset = 0;
-            while (offset < payload.Length)
+            int chunk = Math.Min(payload.Length, MaxPayloadBytesPerWrite);
+            byte[] buffer = ByteArrayPool.Rent(MaxHeaderLength + chunk);
+            try
             {
-                int toCopy = Math.Min(_maskingChunkBuffer.Length, payload.Length - offset);
-                payload.Slice(offset, toCopy).CopyTo(new Memory<byte>(_maskingChunkBuffer, 0, toCopy));
+                int start = BuildHeader(buffer, opcode, isFinal, rsvBits, payload.Length, maskKey);
+                int offset = 0;
+                do
+                {
+                    payload.Slice(offset, chunk).CopyTo(new Memory<byte>(buffer, start, chunk));
+                    ApplyMaskInPlace(buffer, start, chunk, maskKey, offset);
+                    await stream.WriteAsync(buffer, 0, start + chunk, ct).ConfigureAwait(false);
 
-                ApplyMaskInPlace(_maskingChunkBuffer, 0, toCopy, maskKey, offset);
-                await stream.WriteAsync(_maskingChunkBuffer, 0, toCopy, ct).ConfigureAwait(false);
-
-                offset += toCopy;
+                    start = 0;
+                    offset += chunk;
+                    chunk = Math.Min(payload.Length - offset, MaxPayloadBytesPerWrite);
+                }
+                while (chunk > 0);
             }
-        }
-
-        private async Task<bool> TryWriteSmallFrameSingleWriteAsync(
-            Stream stream,
-            int headerLength,
-            ReadOnlyMemory<byte> payload,
-            uint maskKey,
-            CancellationToken ct)
-        {
-            if (payload.Length == 0)
-                return false;
-
-            int totalLength = headerLength + payload.Length;
-            if (totalLength > _maskingChunkBuffer.Length)
-                return false;
-
-            new ReadOnlySpan<byte>(_headerBuffer, 0, headerLength)
-                .CopyTo(new Span<byte>(_maskingChunkBuffer, 0, headerLength));
-
-            payload.CopyTo(new Memory<byte>(_maskingChunkBuffer, headerLength, payload.Length));
-            ApplyMaskInPlace(_maskingChunkBuffer, headerLength, payload.Length, maskKey, payloadOffset: 0);
-
-            await stream.WriteAsync(_maskingChunkBuffer, 0, totalLength, ct).ConfigureAwait(false);
-            return true;
+            finally
+            {
+                ByteArrayPool.Return(buffer);
+            }
         }
 
         private static int BuildHeader(
@@ -396,8 +373,8 @@ namespace TurboHTTP.WebSocket
             return offset;
         }
 
-        // Callers serialize writes (the connection's frame lock), as the shared header and masking buffers
-        // require; the mask-key batch needs no lock of its own (#1134).
+        // Callers serialize writes (the connection's frame lock), as frames on one stream require; the mask-key
+        // batch needs no lock of its own (#1134).
         private uint NextMaskKey()
         {
             if (_maskKeyBatchOffset >= _maskKeyBatchBuffer.Length)
