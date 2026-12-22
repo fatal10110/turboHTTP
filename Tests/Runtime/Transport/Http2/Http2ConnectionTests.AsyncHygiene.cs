@@ -252,7 +252,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var (conn, _, gate) = await CreateGatedConnectionAsync(cts.Token);
 
                 // The request holds the write lock while its HEADERS frame (the encoder's output) is written.
-                var headersHeld = gate.BlockWrite(count => count == FrameHeaderBytes, holdUntilReleased: true);
+                var headersHeld = gate.BlockWrite(count => count > LargestControlFrameBytes, holdUntilReleased: true);
                 var request = SendGetAsync(conn, "/in-flight", cts.Token);
                 await WithWatchdog(headersHeld, cts.Token);
 

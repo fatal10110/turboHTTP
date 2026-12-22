@@ -371,12 +371,13 @@ namespace TurboHTTP.Tests.Transport.Http2
                     cts.Token, wrapClientStream: s => gate = new GatedWriteStream(s));
                 var serverCodec = new Http2FrameCodec(serverStream);
 
-                // #1530: the upload is held inside its first DATA payload write, so the stream stays active
+                // #1530: the upload is held inside its first DATA frame write, so the stream stays active
                 // (half-closed remote) after the response's END_STREAM. A sender blocked on flow control
                 // instead is woken by that END_STREAM and abandons the upload with RST_STREAM(NO_ERROR)
                 // (RFC 9113 Section 8.1, #710), racing the late frame below. A writer that is mid-write is
                 // not woken, and the stream error's RST_STREAM waits for the write lock behind it.
-                var dataHeld = gate.BlockWrite(count => count == Http2FrameCodec.WriteProgressSliceBytes);
+                var dataHeld = gate.BlockWrite(
+                    count => count == FrameHeaderBytes + Http2FrameCodec.WriteProgressSliceBytes);
                 var removed = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
                 conn.TestHookAfterActiveStreamRemoved = id => removed.TrySetResult(id);
 

@@ -35,7 +35,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var headersB = await serverCodec.ReadFrameAsync(16384, cts.Token);
                 Assert.AreEqual(Http2FrameType.Headers, headersB.Type);
 
-                var dataHeld = gate.BlockWrite(count => count == ControlQueueBodyLength, holdUntilReleased: true);
+                var dataHeld = gate.BlockWrite(count => count == FrameHeaderBytes + ControlQueueBodyLength, holdUntilReleased: true);
                 var requestA = new UHttpRequest(HttpMethod.POST, new Uri("https://test.example.com/a"))
                     .WithBody(new byte[ControlQueueBodyLength]);
                 var taskA = conn.SendRequestAsync(requestA, new RequestContext(requestA), cts.Token).AsTask();
@@ -87,7 +87,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var taskB = conn.SendRequestAsync(requestB, new RequestContext(requestB), cts.Token).AsTask();
                 await serverCodec.ReadFrameAsync(16384, cts.Token);
 
-                var dataHeld = gate.BlockWrite(count => count == ControlQueueBodyLength, holdUntilReleased: true);
+                var dataHeld = gate.BlockWrite(count => count == FrameHeaderBytes + ControlQueueBodyLength, holdUntilReleased: true);
                 var requestA = new UHttpRequest(HttpMethod.POST, new Uri("https://test.example.com/a"))
                     .WithBody(new byte[ControlQueueBodyLength]);
                 var taskA = conn.SendRequestAsync(requestA, new RequestContext(requestA), cts.Token).AsTask();
