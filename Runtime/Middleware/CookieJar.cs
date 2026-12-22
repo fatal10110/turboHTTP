@@ -5,6 +5,7 @@ using System.Globalization;
 using System.Text;
 using System.Threading;
 using TurboHTTP.Core;
+using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Middleware
 {
@@ -19,6 +20,93 @@ namespace TurboHTTP.Middleware
         Strict,
         /// <summary>Sent on cross-site requests too.</summary>
         None
+    }
+
+    /// <summary>
+    /// One cookie of a <see cref="CookieJar.CreateSnapshot"/> result, in the form
+    /// <see cref="CookieJar.RestoreSnapshot"/> takes back. Read the properties to serialize a cookie and
+    /// use the constructor to rebuild it.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="Value"/> is a credential: whoever holds a session or "remember me" cookie is signed in
+    /// as its user. <see cref="ToString"/> never shows it, but a serializer that reads the properties
+    /// does. See <see cref="CookieJar.CreateSnapshot"/> for where a snapshot may be stored.
+    /// </remarks>
+    public readonly struct CookieSnapshotEntry
+    {
+        /// <summary>
+        /// Creates an entry. Nothing is validated here: <see cref="CookieJar.RestoreSnapshot"/> skips an
+        /// entry that no <c>Set-Cookie</c> header could have stored.
+        /// </summary>
+        /// <param name="name">Cookie name.</param>
+        /// <param name="value">Cookie value (a credential).</param>
+        /// <param name="domain">The request host for a host-only cookie, otherwise the <c>Domain</c> attribute value.</param>
+        /// <param name="hostOnly">Whether the cookie goes to exactly <paramref name="domain"/> and not to its subdomains.</param>
+        /// <param name="path">Cookie path; starts with <c>/</c>.</param>
+        /// <param name="expiresAtUtc">Expiry time, or <c>null</c> for a session cookie. An unspecified <see cref="DateTime.Kind"/> means UTC; local time is converted.</param>
+        /// <param name="secure">Whether the cookie is sent over https only.</param>
+        /// <param name="httpOnly">Whether the cookie carried the <c>HttpOnly</c> attribute.</param>
+        /// <param name="sameSite">The <c>SameSite</c> attribute.</param>
+        /// <param name="createdAtUtc">Creation time, which orders cookies in the <c>Cookie</c> header (RFC 6265 section 5.4). Converted like <paramref name="expiresAtUtc"/>.</param>
+        public CookieSnapshotEntry(
+            string name,
+            string value,
+            string domain,
+            bool hostOnly,
+            string path,
+            DateTime? expiresAtUtc,
+            bool secure,
+            bool httpOnly,
+            CookieSameSite sameSite,
+            DateTime createdAtUtc)
+        {
+            Name = name;
+            Value = value;
+            Domain = domain;
+            HostOnly = hostOnly;
+            Path = path;
+            ExpiresAtUtc = expiresAtUtc.HasValue ? CookieJar.ToUtc(expiresAtUtc.Value) : (DateTime?)null;
+            Secure = secure;
+            HttpOnly = httpOnly;
+            SameSite = sameSite;
+            CreatedAtUtc = CookieJar.ToUtc(createdAtUtc);
+        }
+
+        /// <summary>Cookie name.</summary>
+        public string Name { get; }
+
+        /// <summary>Cookie value. A credential: never log it.</summary>
+        public string Value { get; }
+
+        /// <summary>The request host for a host-only cookie, otherwise the <c>Domain</c> attribute value; lower case, A-label form, no leading dot in a snapshot the jar created.</summary>
+        public string Domain { get; }
+
+        /// <summary>Whether the cookie goes to exactly <see cref="Domain"/> and not to its subdomains.</summary>
+        public bool HostOnly { get; }
+
+        /// <summary>Cookie path.</summary>
+        public string Path { get; }
+
+        /// <summary>Expiry time in UTC, or <c>null</c> for a session cookie.</summary>
+        public DateTime? ExpiresAtUtc { get; }
+
+        /// <summary>Whether the cookie is sent over https only.</summary>
+        public bool Secure { get; }
+
+        /// <summary>Whether the cookie carried the <c>HttpOnly</c> attribute.</summary>
+        public bool HttpOnly { get; }
+
+        /// <summary>The <c>SameSite</c> attribute.</summary>
+        public CookieSameSite SameSite { get; }
+
+        /// <summary>Creation time in UTC.</summary>
+        public DateTime CreatedAtUtc { get; }
+
+        /// <summary>The cookie's name, domain and path for diagnostics; the value is always replaced by <c>[REDACTED]</c>.</summary>
+        public override string ToString()
+        {
+            return Name + "=" + RedactionDefaults.Placeholder + "; Domain=" + Domain + "; Path=" + Path;
+        }
     }
 
     /// <summary>
@@ -343,6 +431,205 @@ namespace TurboHTTP.Middleware
             }
         }
 
+        /// <summary>
+        /// Copies the unexpired cookies out of the jar, so the application can store them and give them
+        /// to <see cref="RestoreSnapshot"/> after a restart. The jar is not changed. Thread-safe.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// A snapshot holds credentials: anyone who reads it can act as the signed-in user, and it
+        /// includes <c>Secure</c> and <c>HttpOnly</c> cookies. Store it only encrypted with a key the
+        /// platform protects (iOS Keychain, Android Keystore, Windows DPAPI). Do not write it to
+        /// <c>PlayerPrefs</c>, to a plain file (<c>Application.persistentDataPath</c> included, which
+        /// device backups can copy), to logs, analytics or crash reports, or to source control. Delete
+        /// the stored snapshot on logout, together with <see cref="Clear"/>.
+        /// </para>
+        /// <para>
+        /// Take the snapshot before the client is disposed: a <see cref="CookieInterceptor"/> that
+        /// created its own jar disposes it.
+        /// </para>
+        /// </remarks>
+        /// <param name="includeSessionCookies">
+        /// Whether to include cookies without an expiry time. A server expects them to end with the
+        /// session (RFC 6265 section 5.3), so they are left out by default; include them to move a live
+        /// session to another jar.
+        /// </param>
+        /// <returns>The cookies, in no particular order; empty when there are none.</returns>
+        /// <exception cref="ObjectDisposedException">The jar has been disposed.</exception>
+        public IReadOnlyList<CookieSnapshotEntry> CreateSnapshot(bool includeSessionCookies = false)
+        {
+            ThrowIfDisposed();
+
+            var nowUtc = ResolveUtcNow(null);
+            var snapshot = new List<CookieSnapshotEntry>();
+            lock (_lock)
+            {
+                foreach (var cookie in _cookies.Values)
+                {
+                    if (cookie.ExpiresAtUtc.HasValue ? cookie.ExpiresAtUtc.Value <= nowUtc : !includeSessionCookies)
+                        continue;
+
+                    snapshot.Add(new CookieSnapshotEntry(
+                        cookie.Name,
+                        cookie.Value,
+                        cookie.Domain,
+                        cookie.HostOnly,
+                        cookie.Path,
+                        cookie.ExpiresAtUtc,
+                        cookie.Secure,
+                        cookie.HttpOnly,
+                        cookie.SameSite,
+                        cookie.CreatedAtUtc));
+                }
+            }
+
+            return snapshot;
+        }
+
+        /// <summary>
+        /// Adds the cookies of a snapshot to the jar under the rules of a <c>Set-Cookie</c> header
+        /// (RFC 6265 section 5.3): an entry replaces the stored cookie with the same name, domain and
+        /// path, other stored cookies stay, and the per-domain and total limits apply. Call
+        /// <see cref="Clear"/> first to replace the whole content. Thread-safe.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// The snapshot is not trusted. An entry is silently skipped when it has expired or when no
+        /// server could have set it: a malformed or oversized name or value, a path that does not start
+        /// with <c>/</c>, a domain that is not a host name, a <c>Domain</c> cookie on a public suffix
+        /// (by the list in force now) or on an IP address, or a <c>__Secure-</c> or <c>__Host-</c> name
+        /// without the attributes the prefix requires. The checks cannot tell whether the server did
+        /// set the cookie, so the store that holds the snapshot must protect its integrity as well as
+        /// its secrecy.
+        /// </para>
+        /// <para>
+        /// A snapshot does not record whether a cookie without <c>Secure</c> came over https, so such an
+        /// entry is treated like one from an insecure origin: it is skipped when it would shadow a
+        /// <c>Secure</c> cookie that was in the jar before the call. A creation time in the future
+        /// becomes the current time.
+        /// </para>
+        /// </remarks>
+        /// <param name="snapshot">Entries from <see cref="CreateSnapshot"/>, possibly rebuilt from storage. It must not change during the call.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="snapshot"/> is <c>null</c>.</exception>
+        /// <exception cref="ObjectDisposedException">The jar has been disposed.</exception>
+        public void RestoreSnapshot(IReadOnlyList<CookieSnapshotEntry> snapshot)
+        {
+            ThrowIfDisposed();
+            if (snapshot == null)
+                throw new ArgumentNullException(nameof(snapshot));
+            if (snapshot.Count == 0)
+                return;
+
+            var nowUtc = ResolveUtcNow(null);
+            var isPublicSuffix = ResolvePublicSuffixMatcher();
+            var accepted = new List<CookieRecord>();
+            Dictionary<string, string> limitGroups = null;
+
+            lock (_lock)
+            {
+                RemoveExpiredUnsafe(nowUtc);
+
+                // Accept first, store afterwards: the shadowing check compares with the cookies the jar
+                // held before the call, not with other entries. A Secure cookie and a non-secure one on
+                // a deeper path are a pair an https origin can set, so they must round-trip together.
+                for (int i = 0; i < snapshot.Count; i++)
+                {
+                    if (!TryParseSnapshotEntry(snapshot[i], nowUtc, isPublicSuffix, out var cookie, out var isIpHost))
+                        continue;
+
+                    if (!cookie.Secure && ShadowsSecureCookieUnsafe(cookie))
+                        continue;
+
+                    cookie.LimitGroup = ResolveLimitGroup(ref limitGroups, cookie.Domain, isIpHost, isPublicSuffix);
+                    accepted.Add(cookie);
+                }
+
+                for (int i = 0; i < accepted.Count; i++)
+                    StoreUnsafe(accepted[i]);
+
+                EnforceLimitsUnsafe(nowUtc);
+            }
+        }
+
+        /// <summary>
+        /// The record a server would have created for <paramref name="entry"/>; false when the entry has
+        /// expired or no server could have set it. The entry is written as the Set-Cookie line of an
+        /// https response from its own domain and read back by <see cref="TryParseSetCookie"/>, so a
+        /// snapshot passes exactly the checks a header passes. A field the parser cut, trimmed, ignored
+        /// or defaulted (a <c>;</c> in a value, a <c>Domain</c> on a public suffix) comes back different,
+        /// and the entry is rejected.
+        /// </summary>
+        private static bool TryParseSnapshotEntry(
+            CookieSnapshotEntry entry,
+            DateTime nowUtc,
+            Func<string, bool> isPublicSuffix,
+            out CookieRecord cookie,
+            out bool isIpHost)
+        {
+            cookie = null;
+            isIpHost = false;
+
+            if (entry.ExpiresAtUtc.HasValue && entry.ExpiresAtUtc.Value <= nowUtc)
+                return false;
+
+            var path = entry.Path;
+            if (string.IsNullOrEmpty(path) || path[0] != '/')
+                return false;
+
+            // A Path attribute cannot carry a ';' or more than MaxAttributeValueLength characters, but
+            // the default-path of a request URI (RFC 6265 section 5.1.4) can: such a path comes from
+            // the URI instead. A URI path is percent-encoded ASCII; anything else would also make Unity
+            // Mono throw while it escapes a lone surrogate.
+            bool usePathAttribute = path.Length <= MaxAttributeValueLength && path.IndexOf(';') < 0;
+            if (!usePathAttribute && ContainsNonLatin1Character(path))
+                return false;
+
+            var domain = NormalizeLookupDomain(entry.Domain);
+            if (!Uri.TryCreate(
+                    "https://" + domain + (usePathAttribute ? "/" : path + "/"),
+                    UriKind.Absolute,
+                    out var origin))
+            {
+                return false;
+            }
+
+            var line = new StringBuilder();
+            line.Append(entry.Name).Append('=').Append(entry.Value);
+            if (usePathAttribute)
+                line.Append("; Path=").Append(path);
+            if (!entry.HostOnly)
+                line.Append("; Domain=").Append(domain);
+            if (entry.Secure)
+                line.Append("; Secure");
+            if (entry.HttpOnly)
+                line.Append("; HttpOnly");
+            if (entry.SameSite != CookieSameSite.Unspecified)
+                line.Append("; SameSite=").Append(SameSiteAttributeValue(entry.SameSite));
+
+            if (!TryParseSetCookie(origin, line.ToString(), nowUtc, isPublicSuffix, out var parsed, out _))
+                return false;
+
+            if (!string.Equals(parsed.Name, entry.Name, StringComparison.Ordinal)
+                || !string.Equals(parsed.Value, entry.Value, StringComparison.Ordinal)
+                || !string.Equals(parsed.Domain, domain, StringComparison.Ordinal)
+                || !string.Equals(parsed.Path, path, StringComparison.Ordinal)
+                || parsed.HostOnly != entry.HostOnly
+                || parsed.Secure != entry.Secure
+                || parsed.HttpOnly != entry.HttpOnly
+                || parsed.SameSite != entry.SameSite)
+            {
+                return false;
+            }
+
+            parsed.ExpiresAtUtc = entry.ExpiresAtUtc;
+            if (entry.CreatedAtUtc < nowUtc)
+                parsed.CreatedAtUtc = entry.CreatedAtUtc;
+
+            cookie = parsed;
+            isIpHost = IsIpHost(origin);
+            return true;
+        }
+
         /// <summary>Stores the cookies of <c>Set-Cookie</c> header values received from <paramref name="requestUri"/> (RFC 6265 section 5.3). A header that is malformed, over the size limits, names a public suffix or a domain that does not match the request host, or would shadow a Secure cookie from an insecure origin is silently ignored; an already expired cookie deletes the stored one. Oldest cookies are evicted at the per-domain and total limits. Thread-safe.</summary>
         /// <param name="requestUri">The URI of the request the response answered; supplies the default domain, path and secure flag.</param>
         /// <param name="setCookieHeaders">Raw header values, one per <c>Set-Cookie</c> line; null or empty is a no-op.</param>
@@ -389,29 +676,14 @@ namespace TurboHTTP.Middleware
                     if (!cookie.Secure && !isSecureOrigin && ShadowsSecureCookieUnsafe(cookie))
                         continue;
 
-                    var key = BuildCookieKey(cookie.Name, cookie.Domain, cookie.Path);
                     if (shouldDelete)
                     {
-                        _cookies.Remove(key);
+                        _cookies.Remove(BuildCookieKey(cookie.Name, cookie.Domain, cookie.Path));
                         continue;
                     }
 
-                    limitGroups ??= new Dictionary<string, string>(StringComparer.Ordinal);
-                    if (!limitGroups.TryGetValue(cookie.Domain, out var limitGroup))
-                    {
-                        limitGroup = GetLimitGroup(cookie.Domain, isIpHost, isPublicSuffix);
-                        limitGroups[cookie.Domain] = limitGroup;
-                    }
-
-                    cookie.LimitGroup = limitGroup;
-
-                    // RFC 6265 section 5.3 step 11.3: a replacement keeps the creation-time of the
-                    // cookie it replaces, so the 5.4 header order does not change on refresh.
-                    // Expired cookies were swept above, so only a live cookie passes its time on.
-                    if (_cookies.TryGetValue(key, out var replaced))
-                        cookie.CreatedAtUtc = replaced.CreatedAtUtc;
-
-                    _cookies[key] = cookie;
+                    cookie.LimitGroup = ResolveLimitGroup(ref limitGroups, cookie.Domain, isIpHost, isPublicSuffix);
+                    StoreUnsafe(cookie);
                 }
 
                 EnforceLimitsUnsafe(nowUtc);
@@ -731,6 +1003,35 @@ namespace TurboHTTP.Middleware
             return true;
         }
 
+        // Stores a record whose LimitGroup is set. RFC 6265 section 5.3 step 11.3: a replacement keeps
+        // the creation-time of the cookie it replaces, so the 5.4 header order does not change on
+        // refresh. The caller swept expired cookies, so only a live cookie passes its time on.
+        private void StoreUnsafe(CookieRecord cookie)
+        {
+            var key = BuildCookieKey(cookie.Name, cookie.Domain, cookie.Path);
+            if (_cookies.TryGetValue(key, out var replaced))
+                cookie.CreatedAtUtc = replaced.CreatedAtUtc;
+
+            _cookies[key] = cookie;
+        }
+
+        // GetLimitGroup, resolved once per distinct domain of one call.
+        private static string ResolveLimitGroup(
+            ref Dictionary<string, string> limitGroups,
+            string domain,
+            bool isIpHost,
+            Func<string, bool> isPublicSuffix)
+        {
+            limitGroups ??= new Dictionary<string, string>(StringComparer.Ordinal);
+            if (!limitGroups.TryGetValue(domain, out var limitGroup))
+            {
+                limitGroup = GetLimitGroup(domain, isIpHost, isPublicSuffix);
+                limitGroups[domain] = limitGroup;
+            }
+
+            return limitGroup;
+        }
+
         private void EnforceLimitsUnsafe(DateTime nowUtc)
         {
             // Same clock as the rest of the store (utcNowOverride), never the wall clock.
@@ -969,6 +1270,13 @@ namespace TurboHTTP.Middleware
                 host = null;
                 return false;
             }
+            catch (IndexOutOfRangeException)
+            {
+                // Mono decodes an "xn--" label inside IdnHost and indexes out of range when the
+                // punycode is malformed ("xn--1.com"); .NET returns such a name unchanged.
+                host = null;
+                return false;
+            }
 
             // Unity Mono can return the Unicode form; TryToALabels converts it (as WireHost does).
             return TryToALabels(NormalizeDomain(idnHost), out host);
@@ -1065,6 +1373,23 @@ namespace TurboHTTP.Middleware
             return CookieSameSite.Unspecified;
         }
 
+        // The inverse of ParseSameSite; an undefined value gives an empty attribute, which parses as
+        // Unspecified.
+        private static string SameSiteAttributeValue(CookieSameSite sameSite)
+        {
+            switch (sameSite)
+            {
+                case CookieSameSite.Lax:
+                    return "Lax";
+                case CookieSameSite.Strict:
+                    return "Strict";
+                case CookieSameSite.None:
+                    return "None";
+                default:
+                    return string.Empty;
+            }
+        }
+
         // The caller's override, else the jar's clock (the internal constructor's test seam, #768),
         // else the current time; one value per public call.
         private DateTime ResolveUtcNow(DateTime? utcNowOverride)
@@ -1072,7 +1397,12 @@ namespace TurboHTTP.Middleware
             if (!utcNowOverride.HasValue && _utcNow == null)
                 return DateTime.UtcNow;
 
-            var value = utcNowOverride ?? _utcNow();
+            return ToUtc(utcNowOverride ?? _utcNow());
+        }
+
+        // An unspecified kind means UTC; local time is converted.
+        internal static DateTime ToUtc(DateTime value)
+        {
             if (value.Kind == DateTimeKind.Utc)
                 return value;
 

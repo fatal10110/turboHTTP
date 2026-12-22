@@ -7,18 +7,33 @@ public sealed class TurboHTTP.Middleware.CookieInterceptor : System.IDisposable,
   public void Dispose()
 public sealed class TurboHTTP.Middleware.CookieJar : System.IDisposable
   public .ctor(int maxCookiesPerDomain = 50, int maxTotalCookies = 3000, System.Func<string, bool> isPublicSuffix = default)
+  public System.Collections.Generic.IReadOnlyList<TurboHTTP.Middleware.CookieSnapshotEntry> CreateSnapshot(bool includeSessionCookies = false)
   public bool Remove(string name, string domain, string path = "/")
   public int Count { get; }
   public int GetDomainCount(string domain)
   public string GetCookieHeader(System.Uri requestUri, TurboHTTP.Core.HttpMethod method, bool isCrossSiteRequest, System.Nullable<System.DateTime> utcNowOverride = default)
   public void Clear()
   public void Dispose()
+  public void RestoreSnapshot(System.Collections.Generic.IReadOnlyList<TurboHTTP.Middleware.CookieSnapshotEntry> snapshot)
   public void StoreFromSetCookieHeaders(System.Uri requestUri, System.Collections.Generic.IReadOnlyList<string> setCookieHeaders, System.Nullable<System.DateTime> utcNowOverride = default)
 public enum TurboHTTP.Middleware.CookieSameSite : int
   Lax = 1
   None = 3
   Strict = 2
   Unspecified = 0
+public readonly struct TurboHTTP.Middleware.CookieSnapshotEntry
+  public .ctor(string name, string value, string domain, bool hostOnly, string path, System.Nullable<System.DateTime> expiresAtUtc, bool secure, bool httpOnly, TurboHTTP.Middleware.CookieSameSite sameSite, System.DateTime createdAtUtc)
+  public System.DateTime CreatedAtUtc { get; }
+  public System.Nullable<System.DateTime> ExpiresAtUtc { get; }
+  public TurboHTTP.Middleware.CookieSameSite SameSite { get; }
+  public bool HostOnly { get; }
+  public bool HttpOnly { get; }
+  public bool Secure { get; }
+  public override string ToString()
+  public string Domain { get; }
+  public string Name { get; }
+  public string Path { get; }
+  public string Value { get; }
 public sealed class TurboHTTP.Middleware.DecompressionInterceptor : TurboHTTP.Core.IHttpInterceptor
   public .ctor(bool automaticDecompression = true, long maxDecompressedBodySizeBytes = 33554432)
   public TurboHTTP.Core.DispatchFunc Wrap(TurboHTTP.Core.DispatchFunc next)
