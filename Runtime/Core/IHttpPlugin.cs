@@ -7,13 +7,17 @@ namespace TurboHTTP.Core
     /// <summary>
     /// Extends a client instance through capability-scoped registrations.
     /// </summary>
+    /// <remarks>
+    /// A plugin is trusted code: it runs in the application's process with the application's rights. Its
+    /// <see cref="Capabilities"/> guard against accidents and are not a security boundary.
+    /// </remarks>
     public interface IHttpPlugin
     {
         /// <summary>Plugin name, used in diagnostics and in <see cref="PluginException.PluginName"/>.</summary>
         string Name { get; }
         /// <summary>Plugin version string, for diagnostics.</summary>
         string Version { get; }
-        /// <summary>The capabilities the plugin requests; <see cref="PluginContext"/> enforces them when the plugin registers interceptors or logs.</summary>
+        /// <summary>The capabilities the plugin requests; <see cref="PluginContext"/> checks them when the plugin registers interceptors or logs, as a guard against accidents.</summary>
         PluginCapabilities Capabilities { get; }
 
         /// <summary>Called once when the client is created, before the first request. Register interceptors through <paramref name="context"/>; a failure faults the plugin.</summary>
@@ -22,7 +26,17 @@ namespace TurboHTTP.Core
         ValueTask ShutdownAsync(CancellationToken cancellationToken);
     }
 
-    /// <summary>Capabilities a plugin may request. Interceptors a plugin registers are restricted to the capabilities it holds.</summary>
+    /// <summary>Capabilities a plugin may request. An interceptor that uses one its plugin does not hold is reported with a <see cref="PluginException"/>, as a guard against accidents.</summary>
+    /// <remarks>
+    /// <para>This is not a security boundary. A plugin is code in the same process and can bypass the guard, and
+    /// <see cref="PluginContext.OptionsSnapshot"/> gives every plugin the client's options, credentials included.</para>
+    /// <para>The guard compares the request and the response at fixed points of a dispatch. It checks the request body
+    /// by object and length and never reads its bytes. It does not notice body bytes overwritten in place, a request
+    /// or response headers changed in a handler callback after the interceptor forwarded that callback, a change
+    /// inside a metadata value, or a change to the <see cref="RequestContext"/>. A failure delivered through
+    /// <see cref="IHttpHandler.OnResponseError"/> is covered by <see cref="MutateResponses"/>, not by
+    /// <see cref="HandleErrors"/>.</para>
+    /// </remarks>
     [Flags]
     public enum PluginCapabilities
     {
