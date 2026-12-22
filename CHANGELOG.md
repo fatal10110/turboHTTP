@@ -13,8 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the indexer for a name that is not an RFC 9110 token or a value with CR, LF or NUL. `GetValues` and `Names`
   return read-only snapshots. The headers of a request keep the stricter field-value rule, and `Clone()`
   keeps the rule of its source.
-- The UniTask adapters resume on the main thread for every `PlayerLoopTiming`, `Update` included, from any
-  calling thread. A worker-thread caller that blocks the main thread on the result now deadlocks.
+- The UniTask adapters resume an `await` that is pending when the response is returned on the main thread,
+  for every `PlayerLoopTiming`, `Update` included, from any calling thread. A worker thread that awaits after
+  the response was returned (for example a cached one) stays on the worker, and a failed or canceled send is
+  not yielded. Blocking the main thread while a worker's pending `await` needs it now deadlocks.
 - Forwarded `http://` requests through a proxy count `MaxConnectionsPerHost` per origin and count toward the
   proxy endpoint cap shared with CONNECT tunnels.
 - `PooledBuffer<T>`: `TURBOHTTP_POOL_DIAGNOSTICS` adds allocation stack traces and the double-`Dispose`
@@ -107,6 +109,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after redaction, and bounds streamed captures.
 - `JsonUtilitySerializer` ignores a byte order mark, limits nesting to 64 levels and throws on NaN and
   Infinity fields.
+- A `WebSocketClient` connect that fails or is canceled raises `OnError` and `OnClosed` on a thread-pool
+  thread, never inside the `ConnectAsync` call, so a handler that reconnects no longer nests one attempt in
+  another until the stack overflows.
+- Direct `ws://` and `wss://` connections to a scoped IPv6 literal dial with the zone id, and a TLS provider gets an
+  IPv6 literal without brackets or zone. Device validation is pending (#1621).
+- HTTP/2 no longer sends the body of an `Expect: 100-continue` request when the final response arrives before
+  the wait for the 100 has started.
+- `ProxySettings.Validate` rejects a password that `NetworkCredential` cuts at a NUL, instead of the client
+  sending the shortened one.
+- `CacheInterceptor` no longer counts a `Last-Modified` that is not an HTTP-date as a validator: a stale entry
+  with no `ETag` is refetched as a miss, also inside its `stale-while-revalidate` window.
 
 ## [1.1.1] - 2026-12-14
 

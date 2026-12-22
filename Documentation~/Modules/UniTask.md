@@ -34,14 +34,16 @@ public class DataService : MonoBehaviour
 
 TurboHTTP completes requests on thread-pool threads and uses `ConfigureAwait(false)` internally, so it never brings you back to the main thread by itself. The adapter awaits the response with a plain `await`, which captures the `SynchronizationContext` of the thread that made the call, and then applies the player-loop timing (the `playerLoopTiming` argument, else `TurboHttpUniTaskOptions.DefaultPlayerLoopTiming`):
 
-Every `PlayerLoopTiming` resumes on the main thread, from any calling thread:
+An `await` that is pending when the response is returned resumes on the main thread, for every `PlayerLoopTiming`, from any calling thread:
 
-- `PlayerLoopTiming.Update`, the default, adds no player-loop yield only when the call already resumed on the main thread, which is the case for a call made on the main thread (through Unity's `SynchronizationContext` that the adapter's `await` captured). Called from a thread without one, for example after `await UniTask.SwitchToThreadPool()` or inside `Task.Run`, it yields to the Update phase like any other timing, so you still resume on the main thread.
-- Any other timing (for example `PlayerLoopTiming.PreUpdate` or `PostLateUpdate`) ends with `UniTask.Yield(timing)`, so you resume on the main thread in that player-loop phase from any calling thread.
+- `PlayerLoopTiming.Update`, the default, adds no player-loop yield only when the call already resumed on the main thread, which is the case for a call made on the main thread (through Unity's `SynchronizationContext` that the adapter's `await` captured). Called from a thread without one, for example after `await UniTask.SwitchToThreadPool()` or inside `Task.Run`, it yields to the Update phase like any other timing, so a pending `await` still resumes on the main thread.
+- Any other timing (for example `PlayerLoopTiming.PreUpdate` or `PostLateUpdate`) ends with `UniTask.Yield(timing)`, so a pending `await` resumes on the main thread in that player-loop phase from any calling thread.
 
-**Do not block the main thread on the result.** Because the result always comes back on the main thread, a caller on a worker thread that makes the main thread wait for it (for example `.GetAwaiter().GetResult()` or `.Wait()` on the main thread while the worker owns the request) deadlocks: the continuation needs the main thread you blocked. Before, an `Update` call from a worker thread resumed on a thread-pool thread and did not.
+As with any UniTask, an `await` that finds the task already completed does not switch threads. A worker thread therefore stays on the worker, for every timing, when the response is returned before the worker awaits it (for example a cached response). A failed or canceled send is not yielded either.
 
-There is no need to call `await UniTask.SwitchToMainThread()` before using the response: the adapter has already resumed on the main thread.
+**Do not block the main thread on the result.** Because a pending `await` comes back on the main thread, a caller on a worker thread that makes the main thread wait for it (for example `.GetAwaiter().GetResult()` or `.Wait()` on the main thread while the worker owns the request) deadlocks: the continuation needs the main thread you blocked. Before, an `Update` call from a worker thread resumed on a thread-pool thread and did not.
+
+A call made and awaited on the main thread needs no `await UniTask.SwitchToMainThread()` before using the response. Code that starts on a worker thread and then needs the main thread calls it after the `await` (and in the `catch` block, if that needs the main thread too); on the main thread it is a no-op.
 
 ## Timeouts and cancellation
 
