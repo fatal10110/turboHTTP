@@ -517,7 +517,7 @@ namespace TurboHTTP.WebSocket
                         pongTimestamp >= lastPing.Timestamp)
                     {
                         var rtt = ElapsedBetweenStopwatch(lastPing.Timestamp, pongTimestamp);
-                        healthMonitor.RecordRttSample(rtt, Metrics);
+                        healthMonitor.RecordRttSample(rtt);
                     }
 
                     TryPublishMetricsUpdate();

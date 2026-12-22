@@ -7,6 +7,17 @@ public enum TurboHTTP.WebSocket.ConnectionQuality : int
   Good = 2
   Poor = 4
   Unknown = 0
+public sealed class TurboHTTP.WebSocket.ConnectionQualityBands
+  public .ctor(System.Nullable<System.TimeSpan> excellentMaxRtt = default, System.Nullable<System.TimeSpan> goodMaxRtt = default, System.Nullable<System.TimeSpan> fairMaxRtt = default, System.Nullable<System.TimeSpan> poorMaxRtt = default, System.Nullable<System.TimeSpan> excellentMaxJitter = default, System.Nullable<System.TimeSpan> goodMaxJitter = default, System.Nullable<System.TimeSpan> fairMaxJitter = default, System.Nullable<System.TimeSpan> poorMaxJitter = default)
+  public System.TimeSpan ExcellentMaxJitter { get; }
+  public System.TimeSpan ExcellentMaxRtt { get; }
+  public System.TimeSpan FairMaxJitter { get; }
+  public System.TimeSpan FairMaxRtt { get; }
+  public System.TimeSpan GoodMaxJitter { get; }
+  public System.TimeSpan GoodMaxRtt { get; }
+  public System.TimeSpan PoorMaxJitter { get; }
+  public System.TimeSpan PoorMaxRtt { get; }
+  public static readonly TurboHTTP.WebSocket.ConnectionQualityBands Default
 public interface TurboHTTP.WebSocket.IWebSocketClient : System.IAsyncDisposable, System.IDisposable
   public System.Collections.Generic.IAsyncEnumerable<TurboHTTP.WebSocket.WebSocketMessage> ReceiveAllAsync(System.Threading.CancellationToken ct = default)
   public System.Threading.Tasks.Task CloseAsync(TurboHTTP.WebSocket.WebSocketCloseCode code = 1000, string reason = default, System.Threading.CancellationToken ct = default)
@@ -161,6 +172,7 @@ public sealed class TurboHTTP.WebSocket.WebSocketConnectionOptions
   public System.TimeSpan PongTimeout { get; set; }
   public TurboHTTP.Core.HttpHeaders CustomHeaders { get; set; }
   public TurboHTTP.Core.TlsBackend TlsBackend { get; set; }
+  public TurboHTTP.WebSocket.ConnectionQualityBands QualityBands { get; set; }
   public TurboHTTP.WebSocket.WebSocketConnectionOptions Clone()
   public TurboHTTP.WebSocket.WebSocketConnectionOptions WithCompression()
   public TurboHTTP.WebSocket.WebSocketConnectionOptions WithCompression(TurboHTTP.WebSocket.PerMessageDeflateOptions options)

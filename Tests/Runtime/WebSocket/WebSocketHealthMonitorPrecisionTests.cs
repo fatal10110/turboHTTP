@@ -19,8 +19,8 @@ namespace TurboHTTP.Tests.WebSocket
             var monitor = new WebSocketHealthMonitor();
 
             // 0.1 ms and 0.3 ms: mean 0.2 ms, population standard deviation 0.1 ms.
-            monitor.RecordRttSample(TimeSpan.FromTicks(1000), default(WebSocketMetrics));
-            monitor.RecordRttSample(TimeSpan.FromTicks(3000), default(WebSocketMetrics));
+            monitor.RecordRttSample(TimeSpan.FromTicks(1000));
+            monitor.RecordRttSample(TimeSpan.FromTicks(3000));
 
             var snapshot = monitor.GetSnapshot();
             Assert.AreEqual(3000L, snapshot.CurrentRtt.Ticks);
@@ -44,8 +44,8 @@ namespace TurboHTTP.Tests.WebSocket
         {
             var monitor = new WebSocketHealthMonitor();
 
-            monitor.RecordRttSample(TimeSpan.MaxValue, default(WebSocketMetrics));
-            monitor.RecordRttSample(TimeSpan.MaxValue, default(WebSocketMetrics));
+            monitor.RecordRttSample(TimeSpan.MaxValue);
+            monitor.RecordRttSample(TimeSpan.MaxValue);
 
             var snapshot = monitor.GetSnapshot();
             Assert.AreEqual(TimeSpan.MaxValue, snapshot.AverageRtt);
