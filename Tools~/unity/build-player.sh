@@ -20,7 +20,9 @@
 # BuildPipeline.BuildPlayer. TURBOHTTP_BOUNCYCASTLE is set for the target's group only
 # with --bouncycastle and removed otherwise (#196, #258); TURBOHTTP_BACKGROUND_NETWORKING likewise with
 # --background, which on Android also checks that the TurboHttpBackground.androidlib classes and the
-# WorkManager dependency reached the APK without any Gradle template edit (#89).
+# WorkManager dependency reached the APK without any Gradle template edit (#89). TURBOHTTP_DEV_HARNESS is always set
+# (#869): it compiles the InternalsVisibleTo grant and the test trust anchor H2Rows/ uses, so a smoke player is
+# never a release artifact.
 #
 # Checks: TurboHTTP.Core/Transport/WebSocket.Transport/Unity.WebSocket/Complete/JSON/Retry/Auth are in every
 # build (Unity.WebSocket although the smoke never references it: its AlwaysLinkAssembly root, #1280).
@@ -585,9 +587,9 @@ m.setdefault("dependencies", {})["com.turbohttp.complete"] = "file:" + pkg
 json.dump(m, open(path, "w"), indent=2)
 PY
 # The opt-in defines on or off for the target's group, before Unity starts, so the Editor and the
-# player compile see the same defines (TurboHttpPlayerBuild re-checks TURBOHTTP_BOUNCYCASTLE).
+# player compile see the same defines (TurboHttpPlayerBuild re-checks TURBOHTTP_BOUNCYCASTLE and TURBOHTTP_DEV_HARNESS).
 python3 - "$proj/ProjectSettings/ProjectSettings.asset" "$group" \
-  "TURBOHTTP_BOUNCYCASTLE=$bouncycastle" "TURBOHTTP_BACKGROUND_NETWORKING=$background" <<'PY'
+  "TURBOHTTP_BOUNCYCASTLE=$bouncycastle" "TURBOHTTP_BACKGROUND_NETWORKING=$background" "TURBOHTTP_DEV_HARNESS=1" <<'PY'
 import re, sys
 path, group = sys.argv[1], sys.argv[2]
 wanted = dict(arg.split("=") for arg in sys.argv[3:])

@@ -183,6 +183,33 @@ class ShadowBuildTestsTest(unittest.TestCase):
         self.assertTrue(failed, "System.Text.Json must not reach an asmdef that does not list System.Text.Json.dll")
         self.assertTrue([e for e in errors if os.path.basename(e["file"]) == "SystemTextJson.cs"], errors)
 
+    def test_harness_and_test_defines_reach_only_their_builds(self):
+        # #869, #924: which build compiles the harness friend grants and the test trust anchors.
+        src = os.path.join(WORK, "seam-defines", "src")
+        shutil.rmtree(src, ignore_errors=True)
+        write_case(src, "Shipped", VALID, constraints=())
+        asmdefs = shadow_build.load_asmdefs(src, ["Tests"])
+        asmdefs["Shipped"]["_tests"] = False  # stands for a Runtime/ assembly
+
+        def defines(variant, **kwargs):
+            shadow_build.generate(variant, asmdefs, self.dlls, os.path.join(WORK, "seam-defines", "out"),
+                                  docs=False, **kwargs)
+            path = os.path.join(WORK, "seam-defines", "out", variant, "Shipped", "Shipped.csproj")
+            with open(path) as f:
+                line = next(x for x in f if "<DefineConstants>" in x)
+            return {d for d in (shadow_build.HARNESS_DEFINE, shadow_build.TEST_DEFINE)
+                    if d in line.replace("<", ";").split(";")}
+
+        for v in ("editor-harness", "android-release"):
+            self.assertIn(v, shadow_build.ALL_VARIANTS, "--variant all (check.sh --full) must build " + v)
+        test, harness = {shadow_build.TEST_DEFINE}, {shadow_build.HARNESS_DEFINE}
+        self.assertEqual(test, defines("editor"))
+        self.assertEqual(set(), defines("editor", tests=False))
+        self.assertEqual(test, defines("editor", tests=False, test_define=True))
+        self.assertEqual(harness, defines("editor-harness", tests=False))
+        self.assertEqual(set(), defines("android-release"))
+        self.assertEqual(set(), defines("android-release", tests=False))
+
     def test_required_assembly_that_is_not_built_fails(self):
         self.assertIn("TurboHTTP.JSON.SystemTextJson", shadow_build.REQUIRED_ASSEMBLIES["editor-opt-in"])
         self.assertIn("TurboHTTP.Tests.PublicApi", shadow_build.REQUIRED_ASSEMBLIES["editor"])

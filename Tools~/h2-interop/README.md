@@ -151,6 +151,7 @@ HTTP/2 control-frame queue, #686 / #1344).
 
 To compare with another commit (for example the one before a fix), check it out in a scratch worktree, copy
 `Tools~/h2-interop/` over, and run the same command there: the harness builds against that tree's shadow DLLs.
+For a commit without the `editor-harness` shadow variant, copy `Tools~/ci/shadow_build.py` as well.
 Recorded runs: `Development~/docs/implementation-journal/2026-12-h2-bidirectional-soak.md`.
 
 ## Usage
