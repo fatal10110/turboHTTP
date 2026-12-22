@@ -40,8 +40,10 @@ namespace TurboHTTP.Core
         /// authentication cannot send (RFC 7617 section 2: it contains <c>':'</c>, or either part
         /// contains a control character). Unity's <see cref="NetworkCredential.Password"/> returns a
         /// password only up to its first NUL; <see cref="Validate"/> detects that and fails too, so a
-        /// shortened password is never sent. Credentials read from an environment variable are checked
-        /// as decoded strings before they become a credential.
+        /// shortened password is never sent. Settings stored directly under
+        /// <see cref="RequestMetadataKeys.ProxySettings"/> skip <see cref="Validate"/>: the same credentials
+        /// then fail the send with <see cref="UHttpErrorType.InvalidRequest"/>. Credentials read from an
+        /// environment variable are checked as decoded strings before they become a credential.
         /// </summary>
         public NetworkCredential Credentials { get; set; }
 
@@ -414,9 +416,10 @@ namespace TurboHTTP.Core
         /// </list>
         /// </summary>
         /// <exception cref="UHttpException"><see cref="UHttpErrorType.InvalidRequest"/>: the proxy
-        /// address is not <c>http://</c> or carries user information, or the client's environment proxy
+        /// address is not <c>http://</c> or carries user information, a <see cref="ProxySettings"/> set
+        /// directly has credentials that Basic cannot send (#1659), or the client's environment proxy
         /// for this URI is unusable (#551: reported here, at the send, not by the request builder). The
-        /// message never contains the address (it can carry user:password).</exception>
+        /// message never contains the address (it can carry user:password) or a credential.</exception>
         internal static ProxySettings ResolveForDispatch(UHttpRequest request)
         {
             var metadata = request?.Metadata;
@@ -433,10 +436,10 @@ namespace TurboHTTP.Core
             // #550: the client never writes this key, so any value in it is a request-level override.
             if (metadata.TryGetValue(RequestMetadataKeys.ProxySettings, out var settingsObj))
             {
-                var settings = settingsObj is RequestProxyOverride requestOverride
-                    ? requestOverride.Settings
-                    : settingsObj as ProxySettings;
-                return ResolveRequestLevel(request.Uri, settings);
+                // WithProxy validated the credentials of its private copy; a raw ProxySettings was never checked.
+                return settingsObj is RequestProxyOverride requestOverride
+                    ? ResolveRequestLevel(request.Uri, requestOverride.Settings, credentialsValidated: true)
+                    : ResolveRequestLevel(request.Uri, settingsObj as ProxySettings, credentialsValidated: false);
             }
 
             if (metadata.TryGetValue(RequestMetadataKeys.ClientProxyPolicy, out var policyObj) &&
@@ -459,7 +462,7 @@ namespace TurboHTTP.Core
             return null;
         }
 
-        private static ProxySettings ResolveRequestLevel(Uri target, ProxySettings settings)
+        private static ProxySettings ResolveRequestLevel(Uri target, ProxySettings settings, bool credentialsValidated)
         {
             if (settings?.Address == null)
                 return null;
@@ -479,6 +482,17 @@ namespace TurboHTTP.Core
                     UHttpErrorType.InvalidRequest,
                     "The request's proxy address carries user information (user:password@); " +
                     "set ProxySettings.Credentials and ProxySettings.AllowPlaintextProxyAuth = true instead."));
+            }
+
+            // #1659: the check of Validate(), so like there it does not depend on the bypass list or on
+            // AllowPlaintextProxyAuth. Not echoed.
+            if (!credentialsValidated && settings.Credentials != null &&
+                !ProxyBasicCredentials.CanSend(settings.Credentials))
+            {
+                throw new UHttpException(new UHttpError(
+                    UHttpErrorType.InvalidRequest,
+                    "The request's proxy credentials cannot be sent with Basic authentication (RFC 7617 section 2: " +
+                    "the user name must not contain ':' and neither part may contain control characters)."));
             }
 
             if (ProxyBypassMatcher.IsBypassed(WireHost.LookupHost(target), target.Port, settings.BypassList))
