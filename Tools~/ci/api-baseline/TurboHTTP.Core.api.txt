@@ -184,12 +184,12 @@ public sealed class TurboHTTP.Core.PluginException : System.Exception
   public string Phase { get; }
   public string PluginName { get; }
 public enum TurboHTTP.Core.PluginLifecycleState : int
-  Created = 0
   Disposed = 5
   Faulted = 3
   Initialized = 2
-  Initializing = 1
   ShuttingDown = 4
+  [Obsolete] Created = 0
+  [Obsolete] Initializing = 1
 public static class TurboHTTP.Core.ProxyBypassMatcher
   public static bool IsBypassed(string host, int port, System.Collections.Generic.IReadOnlyList<string> bypassRules)
 public static class TurboHTTP.Core.ProxyEnvironmentResolver

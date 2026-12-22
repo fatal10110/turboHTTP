@@ -568,7 +568,7 @@ namespace TurboHTTP.Tests.Performance
                 });
 
                 var ex = await TestHelpers.AssertThrowsAsync<UHttpException>(async () =>
-                    await DispatchBridge.CollectResponseAsync(
+                    await TransportDispatchHelper.CollectResponseAsync(
                         dispatch,
                         request,
                         context,
@@ -608,7 +608,7 @@ namespace TurboHTTP.Tests.Performance
                     return Task.CompletedTask;
                 });
 
-                using var response = await DispatchBridge.CollectResponseAsync(
+                using var response = await TransportDispatchHelper.CollectResponseAsync(
                     dispatch,
                     request,
                     context,
