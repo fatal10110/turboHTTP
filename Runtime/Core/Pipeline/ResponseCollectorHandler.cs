@@ -11,7 +11,7 @@ namespace TurboHTTP.Core
     /// <summary>
     /// An internal handler that buffers an <see cref="IResponseBodySource"/> into a <see cref="UHttpResponse"/>.
     /// </summary>
-    internal sealed class BufferedResponseCollectorHandler : IHttpHandler
+    internal sealed class BufferedResponseCollectorHandler : IDispatchCollector
     {
         private readonly TaskCompletionSource<UHttpResponse> _tcs =
             new TaskCompletionSource<UHttpResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -67,61 +67,33 @@ namespace TurboHTTP.Core
 
         public void OnResponseError(UHttpException error, RequestContext context)
         {
-            var responseError = error ?? new UHttpException(
-                new UHttpError(
-                    UHttpErrorType.Unknown,
-                    "IHttpHandler.OnResponseError received a null error."));
-
             if (!TryClaimCompletion(out var stagedResponse))
                 return;
 
-            Exception failure = responseError;
-            if (Internal.CancellationClassification.TryGetCallerCancellation(
-                    responseError, _cancellationToken, out var canceled))
-            {
-                failure = canceled;
-            }
-
             // Resolve before disposing the staged response: its Dispose runs the body owner and the
             // request-release callbacks (user code), and a throw there must not leave the task pending (#537).
-            _tcs.TrySetException(failure);
+            _tcs.TrySetException(DispatchCompletion.ClassifyReportedError(error, _cancellationToken));
             stagedResponse?.Dispose();
         }
 
         /// <summary>
         /// Fails the response task with the specified exception.
         /// </summary>
-        internal void Fail(Exception ex)
+        public void Fail(Exception ex)
         {
-            if (ex is HandlerCallbackException handlerCallback && handlerCallback.InnerException != null)
-                ex = handlerCallback.InnerException;
-
             if (!TryClaimCompletion(out var stagedResponse))
                 return;
 
             // Resolve before disposing the staged response, so a throwing Dispose cannot leave the task
             // pending (#537).
-            _tcs.TrySetException(ClassifyFailure(ex));
+            _tcs.TrySetException(DispatchCompletion.ClassifyFailure(ex, _cancellationToken));
             stagedResponse?.Dispose();
-        }
-
-        private Exception ClassifyFailure(Exception ex)
-        {
-            if (ex is OperationCanceledException operationCanceledException)
-                return operationCanceledException;
-
-            if (Internal.CancellationClassification.TryGetCallerCancellation(ex, _cancellationToken, out var canceled))
-                return canceled;
-
-            return ex is UHttpException uHttpException
-                ? uHttpException
-                : new UHttpException(new UHttpError(UHttpErrorType.Unknown, ex?.Message ?? "Dispatch failed.", ex));
         }
 
         /// <summary>
         /// Cancels the response task.
         /// </summary>
-        internal void Cancel()
+        public void Cancel()
         {
             if (!TryClaimCompletion(out var stagedResponse))
                 return;
@@ -132,7 +104,7 @@ namespace TurboHTTP.Core
             stagedResponse?.Dispose();
         }
 
-        internal void EnsureCompleted()
+        public void EnsureCompleted()
         {
             if (!TryClaimCompletion(out var stagedResponse))
                 return;

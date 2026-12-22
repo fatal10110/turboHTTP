@@ -195,6 +195,27 @@ namespace TurboHTTP.Core
                     new InvocationGuard(this, next, request, handler, context).InvokeAsync(cancellationToken);
             }
 
+            // Shared by the request and the response signature. HttpHeaders stores a null value as "".
+            private static int ComputeHeadersHash(HttpHeaders headers)
+            {
+                if (headers == null || headers.Count == 0)
+                    return 0;
+
+                unchecked
+                {
+                    var hash = 17;
+                    foreach (var name in headers.Names)
+                    {
+                        hash = (hash * 31) ^ StringComparer.OrdinalIgnoreCase.GetHashCode(name);
+                        var values = headers.GetValues(name);
+                        for (int i = 0; i < values.Count; i++)
+                            hash = (hash * 31) ^ StringComparer.Ordinal.GetHashCode(values[i]);
+                    }
+
+                    return hash;
+                }
+            }
+
             private readonly struct RequestMutationSignature
             {
                 public readonly HttpMethod Method;
@@ -258,26 +279,6 @@ namespace TurboHTTP.Core
                         hash = (hash * 31) ^ HeaderHash;
                         hash = (hash * 31) ^ MetadataCount;
                         hash = (hash * 31) ^ MetadataHash;
-                        return hash;
-                    }
-                }
-
-                private static int ComputeHeadersHash(HttpHeaders headers)
-                {
-                    if (headers == null || headers.Count == 0)
-                        return 0;
-
-                    unchecked
-                    {
-                        var hash = 17;
-                        foreach (var name in headers.Names)
-                        {
-                            hash = (hash * 31) ^ StringComparer.OrdinalIgnoreCase.GetHashCode(name);
-                            var values = headers.GetValues(name);
-                            for (int i = 0; i < values.Count; i++)
-                                hash = (hash * 31) ^ (values[i]?.GetHashCode() ?? 0);
-                        }
-
                         return hash;
                     }
                 }
@@ -902,26 +903,6 @@ namespace TurboHTTP.Core
                                _arg2 == other._arg2 &&
                                _arg3 == other._arg3 &&
                                _arg4 == other._arg4;
-                    }
-
-                    private static int ComputeHeadersHash(HttpHeaders headers)
-                    {
-                        if (headers == null || headers.Count == 0)
-                            return 0;
-
-                        unchecked
-                        {
-                            var hash = 17;
-                            foreach (var name in headers.Names)
-                            {
-                                hash = (hash * 31) ^ StringComparer.OrdinalIgnoreCase.GetHashCode(name);
-                                var values = headers.GetValues(name);
-                                for (int i = 0; i < values.Count; i++)
-                                    hash = (hash * 31) ^ StringComparer.Ordinal.GetHashCode(values[i] ?? string.Empty);
-                            }
-
-                            return hash;
-                        }
                     }
 
                     // A Core-trusted pass-through wrapper (the Observability handlers' ObservedResponseBodySource)

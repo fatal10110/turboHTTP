@@ -21,10 +21,9 @@ CS1030|Runtime/Transport/BouncyCastle/TurboTlsAuthentication.cs|#warning "Phase 
 # Sync-over-async sites (#181). IL2CPPCompatibility: internal self-test (only tests call ValidateAll); the caller waits one
 # Task.Run hop that has no SynchronizationContext, so it cannot deadlock, and no request path runs it.
 RS0030|Runtime/Core/IL2CPPCompatibility.cs|var result = Task.Run(async () =>
-# Dispatch bridges: GetResult on a task that is already canceled, only to rethrow its OperationCanceledException and tell a
+# Dispatch completion (both bridges): GetResult on a task that is already canceled, only to rethrow its OperationCanceledException and tell a
 # plain cancellation from a typed one (a canceled Task exposes no exception otherwise); never blocks.
-RS0030|Runtime/Core/Pipeline/BufferedDispatchBridge.cs|task.GetAwaiter().GetResult();
-RS0030|Runtime/Core/Pipeline/StreamingDispatchBridge.cs|task.GetAwaiter().GetResult();
+RS0030|Runtime/Core/Pipeline/DispatchCompletion.cs|task.GetAwaiter().GetResult();
 # ResponseBodyStream.ReadSynchronously: the synchronous Stream.Read/Read(Span) bridge to ReadAsync. With a
 # SynchronizationContext or a non-default TaskScheduler current it starts the read on the thread pool first (#555).
 RS0030|Runtime/Core/ResponseBodyStream.cs|return pending.GetAwaiter().GetResult();
