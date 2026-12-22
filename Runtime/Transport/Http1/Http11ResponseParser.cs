@@ -281,7 +281,7 @@ namespace TurboHTTP.Transport.Http1
                 if (pendingName != null)
                     AddResponseHeader(scratch.RawHeaders, pendingName, pendingValue, pendingFolded ? foldedValue : null);
 
-                var headers = new HttpHeaders();
+                var headers = new HttpHeaders(scratch.RawHeaders.Count);
                 foreach (var (n, v) in scratch.RawHeaders)
                     headers.Add(n, v);
 

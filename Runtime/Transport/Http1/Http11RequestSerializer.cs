@@ -366,8 +366,9 @@ namespace TurboHTTP.Transport.Http1
             headerWriter.Append("\r\n");
 
             // 3. User headers — framing headers are transport-owned in 22a; Host was written above.
-            foreach (var name in request.Headers.Names)
+            foreach (var field in request.Headers.Fields)
             {
+                var name = field.Name;
                 if (IsFramingHeader(name) ||
                     string.Equals(name, "Host", StringComparison.OrdinalIgnoreCase) ||
                     (hasRequestTrailers && string.Equals(name, "Trailer", StringComparison.OrdinalIgnoreCase)))
@@ -375,10 +376,10 @@ namespace TurboHTTP.Transport.Http1
                     continue;
                 }
 
-                var values = request.Headers.GetValues(name);
-                foreach (var header in values)
+                var values = field.Values;
+                for (int i = 0; i < values.Count; i++)
                 {
-                    var value = header;
+                    var value = values[i];
 
                     // RFC 9110 Section 10.1.1: no 100-continue expectation on a request without
                     // content (#629). Other expectations stay; a field line left empty is dropped.
@@ -757,12 +758,13 @@ namespace TurboHTTP.Transport.Http1
             if (trailers == null || trailers.Count == 0)
                 return;
 
-            foreach (var name in trailers.Names)
+            foreach (var field in trailers.Fields)
             {
+                var name = field.Name;
                 if (TrailerFieldValidator.IsProhibitedTrailer(name))
                     continue;
 
-                var values = trailers.GetValues(name);
+                var values = field.Values;
                 for (int i = 0; i < values.Count; i++)
                 {
                     ValidateHeader(name, values[i]);

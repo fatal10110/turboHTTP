@@ -520,8 +520,11 @@ namespace TurboHTTP.Transport.Http2
                     _headerListScratch.Add((":authority", authority));
                     _headerListScratch.Add((":path", request.Uri.PathAndQuery ?? "/"));
 
-                    foreach (var name in request.Headers.Names)
+                    foreach (var field in request.Headers.Fields)
                     {
+                        var name = field.Name;
+                        var values = field.Values;
+
                         // content-length is transport-owned (added below), as on HTTP/1.1: a caller
                         // value that disagrees with the DATA total makes the request malformed.
                         if (IsHttp2ForbiddenHeader(name) ||
@@ -534,18 +537,17 @@ namespace TurboHTTP.Transport.Http2
 
                         if (string.Equals(name, "te", StringComparison.OrdinalIgnoreCase))
                         {
-                            var teValues = request.Headers.GetValues(name);
-                            foreach (var v in teValues)
+                            for (int i = 0; i < values.Count; i++)
                             {
-                                if (string.Equals(v.Trim(), "trailers", StringComparison.OrdinalIgnoreCase))
+                                if (string.Equals(values[i].Trim(), "trailers", StringComparison.OrdinalIgnoreCase))
                                     _headerListScratch.Add(("te", "trailers"));
                             }
                             continue;
                         }
 
                         var lowerName = ToLowerAsciiHeaderName(name);
-                        foreach (var value in request.Headers.GetValues(name))
-                            _headerListScratch.Add((lowerName, value));
+                        for (int i = 0; i < values.Count; i++)
+                            _headerListScratch.Add((lowerName, values[i]));
                     }
 
                     if (hasRequestTrailers)

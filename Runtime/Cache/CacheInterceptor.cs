@@ -1366,10 +1366,9 @@ namespace TurboHTTP.Cache
             // age is counted from the last validation). Keep only the 304's own values, or the receive time as Date.
             mergedHeaders.Remove("Age");
             mergedHeaders.Remove("Date");
-            foreach (var name in notModifiedHeaders.Names)
+            foreach (var field in notModifiedHeaders.Fields)
             {
-                if (!notModifiedHeaders.Contains(name))
-                    continue;
+                var name = field.Name;
 
                 // RFC 9111 section 3.2. The stored body is whatever the inner pipeline produced (e.g. decoded by
                 // Decompression), so a 304 repeating Content-Encoding must not relabel it. Content-Type is updated:
@@ -1383,7 +1382,7 @@ namespace TurboHTTP.Cache
                     continue;
 
                 mergedHeaders.Remove(name);
-                var values = notModifiedHeaders.GetValues(name);
+                var values = field.Values;
                 for (int j = 0; j < values.Count; j++)
                     mergedHeaders.Add(name, values[j]);
             }

@@ -810,13 +810,14 @@ namespace TurboHTTP.Transport.Http2
                 return null;
 
             List<(string Name, string Value)> fields = null;
-            foreach (var name in trailers.Names)
+            foreach (var field in trailers.Fields)
             {
+                var name = field.Name;
                 if (TrailerFieldValidator.IsProhibitedTrailer(name))
                     continue;
 
                 var lowerName = ToLowerAsciiHeaderName(name);
-                var values = trailers.GetValues(name);
+                var values = field.Values;
                 for (int i = 0; i < values.Count; i++)
                 {
                     ValidateRequestField(name, values[i]);

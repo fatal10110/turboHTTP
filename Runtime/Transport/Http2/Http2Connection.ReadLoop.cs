@@ -796,7 +796,7 @@ namespace TurboHTTP.Transport.Http2
                     return;
                 }
 
-                var responseHeaders = new HttpHeaders();
+                var responseHeaders = new HttpHeaders(decoded.Count);
                 var statusCode = 0;
                 var hasStatus = false;
                 var sawRegularField = false;
