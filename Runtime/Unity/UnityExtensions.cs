@@ -187,6 +187,10 @@ namespace TurboHTTP.Unity
                 relativePath,
                 nameof(relativePath));
 
+            // Read before the send: GetOptionsSnapshot() throws once the client is disposed, and a client
+            // disposed while the response arrives must not turn into a different failure here.
+            var maxValidatorBytes = client.GetOptionsSnapshot().MaxBufferedResponseBodySize;
+
             // Stream the body to disk (#1003): no buffered collection, so the download is not
             // capped by MaxBufferedResponseBodySize and never holds the whole body in memory.
             using var response = await client.Get(url).SendStreamingAsync(cancellationToken).ConfigureAwait(false);
@@ -198,7 +202,7 @@ namespace TurboHTTP.Unity
                     resolvedPath,
                     response.Body,
                     writeOptions,
-                    client.ClientOptions.MaxBufferedResponseBodySize,
+                    maxValidatorBytes,
                     cancellationToken)
                 .ConfigureAwait(false);
 
