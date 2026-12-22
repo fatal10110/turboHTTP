@@ -30,7 +30,7 @@ namespace TurboHTTP.Tests.Middleware
                 var pipeline = new TestInterceptorPipeline(new[] { new DecompressionInterceptor() }, transport);
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/data"));
-                var response = await pipeline.ExecuteAsync(request, new RequestContext(request));
+                using var response = await pipeline.ExecuteAsync(request, new RequestContext(request));
 
                 Assert.AreEqual("gzip, deflate", transport.LastRequest.Headers.Get("Accept-Encoding"));
                 Assert.AreEqual("compressed-payload", response.GetBodyAsString());
@@ -56,7 +56,7 @@ namespace TurboHTTP.Tests.Middleware
                 requestHeaders.Set("Accept-Encoding", "gzip");
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/data"), requestHeaders);
 
-                var response = await pipeline.ExecuteAsync(request, new RequestContext(request));
+                using var response = await pipeline.ExecuteAsync(request, new RequestContext(request));
 
                 Assert.AreEqual("gzip", transport.LastRequest.Headers.Get("Accept-Encoding"));
                 Assert.AreEqual("already-configured", response.GetBodyAsString());
@@ -76,7 +76,7 @@ namespace TurboHTTP.Tests.Middleware
                 var pipeline = new TestInterceptorPipeline(new[] { new DecompressionInterceptor() }, transport);
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/plain"));
-                var response = await pipeline.ExecuteAsync(request, new RequestContext(request));
+                using var response = await pipeline.ExecuteAsync(request, new RequestContext(request));
 
                 Assert.AreEqual("plain-payload", response.GetBodyAsString());
                 Assert.AreEqual("text/plain", response.Headers.Get("Content-Type"));
@@ -213,7 +213,7 @@ namespace TurboHTTP.Tests.Middleware
                 var pipeline = new TestInterceptorPipeline(new[] { new DecompressionInterceptor() }, transport);
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/x-gzip"));
-                var response = await pipeline.ExecuteAsync(request, new RequestContext(request));
+                using var response = await pipeline.ExecuteAsync(request, new RequestContext(request));
 
                 Assert.AreEqual("alias-payload", response.GetBodyAsString());
                 Assert.IsFalse(response.Headers.Contains("Content-Encoding"));
@@ -235,7 +235,7 @@ namespace TurboHTTP.Tests.Middleware
                 var pipeline = new TestInterceptorPipeline(new[] { new DecompressionInterceptor() }, transport);
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/multi"));
-                var response = await pipeline.ExecuteAsync(request, new RequestContext(request));
+                using var response = await pipeline.ExecuteAsync(request, new RequestContext(request));
 
                 Assert.AreEqual("double-encoded", response.GetBodyAsString());
                 Assert.IsFalse(response.Headers.Contains("Content-Encoding"));
