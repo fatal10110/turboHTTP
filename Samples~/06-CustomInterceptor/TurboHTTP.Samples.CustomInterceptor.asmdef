@@ -1,0 +1,16 @@
+{
+  "name": "TurboHTTP.Samples.CustomInterceptor",
+  "rootNamespace": "TurboHTTP.Samples.CustomInterceptor",
+  "references": [
+    "TurboHTTP.Core"
+  ],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": false,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

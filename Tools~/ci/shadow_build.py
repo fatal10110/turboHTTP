@@ -116,7 +116,9 @@ DEFINE_PACKAGES = {"TURBOHTTP_USE_SYSTEM_TEXT_JSON": [("System.Text.Json", "8.0.
 # adapter (#1036) exists only behind TURBOHTTP_USE_SYSTEM_TEXT_JSON, so nothing else would notice it vanish.
 # TurboHTTP.Tests.PublicApi proves the extension API by compiling without a friend grant (#76), which only this
 # build does: the unit harness compiles its files into the friend assembly TurboHTTP.Tests.Runtime.
-REQUIRED_ASSEMBLIES = {"editor": ["TurboHTTP.Tests.PublicApi"],
+# TurboHTTP.Samples.CustomInterceptor is the same proof for a whole retry interceptor (#76); the unit harness
+# runs this DLL (Tools~/unit-tests/Samples).
+REQUIRED_ASSEMBLIES = {"editor": ["TurboHTTP.Tests.PublicApi", "TurboHTTP.Samples.CustomInterceptor"],
                        "editor-opt-in": ["TurboHTTP.JSON.SystemTextJson", "TurboHTTP.Tests.JSON.SystemTextJson"]}
 ALL_VARIANTS = list(VARIANTS) + list(DEFINE_VARIANTS)
 

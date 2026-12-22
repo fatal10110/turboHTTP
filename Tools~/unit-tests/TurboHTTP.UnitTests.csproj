@@ -59,6 +59,8 @@
     <Reference Include="TurboHTTP.Middleware" HintPath="$(ShadowBin)TurboHTTP.Middleware.dll" />
     <Reference Include="TurboHTTP.PublicSuffix" HintPath="$(ShadowBin)TurboHTTP.PublicSuffix.dll" />
     <Reference Include="TurboHTTP.Complete" HintPath="$(ShadowBin)TurboHTTP.Complete.dll" />
+    <!-- The custom interceptor sample as the shadow build compiled it: without a friend grant (#76). -->
+    <Reference Include="TurboHTTP.Samples.CustomInterceptor" HintPath="$(ShadowBin)TurboHTTP.Samples.CustomInterceptor.dll" />
     <!-- Core and the Unity modules link UnityEngine; the selected tests never call into the engine. -->
     <Reference Include="UnityEngine" HintPath="$(UnityManaged)UnityEngine.dll" Private="true" />
     <Reference Include="UnityEngine.CoreModule" HintPath="$(UnityManaged)UnityEngine.CoreModule.dll" Private="true" />
@@ -107,6 +109,9 @@
       <UnitEngineFile Remove="@(UnitHelper)" />
       <Compile Include="@(UnitCandidate);@(UnitHelper)" Link="Tests/%(Filename)%(Extension)" />
       <Compile Include="$(MSBuildThisFileDirectory)UnitHarnessStartup.cs" />
+      <!-- Tests of Samples~ code (#76). They live here, not in Tests/: Unity ignores Samples~ until a customer
+           imports it, so a test assembly in the package cannot reference a sample. -->
+      <Compile Include="$(MSBuildThisFileDirectory)Samples/**/*.cs" Link="Samples/%(Filename)%(Extension)" />
     </ItemGroup>
     <Message Importance="high" Text="unit: @(UnitCandidate->Count()) Tests/Runtime files selected, @(UnitEngineFile->Count()) skipped (they mention UnityEngine/UnityEditor/UnityTest), @(UnitExclude->Count()) excluded by name, @(UnitHelper->Count()) helpers included by name" />
   </Target>

@@ -24,7 +24,7 @@ public static class ImportSamples
                 if (!ok || !s.isImported) failed++;
             }
             AssetDatabase.Refresh();
-            EditorApplication.Exit(samples.Count == 5 && failed == 0 ? 0 : 1);
+            EditorApplication.Exit(samples.Count == 6 && failed == 0 ? 0 : 1);
         }
         catch (Exception e)
         {

@@ -186,6 +186,7 @@ class ShadowBuildTestsTest(unittest.TestCase):
     def test_required_assembly_that_is_not_built_fails(self):
         self.assertIn("TurboHTTP.JSON.SystemTextJson", shadow_build.REQUIRED_ASSEMBLIES["editor-opt-in"])
         self.assertIn("TurboHTTP.Tests.PublicApi", shadow_build.REQUIRED_ASSEMBLIES["editor"])
+        self.assertIn("TurboHTTP.Samples.CustomInterceptor", shadow_build.REQUIRED_ASSEMBLIES["editor"])
         src = os.path.join(WORK, "required", "src")
         shutil.rmtree(src, ignore_errors=True)
         write_case(src, "ValidTests", VALID)
