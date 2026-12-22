@@ -54,6 +54,12 @@ namespace TurboHTTP.Core
         // by the caller's constructor/mutators before the send, read by the send that copies the request.
         private bool _timeoutExplicit;
 
+        // The one pipeline stage that may change this request in place instead of copying it (#785), see
+        // HandOffTo. Null for every request a caller creates. Written and matched on the flow that dispatches the
+        // request: HandOffTo is followed at once by the call of that stage, whose first statement takes it.
+        // Any other stage that receives the request, also in parallel, only reads a value it does not match.
+        private DispatchFunc _handedOffTo;
+
         /// <summary> Gets the HTTP method for this request. </summary>
         public HttpMethod Method { get; private set; }
         /// <summary> Gets the target URI for this request. </summary>
@@ -790,6 +796,35 @@ namespace TurboHTTP.Core
             ThrowIfDisposed();
             ReplaceContent(content, ownsContent: true);
             return this;
+        }
+
+        /// <summary>
+        /// Gives this request to the stage behind <paramref name="next"/>, which may then change it in place (#785).
+        /// Only for the interceptor that made this copy, or that took it with <see cref="TryTakeHandOff"/>, directly
+        /// before it calls <paramref name="next"/>, and only when it does not read or send the request again.
+        /// </summary>
+        /// <remarks>
+        /// The hand-off names one dispatch function, not "the next first-party interceptor": when a third-party
+        /// interceptor sits in between, <paramref name="next"/> is its function. It ignores the hand-off, may keep
+        /// or resend the request, and the stage after it does not match and makes its own copy.
+        /// </remarks>
+        internal void HandOffTo(DispatchFunc next)
+        {
+            _handedOffTo = next;
+        }
+
+        /// <summary>
+        /// True when this request was handed to <paramref name="self"/>, the dispatch function the calling
+        /// interceptor returned from <see cref="IHttpInterceptor.Wrap"/>: nobody else changes or resends the
+        /// request, so the interceptor may change it in place. True once per <see cref="HandOffTo"/>.
+        /// </summary>
+        internal bool TryTakeHandOff(DispatchFunc self)
+        {
+            if (self == null || !ReferenceEquals(_handedOffTo, self))
+                return false;
+
+            _handedOffTo = null;
+            return true;
         }
 
         private UHttpRequest CreateDerivedCore(TimeSpan timeout)

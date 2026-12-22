@@ -56,7 +56,7 @@ namespace TurboHTTP.Middleware
             }
         }
 
-        /// <summary>Adds the jar's <c>Cookie</c> header to requests to http(s) URIs and stores the <c>Set-Cookie</c> headers of responses. Thread-safe; requests are not mutated, a copy carries the header.</summary>
+        /// <summary>Adds the jar's <c>Cookie</c> header to requests to http(s) URIs and stores the <c>Set-Cookie</c> headers of responses. Thread-safe; the caller's request is not changed, a copy carries the header.</summary>
         /// <exception cref="ArgumentNullException"><paramref name="next"/> is null.</exception>
         /// <exception cref="ObjectDisposedException">A request is sent after <see cref="Dispose"/>.</exception>
         public DispatchFunc Wrap(DispatchFunc next)
@@ -64,8 +64,11 @@ namespace TurboHTTP.Middleware
             if (next == null)
                 throw new ArgumentNullException(nameof(next));
 
-            return async (request, handler, context, cancellationToken) =>
+            DispatchFunc self = null;
+            self = async (request, handler, context, cancellationToken) =>
             {
+                // A copy the interceptor before this one made for us is changed in place (#785).
+                var ownsRequest = request.TryTakeHandOff(self);
                 ThrowIfDisposed();
 
                 // Redirect interceptors that run after this one (inner) consume 3xx responses; let
@@ -82,20 +85,26 @@ namespace TurboHTTP.Middleware
                     if (!string.IsNullOrEmpty(jarCookieHeader))
                     {
                         var merged = MergeCookieHeaders(request.Headers.Get("Cookie"), jarCookieHeader);
-                        requestForNext = request.CreateDerived();
+                        if (!ownsRequest)
+                            requestForNext = request.CreateDerived();
                         try
                         {
                             requestForNext.WithHeader("Cookie", merged);
                         }
                         catch
                         {
-                            requestForNext.Dispose();
+                            // A handed-over request is disposed by the interceptor that made it.
+                            if (!ownsRequest)
+                                requestForNext.Dispose();
                             throw;
                         }
 
                         context.RecordEvent("CookieAttached");
                     }
                 }
+
+                if (ownsRequest || !ReferenceEquals(requestForNext, request))
+                    requestForNext.HandOffTo(next);
 
                 // Copy on the context while it is dispatched, caller's request restored after, copy
                 // disposed when next() fails (#758).
@@ -106,6 +115,7 @@ namespace TurboHTTP.Middleware
                     new CookieHandler(handler, _jar, requestForNext.Uri),
                     cancellationToken).ConfigureAwait(false);
             };
+            return self;
         }
 
         private static bool IsHttpUri(Uri uri)
