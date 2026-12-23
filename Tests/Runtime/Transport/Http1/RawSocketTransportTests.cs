@@ -374,10 +374,10 @@ namespace TurboHTTP.Tests.Transport.Http1
                 var failingConn = new PooledConnection(failingClient.Client, failingStream, "127.0.0.1", server.Port, false);
 
                 var idleField = typeof(TcpConnectionPool).GetField("_idleConnections", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-                var idle = (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)idleField.GetValue(pool);
+                var idle = (ConcurrentDictionary<string, IdleConnectionStack>)idleField.GetValue(pool);
                 var key = $"127.0.0.1:{server.Port}:";
-                var queue = idle.GetOrAdd(key, _ => new ConcurrentQueue<PooledConnection>());
-                queue.Enqueue(failingConn);
+                var queue = idle.GetOrAdd(key, _ => new IdleConnectionStack());
+                queue.Push(failingConn);
 
                 using var responseResult = await client.Get($"http://127.0.0.1:{server.Port}/").SendBufferedAsync();
                 Assert.AreEqual(HttpStatusCode.OK, responseResult.StatusCode);
@@ -422,10 +422,10 @@ namespace TurboHTTP.Tests.Transport.Http1
                 var failingConn = new PooledConnection(failingClient.Client, failingStream, "127.0.0.1", server.Port, false);
 
                 var idleField = typeof(TcpConnectionPool).GetField("_idleConnections", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-                var idle = (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)idleField.GetValue(pool);
+                var idle = (ConcurrentDictionary<string, IdleConnectionStack>)idleField.GetValue(pool);
                 var key = $"127.0.0.1:{server.Port}:";
-                var queue = idle.GetOrAdd(key, _ => new ConcurrentQueue<PooledConnection>());
-                queue.Enqueue(failingConn);
+                var queue = idle.GetOrAdd(key, _ => new IdleConnectionStack());
+                queue.Push(failingConn);
                 await failingConnectionCounted.Task;
 
                 var ex = AssertAsync.ThrowsAsync<UHttpException>(async () =>
@@ -1131,10 +1131,10 @@ namespace TurboHTTP.Tests.Transport.Http1
                 var failingConn = new PooledConnection(failingClient.Client, failingStream, "127.0.0.1", server.Port, false);
 
                 var idleField = typeof(TcpConnectionPool).GetField("_idleConnections", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-                var idle = (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)idleField.GetValue(pool);
+                var idle = (ConcurrentDictionary<string, IdleConnectionStack>)idleField.GetValue(pool);
                 var key = $"127.0.0.1:{server.Port}:";
-                var queue = idle.GetOrAdd(key, _ => new ConcurrentQueue<PooledConnection>());
-                queue.Enqueue(failingConn);
+                var queue = idle.GetOrAdd(key, _ => new IdleConnectionStack());
+                queue.Push(failingConn);
 
                 // ConnectAsync completes when the kernel queued the connection, before the server
                 // accepted and counted it: wait for the count so AcceptCount == 1 below means "no
@@ -1195,10 +1195,10 @@ namespace TurboHTTP.Tests.Transport.Http1
                 var failingConn = new PooledConnection(failingClient.Client, failingStream, "127.0.0.1", server.Port, false);
 
                 var idleField = typeof(TcpConnectionPool).GetField("_idleConnections", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-                var idle = (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)idleField.GetValue(pool);
+                var idle = (ConcurrentDictionary<string, IdleConnectionStack>)idleField.GetValue(pool);
                 var key = $"127.0.0.1:{server.Port}:";
-                var queue = idle.GetOrAdd(key, _ => new ConcurrentQueue<PooledConnection>());
-                queue.Enqueue(failingConn);
+                var queue = idle.GetOrAdd(key, _ => new IdleConnectionStack());
+                queue.Push(failingConn);
 
                 const string payload = "retry-before-body-commit";
                 var response = await client.Post($"http://127.0.0.1:{server.Port}/")
@@ -2170,11 +2170,11 @@ namespace TurboHTTP.Tests.Transport.Http1
                 var idleField = typeof(TcpConnectionPool).GetField(
                     "_idleConnections",
                     System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-                var idle = (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)idleField.GetValue(pool);
+                var idle = (ConcurrentDictionary<string, IdleConnectionStack>)idleField.GetValue(pool);
                 // Forwarded http:// requests pool under the proxy's forward key (#1504).
                 var key = TurboHTTP.Transport.Proxy.ProxyConnector.BuildForwardProxyPoolKey("127.0.0.1", proxyServer.Port);
-                var queue = idle.GetOrAdd(key, _ => new ConcurrentQueue<PooledConnection>());
-                queue.Enqueue(failingConn);
+                var queue = idle.GetOrAdd(key, _ => new IdleConnectionStack());
+                queue.Push(failingConn);
 
                 var proxySettings = new ProxySettings
                 {
@@ -2238,11 +2238,11 @@ namespace TurboHTTP.Tests.Transport.Http1
                 var idleField = typeof(TcpConnectionPool).GetField(
                     "_idleConnections",
                     System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-                var idle = (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)idleField.GetValue(pool);
+                var idle = (ConcurrentDictionary<string, IdleConnectionStack>)idleField.GetValue(pool);
                 // Forwarded http:// requests pool under the proxy's forward key (#1504).
                 var key = TurboHTTP.Transport.Proxy.ProxyConnector.BuildForwardProxyPoolKey("127.0.0.1", proxyServer.Port);
-                var queue = idle.GetOrAdd(key, _ => new ConcurrentQueue<PooledConnection>());
-                queue.Enqueue(failingConn);
+                var queue = idle.GetOrAdd(key, _ => new IdleConnectionStack());
+                queue.Push(failingConn);
                 await failingConnectionCounted.Task;
 
                 var proxySettings = new ProxySettings

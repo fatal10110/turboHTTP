@@ -183,7 +183,7 @@ namespace TurboHTTP.Tests.Transport
                     using var serverSide = await listener.AcceptTcpClientAsync();
                     var pooled = new PooledConnection(tcp.Client, new HoldingNetworkStream(tcp.Client), "127.0.0.1", port, false);
                     var idle = IdleQueue(pool, $"127.0.0.1:{port}:");
-                    idle.Enqueue(pooled);
+                    idle.Push(pooled);
 
                     var request = TestHelpers.AllowLoopbackCleartext(
                         new UHttpRequest(HttpMethod.GET, new Uri($"http://127.0.0.1:{port}/")));
@@ -282,12 +282,12 @@ namespace TurboHTTP.Tests.Transport
                 .GetValue(manager);
         }
 
-        private static ConcurrentQueue<PooledConnection> IdleQueue(TcpConnectionPool pool, string key)
+        private static IdleConnectionStack IdleQueue(TcpConnectionPool pool, string key)
         {
-            var idle = (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)typeof(TcpConnectionPool)
+            var idle = (ConcurrentDictionary<string, IdleConnectionStack>)typeof(TcpConnectionPool)
                 .GetField("_idleConnections", BindingFlags.NonPublic | BindingFlags.Instance)
                 .GetValue(pool);
-            return idle.GetOrAdd(key, _ => new ConcurrentQueue<PooledConnection>());
+            return idle.GetOrAdd(key, _ => new IdleConnectionStack());
         }
 
         private sealed class RecordingHandler : IHttpHandler

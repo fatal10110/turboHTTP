@@ -238,7 +238,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         {
             var field = typeof(TcpConnectionPool).GetField("_idleConnections", BindingFlags.NonPublic | BindingFlags.Instance);
             Assert.IsNotNull(field);
-            var idle = (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)field.GetValue(harness.Pool);
+            var idle = (ConcurrentDictionary<string, IdleConnectionStack>)field.GetValue(harness.Pool);
             return idle.TryGetValue(TcpConnectionPool.BuildConnectionKey(Host, Port, true), out var queue) ? queue.Count : 0;
         }
 

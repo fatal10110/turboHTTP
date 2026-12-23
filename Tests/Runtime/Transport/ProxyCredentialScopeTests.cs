@@ -333,8 +333,8 @@ namespace TurboHTTP.Tests.Transport
                 "_idleConnections",
                 BindingFlags.NonPublic | BindingFlags.Instance);
             Assert.IsNotNull(idleField);
-            var idle = (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)idleField.GetValue(pool);
-            idle.GetOrAdd(poolKey, _ => new ConcurrentQueue<PooledConnection>()).Enqueue(connection);
+            var idle = (ConcurrentDictionary<string, IdleConnectionStack>)idleField.GetValue(pool);
+            idle.GetOrAdd(poolKey, _ => new IdleConnectionStack()).Push(connection);
         }
 
         private static async Task<string> ServeOneHttp11Async(TcpListener listener, CancellationToken ct)

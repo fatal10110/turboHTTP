@@ -769,8 +769,9 @@ namespace TurboHTTP.Tests.Transport.Http1
                         tlsProviderName: "TestTls",
                         negotiatedAlpnProtocol: "h2");
 
-                    EnqueueIdleConnection(pool, tunnelPoolKey, staleConnection);
+                    // The pool hands out the most recently pooled connection first (#852).
                     EnqueueIdleConnection(pool, tunnelPoolKey, h2Connection);
+                    EnqueueIdleConnection(pool, tunnelPoolKey, staleConnection);
 
                     using var client = new UHttpClient(new UHttpClientOptions
                     {
@@ -796,7 +797,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                         "the retry must open a new proxy connection and send CONNECT on it");
                     Assert.IsFalse(transport.HasHttp2Connection("example.com", 443, "127.0.0.1", proxyPort),
                         "the idle h2 tunnel must not carry the retry");
-                    var idle = (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)typeof(TcpConnectionPool)
+                    var idle = (ConcurrentDictionary<string, IdleConnectionStack>)typeof(TcpConnectionPool)
                         .GetField("_idleConnections", BindingFlags.NonPublic | BindingFlags.Instance)
                         .GetValue(pool);
                     Assert.IsTrue(
@@ -1069,9 +1070,9 @@ namespace TurboHTTP.Tests.Transport.Http1
                 var idleField = typeof(TcpConnectionPool).GetField(
                     "_idleConnections",
                     System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-                var idle = (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)idleField.GetValue(pool);
-                var queue = idle.GetOrAdd(tunnelPoolKey, _ => new ConcurrentQueue<PooledConnection>());
-                queue.Enqueue(failingConnection);
+                var idle = (ConcurrentDictionary<string, IdleConnectionStack>)idleField.GetValue(pool);
+                var queue = idle.GetOrAdd(tunnelPoolKey, _ => new IdleConnectionStack());
+                queue.Push(failingConnection);
 
                 using var client = new UHttpClient(new UHttpClientOptions
                 {
@@ -1177,9 +1178,9 @@ namespace TurboHTTP.Tests.Transport.Http1
                 BindingFlags.NonPublic | BindingFlags.Instance);
             Assert.IsNotNull(idleField);
 
-            var idle = (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)idleField.GetValue(pool);
-            var queue = idle.GetOrAdd(poolKey, _ => new ConcurrentQueue<PooledConnection>());
-            queue.Enqueue(connection);
+            var idle = (ConcurrentDictionary<string, IdleConnectionStack>)idleField.GetValue(pool);
+            var queue = idle.GetOrAdd(poolKey, _ => new IdleConnectionStack());
+            queue.Push(connection);
         }
 
         private sealed class NamedOnlyTlsProvider : ITlsProvider
