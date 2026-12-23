@@ -22,6 +22,8 @@ namespace TurboHTTP.Files
         /// <exception cref="ArgumentException"><paramref name="path"/> is null, empty or white space.</exception>
         /// <exception cref="ArgumentOutOfRangeException"><paramref name="bufferSize"/> is not positive.</exception>
         /// <exception cref="System.IO.FileNotFoundException">The file does not exist.</exception>
+        /// <exception cref="System.IO.IOException">The file cannot be opened.</exception>
+        /// <exception cref="UnauthorizedAccessException">The file may not be read.</exception>
         public static UHttpRequest WithFileBody(
             this UHttpRequest request,
             string path,
