@@ -12,8 +12,6 @@ namespace TurboHTTP.Observability
         private readonly MetricsInterceptor _owner;
         private readonly HttpMetrics _metrics;
         private readonly Func<int, long, long> _incrementStatusCodeCount;
-        private readonly Action<ReadOnlyMemory<byte>> _onObservedChunkRead;
-        private readonly Action<ObservedResponseBodyCompletion> _onObservedBodyDispose;
         // Read in the constructor, while the request is live: a client-created request is disposed once
         // streamed headers arrive, before the body-dispose callback runs CompleteResponse (#1053).
         private readonly long _requestContentLength;
@@ -36,8 +34,6 @@ namespace TurboHTTP.Observability
             if (request == null)
                 throw new ArgumentNullException(nameof(request));
             _requestContentLength = request.Content.Length.GetValueOrDefault();
-            _onObservedChunkRead = OnObservedChunkRead;
-            _onObservedBodyDispose = OnObservedBodyDispose;
         }
 
         public void OnRequestStart(UHttpRequest request, RequestContext context)
@@ -64,11 +60,13 @@ namespace TurboHTTP.Observability
                 }
                 else
                 {
+                    // The callbacks are created here, not per handler: a buffered response or a failed
+                    // request never uses them (#1052).
                     finalizeOnReturn = false;
                     bodyToForward = new ObservedResponseBodySource(
                         body,
-                        _onObservedChunkRead,
-                        _onObservedBodyDispose);
+                        OnObservedChunkRead,
+                        OnObservedBodyDispose);
                 }
             }
 
