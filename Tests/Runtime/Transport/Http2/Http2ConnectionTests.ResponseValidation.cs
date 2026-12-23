@@ -178,8 +178,7 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(
                     async () => await WithWatchdogResult(responseTask, cts.Token));
-                Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
-                StringAssert.Contains("Malformed HTTP/2 response", ex.HttpError.Message);
+                Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type);
                 StringAssert.Contains("Too many 1xx interim responses", ex.HttpError.Message);
 
                 await AssertResetAsync(serverCodec, headers.StreamId, Http2ErrorCode.ProtocolError, cts.Token);

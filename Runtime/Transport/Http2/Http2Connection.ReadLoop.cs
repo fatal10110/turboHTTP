@@ -463,11 +463,24 @@ namespace TurboHTTP.Transport.Http2
         /// failed now (which stops its upload before the reset is written) and the RST_STREAM is queued
         /// for <see cref="FlushPendingStreamReset"/>.
         /// </summary>
-        private void RejectMalformedResponse(Http2Stream stream, string reason)
+        private void RejectMalformedResponse(Http2Stream stream, string reason) =>
+            RejectResponse(stream, MalformedResponseError(reason));
+
+        /// <summary>
+        /// Refuses a response over a local limit: <see cref="RejectMalformedResponse"/>'s sequence and reset
+        /// code (RFC 9113 Section 10.5.1: a field section over the advertised size may be treated as
+        /// malformed), but the caller sees a <see cref="UHttpErrorType.LimitExceeded"/>, which is never
+        /// retried, as on HTTP/1.1 (#1729).
+        /// </summary>
+        private void RejectOverLimitResponse(Http2Stream stream, string reason) =>
+            RejectResponse(stream, new UHttpException(new UHttpError(
+                UHttpErrorType.LimitExceeded, "HTTP/2 response exceeds a client limit: " + reason)));
+
+        private void RejectResponse(Http2Stream stream, Exception error)
         {
             int streamId = stream.StreamId;
             bool removed = RemoveActiveStream(streamId, stream);
-            stream.Fail(MalformedResponseError(reason));
+            stream.Fail(error);
             if (removed)
                 QueueStreamReset(streamId, Http2ErrorCode.ProtocolError);
         }
@@ -789,7 +802,7 @@ namespace TurboHTTP.Transport.Http2
                 }
                 if (headerListSize > _localSettings.MaxHeaderListSize)
                 {
-                    RejectMalformedResponse(stream, $"Response header list size {headerListSize} exceeds limit {_localSettings.MaxHeaderListSize}");
+                    RejectOverLimitResponse(stream, $"Response header list size {headerListSize} exceeds limit {_localSettings.MaxHeaderListSize}");
                     return;
                 }
 
@@ -908,7 +921,7 @@ namespace TurboHTTP.Transport.Http2
                         stream.InterimResponseCount = interimCount;
                         if (interimCount > Http11ResponseParser.Max1xxResponses)
                         {
-                            RejectMalformedResponse(stream, "Too many 1xx interim responses");
+                            RejectOverLimitResponse(stream, "Too many 1xx interim responses");
                             return;
                         }
 

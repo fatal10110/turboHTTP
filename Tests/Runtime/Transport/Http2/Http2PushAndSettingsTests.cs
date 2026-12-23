@@ -355,7 +355,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.AreEqual((uint)Http2ErrorCode.ProtocolError, ReadErrorCode(reset));
 
                 var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await task);
-                Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+                Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type);
                 Assert.IsTrue(conn.IsAlive);
 
                 // The HPACK state stayed in sync: the next request on the connection succeeds.
