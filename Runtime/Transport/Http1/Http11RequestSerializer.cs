@@ -1,6 +1,4 @@
 using System;
-using System.Buffers;
-using System.Buffers.Text;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -84,8 +82,13 @@ namespace TurboHTTP.Transport.Http1
     /// </summary>
     internal static class Http11RequestSerializer
     {
-        private const int MaxChunkHeaderBytes = 18;
-        private static readonly byte[] ChunkDataTerminator = { (byte)'\r', (byte)'\n' };
+        // Room around the chunk data in the send buffer, so a chunk is one write (#634): the size line in
+        // front of it (up to 8 hex digits of an int and CRLF) and the CRLF behind it (RFC 9112 Section 7.1).
+        private const int ChunkSizeLineBytes = 10;
+        private const int ChunkTrailingBytes = 2;
+
+        // A head that needs more grows the writer's buffer.
+        private const int InitialHeadBytes = 1024;
 
         /// <summary>
         /// Serialize the request to the given stream in HTTP/1.1 wire format.
@@ -127,54 +130,72 @@ namespace TurboHTTP.Transport.Http1
             int streamingSendBufferBytes = streamingOptions.DefaultStreamingSendBufferBytes;
             bool hasRequestTrailers = request.Content.TrailerProvider != null;
 
-            using var headerWriter = new PooledHeaderWriter();
-            AppendHeaders(headerWriter, request, bodyWriteMode, hasRequestTrailers);
+            var earlyResponse = writeState != null
+                ? new EarlyResponseProbe(earlyResponseSocket, tlsEarlyResponse)
+                : default;
 
-            // 8. Small buffered bodies can be appended directly to the header writer so
-            // the hot JSON/form path reaches the stream with a single write.
-            if (await TryWriteSmallBufferedRequestAsync(
-                    headerWriter,
-                    bodyWriteMode.BufferedBody,
-                    stream,
-                    writeState,
-                    smallBufferedRequestThresholdBytes,
-                    ct).ConfigureAwait(false))
+            if (bodyWriteMode.Kind != RequestBodyWriteKind.None && bodyWriteMode.BufferedBody.IsEmpty)
             {
-                writeState?.MarkMessageWritten();
-                await Http11RequestWriteRace.FlushAsync(stream, ct).ConfigureAwait(false);
-                return;
-            }
-
-            // 9. Write header block
-            await headerWriter.WriteToAsync(stream, ct).ConfigureAwait(false);
-
-            // 10. Write body
-            if (bodyWriteMode.Kind != RequestBodyWriteKind.None)
-            {
-                RequestBodyReadSession openedSession;
-                try
-                {
-                    openedSession = await request.Content.OpenReadSessionAsync(ct).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    writeState?.MarkBodySourceFailed();
-                    throw Http11RequestException.FromBodySource(ex);
-                }
-
-                using var session = openedSession;
-                await WriteBodyAsync(
-                        request.Content,
+                await WriteStreamedRequestAsync(
+                        request,
                         bodyWriteMode,
-                        session,
+                        hasRequestTrailers,
                         stream,
                         writeState,
                         streamingSendBufferBytes,
-                        writeState != null
-                            ? new EarlyResponseProbe(earlyResponseSocket, tlsEarlyResponse)
-                            : default,
+                        smallBufferedRequestThresholdBytes,
+                        earlyResponse,
                         ct)
                     .ConfigureAwait(false);
+            }
+            else
+            {
+                // Small buffered bodies are appended to the head, so the hot JSON/form path reaches the
+                // stream with a single write.
+                bool bodyWithHead = !bodyWriteMode.BufferedBody.IsEmpty &&
+                    bodyWriteMode.BufferedBody.Length <= smallBufferedRequestThresholdBytes;
+                var headerWriter = new PooledHeaderWriter(InitialHeadBytes);
+                try
+                {
+                    AppendHeaders(ref headerWriter, request, bodyWriteMode, hasRequestTrailers);
+                    if (bodyWithHead)
+                    {
+                        writeState?.RecordBodyBytesWritten(bodyWriteMode.BufferedBody.Length);
+                        headerWriter.Append(bodyWriteMode.BufferedBody.Span);
+                    }
+
+                    await headerWriter.WriteToAsync(stream, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    headerWriter.Dispose();
+                }
+
+                if (bodyWriteMode.Kind != RequestBodyWriteKind.None && !bodyWithHead)
+                {
+                    // The session keeps a leased body's memory alive during the write.
+                    RequestBodyReadSession openedSession;
+                    try
+                    {
+                        openedSession = await request.Content.OpenReadSessionAsync(ct).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        writeState?.MarkBodySourceFailed();
+                        throw Http11RequestException.FromBodySource(ex);
+                    }
+
+                    using var session = openedSession;
+                    await WriteBufferedBodyAsync(
+                            request.Content,
+                            bodyWriteMode.BufferedBody,
+                            stream,
+                            writeState,
+                            streamingSendBufferBytes,
+                            earlyResponse,
+                            ct)
+                        .ConfigureAwait(false);
+                }
             }
 
             // A body stopped for an early final response is not a complete message (#1164).
@@ -199,9 +220,16 @@ namespace TurboHTTP.Transport.Http1
             bool hasRequestTrailers = request.Content.TrailerProvider != null;
             ValidateTrailerCompatibility(request.Content, bodyWriteMode);
 
-            using var headerWriter = new PooledHeaderWriter();
-            AppendHeaders(headerWriter, request, bodyWriteMode, hasRequestTrailers);
-            await headerWriter.WriteToAsync(stream, ct).ConfigureAwait(false);
+            var headerWriter = new PooledHeaderWriter(InitialHeadBytes);
+            try
+            {
+                AppendHeaders(ref headerWriter, request, bodyWriteMode, hasRequestTrailers);
+                await headerWriter.WriteToAsync(stream, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                headerWriter.Dispose();
+            }
         }
 
         /// <summary>
@@ -233,33 +261,300 @@ namespace TurboHTTP.Transport.Http1
                     "A request body read session is required for non-empty streaming or chunked bodies.");
             }
 
-            await WriteBodyAsync(
+            int sendBufferBytes = streamingOptions.DefaultStreamingSendBufferBytes;
+            if (!bodyWriteMode.BufferedBody.IsEmpty)
+            {
+                await WriteBufferedBodyAsync(
+                        body,
+                        bodyWriteMode.BufferedBody,
+                        stream,
+                        writeState,
+                        sendBufferBytes,
+                        earlyResponse: default,
+                        ct)
+                    .ConfigureAwait(false);
+                return;
+            }
+
+            await WriteStreamedBodyAsync(
                     body,
                     bodyWriteMode,
                     session,
+                    RentSendBuffer(bodyWriteMode, sendBufferBytes),
+                    firstRead: null,
+                    bytesSentWithHead: 0,
                     stream,
                     writeState,
-                    streamingOptions.DefaultStreamingSendBufferBytes,
+                    sendBufferBytes,
                     earlyResponse: default,
                     ct)
                 .ConfigureAwait(false);
         }
 
-        private static async Task<bool> TryWriteSmallBufferedRequestAsync(
-            PooledHeaderWriter headerWriter,
-            ReadOnlyMemory<byte> bufferedBody,
+        /// <summary>
+        /// Writes the head and a body read from its source. The source is opened and first read before the
+        /// head is written: a first read that completes without waiting, and fits
+        /// <paramref name="maxBytesWithHead"/>, leaves with the head in one write (#634). A source that is not
+        /// ready (or failed, or is empty) never holds the head back: the head goes out alone and that same
+        /// first read is awaited after it.
+        /// </summary>
+        private static async Task WriteStreamedRequestAsync(
+            UHttpRequest request,
+            RequestBodyWriteMode bodyWriteMode,
+            bool hasRequestTrailers,
             Stream stream,
             Http11RequestWriteState writeState,
-            int smallBufferedRequestThresholdBytes,
+            int sendBufferBytes,
+            int maxBytesWithHead,
+            EarlyResponseProbe earlyResponse,
             CancellationToken ct)
         {
-            if (bufferedBody.IsEmpty || bufferedBody.Length > smallBufferedRequestThresholdBytes)
-                return false;
+            // Ends a source still working when the head cannot be sent. It lives as long as the body write:
+            // a body factory may keep the token it was given for the reads of the stream it returned.
+            using var sourceCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            Task<RequestBodyReadSession> pendingOpen = null;
+            Task<int> pendingRead = null;
+            RequestBodyReadSession openedSession = null;
+            byte[] buffer = null;
+            ValueTask<int>? firstRead = null;
+            int bytesWithHead = 0;
+            bool stopped;
 
-            writeState?.RecordBodyBytesWritten(bufferedBody.Length);
-            headerWriter.Append(bufferedBody.Span);
-            await headerWriter.WriteToAsync(stream, ct).ConfigureAwait(false);
-            return true;
+            var headerWriter = new PooledHeaderWriter(InitialHeadBytes);
+            try
+            {
+                AppendHeaders(ref headerWriter, request, bodyWriteMode, hasRequestTrailers);
+
+                var open = StartOpen(request.Content, sourceCts.Token);
+                if (open.IsCompletedSuccessfully)
+                {
+                    openedSession = open.Result;
+                    buffer = RentSendBuffer(bodyWriteMode, sendBufferBytes);
+                    var target = NextReadTarget(bodyWriteMode, buffer, sendBufferBytes, bytesSent: 0);
+                    var read = StartRead(openedSession, target, sourceCts.Token);
+                    if (!read.IsCompletedSuccessfully)
+                    {
+                        pendingRead = read.AsTask();
+                        firstRead = new ValueTask<int>(pendingRead);
+                    }
+                    else
+                    {
+                        int bytesRead = read.Result;
+                        if (bytesRead > 0 && bytesRead <= target.Length && bytesRead <= maxBytesWithHead)
+                        {
+                            bytesWithHead = bytesRead;
+                            headerWriter.Append(FrameBodyBytes(bodyWriteMode, buffer, bytesRead).Span);
+                        }
+                        else
+                        {
+                            firstRead = new ValueTask<int>(bytesRead);
+                        }
+                    }
+                }
+                else
+                {
+                    pendingOpen = open.AsTask();
+                }
+
+                await headerWriter.WriteToAsync(stream, ct).ConfigureAwait(false);
+
+                // After the write, like every streamed body write: a failed one is not a committed body.
+                if (bytesWithHead > 0)
+                    writeState?.RecordBodyBytesWritten(bytesWithHead);
+
+                // The body writer checks before every read it starts; this one is started already.
+                stopped = firstRead.HasValue && StopForEarlyResponse(earlyResponse, writeState);
+            }
+            catch
+            {
+                await ReleaseUnusedSourceAsync(pendingOpen, openedSession, pendingRead, buffer, sourceCts, ct)
+                    .ConfigureAwait(false);
+                throw;
+            }
+            finally
+            {
+                headerWriter.Dispose();
+            }
+
+            if (stopped)
+            {
+                await ReleaseUnusedSourceAsync(pendingOpen, openedSession, pendingRead, buffer, sourceCts, ct)
+                    .ConfigureAwait(false);
+                return;
+            }
+
+            if (pendingOpen != null)
+            {
+                try
+                {
+                    openedSession = await pendingOpen.ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    writeState?.MarkBodySourceFailed();
+                    throw Http11RequestException.FromBodySource(ex);
+                }
+            }
+
+            using var session = openedSession;
+            await WriteStreamedBodyAsync(
+                    request.Content,
+                    bodyWriteMode,
+                    session,
+                    buffer ?? RentSendBuffer(bodyWriteMode, sendBufferBytes),
+                    firstRead,
+                    bytesWithHead,
+                    stream,
+                    writeState,
+                    sendBufferBytes,
+                    earlyResponse,
+                    ct)
+                .ConfigureAwait(false);
+        }
+
+        /// <summary>Opens the body source; a synchronous failure is returned as a failed task.</summary>
+        private static ValueTask<RequestBodyReadSession> StartOpen(UHttpRequestBody content, CancellationToken ct)
+        {
+            try
+            {
+                return content.OpenReadSessionAsync(ct);
+            }
+            catch (Exception ex)
+            {
+                return new ValueTask<RequestBodyReadSession>(Task.FromException<RequestBodyReadSession>(ex));
+            }
+        }
+
+        /// <summary>Starts a read of the body source; a synchronous failure is returned as a failed task.</summary>
+        private static ValueTask<int> StartRead(
+            RequestBodyReadSession session,
+            Memory<byte> destination,
+            CancellationToken ct)
+        {
+            try
+            {
+                return session.ReadAsync(destination, ct);
+            }
+            catch (Exception ex)
+            {
+                return new ValueTask<int>(Task.FromException<int>(ex));
+            }
+        }
+
+        /// <summary>
+        /// Releases a body source whose first read will not be sent (the head write failed, or an early final
+        /// response arrived). A source still working is cancelled and waited for, because a retry reopens the
+        /// same body and a seekable one would be rewound under the running read. Once
+        /// <paramref name="ct"/> fired nothing retries here, so a source that ignores its token does not hold
+        /// the request: the release then follows whenever the source ends.
+        /// </summary>
+        private static async Task ReleaseUnusedSourceAsync(
+            Task<RequestBodyReadSession> pendingOpen,
+            RequestBodyReadSession session,
+            Task<int> pendingRead,
+            byte[] buffer,
+            CancellationTokenSource sourceCts,
+            CancellationToken ct)
+        {
+            var release = ReleaseWhenSourceEndsAsync(pendingOpen, session, pendingRead, buffer);
+            if (release.IsCompleted)
+                return;
+
+            try
+            {
+                sourceCts.Cancel();
+            }
+            catch (AggregateException)
+            {
+                // A callback of the caller's source threw; the request already failed for another reason.
+            }
+
+            // Not AbandonableTask: that one records abandoned socket I/O and holds back new sockets (#369).
+            var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (ct.Register(static state => ((TaskCompletionSource<bool>)state).TrySetResult(true), cancelled))
+                await Task.WhenAny(release, cancelled.Task).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Disposes the session and returns the buffer once neither the open nor the read uses them. Never
+        /// fails: a fault of the source here is a consequence of the request that already ended.
+        /// </summary>
+        private static async Task ReleaseWhenSourceEndsAsync(
+            Task<RequestBodyReadSession> pendingOpen,
+            RequestBodyReadSession session,
+            Task<int> pendingRead,
+            byte[] buffer)
+        {
+            try
+            {
+                if (pendingOpen != null)
+                    session = await pendingOpen.ConfigureAwait(false);
+                if (pendingRead != null)
+                    await pendingRead.ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // Observed; see the summary.
+            }
+
+            ByteArrayPool.Return(buffer);
+            try
+            {
+                session?.Dispose();
+            }
+            catch (Exception)
+            {
+                // The body marked itself unusable (RequestBodyReadSession); see the summary.
+            }
+        }
+
+        /// <summary>Rents the send buffer of a streamed body: chunk data has room for its framing around it.</summary>
+        private static byte[] RentSendBuffer(RequestBodyWriteMode bodyWriteMode, int sendBufferBytes) =>
+            ByteArrayPool.Rent(bodyWriteMode.Kind == RequestBodyWriteKind.Chunked
+                ? checked(ChunkSizeLineBytes + sendBufferBytes + ChunkTrailingBytes)
+                : sendBufferBytes);
+
+        /// <summary>
+        /// Where the next body read goes. A known-length body is never read past its Content-Length
+        /// (RFC 9112 Section 6.2), so no byte beyond it can be sent.
+        /// </summary>
+        private static Memory<byte> NextReadTarget(
+            RequestBodyWriteMode bodyWriteMode,
+            byte[] buffer,
+            int sendBufferBytes,
+            long bytesSent)
+        {
+            return bodyWriteMode.Kind == RequestBodyWriteKind.Chunked
+                ? new Memory<byte>(buffer, ChunkSizeLineBytes, sendBufferBytes)
+                : new Memory<byte>(buffer, 0, (int)Math.Min(bodyWriteMode.KnownLength.Value - bytesSent, buffer.Length));
+        }
+
+        /// <summary>
+        /// The wire bytes of <paramref name="bytesRead"/> body bytes read into <see cref="NextReadTarget"/>:
+        /// as they are for a known length, else one chunk, its framing written around the data in the same
+        /// buffer (RFC 9112 Section 7.1).
+        /// </summary>
+        private static ReadOnlyMemory<byte> FrameBodyBytes(
+            RequestBodyWriteMode bodyWriteMode,
+            byte[] buffer,
+            int bytesRead)
+        {
+            if (bodyWriteMode.Kind != RequestBodyWriteKind.Chunked)
+                return new ReadOnlyMemory<byte>(buffer, 0, bytesRead);
+
+            int start = ChunkSizeLineBytes;
+            buffer[--start] = (byte)'\n';
+            buffer[--start] = (byte)'\r';
+            for (int size = bytesRead; size > 0; size >>= 4)
+            {
+                int digit = size & 0xF;
+                buffer[--start] = (byte)(digit < 10 ? '0' + digit : 'A' + digit - 10);
+            }
+
+            int end = ChunkSizeLineBytes + bytesRead;
+            buffer[end++] = (byte)'\r';
+            buffer[end++] = (byte)'\n';
+            return new ReadOnlyMemory<byte>(buffer, start, end - start);
         }
 
         private static RequestBodyWriteMode ResolveBodyWriteMode(UHttpRequest request)
@@ -291,60 +586,8 @@ namespace TurboHTTP.Transport.Http1
                 "Use an unknown-length body or remove the trailer provider.");
         }
 
-        private static async Task WriteBodyAsync(
-            UHttpRequestBody content,
-            RequestBodyWriteMode bodyWriteMode,
-            RequestBodyReadSession session,
-            Stream stream,
-            Http11RequestWriteState writeState,
-            int streamingSendBufferBytes,
-            EarlyResponseProbe earlyResponse,
-            CancellationToken ct)
-        {
-            if (bodyWriteMode.Kind == RequestBodyWriteKind.None)
-                return;
-
-            if (!bodyWriteMode.BufferedBody.IsEmpty)
-            {
-                await WriteBufferedBodyAsync(
-                        content,
-                        bodyWriteMode.BufferedBody,
-                        stream,
-                        writeState,
-                        streamingSendBufferBytes,
-                        earlyResponse,
-                        ct)
-                    .ConfigureAwait(false);
-                return;
-            }
-
-            if (bodyWriteMode.Kind == RequestBodyWriteKind.Chunked)
-            {
-                await WriteChunkedBodyAsync(
-                        session,
-                        content,
-                        stream,
-                        writeState,
-                        streamingSendBufferBytes,
-                        earlyResponse,
-                        ct)
-                    .ConfigureAwait(false);
-                return;
-            }
-
-            await WriteKnownLengthBodyAsync(
-                    session,
-                    bodyWriteMode.KnownLength.Value,
-                    stream,
-                    writeState,
-                    streamingSendBufferBytes,
-                    earlyResponse,
-                    ct)
-                .ConfigureAwait(false);
-        }
-
         private static void AppendHeaders(
-            PooledHeaderWriter headerWriter,
+            ref PooledHeaderWriter headerWriter,
             UHttpRequest request,
             RequestBodyWriteMode bodyWriteMode,
             bool hasRequestTrailers)
@@ -417,7 +660,7 @@ namespace TurboHTTP.Transport.Http1
             }
 
             if (hasRequestTrailers)
-                AppendDeclaredTrailerHeader(headerWriter, request.Content.DeclaredTrailerNames);
+                AppendDeclaredTrailerHeader(ref headerWriter, request.Content.DeclaredTrailerNames);
 
             // 5. Auto-add User-Agent
             if (!request.Headers.Contains("User-Agent"))
@@ -476,96 +719,58 @@ namespace TurboHTTP.Transport.Http1
             }
         }
 
-        private static async Task WriteKnownLengthBodyAsync(
-            RequestBodyReadSession session,
-            long knownLength,
-            Stream stream,
-            Http11RequestWriteState writeState,
-            int streamingSendBufferBytes,
-            EarlyResponseProbe earlyResponse,
-            CancellationToken ct)
-        {
-            var buffer = ByteArrayPool.Rent(streamingSendBufferBytes);
-            Task pendingWrite = null;
-            try
-            {
-                long remaining = knownLength;
-                while (remaining > 0)
-                {
-                    if (StopForEarlyResponse(earlyResponse, writeState))
-                        return;
-
-                    int bytesToRead = remaining > buffer.Length
-                        ? buffer.Length
-                        : (int)remaining;
-
-                    int bytesRead;
-                    try
-                    {
-                        bytesRead = await session.ReadAsync(
-                                new Memory<byte>(buffer, 0, bytesToRead),
-                                ct)
-                            .ConfigureAwait(false);
-                    }
-                    catch (Exception ex)
-                    {
-                        // A body source fault is the request's, never the connection's: not a stale
-                        // connection, not retried (#666, #669).
-                        writeState?.MarkBodySourceFailed();
-                        throw Http11RequestException.FromBodySource(ex);
-                    }
-
-                    if (bytesRead <= 0)
-                    {
-                        writeState?.MarkBodySourceFailed();
-                        throw new Http11RequestException(
-                            "Request body ended before the declared Content-Length was fully produced.");
-                    }
-
-                    await Http11RequestWriteRace.WriteAsync(
-                            stream,
-                            new ReadOnlyMemory<byte>(buffer, 0, bytesRead),
-                            ct,
-                            out pendingWrite)
-                        .ConfigureAwait(false);
-                    writeState?.RecordBodyBytesWritten(bytesRead);
-                    remaining -= bytesRead;
-                }
-            }
-            finally
-            {
-                Http11RequestWriteRace.ReleaseBuffer(buffer, pendingWrite);
-            }
-        }
-
-        private static async Task WriteChunkedBodyAsync(
-            RequestBodyReadSession session,
+        /// <summary>
+        /// Writes a body read from <paramref name="session"/>, one stream write per read. Each chunk leaves
+        /// with its size line and its CRLF (#634); the last chunk, the trailers and the final CRLF follow in
+        /// one more write (RFC 9112 Section 7.1).
+        /// </summary>
+        /// <param name="content">The body; its trailer provider runs after the last read.</param>
+        /// <param name="bodyWriteMode">Known length or chunked.</param>
+        /// <param name="session">The open body source; the caller disposes it.</param>
+        /// <param name="buffer">A <see cref="RentSendBuffer"/> buffer. This method owns and releases it.</param>
+        /// <param name="firstRead">The first read when it was already started into the buffer, else null.</param>
+        /// <param name="bytesSentWithHead">Body bytes the caller already sent with the head.</param>
+        /// <param name="stream">The connection stream.</param>
+        /// <param name="writeState">Records how far the body got; may be null.</param>
+        /// <param name="sendBufferBytes">The most body bytes of one chunk.</param>
+        /// <param name="earlyResponse">Checked before each read this method starts (RFC 9112 Section 9.5).</param>
+        /// <param name="ct">Cancels the body.</param>
+        private static async Task WriteStreamedBodyAsync(
             UHttpRequestBody content,
+            RequestBodyWriteMode bodyWriteMode,
+            RequestBodyReadSession session,
+            byte[] buffer,
+            ValueTask<int>? firstRead,
+            long bytesSentWithHead,
             Stream stream,
             Http11RequestWriteState writeState,
-            int streamingSendBufferBytes,
+            int sendBufferBytes,
             EarlyResponseProbe earlyResponse,
             CancellationToken ct)
         {
-            var bodyBuffer = ByteArrayPool.Rent(streamingSendBufferBytes);
-            var headerBuffer = ByteArrayPool.Rent(MaxChunkHeaderBytes);
+            bool chunked = bodyWriteMode.Kind == RequestBodyWriteKind.Chunked;
+            long bytesSent = bytesSentWithHead;
             Task pendingWrite = null;
             try
             {
-                while (true)
+                while (chunked || bytesSent < bodyWriteMode.KnownLength.Value)
                 {
-                    // Stopping here leaves out the last chunk and the trailers: the message is
-                    // incomplete and the connection is closed after the response (#1164).
-                    if (StopForEarlyResponse(earlyResponse, writeState))
+                    // Stopping here leaves the message incomplete (the rest of the Content-Length, or the last
+                    // chunk and the trailers): the connection is closed after the response (#1164).
+                    if (!firstRead.HasValue && StopForEarlyResponse(earlyResponse, writeState))
                         return;
 
                     int bytesRead;
                     try
                     {
-                        bytesRead = await session.ReadAsync(
-                                new Memory<byte>(bodyBuffer, 0, bodyBuffer.Length),
-                                ct)
-                            .ConfigureAwait(false);
+                        var target = NextReadTarget(bodyWriteMode, buffer, sendBufferBytes, bytesSent);
+                        var read = firstRead ?? session.ReadAsync(target, ct);
+                        firstRead = null;
+                        bytesRead = await read.ConfigureAwait(false);
+
+                        // A broken source must not make the message longer than its framing says.
+                        if (bytesRead < 0 || bytesRead > target.Length)
+                            throw new InvalidOperationException("The request body stream returned an invalid read count.");
                     }
                     catch (Exception ex)
                     {
@@ -576,37 +781,44 @@ namespace TurboHTTP.Transport.Http1
                     }
 
                     if (bytesRead == 0)
-                        break;
+                    {
+                        if (chunked)
+                            break;
 
-                    int headerLength = FormatChunkHeader(bytesRead, headerBuffer);
+                        writeState?.MarkBodySourceFailed();
+                        throw new Http11RequestException(
+                            "Request body ended before the declared Content-Length was fully produced.");
+                    }
+
                     await Http11RequestWriteRace.WriteAsync(
                             stream,
-                            new ReadOnlyMemory<byte>(headerBuffer, 0, headerLength),
-                            ct,
-                            out pendingWrite)
-                        .ConfigureAwait(false);
-                    await Http11RequestWriteRace.WriteAsync(
-                            stream,
-                            new ReadOnlyMemory<byte>(bodyBuffer, 0, bytesRead),
+                            FrameBodyBytes(bodyWriteMode, buffer, bytesRead),
                             ct,
                             out pendingWrite)
                         .ConfigureAwait(false);
                     writeState?.RecordBodyBytesWritten(bytesRead);
-                    await Http11RequestWriteRace.WriteAsync(stream, ChunkDataTerminator, ct, out _)
-                        .ConfigureAwait(false);
+                    bytesSent += bytesRead;
                 }
+            }
+            finally
+            {
+                Http11RequestWriteRace.ReleaseBuffer(buffer, pendingWrite);
+            }
 
-                using var trailerWriter = new PooledHeaderWriter();
+            if (!chunked)
+                return;
+
+            var trailerWriter = new PooledHeaderWriter(InitialHeadBytes);
+            try
+            {
                 trailerWriter.Append("0\r\n");
-                AppendRequestTrailers(trailerWriter, content.TrailerProvider, writeState);
+                AppendRequestTrailers(ref trailerWriter, content.TrailerProvider, writeState);
                 trailerWriter.Append("\r\n");
                 await trailerWriter.WriteToAsync(stream, ct).ConfigureAwait(false);
             }
             finally
             {
-                // An abandoned chunk-size or chunk-data write may still read either buffer.
-                Http11RequestWriteRace.ReleaseBuffer(bodyBuffer, pendingWrite);
-                Http11RequestWriteRace.ReleaseBuffer(headerBuffer, pendingWrite);
+                trailerWriter.Dispose();
             }
         }
 
@@ -709,20 +921,8 @@ namespace TurboHTTP.Transport.Http1
 
         private static bool IsAsciiDigit(byte value) => value >= (byte)'0' && value <= (byte)'9';
 
-        private static int FormatChunkHeader(int chunkSize, byte[] destination)
-        {
-            if (!Utf8Formatter.TryFormat(chunkSize, destination, out int written, new StandardFormat('X')))
-            {
-                throw new InvalidOperationException("Failed to format HTTP chunk size.");
-            }
-
-            destination[written++] = (byte)'\r';
-            destination[written++] = (byte)'\n';
-            return written;
-        }
-
         private static void AppendDeclaredTrailerHeader(
-            PooledHeaderWriter headerWriter,
+            ref PooledHeaderWriter headerWriter,
             IReadOnlyList<string> declaredTrailerNames)
         {
             var value = TrailerFieldValidator.BuildTrailerHeaderValue(declaredTrailerNames);
@@ -735,7 +935,7 @@ namespace TurboHTTP.Transport.Http1
         }
 
         private static void AppendRequestTrailers(
-            PooledHeaderWriter headerWriter,
+            ref PooledHeaderWriter headerWriter,
             Func<HttpHeaders> trailerProvider,
             Http11RequestWriteState writeState)
         {
@@ -875,17 +1075,27 @@ namespace TurboHTTP.Transport.Http1
             return string.IsNullOrEmpty(path) ? "/" : path;
         }
 
-        private sealed class PooledHeaderWriter : IDisposable
+        /// <summary>
+        /// Builds a head or a trailer section in one pooled buffer. A struct, so a request allocates no
+        /// writer (#630): it is mutable, so keep it in one local and pass it by <c>ref</c>, never copy it.
+        /// </summary>
+        private struct PooledHeaderWriter
         {
-            private readonly PooledArrayBufferWriter _writer;
+            // Grows with the caller's own headers only; the cap turns a runaway value into a clear error.
+            private const int MaxBufferBytes = 64 * 1024 * 1024;
 
-            // The last raced write over the writer's buffer (#633): still running after an
-            // abandon, it keeps the buffer out of the pool.
+            private byte[] _buffer;
+            private int _written;
+
+            // The last raced write over the buffer (#633): still running after an abandon, it keeps the
+            // buffer out of the pool.
             private Task _pendingWrite;
 
-            public PooledHeaderWriter(int initialCapacity = 1024)
+            public PooledHeaderWriter(int initialCapacity)
             {
-                _writer = new PooledArrayBufferWriter(initialCapacity);
+                _buffer = ByteArrayPool.Rent(initialCapacity);
+                _written = 0;
+                _pendingWrite = null;
             }
 
             public void Append(string value)
@@ -893,10 +1103,8 @@ namespace TurboHTTP.Transport.Http1
                 if (string.IsNullOrEmpty(value))
                     return;
 
-                int byteCount = EncodingHelper.GetLatin1ByteCount(value);
-                var destination = _writer.GetSpan(byteCount);
-                int written = EncodingHelper.GetLatin1Bytes(value, destination);
-                _writer.Advance(written);
+                Reserve(EncodingHelper.GetLatin1ByteCount(value));
+                _written += EncodingHelper.GetLatin1Bytes(value, _buffer.AsSpan(_written));
             }
 
             public void Append(char value)
@@ -904,9 +1112,8 @@ namespace TurboHTTP.Transport.Http1
                 if (value > 255)
                     throw new ArgumentException(
                         $"Header character U+{(int)value:X4} is not a valid Latin-1 octet.");
-                var span = _writer.GetSpan(1);
-                span[0] = (byte)value;
-                _writer.Advance(1);
+                Reserve(1);
+                _buffer[_written++] = (byte)value;
             }
 
             public void Append(ReadOnlySpan<byte> value)
@@ -914,8 +1121,9 @@ namespace TurboHTTP.Transport.Http1
                 if (value.IsEmpty)
                     return;
 
-                value.CopyTo(_writer.GetSpan(value.Length));
-                _writer.Advance(value.Length);
+                Reserve(value.Length);
+                value.CopyTo(_buffer.AsSpan(_written));
+                _written += value.Length;
             }
 
             public void AppendLong(long value)
@@ -937,26 +1145,37 @@ namespace TurboHTTP.Transport.Http1
                 if (negative)
                     digits[--pos] = (byte)'-';
 
-                int length = digits.Length - pos;
-                digits.Slice(pos, length).CopyTo(_writer.GetSpan(length));
-                _writer.Advance(length);
+                Append(digits.Slice(pos));
             }
 
-            public async Task WriteToAsync(Stream stream, CancellationToken ct)
-            {
-                if (_writer.WrittenCount == 0)
-                    return;
+            public ValueTask WriteToAsync(Stream stream, CancellationToken ct) =>
+                Http11RequestWriteRace.WriteAsync(
+                    stream, new ReadOnlyMemory<byte>(_buffer, 0, _written), ct, out _pendingWrite);
 
-                await Http11RequestWriteRace.WriteAsync(stream, _writer.WrittenMemory, ct, out _pendingWrite)
-                    .ConfigureAwait(false);
-            }
-
+            /// <summary>Releases the buffer once; a second call does nothing.</summary>
             public void Dispose()
             {
-                if (Http11RequestWriteRace.IsStillRunning(_pendingWrite))
-                    _writer.AbandonToGc();
-                else
-                    _writer.Dispose();
+                var buffer = _buffer;
+                _buffer = null;
+                _written = 0;
+                if (buffer != null)
+                    Http11RequestWriteRace.ReleaseBuffer(buffer, _pendingWrite);
+            }
+
+            private void Reserve(int count)
+            {
+                if (_buffer.Length - _written >= count)
+                    return;
+
+                long required = (long)_written + count;
+                if (required > MaxBufferBytes)
+                    throw new InvalidOperationException("The request head or trailer section exceeds 64 MiB.");
+
+                // Doubling keeps many small appends linear.
+                var grown = ByteArrayPool.Rent((int)Math.Max(required, _buffer.Length * 2L));
+                Buffer.BlockCopy(_buffer, 0, grown, 0, _written);
+                ByteArrayPool.Return(_buffer);
+                _buffer = grown;
             }
         }
     }

@@ -72,11 +72,15 @@ namespace TurboHTTP.Tests.Transport.Http1
         {
             AssertAsync.Run(async () =>
             {
+                // The 413 must not arrive before the body write: the upload would then stop for it (#1164) and
+                // no write would fail (#1671).
+                var bodyWriteFailed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 using var server = new LoopbackServer(async (stream, index) =>
                 {
                     if (index == 1)
                     {
                         await ReadHeadAsync(stream);
+                        await WithGuard(bodyWriteFailed.Task);
                         await WriteAsync(stream,
                             "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n");
 
@@ -95,7 +99,10 @@ namespace TurboHTTP.Tests.Transport.Http1
 
                 var pool = new TcpConnectionPool(maxConnectionsPerHost: 1);
                 using var client = CreateClient(new RawSocketTransport(pool));
-                var connection = await InjectIdleConnectionAsync(pool, server.Port, tcp => new FailBodyWriteStream(tcp));
+                var connection = await InjectIdleConnectionAsync(
+                    pool,
+                    server.Port,
+                    tcp => new FailBodyWriteStream(tcp, bodyWriteFailed));
 
                 using (var rejected = await client.Post(server.Url("/upload"))
                            .WithBody(new byte[64 * 1024])
@@ -233,13 +240,17 @@ namespace TurboHTTP.Tests.Transport.Http1
         {
             private readonly TcpClient _tcp;
             private readonly NetworkStream _inner;
+            private readonly TaskCompletionSource<bool> _firstBodyWriteFailed;
             private int _headTerminatorMatched;
             private bool _headWritten;
             private volatile bool _bodyWriteFailed;
 
-            public FailBodyWriteStream(TcpClient tcp)
+            /// <param name="tcp">The client's connection.</param>
+            /// <param name="firstBodyWriteFailed">Completed when the first body write fails; null: not reported.</param>
+            public FailBodyWriteStream(TcpClient tcp, TaskCompletionSource<bool> firstBodyWriteFailed = null)
             {
                 _tcp = tcp;
+                _firstBodyWriteFailed = firstBodyWriteFailed;
                 _inner = tcp.GetStream();
             }
 
@@ -325,6 +336,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             private Exception Reset()
             {
                 _bodyWriteFailed = true;
+                _firstBodyWriteFailed?.TrySetResult(true);
                 return new IOException(
                     "Unable to write data to the transport connection: Connection reset by peer.",
                     new SocketException((int)SocketError.ConnectionReset));

@@ -2,7 +2,6 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Linq;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -18,8 +17,8 @@ namespace TurboHTTP.Cache
         internal static bool TryResolveVary(HttpHeaders headers, out string[] varyHeaders, out bool wildcard)
         {
             wildcard = false;
-            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var values = headers.GetValues("Vary");
+            HashSet<string> set = null;
+            var values = headers.GetFieldValues("Vary");
 
             for (int i = 0; i < values.Count; i++)
             {
@@ -42,6 +41,7 @@ namespace TurboHTTP.Cache
                     }
 
                     var normalizedToken = token.ToLowerInvariant();
+                    set ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     if (set.Add(normalizedToken) && set.Count > MaxVaryHeaders)
                     {
                         varyHeaders = Array.Empty<string>();
@@ -50,7 +50,15 @@ namespace TurboHTTP.Cache
                 }
             }
 
-            varyHeaders = set.OrderBy(h => h, StringComparer.Ordinal).ToArray();
+            if (set == null)
+            {
+                varyHeaders = Array.Empty<string>();
+                return true;
+            }
+
+            varyHeaders = new string[set.Count];
+            set.CopyTo(varyHeaders);
+            Array.Sort(varyHeaders, StringComparer.Ordinal);
             return true;
         }
 
@@ -140,7 +148,7 @@ namespace TurboHTTP.Cache
             if (string.IsNullOrEmpty(signature))
                 return Array.Empty<string>();
 
-            return signature.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            return signature.Split('\n', StringSplitOptions.RemoveEmptyEntries);
         }
 
         // Unpartitioned: "METHOD uri". Partitioned (#466): "p:<hash> METHOD uri", the partition id hashed like a Vary
@@ -321,7 +329,8 @@ namespace TurboHTTP.Cache
 
         // consultRecord is true when the bucket does not mirror the persisted variant record (no bucket yet, e.g.
         // after a restart, or its record read failed), so the lookup must read the record too (#470).
-        private string[] GetSignatureSnapshot(string baseKey, out bool consultRecord)
+        // Ordinal order. The array is the bucket's own, replaced but never changed: callers must not write to it (#468).
+        internal string[] GetSignatureSnapshot(string baseKey, out bool consultRecord)
         {
             lock (_indexLock)
             {
@@ -332,11 +341,11 @@ namespace TurboHTTP.Cache
                 }
 
                 consultRecord = !bucket.RecordSynced;
-                if (bucket.Signatures.Count == 0)
+                if (bucket.Signatures.Length == 0)
                     return Array.Empty<string>();
 
                 TouchVariantBucketUnsafe(bucket);
-                return bucket.Signatures.OrderBy(s => s, StringComparer.Ordinal).ToArray();
+                return bucket.Signatures;
             }
         }
 
@@ -346,7 +355,7 @@ namespace TurboHTTP.Cache
             signature ??= string.Empty;
             lock (_indexLock)
             {
-                if (!_variantIndex.TryGetValue(baseKey, out var bucket) || bucket.Signatures.Count < 2)
+                if (!_variantIndex.TryGetValue(baseKey, out var bucket) || bucket.Signatures.Length < 2)
                     return null;
 
                 List<string> keys = null;
@@ -444,11 +453,16 @@ namespace TurboHTTP.Cache
 
         private static void SetStorageKeySignatureUnsafe(VariantBucket bucket, string storageKey, string signature)
         {
-            if (bucket.SignatureByStorageKey.TryGetValue(storageKey, out var previousSignature))
-                ReleaseSignatureRefUnsafe(bucket, previousSignature);
+            var known = bucket.SignatureByStorageKey.TryGetValue(storageKey, out var previousSignature);
+            if (!known || !string.Equals(previousSignature, signature, StringComparison.Ordinal))
+            {
+                if (known)
+                    ReleaseSignatureRefUnsafe(bucket, previousSignature);
 
-            bucket.SignatureByStorageKey[storageKey] = signature;
-            AddSignatureRefUnsafe(bucket, signature);
+                bucket.SignatureByStorageKey[storageKey] = signature;
+                AddSignatureRefUnsafe(bucket, signature);
+            }
+
             // Signature and vary key are empty together: an empty signature is the unvaried key.
             AddStorageKeyUnsafe(bucket, storageKey, varied: signature.Length != 0);
         }
@@ -974,7 +988,9 @@ namespace TurboHTTP.Cache
                     return Array.Empty<string>();
 
                 RemoveVariantBucketUnsafe(baseKey, bucket);
-                return bucket.StorageKeys.Keys.ToArray();
+                var storageKeys = new string[bucket.StorageKeys.Count];
+                bucket.StorageKeys.Keys.CopyTo(storageKeys, 0);
+                return storageKeys;
             }
         }
 
@@ -1014,10 +1030,11 @@ namespace TurboHTTP.Cache
         }
         private static void AddSignatureRefUnsafe(VariantBucket bucket, string signature)
         {
-            bucket.Signatures.Add(signature);
-
             if (!bucket.SignatureRefCounts.TryGetValue(signature, out var count))
+            {
                 count = 0;
+                bucket.Signatures = InsertSignature(bucket.Signatures, signature);
+            }
 
             bucket.SignatureRefCounts[signature] = count + 1;
         }
@@ -1025,19 +1042,42 @@ namespace TurboHTTP.Cache
         private static void ReleaseSignatureRefUnsafe(VariantBucket bucket, string signature)
         {
             if (!bucket.SignatureRefCounts.TryGetValue(signature, out var count))
-            {
-                bucket.Signatures.Remove(signature);
                 return;
-            }
 
             if (count <= 1)
             {
                 bucket.SignatureRefCounts.Remove(signature);
-                bucket.Signatures.Remove(signature);
+                bucket.Signatures = RemoveSignature(bucket.Signatures, signature);
                 return;
             }
 
             bucket.SignatureRefCounts[signature] = count - 1;
+        }
+
+        // A new array: lookups hold the old one outside _indexLock.
+        private static string[] InsertSignature(string[] signatures, string signature)
+        {
+            if (signatures.Length == 0 && signature.Length == 0)
+                return UnvariedSignatures;
+
+            var index = ~Array.BinarySearch(signatures, signature, StringComparer.Ordinal);
+            var updated = new string[signatures.Length + 1];
+            Array.Copy(signatures, 0, updated, 0, index);
+            updated[index] = signature;
+            Array.Copy(signatures, index, updated, index + 1, signatures.Length - index);
+            return updated;
+        }
+
+        private static string[] RemoveSignature(string[] signatures, string signature)
+        {
+            if (signatures.Length == 1)
+                return Array.Empty<string>();
+
+            var index = Array.BinarySearch(signatures, signature, StringComparer.Ordinal);
+            var updated = new string[signatures.Length - 1];
+            Array.Copy(signatures, 0, updated, 0, index);
+            Array.Copy(signatures, index + 1, updated, index, updated.Length - index);
+            return updated;
         }
 
         // Truncated SHA-256 used for every request-derived key part (#465, #466). 128 bits keep accidental collisions

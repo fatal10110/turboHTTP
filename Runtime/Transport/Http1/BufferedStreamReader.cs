@@ -60,7 +60,7 @@ namespace TurboHTTP.Transport.Http1
         // Dispose wins. Starting/Pending also mean "a read owns the reader": a second read is
         // refused (#639) and Dispose leaves the buffers to the GC (#656).
         private ManualResetValueTaskSourceCore<int> _bodyReadCore;
-        private ConfiguredTaskAwaitable<int>.ConfiguredTaskAwaiter _bodyReadAwaiter;
+        private ConfiguredValueTaskAwaitable<int>.ConfiguredValueTaskAwaiter _bodyReadAwaiter;
         private CancellationToken _bodyReadToken;
         private CancellationTokenRegistration _bodyReadRegistration;
         private Action _onBodyReadCompleted;
@@ -76,7 +76,9 @@ namespace TurboHTTP.Transport.Http1
         private AbandonedSocketIo.Entry _abandonedBodyRead;
 
         // Reader-owned target for large body reads that can be abandoned: an abandoned read must
-        // never write into caller memory (often a pooled buffer the caller returns on cancel).
+        // never write into caller memory (often a pooled buffer the caller returns on cancel). Rented
+        // once per body, on its first large read, at MaxBodyReadBufferBytes whatever that read asked
+        // for: a small first read (the rest of a small chunk) must not cap every later one (#659).
         private byte[] _bodyBuffer;
 
         // #1176: reader methods running now (Interlocked), and whether the buffers were released
@@ -243,7 +245,8 @@ namespace TurboHTTP.Transport.Http1
                 if (_end > _start)
                     return true;
 
-                return await FillBufferAsync(ct).ConfigureAwait(false) > 0;
+                _end = await FillBufferAsync(ct).ConfigureAwait(false);
+                return _end > 0;
             }
             finally
             {
@@ -297,7 +300,7 @@ namespace TurboHTTP.Transport.Http1
                     if (segmentLength > 0)
                     {
                         if (accumulatorCount + segmentLength > maxLength + 2)
-                            throw Http11ResponseException.Malformed(LineTooLongMessage);
+                            throw Http11ResponseException.LimitExceeded(LineTooLongMessage);
 
                         EnsureCapacity(ref accumulator, accumulatorCount + segmentLength, accumulatorCount);
                         Buffer.BlockCopy(_buffer, _start, accumulator, accumulatorCount, segmentLength);
@@ -308,7 +311,8 @@ namespace TurboHTTP.Transport.Http1
                     if (lfIndex >= 0)
                         return decode(accumulator, 0, accumulatorCount, maxLength);
 
-                    if (await FillBufferAsync(ct).ConfigureAwait(false) == 0)
+                    _end = await FillBufferAsync(ct).ConfigureAwait(false);
+                    if (_end == 0)
                         throw CreateTruncatedMessageException();
                 }
             }
@@ -343,10 +347,22 @@ namespace TurboHTTP.Transport.Http1
                 throw Http11ResponseException.Malformed("Unexpected data after chunk body (expected CRLF)");
         }
 
-        public async ValueTask<int> ReadAsync(Memory<byte> destination, CancellationToken ct)
+        public ValueTask<int> ReadAsync(Memory<byte> destination, CancellationToken ct) =>
+            ReadOrDiscardAsync(destination, destination.Length, ct);
+
+        /// <summary>
+        /// Reads at most <paramref name="maxBytes"/> body bytes and drops them: consumes and returns exactly
+        /// what <see cref="ReadAsync"/> into a destination of that length would (0 at the end of the
+        /// stream), without a destination and without the copy (#638).
+        /// </summary>
+        internal ValueTask<int> DiscardAsync(int maxBytes, CancellationToken ct) =>
+            ReadOrDiscardAsync(default, maxBytes, ct);
+
+        // `destination` holds `count` bytes, or is empty when the bytes are discarded.
+        private async ValueTask<int> ReadOrDiscardAsync(Memory<byte> destination, int count, CancellationToken ct)
         {
             ThrowIfInHead();
-            if (destination.IsEmpty)
+            if (count <= 0)
                 return 0;
 
             // One state machine: a nested async layer would box a second ValueTask per read.
@@ -357,40 +373,39 @@ namespace TurboHTTP.Transport.Http1
                 if (available > 0)
                 {
                     BeforeBufferedCopyForTest?.Invoke();
-                    int toCopy = Math.Min(available, destination.Length);
-                    new ReadOnlyMemory<byte>(_buffer, _start, toCopy).CopyTo(destination);
-                    _start += toCopy;
-                    return toCopy;
+                    return TakeBuffered(destination, Math.Min(available, count));
                 }
 
-                if (destination.Length >= _buffer.Length)
+                if (count >= _buffer.Length)
                 {
                     // Every body read can be abandoned (token or Dispose, #656), so it targets
                     // reader-owned memory, never the caller's.
-                    var bodyBuffer = _bodyBuffer ??= ByteArrayPool.Rent(
-                        Math.Min(destination.Length, MaxBodyReadBufferBytes));
+                    var bodyBuffer = _bodyBuffer ??= ByteArrayPool.Rent(MaxBodyReadBufferBytes);
                     int direct = await ReadBodyAsync(
                         bodyBuffer,
-                        Math.Min(destination.Length, bodyBuffer.Length),
+                        Math.Min(count, bodyBuffer.Length),
                         ct).ConfigureAwait(false);
-                    if (direct > 0)
+                    if (direct > 0 && !destination.IsEmpty)
                         new ReadOnlySpan<byte>(bodyBuffer, 0, direct).CopyTo(destination.Span);
                     return direct;
                 }
 
-                int read = await FillBufferAsync(ct).ConfigureAwait(false);
-                if (read == 0)
-                    return 0;
-
-                int copy = Math.Min(read, destination.Length);
-                new ReadOnlyMemory<byte>(_buffer, _start, copy).CopyTo(destination);
-                _start += copy;
-                return copy;
+                _end = await FillBufferAsync(ct).ConfigureAwait(false);
+                return TakeBuffered(destination, Math.Min(_end, count));
             }
             finally
             {
                 ExitOperation();
             }
+        }
+
+        // Consumes `count` buffered bytes; copies them out unless they are discarded (empty destination).
+        private int TakeBuffered(Memory<byte> destination, int count)
+        {
+            if (!destination.IsEmpty)
+                new ReadOnlySpan<byte>(_buffer, _start, count).CopyTo(destination.Span);
+            _start += count;
+            return count;
         }
 
         private int IndexOfLf()
@@ -409,49 +424,43 @@ namespace TurboHTTP.Transport.Http1
             if (_start < _end)
                 return _buffer[_start++];
 
-            int read = await FillBufferAsync(ct).ConfigureAwait(false);
-            if (read == 0)
+            _end = await FillBufferAsync(ct).ConfigureAwait(false);
+            if (_end == 0)
                 throw CreateTruncatedMessageException();
 
             return _buffer[_start++];
         }
 
-        private async Task<int> FillBufferAsync(CancellationToken ct)
+        /// <summary>
+        /// Refills the empty <see cref="_buffer"/>: the caller stores the result in <see cref="_end"/>.
+        /// Not async, so a refill adds no state machine of its own to the caller's (#660).
+        /// </summary>
+        private ValueTask<int> FillBufferAsync(CancellationToken ct)
         {
             _start = 0;
             _end = 0;
+            return _inBody
+                ? ReadBodyAsync(_buffer, _buffer.Length, ct)
+                : ReadHeadAsync(ct);
+        }
 
-            int read;
-            if (_inBody)
-            {
-                read = await ReadBodyAsync(_buffer, _buffer.Length, ct).ConfigureAwait(false);
-                if (read > 0)
-                    _end = read;
+        private async ValueTask<int> ReadHeadAsync(CancellationToken ct)
+        {
+            var read = _stream.ReadAsync(new Memory<byte>(_buffer), ct);
+            if (!ct.CanBeCanceled || read.IsCompleted)
+                return await read.ConfigureAwait(false);
 
-                return read;
-            }
-
-            var pending = _stream.ReadAsync(_buffer, 0, _buffer.Length, ct);
-            if (!ct.CanBeCanceled || pending.IsCompleted)
-            {
-                read = await pending.ConfigureAwait(false);
-            }
-            else
-            {
-                // Head phase (#293): Mono and IL2CPP may never end a pending socket read after
-                // the token fired and the transport disposed the connection, so the token wins
-                // the race and the read is abandoned. The abandoned read keeps the buffer
-                // (Dispose leaves it to the GC) and its end disposes the stream.
-                // Published before the await so a concurrent Dispose sees it (Volatile: ARM64).
-                Volatile.Write(ref _raceRead, pending);
-                read = await AbandonableTask.WaitAsync(pending, ct, _stream).ConfigureAwait(false);
-                _raceRead = null;
-            }
-
-            if (read > 0)
-                _end = read;
-
-            return read;
+            // Head phase (#293): Mono and IL2CPP may never end a pending socket read after
+            // the token fired and the transport disposed the connection, so the token wins
+            // the race and the read is abandoned. The abandoned read keeps the buffer
+            // (Dispose leaves it to the GC) and its end disposes the stream. The race and Dispose
+            // both observe the read, so a pending one needs its Task.
+            // Published before the await so a concurrent Dispose sees it (Volatile: ARM64).
+            var pending = read.AsTask();
+            Volatile.Write(ref _raceRead, pending);
+            int count = await AbandonableTask.WaitAsync(pending, ct, _stream).ConfigureAwait(false);
+            _raceRead = null;
+            return count;
         }
 
         /// <summary>
@@ -491,21 +500,23 @@ namespace TurboHTTP.Transport.Http1
             // A stream that throws synchronously (a closed socket racing the read start) goes
             // through the completed/abandoned paths below like any other fault, so an abandon that
             // already began is ended and the state goes back to Idle.
-            Task<int> pending;
+            // The Memory overload: the byte[] one costs a Task per read (#660). The ValueTask is consumed
+            // once, by the caller (completed) or by the awaiter below.
+            ValueTask<int> pending;
             try
             {
-                pending = _stream.ReadAsync(buffer, 0, count, ct);
+                pending = _stream.ReadAsync(new Memory<byte>(buffer, 0, count), ct);
             }
             catch (Exception ex)
             {
-                pending = Task.FromException<int>(ex);
+                pending = new ValueTask<int>(Task.FromException<int>(ex));
             }
 
             if (pending.IsCompleted &&
                 Interlocked.CompareExchange(ref _bodyReadState, BodyReadIdle, BodyReadPending) == BodyReadPending)
             {
                 _bodyReadToken = default;
-                return new ValueTask<int>(pending);
+                return pending;
             }
 
             _bodyReadAwaiter = pending.ConfigureAwait(false).GetAwaiter();
@@ -639,7 +650,7 @@ namespace TurboHTTP.Transport.Http1
                 payloadLength--;
 
             if (payloadLength > maxLength)
-                throw Http11ResponseException.Malformed(LineTooLongMessage);
+                throw Http11ResponseException.LimitExceeded(LineTooLongMessage);
             if (payloadLength == 0)
                 return string.Empty;
 
@@ -659,7 +670,7 @@ namespace TurboHTTP.Transport.Http1
 
             int payloadLength = length - 2;
             if (payloadLength > maxLength)
-                throw Http11ResponseException.Malformed(LineTooLongMessage);
+                throw Http11ResponseException.LimitExceeded(LineTooLongMessage);
 
             if (!HttpFieldSyntax.TryParseChunkSizeLine(new ReadOnlySpan<byte>(source, offset, payloadLength), out var chunkSize))
                 throw Http11ResponseException.Malformed(Http11ResponseParser.InvalidChunkSizeMessage);

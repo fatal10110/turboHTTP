@@ -57,7 +57,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var clientAck = await serverCodec.ReadFrameAsync(16384, ct);
             }, ct);
 
-            await conn.InitializeAsync(ct);
+            await conn.InitializeAndAwaitSettingsAckAsync(ct);
             await serverTask;
 
             return (conn, duplex.ServerStream, duplex);
@@ -477,7 +477,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     var clientAck = await serverCodec.ReadFrameAsync(16384, cts.Token);
                 }, cts.Token);
 
-                await conn.InitializeAsync(cts.Token);
+                await conn.InitializeAndAwaitSettingsAckAsync(cts.Token);
                 await serverInitTask;
 
                 // Send 2048 bytes (bigger than 1024 stream window, but fits in 65535 connection window)
@@ -588,7 +588,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     await serverCodec.ReadFrameAsync(16384, cts.Token);
                 }, cts.Token);
 
-                await conn.InitializeAsync(cts.Token);
+                await conn.InitializeAndAwaitSettingsAckAsync(cts.Token);
                 await serverInitTask;
 
                 var body = new byte[2048];
@@ -699,8 +699,9 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.IsNull(unexpected, "Stream-level WINDOW_UPDATE should stay deferred until the consumer reads.");
 
                 var readBuffer = new byte[16384];
-                var read = await response.Body.ReadAsync(readBuffer, cts.Token);
-                Assert.AreEqual(16384, read);
+                // Two chunks are more than half the 65535-byte window: the credit is sent in one update (#725).
+                Assert.AreEqual(16384, await response.Body.ReadAsync(readBuffer, cts.Token));
+                Assert.AreEqual(16384, await response.Body.ReadAsync(readBuffer, cts.Token));
 
                 var streamUpdate = await ReadMatchingFrameAsync(
                     serverCodec,

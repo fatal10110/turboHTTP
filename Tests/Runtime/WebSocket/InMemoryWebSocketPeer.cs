@@ -26,6 +26,7 @@ namespace TurboHTTP.Tests.WebSocket
         private readonly TaskCompletionSource<bool> _readerDone =
             new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        private TestDuplexStream _duplex;
         private Stream _clientStream;
         private Stream _serverStream;
         private int _connected;
@@ -71,12 +72,16 @@ namespace TurboHTTP.Tests.WebSocket
         /// <summary>Completes when the server stops reading (client EOF, close or error).</summary>
         public Task ReaderCompleted => _readerDone.Task;
 
+        /// <summary>True while a client read waits for the server to send or to close its side (#1333).</summary>
+        public bool ClientReadPending => (Volatile.Read(ref _duplex)?.PendingClientReads ?? 0) > 0;
+
         public Task<Stream> ConnectAsync(Uri uri, WebSocketConnectionOptions options, CancellationToken ct)
         {
             if (Interlocked.CompareExchange(ref _connected, 1, 0) != 0)
                 throw new InvalidOperationException("In-memory peer supports a single connection.");
 
             var duplex = new TestDuplexStream(clientReads: _clientReads);
+            Volatile.Write(ref _duplex, duplex);
             _serverStream = duplex.ServerStream;
             _clientStream = _wrapClientStream != null
                 ? _wrapClientStream(duplex.ClientStream)

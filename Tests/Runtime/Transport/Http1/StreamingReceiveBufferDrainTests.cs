@@ -9,21 +9,21 @@ using TurboHTTP.Transport.Http2;
 namespace TurboHTTP.Tests.Transport.Http1
 {
     /// <summary>
-    /// #637: StreamingOptions.DefaultStreamingReceiveBufferBytes sizes only the HTTP/1.1 drain buffer of a
+    /// #637: StreamingOptions.DefaultStreamingReceiveBufferBytes bounds only the drain reads of an HTTP/1.1
     /// response body; it does not size the socket receive buffers, and HTTP/2 does not read it.
     /// </summary>
     [TestFixture]
     public class StreamingReceiveBufferDrainTests
     {
         [Test]
-        public void DrainBuffer_ComesFromTheOption()
+        public void DrainRead_ComesFromTheOption()
         {
             AssertAsync.Run(async () =>
             {
                 var source = NewSource(new byte[0], new StreamingOptions { DefaultStreamingReceiveBufferBytes = 1234 });
                 try
                 {
-                    Assert.AreEqual(1234, source.DrainBufferBytes);
+                    Assert.AreEqual(1234, source.DrainReadBytes);
                 }
                 finally
                 {
@@ -33,7 +33,7 @@ namespace TurboHTTP.Tests.Transport.Http1
         }
 
         [Test]
-        public void DrainBuffer_DefaultsTo64KiB()
+        public void DrainRead_DefaultsTo64KiB()
         {
             AssertAsync.Run(async () =>
             {
@@ -41,9 +41,9 @@ namespace TurboHTTP.Tests.Transport.Http1
                 var withDefaults = NewSource(new byte[0], new StreamingOptions());
                 try
                 {
-                    Assert.AreEqual(64 * 1024, withoutOptions.DrainBufferBytes);
-                    Assert.AreEqual(64 * 1024, withDefaults.DrainBufferBytes);
-                    Assert.AreEqual(new StreamingOptions().DefaultStreamingReceiveBufferBytes, withDefaults.DrainBufferBytes);
+                    Assert.AreEqual(64 * 1024, withoutOptions.DrainReadBytes);
+                    Assert.AreEqual(64 * 1024, withDefaults.DrainReadBytes);
+                    Assert.AreEqual(new StreamingOptions().DefaultStreamingReceiveBufferBytes, withDefaults.DrainReadBytes);
                 }
                 finally
                 {
@@ -54,7 +54,7 @@ namespace TurboHTTP.Tests.Transport.Http1
         }
 
         [Test]
-        public void Drain_WithASmallDrainBuffer_ConsumesTheWholeBody()
+        public void Drain_InSmallReads_ConsumesTheWholeBody()
         {
             AssertAsync.Run(async () =>
             {

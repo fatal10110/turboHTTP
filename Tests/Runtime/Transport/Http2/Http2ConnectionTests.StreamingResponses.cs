@@ -175,8 +175,9 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.IsNull(unexpected, "Stream-level WINDOW_UPDATE should not be sent before consumption.");
 
                 var readBuffer = new byte[16384];
-                var read = await response.Body.ReadAsync(readBuffer, cts.Token);
-                Assert.AreEqual(16384, read);
+                // Two chunks are more than half the 65535-byte window: the credit is sent in one update (#725).
+                Assert.AreEqual(16384, await response.Body.ReadAsync(readBuffer, cts.Token));
+                Assert.AreEqual(16384, await response.Body.ReadAsync(readBuffer, cts.Token));
 
                 var streamUpdate = await serverCodec.ReadFrameAsync(16384, cts.Token);
                 Assert.AreEqual(Http2FrameType.WindowUpdate, streamUpdate.Type);

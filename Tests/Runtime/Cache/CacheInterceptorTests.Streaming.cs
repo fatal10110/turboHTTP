@@ -211,7 +211,7 @@ namespace TurboHTTP.Tests.Cache
             {
                 var storage = new MemoryCacheStorage();
                 var middleware = new CacheInterceptor(new CachePolicy { Storage = storage });
-                middleware.StreamingAccumulatorFactory = () => new ThrowAfterBytesAccumulator(3);
+                middleware.StreamingAccumulatorFactory = _ => new ThrowAfterBytesAccumulator(3);
 
                 var headers = new HttpHeaders();
                 headers.Set("Cache-Control", "max-age=60");
@@ -346,7 +346,7 @@ namespace TurboHTTP.Tests.Cache
                 _written += chunk.Length;
             }
 
-            public SegmentedBuffer DetachBuffer()
+            public CacheStoreBody DetachBuffer()
             {
                 var buffer = _buffer;
                 _buffer = null;

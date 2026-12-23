@@ -32,7 +32,8 @@ namespace TurboHTTP.Tests.Transport.Http1
         [TestCase((int)Http11FailureKind.ClosedBeforeStatusLine, "Empty HTTP status line")]
         [TestCase((int)Http11FailureKind.MalformedResponse, "Malformed HTTP response: x")]
         [TestCase((int)Http11FailureKind.UnsupportedFraming, "Unsupported HTTP response: x")]
-        public void SharedMapping_ResponseKind_IsNetworkErrorCarryingTheKind(int kindValue, string expectedMessage)
+        [TestCase((int)Http11FailureKind.LimitExceeded, "HTTP response exceeds a client limit: x")]
+        public void SharedMapping_ResponseKind_CarriesTheKind(int kindValue, string expectedMessage)
         {
             var kind = (Http11FailureKind)kindValue;
             var failure = new Http11ResponseException(kind, kind == Http11FailureKind.ClosedBeforeStatusLine ? "Empty HTTP status line" : "x");
@@ -85,6 +86,7 @@ namespace TurboHTTP.Tests.Transport.Http1
         [TestCase((int)Http11FailureKind.ClosedBeforeStatusLine)]
         [TestCase((int)Http11FailureKind.MalformedResponse)]
         [TestCase((int)Http11FailureKind.UnsupportedFraming)]
+        [TestCase((int)Http11FailureKind.LimitExceeded)]
         public void DispatchPath_ResponseKind_MapsThroughSharedMapping(int kindValue)
         {
             var kind = (Http11FailureKind)kindValue;
@@ -332,6 +334,7 @@ namespace TurboHTTP.Tests.Transport.Http1
         [TestCase((int)Http11FailureKind.ClosedBeforeStatusLine)]
         [TestCase((int)Http11FailureKind.MalformedResponse)]
         [TestCase((int)Http11FailureKind.UnsupportedFraming)]
+        [TestCase((int)Http11FailureKind.LimitExceeded)]
         public void BodySourcePath_ResponseKind_MapsLikeDispatch(int kindValue)
         {
             var kind = (Http11FailureKind)kindValue;
@@ -391,7 +394,9 @@ namespace TurboHTTP.Tests.Transport.Http1
         private static void AssertResponseFailure(UHttpException ex, Http11FailureKind kind)
         {
             Assert.IsNotNull(ex);
-            Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+            bool overLimit = kind == Http11FailureKind.LimitExceeded;
+            Assert.AreEqual(overLimit ? UHttpErrorType.LimitExceeded : UHttpErrorType.NetworkError, ex.HttpError.Type);
+            Assert.AreEqual(!overLimit, ex.HttpError.IsRetryable());
             var inner = ex.HttpError.InnerException as Http11ResponseException;
             Assert.IsNotNull(inner, "The mapped error must carry the typed HTTP/1.1 failure.");
             Assert.AreEqual(kind, inner.Kind);

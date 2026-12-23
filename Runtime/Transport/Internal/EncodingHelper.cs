@@ -31,8 +31,8 @@ namespace TurboHTTP.Transport.Internal
             if (string.IsNullOrEmpty(value))
                 return 0;
 
-            Debug.Assert(destination.Length >= value.Length,
-                $"Destination span is too small: need {value.Length} bytes, got {destination.Length}.");
+            // A constant message: an interpolated one is built on every call of a DEBUG build (#662).
+            Debug.Assert(destination.Length >= value.Length, "Destination span is too small.");
 
             for (int i = 0; i < value.Length; i++)
             {

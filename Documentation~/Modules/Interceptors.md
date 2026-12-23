@@ -246,13 +246,13 @@ options.Interceptors.Add(new CacheInterceptor(new CachePolicy
 
 **Disposal.** `CacheInterceptor` implements `IDisposable` and `IAsyncDisposable`. Stores, stale-while-revalidate revalidations and invalidations continue in the background after the response reaches the caller. `Dispose()` cancels them and disposes a storage the interceptor created itself once they have drained (at most 5 seconds). `await DisposeAsync()` waits for that drain. A storage you pass in through `CachePolicy.Storage` stays yours: dispose it after `DisposeAsync` has completed, so no background store reaches a disposed storage.
 
-**Custom storage.** The interceptor never calls an `ICacheStorage` while it holds one of its own locks. Writes and removals of one cache key run one at a time, in order, so a slow or blocking storage call delays only the requests of its own key.
+**Custom storage.** The interceptor never calls an `ICacheStorage` while it holds one of its own locks. Writes and removals of one cache key run one at a time, in order, so a slow or blocking storage call delays only the requests of its own key. An entry returned by `MemoryCacheStorage.GetAsync` is read-only; use `CacheEntry.Clone()` to get one you can change.
 
 There is no default TTL: an entry lives exactly as long as the response's own freshness allows. Lifetimes (`max-age`, `s-maxage`, `stale-while-revalidate`, `Age`) larger than 2147483648 seconds (about 68 years) are treated as 2147483648 seconds (RFC 9111 section 1.2.2).
 
 ## Auth, logging and metrics
 
-`AuthInterceptor` is documented in [Auth](Auth.md).
+`AuthInterceptor` is documented in [Auth](Auth.md). A request with the metadata key `RequestMetadataKeys.SkipAuth` set to `true` is sent without a credential from it.
 
 `AuthInterceptor` sends its token only over `https` or to a loopback host unless `AuthInterceptorOptions.AllowCleartext` is `true`; the samples in this documentation use `https` URLs for that reason.
 
@@ -351,13 +351,40 @@ using (await limiter.AcquireLeaseAsync("api.example.com", ct))
 *   **`DecompressionInterceptor`** decodes `gzip` and `deflate` bodies with a bound on the decompressed size (the `maxDecompressedBodySizeBytes` constructor argument, 32 MB by default), which also caps the compressed input. The bound applies to buffered and streamed responses alike and is independent of `UHttpClientOptions.MaxBufferedResponseBodySize`: raising that option does not raise it, and a streamed body fails mid-read, after the bytes below the bound were delivered. Exceeding it fails with `LimitExceeded` and a message that names the limit. `new DecompressionInterceptor(automaticDecompression: false)` passes requests and responses through untouched (no `Accept-Encoding`, no decoding). A truncated or corrupt body, including a raw-DEFLATE body cut before its final block, fails with `UHttpErrorType.NetworkError` (retryable); exceeding the size limit, or a bound derived from it, fails with `LimitExceeded` (not retryable). Both were `Unknown` before. An empty `gzip` or `deflate` body of unknown length decodes as an empty body, and up to 64 KiB after the last `gzip` member is ignored. It does not decode a download that `FileDownloader` resumes (see [APIReference](../APIReference.md#file-downloads)). The codings of every `Content-Encoding` field line are combined in order; a response naming any other coding (such as `br`) is passed through undecoded. At most 3 stacked codings are decoded (`identity` does not count): a longer chain fails with a `UHttpException` before decoding starts, and the inner layers of a stacked chain may produce at most 3 times the size bound in total.
 *   **`DefaultHeadersInterceptor`** adds headers to every request, optionally overriding the ones already set. It copies the headers when it is created: changing the collection afterwards has no effect, so create a new interceptor to change the defaults. `Authorization`, `Proxy-Authorization` and `Cookie` defaults are added only for the origin of the request's first hop, never to a redirect hop for another origin.
 
+## Saving and restoring cookies
+
+The `CookieJar` lives in memory. To keep a login across restarts, copy the cookies out with `Jar.CreateSnapshot()`, store them, and put them back with `Jar.RestoreSnapshot(...)`:
+
+<!-- snippet: with UHttpClientOptions options = new UHttpClientOptions(); IReadOnlyList<CookieSnapshotEntry> loaded = null; -->
+```csharp
+using System.Collections.Generic;
+using TurboHTTP.Middleware;
+
+var cookies = new CookieInterceptor();
+options.Interceptors.Add(cookies);
+
+// After a restart: load the stored entries (your code), then restore them.
+cookies.Jar.RestoreSnapshot(loaded);
+
+// Before the client is disposed: serialize these entries, encrypt and store them.
+IReadOnlyList<CookieSnapshotEntry> snapshot = cookies.Jar.CreateSnapshot();
+
+// On logout: empty the jar and delete the stored snapshot.
+cookies.Jar.Clear();
+```
+
+*   **A snapshot holds credentials,** `Secure` and `HttpOnly` cookies included: anyone who reads it can act as the signed-in user. Store it only encrypted with a key the platform protects (iOS Keychain, Android Keystore, Windows DPAPI). Do not write it to `PlayerPrefs`, to a plain file (`Application.persistentDataPath` included, which device backups can copy), to logs, analytics or crash reports, or to source control.
+*   **Session cookies** (without an expiry time) are left out unless you call `CreateSnapshot(includeSessionCookies: true)`.
+*   **Restoring** follows the rules of `Set-Cookie`: an entry replaces the stored cookie with the same name, domain and path, other cookies stay, and the jar's limits apply. Call `Clear()` first to replace the whole content. An expired entry, or one no server could have set, is skipped; so is a non-`Secure` entry that would shadow a `Secure` cookie already in the jar. The checks cannot tell whether the server did set a cookie, so protect the stored snapshot against changes as well as against reading.
+*   **Disposal.** A `CookieInterceptor` that created its own jar disposes it, so take the snapshot before you dispose the interceptor (with `DisposeInterceptors`, before you dispose the client).
+
 ## Adaptive and background networking
 
 Both live in the `TurboHTTP.Unity` module; see [Unity](Unity.md) and PlatformNotes.
 
 ## Writing your own interceptor
 
-An interceptor wraps the next stage of the pipeline.
+An interceptor wraps the next stage of the pipeline. [Writing an interceptor](WritingInterceptors.md) explains how to change a request, send it again and handle the response, with the ownership and thread rules you have to follow.
 
 ```csharp
 using System.Diagnostics;

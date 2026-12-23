@@ -147,10 +147,13 @@ namespace TurboHTTP.Tests.WebSocket
                     var frame = await peer.ReadFrameAsync(Guard).ConfigureAwait(false);
                     Assert.AreEqual(WebSocketOpcode.Close, frame.Opcode);
 
-                    // Zero is no limit (#1122), as on the peer-initiated path, not "abort at once". Negative
-                    // window: the old code canceled the close immediately and finalized with 1006.
-                    // delay-ok: must-not-happen window, the close must stay pending while the peer is silent
-                    await Task.WhenAny(closeTask, Task.Delay(200)).ConfigureAwait(false);
+                    // Zero is no limit (#1122), as on the peer-initiated path, not "abort at once":
+                    // CloseHandshakeLimit_ZeroIsNoLimit pins that no timer is armed. Here the peer, its Close still
+                    // owed, sends a message: an aborted connection would not deliver it.
+                    await peer.SendTextAsync("still open").ConfigureAwait(false);
+                    using (var receiveCts = new CancellationTokenSource(Guard))
+                    using (var message = await connection.ReceiveAsync(receiveCts.Token).ConfigureAwait(false))
+                        Assert.AreEqual("still open", message.Text);
                     Assert.IsFalse(closeTask.IsCompleted, "CloseAsync gave up although zero means no limit.");
                     Assert.AreEqual(WebSocketState.Closing, connection.State);
 
@@ -193,10 +196,8 @@ namespace TurboHTTP.Tests.WebSocket
                     Assert.AreEqual(1001, (reply.Payload[0] << 8) | reply.Payload[1]);
 
                     // Zero is no limit on this path too (#1122): the client waits for the server's FIN like a
-                    // local close does, instead of closing TCP first right after its reply. Negative window: the
-                    // old code finalized immediately after the reply was written.
-                    // delay-ok: must-not-happen window, the client must not finalize before the server's FIN
-                    await Task.Delay(200).ConfigureAwait(false);
+                    // local close does, instead of closing TCP first right after its reply.
+                    await WebSocketCloseSemanticsTests.WaitForServerFinWaitAsync(connection, peer).ConfigureAwait(false);
                     Assert.AreEqual(WebSocketState.Closing, connection.State,
                         "The client closed the transport before the server did.");
 
@@ -213,6 +214,19 @@ namespace TurboHTTP.Tests.WebSocket
                     connection.Dispose();
                 }
             });
+        }
+
+        [Test]
+        public void CloseHandshakeLimit_ZeroIsNoLimit()
+        {
+            var options = CreateOptions();
+
+            options.CloseHandshakeTimeout = TimeSpan.FromSeconds(3);
+            Assert.AreEqual(TimeSpan.FromSeconds(3), WebSocketConnection.GetCloseHandshakeLimit(options));
+
+            // CancellationTokenSource.CancelAfter(TimeSpan.Zero) would cancel at once; infinite never does (#1122).
+            options.CloseHandshakeTimeout = TimeSpan.Zero;
+            Assert.AreEqual(Timeout.InfiniteTimeSpan, WebSocketConnection.GetCloseHandshakeLimit(options));
         }
 
         [Test]

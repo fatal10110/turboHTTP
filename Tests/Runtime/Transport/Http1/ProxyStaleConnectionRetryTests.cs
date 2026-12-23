@@ -119,9 +119,9 @@ namespace TurboHTTP.Tests.Transport.Http1
             var idleField = typeof(TcpConnectionPool).GetField(
                 "_idleConnections",
                 BindingFlags.NonPublic | BindingFlags.Instance);
-            var idle = (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)idleField.GetValue(pool);
-            idle.GetOrAdd(ProxyConnector.BuildForwardProxyPoolKey("127.0.0.1", proxyPort), _ => new ConcurrentQueue<PooledConnection>())
-                .Enqueue(connection);
+            var idle = (ConcurrentDictionary<string, IdleConnectionStack>)idleField.GetValue(pool);
+            idle.GetOrAdd(ProxyConnector.BuildForwardProxyPoolKey("127.0.0.1", proxyPort), _ => new IdleConnectionStack())
+                .Push(connection);
         }
 
         /// <summary>

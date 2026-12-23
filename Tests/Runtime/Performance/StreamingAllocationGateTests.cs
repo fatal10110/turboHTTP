@@ -57,19 +57,12 @@ namespace TurboHTTP.Tests.Performance
             return MeasureScenario(CreateHttp2Target, Http2ReadBudget);
         }
 
-        // HTTP/2 reads, with and without trailers (#1518). The unoptimized cost is three state machines per read;
-        // their object sizes, from the fields and each runtime's async builder layout, in bytes:
-        //                                Mono   IL2CPP
-        //   ReadAsync                    184    192
-        //   CompleteDetachedChunkAsync    96     96
-        //   OnStreamChunkConsumedAsync   104    112
-        //   sum                          384    400
-        // The same sums are 416 / 432 for 2026-12-19 and 440 / 464 for 2026-12-21, when the Win64 players measured
-        // 419 / 436 and 443 / 468, 3-4 B per read more (on .NET the end-of-body read adds 2.9 B per read). So
-        // 387 / 404 is expected here; no player has measured this version yet, the next host run confirms it. The
-        // margin (13 / 12 B) is below the smallest managed object (24 B). The growth it replaces was a second await
-        // expression in ReadAsync (32 B, #1455) and a test hook awaited in OnStreamChunkConsumedAsync (24 B Mono,
-        // 32 B IL2CPP, #1575); Http2StreamingReadAllocationTests now fails on such a step on .NET.
+        // HTTP/2 reads, with and without trailers (#1518). The unoptimized cost was three state machines per
+        // read, 384 B on Mono and 400 B on IL2CPP. Two of them are gone since the consumed credit is batched and its
+        // WINDOW_UPDATE queued without an await (#725), and the reads now carry a flow-controlled length, so the frame
+        // writes (one per 32 reads) are measured too. No player has measured this version, so these budgets stay as
+        // ceilings until a host run gives the numbers to tighten them to; Http2StreamingReadAllocationTests is the
+        // tight gate, on .NET.
         private static readonly AllocationBudget Http2ReadBudget = new AllocationBudget(
             precise: 0,
             optimizedFrame: 32,

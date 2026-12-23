@@ -156,9 +156,8 @@ namespace TurboHTTP.JSON
                 throw new ArgumentNullException(nameof(output));
 
             string json = Serialize(value);
-            byte[] bytes = Encoding.UTF8.GetBytes(json);
-            bytes.CopyTo(output.GetSpan(bytes.Length));
-            output.Advance(bytes.Length);
+            int byteCount = Encoding.UTF8.GetByteCount(json);
+            output.Advance(Encoding.UTF8.GetBytes(json.AsSpan(), output.GetSpan(byteCount)));
         }
 
         /// <summary>

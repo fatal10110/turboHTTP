@@ -13,12 +13,13 @@ namespace TurboHTTP.Transport.Http1
 {
     /// <summary>
     /// What an <see cref="Http11Exchange"/> needs beyond the stream, the reader and the request: the
-    /// streaming options (body write buffers, the Expect: 100-continue wait), the first-byte
-    /// watchdog of a reused connection, and how to close the connection when a pending read must end.
+    /// streaming options (body write buffers, the Expect: 100-continue wait, the response head
+    /// limits), the first-byte watchdog of a reused connection, and how to close the connection when a
+    /// pending read must end.
     /// </summary>
     internal readonly struct Http11ExchangeOptions
     {
-        /// <param name="streamingOptions">Request body buffers and <see cref="StreamingOptions.ExpectContinueTimeoutMs"/>; must not be null.</param>
+        /// <param name="streamingOptions">Request body buffers, <see cref="StreamingOptions.ExpectContinueTimeoutMs"/> and the response head limits; must not be null.</param>
         /// <param name="firstByteTimeout">
         /// The reused-connection first-byte watchdog (#47); zero, negative or
         /// <see cref="Timeout.InfiniteTimeSpan"/> = not armed.
@@ -159,7 +160,7 @@ namespace TurboHTTP.Transport.Http1
                 if (sendException != null)
                 {
                     head = await ReadFinalHeadAfterSendFailureAsync(
-                            reader, request, context, sendException, earlyHeadRead, ct)
+                            reader, request, options, context, sendException, earlyHeadRead, ct)
                         .ConfigureAwait(false);
                 }
                 else
@@ -171,7 +172,8 @@ namespace TurboHTTP.Transport.Http1
                             .ConfigureAwait(false);
                     }
 
-                    head = await (earlyHeadRead ?? Http11ResponseParser.ParseHeadAsync(reader, request.Method, ct, context))
+                    head = await (earlyHeadRead ?? Http11ResponseParser.ParseHeadAsync(
+                            reader, request.Method, ct, context, options: options.StreamingOptions))
                         .ConfigureAwait(false);
 
                     // The body writer stopped for this final response (RFC 9112 Section 9.5, #1164): the
@@ -242,19 +244,20 @@ namespace TurboHTTP.Transport.Http1
             CancellationToken ct)
         {
             var firstByteTimeout = options.FirstByteTimeout;
-            using var watchdog = new CancellationTokenSource(firstByteTimeout);
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, watchdog.Token);
+            // One source for both causes (#674): cancelled while ct is not means the timer fired.
+            using var watchdog = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            watchdog.CancelAfter(firstByteTimeout);
             Exception silentFailure = null;
             try
             {
-                using (RegisterAbortOnCancel(stream, options, watchdog.Token))
+                using (watchdog.Token.Register(FirstByteAbort.OnWatchdogCancelled, new FirstByteAbort(stream, options, ct)))
                 {
                     // false = EOF: ParseHeadAsync then reports the ClosedBeforeStatusLine stale case.
                     // A head read the TLS early-response check already started owns the first-byte read
                     // (#1470): the watchdog waits for its first plaintext byte, not for its final head
                     // (an interim 1xx proves the peer alive). It was started with the caller's token, so
                     // only the abort ends it.
-                    await (earlyFirstByteRead ?? reader.EnsureBufferedAsync(linked.Token)).ConfigureAwait(false);
+                    await (earlyFirstByteRead ?? reader.EnsureBufferedAsync(watchdog.Token)).ConfigureAwait(false);
                 }
             }
             catch (Exception ex) when (watchdog.IsCancellationRequested && !ct.IsCancellationRequested)
@@ -309,7 +312,8 @@ namespace TurboHTTP.Transport.Http1
                         head,
                         request.Method,
                         ct,
-                        context);
+                        context,
+                        options.StreamingOptions);
                     pendingHeadRead = initialHeadTask;
 
                     var winner = await Task.WhenAny(timeoutTask, initialHeadTask).ConfigureAwait(false);
@@ -329,7 +333,8 @@ namespace TurboHTTP.Transport.Http1
                                 context);
                         }
 
-                        interim1xxCount = IncrementExpectContinueInterimCount(interim1xxCount);
+                        interim1xxCount = Http11ResponseParser.CountInterimResponse(
+                            interim1xxCount, options.StreamingOptions);
                         if (head.StatusCode != 100)
                         {
                             // Non-100 informational responses do not satisfy Expect: 100-continue.
@@ -403,9 +408,9 @@ namespace TurboHTTP.Transport.Http1
                     {
                         await initialHeadTask.ConfigureAwait(false);
                     }
-                    catch when (timeoutBodySendException != null)
+                    catch (Exception responseReadException) when (timeoutBodySendException != null)
                     {
-                        ExceptionDispatchInfo.Capture(timeoutBodySendException).Throw();
+                        ThrowCapturedBodySendException(timeoutBodySendException, context, responseReadException);
                         throw;
                     }
 
@@ -420,7 +425,8 @@ namespace TurboHTTP.Transport.Http1
                             context);
                     }
 
-                    interim1xxCount = IncrementExpectContinueInterimCount(interim1xxCount);
+                    interim1xxCount = Http11ResponseParser.CountInterimResponse(
+                        interim1xxCount, options.StreamingOptions);
 
                     var finalHeadRead = StartExpectContinueFinalHeadRead(
                         reader,
@@ -473,14 +479,30 @@ namespace TurboHTTP.Transport.Http1
                 DisposeStream(stream);
         }
 
-        private static CancellationTokenRegistration RegisterAbortOnCancel(
-            Stream stream,
-            Http11ExchangeOptions options,
-            CancellationToken ct)
+        /// <summary>
+        /// Closes the connection when the first-byte watchdog's timer fires. The watchdog's source is also
+        /// cancelled by the caller's token; the connection is then left to the caller's own handling
+        /// (the dispatch disposes it, <see cref="ConnectionCancellation.RegisterDisposeOnCancel"/>).
+        /// </summary>
+        private sealed class FirstByteAbort
         {
-            return options.AbortConnection != null
-                ? ct.Register(options.AbortConnection, options.ConnectionState)
-                : ct.Register(DisposeStream, stream);
+            internal static readonly Action<object> OnWatchdogCancelled = static state =>
+            {
+                var self = (FirstByteAbort)state;
+                if (!self._callerToken.IsCancellationRequested)
+                    self._abort(self._abortState);
+            };
+
+            private readonly Action<object> _abort;
+            private readonly object _abortState;
+            private readonly CancellationToken _callerToken;
+
+            internal FirstByteAbort(Stream stream, Http11ExchangeOptions options, CancellationToken callerToken)
+            {
+                _abort = options.AbortConnection ?? DisposeStream;
+                _abortState = options.AbortConnection != null ? options.ConnectionState : stream;
+                _callerToken = callerToken;
+            }
         }
 
         /// <summary>
@@ -545,7 +567,8 @@ namespace TurboHTTP.Transport.Http1
                 request.Method,
                 ct,
                 context,
-                initialInterim1xxCount: interim1xxCount);
+                initialInterim1xxCount: interim1xxCount,
+                options: options.StreamingOptions);
         }
 
         private static async Task<ParsedResponseHead> AwaitExpectContinueFinalHeadAsync(
@@ -592,11 +615,13 @@ namespace TurboHTTP.Transport.Http1
         /// token) before it surfaces the send failure. The rule for the head is the expect-continue
         /// one: a non-2xx head is returned with KeepAlive=false, a 1xx/2xx head or no head at all
         /// rethrows the original send failure, which keeps the caller's stale-connection replay
-        /// decision unchanged.
+        /// decision unchanged. A head over a client limit surfaces as that limit (#644): the server
+        /// answered, and a repeat of the request would meet the limit again.
         /// </summary>
         private static async Task<ParsedResponseHead> ReadFinalHeadAfterSendFailureAsync(
             BufferedStreamReader reader,
             UHttpRequest request,
+            Http11ExchangeOptions options,
             RequestContext context,
             Exception sendException,
             Task<ParsedResponseHead> earlyHeadRead,
@@ -605,7 +630,8 @@ namespace TurboHTTP.Transport.Http1
             ParsedResponseHead finalHead;
             try
             {
-                finalHead = await (earlyHeadRead ?? Http11ResponseParser.ParseHeadAsync(reader, request.Method, ct, context))
+                finalHead = await (earlyHeadRead ?? Http11ResponseParser.ParseHeadAsync(
+                        reader, request.Method, ct, context, options: options.StreamingOptions))
                     .ConfigureAwait(false);
             }
             catch (Exception responseReadException)
@@ -677,15 +703,11 @@ namespace TurboHTTP.Transport.Http1
             return head;
         }
 
-        private static int IncrementExpectContinueInterimCount(int interim1xxCount)
-        {
-            interim1xxCount++;
-            if (interim1xxCount > Http11ResponseParser.Max1xxResponses)
-                throw Http11ResponseException.Malformed("Too many 1xx interim responses");
-
-            return interim1xxCount;
-        }
-
+        /// <summary>
+        /// Records and throws the send failure. Returns without throwing when the response head was over
+        /// a client limit: the caller then rethrows that non-retryable failure (#644), not the retryable
+        /// send failure.
+        /// </summary>
         private static void ThrowCapturedBodySendException(
             Exception bodySendException,
             RequestContext context,
@@ -700,6 +722,12 @@ namespace TurboHTTP.Transport.Http1
                 context,
                 responseReadException,
                 responseStatusCode);
+            if (responseReadException is Http11ResponseException response &&
+                response.Kind == Http11FailureKind.LimitExceeded)
+            {
+                return;
+            }
+
             ExceptionDispatchInfo.Capture(bodySendException).Throw();
         }
 
@@ -816,6 +844,7 @@ namespace TurboHTTP.Transport.Http1
         private readonly BufferedStreamReader _reader;
         private readonly HttpMethod _method;
         private readonly RequestContext _context;
+        private readonly StreamingOptions _options;
         private readonly CancellationToken _ct;
         private Task<bool> _firstResponseByte;
         private Task<ParsedResponseHead> _pendingHead;
@@ -826,12 +855,14 @@ namespace TurboHTTP.Transport.Http1
             BufferedStreamReader reader,
             HttpMethod method,
             RequestContext context,
+            StreamingOptions options,
             CancellationToken ct)
         {
             _socket = socket;
             _reader = reader;
             _method = method;
             _context = context;
+            _options = options;
             _ct = ct;
         }
 
@@ -869,7 +900,8 @@ namespace TurboHTTP.Transport.Http1
                 return null; // written with the head in one write: there is no point between chunks
             }
 
-            return new Http11TlsEarlyResponseRead(options.EarlyResponseSocket, reader, request.Method, context, ct);
+            return new Http11TlsEarlyResponseRead(
+                options.EarlyResponseSocket, reader, request.Method, context, options.StreamingOptions, ct);
         }
 
         /// <summary>
@@ -895,7 +927,7 @@ namespace TurboHTTP.Transport.Http1
         {
             // false = EOF: ParseHeadAsync then reports the connection closed before the status line.
             await firstResponseByte.ConfigureAwait(false);
-            var head = await Http11ResponseParser.ParseHeadAsync(_reader, _method, _ct, _context)
+            var head = await Http11ResponseParser.ParseHeadAsync(_reader, _method, _ct, _context, options: _options)
                 .ConfigureAwait(false);
             if (head.StatusCode >= 300)
                 Volatile.Write(ref _finalNonSuccess, 1);

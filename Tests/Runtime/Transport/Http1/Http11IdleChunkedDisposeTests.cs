@@ -256,11 +256,6 @@ namespace TurboHTTP.Tests.Transport.Http1
                 return pending.Task;
             }
 
-            public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-            {
-                throw new NotSupportedException("the body reader reads through its own byte[] buffers");
-            }
-
             public override int Read(byte[] buffer, int offset, int count) => throw new IOException("synchronous read not expected");
             public override void Flush()
             {

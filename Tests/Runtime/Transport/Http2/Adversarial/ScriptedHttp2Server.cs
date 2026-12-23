@@ -238,6 +238,8 @@ namespace TurboHTTP.Tests.Transport.Http2.Adversarial
             {
                 var handshake = Task.Run(() => server.HandshakeAsync(settings, ct), ct);
                 await server.Client.InitializeAsync(ct).ConfigureAwait(false);
+                if (!await server.Client.SettingsAcknowledged.ConfigureAwait(false))
+                    throw new Http2ScenarioException("the connection failed before the SETTINGS ACK: " + server.Client.HandshakeFailure);
                 await handshake.ConfigureAwait(false);
                 return server;
             }

@@ -289,6 +289,10 @@ public sealed class TurboHTTP.Core.StreamingOptions
   public int ExpectContinueTimeoutMs { get; set; }
   public int Http2StallTimeoutSeconds { get; set; }
   public int MaxConnectionBufferedBytes { get; set; }
+  public int MaxHttp11FieldLineBytes { get; set; }
+  public int MaxHttp11HeaderBytes { get; set; }
+  public int MaxHttp11InterimResponses { get; set; }
+  public int MaxHttp11TrailerBytes { get; set; }
   public int SmallBufferedRequestThresholdBytes { get; set; }
   public int StreamingResponseIdleTimeoutMs { get; set; }
 public class TurboHTTP.Core.TimelineEvent

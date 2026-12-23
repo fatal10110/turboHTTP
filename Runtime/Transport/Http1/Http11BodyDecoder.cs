@@ -26,6 +26,8 @@ namespace TurboHTTP.Transport.Http1
 
         private readonly BufferedStreamReader _reader;
         private readonly Http11ResponseBodyKind _bodyKind;
+        private readonly int _maxTrailerLineBytes;
+        private readonly int _maxTrailerBytes;
 
         private long _remainingContentLength; // Interlocked: the owner's dispose-drain policy reads it
         private long _chunkBytesRemaining;
@@ -36,15 +38,21 @@ namespace TurboHTTP.Transport.Http1
 
         /// <summary>
         /// Creates a decoder that takes ownership of <paramref name="reader"/>, which must be in its body
-        /// phase (<see cref="BufferedStreamReader.BeginBody"/>).
+        /// phase (<see cref="BufferedStreamReader.BeginBody"/>). <paramref name="options"/> sets the
+        /// trailer limits (#644); null applies their defaults.
         /// </summary>
         internal Http11BodyDecoder(
             BufferedStreamReader reader,
             Http11ResponseBodyKind bodyKind,
-            long? contentLength)
+            long? contentLength,
+            StreamingOptions options = null)
         {
             _reader = reader ?? throw new ArgumentNullException(nameof(reader));
             _bodyKind = bodyKind;
+            _maxTrailerBytes = options?.MaxHttp11TrailerBytes ?? StreamingOptions.DefaultMaxHttp11TrailerBytes;
+            _maxTrailerLineBytes = Math.Min(
+                options?.MaxHttp11FieldLineBytes ?? StreamingOptions.DefaultMaxHttp11FieldLineBytes,
+                _maxTrailerBytes);
             if (bodyKind == Http11ResponseBodyKind.ContentLength)
                 _remainingContentLength = contentLength.GetValueOrDefault();
 
@@ -77,11 +85,29 @@ namespace TurboHTTP.Transport.Http1
         /// Decodes body bytes into <paramref name="destination"/>; 0 at the end of the message.
         /// <paramref name="readToken"/> bounds every reader operation; a read it cancelled surfaces as
         /// <see cref="OperationCanceledException"/> carrying <paramref name="callerToken"/> when that one
-        /// fired (#345). Truncation is an <see cref="IOException"/>, malformed framing an
+        /// fired (#345). Truncation is an <see cref="IOException"/>, malformed framing or an exceeded limit an
         /// <see cref="Http11ResponseException"/>.
         /// </summary>
         internal ValueTask<int> ReadAsync(
             Memory<byte> destination,
+            CancellationToken readToken,
+            CancellationToken callerToken) =>
+            DecodeAsync(destination, destination.Length, readToken, callerToken);
+
+        /// <summary>
+        /// Decodes at most <paramref name="maxBytes"/> body bytes and drops them, without a destination
+        /// (<see cref="BufferedStreamReader.DiscardAsync"/>, #638); otherwise as <see cref="ReadAsync"/>.
+        /// </summary>
+        internal ValueTask<int> DiscardAsync(
+            int maxBytes,
+            CancellationToken readToken,
+            CancellationToken callerToken) =>
+            DecodeAsync(default, maxBytes, readToken, callerToken);
+
+        // Here and below `destination` holds `count` bytes, or is empty when the bytes are discarded.
+        private ValueTask<int> DecodeAsync(
+            Memory<byte> destination,
+            int count,
             CancellationToken readToken,
             CancellationToken callerToken)
         {
@@ -91,13 +117,13 @@ namespace TurboHTTP.Transport.Http1
                     return new ValueTask<int>(0);
 
                 case Http11ResponseBodyKind.ContentLength:
-                    return ReadContentLengthAsync(destination, readToken, callerToken);
+                    return ReadContentLengthAsync(destination, count, readToken, callerToken);
 
                 case Http11ResponseBodyKind.Chunked:
-                    return ReadChunkedAsync(destination, readToken, callerToken);
+                    return ReadChunkedAsync(destination, count, readToken, callerToken);
 
                 case Http11ResponseBodyKind.ReadToEnd:
-                    return ReadToEndAsync(destination, readToken, callerToken);
+                    return ReadToEndAsync(destination, count, readToken, callerToken);
 
                 default:
                     throw new InvalidOperationException($"Unsupported HTTP/1.1 body kind: {_bodyKind}");
@@ -112,6 +138,7 @@ namespace TurboHTTP.Transport.Http1
 
         private async ValueTask<int> ReadContentLengthAsync(
             Memory<byte> destination,
+            int count,
             CancellationToken readToken,
             CancellationToken callerToken)
         {
@@ -119,8 +146,8 @@ namespace TurboHTTP.Transport.Http1
             if (remainingContentLength == 0)
                 return 0;
 
-            var toRead = (int)Math.Min(destination.Length, remainingContentLength);
-            var read = await ReadFromReaderAsync(destination.Slice(0, toRead), readToken, callerToken)
+            var toRead = (int)Math.Min(count, remainingContentLength);
+            var read = await ReadFromReaderAsync(destination, toRead, readToken, callerToken)
                 .ConfigureAwait(false);
             if (read == 0)
                 throw BufferedStreamReader.CreateTruncatedMessageException();
@@ -133,6 +160,7 @@ namespace TurboHTTP.Transport.Http1
 
         private async ValueTask<int> ReadChunkedAsync(
             Memory<byte> destination,
+            int count,
             CancellationToken readToken,
             CancellationToken callerToken)
         {
@@ -140,8 +168,8 @@ namespace TurboHTTP.Transport.Http1
             {
                 if (_chunkBytesRemaining > 0)
                 {
-                    var toRead = (int)Math.Min(destination.Length, _chunkBytesRemaining);
-                    var read = await ReadFromReaderAsync(destination.Slice(0, toRead), readToken, callerToken)
+                    var toRead = (int)Math.Min(count, _chunkBytesRemaining);
+                    var read = await ReadFromReaderAsync(destination, toRead, readToken, callerToken)
                         .ConfigureAwait(false);
                     if (read == 0)
                         throw BufferedStreamReader.CreateTruncatedMessageException();
@@ -190,10 +218,11 @@ namespace TurboHTTP.Transport.Http1
 
         private async ValueTask<int> ReadToEndAsync(
             Memory<byte> destination,
+            int count,
             CancellationToken readToken,
             CancellationToken callerToken)
         {
-            var read = await ReadFromReaderAsync(destination, readToken, callerToken).ConfigureAwait(false);
+            var read = await ReadFromReaderAsync(destination, count, readToken, callerToken).ConfigureAwait(false);
             if (read == 0)
                 Volatile.Write(ref _complete, 1);
 
@@ -206,12 +235,12 @@ namespace TurboHTTP.Transport.Http1
         {
             // ResponseTrailerSection applies the caps (#647), obs-fold unfolding (#1430) and
             // ResponseFieldValidator verdicts (a malformed line throws, a prohibited trailer is dropped).
-            var section = default(Http11ResponseParser.ResponseTrailerSection);
+            var section = new Http11ResponseParser.ResponseTrailerSection(_maxTrailerBytes);
             while (true)
             {
                 // RFC 9112 Section 7.1: the trailer section ends with an empty line.
                 var line = await AwaitReaderOperationAsync(
-                        _reader.ReadLineAsync(readToken, Http11ResponseParser.MaxHeaderLineLength),
+                        _reader.ReadLineAsync(readToken, _maxTrailerLineBytes),
                         readToken,
                         callerToken)
                     .ConfigureAwait(false);
@@ -224,11 +253,14 @@ namespace TurboHTTP.Transport.Http1
 
         private ValueTask<int> ReadFromReaderAsync(
             Memory<byte> destination,
+            int count,
             CancellationToken readToken,
             CancellationToken callerToken)
         {
             return AwaitReaderOperationAsync(
-                _reader.ReadAsync(destination, readToken),
+                destination.IsEmpty
+                    ? _reader.DiscardAsync(count, readToken)
+                    : _reader.ReadAsync(destination.Slice(0, count), readToken),
                 readToken,
                 callerToken);
         }

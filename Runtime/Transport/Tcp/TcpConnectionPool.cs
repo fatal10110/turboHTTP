@@ -170,6 +170,9 @@ namespace TurboHTTP.Transport.Tcp
         private bool _released;
         private bool _disposed;
         private bool _semaphoreReleased;
+        // Set by CloseWhenCancelled and taken by the call that settles the lease, both under _lock.
+        // Disposed outside it: that waits for a running callback, which takes the lock itself.
+        private CancellationTokenRegistration _closeRegistration;
 
         /// <summary> Gets the active pooled connection owned by this lease. </summary>
         public PooledConnection Connection { get; }
@@ -192,18 +195,58 @@ namespace TurboHTTP.Transport.Tcp
         }
 
         /// <summary>
+        /// Closes the connection and gives its permits back when <paramref name="ct"/> fires while this
+        /// lease still holds the connection (at once when it already fired). The transport passes its
+        /// lifetime for a response body on a pool it does not own: such a pool outlives the transport and
+        /// closes nothing for it (#663). Called at most once, by the lease's current owner; the
+        /// registration ends when the lease is settled, so a pooled connection is never closed by it.
+        /// </summary>
+        internal void CloseWhenCancelled(CancellationToken ct)
+        {
+            if (!ct.CanBeCanceled)
+                return;
+
+            var registration = ct.Register(static state =>
+            {
+                try { ((ConnectionLease)state).Dispose(); } catch { /* best effort */ }
+            }, this);
+
+            lock (_lock)
+            {
+                if (!_released && !_disposed)
+                {
+                    _closeRegistration = registration;
+                    return;
+                }
+            }
+
+            registration.Dispose();
+        }
+
+        // Call under _lock; the caller disposes the result outside it.
+        private CancellationTokenRegistration TakeCloseRegistration()
+        {
+            var registration = _closeRegistration;
+            _closeRegistration = default;
+            return registration;
+        }
+
+        /// <summary>
         /// Transfer ownership of the underlying connection to another owner (e.g., Http2ConnectionManager).
         /// The connection will NOT be disposed or returned to the idle pool when this lease is disposed.
         /// The semaphore permit IS still released.
         /// </summary>
         public void TransferOwnership()
         {
+            CancellationTokenRegistration closeRegistration;
             lock (_lock)
             {
                 if (_released)
                     return;
                 _released = true;
+                closeRegistration = TakeCloseRegistration();
             }
+            closeRegistration.Dispose();
             _pool?.UntrackLease(this);
             ReleaseSemaphoreOnce();
         }
@@ -233,18 +276,21 @@ namespace TurboHTTP.Transport.Tcp
         {
             PooledConnection connectionToReturn = null;
             bool shouldReturn = false;
+            CancellationTokenRegistration closeRegistration = default;
             lock (_lock)
             {
                 if (!_released && !_disposed)
                 {
                     shouldReturn = true;
                     _released = true;
+                    closeRegistration = TakeCloseRegistration();
                     connectionToReturn = Connection;
                 }
             }
 
             if (shouldReturn)
             {
+                closeRegistration.Dispose();
                 _pool?.UntrackLease(this);
                 try
                 {
@@ -266,16 +312,19 @@ namespace TurboHTTP.Transport.Tcp
         /// </summary>
         public void Dispose()
         {
+            CancellationTokenRegistration closeRegistration;
             lock (_lock)
             {
                 if (_disposed) return;
                 _disposed = true;
+                closeRegistration = TakeCloseRegistration();
 
                 if (!_released)
                 {
                     Connection?.Dispose();
                 }
             }
+            closeRegistration.Dispose();
             _pool?.UntrackLease(this);
             // Release semaphore OUTSIDE the lock to avoid holding lock during Release().
             // Only release if not already released by TransferOwnership or ReturnToPool.
@@ -391,7 +440,6 @@ namespace TurboHTTP.Transport.Tcp
     /// </summary>
     public sealed class TcpConnectionPool : IDisposable
     {
-        private const int DefaultDnsTimeoutMs = 10000;
         private const int MaxSemaphoreEntries = 1000;
 
         /// <summary>
@@ -470,8 +518,8 @@ namespace TurboHTTP.Transport.Tcp
         internal Action<string> PermitReferenceHook { get; set; }
 
         /// <summary>
-        /// Test seam (#857): runs in the idle enqueue after the key's queue was looked up and before the
-        /// connection is enqueued. Set before the first connection is pooled.
+        /// Test seam (#857): runs in the idle enqueue after the key's idle stack was looked up and before the
+        /// connection is added. Set before the first connection is pooled.
         /// </summary>
         internal Action<string> IdleEnqueueHook { get; set; }
 
@@ -480,8 +528,8 @@ namespace TurboHTTP.Transport.Tcp
         private readonly object _leaseLock = new object();
         private readonly HashSet<ConnectionLease> _activeLeases = new HashSet<ConnectionLease>();
 
-        private readonly ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>> _idleConnections
-            = new ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, IdleConnectionStack> _idleConnections
+            = new ConcurrentDictionary<string, IdleConnectionStack>(StringComparer.OrdinalIgnoreCase);
 
         private readonly ConcurrentDictionary<string, HostPermitSemaphore> _semaphores
             = new ConcurrentDictionary<string, HostPermitSemaphore>(StringComparer.OrdinalIgnoreCase);
@@ -511,11 +559,40 @@ namespace TurboHTTP.Transport.Tcp
         /// <summary>The cap of one proxy endpoint across all pool key overrides (#851).</summary>
         internal int MaxConnectionsPerProxy => _maxConnectionsPerProxy;
 
+        /// <summary>
+        /// Creates a pool from <paramref name="options"/>, the options and platform defaults a
+        /// <see cref="UHttpClient"/> uses (<c>UHttpClientOptions.ConnectionPool</c>). The values are copied:
+        /// a later change to <paramref name="options"/> does not reach the pool.
+        /// </summary>
+        /// <param name="options">Pool options; must not be null. <c>new ConnectionPoolOptions()</c> gives the
+        /// defaults, with <see cref="ConnectionPoolOptions.MaxConnectionsPerHost"/> 16 in the Editor and on
+        /// desktop, 8 on iOS/Android players.</param>
+        /// <param name="tlsBackend">TLS backend selection strategy (default Auto), for direct and CONNECT
+        /// tunnel handshakes alike.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="options"/> is null.</exception>
+        public TcpConnectionPool(ConnectionPoolOptions options, TlsBackend tlsBackend = TlsBackend.Auto)
+            : this(
+                maxConnectionsPerHost: (options ?? throw new ArgumentNullException(nameof(options))).MaxConnectionsPerHost,
+                connectionIdleTimeout: options.ConnectionIdleTimeout,
+                tlsBackend: tlsBackend,
+                dnsTimeout: TimeSpan.FromMilliseconds(options.DnsTimeoutMs),
+                happyEyeballsOptions: options.HappyEyeballs,
+                socketIoMode: options.SocketIoMode,
+                connectTimeout: options.ConnectTimeout,
+                reusedConnectionFirstByteTimeout: options.ReusedConnectionFirstByteTimeout)
+        {
+        }
+
+        /// <summary>
+        /// Creates a pool from single values. Prefer
+        /// <see cref="TcpConnectionPool(ConnectionPoolOptions, TlsBackend)"/>, which uses the client's defaults:
+        /// here <paramref name="maxConnectionsPerHost"/> defaults to 6.
+        /// </summary>
         /// <param name="maxConnectionsPerHost">
         /// Maximum concurrent connections per host. The default of 6 (the browser convention) applies only when
-        /// this constructor is called directly; the default pool the transport builds from
-        /// <c>ConnectionPoolOptions.MaxConnectionsPerHost</c> passes 16 in the Editor and on desktop, 8 on
-        /// iOS/Android players. Through a proxy
+        /// this constructor is called directly; <see cref="ConnectionPoolOptions.MaxConnectionsPerHost"/>, which
+        /// the transport's own pool uses, defaults to 16 in the Editor and on desktop, 8 on iOS/Android
+        /// players. Through a proxy
         /// it applies per pool key (per origin for CONNECT tunnels), and the proxy endpoint has a separate
         /// cap of 32 connections, or this value when it is larger (#851).
         /// </param>
@@ -574,7 +651,7 @@ namespace TurboHTTP.Transport.Tcp
             _connectionIdleTimeout = connectionIdleTimeout ?? PlatformConfig.RecommendedConnectionIdleTimeout;
             ReusedConnectionFirstByteTimeout = reusedConnectionFirstByteTimeout ?? PlatformConfig.DefaultReusedConnectionFirstByteTimeout;
             _tlsBackend = tlsBackend;
-            _dnsTimeoutMs = dnsTimeout.HasValue ? (int)dnsTimeout.Value.TotalMilliseconds : DefaultDnsTimeoutMs;
+            _dnsTimeoutMs = dnsTimeout.HasValue ? (int)dnsTimeout.Value.TotalMilliseconds : ConnectionPoolOptions.DefaultDnsTimeoutMs;
             _connectTimeout = connectTimeout ?? ConnectionPoolOptions.DefaultConnectTimeout;
             _happyEyeballsOptions = (happyEyeballsOptions ?? new HappyEyeballsOptions()).Clone();
             _happyEyeballsOptions.Validate();
@@ -692,7 +769,7 @@ namespace TurboHTTP.Transport.Tcp
         }
 
         /// <summary>
-        /// Acquire a newly connected socket, bypassing the idle queue. Used for the one retry after
+        /// Acquire a newly connected socket, bypassing the idle connections. Used for the one retry after
         /// a reused connection failed or stayed silent (RFC 9112 section 9.3.1: "open a new
         /// connection"): when NAT dropped every idle connection at once, the next idle one is just
         /// as dead and <see cref="PooledConnection.IsAlive"/> cannot tell. The per-host permit is
@@ -975,10 +1052,11 @@ namespace TurboHTTP.Transport.Tcp
                 if (Volatile.Read(ref _disposed) != 0)
                     throw new ObjectDisposedException(nameof(TcpConnectionPool));
 
-                // Try to dequeue an idle connection
-                if (!skipIdle && _idleConnections.TryGetValue(poolKey, out var queue))
+                // Try an idle connection, the most recently returned first (#852): it is the least likely to
+                // be dead, and the ones below it age out under steady load instead of being refreshed in turn.
+                if (!skipIdle && _idleConnections.TryGetValue(poolKey, out var idle))
                 {
-                    while (queue.TryDequeue(out var candidate))
+                    while (idle.TryPop(out var candidate))
                     {
                         if (candidate.IsAlive && (DateTime.UtcNow - candidate.LastUsed) < _connectionIdleTimeout)
                         {
@@ -1116,31 +1194,37 @@ namespace TurboHTTP.Transport.Tcp
         }
 
         /// <summary>
-        /// Puts an idle connection in the queue mapped to <paramref name="key"/> so that it is never orphaned
-        /// (#857): a queue is unmapped (scavenger, eviction, Dispose) only by a remover that drains it after
-        /// the removal, and an enqueue that finds its queue unmapped afterwards drains it too and re-homes
-        /// what it dequeues. Whichever side dequeues a connection owns it. Arms the scavenger (#849).
+        /// Puts an idle connection in the stack mapped to <paramref name="key"/> so that it is never orphaned
+        /// (#857): a stack is unmapped (scavenger, eviction, Dispose) only by a remover that drains it after
+        /// the removal, and an enqueue that finds its stack unmapped afterwards drains it too and re-homes
+        /// what it takes out. Whichever side takes a connection out owns it. Arms the scavenger (#849).
         /// </summary>
-        private void EnqueueIdle(string key, PooledConnection connection)
+        /// <param name="key">The pool key.</param>
+        /// <param name="connection">The connection; owned by the pool from here on.</param>
+        /// <param name="index">Position from the longest-idle end for a scavenger survivor, which keeps its
+        /// place (#852); negative adds the connection as the most recently returned one.</param>
+        private void EnqueueIdle(string key, PooledConnection connection, int index = -1)
         {
-            var queue = _idleConnections.GetOrAdd(key, _ => new ConcurrentQueue<PooledConnection>());
+            var idle = _idleConnections.GetOrAdd(key, _ => new IdleConnectionStack());
             IdleEnqueueHook?.Invoke(key);
-            queue.Enqueue(connection);
+            if (index < 0)
+                idle.Push(connection);
+            else
+                idle.InsertAt(index, connection);
 
             // Raced with Dispose (#858): it set _disposed before draining, so either its drain saw this
             // connection or this read sees _disposed (the CAS is a full fence on both sides).
             if (Interlocked.CompareExchange(ref _disposed, 0, 0) != 0)
             {
-                DrainAndDispose(queue);
+                DrainAndDispose(idle);
                 return;
             }
 
-            // Raced with a remover that unmapped the queue after the lookup above: its drain may have run
-            // before the enqueue, so this side drains the orphaned queue and re-homes every connection.
-            if (!_idleConnections.TryGetValue(key, out var mapped) || !ReferenceEquals(mapped, queue))
+            // Raced with a remover that unmapped the stack after the lookup above: its drain may have run
+            // before the enqueue, so this side drains the orphaned stack and re-homes every connection.
+            if (!_idleConnections.TryGetValue(key, out var mapped) || !ReferenceEquals(mapped, idle))
             {
-                while (queue.TryDequeue(out var orphan))
-                    EnqueueIdle(key, orphan);
+                ReHome(key, idle);
                 return;
             }
 
@@ -1150,9 +1234,16 @@ namespace TurboHTTP.Transport.Tcp
                 StartScavenger();
         }
 
-        private static void DrainAndDispose(ConcurrentQueue<PooledConnection> queue)
+        // Moves the connections of an unmapped stack to the mapped one, oldest first to keep their order.
+        private void ReHome(string key, IdleConnectionStack unmapped)
         {
-            while (queue.TryDequeue(out var connection))
+            while (unmapped.TryTakeAt(0, out var orphan))
+                EnqueueIdle(key, orphan);
+        }
+
+        private static void DrainAndDispose(IdleConnectionStack idle)
+        {
+            while (idle.TryPop(out var connection))
                 connection.Dispose();
         }
 
@@ -1519,10 +1610,10 @@ namespace TurboHTTP.Transport.Tcp
 
                 TryRemoveExact(_semaphores, kvp.Key, kvp.Value);
 
-                // The idle connections go with it. A connection enqueued into this queue after the drain
-                // finds the queue unmapped and re-homes itself (EnqueueIdle, #857).
-                if (_idleConnections.TryRemove(kvp.Key, out var removedQueue))
-                    DrainAndDispose(removedQueue);
+                // The idle connections go with it. A connection enqueued into this stack after the drain
+                // finds the stack unmapped and re-homes itself (EnqueueIdle, #857).
+                if (_idleConnections.TryRemove(kvp.Key, out var removed))
+                    DrainAndDispose(removed);
 
                 if (_semaphores.Count <= MaxSemaphoreEntries)
                     break;
@@ -1612,27 +1703,33 @@ namespace TurboHTTP.Transport.Tcp
         }
 
         /// <summary>
-        /// Closes the idle connections that expired, died or hold unexpected bytes and unmaps the queues it
-        /// emptied. Internal for tests (#857).
+        /// Closes the idle connections that expired, died or hold unexpected bytes, the longest idle first,
+        /// and unmaps the stacks it emptied. Internal for tests (#857).
         /// </summary>
         internal void ScavengeIdleConnections(DateTime nowUtc)
         {
             foreach (var kvp in _idleConnections)
             {
                 var key = kvp.Key;
-                var queue = kvp.Value;
-                int toScan = queue.Count;
+                var idle = kvp.Value;
+                int toScan = idle.Count;
 
+                // From the cold end: requests take and return connections at the other end, so the positions
+                // below them stay put while the pass runs. One connection is out at a time, so its socket
+                // is checked outside the stack's lock and a racing acquire still finds the others.
+                int index = 0;
                 for (int i = 0; i < toScan; i++)
                 {
-                    if (!queue.TryDequeue(out var connection))
+                    if (!idle.TryTakeAt(index, out var connection))
                         break;
 
                     if (IsConnectionReusable(connection, nowUtc))
                     {
                         // Through EnqueueIdle: a Dispose that drained while this connection was out of the
-                        // queue, or a remover that unmapped the queue, cannot orphan it (#857).
-                        EnqueueIdle(key, connection);
+                        // stack, or a remover that unmapped the stack, cannot orphan it (#857). It keeps its
+                        // place: an idle connection does not get hotter by being checked (#852).
+                        EnqueueIdle(key, connection, index);
+                        index++;
                     }
                     else
                     {
@@ -1640,13 +1737,10 @@ namespace TurboHTTP.Transport.Tcp
                     }
                 }
 
-                // Unmap only this queue, and only while it is still the mapped one; an enqueue that raced
+                // Unmap only this stack, and only while it is still the mapped one; an enqueue that raced
                 // the removal is re-homed by the drain here or by the enqueuer's own re-check (#857).
-                if (queue.IsEmpty && TryRemoveExact(_idleConnections, key, queue))
-                {
-                    while (queue.TryDequeue(out var raced))
-                        EnqueueIdle(key, raced);
-                }
+                if (idle.IsEmpty && TryRemoveExact(_idleConnections, key, idle))
+                    ReHome(key, idle);
             }
         }
 
@@ -1686,14 +1780,9 @@ namespace TurboHTTP.Transport.Tcp
             // No wait for the scavenger: a pass still running re-enqueues through EnqueueIdle, which sees
             // _disposed after its enqueue and closes the connection, so the drain below orphans nothing (#857).
 
-            // Drain all queues, dispose each connection
+            // Drain all idle stacks, dispose each connection
             foreach (var kvp in _idleConnections)
-            {
-                while (kvp.Value.TryDequeue(out var conn))
-                {
-                    conn.Dispose();
-                }
-            }
+                DrainAndDispose(kvp.Value);
             _idleConnections.Clear();
 
             // Outstanding leases: close their connections; a read or write in flight fails (#858).

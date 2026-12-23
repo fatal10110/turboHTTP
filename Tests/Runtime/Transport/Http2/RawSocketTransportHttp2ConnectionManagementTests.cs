@@ -205,13 +205,9 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 Assert.AreEqual(1, Volatile.Read(ref handler.ResponseStartCount), "OnResponseStart must never run twice");
                 Assert.IsFalse(Volatile.Read(ref spareUsed), "a request whose response started must not be replayed");
-                Assert.IsNotInstanceOf<Http2RetryableRequestException>(thrown, "no retry marker may escape");
-                // After response start the failure belongs to the body (IResponseBodySource); the dispatch
-                // may also fail (upload aborted by the lost connection), but never twice.
-                Assert.LessOrEqual(
-                    (thrown != null ? 1 : 0) + Volatile.Read(ref handler.ErrorCount),
-                    1,
-                    "at most one dispatch-level error outcome");
+                // After response start the failure belongs to the body (IResponseBodySource) alone (#1696).
+                Assert.IsNull(thrown, thrown?.ToString());
+                Assert.AreEqual(0, Volatile.Read(ref handler.ErrorCount), "OnResponseError never follows OnResponseStart");
 
                 var body = handler.Body;
                 Assert.IsNotNull(body);
@@ -461,13 +457,15 @@ namespace TurboHTTP.Tests.Transport.Http2
             /// <paramref name="beforeHandshake"/> (optional) runs on the server end before the handshake:
             /// it can hold the handshake, or dispose the stream to make it fail.
             /// <paramref name="wrapClientStream"/> (optional) decorates the client end, e.g. to hold a write.
+            /// <paramref name="poolKey"/> (optional) queues it as a CONNECT tunnel instead of a direct connection.
             /// </summary>
             public void AddIdleConnection(
                 Func<Http2FrameCodec, Stream, CancellationToken, Task> serve,
                 byte[] serverSettings,
                 CancellationToken ct,
                 Func<Stream, CancellationToken, Task> beforeHandshake = null,
-                Func<Stream, Stream> wrapClientStream = null)
+                Func<Stream, Stream> wrapClientStream = null,
+                string poolKey = null)
             {
                 var pair = LoopbackSocketPair.Create();
                 _resources.Add(pair);
@@ -476,7 +474,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 if (wrapClientStream != null)
                     clientStream = wrapClientStream(clientStream);
                 var connection = new PooledConnection(pair.ClientSocket, clientStream, Host, Port, true);
-                var poolKey = TcpConnectionPool.BuildConnectionKey(Host, Port, true);
+                poolKey ??= TcpConnectionPool.BuildConnectionKey(Host, Port, true);
                 connection.UpdateTransportBinding(
                     clientStream,
                     Host,
@@ -507,21 +505,32 @@ namespace TurboHTTP.Tests.Transport.Http2
                     "_idleConnections",
                     BindingFlags.NonPublic | BindingFlags.Instance);
                 Assert.IsNotNull(idleField);
-                var idle = (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)idleField.GetValue(Pool);
-                idle.GetOrAdd(poolKey, _ => new ConcurrentQueue<PooledConnection>()).Enqueue(connection);
+                var idle = (ConcurrentDictionary<string, IdleConnectionStack>)idleField.GetValue(Pool);
+                // At the longest-idle end: the pool hands out the newest first (#852), so the connections are
+                // used in the order a test adds them.
+                idle.GetOrAdd(poolKey, _ => new IdleConnectionStack()).InsertAt(0, connection);
             }
 
             public Task<UHttpResponse> SendAsync(HttpMethod method, string path, string body, CancellationToken ct)
             {
+                return SendAsync(method, path, body, null, out _, ct);
+            }
+
+            public Task<UHttpResponse> SendAsync(
+                HttpMethod method,
+                string path,
+                string body,
+                IReadOnlyDictionary<string, object> metadata,
+                out RequestContext context,
+                CancellationToken ct)
+            {
                 var request = new UHttpRequest(
                     method,
                     new Uri($"https://{Host}:{Port}{path}"),
-                    body: body == null ? null : Encoding.ASCII.GetBytes(body));
-                return TransportDispatchHelper.CollectResponseAsync(
-                    Transport.DispatchAsync,
-                    request,
-                    new RequestContext(request),
-                    ct);
+                    body: body == null ? null : Encoding.ASCII.GetBytes(body),
+                    metadata: metadata);
+                context = new RequestContext(request);
+                return TransportDispatchHelper.CollectResponseAsync(Transport.DispatchAsync, request, context, ct);
             }
 
             public void Dispose()
@@ -660,7 +669,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Payload = Array.Empty<byte>(),
                 Length = 0
             }, ct);
-            await codec.ReadFrameAsync(16384, ct);
+            // The client's SETTINGS ACK is not read here: a request may precede it (#714), and every reader
+            // of the codec skips frames it does not expect.
             return codec;
         }
 

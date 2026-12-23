@@ -112,6 +112,10 @@ namespace TurboHTTP.Transport.Http2
         private readonly Queue<QueuedControlFrame> _controlFrameQueue = new Queue<QueuedControlFrame>();
         // _controlFrameQueue.Count, written under its lock and read with Volatile.Read without it.
         private int _queuedControlFrameCount;
+        // Stream WINDOW_UPDATE entries in _controlFrameQueue, guarded by its lock. At most one per stream
+        // (Http2Stream.AddConsumedRecvBytes), so they do not count towards MaxQueuedControlFrames: many streams
+        // read while a write is held must not fail the connection (#725).
+        private int _queuedStreamWindowUpdates;
         // Payload bytes of the control frame being written; used only by the _writeLock holder.
         private readonly byte[] _controlFramePayload = new byte[8];
         // HPACK encoder release (#692): 0 live, 1 requested by FinalizeResourceDispose, 2 released. The
@@ -120,6 +124,7 @@ namespace TurboHTTP.Transport.Http2
 
         // Lifecycle
         private Task _readLoopTask;
+        private Task _settingsAckTask;
         private Task _keepAliveTask;
         private Task _maintenanceTask;
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
@@ -138,7 +143,7 @@ namespace TurboHTTP.Transport.Http2
         private int _disposeScheduled;
         private static readonly WaitCallback s_disposeAfterFailure = DisposeAfterFailure;
         private int _resourcesDisposed;
-        private static readonly TimeSpan SettingsAckTimeout = TimeSpan.FromSeconds(5);
+        private static readonly TimeSpan DefaultSettingsAckTimeout = TimeSpan.FromSeconds(5);
 
         // Field-block reception (RFC 9113 Section 4.3, 6.10). Owned by the single ReadLoopAsync task:
         // HEADERS/PUSH_PROMISE + CONTINUATION frames are contiguous on the wire, so at most one block
@@ -167,17 +172,26 @@ namespace TurboHTTP.Transport.Http2
         // MaxHeaderBlockBytesCeiling.
         private readonly int _maxHeaderBlockBytes;
 
-        // Initialization handshake
-        private readonly ResettableValueTaskSource<bool> _settingsAckSource;
+        // Completed once: true by the read loop when the peer acknowledged our SETTINGS, false when the
+        // connection failed or was disposed first (FailAllStreams, after _cts was cancelled).
+        private readonly TaskCompletionSource<bool> _settingsAckSignal =
+            new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TimeSpan _settingsAckTimeout;
 
-        // 0 while InitializeAsync waits for the SETTINGS ACK, 1 once a completer won (Interlocked): the ACK
-        // (read loop), the timeout or cancellation registration, or a connection failure (FailAllStreams).
-        private int _settingsAckCompleted;
+        // True once the server's first SETTINGS frame, its connection preface (RFC 9113 Section 3.4), was
+        // applied. Written by the read loop under _streamCreateLock; volatile for the readers without it.
+        private volatile bool _serverSettingsApplied;
+        // HandshakeFailure: the first failure wins (Interlocked), read with Volatile.Read.
+        private UHttpError _handshakeFailure;
 
         private readonly int _perStreamReceiveBufferBytes;
         private readonly int _streamingSendBufferBytes;
         private readonly int _maxConnectionBufferedBytes;
         private readonly int _connectionRecvWindowTarget;
+        // A stream WINDOW_UPDATE is sent once this much consumed DATA is unadvertised (#725): half the stream
+        // window, at least 1. Less than that is always outstanding, so a peer whose DATA was all consumed
+        // still has at least half its window (all of it for a window of 1) and never waits for the rest.
+        private readonly int _streamWindowUpdateThreshold;
         private readonly TimeSpan _maintenanceInterval;
         private readonly int _expectContinueTimeoutMs;
         private readonly int _streamingResponseIdleTimeoutMs;
@@ -214,6 +228,25 @@ namespace TurboHTTP.Transport.Http2
             !_streamIdsExhausted &&
             IsAlive;
 
+        /// <summary>
+        /// Completes with true when the peer acknowledged our SETTINGS, with false when the connection failed or
+        /// was disposed before that. Never faults. Requests need not wait for it (#714).
+        /// </summary>
+        internal Task<bool> SettingsAcknowledged => _settingsAckSignal.Task;
+
+        /// <summary>
+        /// Why the connection failed when that happened before the server's SETTINGS preface was applied, else
+        /// null: the peer closed at once, stayed silent or does not speak HTTP/2. The request that dialed the
+        /// connection treats it as a failed dial (RawSocketTransport.HandOffToHttp2Async).
+        /// </summary>
+        internal UHttpError HandshakeFailure => Volatile.Read(ref _handshakeFailure);
+
+        /// <summary>
+        /// True for the request that dialed <paramref name="stream"/>, false when the manager gave it a
+        /// connection another request dialed.
+        /// </summary>
+        internal bool RunsOver(Stream stream) => ReferenceEquals(_stream, stream);
+
         /// <summary>The <see cref="Http2ConnectionManager"/> key this connection was published under.</summary>
         internal string ManagerKey { get; set; }
 
@@ -238,7 +271,7 @@ namespace TurboHTTP.Transport.Http2
             }
 
             _stream = stream ?? throw new ArgumentNullException(nameof(stream));
-            _codec = new Http2FrameCodec(stream);
+            _codec = new Http2FrameCodec(stream, Http2FrameCodec.ConnectionReadBufferBytes);
             _hpackEncoder = new HpackEncoder();
             _maxHeaderBlockBytes = Math.Min(MaxHeaderBlockBytesCeiling,
                 Math.Max(options.MaxDecodedHeaderBytes, options.MaxHeaderListSize));
@@ -249,6 +282,7 @@ namespace TurboHTTP.Transport.Http2
             _maxConnectionBufferedBytes = testTuning?.MaxConnectionBufferedBytes > 0
                 ? testTuning.MaxConnectionBufferedBytes
                 : streamingOptions.MaxConnectionBufferedBytes;
+            _streamWindowUpdateThreshold = Math.Max(1, _localSettings.InitialWindowSize / 2);
             _connectionRecvWindowTarget = DeriveConnectionReceiveWindowTarget(
                 _localSettings.InitialWindowSize, _maxConnectionBufferedBytes);
             _perStreamReceiveBufferBytes = testTuning?.PerStreamReceiveBufferBytes > 0
@@ -271,8 +305,9 @@ namespace TurboHTTP.Transport.Http2
             _pingTimeout = options.PingTimeout;
             _reuseProbeIdleTicks = Http2MonotonicClock.ToTimestampTicks(options.ReuseProbeIdleThreshold);
             _lastInboundTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
-            _settingsAckSource = new ResettableValueTaskSource<bool>();
-            _settingsAckSource.PrepareForUse();
+            _settingsAckTimeout = testTuning?.SettingsAckTimeoutMilliseconds > 0
+                ? TimeSpan.FromMilliseconds(testTuning.SettingsAckTimeoutMilliseconds)
+                : DefaultSettingsAckTimeout;
         }
 
         /// <summary>
@@ -316,17 +351,21 @@ namespace TurboHTTP.Transport.Http2
             internal int MaxConnectionBufferedBytes { get; set; }
             internal int StallTimeoutMilliseconds { get; set; }
             internal int MaintenanceIntervalMilliseconds { get; set; }
+            internal int SettingsAckTimeoutMilliseconds { get; set; }
         }
 
         /// <summary>
-        /// Initialize the HTTP/2 connection: send preface + SETTINGS, start read loop,
-        /// wait for server SETTINGS ACK.
+        /// Initialize the HTTP/2 connection: send preface + SETTINGS and start the read loop. Returns without
+        /// waiting for the server: RFC 9113 Section 3.4 lets the client send requests right after its preface
+        /// (#714). <paramref name="ct"/> covers these writes only. The connection itself fails later when the
+        /// server's preface is invalid or its SETTINGS ACK is missing at the deadline
+        /// (<see cref="WatchSettingsAckAsync"/>).
         /// </summary>
         public async Task InitializeAsync(CancellationToken ct)
         {
-            // The read loop is not running yet, so no completer can race this reset.
-            Volatile.Write(ref _settingsAckCompleted, 0);
-            _settingsAckSource.PrepareForUse();
+            // Read before anything can fail the connection: a peer that closes at once gets it disposed, and
+            // the token of a disposed source cannot be read any more.
+            var connectionToken = _cts.Token;
 
             // 1. Write connection preface
             await _codec.WritePrefaceAsync(ct).ConfigureAwait(false);
@@ -352,36 +391,20 @@ namespace TurboHTTP.Transport.Http2
                 throw;
             }
 
-            // 3. Start background read loop
-            _readLoopTask = Task.Run(() => ReadLoopAsync(_cts.Token));
-
-            // 4. Wait for SETTINGS ACK with timeout
-            using (var ackTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            // 3. Start the background tasks, all owned by the connection (CollectBackgroundTasks). Under the
+            // monitor FailAllStreams takes: a read loop that fails at once disposes the connection only after
+            // every task is recorded. None of them ends with ct, the request that dialed the connection.
+            lock (_streamCreateLock)
             {
-                ackTimeoutCts.CancelAfter(SettingsAckTimeout);
-                using (ackTimeoutCts.Token.Register(() =>
-                       {
-                           if (ct.IsCancellationRequested)
-                           {
-                               TryCompleteSettingsAck(new OperationCanceledException(ct));
-                               return;
-                           }
+                _readLoopTask = Task.Run(() => ReadLoopAsync(connectionToken), CancellationToken.None);
+                _settingsAckTask = Task.Run(WatchSettingsAckAsync, CancellationToken.None);
 
-                           TryCompleteSettingsAck(new UHttpException(new UHttpError(
-                               UHttpErrorType.Timeout,
-                               "HTTP/2 SETTINGS ACK timeout")));
-                       }))
-                {
-                    await _settingsAckSource.CreateValueTask().ConfigureAwait(false);
-                }
+                // PING liveness while streams are open (RFC 9113 Section 6.7); TimeSpan.Zero disables it.
+                if (_pingInterval > TimeSpan.Zero)
+                    _keepAliveTask = Task.Run(() => KeepAliveLoopAsync(connectionToken), CancellationToken.None);
+
+                _maintenanceTask = Task.Run(() => MaintenanceLoopAsync(connectionToken), CancellationToken.None);
             }
-
-            // PING liveness while streams are open (RFC 9113 Section 6.7); TimeSpan.Zero disables it.
-            if (_keepAliveTask == null && _pingInterval > TimeSpan.Zero)
-                _keepAliveTask = Task.Run(() => KeepAliveLoopAsync(_cts.Token));
-
-            if (_maintenanceTask == null)
-                _maintenanceTask = Task.Run(() => MaintenanceLoopAsync(_cts.Token));
         }
 
         /// <summary>
@@ -488,7 +511,7 @@ namespace TurboHTTP.Transport.Http2
                         // The slot was reserved against the limit in force then; a SETTINGS frame applied
                         // since may have lowered it (RFC 9113 Section 5.1.2). Opening the stream anyway
                         // would exceed the peer's limit, so the request is refused unsent (replayable).
-                        if (_activeStreams.Count >= _remoteSettings.MaxConcurrentStreams)
+                        if (_activeStreams.Count >= PeerMaxConcurrentStreamsLocked)
                             throw CreateLimitLoweredException();
 
                         streamId = AllocateNextStreamId();
@@ -602,44 +625,19 @@ namespace TurboHTTP.Transport.Http2
                         // ends or the stream is reset or abandoned (RFC 9113 Section 8.1). A sender left
                         // without window after a complete response abandons the body with
                         // RST_STREAM(NO_ERROR) and returns normally (#710, WaitForSendWindowAsync).
-                        bool uploadEndedByRequestToken = false;
-                        long requestBodyBytesSent = 0;
-                        try
-                        {
-                            requestBodyBytesSent = writeLockPassedOn
-                                ? await SendBufferedDataAsync(
-                                        streamId,
-                                        bufferedBody,
-                                        stream,
-                                        endStreamOnFinalFrame: true,
-                                        ct,
-                                        writeLockHeld: true)
-                                    .ConfigureAwait(false)
-                                : await SendDataAsync(streamId, content, stream, ct).ConfigureAwait(false);
-                        }
-                        catch (OperationCanceledException) when (
-                            ct.IsCancellationRequested &&
-                            !callerToken.IsCancellationRequested &&
-                            stream.ResponseStarted)
-                        {
-                            // The request token (deadline or transport lifetime) fired after the response
-                            // started (#711): leaving with that cancellation would be mapped to Timeout or a
-                            // network error and reach OnResponseError after OnResponseStart. A caller
-                            // cancellation still leaves as OperationCanceledException (the transport reports
-                            // it as cancelled, without OnResponseError). The response belongs to the
-                            // handler now and the cancellation callback faults its body with the cause
-                            // (Http2Stream.Cancel), so the upload only ends here: RST_STREAM(CANCEL) below,
-                            // unless that callback already reset the stream. The dispatch does not fail:
-                            // OnResponseError is valid only before the response starts. The same holds for a
-                            // completed early response whose upload still has window (a sender blocked on flow
-                            // control abandons it itself, #710): the request token ending it later is not an
-                            // error of a response delivered.
-                            stream.AbortRequestBody();
-                            uploadEndedByRequestToken = true;
-                        }
+                        // An upload that fails or is cancelled leaves through the catch below.
+                        long requestBodyBytesSent = writeLockPassedOn
+                            ? await SendBufferedDataAsync(
+                                    streamId,
+                                    bufferedBody,
+                                    stream,
+                                    endStreamOnFinalFrame: true,
+                                    ct,
+                                    writeLockHeld: true)
+                                .ConfigureAwait(false)
+                            : await SendDataAsync(streamId, content, stream, ct).ConfigureAwait(false);
 
-                        if (!uploadEndedByRequestToken)
-                            context.SetState(TransportBehaviorFlags.RequestBodyBytesSent, requestBodyBytesSent);
+                        context.SetState(TransportBehaviorFlags.RequestBodyBytesSent, requestBodyBytesSent);
                         requestEndStreamSent = stream.IsLocalClosed;
                         if (!requestEndStreamSent)
                         {
@@ -674,42 +672,6 @@ namespace TurboHTTP.Transport.Http2
             // is caught by the next clause (#320).
             catch (Exception ex)
             {
-                // A request cancellation (or a cancel while the connection still runs) leaves unchanged
-                // below. An OperationCanceledException raised by the connection token (the connection was
-                // failed or disposed) is a failure, mapped to a network error below.
-                bool cancelled = ex is OperationCanceledException &&
-                    (ct.IsCancellationRequested || !_cts.IsCancellationRequested);
-                if (!cancelled &&
-                    stream != null &&
-                    requestHeadersSent &&
-                    !requestEndStreamSent &&
-                    !ct.IsCancellationRequested)
-                {
-                    stream.AbortRequestBody();
-                    try
-                    {
-                        await ResetStreamIfActiveAsync(streamId, stream, Http2ErrorCode.Cancel)
-                            .ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        // Best effort only: the underlying connection may already be failing.
-                    }
-
-                    // The upload failed after the response started (RFC 9113 Section 8.1): the reset
-                    // took the stream out of the active map, so no connection-wide failure or scan can
-                    // reach its body source any more. Fail it here with the dispatch's error, so the body
-                    // reader gets a UHttpException instead of waiting forever, and disposing the faulted
-                    // body releases its buffered chunks and the connection's buffered-byte count (#716).
-                    // The reader gets its own instance: the dispatch throws another one below.
-                    if (stream.ResponseStarted &&
-                        !(ex is HandlerCallbackException) &&
-                        !(ex is Http2Stream.ResponseStartFaultException))
-                    {
-                        stream.FaultResponseBody(ClassifyDispatchFailure(ex, stream));
-                    }
-                }
-
                 // The handler's own OnResponseError threw (#1465): it already had its terminal callback, so
                 // the fault keeps its type up to RawSocketTransport.DispatchAsync, which records
                 // RequestFailed once and surfaces the inner exception without calling the handler again
@@ -719,24 +681,73 @@ namespace TurboHTTP.Transport.Http2
 
                 // OnResponseStartAsync threw and the handler was not told: its own exception surfaces, and
                 // the caller reports it once (RawSocketTransport: one OnResponseError, one RequestFailed).
+                // Both faults come from the stream's completion, awaited only once the upload has ended.
                 if (ex is Http2Stream.ResponseStartFaultException startFault)
                 {
                     ExceptionDispatchInfo.Capture(startFault.InnerException ?? startFault).Throw();
                     throw;
                 }
 
-                // Fail already queued OnResponseError for an earlier stream error: whatever ended the
-                // dispatch since (the faulted 100-continue wait, a DATA write failed by the closing
-                // connection, the request deadline), throwing it would report the request a second time or
-                // replay one the caller knows as failed (#1686, #1688). The completion says how the report
-                // went: delivered, the handler threw (HandlerCallbackException), or a cancellation came
-                // first and is still to be reported (OperationCanceledException).
+                // End the stream on the wire first: that takes it out of the active map, so the read loop
+                // delivers no further frame to it while the outcome is decided below.
+                if (stream != null && requestHeadersSent)
+                {
+                    if (ct.IsCancellationRequested)
+                    {
+                        // The registered callback does the same, but the upload may have seen the token first,
+                        // and leaving here drops a callback that has not run yet. Whichever is first resets the
+                        // stream and, once the response started, fails its body with the token's cause (the
+                        // caller's cancellation, the deadline or a transport dispose, Http2Stream.Cancel).
+                        HandleRequestCancellation(stream, ct);
+                    }
+                    else if (!requestEndStreamSent)
+                    {
+                        stream.AbortRequestBody();
+                        try
+                        {
+                            await ResetStreamIfActiveAsync(streamId, stream, Http2ErrorCode.Cancel)
+                                .ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            // Best effort only: the underlying connection may already be failing.
+                        }
+                    }
+                }
+
+                // The one decision who hears of the failure: this dispatch (thrown below, then replayed or
+                // reported through OnResponseError) only when the claim succeeds.
                 if (stream != null && !stream.TryClaimUnreportedFailure())
                 {
-                    await stream.CompletionTask.ConfigureAwait(false);
+                    if (stream.ResponseStarted)
+                    {
+                        // The response started before the upload ended (RFC 9113 Section 8.1) and belongs to the
+                        // handler: OnResponseError is not valid any more (#711, #1696). The failure, whatever it
+                        // is (lost connection, body source, deadline), goes to the response body, which nothing
+                        // else can reach once the stream left the active map (#716). A body that already failed
+                        // or was received completely keeps its outcome.
+                        stream.FaultResponseBody(ClassifyDispatchFailure(ex, stream));
+
+                        // Only the caller's own cancellation still leaves the dispatch, as a cancellation.
+                        callerToken.ThrowIfCancellationRequested();
+                    }
+
+                    // Otherwise Fail already queued OnResponseError for an earlier stream error: whatever ended
+                    // the dispatch since (the faulted 100-continue wait, a DATA write failed by the closing
+                    // connection, the request deadline), throwing it would report the request a second time or
+                    // replay one the caller knows as failed (#1686, #1688).
+                    // The completion says how the callback went: it returned, the handler threw (reported once,
+                    // as above), or a cancellation came before the queued report and is still to be reported
+                    // (OperationCanceledException).
+                    await AwaitHandlerOutcomeAsync(stream).ConfigureAwait(false);
                     return;
                 }
 
+                // A request cancellation (or a cancel while the connection still runs) leaves unchanged. An
+                // OperationCanceledException raised by the connection token (the connection was failed or
+                // disposed) is a failure, mapped to a network error.
+                bool cancelled = ex is OperationCanceledException &&
+                    (ct.IsCancellationRequested || !_cts.IsCancellationRequested);
                 if (cancelled)
                     throw;
 
@@ -777,22 +788,6 @@ namespace TurboHTTP.Transport.Http2
                 s_requestCancellationCallback,
                 stream,
                 useSynchronizationContext: false));
-        }
-
-        /// <summary>
-        /// Completes the SETTINGS ACK wait of <see cref="InitializeAsync"/> once: with success when
-        /// <paramref name="error"/> is null, else with the error. Later calls are no-ops, so the ACK, the
-        /// timeout, cancellation and a connection failure never complete the source twice.
-        /// </summary>
-        private void TryCompleteSettingsAck(Exception error)
-        {
-            if (Interlocked.Exchange(ref _settingsAckCompleted, 1) != 0)
-                return;
-
-            if (error == null)
-                _settingsAckSource.SetResult(true);
-            else
-                _settingsAckSource.SetException(error);
         }
 
         /// <summary>
@@ -837,6 +832,23 @@ namespace TurboHTTP.Transport.Http2
             // Request-scoped cancellation is owned by the stream's cancellation registration, which
             // faults the stream and emits the best-effort RST_STREAM when the stream is still active.
             await stream.CompletionTask.ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Awaits the completion after the dispatch itself failed; a fault of the handler's
+        /// <see cref="IHttpHandler.OnResponseStartAsync"/> surfaces as the handler's own exception.
+        /// </summary>
+        private static async Task AwaitHandlerOutcomeAsync(Http2Stream stream)
+        {
+            try
+            {
+                await stream.CompletionTask.ConfigureAwait(false);
+            }
+            catch (Http2Stream.ResponseStartFaultException startFault)
+            {
+                ExceptionDispatchInfo.Capture(startFault.InnerException ?? startFault).Throw();
+                throw;
+            }
         }
 
         private async Task<bool> WaitForExpectContinueAsync(Http2Stream stream, CancellationToken ct)

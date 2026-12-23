@@ -124,8 +124,10 @@ namespace TurboHTTP.Transport.Http2
             if (Volatile.Read(ref _sizeUpdateSignal) != 0)
                 ApplyPendingSizeUpdates(output);
 
-            foreach (var (name, value) in headers)
+            // By index: enumerating the interface would allocate an enumerator per block.
+            for (int i = 0; i < headers.Count; i++)
             {
+                var (name, value) = headers[i];
                 if (IsSensitiveHeader(name))
                 {
                     EncodeLiteralNeverIndexed(name, value, output);
@@ -240,44 +242,25 @@ namespace TurboHTTP.Transport.Http2
 
         private static void EncodeString(string s, PooledArrayBufferWriter output)
         {
-            int rawLength = EncodingHelper.Latin1.GetByteCount(s);
-            if (rawLength == 0)
+            int huffmanLength = HpackHuffman.GetEncodedLength(s);
+            if (huffmanLength < 0)
             {
-                EncodeInteger(0, 7, 0x00, output);
-                return;
+                // Characters above U+00FF have no octet: send what the shared encoding makes of them.
+                s = EncodingHelper.Latin1.GetString(EncodingHelper.Latin1.GetBytes(s));
+                huffmanLength = HpackHuffman.GetEncodedLength(s);
             }
 
-            var raw = ByteArrayPool.Rent(rawLength);
-            try
+            if (huffmanLength < s.Length)
             {
-                int bytesWritten = EncodingHelper.Latin1.GetBytes(s, 0, s.Length, raw, 0);
-                int huffmanLength = HpackHuffman.GetEncodedLength(raw, 0, bytesWritten);
-
-                if (huffmanLength < bytesWritten)
-                {
-                    // Encode Huffman directly into a pooled scratch buffer to avoid
-                    // allocating an intermediate byte[] for each header value.
-                    var huffmanBuf = ByteArrayPool.Rent(huffmanLength);
-                    try
-                    {
-                        HpackHuffman.EncodeInto(raw, 0, bytesWritten, huffmanBuf, 0);
-                        EncodeInteger(huffmanLength, 7, 0x80, output);
-                        AppendRange(output, huffmanBuf, huffmanLength);
-                    }
-                    finally
-                    {
-                        ByteArrayPool.Return(huffmanBuf);
-                    }
-                }
-                else
-                {
-                    EncodeInteger(bytesWritten, 7, 0x00, output);
-                    AppendRange(output, raw, bytesWritten);
-                }
+                EncodeInteger(huffmanLength, 7, 0x80, output);
+                HpackHuffman.Encode(s, output.GetSpan(huffmanLength));
+                output.Advance(huffmanLength);
             }
-            finally
+            else
             {
-                ByteArrayPool.Return(raw);
+                EncodeInteger(s.Length, 7, 0x00, output);
+                EncodingHelper.GetLatin1Bytes(s, output.GetSpan(s.Length));
+                output.Advance(s.Length);
             }
         }
 
@@ -307,15 +290,6 @@ namespace TurboHTTP.Transport.Http2
             var destination = output.GetSpan(1);
             destination[0] = value;
             output.Advance(1);
-        }
-
-        private static void AppendRange(PooledArrayBufferWriter output, byte[] source, int count)
-        {
-            if (source == null || count <= 0)
-                return;
-
-            source.AsSpan(0, count).CopyTo(output.GetSpan(count));
-            output.Advance(count);
         }
 
         private static bool IsSensitiveHeader(string name)

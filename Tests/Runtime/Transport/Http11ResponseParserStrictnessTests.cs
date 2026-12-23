@@ -425,16 +425,16 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void Parse_TrailerContinuationBytes_CountAgainstTheTrailerByteCap()
         {
-            // One field and continuation lines just past MaxTotalTrailerBytes (each line well under
+            // One field and continuation lines just past the default trailer cap (each line well under
             // the line cap): the cap counts every line, continuations included.
             var sb = new StringBuilder(ChunkedPrefix).Append("X-T: a\r\n");
             var continuation = " " + new string('b', 4000) + "\r\n";
-            for (int i = 0; i * 4003 <= Http11ResponseParser.MaxTotalTrailerBytes; i++)
+            for (int i = 0; i * 4003 <= StreamingOptions.DefaultMaxHttp11TrailerBytes; i++)
                 sb.Append(continuation);
             sb.Append("\r\n");
 
             var ex = AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(sb.ToString()));
-            Assert.AreEqual(Http11FailureKind.MalformedResponse, ex.Kind);
+            Assert.AreEqual(Http11FailureKind.LimitExceeded, ex.Kind);
             Assert.AreEqual("Response trailers exceed maximum size", ex.Message);
         }
 

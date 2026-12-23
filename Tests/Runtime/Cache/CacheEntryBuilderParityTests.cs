@@ -64,7 +64,7 @@ namespace TurboHTTP.Tests.Cache
                 Resource,
                 effectiveHeaders,
                 HttpStatusCode.OK,
-                fields,
+                fields.Clone(),
                 Encoding.UTF8.GetBytes("full"),
                 trailers: null,
                 responseTimeUtc: ResponseTimeUtc,

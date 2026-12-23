@@ -58,13 +58,17 @@ namespace TurboHTTP.Tests.Transport.Tls
             {
                 // Expected: the client rejects the self-signed certificate, or the test ends.
             }
+            finally
+            {
+                // Not in Dispose: freeing it during the native handshake can corrupt the heap.
+                _certificate.Dispose();
+            }
         }
 
         public void Dispose()
         {
             _listener.Stop();
             try { Volatile.Read(ref _client)?.Close(); } catch { }
-            _certificate.Dispose();
         }
 
         internal static X509Certificate2 TryCreateLocalhostCertificate()

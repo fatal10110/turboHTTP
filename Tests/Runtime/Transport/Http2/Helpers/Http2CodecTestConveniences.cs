@@ -16,9 +16,31 @@ namespace TurboHTTP.Tests
     internal static class Http2CodecTestConveniences
     {
         /// <summary>
-        /// Reads one frame and copies its payload into an exact-size array the caller may keep (the
-        /// transport reads leases, <see cref="Http2FrameCodec.ReadFrameLeaseAsync"/>, and returns the
-        /// pooled payload after dispatch).
+        /// Reads one frame as the connection's read loop does: the lease and its frame are the codec's own and
+        /// valid until the lease is disposed. A read that fails or is cancelled inside a payload loses it.
+        /// </summary>
+        public static async Task<Http2FrameReadLease> ReadFrameLeaseAsync(
+            this Http2FrameCodec codec,
+            int maxFrameSize,
+            CancellationToken ct)
+        {
+            try
+            {
+                Http2FrameReadLease lease;
+                while (!codec.TryReadFrame(maxFrameSize, out lease))
+                    codec.CompleteRead(await codec.ReadMoreAsync(ct).ConfigureAwait(false));
+                return lease;
+            }
+            catch
+            {
+                codec.ReleaseReadBuffer();
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Reads one frame and copies it, with its payload in an exact-size array, into a frame the caller may
+        /// keep (the transport reuses its frame and returns or hands over the pooled payload).
         /// </summary>
         public static async Task<Http2Frame> ReadFrameAsync(
             this Http2FrameCodec codec,
@@ -28,10 +50,7 @@ namespace TurboHTTP.Tests
             using (var frameLease = await codec.ReadFrameLeaseAsync(maxFrameSize, ct).ConfigureAwait(false))
             {
                 var frame = frameLease.Frame;
-                if (frame.Length == 0)
-                    return frame;
-
-                var payload = new byte[frame.Length];
+                var payload = frame.Length == 0 ? Array.Empty<byte>() : new byte[frame.Length];
                 Buffer.BlockCopy(frame.Payload, 0, payload, 0, frame.Length);
                 return new Http2Frame
                 {

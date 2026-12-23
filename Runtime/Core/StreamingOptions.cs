@@ -3,8 +3,9 @@ using System;
 namespace TurboHTTP.Core
 {
     /// <summary>
-    /// Runtime-configurable thresholds for buffered and streaming request/response paths. Members read
-    /// by only one protocol say so (HTTP/1.1 only, HTTP/2 only).
+    /// Runtime-configurable thresholds for buffered and streaming request/response paths, and the limits
+    /// on HTTP/1.1 response heads and trailers. Members read by only one protocol say so (HTTP/1.1 only,
+    /// HTTP/2 only).
     /// Assigning any property, even to its default value, counts as configuring these options: a client
     /// built from them then creates its own transport instead of sharing the default one.
     /// </summary>
@@ -19,6 +20,18 @@ namespace TurboHTTP.Core
         private const int DefaultHttp2StallTimeoutSecondsValue = 60;
         private const int DefaultExpectContinueTimeoutMsValue = 1000;
 
+        // The HTTP/1.1 response limits (#644). The field line and the trailer section default to
+        // Http2Options.MaxHeaderListSize; the head's 100 KiB already holds the bytes of any such list.
+        internal const int DefaultMaxHttp11FieldLineBytes = Http2Options.DefaultMaxHeaderListSize;
+        internal const int DefaultMaxHttp11HeaderBytes = 100 * 1024;
+        internal const int DefaultMaxHttp11TrailerBytes = Http2Options.DefaultMaxHeaderListSize;
+        internal const int DefaultMaxHttp11InterimResponses = 10;
+
+        // Largest accepted values: a limit can be raised, never removed. 4 MiB is also the HTTP/2
+        // transport's header block ceiling (Http2Connection.MaxHeaderBlockBytesCeiling).
+        internal const int MaxHttp11LimitBytes = 4 * 1024 * 1024;
+        internal const int MaxHttp11InterimResponsesLimit = 100;
+
         private int _smallBufferedRequestThresholdBytes = DefaultSmallBufferedRequestThresholdBytesValue;
         private int _defaultStreamingSendBufferBytes = DefaultStreamingSendBufferBytesValue;
         private int _defaultStreamingReceiveBufferBytes = DefaultStreamingReceiveBufferBytesValue;
@@ -29,12 +42,16 @@ namespace TurboHTTP.Core
         private int _expectContinueTimeoutMs = DefaultExpectContinueTimeoutMsValue;
         private long? _autoExpectContinueThresholdBytes;
         private int _streamingResponseIdleTimeoutMs;
+        private int _maxHttp11FieldLineBytes = DefaultMaxHttp11FieldLineBytes;
+        private int _maxHttp11HeaderBytes = DefaultMaxHttp11HeaderBytes;
+        private int _maxHttp11TrailerBytes = DefaultMaxHttp11TrailerBytes;
+        private int _maxHttp11InterimResponses = DefaultMaxHttp11InterimResponses;
 
         // Set by every setter, even when it assigns the default value (#184, #521), so IsDefault()
         // means "never configured", not "equal to the defaults".
         private bool _explicitlySet;
 
-        /// <summary>HTTP/1.1 only: largest buffered request body sent together with its headers in one write. Default 32 KiB. Must be positive.</summary>
+        /// <summary>HTTP/1.1 only: largest buffered request body, or first read of a streamed one that is ready without waiting, sent together with its headers in one write. Default 32 KiB. Must be positive.</summary>
         public int SmallBufferedRequestThresholdBytes
         {
             get => _smallBufferedRequestThresholdBytes;
@@ -57,9 +74,9 @@ namespace TurboHTTP.Core
         }
 
         /// <summary>
-        /// HTTP/1.1 only: size, in bytes, of the drain buffer an HTTP/1.1 response body uses to read and
-        /// discard body bytes nobody will consume, so the connection can be reused. A drain the caller
-        /// asks for reads in chunks of this size; the drain of a body disposed unread reads at most
+        /// HTTP/1.1 only: most bytes an HTTP/1.1 response body discards in one read while it drains body
+        /// bytes nobody will consume, so the connection can be reused. It allocates no buffer. A drain the
+        /// caller asks for reads at most this many bytes at a time; the drain of a body disposed unread at most
         /// min(this value, <see cref="BufferedDrainReuseThresholdBytes"/>) at a time. Despite its name it
         /// does not size the socket receive buffers: the HTTP/1.1 response reader keeps its own fixed
         /// buffers, whatever this value is. HTTP/2 does not read it (its per-stream buffer is
@@ -191,6 +208,84 @@ namespace TurboHTTP.Core
             }
         }
 
+        /// <summary>
+        /// HTTP/1.1 only: largest line, in bytes without its line terminator, accepted in a response head
+        /// or trailer section: the status line, or one field line (name, colon and value). A longer line
+        /// fails the request with a non-retryable <see cref="UHttpErrorType.LimitExceeded"/>, or the body
+        /// read when it is a trailer line. The line also counts against
+        /// <see cref="MaxHttp11HeaderBytes"/> or <see cref="MaxHttp11TrailerBytes"/>. Default 64 KiB, so a
+        /// field <see cref="Http2Options.MaxHeaderListSize"/> accepts by default is accepted over HTTP/1.1
+        /// too. Must be between 1 and 4194304 (4 MiB). Replies to a proxy CONNECT request keep their own
+        /// fixed limits.
+        /// </summary>
+        /// <exception cref="ArgumentOutOfRangeException">The value is not between 1 and 4194304.</exception>
+        public int MaxHttp11FieldLineBytes
+        {
+            get => _maxHttp11FieldLineBytes;
+            set
+            {
+                _maxHttp11FieldLineBytes = ValidateHttp11Bytes(value, nameof(MaxHttp11FieldLineBytes));
+                _explicitlySet = true;
+            }
+        }
+
+        /// <summary>
+        /// HTTP/1.1 only: largest response head in bytes: the status line and every field line, each with
+        /// two bytes for its line terminator. Each interim 1xx head has its own budget of this size. A
+        /// larger head fails the request with a non-retryable <see cref="UHttpErrorType.LimitExceeded"/>.
+        /// <see cref="Http2Options.MaxHeaderListSize"/> is the HTTP/2 counterpart; it counts name + value +
+        /// 32 bytes per field. Default 100 KiB, more bytes than any field section HTTP/2 accepts by default
+        /// takes. Must be between 1 and 4194304 (4 MiB). Whatever this value is, a head carries at most 512
+        /// field lines. Replies to a proxy CONNECT request keep their own fixed limits.
+        /// </summary>
+        /// <exception cref="ArgumentOutOfRangeException">The value is not between 1 and 4194304.</exception>
+        public int MaxHttp11HeaderBytes
+        {
+            get => _maxHttp11HeaderBytes;
+            set
+            {
+                _maxHttp11HeaderBytes = ValidateHttp11Bytes(value, nameof(MaxHttp11HeaderBytes));
+                _explicitlySet = true;
+            }
+        }
+
+        /// <summary>
+        /// HTTP/1.1 only: largest trailer section of a chunked response in bytes, each line counted with two
+        /// bytes for its line terminator. A larger section fails the response body with a non-retryable
+        /// <see cref="UHttpErrorType.LimitExceeded"/>. Default 64 KiB, like
+        /// <see cref="Http2Options.MaxHeaderListSize"/>, which bounds HTTP/2 trailers. Must be between 1 and
+        /// 4194304 (4 MiB). Whatever this value is, a trailer section carries at most 512 field lines.
+        /// </summary>
+        /// <exception cref="ArgumentOutOfRangeException">The value is not between 1 and 4194304.</exception>
+        public int MaxHttp11TrailerBytes
+        {
+            get => _maxHttp11TrailerBytes;
+            set
+            {
+                _maxHttp11TrailerBytes = ValidateHttp11Bytes(value, nameof(MaxHttp11TrailerBytes));
+                _explicitlySet = true;
+            }
+        }
+
+        /// <summary>
+        /// HTTP/1.1 only: most interim 1xx responses (100 Continue and 103 Early Hints included, 101 not)
+        /// read before the final response of one request. One more fails the request with a non-retryable
+        /// <see cref="UHttpErrorType.LimitExceeded"/>. Default 10. Must be between 1 and 100: a client has to
+        /// accept at least one (RFC 9110 Section 15.2). HTTP/2 and replies to a proxy CONNECT request keep
+        /// a fixed limit of 10.
+        /// </summary>
+        /// <exception cref="ArgumentOutOfRangeException">The value is not between 1 and 100.</exception>
+        public int MaxHttp11InterimResponses
+        {
+            get => _maxHttp11InterimResponses;
+            set
+            {
+                _maxHttp11InterimResponses = ValidateRange(
+                    value, MaxHttp11InterimResponsesLimit, nameof(MaxHttp11InterimResponses));
+                _explicitlySet = true;
+            }
+        }
+
         /// <summary>Returns a copy of these options, including whether any option was configured.</summary>
         public StreamingOptions Clone()
         {
@@ -206,6 +301,10 @@ namespace TurboHTTP.Core
                 _expectContinueTimeoutMs = _expectContinueTimeoutMs,
                 _autoExpectContinueThresholdBytes = _autoExpectContinueThresholdBytes,
                 _streamingResponseIdleTimeoutMs = _streamingResponseIdleTimeoutMs,
+                _maxHttp11FieldLineBytes = _maxHttp11FieldLineBytes,
+                _maxHttp11HeaderBytes = _maxHttp11HeaderBytes,
+                _maxHttp11TrailerBytes = _maxHttp11TrailerBytes,
+                _maxHttp11InterimResponses = _maxHttp11InterimResponses,
                 _explicitlySet = _explicitlySet
             };
         }
@@ -224,6 +323,17 @@ namespace TurboHTTP.Core
         {
             if (value <= 0)
                 throw new ArgumentOutOfRangeException(paramName, "Must be greater than 0.");
+
+            return value;
+        }
+
+        private static int ValidateHttp11Bytes(int value, string paramName) =>
+            ValidateRange(value, MaxHttp11LimitBytes, paramName);
+
+        private static int ValidateRange(int value, int max, string paramName)
+        {
+            if (value <= 0 || value > max)
+                throw new ArgumentOutOfRangeException(paramName, "Must be between 1 and " + max + ".");
 
             return value;
         }

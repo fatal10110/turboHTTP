@@ -29,6 +29,8 @@ namespace TurboHTTP.Transport
     public sealed class RawSocketTransport : IHttpTransport
     {
         private readonly TcpConnectionPool _pool;
+        // False: the caller disposes _pool, and Dispose ends only this transport's own work on it (#663).
+        private readonly bool _ownsPool;
 
         /// <summary>The connection pool this transport dispatches through (test seam, #808).</summary>
         internal TcpConnectionPool Pool => _pool;
@@ -51,10 +53,12 @@ namespace TurboHTTP.Transport
         private readonly CancellationTokenSource _lifetimeCts = new CancellationTokenSource();
 
         /// <summary>
-        /// Backward-compatible constructor signature retained for binary compatibility.
+        /// Creates a transport with default <see cref="Http2Options"/> and <see cref="StreamingOptions"/>.
         /// </summary>
         /// <param name="pool">Connection pool; null creates one capped at 16 connections per host in the
-        /// Editor and on desktop, 8 on iOS/Android players (#808). The transport disposes the pool it uses.</param>
+        /// Editor and on desktop, 8 on iOS/Android players (#808). The transport takes ownership of the pool,
+        /// including one you pass, and disposes it in <see cref="Dispose"/>. To share a pool, use
+        /// <see cref="RawSocketTransport(TcpConnectionPool, Http2Options, StreamingOptions, bool)"/>.</param>
         /// <param name="tlsBackend">TLS backend of the pool created when <paramref name="pool"/> is null.
         /// A pool you pass keeps the backend it was built with, for direct and CONNECT tunnel handshakes alike (#918).</param>
         public RawSocketTransport(TcpConnectionPool pool = null, TlsBackend tlsBackend = TlsBackend.Auto)
@@ -65,8 +69,9 @@ namespace TurboHTTP.Transport
         /// <summary>
         /// Creates a transport with explicit HTTP/2 options and default <see cref="StreamingOptions"/>.
         /// </summary>
-        /// <param name="pool">Connection pool; null creates one. The transport takes ownership of the
-        /// pool, including one you pass, and disposes it in <c>Dispose</c>; do not share it with another owner.</param>
+        /// <param name="pool">Connection pool; null creates one. The transport takes ownership of the pool,
+        /// including one you pass, and disposes it in <see cref="Dispose"/>. To share a pool, use
+        /// <see cref="RawSocketTransport(TcpConnectionPool, Http2Options, StreamingOptions, bool)"/>.</param>
         /// <param name="tlsBackend">TLS backend of the pool created when <paramref name="pool"/> is null.
         /// A pool you pass keeps the backend it was built with, for direct and CONNECT tunnel handshakes alike (#918).</param>
         /// <param name="http2Options">HTTP/2 settings; must not be null.</param>
@@ -84,7 +89,9 @@ namespace TurboHTTP.Transport
         /// copied, so later changes to the instances you pass have no effect.
         /// </summary>
         /// <param name="pool">Connection pool; null creates one capped at 16 connections per host in the
-        /// Editor and on desktop, 8 on iOS/Android players (#808). The transport disposes the pool it uses.</param>
+        /// Editor and on desktop, 8 on iOS/Android players (#808). The transport takes ownership of the pool,
+        /// including one you pass, and disposes it in <see cref="Dispose"/>. To share a pool, use
+        /// <see cref="RawSocketTransport(TcpConnectionPool, Http2Options, StreamingOptions, bool)"/>.</param>
         /// <param name="tlsBackend">TLS backend of the pool created when <paramref name="pool"/> is null.
         /// A pool you pass keeps the backend it was built with, for direct and CONNECT tunnel handshakes alike (#918).</param>
         /// <param name="http2Options">HTTP/2 settings; must not be null.</param>
@@ -95,6 +102,48 @@ namespace TurboHTTP.Transport
             TlsBackend tlsBackend,
             Http2Options http2Options,
             StreamingOptions streamingOptions)
+            : this(pool, tlsBackend, http2Options, streamingOptions, ownsPool: true)
+        {
+        }
+
+        /// <summary>
+        /// Creates a transport on an existing pool and says who disposes that pool. With
+        /// <paramref name="ownsPool"/> false several transports can share one pool, for example to use
+        /// different <see cref="Http2Options"/>. Both option objects are copied. TLS handshakes, direct and
+        /// inside CONNECT tunnels, use the backend the pool was built with, so there is none to pass here.
+        /// </summary>
+        /// <remarks>
+        /// Transports on one pool share its idle HTTP/1.1 connections and its per-host connection limit.
+        /// HTTP/2 connections are never shared: each transport opens and closes its own.
+        /// </remarks>
+        /// <param name="pool">Connection pool; must not be null.</param>
+        /// <param name="http2Options">HTTP/2 settings; must not be null.</param>
+        /// <param name="streamingOptions">Buffer sizes and thresholds for streaming bodies; must not be null.</param>
+        /// <param name="ownsPool">True (the default): <see cref="Dispose"/> disposes the pool. False: the pool
+        /// stays usable, and you dispose it after the last transport that uses it. <see cref="Dispose"/> then
+        /// closes only the connections this transport's requests and response bodies hold, and leaves idle
+        /// connections in the pool.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="pool"/> or an options argument is null.</exception>
+        public RawSocketTransport(
+            TcpConnectionPool pool,
+            Http2Options http2Options,
+            StreamingOptions streamingOptions,
+            bool ownsPool = true)
+            : this(
+                pool ?? throw new ArgumentNullException(nameof(pool)),
+                TlsBackend.Auto, // not read: it configures only a pool created here
+                http2Options,
+                streamingOptions,
+                ownsPool)
+        {
+        }
+
+        private RawSocketTransport(
+            TcpConnectionPool pool,
+            TlsBackend createdPoolTlsBackend,
+            Http2Options http2Options,
+            StreamingOptions streamingOptions,
+            bool ownsPool)
         {
             if (http2Options == null)
             {
@@ -105,9 +154,8 @@ namespace TurboHTTP.Transport
                 throw new ArgumentNullException(nameof(streamingOptions));
             }
 
-            _pool = pool ?? new TcpConnectionPool(
-                maxConnectionsPerHost: PlatformConfig.RecommendedMaxConnectionsPerHost,
-                tlsBackend: tlsBackend);
+            _pool = pool ?? new TcpConnectionPool(new ConnectionPoolOptions(), createdPoolTlsBackend);
+            _ownsPool = ownsPool;
             _staleRetryPolicy = new Http11StaleRetryPolicy(_pool.ReusedConnectionFirstByteTimeout);
             _streamingOptions = streamingOptions.Clone();
             // #820: the transport's own copy, so a later change to the caller's instance neither reaches
@@ -179,15 +227,7 @@ namespace TurboHTTP.Transport
                     throw new ArgumentNullException(nameof(streamingOptions));
 
                 return new RawSocketTransport(
-                    pool: new TcpConnectionPool(
-                        maxConnectionsPerHost: poolOptions.MaxConnectionsPerHost,
-                        connectionIdleTimeout: poolOptions.ConnectionIdleTimeout,
-                        tlsBackend: tlsBackend,
-                        dnsTimeout: TimeSpan.FromMilliseconds(poolOptions.DnsTimeoutMs),
-                        happyEyeballsOptions: poolOptions.HappyEyeballs,
-                        socketIoMode: poolOptions.SocketIoMode,
-                        connectTimeout: poolOptions.ConnectTimeout,
-                        reusedConnectionFirstByteTimeout: poolOptions.ReusedConnectionFirstByteTimeout),
+                    pool: new TcpConnectionPool(poolOptions, tlsBackend),
                     tlsBackend: tlsBackend,
                     http2Options: http2Options,
                     streamingOptions: streamingOptions);
@@ -678,6 +718,12 @@ namespace TurboHTTP.Transport
                             var h2Conn = _h2Manager.GetIfExists(host, port, out extraDial);
                             if (h2Conn != null)
                             {
+                                if (!await Http2HandOff.WaitToJoinAsync(h2Conn, request, context, ct).ConfigureAwait(false))
+                                {
+                                    dialOwn = true; // as after a failed cold dial it had awaited
+                                    continue;
+                                }
+
                                 context.RecordEvent("TransportH2Reuse");
                                 await DispatchOnH2ConnectionAsync(h2Conn, request, handler, context, ct, cancellationToken)
                                     .ConfigureAwait(false);
@@ -711,6 +757,8 @@ namespace TurboHTTP.Transport
                         catch
                         {
                             dialFallback = _h2HandOff.FallBackAfterFailedDial(ref extraDial, ref coldDial, host, port, secure, context, ct);
+                            dialFallback = await _h2HandOff.JoinFallbackAsync(dialFallback, host, port, request, context, ct)
+                                .ConfigureAwait(false);
                             if (dialFallback == null)
                                 throw;
                         }
@@ -879,7 +927,7 @@ namespace TurboHTTP.Transport
                         UHttpErrorType.InvalidRequest, invalidField.Message, invalidField));
                 default:
                     // The shared HTTP/1.1 mapping (#669): request faults are InvalidRequest; response
-                    // faults (by kind) and I/O failures are NetworkError.
+                    // faults are NetworkError or LimitExceeded (by kind), I/O failures NetworkError.
                     return Http11Failure.TryMap(ex) ??
                         new UHttpException(new UHttpError(UHttpErrorType.Unknown, ex.Message, ex));
             }
@@ -1032,6 +1080,12 @@ namespace TurboHTTP.Transport
                     var existingH2 = _h2Manager.GetIfExists(host, port, tunnelKeyHost, proxyPort, out extraDial);
                     if (existingH2 != null)
                     {
+                        if (!await Http2HandOff.WaitToJoinAsync(existingH2, request, context, ct).ConfigureAwait(false))
+                        {
+                            dialOwn = true; // as after a failed cold tunnel it had awaited
+                            continue;
+                        }
+
                         context.RecordEvent("TransportProxyH2Reuse");
                         await DispatchOnH2ConnectionAsync(
                                 existingH2,
@@ -1079,6 +1133,9 @@ namespace TurboHTTP.Transport
                 {
                     dialFallback = _h2HandOff.FallBackAfterFailedDial(
                         ref extraDial, ref coldDial, host, port, secure: true, context, ct, tunnelKeyHost, proxyPort);
+                    dialFallback = await _h2HandOff.JoinFallbackAsync(
+                            dialFallback, host, port, request, context, ct, tunnelKeyHost, proxyPort)
+                        .ConfigureAwait(false);
                     if (dialFallback == null)
                         throw;
                 }
@@ -1150,6 +1207,12 @@ namespace TurboHTTP.Transport
         /// <paramref name="lease"/> and both claims from the call on; the stale retry passes none.
         /// <paramref name="proxyKeyHost"/> is null for a direct dial, else
         /// <see cref="ProxyConnector.BuildTunnelProxyKeyHost"/> (a key only, never dialed, #835).
+        /// <para>
+        /// The request goes out before the server has answered the preface (#714). A connection that fails
+        /// before the server's SETTINGS (closed at once, not HTTP/2) is still a failed dial: the request moves
+        /// to another published connection when it may be sent again, else it fails with the cause and is
+        /// not replayed on a new dial.
+        /// </para>
         /// </summary>
         private async Task HandOffToHttp2Async(
             ConnectionLease lease,
@@ -1166,6 +1229,8 @@ namespace TurboHTTP.Transport
             CancellationToken ct,
             CancellationToken callerToken)
         {
+            bool hasFallback = extraDial != null;
+            var dialedStream = lease.Connection.Stream;
             var connection = await _h2HandOff.PublishAsync(
                     lease,
                     holdPermitUntilPublished,
@@ -1175,11 +1240,56 @@ namespace TurboHTTP.Transport
                     proxyPort,
                     extraDial,
                     coldDial,
+                    request,
                     context,
                     ct)
                 .ConfigureAwait(false);
-            await DispatchOnH2ConnectionAsync(connection, request, handler, context, ct, callerToken)
-                .ConfigureAwait(false);
+            Http2RetryableRequestException failure = null;
+            try
+            {
+                // The saturated connection can still take this request, so it is not risked on the new one. When
+                // the new one failed, the dispatch below reports the request as not sent.
+                if (hasFallback)
+                    await Http2HandOff.WaitToJoinAsync(connection, request, context, ct).ConfigureAwait(false);
+
+                await DispatchOnH2ConnectionAsync(connection, request, handler, context, ct, callerToken)
+                    .ConfigureAwait(false);
+                return;
+            }
+            // Only for the connection this request dialed: on another request's connection a failure follows the
+            // normal retry rules (DispatchCoreAsync).
+            catch (Exception ex) when (
+                connection.HandshakeFailure != null &&
+                connection.RunsOver(dialedStream) &&
+                (failure = FindH2Retryable(ex)) != null)
+            {
+                // Handled below, outside the clause.
+            }
+
+            // Not processed means not sent here (the server's SETTINGS never arrived, so no stream was refused):
+            // even a one-shot body was not opened.
+            if (failure.RequestNotProcessed || ShouldRetryH2Request(failure, request, attempt: 0, ct))
+            {
+                var fallback = await _h2HandOff.JoinFallbackAsync(
+                        _h2HandOff.GetAcceptingConnection(host, port, proxyKeyHost, proxyPort),
+                        host,
+                        port,
+                        request,
+                        context,
+                        ct,
+                        proxyKeyHost,
+                        proxyPort)
+                    .ConfigureAwait(false);
+                if (fallback != null)
+                {
+                    context.RecordEvent(hasFallback ? "TransportH2ExtraDialFallback" : "TransportH2DialFallback");
+                    await DispatchOnH2ConnectionAsync(fallback, request, handler, context, ct, callerToken)
+                        .ConfigureAwait(false);
+                    return;
+                }
+            }
+
+            throw new UHttpException(connection.HandshakeFailure);
         }
 
         /// <summary>Moves an owned reference out of a local: the callee owns it from here.</summary>
@@ -1277,6 +1387,7 @@ namespace TurboHTTP.Transport
                         context,
                         writeState,
                         ct,
+                        callerToken,
                         interceptBasicProxyChallenge,
                         _staleRetryPolicy.GetFirstByteTimeout(lease.Connection.IsReused, originalRequest))
                     .ConfigureAwait(false);
@@ -1347,6 +1458,7 @@ namespace TurboHTTP.Transport
                         context,
                         new Http11RequestWriteState(),
                         ct,
+                        callerToken,
                         interceptBasicProxyChallenge)
                     .ConfigureAwait(false);
                 var completedFreshLease = freshLease;
@@ -1474,6 +1586,7 @@ namespace TurboHTTP.Transport
             RequestContext context,
             Http11RequestWriteState requestWriteState,
             CancellationToken ct,
+            CancellationToken callerToken,
             bool interceptBasicProxyChallenge = false,
             TimeSpan firstByteTimeout = default)
         {
@@ -1544,7 +1657,19 @@ namespace TurboHTTP.Transport
                 TransportBehaviorFlags.StreamingResponseRequested,
                 false);
             var transportBodyReadToken = streamingResponse ? CancellationToken.None : ct;
+            // ct is linked to the caller's token, so reads with that token need no source of their own (#642).
+            // Only for a buffered collector (BufferedDispatchBridge sets the flag to false), which awaits its
+            // reads inside the callback: without the flag a handler may leave a read pending past the dispatch,
+            // whose end disposes the source of ct.
+            var linkedCallerToken = context.GetState(TransportBehaviorFlags.StreamingResponseRequested, true)
+                ? CancellationToken.None
+                : callerToken;
             var proxyAuthenticationRequired = head.StatusCode == 407;
+
+            // From here the body source holds the lease, possibly past this dispatch. An owned pool closes
+            // it in Dispose; on a shared pool this transport's Dispose has to (#663).
+            if (!_ownsPool)
+                lease.CloseWhenCancelled(_lifetimeCts.Token);
 
             await EmitParsedResponseHeadAsync(
                     head,
@@ -1555,7 +1680,8 @@ namespace TurboHTTP.Transport
                     request.Timeout,
                     _streamingOptions,
                     _lifetimeCts.Token,
-                    streamingResponse ? _streamingOptions.StreamingResponseIdleTimeoutMs : 0)
+                    streamingResponse ? _streamingOptions.StreamingResponseIdleTimeoutMs : 0,
+                    linkedCallerToken)
                 .ConfigureAwait(false);
 
             context.RecordEvent("TransportComplete");
@@ -1573,7 +1699,8 @@ namespace TurboHTTP.Transport
             TimeSpan requestTimeout,
             StreamingOptions streamingOptions,
             CancellationToken transportLifetimeToken,
-            int idleReadTimeoutMs)
+            int idleReadTimeoutMs,
+            CancellationToken linkedCallerToken)
         {
             if (head == null)
                 throw new ArgumentNullException(nameof(head));
@@ -1595,7 +1722,8 @@ namespace TurboHTTP.Transport
                     requestTimeout,
                     streamingOptions,
                     transportLifetimeToken,
-                    idleReadTimeoutMs);
+                    idleReadTimeoutMs,
+                    linkedCallerToken);
 
                 await safeHandler.OnResponseStartAsync(
                         head.StatusCode,
@@ -1603,6 +1731,9 @@ namespace TurboHTTP.Transport
                         bodySource,
                         context)
                     .ConfigureAwait(false);
+
+                // The handler may keep the body; this dispatch and its linked token source end now.
+                bodySource.EndRequestScope();
             }
             catch
             {
@@ -1704,8 +1835,9 @@ namespace TurboHTTP.Transport
 
         /// <summary>
         /// Cancels every request in flight (they fail with <see cref="UHttpErrorType.NetworkError"/>), then
-        /// closes the HTTP/2 connections and disposes the connection pool, which closes the connections
-        /// of outstanding HTTP/1.1 exchanges, streamed response bodies included. Idempotent.
+        /// closes the HTTP/2 connections and the connections of outstanding HTTP/1.1 exchanges, streamed
+        /// response bodies included. Disposes the connection pool too, unless the transport was created with
+        /// <c>ownsPool: false</c>: that pool stays usable and keeps its idle connections. Idempotent.
         /// </summary>
         public void Dispose()
         {
@@ -1720,7 +1852,8 @@ namespace TurboHTTP.Transport
             catch { /* best effort: a linked callback threw */ }
 
             _h2Manager?.Dispose();
-            _pool?.Dispose();
+            if (_ownsPool)
+                _pool.Dispose();
         }
     }
 }

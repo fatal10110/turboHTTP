@@ -60,7 +60,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     return parsed;
                 }, cts.Token);
 
-                await conn.InitializeAsync(cts.Token);
+                await conn.InitializeAndAwaitSettingsAckAsync(cts.Token);
                 var settings = await serverTask;
 
                 bool found = false;

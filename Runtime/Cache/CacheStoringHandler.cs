@@ -102,25 +102,26 @@ namespace TurboHTTP.Cache
             IResponseBodySource body,
             RequestContext context)
         {
-            var capturedHeaders = headers?.Clone() ?? new HttpHeaders();
+            // The consumer owns the received headers, as without a cache; only a response to store is copied (#488).
+            headers = headers ?? new HttpHeaders();
             // #494: a response to another target (a redirect followed inside the cache) is not the looked-up
             // resource's response, so it is delivered but never stored under the looked-up key.
             if (Volatile.Read(ref _targetChanged) != 0 ||
                 !CacheInterceptor.ShouldConsiderForStorage(_requestMethod, statusCode))
             {
-                await _inner.OnResponseStartAsync(statusCode, capturedHeaders, body, context).ConfigureAwait(false);
+                await _inner.OnResponseStartAsync(statusCode, headers, body, context).ConfigureAwait(false);
                 return;
             }
 
             if (body == null)
             {
-                await _inner.OnResponseStartAsync(statusCode, capturedHeaders, body, context).ConfigureAwait(false);
+                await _inner.OnResponseStartAsync(statusCode, headers, body, context).ConfigureAwait(false);
                 return;
             }
 
             if (body.Length.HasValue && body.Length.Value > _maxCacheableResponseBodyBytes)
             {
-                await _inner.OnResponseStartAsync(statusCode, capturedHeaders, body, context).ConfigureAwait(false);
+                await _inner.OnResponseStartAsync(statusCode, headers, body, context).ConfigureAwait(false);
                 return;
             }
 
@@ -131,48 +132,43 @@ namespace TurboHTTP.Cache
             var effectiveHeaders = Volatile.Read(ref _effectiveHeaders);
             var storeRequestHeaders = effectiveHeaders ?? _requestHeaders;
             var lookupRequestHeaders = effectiveHeaders != null ? _requestHeaders : null;
+            // #492: a response its header fields rule out keeps its own body: no tee, no copy, no background store.
+            if (!FieldsAllowStorage(statusCode, headers, storeRequestHeaders, lookupRequestHeaders, responseTimeUtc))
+            {
+                await _inner.OnResponseStartAsync(statusCode, headers, body, context).ConfigureAwait(false);
+                return;
+            }
+
             if (body.TryGetBufferedData(out var buffered))
             {
                 if ((long)buffered.Length > _maxCacheableResponseBodyBytes)
                 {
-                    await _inner.OnResponseStartAsync(statusCode, capturedHeaders, body, context).ConfigureAwait(false);
+                    await _inner.OnResponseStartAsync(statusCode, headers, body, context).ConfigureAwait(false);
                     return;
                 }
 
                 // A fully buffered body has its trailers already (#155). Read them before the consumer can
                 // consume or dispose the body; when they cannot be read the response is delivered but not stored.
                 HttpHeaders trailersToStore;
+                CacheStoreBody bodyToStore;
                 try
                 {
                     var trailers = await body.GetTrailersAsync(CancellationToken.None).ConfigureAwait(false);
                     trailersToStore = trailers == null || trailers.Count == 0 ? null : trailers.Clone();
+                    // The entry's own array (#492), copied before the consumer can return the buffered memory to a pool.
+                    bodyToStore = CacheStoreBody.FromOwnedArray(buffered.ToArray());
                 }
                 catch (Exception ex)
                 {
-                    TurboDiagnostics.Log("[TurboHTTP][Cache] Response not stored: trailers unavailable", ex);
-                    await _inner.OnResponseStartAsync(statusCode, capturedHeaders, body, context).ConfigureAwait(false);
+                    TurboDiagnostics.Log("[TurboHTTP][Cache] Response not stored: body or trailers unavailable", ex);
+                    await _inner.OnResponseStartAsync(statusCode, headers, body, context).ConfigureAwait(false);
                     return;
                 }
 
-                // The consumer owns capturedHeaders (UHttpResponse.Headers) and may mutate it while the background
+                // The consumer owns headers (UHttpResponse.Headers) and may mutate them while the background
                 // store runs; the store gets its own copy, taken before the consumer sees the headers (#61).
-                var headersToStore = capturedHeaders.Clone();
-                SegmentedBuffer bodyToStore = null;
-                if (!buffered.IsEmpty)
-                {
-                    bodyToStore = new SegmentedBuffer();
-                    bodyToStore.Write(buffered.Span);
-                }
-
-                try
-                {
-                    await _inner.OnResponseStartAsync(statusCode, capturedHeaders, body, context).ConfigureAwait(false);
-                }
-                catch
-                {
-                    bodyToStore?.Dispose();
-                    throw;
-                }
+                var headersToStore = headers.Clone();
+                await _inner.OnResponseStartAsync(statusCode, headers, body, context).ConfigureAwait(false);
 
                 try
                 {
@@ -188,17 +184,17 @@ namespace TurboHTTP.Cache
                         responseTimeUtc,
                         _requestTimeUtc,
                         lookupRequestHeaders);
-                    bodyToStore = null;
                 }
                 catch (Exception ex)
                 {
-                    bodyToStore?.Dispose();
                     TurboDiagnostics.Log("[TurboHTTP][Cache] Failed to queue cache store", ex);
                 }
 
                 return;
             }
 
+            // The tee keeps its own copy of the response headers, taken before the consumer sees them (#61). The request
+            // headers are this handler's snapshots, which nothing changes.
             var tee = new TeeBodySource(
                 body,
                 _owner,
@@ -207,13 +203,38 @@ namespace TurboHTTP.Cache
                 storeRequestHeaders,
                 _baseKey,
                 statusCode,
-                capturedHeaders,
+                headers.Clone(),
                 responseTimeUtc,
                 _requestTimeUtc,
                 _maxCacheableResponseBodyBytes,
                 lookupRequestHeaders);
 
-            await _inner.OnResponseStartAsync(statusCode, capturedHeaders, tee, context).ConfigureAwait(false);
+            await _inner.OnResponseStartAsync(statusCode, headers, tee, context).ConfigureAwait(false);
+        }
+
+        private bool FieldsAllowStorage(
+            int statusCode,
+            HttpHeaders responseHeaders,
+            HttpHeaders requestHeaders,
+            HttpHeaders lookupRequestHeaders,
+            DateTime responseTimeUtc)
+        {
+            try
+            {
+                return _owner.FieldsAllowStorage(
+                    requestHeaders,
+                    lookupRequestHeaders,
+                    statusCode,
+                    responseHeaders,
+                    responseTimeUtc,
+                    _requestTimeUtc);
+            }
+            catch (Exception ex)
+            {
+                // A failed evaluation costs the store, never the response, as when it ran in the background store.
+                TurboDiagnostics.Log("[TurboHTTP][Cache] Response not stored: header evaluation failed", ex);
+                return false;
+            }
         }
 
         public void OnResponseError(UHttpException error, RequestContext context)
@@ -259,6 +280,7 @@ namespace TurboHTTP.Cache
         private int _aborted;
         private int _disposed;
 
+        /// <remarks>The header collections are handed over: the caller must not change them again (#488).</remarks>
         internal TeeBodySource(
             IResponseBodySource inner,
             CacheInterceptor owner,
@@ -277,11 +299,11 @@ namespace TurboHTTP.Cache
             _owner = owner ?? throw new ArgumentNullException(nameof(owner));
             _requestMethod = requestMethod;
             _requestUri = requestUri ?? throw new ArgumentNullException(nameof(requestUri));
-            _requestHeaders = requestHeaders?.Clone() ?? new HttpHeaders();
-            _lookupRequestHeaders = lookupRequestHeaders?.Clone();
+            _requestHeaders = requestHeaders ?? new HttpHeaders();
+            _lookupRequestHeaders = lookupRequestHeaders;
             _baseKey = baseKey ?? throw new ArgumentNullException(nameof(baseKey));
             _statusCode = statusCode;
-            _responseHeaders = responseHeaders?.Clone() ?? new HttpHeaders();
+            _responseHeaders = responseHeaders ?? new HttpHeaders();
             _responseTimeUtc = responseTimeUtc;
             _requestTimeUtc = requestTimeUtc;
             if (maxCacheableResponseBodyBytes <= 0)
@@ -293,7 +315,7 @@ namespace TurboHTTP.Cache
             _expectedBodyLength = requestMethod == HttpMethod.HEAD || statusCode == 204 || statusCode == 304
                 ? null
                 : inner.Length;
-            _accumulator = owner.CreateStreamingAccumulator();
+            _accumulator = owner.CreateStreamingAccumulator(_expectedBodyLength);
         }
 
         public long? Length => _inner.Length;
@@ -406,10 +428,10 @@ namespace TurboHTTP.Cache
                     BodyMatchesAnnouncedLength() &&
                     await EnsureTrailersLoadedForStoreAsync().ConfigureAwait(false))
                 {
-                    var bodyToStore = DetachAccumulatorForStore();
-                    if (bodyToStore == null)
+                    if (!TryDetachAccumulatorForStore(out var bodyToStore))
                         return;
 
+                    var queued = false;
                     try
                     {
                         _owner.QueueStoreResponse(
@@ -424,7 +446,7 @@ namespace TurboHTTP.Cache
                             _responseTimeUtc,
                             _requestTimeUtc,
                             _lookupRequestHeaders);
-                        bodyToStore = null;
+                        queued = true;
                     }
                     catch (Exception ex)
                     {
@@ -432,7 +454,8 @@ namespace TurboHTTP.Cache
                     }
                     finally
                     {
-                        bodyToStore?.Dispose();
+                        if (!queued)
+                            bodyToStore.Dispose();
                     }
                 }
             }
@@ -459,6 +482,16 @@ namespace TurboHTTP.Cache
             {
                 Interlocked.Exchange(ref _accumulatorDetached, 1);
                 accumulator.Dispose();
+                return;
+            }
+
+            // Past the announced length the body can no longer match it (#496), and an exact-size accumulator has no
+            // room for the rest (#492).
+            if (_expectedBodyLength.HasValue && accumulatedBytes > _expectedBodyLength.Value - chunk.Length)
+            {
+                Interlocked.Exchange(ref _accumulatorDetached, 1);
+                accumulator.Dispose();
+                LogLengthMismatch();
                 return;
             }
 
@@ -494,8 +527,13 @@ namespace TurboHTTP.Cache
             if (!_expectedBodyLength.HasValue || Volatile.Read(ref _accumulatedBytes) == _expectedBodyLength.Value)
                 return true;
 
-            TurboDiagnostics.Log("[TurboHTTP][Cache] Response not stored: body length differs from Content-Length");
+            LogLengthMismatch();
             return false;
+        }
+
+        private static void LogLengthMismatch()
+        {
+            TurboDiagnostics.Log("[TurboHTTP][Cache] Response not stored: body length differs from Content-Length");
         }
 
         private async ValueTask<bool> EnsureTrailersLoadedForStoreAsync()
@@ -506,8 +544,14 @@ namespace TurboHTTP.Cache
             CancellationTokenSource timeoutCts = null;
             try
             {
-                timeoutCts = new CancellationTokenSource(TrailerLoadTimeout);
-                SetLoadedTrailers(await _inner.GetTrailersAsync(timeoutCts.Token).ConfigureAwait(false));
+                timeoutCts = new CancellationTokenSource();
+                var loading = _inner.GetTrailersAsync(timeoutCts.Token);
+                // The body has ended, so the trailers are normally there: only a source still waiting for them needs
+                // the timer (#488).
+                if (!loading.IsCompleted)
+                    timeoutCts.CancelAfter(TrailerLoadTimeout);
+
+                SetLoadedTrailers(await loading.ConfigureAwait(false));
                 return true;
             }
             catch
@@ -535,16 +579,18 @@ namespace TurboHTTP.Cache
             Interlocked.Exchange(ref _accumulator, null)?.Dispose();
         }
 
-        private SegmentedBuffer DetachAccumulatorForStore()
+        private bool TryDetachAccumulatorForStore(out CacheStoreBody body)
         {
+            body = default;
             Interlocked.Exchange(ref _accumulatorDetached, 1);
             var accumulator = Interlocked.Exchange(ref _accumulator, null);
             if (accumulator == null)
-                return null;
+                return false;
 
             try
             {
-                return accumulator.DetachBuffer();
+                body = accumulator.DetachBuffer();
+                return true;
             }
             finally
             {

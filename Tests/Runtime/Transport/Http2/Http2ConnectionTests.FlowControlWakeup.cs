@@ -379,17 +379,19 @@ namespace TurboHTTP.Tests.Transport.Http2
             await WithWatchdog(processed, ct);
             Assert.AreEqual(0, stream.RecvWindowSize);
 
-            // The consumer reads one 16 KiB chunk. Its stream WINDOW_UPDATE reaches the peer, but the
-            // write call has not returned yet when the peer already spends the credit.
+            // The consumer reads two 16 KiB chunks, more than half the window. Their stream WINDOW_UPDATE
+            // reaches the peer, but the write call has not returned yet when the peer already spends the credit.
             var held = clientStream.HoldAfterWindowUpdate(streamId);
+            Assert.AreEqual(16384, await WithWatchdogResult(response.Body.ReadAsync(new byte[16384], ct).AsTask(), ct));
             var read = response.Body.ReadAsync(new byte[16384], ct).AsTask();
             await WithWatchdog(held, ct);
 
             var update = await ReadFrameMatchingAsync(
                 serverCodec, f => f.Type == Http2FrameType.WindowUpdate && f.StreamId == streamId, ct);
-            Assert.AreEqual(16384, ReadWindowIncrement(update));
+            Assert.AreEqual(32768, ReadWindowIncrement(update));
 
-            processed = clientStream.WaitForReadStartedAfter(clientBytesRead += frameHeaderSize + 16384);
+            processed = clientStream.WaitForReadStartedAfter(clientBytesRead += 2 * (frameHeaderSize + 16384));
+            await serverCodec.WriteFrameAsync(BuildDataFrame(streamId, 16384), ct);
             await serverCodec.WriteFrameAsync(BuildDataFrame(streamId, 16384), ct);
             await WithWatchdog(processed, ct);
 
@@ -605,7 +607,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await serverCodec.ReadFrameAsync(16384, ct);
             }, ct);
 
-            await conn.InitializeAsync(ct);
+            await conn.InitializeAndAwaitSettingsAckAsync(ct);
             await serverTask;
         }
 
