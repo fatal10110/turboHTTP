@@ -625,44 +625,19 @@ namespace TurboHTTP.Transport.Http2
                         // ends or the stream is reset or abandoned (RFC 9113 Section 8.1). A sender left
                         // without window after a complete response abandons the body with
                         // RST_STREAM(NO_ERROR) and returns normally (#710, WaitForSendWindowAsync).
-                        bool uploadEndedByRequestToken = false;
-                        long requestBodyBytesSent = 0;
-                        try
-                        {
-                            requestBodyBytesSent = writeLockPassedOn
-                                ? await SendBufferedDataAsync(
-                                        streamId,
-                                        bufferedBody,
-                                        stream,
-                                        endStreamOnFinalFrame: true,
-                                        ct,
-                                        writeLockHeld: true)
-                                    .ConfigureAwait(false)
-                                : await SendDataAsync(streamId, content, stream, ct).ConfigureAwait(false);
-                        }
-                        catch (OperationCanceledException) when (
-                            ct.IsCancellationRequested &&
-                            !callerToken.IsCancellationRequested &&
-                            stream.ResponseStarted)
-                        {
-                            // The request token (deadline or transport lifetime) fired after the response
-                            // started (#711): leaving with that cancellation would be mapped to Timeout or a
-                            // network error and reach OnResponseError after OnResponseStart. A caller
-                            // cancellation still leaves as OperationCanceledException (the transport reports
-                            // it as cancelled, without OnResponseError). The response belongs to the
-                            // handler now and the cancellation callback faults its body with the cause
-                            // (Http2Stream.Cancel), so the upload only ends here: RST_STREAM(CANCEL) below,
-                            // unless that callback already reset the stream. The dispatch does not fail:
-                            // OnResponseError is valid only before the response starts. The same holds for a
-                            // completed early response whose upload still has window (a sender blocked on flow
-                            // control abandons it itself, #710): the request token ending it later is not an
-                            // error of a response delivered.
-                            stream.AbortRequestBody();
-                            uploadEndedByRequestToken = true;
-                        }
+                        // An upload that fails or is cancelled leaves through the catch below.
+                        long requestBodyBytesSent = writeLockPassedOn
+                            ? await SendBufferedDataAsync(
+                                    streamId,
+                                    bufferedBody,
+                                    stream,
+                                    endStreamOnFinalFrame: true,
+                                    ct,
+                                    writeLockHeld: true)
+                                .ConfigureAwait(false)
+                            : await SendDataAsync(streamId, content, stream, ct).ConfigureAwait(false);
 
-                        if (!uploadEndedByRequestToken)
-                            context.SetState(TransportBehaviorFlags.RequestBodyBytesSent, requestBodyBytesSent);
+                        context.SetState(TransportBehaviorFlags.RequestBodyBytesSent, requestBodyBytesSent);
                         requestEndStreamSent = stream.IsLocalClosed;
                         if (!requestEndStreamSent)
                         {
@@ -697,42 +672,6 @@ namespace TurboHTTP.Transport.Http2
             // is caught by the next clause (#320).
             catch (Exception ex)
             {
-                // A request cancellation (or a cancel while the connection still runs) leaves unchanged
-                // below. An OperationCanceledException raised by the connection token (the connection was
-                // failed or disposed) is a failure, mapped to a network error below.
-                bool cancelled = ex is OperationCanceledException &&
-                    (ct.IsCancellationRequested || !_cts.IsCancellationRequested);
-                if (!cancelled &&
-                    stream != null &&
-                    requestHeadersSent &&
-                    !requestEndStreamSent &&
-                    !ct.IsCancellationRequested)
-                {
-                    stream.AbortRequestBody();
-                    try
-                    {
-                        await ResetStreamIfActiveAsync(streamId, stream, Http2ErrorCode.Cancel)
-                            .ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        // Best effort only: the underlying connection may already be failing.
-                    }
-
-                    // The upload failed after the response started (RFC 9113 Section 8.1): the reset
-                    // took the stream out of the active map, so no connection-wide failure or scan can
-                    // reach its body source any more. Fail it here with the dispatch's error, so the body
-                    // reader gets a UHttpException instead of waiting forever, and disposing the faulted
-                    // body releases its buffered chunks and the connection's buffered-byte count (#716).
-                    // The reader gets its own instance: the dispatch throws another one below.
-                    if (stream.ResponseStarted &&
-                        !(ex is HandlerCallbackException) &&
-                        !(ex is Http2Stream.ResponseStartFaultException))
-                    {
-                        stream.FaultResponseBody(ClassifyDispatchFailure(ex, stream));
-                    }
-                }
-
                 // The handler's own OnResponseError threw (#1465): it already had its terminal callback, so
                 // the fault keeps its type up to RawSocketTransport.DispatchAsync, which records
                 // RequestFailed once and surfaces the inner exception without calling the handler again
@@ -742,24 +681,73 @@ namespace TurboHTTP.Transport.Http2
 
                 // OnResponseStartAsync threw and the handler was not told: its own exception surfaces, and
                 // the caller reports it once (RawSocketTransport: one OnResponseError, one RequestFailed).
+                // Both faults come from the stream's completion, awaited only once the upload has ended.
                 if (ex is Http2Stream.ResponseStartFaultException startFault)
                 {
                     ExceptionDispatchInfo.Capture(startFault.InnerException ?? startFault).Throw();
                     throw;
                 }
 
-                // Fail already queued OnResponseError for an earlier stream error: whatever ended the
-                // dispatch since (the faulted 100-continue wait, a DATA write failed by the closing
-                // connection, the request deadline), throwing it would report the request a second time or
-                // replay one the caller knows as failed (#1686, #1688). The completion says how the report
-                // went: delivered, the handler threw (HandlerCallbackException), or a cancellation came
-                // first and is still to be reported (OperationCanceledException).
+                // End the stream on the wire first: that takes it out of the active map, so the read loop
+                // delivers no further frame to it while the outcome is decided below.
+                if (stream != null && requestHeadersSent)
+                {
+                    if (ct.IsCancellationRequested)
+                    {
+                        // The registered callback does the same, but the upload may have seen the token first,
+                        // and leaving here drops a callback that has not run yet. Whichever is first resets the
+                        // stream and, once the response started, fails its body with the token's cause (the
+                        // caller's cancellation, the deadline or a transport dispose, Http2Stream.Cancel).
+                        HandleRequestCancellation(stream, ct);
+                    }
+                    else if (!requestEndStreamSent)
+                    {
+                        stream.AbortRequestBody();
+                        try
+                        {
+                            await ResetStreamIfActiveAsync(streamId, stream, Http2ErrorCode.Cancel)
+                                .ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            // Best effort only: the underlying connection may already be failing.
+                        }
+                    }
+                }
+
+                // The one decision who hears of the failure: this dispatch (thrown below, then replayed or
+                // reported through OnResponseError) only when the claim succeeds.
                 if (stream != null && !stream.TryClaimUnreportedFailure())
                 {
-                    await stream.CompletionTask.ConfigureAwait(false);
+                    if (stream.ResponseStarted)
+                    {
+                        // The response started before the upload ended (RFC 9113 Section 8.1) and belongs to the
+                        // handler: OnResponseError is not valid any more (#711, #1696). The failure, whatever it
+                        // is (lost connection, body source, deadline), goes to the response body, which nothing
+                        // else can reach once the stream left the active map (#716). A body that already failed
+                        // or was received completely keeps its outcome.
+                        stream.FaultResponseBody(ClassifyDispatchFailure(ex, stream));
+
+                        // Only the caller's own cancellation still leaves the dispatch, as a cancellation.
+                        callerToken.ThrowIfCancellationRequested();
+                    }
+
+                    // Otherwise Fail already queued OnResponseError for an earlier stream error: whatever ended
+                    // the dispatch since (the faulted 100-continue wait, a DATA write failed by the closing
+                    // connection, the request deadline), throwing it would report the request a second time or
+                    // replay one the caller knows as failed (#1686, #1688).
+                    // The completion says how the callback went: it returned, the handler threw (reported once,
+                    // as above), or a cancellation came before the queued report and is still to be reported
+                    // (OperationCanceledException).
+                    await AwaitHandlerOutcomeAsync(stream).ConfigureAwait(false);
                     return;
                 }
 
+                // A request cancellation (or a cancel while the connection still runs) leaves unchanged. An
+                // OperationCanceledException raised by the connection token (the connection was failed or
+                // disposed) is a failure, mapped to a network error.
+                bool cancelled = ex is OperationCanceledException &&
+                    (ct.IsCancellationRequested || !_cts.IsCancellationRequested);
                 if (cancelled)
                     throw;
 
@@ -844,6 +832,23 @@ namespace TurboHTTP.Transport.Http2
             // Request-scoped cancellation is owned by the stream's cancellation registration, which
             // faults the stream and emits the best-effort RST_STREAM when the stream is still active.
             await stream.CompletionTask.ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Awaits the completion after the dispatch itself failed; a fault of the handler's
+        /// <see cref="IHttpHandler.OnResponseStartAsync"/> surfaces as the handler's own exception.
+        /// </summary>
+        private static async Task AwaitHandlerOutcomeAsync(Http2Stream stream)
+        {
+            try
+            {
+                await stream.CompletionTask.ConfigureAwait(false);
+            }
+            catch (Http2Stream.ResponseStartFaultException startFault)
+            {
+                ExceptionDispatchInfo.Capture(startFault.InnerException ?? startFault).Throw();
+                throw;
+            }
         }
 
         private async Task<bool> WaitForExpectContinueAsync(Http2Stream stream, CancellationToken ct)
