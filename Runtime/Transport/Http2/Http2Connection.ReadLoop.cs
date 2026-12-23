@@ -473,8 +473,11 @@ namespace TurboHTTP.Transport.Http2
         /// retried, as on HTTP/1.1 (#1729).
         /// </summary>
         private void RejectOverLimitResponse(Http2Stream stream, string reason) =>
-            RejectResponse(stream, new UHttpException(new UHttpError(
-                UHttpErrorType.LimitExceeded, "HTTP/2 response exceeds a client limit: " + reason)));
+            RejectResponse(stream, OverLimitError(reason));
+
+        private static UHttpException OverLimitError(string reason) =>
+            new UHttpException(new UHttpError(
+                UHttpErrorType.LimitExceeded, "HTTP/2 response exceeds a client limit: " + reason));
 
         private void RejectResponse(Http2Stream stream, Exception error)
         {
@@ -589,7 +592,7 @@ namespace TurboHTTP.Transport.Http2
             }
 
             if (length > HeaderBlockByteLimit)
-                throw HeaderBlockTooLarge(length);
+                throw HeaderBlockTooLarge(frame.StreamId, isPushPromise, length);
 
             EnsureHeaderBlockCapacity(length);
             if (length > 0)
@@ -614,12 +617,12 @@ namespace TurboHTTP.Transport.Http2
             // RFC 9113 Section 10.5.1: bound the frame count (zero-length frames included) and the
             // accumulated bytes before buffering anything.
             if (++_headerBlockContinuationCount > ContinuationFrameLimit)
-                throw new Http2ProtocolException(Http2ErrorCode.EnhanceYourCalm,
+                throw OverLimitHeaderBlock(frame.StreamId, _headerBlockIsPushPromise, Http2ErrorCode.EnhanceYourCalm,
                     $"Header block exceeds {ContinuationFrameLimit} CONTINUATION frames");
 
             int newLength = _headerBlockLength + frame.Length;
             if (newLength > HeaderBlockByteLimit)
-                throw HeaderBlockTooLarge(newLength);
+                throw HeaderBlockTooLarge(frame.StreamId, _headerBlockIsPushPromise, newLength);
 
             EnsureHeaderBlockCapacity(newLength);
             if (frame.Length > 0)
@@ -649,7 +652,16 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         private void CompleteHeaderBlock(int streamId, byte[] block, int offset, int count, bool endStream, bool isPushPromise)
         {
-            _hpackDecoder.Decode(block ?? Array.Empty<byte>(), offset, count, _decodedHeaderScratch);
+            try
+            {
+                _hpackDecoder.Decode(block ?? Array.Empty<byte>(), offset, count, _decodedHeaderScratch);
+            }
+            catch (HpackDecodedSizeException ex)
+            {
+                // Decoding stopped inside the block, so the HPACK table is out of sync: COMPRESSION_ERROR,
+                // as for a malformed block (RFC 9113 Section 4.3), but this one is over a client limit.
+                throw OverLimitHeaderBlock(streamId, isPushPromise, Http2ErrorCode.CompressionError, ex.Message);
+            }
 
             if (isPushPromise || !TryAcquireActiveStream(streamId, out var stream))
             {
@@ -700,10 +712,43 @@ namespace TurboHTTP.Transport.Http2
         private int ContinuationFrameLimit =>
             Math.Max(MaxContinuationFramesPerHeaderBlock, HeaderBlockByteLimit / _inboundMaxFrameSize + 1);
 
-        private Http2ProtocolException HeaderBlockTooLarge(int length)
-        {
-            return new Http2ProtocolException(Http2ErrorCode.EnhanceYourCalm,
+        private Http2ProtocolException HeaderBlockTooLarge(int streamId, bool isPushPromise, int length) =>
+            OverLimitHeaderBlock(streamId, isPushPromise, Http2ErrorCode.EnhanceYourCalm,
                 $"Header block of {length} bytes exceeds limit {HeaderBlockByteLimit}");
+
+        // The response whose header or trailer block went over the hard limit (#1754). Written at most once, by
+        // the read loop, just before the connection error that ends it; the error is published last.
+        private int _overLimitStreamId;
+        private UHttpException _overLimitError;
+
+        /// <summary>
+        /// The connection error for a header block over the hard limit. The stream the block belongs to is
+        /// recorded first, so that however the connection then fails (this error, or a GOAWAY write that
+        /// fails before it), that request gets the never-retried error of
+        /// <see cref="RejectOverLimitResponse"/> (it would meet the same limit again) and the other streams
+        /// keep the retryable connection failure. A PUSH_PROMISE block is not the response of the stream that
+        /// carries it, so it has no such stream.
+        /// </summary>
+        private Http2ProtocolException OverLimitHeaderBlock(
+            int streamId, bool isPushPromise, Http2ErrorCode errorCode, string reason)
+        {
+            if (!isPushPromise)
+            {
+                _overLimitStreamId = streamId;
+                Volatile.Write(ref _overLimitError, OverLimitError(reason));
+            }
+
+            return new Http2ProtocolException(errorCode, reason);
+        }
+
+        /// <summary>
+        /// The limit error of the response that ended the connection when <paramref name="streamId"/> is its
+        /// stream, else null. Any thread.
+        /// </summary>
+        private UHttpException GetOverLimitError(int streamId)
+        {
+            var error = Volatile.Read(ref _overLimitError);
+            return error != null && _overLimitStreamId == streamId ? error : null;
         }
 
         private void EnsureHeaderBlockCapacity(int required)

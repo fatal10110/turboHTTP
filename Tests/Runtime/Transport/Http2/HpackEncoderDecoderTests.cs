@@ -320,7 +320,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             };
             var encoded = encoder.Encode(headers);
 
-            Assert.Throws<HpackDecodingException>(() => decoder.Decode(encoded, 0, encoded.Length));
+            Assert.Throws<HpackDecodedSizeException>(() => decoder.Decode(encoded, 0, encoded.Length));
         }
     }
 }

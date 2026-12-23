@@ -415,7 +415,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     "CLAUDE.md section 3 / RFC 9113 Section 10.5.1: the buffered block stays bounded");
 
                 var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await task);
-                Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+                Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type, "#1754: a retry would meet the same limit");
 
                 conn.Dispose();
                 cts.Cancel();
