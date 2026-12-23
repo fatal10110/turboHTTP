@@ -65,12 +65,10 @@ namespace TurboHTTP.Tests.Transport.Http2
                     // The read ends one way or the other: the value, cancellation or completion.
                     try
                     {
-                        await read;
+                        Assert.AreEqual(!complete, (await read).TryGetItem(out var item));
+                        Assert.AreEqual(complete ? 0 : value, item);
                     }
                     catch (OperationCanceledException)
-                    {
-                    }
-                    catch (InvalidOperationException) when (complete)
                     {
                     }
                 }

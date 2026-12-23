@@ -244,19 +244,20 @@ namespace TurboHTTP.Transport.Http1
             CancellationToken ct)
         {
             var firstByteTimeout = options.FirstByteTimeout;
-            using var watchdog = new CancellationTokenSource(firstByteTimeout);
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, watchdog.Token);
+            // One source for both causes (#674): cancelled while ct is not means the timer fired.
+            using var watchdog = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            watchdog.CancelAfter(firstByteTimeout);
             Exception silentFailure = null;
             try
             {
-                using (RegisterAbortOnCancel(stream, options, watchdog.Token))
+                using (watchdog.Token.Register(FirstByteAbort.OnWatchdogCancelled, new FirstByteAbort(stream, options, ct)))
                 {
                     // false = EOF: ParseHeadAsync then reports the ClosedBeforeStatusLine stale case.
                     // A head read the TLS early-response check already started owns the first-byte read
                     // (#1470): the watchdog waits for its first plaintext byte, not for its final head
                     // (an interim 1xx proves the peer alive). It was started with the caller's token, so
                     // only the abort ends it.
-                    await (earlyFirstByteRead ?? reader.EnsureBufferedAsync(linked.Token)).ConfigureAwait(false);
+                    await (earlyFirstByteRead ?? reader.EnsureBufferedAsync(watchdog.Token)).ConfigureAwait(false);
                 }
             }
             catch (Exception ex) when (watchdog.IsCancellationRequested && !ct.IsCancellationRequested)
@@ -478,14 +479,30 @@ namespace TurboHTTP.Transport.Http1
                 DisposeStream(stream);
         }
 
-        private static CancellationTokenRegistration RegisterAbortOnCancel(
-            Stream stream,
-            Http11ExchangeOptions options,
-            CancellationToken ct)
+        /// <summary>
+        /// Closes the connection when the first-byte watchdog's timer fires. The watchdog's source is also
+        /// cancelled by the caller's token; the connection is then left to the caller's own handling
+        /// (the dispatch disposes it, <see cref="ConnectionCancellation.RegisterDisposeOnCancel"/>).
+        /// </summary>
+        private sealed class FirstByteAbort
         {
-            return options.AbortConnection != null
-                ? ct.Register(options.AbortConnection, options.ConnectionState)
-                : ct.Register(DisposeStream, stream);
+            internal static readonly Action<object> OnWatchdogCancelled = static state =>
+            {
+                var self = (FirstByteAbort)state;
+                if (!self._callerToken.IsCancellationRequested)
+                    self._abort(self._abortState);
+            };
+
+            private readonly Action<object> _abort;
+            private readonly object _abortState;
+            private readonly CancellationToken _callerToken;
+
+            internal FirstByteAbort(Stream stream, Http11ExchangeOptions options, CancellationToken callerToken)
+            {
+                _abort = options.AbortConnection ?? DisposeStream;
+                _abortState = options.AbortConnection != null ? options.ConnectionState : stream;
+                _callerToken = callerToken;
+            }
         }
 
         /// <summary>

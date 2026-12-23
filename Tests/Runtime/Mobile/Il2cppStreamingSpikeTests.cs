@@ -215,12 +215,11 @@ namespace TurboHTTP.Tests.Mobile
                 var channel = new SingleReaderChannel<int>(capacity: 4);
                 for (var i = 0; i < Cycles; i++)
                 {
-                    ValueTask<int> pending = channel.ReadAsync();
+                    ValueTask<SingleReaderChannel<int>.ReadResult> pending = channel.ReadAsync();
                     if (pending.IsCompleted)
                         Assert.Fail("cycle " + i + ": a read on an empty channel completed early");
                     Assert.IsTrue(channel.TryWrite(i));
-                    var value = await pending;
-                    if (value != i)
+                    if (!(await pending).TryGetItem(out var value) || value != i)
                         Assert.Fail("cycle " + i + ": read " + value);
                 }
 
