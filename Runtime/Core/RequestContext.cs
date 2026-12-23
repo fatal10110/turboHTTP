@@ -51,6 +51,7 @@ namespace TurboHTTP.Core
             new ReadOnlyDictionary<string, object>(new Dictionary<string, object>());
         private static readonly object BoxedTrue = true;
         private static readonly object BoxedFalse = false;
+        private static readonly object BoxedZeroBytes = 0L;
 
         // The timeline and state (#553): null until the first write and again after Clear. The storage is pooled and
         // is its own lock, so a request nobody observes allocates nothing here. The field goes from null to a storage
@@ -265,6 +266,16 @@ namespace TurboHTTP.Core
         internal void SetState(string key, bool value)
         {
             SetState(key, value ? BoxedTrue : BoxedFalse);
+        }
+
+        /// <summary>
+        /// Stores the request body bytes a transport sent, as a <see cref="long"/>. Zero, the count of a request
+        /// without a body, is not boxed again. This is not a <c>SetState(string, long)</c> overload, because that one
+        /// would also take <see cref="int"/> values and <c>GetState&lt;int&gt;</c> would no longer find them.
+        /// </summary>
+        internal void SetRequestBodyBytesSent(long count)
+        {
+            SetState(TransportBehaviorFlags.RequestBodyBytesSent, count == 0 ? BoxedZeroBytes : count);
         }
 
         /// <summary>

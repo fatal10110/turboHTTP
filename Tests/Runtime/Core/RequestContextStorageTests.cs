@@ -9,6 +9,7 @@ using TurboHTTP.Core;
 using TurboHTTP.Core.Internal;
 using TurboHTTP.Observability;
 using TurboHTTP.Testing;
+using TurboHTTP.Transport.Http1;
 #if NETCOREAPP
 using System.Runtime.CompilerServices;
 #endif
@@ -144,6 +145,27 @@ namespace TurboHTTP.Tests.Core
         }
 
         [Test]
+        public void RequestBodyBytesSent_StaysALong_AndZeroSharesItsBox()
+        {
+            const string Key = TransportBehaviorFlags.RequestBodyBytesSent;
+            var first = new RequestContext(Request);
+            var second = new RequestContext(Request);
+            // An exchange without a body, as the HTTP/1.1 transport reports it.
+            Http11Exchange.RecordRequestBodyBytesSent(first, new Http11RequestWriteState());
+            Http11Exchange.RecordRequestBodyBytesSent(second, new Http11RequestWriteState());
+
+            Assert.IsInstanceOf<long>(first.State[Key]);
+            Assert.AreEqual(0L, first.State[Key]);
+            Assert.AreEqual(0L, first.GetState(Key, -1L));
+            Assert.AreSame(first.State[Key], second.State[Key]);
+
+            first.SetRequestBodyBytesSent(7);
+            Assert.IsInstanceOf<long>(first.State[Key]);
+            Assert.AreEqual(7L, first.GetState(Key, -1L));
+            Assert.AreEqual(0L, second.GetState(Key, -1L));
+        }
+
+        [Test]
         public void NullKey_IsRejected_WithAndWithoutStoredState()
         {
             var context = new RequestContext(Request);
@@ -249,6 +271,8 @@ namespace TurboHTTP.Tests.Core
         [Test]
         public void UnobservedRequest_AllocatesOnlyTheContextObject()
         {
+            var writeState = new Http11RequestWriteState();
+
             // The writes of a plain HTTP/1.1 GET, plus enough events to cover a retried one.
             void Send()
             {
@@ -258,6 +282,7 @@ namespace TurboHTTP.Tests.Core
                 context.SetState(TransportBehaviorFlags.SelfDrainsResponseBody, true);
                 for (var i = 0; i < 10; i++)
                     context.RecordEvent("Transport");
+                Http11Exchange.RecordRequestBodyBytesSent(context, writeState);
                 if (!context.GetState(TransportBehaviorFlags.SelfDrainsResponseBody, false))
                     throw new AssertionException("The flag was not stored.");
                 context.Stop();

@@ -804,9 +804,7 @@ namespace TurboHTTP.Transport.Http1
             if (context == null || requestWriteState == null)
                 return;
 
-            context.SetState(
-                TransportBehaviorFlags.RequestBodyBytesSent,
-                requestWriteState.BodyBytesWritten);
+            context.SetRequestBodyBytesSent(requestWriteState.BodyBytesWritten);
         }
     }
     /// <summary>
