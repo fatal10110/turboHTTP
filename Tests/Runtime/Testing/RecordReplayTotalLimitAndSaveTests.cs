@@ -123,6 +123,37 @@ namespace TurboHTTP.Tests.Testing
         }
 
         [Test]
+        public void EntryThatCannotBeBuilt_FailsTheRequest_AndDisposesTheSource([Values(false, true)] bool streamed)
+        {
+            // A body that cannot be decoded for redaction is logged, and this logger throws.
+            var inner = new BodyTransport(streamed)
+            {
+                Body = Encoding.UTF8.GetBytes("{\"value\":1}"),
+                ContentType = "application/json",
+                Coding = "br"
+            };
+            var logged = 0;
+            using var transport = new RecordReplayTransport(inner, new RecordReplayTransportOptions
+            {
+                Mode = RecordReplayMode.Record,
+                RecordingPath = _path,
+                AutoFlushOnDispose = false,
+                Logger = _ =>
+                {
+                    logged++;
+                    throw new InvalidDataException("the logger fails here");
+                }
+            });
+
+            var result = Dispatch(transport, Get("undecodable"));
+
+            Assert.Greater(logged, 0, "test premise: building the entry calls the logger");
+            Assert.IsNotNull(result.Error);
+            Assert.IsNull(result.Body, "the response must not be delivered before its entry exists");
+            Assert.IsTrue(inner.LastSource.Disposed);
+        }
+
+        [Test]
         public void ConcurrentExchanges_NeverPassTheTotal()
         {
             const int requests = 64;

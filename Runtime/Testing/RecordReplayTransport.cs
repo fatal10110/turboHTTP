@@ -538,6 +538,12 @@ namespace TurboHTTP.Testing
         /// <see cref="RecordReplayTransportOptions.MaxRecordBytes"/> or
         /// <see cref="RecordReplayTransportOptions.MaxTotalRecordBytes"/>, or it cannot be written as JSON.
         /// </exception>
+        /// <exception cref="IOException">
+        /// The temporary file cannot be written or cannot take the recording's place; the previous recording is kept.
+        /// </exception>
+        /// <exception cref="UnauthorizedAccessException">
+        /// Access to the directory or the recording is denied; the previous recording is kept.
+        /// </exception>
         public void SaveRecordings()
         {
             if (_mode != RecordReplayMode.Record)
