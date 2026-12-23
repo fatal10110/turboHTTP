@@ -42,6 +42,9 @@ namespace TurboHTTP.Transport.Http2
         /// <summary>Test seam: runs after a new connection's InitializeAsync, before it is published.</summary>
         internal Action AfterInitializeForTest { get; set; }
 
+        /// <summary>Test seam: runs when GetOrCreateAsync starts to wait for another connection's SETTINGS ACK.</summary>
+        internal Action WaitingForAcknowledgementForTest { get; set; }
+
         // Per key, the claim of the one request that currently dials an extra connection for a saturated
         // origin. TryAdd is the atomic claim: only its winner gets null from GetIfExists, every other
         // request queues on the least-queued connection, so a burst opens one extra TCP+TLS handshake at
@@ -365,8 +368,9 @@ namespace TurboHTTP.Transport.Http2
 
         /// <summary>
         /// Get or create an h2 connection for this host:port.
-        /// If one exists and is alive, return it (disposes the caller's tlsStream).
-        /// Otherwise, create a new one using the provided tlsStream.
+        /// If one exists and is alive, return it (disposes the caller's tlsStream) once its peer acknowledged
+        /// our SETTINGS. Otherwise, or when that connection fails first, create a new one using the provided
+        /// tlsStream; that one is returned before its peer answered (#714).
         /// Prevents thundering herd via per-key locking.
         /// </summary>
         public ValueTask<Http2Connection> GetOrCreateAsync(
@@ -380,9 +384,9 @@ namespace TurboHTTP.Transport.Http2
 
             string key = $"{host}:{port}";
 
-            // Fast path: an existing connection that can take the request
+            // Fast path: an existing connection that can take the request and has answered our preface
             var existing = SelectConnection(key, out bool openAnother);
-            if (existing != null && !openAnother)
+            if (existing != null && !openAnother && existing.SettingsAcknowledged.IsCompleted)
             {
                 tlsStream.Dispose();
                 return new ValueTask<Http2Connection>(existing);
@@ -411,9 +415,9 @@ namespace TurboHTTP.Transport.Http2
 
             string key = BuildTunnelKey(originHost, originPort, proxyHost, proxyPort);
 
-            // Fast path: an existing connection that can take the request
+            // Fast path: an existing connection that can take the request and has answered our preface
             var existing = SelectConnection(key, out bool openAnother);
-            if (existing != null && !openAnother)
+            if (existing != null && !openAnother && existing.SettingsAcknowledged.IsCompleted)
             {
                 tlsStream.Dispose();
                 return new ValueTask<Http2Connection>(existing);
@@ -479,15 +483,21 @@ namespace TurboHTTP.Transport.Http2
                     // Double-check after acquiring lock (stale entries are evicted instance-exact; a
                     // draining one finishes its streams).
                     existing = SelectConnection(key, out bool openAnother);
-                    if (existing != null && !openAnother)
+                    while (existing != null && !openAnother)
                     {
-                        tlsStream.Dispose();
-                        tlsStream = null;
-                        return existing;
+                        if (await WaitUntilAcknowledgedAsync(existing, initToken).ConfigureAwait(false))
+                        {
+                            tlsStream.Dispose();
+                            tlsStream = null;
+                            return existing;
+                        }
+
+                        existing = SelectConnection(key, out openAnother);
                     }
 
                     // Create and initialize new connection (consumes tlsStream).
-                    // If InitializeAsync fails (timeout, protocol error, cancellation),
+                    // It returns once the preface and SETTINGS are written; the server's SETTINGS and ACK
+                    // are checked in the background (#714). If it fails (write error, cancellation),
                     // dispose the connection to clean up the stream + read loop.
                     // The lease was already transferred, so we own the stream.
                     newConnection = new Http2Connection(
@@ -506,7 +516,8 @@ namespace TurboHTTP.Transport.Http2
                     while (!TryPublish(key, newConnection))
                     {
                         existing = SelectConnection(key, out _);
-                        if (existing != null)
+                        if (existing != null &&
+                            await WaitUntilAcknowledgedAsync(existing, initToken).ConfigureAwait(false))
                         {
                             newConnection.Dispose();
                             newConnection = null;
@@ -554,6 +565,21 @@ namespace TurboHTTP.Transport.Http2
 
                 throw;
             }
+        }
+
+        /// <summary>
+        /// Before a caller of GetOrCreateAsync gives up its own new stream for <paramref name="existing"/>:
+        /// waits until that peer acknowledged our SETTINGS. A connection is published before its peer
+        /// answered (#714), so it may still turn out not to speak HTTP/2; false then, and the caller keeps
+        /// its own stream. Bounded by the connection's ACK deadline.
+        /// </summary>
+        private Task<bool> WaitUntilAcknowledgedAsync(Http2Connection existing, CancellationToken ct)
+        {
+            var acknowledged = existing.SettingsAcknowledged;
+            if (!acknowledged.IsCompleted)
+                WaitingForAcknowledgementForTest?.Invoke();
+
+            return WaitForColdDialAsync(acknowledged, ct);
         }
 
         /// <summary>

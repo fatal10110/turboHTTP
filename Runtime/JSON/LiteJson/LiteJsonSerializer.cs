@@ -293,19 +293,8 @@ namespace TurboHTTP.JSON.Lite
         /// <remarks>
         /// <para>
         /// LiteJson does not have a native <see cref="IBufferWriter{T}"/> writer, so this
-        /// implementation bridges via the string path and encodes the resulting JSON string
-        /// into the writer. There are two temporary allocations:
-        /// <list type="number">
-        /// <item>The intermediate JSON string (unavoidable until LiteJson gains a streaming writer).</item>
-        /// <item>A temporary <c>byte[]</c> from <c>Encoding.UTF8.GetBytes(string)</c> — required
-        ///   because <c>Encoding.UTF8.GetBytes(ReadOnlySpan&lt;char&gt;, Span&lt;byte&gt;)</c>
-        ///   is .NET Core 2.1+ only and not available on .NET Standard 2.1 / Unity IL2CPP.</item>
-        /// </list>
-        /// Both allocations are known limitations of this bridge. The allocation reduction from
-        /// the buffer-writer path is realized in the caller (no intermediate <c>byte[]</c> copy
-        /// needed between the serializer and the request builder). The serializer's internal
-        /// allocations can be eliminated in a future version by adding a span-based writer to
-        /// LiteJson.
+        /// implementation builds the JSON string first and encodes it directly into the writer's
+        /// span. The string is still allocated; no intermediate <c>byte[]</c> is.
         /// </para>
         /// </remarks>
         public void Serialize<T>(T value, IBufferWriter<byte> output)
@@ -314,20 +303,14 @@ namespace TurboHTTP.JSON.Lite
 
             var json = Serialize(value);
 
-            // GetByteCount for exact sizing, then GetBytes into a temporary array, copy to writer.
-            // Array-based path required for .NET Standard 2.1 / Unity IL2CPP compatibility —
-            // Encoding.UTF8.GetBytes(ReadOnlySpan<char>, Span<byte>) is .NET Core 2.1+ only.
             int byteCount = Encoding.UTF8.GetByteCount(json);
-            var span = output.GetSpan(byteCount);
-            var bytes = Encoding.UTF8.GetBytes(json);
-            bytes.CopyTo(span);
-            output.Advance(byteCount);
+            output.Advance(Encoding.UTF8.GetBytes(json.AsSpan(), output.GetSpan(byteCount)));
         }
 
         /// <summary>
         /// Deserializes <typeparamref name="T"/> from a UTF-8 JSON byte sequence.
-        /// Single-segment sequences are decoded directly. Multi-segment sequences are
-        /// flattened into a temporary string before parsing (LiteJson requires contiguous input).
+        /// Single-segment sequences are decoded in place. Multi-segment sequences are first copied
+        /// into a pooled buffer. Both are decoded to a string before parsing (LiteJson parses text).
         /// </summary>
         /// <exception cref="NotSupportedException"><typeparamref name="T"/> is a custom (POCO) or typed collection type.</exception>
         /// <exception cref="JsonSerializationException">Invalid JSON, input over <see cref="MaxInputBytes"/>, more than <see cref="MaxNodes"/> values, or a type mismatch.</exception>
@@ -343,7 +326,7 @@ namespace TurboHTTP.JSON.Lite
 
             if (input.IsSingleSegment)
             {
-                json = Encoding.UTF8.GetString(input.First.Span.ToArray(), 0, (int)input.Length);
+                json = Encoding.UTF8.GetString(input.First.Span);
             }
             else
             {

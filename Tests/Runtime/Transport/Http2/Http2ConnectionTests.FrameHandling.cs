@@ -417,12 +417,9 @@ namespace TurboHTTP.Tests.Transport.Http2
                 }, CancellationToken.None);
 
                 // RFC 9113 Section 6.5: a SETTINGS ACK with a payload is a connection error of type FRAME_SIZE_ERROR.
-                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await initTask);
-                Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
-                var pex = ex.HttpError.InnerException as Http2ProtocolException;
-                Assert.IsNotNull(pex, ex.ToString());
-                Assert.AreEqual(Http2ErrorCode.FrameSizeError, pex.ErrorCode);
-                Assert.IsFalse(conn.IsAlive, "a connection error cancels the connection before InitializeAsync fails");
+                await initTask;
+                Assert.IsFalse(await conn.SettingsAcknowledged, "the invalid frame does not count as the ACK");
+                Assert.IsFalse(conn.IsAlive, "a connection error cancels the connection before the ACK wait ends");
                 Assert.AreEqual((uint)Http2ErrorCode.FrameSizeError, await Http2TestSync.ReadGoAwayErrorCodeAsync(serverCodec));
 
                 conn.Dispose();

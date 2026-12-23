@@ -192,7 +192,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await serverCodec.ReadFrameAsync(16384, ct); // client SETTINGS ACK
             }, ct);
 
-            await conn.InitializeAsync(ct);
+            await conn.InitializeAndAwaitSettingsAckAsync(ct);
             await serverTask;
             return (conn, duplex.ServerStream);
         }

@@ -1100,8 +1100,8 @@ namespace TurboHTTP.Transport.Http2
                 // applies from the next frame on (RFC 9113 Section 6.5.3); frames before it were
                 // bounded by the default (Section 4.2).
                 _inboundMaxFrameSize = _localSettings.MaxFrameSize;
-                // A no-op when the timeout, cancellation or a connection failure completed it first.
-                TryCompleteSettingsAck(null);
+                // A no-op when a connection failure completed it first.
+                _settingsAckSignal.TrySetResult(true);
                 return;
             }
 
@@ -1146,6 +1146,9 @@ namespace TurboHTTP.Transport.Http2
 
                 if (_remoteSettings.MaxFrameSize < _sendMaxFrameSize)
                     Volatile.Write(ref _sendMaxFrameSize, _remoteSettings.MaxFrameSize);
+
+                // Before the pump: the peer's own limit replaces the one assumed until now.
+                _serverSettingsApplied = true;
 
                 // A raised MAX_CONCURRENT_STREAMS admits queued requests; a lowered one only affects new
                 // streams (RFC 9113 Section 6.5.2: open streams above the limit are not closed).

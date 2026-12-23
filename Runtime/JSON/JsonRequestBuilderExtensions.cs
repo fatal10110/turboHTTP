@@ -22,18 +22,12 @@ namespace TurboHTTP.JSON
         {
             ValidateRequest(request);
             if (json == null) throw new ArgumentNullException(nameof(json));
-            // UTF-8 encode into a pooled buffer. Uses GetByteCount+GetBytes (two passes) because
-            // Encoding.UTF8.GetBytes(ReadOnlySpan<char>, Span<byte>) requires .NET Core 2.1+
-            // and is unavailable on .NET Standard 2.1 / Unity IL2CPP. A temporary byte[] is
-            // allocated by GetBytes; the final body bytes land in the pooled writer.
+            // Encoded straight into the pooled writer; GetByteCount first, so its buffer is sized once.
             var writer = new PooledArrayBufferWriter();
             try
             {
                 var byteCount = Encoding.UTF8.GetByteCount(json);
-                var span = writer.GetSpan(byteCount);
-                var bytes = Encoding.UTF8.GetBytes(json);
-                bytes.CopyTo(span);
-                writer.Advance(byteCount);
+                writer.Advance(Encoding.UTF8.GetBytes(json.AsSpan(), writer.GetSpan(byteCount)));
                 return AttachJsonBody(request, writer);
             }
             catch
@@ -48,8 +42,8 @@ namespace TurboHTTP.JSON
         /// Uses the registered JSON serializer (see <see cref="JsonSerializer.Default"/>:
         /// LiteJson built in, the <c>JsonUtility</c>-backed serializer with TurboHTTP.Complete).
         /// Writes into a pooled buffer; intermediate allocations depend on the serializer:
-        /// LiteJson bridges via its string path (one string + one temp byte[] — .NET Standard 2.1
-        /// IL2CPP constraint). System.Text.Json writes directly with zero intermediate allocation.
+        /// LiteJson and the <c>JsonUtility</c>-backed serializer build the JSON string and encode it
+        /// into that buffer; System.Text.Json writes UTF-8 without an intermediate string.
         /// </summary>
         /// <remarks>
         /// <para><b>IL2CPP Note:</b> LiteJson is AOT-safe but only supports primitives,
