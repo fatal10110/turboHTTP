@@ -2,7 +2,6 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
-using System.IO;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -18,7 +17,8 @@ namespace TurboHTTP.WebSocket
     /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
     public sealed class PerMessageDeflateExtension : IWebSocketLimitAwareExtension
     {
-        private static readonly byte[] DeflateTail = new byte[] { 0x00, 0x00, 0xFF, 0xFF };
+        // Smallest first array of a message; it doubles from there.
+        private const int MinInitialCapacity = 256;
 
         // 1 once this runtime's DeflateStream.Flush was seen not to sync-flush (Unity Mono): its
         // messages then end with a final block (#217). Written and read with Volatile.
@@ -35,6 +35,16 @@ namespace TurboHTTP.WebSocket
         private bool _disposed;
         private bool _isNegotiated;
         private bool _clientNoContextTakeover;
+
+        // Adapters around each message's own DeflateStream, reused so a message does not allocate them again. They hold
+        // a payload or an array only while one message is transformed, so nothing passes from one message to the next.
+        // Each belongs to one direction, whose transforms run one at a time (IWebSocketExtension); the two directions
+        // run concurrently and share none of them.
+        private readonly PooledMessageStream _outboundCompressed = new PooledMessageStream();
+        private readonly DeflatePayloadStream _inboundCompressed = new DeflatePayloadStream();
+        private readonly PooledMessageStream _inboundInflated = new PooledMessageStream();
+        // One byte read past a full array; DeflateStream.ReadByte allocates it on every call.
+        private readonly byte[] _inboundNextByte = new byte[1];
 
         /// <summary>
         /// Test hook: compress messages without client_no_context_takeover with
@@ -276,10 +286,10 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <inheritdoc />
-        /// <remarks>No state is kept between messages, so there is nothing to clear.</remarks>
+        /// <remarks>No message data is kept between messages, so there is nothing to clear.</remarks>
         public void Reset()
         {
-            // No state is retained between messages: each outbound message gets a fresh encoder (its
+            // No message data is retained between messages: each outbound message gets a fresh encoder (its
             // matches never reach into earlier messages) and each inbound message a fresh inflater.
         }
 
@@ -291,167 +301,116 @@ namespace TurboHTTP.WebSocket
 
         private IMemoryOwner<byte> Compress(ReadOnlyMemory<byte> payload, bool finalBlockAllowed)
         {
-            using var output = new MemoryStream(payload.Length + 32);
-            long syncFlushLength;
-
-            using (var deflate = new DeflateStream(
-                output,
-                MapCompressionLevel(_options.CompressionLevel),
-                leaveOpen: true))
+            PooledMessageStream output = _outboundCompressed;
+            try
             {
-                if (payload.Length > 0)
+                // Sized for a message that compresses well, so the array held during the send stays small.
+                output.Begin(Math.Max(payload.Length / 4, MinInitialCapacity), PooledMessageStream.MaxArrayLength);
+                bool endsAtSyncFlush;
+
+                // A new DeflateStream per message: .NET Standard 2.1 cannot reset one, and a kept one would also keep
+                // its LZ77 window (RFC 7692 section 7.1.1.2).
+                using (var deflate = new DeflateStream(
+                    output,
+                    MapCompressionLevel(_options.CompressionLevel),
+                    leaveOpen: true))
                 {
-                    if (MemoryMarshal.TryGetArray(payload, out ArraySegment<byte> segment) && segment.Array != null)
+                    if (payload.Length > 0)
                     {
-                        deflate.Write(segment.Array, segment.Offset, segment.Count);
+                        if (MemoryMarshal.TryGetArray(payload, out ArraySegment<byte> segment) && segment.Array != null)
+                        {
+                            deflate.Write(segment.Array, segment.Offset, segment.Count);
+                        }
+                        else
+                        {
+                            deflate.Write(payload.Span);
+                        }
                     }
-                    else
-                    {
-                        deflate.Write(payload.Span);
-                    }
+
+                    // Sync flush: the data now ends with an empty stored block (00 00 FF FF), RFC 7692
+                    // section 7.2.1 step 2. Disposing the stream below appends a final block (BFINAL=1).
+                    deflate.Flush();
+
+                    // The message ends at the sync flush (#217): a server that keeps its LZ77 window across
+                    // messages (no client_no_context_takeover agreed, RFC 7692 section 7.2.2) inflates every
+                    // message with one stream and cannot continue past a final block.
+                    endsAtSyncFlush = output.TryRemoveTail(DeflatePayloadStream.Tail);
+                    if (endsAtSyncFlush)
+                        output.DropFurtherWrites();
                 }
 
-                // Sync flush: the data now ends with an empty stored block (00 00 FF FF), RFC 7692
-                // section 7.2.1 step 2. Disposing the stream below appends a final block (BFINAL=1).
-                deflate.Flush();
-                syncFlushLength = output.Length;
+                if (!endsAtSyncFlush)
+                {
+                    // An empty payload may flush nothing at all, so only data proves the runtime's behaviour.
+                    if (payload.Length > 0)
+                        Volatile.Write(ref s_flushIsNotSyncFlush, 1);
+                    if (!finalBlockAllowed)
+                        return null;
+
+                    // The server resets its inflater per message: keep the final block and add the empty
+                    // stored block RFC 7692 section 7.2.1 step 2 requires, minus its 00 00 FF FF (7.2.3.4).
+                    if (!output.TryRemoveTail(DeflatePayloadStream.Tail))
+                        output.WriteByte(0x00);
+                }
+
+                return output.DetachAsOwner();
             }
-
-            byte[] compressed = output.TryGetBuffer(out ArraySegment<byte> buffer) && buffer.Array != null && buffer.Offset == 0
-                ? buffer.Array
-                : output.ToArray();
-
-            // The message ends at the sync flush (#217): a server that keeps its LZ77 window across
-            // messages (no client_no_context_takeover agreed, RFC 7692 section 7.2.2) inflates every
-            // message with one stream and cannot continue past a final block.
-            int compressedLength;
-            bool appendStoredBlockHeader = false;
-            if (HasTail(compressed, (int)syncFlushLength, DeflateTail))
+            finally
             {
-                compressedLength = (int)syncFlushLength - DeflateTail.Length;
+                output.Release();
             }
-            else
-            {
-                // An empty payload may flush nothing at all, so only data proves the runtime's behaviour.
-                if (payload.Length > 0)
-                    Volatile.Write(ref s_flushIsNotSyncFlush, 1);
-                if (!finalBlockAllowed)
-                    return null;
-
-                // The server resets its inflater per message: keep the final block and add the empty
-                // stored block RFC 7692 section 7.2.1 step 2 requires, minus its 00 00 FF FF (7.2.3.4).
-                compressedLength = (int)output.Length;
-                if (HasTail(compressed, compressedLength, DeflateTail))
-                    compressedLength -= DeflateTail.Length;
-                else
-                    appendStoredBlockHeader = true;
-            }
-
-            int messageLength = compressedLength + (appendStoredBlockHeader ? 1 : 0);
-            var owner = ArrayPoolMemoryOwner<byte>.Rent(messageLength);
-            if (compressedLength > 0)
-                new ReadOnlyMemory<byte>(compressed, 0, compressedLength).CopyTo(owner.Memory);
-            if (appendStoredBlockHeader)
-                owner.Memory.Span[compressedLength] = 0x00;
-
-            return owner;
         }
 
         private IMemoryOwner<byte> Decompress(ReadOnlyMemory<byte> payload)
         {
-            int inputLength;
+            int maxMessageSize = _maxMessageSize;
+            DeflatePayloadStream input = _inboundCompressed;
+            PooledMessageStream output = _inboundInflated;
             try
             {
-                inputLength = checked(payload.Length + DeflateTail.Length);
-            }
-            catch (OverflowException ex)
-            {
-                throw new WebSocketException(
-                    WebSocketError.DecompressionFailed,
-                    "Compressed payload length overflowed while preparing decompression input.",
-                    ex);
-            }
+                input.Begin(payload);
+                output.Begin(Math.Max(payload.Length, MinInitialCapacity), maxMessageSize);
 
-            byte[] compressedWithTail = ByteArrayPool.Rent(inputLength);
-            byte[] chunk = ByteArrayPool.Rent(16 * 1024);
-
-            try
-            {
-                payload.CopyTo(new Memory<byte>(compressedWithTail, 0, payload.Length));
-                new ReadOnlyMemory<byte>(DeflateTail).CopyTo(
-                    new Memory<byte>(compressedWithTail, payload.Length, DeflateTail.Length));
-
-                using var input = new MemoryStream(compressedWithTail, 0, inputLength, writable: false);
-                using var inflate = new DeflateStream(input, CompressionMode.Decompress, leaveOpen: true);
-                using var output = new MemoryStream();
-
-                int totalRead = 0;
-                while (true)
+                // A new inflater per message: a kept one would let this message refer back into the previous one's
+                // bytes, which server_no_context_takeover rules out (RFC 7692 section 7.1.1.1).
+                using (var inflate = new DeflateStream(input, CompressionMode.Decompress, leaveOpen: true))
                 {
-                    int read = inflate.Read(chunk, 0, chunk.Length);
-                    if (read <= 0)
-                        break;
-
-                    totalRead = checked(totalRead + read);
-                    if (totalRead > _maxMessageSize)
+                    while (true)
                     {
-                        throw new WebSocketException(
-                            WebSocketError.DecompressedMessageTooLarge,
-                            "Decompressed payload exceeds configured MaxMessageSize.");
+                        ArraySegment<byte> free = output.FreeSpace;
+                        if (free.Count > 0)
+                        {
+                            int read = inflate.Read(free.Array, free.Offset, free.Count);
+                            if (read <= 0)
+                                break;
+
+                            output.Advance(read);
+                            continue;
+                        }
+
+                        // Full: one more byte tells a message that ends here from one that needs a larger array or
+                        // breaks the limit.
+                        if (inflate.Read(_inboundNextByte, 0, 1) <= 0)
+                            break;
+
+                        if (output.WrittenLength >= maxMessageSize)
+                        {
+                            throw new WebSocketException(
+                                WebSocketError.DecompressedMessageTooLarge,
+                                "Decompressed payload exceeds configured MaxMessageSize.");
+                        }
+
+                        output.Write(_inboundNextByte, 0, 1);
                     }
-
-                    output.Write(chunk, 0, read);
                 }
 
-                if (!output.TryGetBuffer(out ArraySegment<byte> decompressedSegment) ||
-                    decompressedSegment.Array == null)
-                {
-                    byte[] decompressedFallback = output.ToArray();
-                    var fallbackOwner = ArrayPoolMemoryOwner<byte>.Rent(decompressedFallback.Length);
-                    if (decompressedFallback.Length > 0)
-                    {
-                        new ReadOnlyMemory<byte>(decompressedFallback, 0, decompressedFallback.Length)
-                            .CopyTo(fallbackOwner.Memory);
-                    }
-
-                    return fallbackOwner;
-                }
-
-                int decompressedLength = (int)output.Length;
-                var owner = ArrayPoolMemoryOwner<byte>.Rent(decompressedLength);
-                if (decompressedLength > 0)
-                {
-                    new ReadOnlyMemory<byte>(
-                        decompressedSegment.Array,
-                        decompressedSegment.Offset,
-                        decompressedLength).CopyTo(owner.Memory);
-                }
-
-                return owner;
+                return output.DetachAsOwner();
             }
             finally
             {
-                ByteArrayPool.Return(chunk);
-                ByteArrayPool.Return(compressedWithTail);
+                input.End();
+                output.Release();
             }
-        }
-
-        private static bool HasTail(byte[] buffer, int length, byte[] tail)
-        {
-            if (buffer == null || tail == null)
-                return false;
-
-            if (length < tail.Length)
-                return false;
-
-            int start = length - tail.Length;
-            for (int i = 0; i < tail.Length; i++)
-            {
-                if (buffer[start + i] != tail[i])
-                    return false;
-            }
-
-            return true;
         }
 
         /// <summary>
