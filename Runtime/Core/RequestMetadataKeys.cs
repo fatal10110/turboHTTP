@@ -35,9 +35,8 @@ namespace TurboHTTP.Core
         public const string ProxyDisabled = "turbohttp.proxy.disabled";
 
         /// <summary>
-        /// <see cref="ClientProxyPolicy"/>: the proxy <see cref="UHttpClient"/> resolved for the request and
-        /// the client configuration behind it (#550), so a dispatch to another URI (a redirect hop)
-        /// re-resolves it for that URI (#832). Ignored when <see cref="ProxySettings"/> is set.
+        /// <see cref="ClientProxyPolicy"/>: the proxy configuration of the <see cref="UHttpClient"/> that
+        /// created or sent the request (#550), resolved by each dispatch for the URI it sends (#832). Ignored when <see cref="ProxySettings"/> is set.
         /// </summary>
         internal const string ClientProxyPolicy = "turbohttp.proxy.client_policy";
 

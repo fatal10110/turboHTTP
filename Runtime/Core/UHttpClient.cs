@@ -31,10 +31,17 @@ namespace TurboHTTP.Core
         private readonly bool _ownsInterceptors;
         private readonly IReadOnlyList<IHttpInterceptor> _baseInterceptors;
 
-        // HTTP_PROXY/HTTPS_PROXY/NO_PROXY, read once, by the first request that needs it (#551). Published
-        // once with Interlocked.CompareExchange (a racing loser's copy is dropped); read with Volatile.Read.
-        // Immutable once published.
-        private ProxyEnvironmentSnapshot _proxyEnvironment;
+        // The proxy configuration, with HTTP_PROXY/HTTPS_PROXY/NO_PROXY read once, by the first request that
+        // needs it (#551); every request carries this instance (#565). Published once with
+        // Interlocked.CompareExchange (a racing loser's copy is dropped); read with Volatile.Read. Immutable
+        // once published.
+        private ClientProxyPolicy _proxyPolicy;
+
+        // The policy metadata values, boxed once for all requests (#565). The redirect values are null when
+        // the option was not assigned explicitly (#806).
+        private readonly object _followRedirectsMetadata;
+        private readonly object _maxRedirectsMetadata;
+        private readonly object _allowCleartextMetadata;
 
         // Written only under _pluginLock; read lock-free (volatile) by the send paths.
         private volatile DispatchFunc _pipeline;
@@ -174,6 +181,9 @@ namespace TurboHTTP.Core
                 }
 
                 _options.Proxy?.Validate();
+                _followRedirectsMetadata = _options.ExplicitFollowRedirects;
+                _maxRedirectsMetadata = _options.ExplicitMaxRedirects;
+                _allowCleartextMetadata = _options.AllowCleartext;
                 if (!IsValidPluginShutdownTimeout(_options.PluginShutdownTimeout))
                 {
                     throw new ArgumentOutOfRangeException(
@@ -1248,50 +1258,33 @@ namespace TurboHTTP.Core
         internal void ApplyDefaultMetadata(UHttpRequest request)
         {
             var metadata = request.Metadata;
-            var followRedirects = _options.ExplicitFollowRedirects;
-            if (followRedirects.HasValue && !metadata.ContainsKey(RequestMetadataKeys.FollowRedirects))
-                request.WithMetadata(RequestMetadataKeys.FollowRedirects, followRedirects.Value);
-            var maxRedirects = _options.ExplicitMaxRedirects;
-            if (maxRedirects.HasValue && !metadata.ContainsKey(RequestMetadataKeys.MaxRedirects))
-                request.WithMetadata(RequestMetadataKeys.MaxRedirects, maxRedirects.Value);
+            if (_followRedirectsMetadata != null && !metadata.ContainsKey(RequestMetadataKeys.FollowRedirects))
+                request.WithMetadata(RequestMetadataKeys.FollowRedirects, _followRedirectsMetadata);
+            if (_maxRedirectsMetadata != null && !metadata.ContainsKey(RequestMetadataKeys.MaxRedirects))
+                request.WithMetadata(RequestMetadataKeys.MaxRedirects, _maxRedirectsMetadata);
             if (!metadata.ContainsKey(RequestMetadataKeys.AllowCleartext))
-                request.WithMetadata(RequestMetadataKeys.AllowCleartext, _options.AllowCleartext);
+                request.WithMetadata(RequestMetadataKeys.AllowCleartext, _allowCleartextMetadata);
 
             if (!metadata.ContainsKey(RequestMetadataKeys.ProxyDisabled) &&
                 !metadata.ContainsKey(RequestMetadataKeys.ProxySettings))
             {
-                // #551: the environment is read once per client, and an unusable environment proxy is
-                // stored in the policy and reported by the send (RequestProxyResolver.ResolveForDispatch),
-                // so the request builder (Get, CreateRequest) never throws for it.
-                var proxyEnvironment = GetProxyEnvironment();
-                var resolvedProxy = ProxyEnvironmentResolver.ResolveCore(
-                    request.Uri, _options.Proxy, proxyEnvironment, out var proxyError);
-
-                // #550: the resolved proxy lives only in this internal policy, never under the public
+                // #550: the client's proxy lives only in this internal policy, never under the public
                 // ProxySettings key, so interceptors can neither read its credentials nor mutate the
-                // client's settings for later requests. #832: the transport re-resolves this policy when
-                // it dispatches another URI (a redirect hop), so bypass and scheme rules apply to the
-                // URI actually sent.
-                request.WithMetadata(
-                    RequestMetadataKeys.ClientProxyPolicy,
-                    new ClientProxyPolicy(_options.Proxy, proxyEnvironment, request.Uri, resolvedProxy, proxyError));
+                // client's settings for later requests. The dispatch resolves it for the URI actually sent
+                // (RequestProxyResolver.ResolveForDispatch, #832), and that send also reports an unusable
+                // environment proxy, so the request builder (Get, CreateRequest) never throws for it (#551).
+                request.WithMetadata(RequestMetadataKeys.ClientProxyPolicy, GetProxyPolicy());
             }
         }
 
-        // Null when the client never consults the environment (an explicit Address, or
-        // UseEnvironmentVariables = false), so such a client never reads it.
-        private ProxyEnvironmentSnapshot GetProxyEnvironment()
+        private ClientProxyPolicy GetProxyPolicy()
         {
-            var configured = _options.Proxy;
-            if (configured != null && (configured.Address != null || !configured.UseEnvironmentVariables))
-                return null;
+            var policy = Volatile.Read(ref _proxyPolicy);
+            if (policy != null)
+                return policy;
 
-            var environment = Volatile.Read(ref _proxyEnvironment);
-            if (environment != null)
-                return environment;
-
-            Interlocked.CompareExchange(ref _proxyEnvironment, ProxyEnvironmentSnapshot.Capture(), null);
-            return Volatile.Read(ref _proxyEnvironment);
+            policy = new ClientProxyPolicy(_options.Proxy);
+            return Interlocked.CompareExchange(ref _proxyPolicy, policy, null) ?? policy;
         }
 
         private void DisposeConfiguredInterceptors()
