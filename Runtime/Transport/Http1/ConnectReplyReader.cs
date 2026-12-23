@@ -111,9 +111,10 @@ namespace TurboHTTP.Transport.Http1
         /// the blank line that ends the final header block.
         /// </summary>
         /// <exception cref="UHttpException">
-        /// <see cref="UHttpErrorType.NetworkError"/> on EOF before the header block ends, a malformed
-        /// status line or field line (RFC 9112 sections 4 and 5), more than
-        /// <see cref="Http11ResponseParser.Max1xxResponses"/> interim heads, or input beyond
+        /// <see cref="UHttpErrorType.NetworkError"/> on EOF before the header block ends or a malformed
+        /// status line or field line (RFC 9112 sections 4 and 5); the non-retryable
+        /// <see cref="UHttpErrorType.LimitExceeded"/> (#1729) on more than
+        /// <see cref="Http11ResponseParser.Max1xxResponses"/> interim heads or input beyond
         /// <see cref="MaxLineBytes"/> / <see cref="MaxHeaderBytes"/> (per head).
         /// </exception>
         /// <remarks>
@@ -149,7 +150,7 @@ namespace TurboHTTP.Transport.Http1
                 interimCount++;
                 if (interimCount > Http11ResponseParser.Max1xxResponses)
                 {
-                    throw Fail(
+                    throw LimitFail(
                         "Proxy sent more than " + Http11ResponseParser.Max1xxResponses +
                         " interim 1xx responses before the final CONNECT response.");
                 }
@@ -275,8 +276,9 @@ namespace TurboHTTP.Transport.Http1
         /// whether such a connection can be reused.
         /// </summary>
         /// <exception cref="UHttpException">
-        /// <see cref="UHttpErrorType.NetworkError"/> on EOF inside the body, invalid framing, any
-        /// Transfer-Encoding, or a body larger than <see cref="MaxDrainBytes"/>.
+        /// <see cref="UHttpErrorType.NetworkError"/> on EOF inside the body, invalid framing or any
+        /// Transfer-Encoding; <see cref="UHttpErrorType.LimitExceeded"/> on a body larger than
+        /// <see cref="MaxDrainBytes"/>.
         /// </exception>
         /// <remarks>Cancellation abandons a pending read as <see cref="ReadAsync"/> does (#293).</remarks>
         public static Task DrainBodyAsync(Stream stream, ConnectReply reply, CancellationToken ct)
@@ -312,7 +314,7 @@ namespace TurboHTTP.Transport.Http1
             if (!reply.TryGetContentLength(out var length))
                 throw Fail("Proxy CONNECT response has an invalid Content-Length.");
             if (length > MaxDrainBytes)
-                throw Fail(drainLimitMessage);
+                throw LimitFail(drainLimitMessage);
             if (length == 0)
                 return;
 
@@ -320,13 +322,17 @@ namespace TurboHTTP.Transport.Http1
             await reader.SkipAsync((int)length, ct).ConfigureAwait(false);
         }
 
-        // Every reply fault maps through the shared HTTP/1.1 mapping (#669): a NetworkError whose
-        // inner Http11ResponseException carries the kind.
+        // Every reply fault maps through the shared HTTP/1.1 mapping (#669): a LimitExceeded for a reply
+        // over one of the reader's limits (#1729), else a NetworkError. The inner Http11ResponseException
+        // carries the kind.
         private static readonly string HeaderBudgetMessage =
             "Proxy CONNECT response header block exceeded " + MaxHeaderBytes + " bytes.";
 
         private static UHttpException Fail(string message) =>
             Fail(Http11FailureKind.MalformedResponse, message);
+
+        private static UHttpException LimitFail(string message) =>
+            Fail(Http11FailureKind.LimitExceeded, message);
 
         private static UHttpException Fail(Http11FailureKind kind, string message) =>
             Http11Failure.ResponseFailure(kind, message);
@@ -426,13 +432,13 @@ namespace TurboHTTP.Transport.Http1
             {
                 _budget -= bytes;
                 if (_budget < 0)
-                    throw Fail(_budgetMessage);
+                    throw LimitFail(_budgetMessage);
             }
 
             private void Append(ref int count, byte value)
             {
                 if (count >= MaxLineBytes)
-                    throw Fail("Proxy CONNECT response line exceeded " + MaxLineBytes + " bytes.");
+                    throw LimitFail("Proxy CONNECT response line exceeded " + MaxLineBytes + " bytes.");
                 _line[count++] = value;
             }
         }
