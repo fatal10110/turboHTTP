@@ -73,19 +73,14 @@ namespace TurboHTTP.Tests.WebSocket
                 await writer.WriteBinaryAsync(stream, payload, CancellationToken.None).ConfigureAwait(false);
                 stream.Position = 0;
 
-                using var first = await reader.ReadAsync(stream, fragmentedMessageInProgress: false, CancellationToken.None)
-                    .ConfigureAwait(false);
-                using var second = await reader.ReadAsync(stream, fragmentedMessageInProgress: true, CancellationToken.None)
-                    .ConfigureAwait(false);
-                using var third = await reader.ReadAsync(stream, fragmentedMessageInProgress: true, CancellationToken.None)
-                    .ConfigureAwait(false);
+                var frames = await ReadHeadersAsync(reader, stream, 3).ConfigureAwait(false);
 
-                Assert.AreEqual(WebSocketOpcode.Binary, first.Frame.Opcode);
-                Assert.AreEqual(WebSocketOpcode.Continuation, second.Frame.Opcode);
-                Assert.AreEqual(WebSocketOpcode.Continuation, third.Frame.Opcode);
-                Assert.IsFalse(first.Frame.IsFinal);
-                Assert.IsFalse(second.Frame.IsFinal);
-                Assert.IsTrue(third.Frame.IsFinal);
+                Assert.AreEqual(WebSocketOpcode.Binary, frames[0].Opcode);
+                Assert.AreEqual(WebSocketOpcode.Continuation, frames[1].Opcode);
+                Assert.AreEqual(WebSocketOpcode.Continuation, frames[2].Opcode);
+                Assert.IsFalse(frames[0].IsFinal);
+                Assert.IsFalse(frames[1].IsFinal);
+                Assert.IsTrue(frames[2].IsFinal);
             });
         }
 
@@ -107,17 +102,26 @@ namespace TurboHTTP.Tests.WebSocket
                     rsvBits: 0x40).ConfigureAwait(false);
                 stream.Position = 0;
 
-                using var first = await reader.ReadAsync(stream, fragmentedMessageInProgress: false, CancellationToken.None)
-                    .ConfigureAwait(false);
-                using var second = await reader.ReadAsync(stream, fragmentedMessageInProgress: true, CancellationToken.None)
-                    .ConfigureAwait(false);
-                using var third = await reader.ReadAsync(stream, fragmentedMessageInProgress: true, CancellationToken.None)
-                    .ConfigureAwait(false);
+                var frames = await ReadHeadersAsync(reader, stream, 3).ConfigureAwait(false);
 
-                Assert.IsTrue(first.Frame.IsRsv1Set);
-                Assert.IsFalse(second.Frame.IsRsv1Set);
-                Assert.IsFalse(third.Frame.IsRsv1Set);
+                Assert.IsTrue(frames[0].IsRsv1Set);
+                Assert.IsFalse(frames[1].IsRsv1Set);
+                Assert.IsFalse(frames[2].IsRsv1Set);
             });
+        }
+
+        /// <summary>The frames of one message; their payloads are released, only the header fields count.</summary>
+        private static async Task<WebSocketFrame[]> ReadHeadersAsync(WebSocketFrameReader reader, Stream stream, int count)
+        {
+            var frames = new WebSocketFrame[count];
+            for (int i = 0; i < count; i++)
+            {
+                using var lease = await reader.ReadAsync(stream, fragmentedMessageInProgress: i > 0, CancellationToken.None)
+                    .ConfigureAwait(false);
+                frames[i] = lease.Frame;
+            }
+
+            return frames;
         }
 
         [Test]
@@ -168,18 +172,13 @@ namespace TurboHTTP.Tests.WebSocket
                 using var reader = new WebSocketFrameReader(allowedRsvMask: 0x40, rejectMaskedServerFrames: false);
                 var assembler = new MessageAssembler();
 
-                using var firstLease = await reader.ReadAsync(stream, fragmentedMessageInProgress: false, CancellationToken.None)
+                using var firstLease = await reader.ReadAsync(stream, assembler, CancellationToken.None)
                     .ConfigureAwait(false);
                 bool completed = assembler.TryAssemble(firstLease, out var _);
                 Assert.IsFalse(completed);
 
-                using var secondLease = await reader.ReadAsync(stream, fragmentedMessageInProgress: true, CancellationToken.None)
-                    .ConfigureAwait(false);
-
-                var ex = Assert.Throws<WebSocketProtocolException>(() =>
-                {
-                    assembler.TryAssemble(secondLease, out var _);
-                });
+                var ex = AssertAsync.ThrowsAsync<WebSocketProtocolException>(
+                    () => reader.ReadAsync(stream, assembler, CancellationToken.None).AsTask());
 
                 Assert.AreEqual(WebSocketError.ProtocolViolation, ex.Error);
             });

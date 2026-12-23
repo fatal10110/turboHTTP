@@ -285,7 +285,7 @@ namespace TurboHTTP.WebSocket
 
                     var frameLease = await _frameReader.ReadAsync(
                         stream,
-                        _messageAssembler.FragmentedMessageInProgress,
+                        _messageAssembler,
                         ct).ConfigureAwait(false);
 
                     if (frameLease == null)

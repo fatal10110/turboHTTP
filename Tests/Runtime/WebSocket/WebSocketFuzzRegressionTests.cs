@@ -53,12 +53,11 @@ namespace TurboHTTP.Tests.WebSocket
                     rejectMaskedServerFrames: true, maxMessageSize: MaxMessageSize);
                 var assembler = new MessageAssembler(MaxMessageSize, 64);
                 using var deflate = NegotiatedDeflate();
-                bool fragmented = false;
                 try
                 {
                     while (true)
                     {
-                        var lease = await reader.ReadAsync(stream, fragmented, CancellationToken.None);
+                        var lease = await reader.ReadAsync(stream, assembler, CancellationToken.None);
                         if (lease == null)
                             return;
 
@@ -66,8 +65,6 @@ namespace TurboHTTP.Tests.WebSocket
                         Assert.LessOrEqual(frame.PayloadLength, MaxFrameSize);
                         if (frame.IsControlFrame)
                             Assert.IsTrue(frame.IsFinal && frame.PayloadLength <= 125, "invalid control frame accepted");
-                        else
-                            fragmented = !frame.IsFinal;
 
                         if (!assembler.TryAssemble(lease, out var message))
                             continue;

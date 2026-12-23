@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Net;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
@@ -27,6 +28,13 @@ namespace TurboHTTP.Middleware
         internal const string ResponseObserversStateKey = RedirectHopObservers.ObserversStateKey;
         internal const string ActiveScopeDepthStateKey = RedirectHopObservers.ActiveScopeDepthStateKey;
 
+        // Values of _outcome besides the ExceptionDispatchInfo of a failure.
+        private static readonly object Succeeded = new object();
+        private static readonly object Canceled = new object();
+
+        // The scope depths of a pipeline with up to two redirect interceptors, boxed once (#794).
+        private static readonly object[] BoxedDepths = { 0, 1, 2 };
+
         private readonly IHttpHandler _inner;
         private readonly DispatchFunc _dispatch;
         private readonly RedirectInterceptor.RedirectOptions _options;
@@ -38,9 +46,14 @@ namespace TurboHTTP.Middleware
         // The chain's site for cookies (RFC 6265bis section 5.2): the first request's URI. Every hop's
         // RequestMetadataKeys.IsCrossSiteRequest is a site comparison against it (#801).
         private readonly Uri _siteForCookies;
-        private readonly HashSet<string> _visitedTargets = new HashSet<string>(StringComparer.Ordinal);
-        private readonly TaskCompletionSource<object> _completion =
-            new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // Loop keys of the followed hops; null until the first redirect (#794).
+        private HashSet<string> _visitedTargets;
+
+        // How the chain ended: null while it runs, then Succeeded, Canceled or the ExceptionDispatchInfo of the
+        // failure. The first outcome wins (compare-exchange): a callback may run on another thread than the chain.
+        // It is read only after the dispatch that could set it has returned, so nothing has to wait for it (#794).
+        private object _outcome;
 
         // Hop observers registered outside this redirect interceptor; those that are also
         // IRedirectResponseObserver get the hop responses too.
@@ -53,6 +66,10 @@ namespace TurboHTTP.Middleware
         private UHttpRequest _pendingHop;
         private int _redirectCount;
         private bool _sawInnerRequestStart;
+
+        // A final response reached the handlers above, so its hop is UHttpResponse.Request. Written in the hop's
+        // response callback, read after its dispatch task completed, like _pendingHop.
+        private bool _deliveredResponse;
 
         internal RedirectHandler(
             IHttpHandler inner,
@@ -97,17 +114,46 @@ namespace TurboHTTP.Middleware
         /// <summary>Marks a redirect interceptor as running on <paramref name="context"/>.</summary>
         internal static void EnterRedirectScope(RequestContext context)
         {
-            context.SetState(ActiveScopeDepthStateKey, context.GetState(ActiveScopeDepthStateKey, 0) + 1);
+            SetScopeDepth(context, context.GetState(ActiveScopeDepthStateKey, 0) + 1);
         }
 
         /// <summary>Ends the scope opened by <see cref="EnterRedirectScope"/>.</summary>
         internal static void ExitRedirectScope(RequestContext context)
         {
             var depth = context.GetState(ActiveScopeDepthStateKey, 0);
-            context.SetState(ActiveScopeDepthStateKey, depth > 0 ? depth - 1 : 0);
+            SetScopeDepth(context, depth > 0 ? depth - 1 : 0);
         }
 
-        internal Task Completion => _completion.Task;
+        private static void SetScopeDepth(RequestContext context, int depth)
+        {
+            context.SetState(ActiveScopeDepthStateKey, depth < BoxedDepths.Length ? BoxedDepths[depth] : depth);
+        }
+
+        /// <summary>True once the chain has an outcome: a delivered response, a failure or a cancellation.</summary>
+        internal bool IsCompleted => Volatile.Read(ref _outcome) != null;
+
+        /// <summary>
+        /// Throws the failure or the cancellation the chain ended with. An error already reported through
+        /// <see cref="IHttpHandler.OnResponseError"/> is not thrown again.
+        /// </summary>
+        internal void ThrowIfFailed()
+        {
+            var outcome = Volatile.Read(ref _outcome);
+            if (outcome is ExceptionDispatchInfo failure)
+                failure.Throw();
+            if (ReferenceEquals(outcome, Canceled))
+                throw new TaskCanceledException();
+        }
+
+        private void TryComplete(object outcome)
+        {
+            Interlocked.CompareExchange(ref _outcome, outcome, null);
+        }
+
+        private void TryFail(Exception exception)
+        {
+            TryComplete(ExceptionDispatchInfo.Capture(exception));
+        }
 
         public void OnRequestStart(UHttpRequest request, RequestContext context)
         {
@@ -121,6 +167,8 @@ namespace TurboHTTP.Middleware
             IResponseBodySource body,
             RequestContext context)
         {
+            // The next hop until it is recorded for dispatch: disposed here when anything before that fails.
+            UHttpRequest unrecordedHop = null;
             try
             {
                 Uri targetUri;
@@ -131,11 +179,12 @@ namespace TurboHTTP.Middleware
                         try
                         {
                             await _inner.OnResponseStartAsync(statusCode, headers, body, context).ConfigureAwait(false);
-                            _completion.TrySetResult(null);
+                            _deliveredResponse = true;
+                            TryComplete(Succeeded);
                         }
                         catch (Exception ex)
                         {
-                            _completion.TrySetException(ex);
+                            TryFail(ex);
                             throw;
                         }
 
@@ -177,6 +226,7 @@ namespace TurboHTTP.Middleware
                 var loopKey = RedirectInterceptor.BuildLoopKey(
                     RedirectInterceptor.ResolveFollowUpMethod(_currentRequest.Method, (HttpStatusCode)statusCode),
                     targetUri);
+                _visitedTargets ??= new HashSet<string>(StringComparer.Ordinal);
                 if (!_visitedTargets.Add(loopKey))
                 {
                     await DiscardBodyAsync(body).ConfigureAwait(false);
@@ -199,6 +249,7 @@ namespace TurboHTTP.Middleware
                         crossOrigin,
                         _options.CrossOriginStrippedHeaders,
                         _siteForCookies);
+                    unrecordedHop = newRequest;
 
                     if (_options.EnforceRedirectTotalTimeout)
                         newRequest = RedirectInterceptor.ApplyTotalRedirectTimeoutBudget(newRequest, context, _totalTimeoutBudget);
@@ -232,14 +283,19 @@ namespace TurboHTTP.Middleware
                 // hop's resources until its dispatch returns. RunPendingHopsAsync dispatches it
                 // after that (#797).
                 _pendingHop = newRequest;
+                unrecordedHop = null;
             }
             catch (OperationCanceledException)
             {
-                _completion.TrySetCanceled();
+                TryComplete(Canceled);
             }
             catch (UHttpException ex)
             {
                 CompleteWithError(ex, context);
+            }
+            finally
+            {
+                unrecordedHop?.Dispose();
             }
         }
 
@@ -254,19 +310,21 @@ namespace TurboHTTP.Middleware
         /// interceptors inside the redirect interceptor hold before the next hop starts. Called by
         /// <see cref="RedirectInterceptor"/> once its first <c>next</c> call has returned.
         /// A dispatch (the first one included) that returns with neither a terminal callback nor a
-        /// recorded hop fails <see cref="Completion"/> instead of leaving it pending (#799).
+        /// recorded hop fails the chain (#799); the chain always has an outcome when the task ends.
+        /// A hop is disposed once its dispatch has returned (its upload may outlive its response), unless it is the
+        /// one whose response was delivered. The received request is never disposed here.
         /// </summary>
         internal async Task RunPendingHopsAsync()
         {
             while (true)
             {
-                if (_completion.Task.IsCompleted)
+                if (IsCompleted)
                     return;
 
                 var hop = _pendingHop;
                 if (hop == null)
                 {
-                    _completion.TrySetException(new InvalidOperationException(
+                    TryFail(new InvalidOperationException(
                         "Redirect pipeline completed without delivering a terminal callback."));
                     return;
                 }
@@ -278,15 +336,37 @@ namespace TurboHTTP.Middleware
                 }
                 catch (OperationCanceledException)
                 {
-                    _completion.TrySetCanceled();
+                    TryComplete(Canceled);
+                    ReleaseHop(hop);
                     return;
                 }
                 catch (Exception ex)
                 {
                     CompleteWithDispatchException(ex);
+                    ReleaseHop(hop);
                     return;
                 }
+
+                ReleaseHop(hop);
             }
+        }
+
+        // Called once the dispatch of the hop has returned.
+        private void ReleaseHop(UHttpRequest hop)
+        {
+            if (_deliveredResponse)
+                return;
+
+            // A body an inner interceptor put on this hop is sent by the next one too.
+            _pendingHop?.TakeSharedContentFrom(hop);
+            hop.Dispose();
+        }
+
+        /// <summary>Disposes a recorded hop that is not dispatched because the chain ended first.</summary>
+        internal void DisposeUndispatchedHop()
+        {
+            _pendingHop?.Dispose();
+            _pendingHop = null;
         }
 
         private void NotifyResponseObservers(HttpHeaders headers, RequestContext context)
@@ -317,17 +397,17 @@ namespace TurboHTTP.Middleware
             try
             {
                 _inner.OnResponseError(error, context);
-                _completion.TrySetResult(null);
+                TryComplete(Succeeded);
             }
             catch (Exception ex)
             {
-                _completion.TrySetException(ex);
+                TryFail(ex);
             }
         }
 
         private void CompleteWithDispatchException(Exception exception)
         {
-            if (_completion.Task.IsCompleted)
+            if (IsCompleted)
                 return;
 
             if (exception is HandlerCallbackException handlerCallback && handlerCallback.InnerException != null)
@@ -345,7 +425,7 @@ namespace TurboHTTP.Middleware
                 return;
             }
 
-            _completion.TrySetException(exception ?? mapped);
+            TryFail(exception ?? mapped);
         }
 
         // RFC 9110 section 15.4: a redirect's content is informational. Bounded in bytes as well as

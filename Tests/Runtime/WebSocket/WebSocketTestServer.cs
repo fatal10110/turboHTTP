@@ -313,7 +313,7 @@ namespace TurboHTTP.Tests.WebSocket
                     {
                         var frameLease = await frameReader.ReadAsync(
                             stream,
-                            assembler.FragmentedMessageInProgress,
+                            assembler,
                             ct).ConfigureAwait(false);
 
                         if (frameLease == null)
