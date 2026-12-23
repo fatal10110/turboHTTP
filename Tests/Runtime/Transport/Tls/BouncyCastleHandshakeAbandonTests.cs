@@ -126,12 +126,12 @@ namespace TurboHTTP.Tests.Transport.Tls
                 failure = await CaptureAsync(wrap).ConfigureAwait(false);
             }, Guard);
 
-            // The read finally fails. The handshake aborts (disposing the stream once more) and its
-            // fault reaches the provider's observer, which disposes the stream again after reading
-            // the fault: two disposals after the read ended mean the abandoned task has ended.
+            // The read finally fails. The handshake's fault reaches the provider's observer, which disposes
+            // the stream after reading the fault: a disposal after the read ended means the abandoned task
+            // has ended (the TLS stream itself disposed the inner stream once, when it was abandoned, #909).
             stream.FailRead(marker);
             Assert.IsTrue(
-                SpinWait.SpinUntil(() => stream.DisposeCallsAfterReadEnded >= 2, Guard),
+                SpinWait.SpinUntil(() => stream.DisposeCallsAfterReadEnded >= 1, Guard),
                 "The abandoned handshake did not end after its read failed.");
             return failure;
         }
