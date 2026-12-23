@@ -1,0 +1,25 @@
+{
+  "name": "TurboHTTP.Tests.NoBootstrap",
+  "rootNamespace": "TurboHTTP.Tests.NoBootstrap",
+  "references": [
+    "TurboHTTP.Core",
+    "TurboHTTP.Transport",
+    "TurboHTTP.WebSocket",
+    "TurboHTTP.WebSocket.Transport",
+    "TurboHTTP.JSON",
+    "TurboHTTP.Unity",
+    "UnityEngine.TestRunner",
+    "UnityEditor.TestRunner"
+  ],
+  "includePlatforms": [],
+  "excludePlatforms": ["WebGL"],
+  "allowUnsafeCode": false,
+  "overrideReferences": true,
+  "precompiledReferences": [
+    "nunit.framework.dll"
+  ],
+  "autoReferenced": false,
+  "defineConstraints": ["UNITY_INCLUDE_TESTS"],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

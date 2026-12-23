@@ -25,10 +25,27 @@ namespace TurboHTTP
     /// <see cref="AlwaysLinkAssemblyAttribute"/> so UnityLinker processes it although no other
     /// assembly references it, and <see cref="PreserveAttribute"/> then keeps this type and method
     /// under every managed stripping level. A transport registered later (for example from
-    /// <c>BeforeSceneLoad</c>) replaces this default; projects that strip or exclude this assembly
-    /// call <c>RawSocketTransport.EnsureRegistered()</c>,
-    /// <c>RawSocketWebSocketTransport.EnsureRegistered()</c> and (on Android)
-    /// <c>AndroidCleartextTrafficPolicy.EnsureRegistered()</c> at startup instead.
+    /// <c>BeforeSceneLoad</c>) replaces this default.
+    /// <para>
+    /// The scripting define <c>TURBOHTTP_NO_BOOTSTRAP</c> (Player Settings, per build target) leaves this
+    /// assembly out (#874). Such a project calls what it needs itself, from its own
+    /// <c>[RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]</c> method
+    /// (and <c>[InitializeOnLoadMethod]</c> for Editor code outside play mode):
+    /// </para>
+    /// <list type="bullet">
+    /// <item><description><see cref="RawSocketTransport.EnsureRegistered"/>: always, or
+    /// <c>new UHttpClient()</c> has no transport.</description></item>
+    /// <item><description><see cref="AndroidCleartextTrafficPolicy.EnsureRegistered"/>: always when the
+    /// project builds for Android. Without it <c>AllowCleartext = true</c> can permit cleartext to every
+    /// host, whatever the app's network security configuration says.</description></item>
+    /// <item><description><see cref="RawSocketWebSocketTransport.EnsureRegistered"/>: only with
+    /// WebSockets.</description></item>
+    /// <item><description><see cref="JsonModuleRegistration.EnsureRegistered"/>: only with OAuth, the
+    /// JSON mocks, <c>GetJsonCoroutine&lt;T&gt;</c> or WebSocket JSON messages.</description></item>
+    /// <item><description><see cref="JsonSerializer.SetDefault"/>: for custom types.
+    /// <see cref="JsonUtilitySerializer"/> is part of this assembly and is left out with it, so the
+    /// default stays the built-in LiteJson serializer.</description></item>
+    /// </list>
     /// </remarks>
     [Preserve]
     internal static class TurboHttpBootstrap

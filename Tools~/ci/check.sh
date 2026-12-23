@@ -75,6 +75,7 @@ if [ "$full" = 1 ]; then
   python3 "Tools~/ci/test_banned_symbols.py" -q || fail "banned-symbol (sync-over-async) gate test"
   python3 "Tools~/ci/test_fuzz_minimize.py" -q || fail "fuzz corpus minimization test"
   python3 "Tools~/ci/test_shadow_build_tests.py" -q || fail "shadow build of Tests/ (Unity NUnit) and define variant gate test"
+  python3 "Tools~/ci/test_no_bootstrap.py" -q || fail "TURBOHTTP_NO_BOOTSTRAP opt-out test"
   python3 "Tools~/ci/test_check_repo_asmdef.py" -q || fail "asmdef and native plugin invariant test"
   python3 "Tools~/ci/test_il2cpp_filter_check.py" -q || fail "il2cppfilter invariant test"
   python3 "Tools~/ci/test_test_determinism_checks.py" -q || fail "swallowedassert and delayassert invariant test"

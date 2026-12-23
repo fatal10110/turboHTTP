@@ -16,7 +16,7 @@
     "nunit.framework.dll"
   ],
   "autoReferenced": false,
-  "defineConstraints": ["UNITY_INCLUDE_TESTS"],
+  "defineConstraints": ["UNITY_INCLUDE_TESTS", "!TURBOHTTP_NO_BOOTSTRAP"],
   "versionDefines": [],
   "noEngineReferences": false
 }
