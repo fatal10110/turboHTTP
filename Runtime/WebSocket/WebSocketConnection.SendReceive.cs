@@ -696,7 +696,11 @@ namespace TurboHTTP.WebSocket
 
             // Zero means no limit, as in CloseCoreAsync (#1122): only ct (close or dispose) ends the wait.
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(GetCloseHandshakeLimit(_options));
+            var timerHook = TransportCloseTimerTestHook;
+            if (timerHook != null)
+                timerHook(timeoutCts);
+            else
+                timeoutCts.CancelAfter(GetCloseHandshakeLimit(_options));
 
             // Disposing the stream faults a read the platform does not cancel (#226), so the read below
             // always completes before its buffer is returned. The read is the receive loop's: it is

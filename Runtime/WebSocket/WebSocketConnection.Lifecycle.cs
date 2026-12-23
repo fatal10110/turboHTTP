@@ -56,6 +56,13 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <summary>
+        /// Tests only (#1738): takes the place of the <c>CloseHandshakeTimeout</c> timer in the wait for the
+        /// server to close the TCP connection. It receives that wait's source before its first read starts;
+        /// cancelling the source is the timeout. Set before connecting; null otherwise.
+        /// </summary>
+        internal Action<CancellationTokenSource> TransportCloseTimerTestHook { get; set; }
+
+        /// <summary>
         /// How long <see cref="DisposeAsync"/> waits for the closing handshake before it aborts: the configured
         /// <see cref="WebSocketConnectionOptions.CloseHandshakeTimeout"/> (#1122). Zero means no limit for
         /// <see cref="CloseAsync"/>, but disposal must not hang on a silent peer, so it falls back to the default.
