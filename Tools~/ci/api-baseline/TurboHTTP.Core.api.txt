@@ -65,6 +65,7 @@ public sealed class TurboHTTP.Core.Http2Options
   public TurboHTTP.Core.Http2Options Clone()
   public bool EnableHttp2ThroughConnectTunnels { get; set; }
   public bool EnablePush { get; set; }
+  public bool Enabled { get; set; }
   public int InitialWindowSize { get; set; }
   public int MaxConcurrentStreams { get; set; }
   public int MaxConnectionsPerOrigin { get; set; }

@@ -316,7 +316,9 @@ namespace TurboHTTP.Transport.Proxy
         /// (the stale retry, #831) opens new proxy connections only, for the first connection and for
         /// the authenticated reconnect after a Basic 407 alike. A forward-proxy connection
         /// (<paramref name="establishTunnel"/> false) with <paramref name="targetHost"/> set counts its
-        /// per-host permit per origin (<see cref="BuildForwardProxyPermitKey"/>, #1504).
+        /// per-host permit per origin (<see cref="BuildForwardProxyPermitKey"/>, #1504). With
+        /// <paramref name="offerHttp2"/> false a new tunnel offers only <c>http/1.1</c> whatever the option
+        /// says (an origin that answered HTTP_1_1_REQUIRED, #707).
         /// </summary>
         internal async Task<ConnectionLease> AcquirePreparedLeaseAsync(
             string proxyHost,
@@ -328,7 +330,8 @@ namespace TurboHTTP.Transport.Proxy
             ProxySettings proxy,
             RequestContext context,
             CancellationToken ct,
-            bool skipIdle = false)
+            bool skipIdle = false,
+            bool offerHttp2 = true)
         {
             // The tunnel's TLS provider before any proxy connection (#827, #934): a backend the build
             // lacks or this platform cannot use fails as a TlsHandshakeException with no socket opened.
@@ -414,7 +417,8 @@ namespace TurboHTTP.Transport.Proxy
                                     proxy,
                                     includeAuth,
                                     ct,
-                                    tunnelTlsProvider)
+                                    tunnelTlsProvider,
+                                    offerHttp2)
                                 .ConfigureAwait(false);
                         }
                         catch (Exception ex) when (ConnectionCancellation.IsFailureFromCancellation(ex, ct))
@@ -507,7 +511,8 @@ namespace TurboHTTP.Transport.Proxy
             ProxySettings proxy,
             bool includeAuth,
             CancellationToken ct,
-            ITlsProvider tlsProvider = null)
+            ITlsProvider tlsProvider = null,
+            bool offerHttp2 = true)
         {
             var authority = BuildAuthority(targetHost, targetPort);
 
@@ -525,12 +530,12 @@ namespace TurboHTTP.Transport.Proxy
             if (response.IsTunnelEstablished)
             {
                 tlsProvider ??= _pool.ResolveTlsProvider();
-                // HTTP/2 is offered inside the tunnel only when enabled (#103); RFC 9113 section 3.2
-                // selects h2 over TLS only through ALPN.
+                // HTTP/2 is offered inside the tunnel only when enabled (#103) and not refused by the origin
+                // (#707); RFC 9113 section 3.2 selects h2 over TLS only through ALPN.
                 var tlsResult = await tlsProvider.WrapAsync(
                     negotiation.Tunnel,
                     targetHost,
-                    ConnectTunnelAlpnProtocols,
+                    offerHttp2 ? ConnectTunnelAlpnProtocols : AlpnProtocols.Http11Only,
                     ct).ConfigureAwait(false);
 
                 // The SslStream provider records its own viability diagnostics (#935).
