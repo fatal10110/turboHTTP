@@ -148,6 +148,34 @@ namespace TurboHTTP.Tests.Transport.Http2
             });
         }
 
+        /// <summary>#1696: the dispatch's claim and the response start exclude each other.</summary>
+        [TestCase(true)]
+        [TestCase(false)]
+        public void StreamOutcome_DispatchClaimAndResponseStart_OnlyTheFirstWins(bool claimFirst)
+        {
+            AssertAsync.Run(async () =>
+            {
+                var (stream, handler, connection) = CreateOutcomeStream();
+
+                bool claimed = claimFirst && stream.TryClaimUnreportedFailure();
+                bool started = stream.TryStartResponse(200, new HttpHeaders(), 5, endStream: false);
+                if (!claimFirst)
+                    claimed = stream.TryClaimUnreportedFailure();
+
+                Assert.AreEqual(claimFirst, claimed, "the dispatch reports only when no response started");
+                Assert.AreEqual(!claimFirst, started, "no response starts once the dispatch reports");
+                if (started)
+                {
+                    await stream.CompletionTask;
+                    await stream.ResponseBodySource.DisposeAsync();
+                }
+
+                Assert.AreEqual(started ? 1 : 0, handler.StartCount);
+                Assert.AreEqual(0, handler.ErrorCount);
+                connection.Dispose();
+            });
+        }
+
         // --- #1308: an off-loop reset is tracked before the stream leaves the active map ---
 
         [Test]

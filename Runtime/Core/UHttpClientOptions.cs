@@ -39,8 +39,12 @@ namespace TurboHTTP.Core
         /// Default timeout for requests. Defaults to 30 seconds in the Editor and on desktop, and 45 seconds on
         /// iOS and Android players.
         /// Can be overridden per-request via <see cref="UHttpRequest.WithTimeout(TimeSpan)"/>.
-        /// For streaming responses the timeout ends when the response headers arrive; body reads are
-        /// not bounded, so pass a <see cref="System.Threading.CancellationToken"/> to bound them.
+        /// For streaming responses the timeout ends when the response headers arrive or, over HTTP/2, when the
+        /// upload of the request body ends, if that is later: a timeout that expires during such an upload stops
+        /// it and fails a response body that is not complete yet with <see cref="UHttpErrorType.Timeout"/>.
+        /// Later body reads are not bounded by it, so pass a
+        /// <see cref="System.Threading.CancellationToken"/> to bound them, or set
+        /// <see cref="StreamingOptions.StreamingResponseIdleTimeoutMs"/>.
         /// </summary>
         /// <exception cref="ArgumentOutOfRangeException">The value is zero, negative (other than
         /// <see cref="System.Threading.Timeout.InfiniteTimeSpan"/>) or above <see cref="int.MaxValue"/>
