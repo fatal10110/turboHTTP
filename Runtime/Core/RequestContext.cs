@@ -46,15 +46,18 @@ namespace TurboHTTP.Core
         private static readonly double TimeSpanTicksPerTimestamp = (double)TimeSpan.TicksPerSecond / Stopwatch.Frequency;
         private readonly long _startTimestamp;
         private long _clock;
-        private readonly List<TimelineEvent> _timeline;
-        private readonly Dictionary<string, object> _state;
-        private readonly object _lock = new object();
+
+        private static readonly IReadOnlyDictionary<string, object> EmptyState =
+            new ReadOnlyDictionary<string, object>(new Dictionary<string, object>());
+        private static readonly object BoxedTrue = true;
+        private static readonly object BoxedFalse = false;
+
+        // The timeline and state (#553): null until the first write and again after Clear. The storage is pooled and
+        // is its own lock, so a request nobody observes allocates nothing here. The field goes from null to a storage
+        // by compare-exchange, and back to null only under that storage's lock. Use it only through EnterStorage.
+        private Storage _storage;
         // 0 = live, 1 = completed by CompleteAfterResponse. Set once with Interlocked.Exchange.
         private int _completed;
-        private TimelineEvent[] _timelineSnapshot;
-        private bool _timelineSnapshotDirty;
-        private IReadOnlyDictionary<string, object> _stateSnapshot;
-        private bool _stateSnapshotDirty;
         private volatile UHttpRequest _request;
 
         /// <summary> Gets the current HTTP request. </summary>
@@ -65,15 +68,17 @@ namespace TurboHTTP.Core
         {
             get
             {
-                lock (_lock)
-                {
-                    if (_timelineSnapshotDirty)
-                    {
-                        _timelineSnapshot = _timeline.ToArray();
-                        _timelineSnapshotDirty = false;
-                    }
+                var storage = EnterStorage(create: false);
+                if (storage == null)
+                    return Array.Empty<TimelineEvent>();
 
-                    return _timelineSnapshot;
+                try
+                {
+                    return storage.GetTimeline();
+                }
+                finally
+                {
+                    Monitor.Exit(storage);
                 }
             }
         }
@@ -83,16 +88,17 @@ namespace TurboHTTP.Core
         {
             get
             {
-                lock (_lock)
-                {
-                    if (_stateSnapshotDirty)
-                    {
-                        _stateSnapshot = new ReadOnlyDictionary<string, object>(
-                            new Dictionary<string, object>(_state));
-                        _stateSnapshotDirty = false;
-                    }
+                var storage = EnterStorage(create: false);
+                if (storage == null)
+                    return EmptyState;
 
-                    return _stateSnapshot;
+                try
+                {
+                    return storage.GetState();
+                }
+                finally
+                {
+                    Monitor.Exit(storage);
                 }
             }
         }
@@ -113,13 +119,6 @@ namespace TurboHTTP.Core
             _request = request ?? throw new ArgumentNullException(nameof(request));
             _startTimestamp = Stopwatch.GetTimestamp();
             _clock = _startTimestamp;
-            _timeline = new List<TimelineEvent>();
-            _state = new Dictionary<string, object>();
-            _timelineSnapshot = Array.Empty<TimelineEvent>();
-            _timelineSnapshotDirty = false;
-            _stateSnapshot = new ReadOnlyDictionary<string, object>(
-                new Dictionary<string, object>());
-            _stateSnapshotDirty = false;
         }
 
         internal static RequestContext CreateForBackground(UHttpRequest request)
@@ -132,11 +131,15 @@ namespace TurboHTTP.Core
         /// </summary>
         public void RecordEvent(string eventName, Dictionary<string, object> data = null)
         {
-            var evt = new TimelineEvent(eventName, Elapsed, data);
-            lock (_lock)
+            var evt = new EventRecord(eventName, Elapsed, data);
+            var storage = EnterStorage(create: true);
+            try
             {
-                _timeline.Add(evt);
-                _timelineSnapshotDirty = true;
+                storage.Events.Add(evt);
+            }
+            finally
+            {
+                Monitor.Exit(storage);
             }
         }
 
@@ -243,11 +246,25 @@ namespace TurboHTTP.Core
         /// </summary>
         public void SetState(string key, object value)
         {
-            lock (_lock)
+            if (key == null)
+                throw new ArgumentNullException(nameof(key));
+
+            var storage = EnterStorage(create: true);
+            try
             {
-                _state[key] = value;
-                _stateSnapshotDirty = true;
+                storage.State[key] = value;
+                storage.StateSnapshot = null;
             }
+            finally
+            {
+                Monitor.Exit(storage);
+            }
+        }
+
+        /// <summary>Stores a flag without boxing it again; readers see the same <see cref="bool"/> value.</summary>
+        internal void SetState(string key, bool value)
+        {
+            SetState(key, value ? BoxedTrue : BoxedFalse);
         }
 
         /// <summary>
@@ -255,13 +272,22 @@ namespace TurboHTTP.Core
         /// </summary>
         public T GetState<T>(string key, T defaultValue = default)
         {
-            lock (_lock)
-            {
-                if (_state.TryGetValue(key, out var value) && value is T typedValue)
-                {
-                    return typedValue;
-                }
+            if (key == null)
+                throw new ArgumentNullException(nameof(key));
+
+            var storage = EnterStorage(create: false);
+            if (storage == null)
                 return defaultValue;
+
+            try
+            {
+                return storage.State.TryGetValue(key, out var value) && value is T typedValue
+                    ? typedValue
+                    : defaultValue;
+            }
+            finally
+            {
+                Monitor.Exit(storage);
             }
         }
 
@@ -321,15 +347,130 @@ namespace TurboHTTP.Core
         /// </summary>
         internal void Clear()
         {
-            lock (_lock)
+            var storage = EnterStorage(create: false);
+            if (storage == null)
+                return;
+
+            try
             {
-                _timeline.Clear();
+                Volatile.Write(ref _storage, null);
+                storage.Reset();
+            }
+            finally
+            {
+                Monitor.Exit(storage);
+            }
+
+            Storage.Pool.Return(storage);
+        }
+
+        /// <summary>
+        /// Returns this context's storage with its lock held; the caller releases it with <see cref="Monitor.Exit"/>.
+        /// Without <paramref name="create"/> it returns null, and holds no lock, when nothing is stored.
+        /// </summary>
+        private Storage EnterStorage(bool create)
+        {
+            while (true)
+            {
+                var storage = Volatile.Read(ref _storage);
+                if (storage == null)
+                {
+                    if (!create)
+                        return null;
+
+                    var rented = Storage.Pool.Rent();
+                    storage = Interlocked.CompareExchange(ref _storage, rented, null);
+                    if (storage == null)
+                        storage = rented;
+                    else
+                        Storage.Pool.Return(rented);
+                }
+
+                Monitor.Enter(storage);
+                if (ReferenceEquals(Volatile.Read(ref _storage), storage))
+                    return storage;
+
+                // A concurrent Clear gave the storage back before the lock was taken; it may serve another context now.
+                Monitor.Exit(storage);
+            }
+        }
+
+        /// <summary>A recorded event; it becomes a <see cref="TimelineEvent"/> when the timeline is read.</summary>
+        private readonly struct EventRecord
+        {
+            internal readonly string Name;
+            internal readonly TimeSpan Timestamp;
+            internal readonly Dictionary<string, object> Data;
+
+            internal EventRecord(string name, TimeSpan timestamp, Dictionary<string, object> data)
+            {
+                Name = name;
+                Timestamp = timestamp;
+                Data = data;
+            }
+        }
+
+        /// <summary>
+        /// Timeline and state of one context at a time. Every member is guarded by the instance's own lock. It is
+        /// empty while it is in the pool, and only snapshots, which are never reused, leave it.
+        /// </summary>
+        private sealed class Storage
+        {
+            // An unusually long timeline or large state is not kept alive by the pool.
+            private const int EventCapacity = 16;
+            private const int MaxPooledEventCapacity = 64;
+            private const int MaxPooledStateCount = 32;
+
+#pragma warning disable UAL0010, UAL0013 // Unity 6.7 domain-reload analyzer (#1327)
+            internal static readonly ObjectPool<Storage> Pool = new ObjectPool<Storage>(() => new Storage(), capacity: 64);
+#pragma warning restore UAL0010, UAL0013
+
+            internal readonly List<EventRecord> Events = new List<EventRecord>(EventCapacity);
+            internal readonly Dictionary<string, object> State = new Dictionary<string, object>();
+            internal IReadOnlyDictionary<string, object> StateSnapshot;
+            private TimelineEvent[] _timelineSnapshot = Array.Empty<TimelineEvent>();
+
+            internal TimelineEvent[] GetTimeline()
+            {
+                var previous = _timelineSnapshot;
+                if (previous.Length == Events.Count)
+                    return previous;
+
+                // Events are only appended: an event a reader has already seen stays the same object.
+                var snapshot = new TimelineEvent[Events.Count];
+                Array.Copy(previous, snapshot, previous.Length);
+                for (var i = previous.Length; i < snapshot.Length; i++)
+                {
+                    var record = Events[i];
+                    snapshot[i] = new TimelineEvent(record.Name, record.Timestamp, record.Data);
+                }
+
+                _timelineSnapshot = snapshot;
+                return snapshot;
+            }
+
+            internal IReadOnlyDictionary<string, object> GetState()
+            {
+                if (State.Count == 0)
+                    return EmptyState;
+
+                return StateSnapshot ??= new ReadOnlyDictionary<string, object>(
+                    new Dictionary<string, object>(State));
+            }
+
+            internal void Reset()
+            {
+                Events.Clear();
+                if (Events.Capacity > MaxPooledEventCapacity)
+                    Events.Capacity = EventCapacity;
+
+                var stateCount = State.Count;
+                State.Clear();
+                if (stateCount > MaxPooledStateCount)
+                    State.TrimExcess();
+
                 _timelineSnapshot = Array.Empty<TimelineEvent>();
-                _timelineSnapshotDirty = false;
-                _state.Clear();
-                _stateSnapshot = new ReadOnlyDictionary<string, object>(
-                    new Dictionary<string, object>());
-                _stateSnapshotDirty = false;
+                StateSnapshot = null;
             }
         }
     }
