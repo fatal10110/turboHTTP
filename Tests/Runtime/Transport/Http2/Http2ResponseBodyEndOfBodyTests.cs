@@ -154,16 +154,50 @@ namespace TurboHTTP.Tests.Transport.Http2
             });
         }
 
+        [Test]
+        public void DetachAfterComplete_BeforeTheWokenReadContinues_TheReadEndsOrIsDisposed()
+        {
+            // Complete wakes the read on the pool, and the detach takes the body before or after that read checks
+            // how the body ended. Nothing orders the two, so each round accepts both results. A read that lost
+            // the body must fail as disposed: a plain InvalidOperationException fails the test.
+            const int Rounds = 2000;
+            AssertAsync.Run(async () =>
+            {
+                var disposed = 0;
+                for (var i = 0; i < Rounds; i++)
+                {
+                    using var body = new Http2ResponseBodyFixture();
+                    var pending = Read(body);
+                    Assert.IsFalse(pending.IsCompleted, "a read on an empty open body waits");
+
+                    body.Source.Complete();
+                    Assert.IsTrue(body.Source.TryDetachBufferedBody(out _), "round " + i);
+
+                    try
+                    {
+                        Assert.AreEqual(0, await pending, "round " + i);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        disposed++;
+                    }
+                }
+
+                TestContext.WriteLine("[#722] reads that lost the body to the detach: " + disposed + " of " + Rounds);
+            });
+        }
+
 #if NETCOREAPP
         // .NET only: the per-thread allocation counter is exact there. A measurement, not a gate: the segment
-        // reuse it shows is asserted by Http2ResponseBodySegmentReturnTests.
+        // reuse it shows is asserted by Http2ResponseBodySegmentReturnTests. The median, because segments that
+        // earlier tests left in the shared pool make single bodies cheaper.
         [Test]
         public void ReadToEnd_OneQueuedDataFrame_ReportsBytesPerResponse()
         {
             const int Responses = 200;
             var buffer = new byte[8];
             var payload = new byte[] { 1, 2, 3 };
-            long smallest = long.MaxValue;
+            var bytes = new long[Responses];
             for (var i = 0; i < Responses; i++)
             {
                 using var body = new Http2ResponseBodyFixture(idleTimeoutMs: 0, createSource: false);
@@ -176,11 +210,12 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var end = body.Source.ReadAsync(buffer, CancellationToken.None);
                 Assert.IsTrue(end.IsCompleted);
                 var total = first.Result + end.Result; // blocking-ok: completed reads
-                smallest = Math.Min(smallest, GC.GetAllocatedBytesForCurrentThread() - start);
+                bytes[i] = GC.GetAllocatedBytesForCurrentThread() - start;
                 Assert.AreEqual(3, total);
             }
 
-            TestContext.WriteLine("[#735] bytes per one-DATA-frame response body: " + smallest);
+            Array.Sort(bytes);
+            TestContext.WriteLine("[#735] median bytes per one-DATA-frame response body: " + bytes[Responses / 2]);
         }
 #endif
 
