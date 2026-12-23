@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
@@ -264,39 +265,50 @@ namespace TurboHTTP.Middleware
                     budget,
                     compressed.Length);
 
-                Span<byte> probe = stackalloc byte[1];
-                while (true)
-                {
-                    budget.ThrowIfCancellationRequested();
-                    var remainingBudget = maxDecompressedBodySizeBytes - output.Length;
-                    if (remainingBudget <= 0)
-                    {
-                        if (decompressionStream.Read(probe) > 0)
-                        {
-                            throw new DecompressionLimitException(
-                                $"Response decompression exceeded the maximum size ({maxDecompressedBodySizeBytes} bytes).");
-                        }
-
-                        break;
-                    }
-
-                    var span = output.GetWriteSpan();
-                    if (span.Length > remainingBudget)
-                        span = span.Slice(0, (int)remainingBudget);
-
-                    var read = decompressionStream.Read(span);
-                    if (read <= 0)
-                        break;
-
-                    output.Advance(read);
-                }
-
+                DecodeToEnd(decompressionStream, output, maxDecompressedBodySizeBytes, budget);
                 return output;
             }
             catch
             {
                 output.Dispose();
                 throw;
+            }
+        }
+
+        /// <summary>
+        /// Reads <paramref name="decoder"/> to its end into <paramref name="output"/>, straight into the segment
+        /// arrays: a decoder without a span override would rent an array and copy every span read (#778).
+        /// </summary>
+        /// <exception cref="DecompressionLimitException">The decoded body exceeds the limit.</exception>
+        internal static void DecodeToEnd(
+            Stream decoder,
+            SegmentedBuffer output,
+            long maxDecompressedBodySizeBytes,
+            DecompressionBudget budget)
+        {
+            while (true)
+            {
+                budget.ThrowIfCancellationRequested();
+                var remainingBudget = maxDecompressedBodySizeBytes - output.Length;
+                if (remainingBudget <= 0)
+                {
+                    if (decoder.Read(new byte[1], 0, 1) > 0)
+                    {
+                        throw new DecompressionLimitException(
+                            $"Response decompression exceeded the maximum size ({maxDecompressedBodySizeBytes} bytes).");
+                    }
+
+                    return;
+                }
+
+                if (!MemoryMarshal.TryGetArray((ReadOnlyMemory<byte>)output.GetWriteMemory(), out var segment))
+                    throw new InvalidOperationException("Segmented buffer memory must be array-backed.");
+
+                var read = decoder.Read(segment.Array, segment.Offset, (int)Math.Min(segment.Count, remainingBudget));
+                if (read <= 0)
+                    return;
+
+                output.Advance(read);
             }
         }
 
