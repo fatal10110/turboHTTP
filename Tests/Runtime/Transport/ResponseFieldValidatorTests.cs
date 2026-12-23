@@ -174,7 +174,7 @@ namespace TurboHTTP.Tests.Transport
             {
                 var serverCodec = new Http2FrameCodec(duplex.ServerStream);
                 var handshake = ServerHandshakeAsync(duplex.ServerStream, serverCodec, cts.Token);
-                await conn.InitializeAsync(cts.Token);
+                await conn.InitializeAndAwaitSettingsAckAsync(cts.Token);
                 await handshake;
 
                 var serverEncoder = new HpackEncoder();

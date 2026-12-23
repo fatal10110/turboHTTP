@@ -86,7 +86,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var conn = new Http2Connection(duplex.ClientStream, options, new StreamingOptions());
                 try
                 {
-                    var initTask = conn.InitializeAsync(cts.Token);
+                    var initTask = conn.InitializeAndAwaitSettingsAckAsync(cts.Token);
                     var serverCodec = await ReadPrefaceAsync(duplex, cts.Token);
 
                     var settingsFrame = await serverCodec.ReadFrameAsync(16384, cts.Token);
@@ -119,7 +119,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     duplex.ClientStream, new Http2Options { MaxFrameSize = 32768 }, new StreamingOptions());
                 try
                 {
-                    var initTask = conn.InitializeAsync(cts.Token);
+                    var initTask = conn.InitializeAndAwaitSettingsAckAsync(cts.Token);
                     var serverCodec = await ReadPrefaceAsync(duplex, cts.Token);
                     await serverCodec.ReadFrameAsync(16384, cts.Token); // client SETTINGS, not yet ACKed
 
@@ -160,7 +160,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     duplex.ClientStream, new Http2Options { MaxFrameSize = 32768 }, new StreamingOptions());
                 try
                 {
-                    var initTask = conn.InitializeAsync(cts.Token);
+                    var initTask = conn.InitializeAndAwaitSettingsAckAsync(cts.Token);
                     var serverCodec = await ReadPrefaceAsync(duplex, cts.Token);
                     await serverCodec.ReadFrameAsync(16384, cts.Token);
 

@@ -124,6 +124,7 @@ namespace TurboHTTP.Transport.Http2
 
         // Lifecycle
         private Task _readLoopTask;
+        private Task _settingsAckTask;
         private Task _keepAliveTask;
         private Task _maintenanceTask;
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
@@ -142,7 +143,7 @@ namespace TurboHTTP.Transport.Http2
         private int _disposeScheduled;
         private static readonly WaitCallback s_disposeAfterFailure = DisposeAfterFailure;
         private int _resourcesDisposed;
-        private static readonly TimeSpan SettingsAckTimeout = TimeSpan.FromSeconds(5);
+        private static readonly TimeSpan DefaultSettingsAckTimeout = TimeSpan.FromSeconds(5);
 
         // Field-block reception (RFC 9113 Section 4.3, 6.10). Owned by the single ReadLoopAsync task:
         // HEADERS/PUSH_PROMISE + CONTINUATION frames are contiguous on the wire, so at most one block
@@ -171,12 +172,17 @@ namespace TurboHTTP.Transport.Http2
         // MaxHeaderBlockBytesCeiling.
         private readonly int _maxHeaderBlockBytes;
 
-        // Initialization handshake
-        private readonly ResettableValueTaskSource<bool> _settingsAckSource;
+        // Completed once: true by the read loop when the peer acknowledged our SETTINGS, false when the
+        // connection failed or was disposed first (FailAllStreams, after _cts was cancelled).
+        private readonly TaskCompletionSource<bool> _settingsAckSignal =
+            new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TimeSpan _settingsAckTimeout;
 
-        // 0 while InitializeAsync waits for the SETTINGS ACK, 1 once a completer won (Interlocked): the ACK
-        // (read loop), the timeout or cancellation registration, or a connection failure (FailAllStreams).
-        private int _settingsAckCompleted;
+        // True once the server's first SETTINGS frame, its connection preface (RFC 9113 Section 3.4), was
+        // applied. Written by the read loop under _streamCreateLock; volatile for the readers without it.
+        private volatile bool _serverSettingsApplied;
+        // HandshakeFailure: the first failure wins (Interlocked), read with Volatile.Read.
+        private UHttpError _handshakeFailure;
 
         private readonly int _perStreamReceiveBufferBytes;
         private readonly int _streamingSendBufferBytes;
@@ -221,6 +227,25 @@ namespace TurboHTTP.Transport.Http2
             !_goawayReceived &&
             !_streamIdsExhausted &&
             IsAlive;
+
+        /// <summary>
+        /// Completes with true when the peer acknowledged our SETTINGS, with false when the connection failed or
+        /// was disposed before that. Never faults. Requests need not wait for it (#714).
+        /// </summary>
+        internal Task<bool> SettingsAcknowledged => _settingsAckSignal.Task;
+
+        /// <summary>
+        /// Why the connection failed when that happened before the server's SETTINGS preface was applied, else
+        /// null: the peer closed at once, stayed silent or does not speak HTTP/2. The request that dialed the
+        /// connection treats it as a failed dial (RawSocketTransport.HandOffToHttp2Async).
+        /// </summary>
+        internal UHttpError HandshakeFailure => Volatile.Read(ref _handshakeFailure);
+
+        /// <summary>
+        /// True for the request that dialed <paramref name="stream"/>, false when the manager gave it a
+        /// connection another request dialed.
+        /// </summary>
+        internal bool RunsOver(Stream stream) => ReferenceEquals(_stream, stream);
 
         /// <summary>The <see cref="Http2ConnectionManager"/> key this connection was published under.</summary>
         internal string ManagerKey { get; set; }
@@ -280,8 +305,9 @@ namespace TurboHTTP.Transport.Http2
             _pingTimeout = options.PingTimeout;
             _reuseProbeIdleTicks = Http2MonotonicClock.ToTimestampTicks(options.ReuseProbeIdleThreshold);
             _lastInboundTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
-            _settingsAckSource = new ResettableValueTaskSource<bool>();
-            _settingsAckSource.PrepareForUse();
+            _settingsAckTimeout = testTuning?.SettingsAckTimeoutMilliseconds > 0
+                ? TimeSpan.FromMilliseconds(testTuning.SettingsAckTimeoutMilliseconds)
+                : DefaultSettingsAckTimeout;
         }
 
         /// <summary>
@@ -325,17 +351,21 @@ namespace TurboHTTP.Transport.Http2
             internal int MaxConnectionBufferedBytes { get; set; }
             internal int StallTimeoutMilliseconds { get; set; }
             internal int MaintenanceIntervalMilliseconds { get; set; }
+            internal int SettingsAckTimeoutMilliseconds { get; set; }
         }
 
         /// <summary>
-        /// Initialize the HTTP/2 connection: send preface + SETTINGS, start read loop,
-        /// wait for server SETTINGS ACK.
+        /// Initialize the HTTP/2 connection: send preface + SETTINGS and start the read loop. Returns without
+        /// waiting for the server: RFC 9113 Section 3.4 lets the client send requests right after its preface
+        /// (#714). <paramref name="ct"/> covers these writes only. The connection itself fails later when the
+        /// server's preface is invalid or its SETTINGS ACK is missing at the deadline
+        /// (<see cref="WatchSettingsAckAsync"/>).
         /// </summary>
         public async Task InitializeAsync(CancellationToken ct)
         {
-            // The read loop is not running yet, so no completer can race this reset.
-            Volatile.Write(ref _settingsAckCompleted, 0);
-            _settingsAckSource.PrepareForUse();
+            // Read before anything can fail the connection: a peer that closes at once gets it disposed, and
+            // the token of a disposed source cannot be read any more.
+            var connectionToken = _cts.Token;
 
             // 1. Write connection preface
             await _codec.WritePrefaceAsync(ct).ConfigureAwait(false);
@@ -361,36 +391,20 @@ namespace TurboHTTP.Transport.Http2
                 throw;
             }
 
-            // 3. Start background read loop
-            _readLoopTask = Task.Run(() => ReadLoopAsync(_cts.Token));
-
-            // 4. Wait for SETTINGS ACK with timeout
-            using (var ackTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            // 3. Start the background tasks, all owned by the connection (CollectBackgroundTasks). Under the
+            // monitor FailAllStreams takes: a read loop that fails at once disposes the connection only after
+            // every task is recorded. None of them ends with ct, the request that dialed the connection.
+            lock (_streamCreateLock)
             {
-                ackTimeoutCts.CancelAfter(SettingsAckTimeout);
-                using (ackTimeoutCts.Token.Register(() =>
-                       {
-                           if (ct.IsCancellationRequested)
-                           {
-                               TryCompleteSettingsAck(new OperationCanceledException(ct));
-                               return;
-                           }
+                _readLoopTask = Task.Run(() => ReadLoopAsync(connectionToken), CancellationToken.None);
+                _settingsAckTask = Task.Run(WatchSettingsAckAsync, CancellationToken.None);
 
-                           TryCompleteSettingsAck(new UHttpException(new UHttpError(
-                               UHttpErrorType.Timeout,
-                               "HTTP/2 SETTINGS ACK timeout")));
-                       }))
-                {
-                    await _settingsAckSource.CreateValueTask().ConfigureAwait(false);
-                }
+                // PING liveness while streams are open (RFC 9113 Section 6.7); TimeSpan.Zero disables it.
+                if (_pingInterval > TimeSpan.Zero)
+                    _keepAliveTask = Task.Run(() => KeepAliveLoopAsync(connectionToken), CancellationToken.None);
+
+                _maintenanceTask = Task.Run(() => MaintenanceLoopAsync(connectionToken), CancellationToken.None);
             }
-
-            // PING liveness while streams are open (RFC 9113 Section 6.7); TimeSpan.Zero disables it.
-            if (_keepAliveTask == null && _pingInterval > TimeSpan.Zero)
-                _keepAliveTask = Task.Run(() => KeepAliveLoopAsync(_cts.Token));
-
-            if (_maintenanceTask == null)
-                _maintenanceTask = Task.Run(() => MaintenanceLoopAsync(_cts.Token));
         }
 
         /// <summary>
@@ -497,7 +511,7 @@ namespace TurboHTTP.Transport.Http2
                         // The slot was reserved against the limit in force then; a SETTINGS frame applied
                         // since may have lowered it (RFC 9113 Section 5.1.2). Opening the stream anyway
                         // would exceed the peer's limit, so the request is refused unsent (replayable).
-                        if (_activeStreams.Count >= _remoteSettings.MaxConcurrentStreams)
+                        if (_activeStreams.Count >= PeerMaxConcurrentStreamsLocked)
                             throw CreateLimitLoweredException();
 
                         streamId = AllocateNextStreamId();
@@ -786,22 +800,6 @@ namespace TurboHTTP.Transport.Http2
                 s_requestCancellationCallback,
                 stream,
                 useSynchronizationContext: false));
-        }
-
-        /// <summary>
-        /// Completes the SETTINGS ACK wait of <see cref="InitializeAsync"/> once: with success when
-        /// <paramref name="error"/> is null, else with the error. Later calls are no-ops, so the ACK, the
-        /// timeout, cancellation and a connection failure never complete the source twice.
-        /// </summary>
-        private void TryCompleteSettingsAck(Exception error)
-        {
-            if (Interlocked.Exchange(ref _settingsAckCompleted, 1) != 0)
-                return;
-
-            if (error == null)
-                _settingsAckSource.SetResult(true);
-            else
-                _settingsAckSource.SetException(error);
         }
 
         /// <summary>

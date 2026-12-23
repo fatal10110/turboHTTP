@@ -17,63 +17,6 @@ namespace TurboHTTP.Tests.Transport.Http2
         // --- Additional Phase 3B.15 Coverage ---
 
         [Test]
-        public void InitializeAsync_WaitsForSettingsAck()
-        {
-            AssertAsync.Run(async () =>
-            {
-                using var cts = new CancellationTokenSource(10000);
-                var duplex = new TestDuplexStream();
-                var conn = new Http2Connection(duplex.ClientStream, new Http2Options(), new StreamingOptions());
-                var serverCodec = new Http2FrameCodec(duplex.ServerStream);
-
-                var initTask = conn.InitializeAsync(cts.Token);
-
-                var preface = new byte[24];
-                int read = 0;
-                while (read < 24)
-                {
-                    int n = await duplex.ServerStream.ReadAsync(preface, read, 24 - read, cts.Token);
-                    if (n == 0)
-                        throw new IOException("Unexpected end of stream");
-
-                    read += n;
-                }
-
-                await serverCodec.ReadFrameAsync(16384, cts.Token);
-
-                await serverCodec.WriteFrameAsync(new Http2Frame
-                {
-                    Type = Http2FrameType.Settings,
-                    Flags = Http2FrameFlags.None,
-                    StreamId = 0,
-                    Payload = Array.Empty<byte>(),
-                    Length = 0
-                }, cts.Token);
-
-                var clientAck = await serverCodec.ReadFrameAsync(16384, cts.Token);
-                Assert.AreEqual(Http2FrameType.Settings, clientAck.Type);
-                Assert.IsTrue(clientAck.HasFlag(Http2FrameFlags.Ack));
-
-                // The read loop has handled everything up to a PING it answered: still no server ACK.
-                await Http2TestSync.ReadLoopBarrierAsync(serverCodec, cts.Token);
-                Assert.IsFalse(initTask.IsCompleted);
-
-                await serverCodec.WriteFrameAsync(new Http2Frame
-                {
-                    Type = Http2FrameType.Settings,
-                    Flags = Http2FrameFlags.Ack,
-                    StreamId = 0,
-                    Payload = Array.Empty<byte>(),
-                    Length = 0
-                }, cts.Token);
-
-                await initTask;
-                Assert.IsTrue(conn.IsAlive);
-                conn.Dispose();
-            });
-        }
-
-        [Test]
         public void SendRequest_HeadersSpanContinuation()
         {
             AssertAsync.Run(async () =>
@@ -625,7 +568,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     await serverCodec.ReadFrameAsync(16384, cts.Token);
                 }, cts.Token);
 
-                await conn.InitializeAsync(cts.Token);
+                await conn.InitializeAndAwaitSettingsAckAsync(cts.Token);
                 await serverTask;
 
                 conn.Dispose();

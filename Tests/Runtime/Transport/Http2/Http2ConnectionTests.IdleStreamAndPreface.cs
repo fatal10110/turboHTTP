@@ -212,7 +212,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         [TestCase(PrefaceFrameKind.SettingsAck)]
         [TestCase(PrefaceFrameKind.Headers)]
         [TestCase(PrefaceFrameKind.WindowUpdate)]
-        public void ServerPreface_FirstFrameNotSettings_FailsInitializeWithProtocolError(PrefaceFrameKind kind)
+        public void ServerPreface_FirstFrameNotSettings_FailsTheHandshakeWithProtocolError(PrefaceFrameKind kind)
         {
             AssertAsync.Run(async () =>
             {
@@ -222,7 +222,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     new Http2Options(), new StreamingOptions());
                 var serverCodec = new Http2FrameCodec(duplex.ServerStream);
 
-                var initTask = conn.InitializeAsync(cts.Token);
+                var initTask = conn.InitializeAndAwaitSettingsAckAsync(cts.Token);
                 await ReadClientPrefaceAsync(duplex.ServerStream, serverCodec, cts.Token);
 
                 Http2Frame first;
@@ -284,7 +284,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     new Http2Options(), new StreamingOptions());
                 var serverCodec = new Http2FrameCodec(duplex.ServerStream);
 
-                var initTask = conn.InitializeAsync(cts.Token);
+                var initTask = conn.InitializeAndAwaitSettingsAckAsync(cts.Token);
                 await ReadClientPrefaceAsync(duplex.ServerStream, serverCodec, cts.Token);
 
                 // Once the SETTINGS preface arrived, any frame may follow, even before the ACK.

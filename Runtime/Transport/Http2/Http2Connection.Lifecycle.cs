@@ -535,6 +535,11 @@ namespace TurboHTTP.Transport.Http2
 
         private void FailAllStreams(Exception ex)
         {
+            var failure = TransportFailure.Map(ex).HttpError;
+            // Before _cts.Cancel(): whoever sees the connection closed also sees why its handshake failed.
+            if (!_serverSettingsApplied)
+                Interlocked.CompareExchange(ref _handshakeFailure, failure, null);
+
             // Cancelling _cts makes IsAlive and AcceptsNewStreams false; queued requests are refused
             // as not sent (retryable), streams in flight fail with ex.
             try
@@ -552,7 +557,7 @@ namespace TurboHTTP.Transport.Http2
 
             // A connection failure: a request whose response has not started may be replayed on a fresh
             // connection when it is idempotent (RawSocketTransport.ShouldRetryH2Request).
-            var streamError = new Http2RetryableRequestException(TransportFailure.Map(ex).HttpError, requestNotProcessed: false);
+            var streamError = new Http2RetryableRequestException(failure, requestNotProcessed: false);
             foreach (var kvp in _activeStreams)
             {
                 if (_activeStreams.TryRemove(kvp.Key, out var stream))
@@ -562,9 +567,8 @@ namespace TurboHTTP.Transport.Http2
             // After _cts.Cancel(): blocked senders re-check and leave with a network error.
             WakeSendWindowWaiters();
 
-            // A connection that dies before the SETTINGS ACK (an invalid server preface, a closed stream)
-            // fails InitializeAsync now with that error instead of at the ACK timeout.
-            TryCompleteSettingsAck(TransportFailure.Map(ex));
+            // Ends the ACK deadline (WatchSettingsAckAsync) and the requests waiting for the ACK.
+            _settingsAckSignal.TrySetResult(false);
 
             // A failed connection is never reused, so it closes now instead of when a later request
             // evicts it (RFC 9113 Section 5.4.1: the TCP connection is closed after a connection error).
@@ -627,9 +631,11 @@ namespace TurboHTTP.Transport.Http2
 
         private Task CollectBackgroundTasks()
         {
-            var tasks = new List<Task>(3);
+            var tasks = new List<Task>(4);
             if (_readLoopTask != null)
                 tasks.Add(_readLoopTask);
+            if (_settingsAckTask != null)
+                tasks.Add(_settingsAckTask);
             if (_keepAliveTask != null)
                 tasks.Add(_keepAliveTask);
             if (_maintenanceTask != null)

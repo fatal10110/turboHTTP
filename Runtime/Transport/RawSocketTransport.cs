@@ -718,6 +718,12 @@ namespace TurboHTTP.Transport
                             var h2Conn = _h2Manager.GetIfExists(host, port, out extraDial);
                             if (h2Conn != null)
                             {
+                                if (!await Http2HandOff.WaitToJoinAsync(h2Conn, request, context, ct).ConfigureAwait(false))
+                                {
+                                    dialOwn = true; // as after a failed cold dial it had awaited
+                                    continue;
+                                }
+
                                 context.RecordEvent("TransportH2Reuse");
                                 await DispatchOnH2ConnectionAsync(h2Conn, request, handler, context, ct, cancellationToken)
                                     .ConfigureAwait(false);
@@ -751,6 +757,8 @@ namespace TurboHTTP.Transport
                         catch
                         {
                             dialFallback = _h2HandOff.FallBackAfterFailedDial(ref extraDial, ref coldDial, host, port, secure, context, ct);
+                            dialFallback = await _h2HandOff.JoinFallbackAsync(dialFallback, host, port, request, context, ct)
+                                .ConfigureAwait(false);
                             if (dialFallback == null)
                                 throw;
                         }
@@ -1072,6 +1080,12 @@ namespace TurboHTTP.Transport
                     var existingH2 = _h2Manager.GetIfExists(host, port, tunnelKeyHost, proxyPort, out extraDial);
                     if (existingH2 != null)
                     {
+                        if (!await Http2HandOff.WaitToJoinAsync(existingH2, request, context, ct).ConfigureAwait(false))
+                        {
+                            dialOwn = true; // as after a failed cold tunnel it had awaited
+                            continue;
+                        }
+
                         context.RecordEvent("TransportProxyH2Reuse");
                         await DispatchOnH2ConnectionAsync(
                                 existingH2,
@@ -1119,6 +1133,9 @@ namespace TurboHTTP.Transport
                 {
                     dialFallback = _h2HandOff.FallBackAfterFailedDial(
                         ref extraDial, ref coldDial, host, port, secure: true, context, ct, tunnelKeyHost, proxyPort);
+                    dialFallback = await _h2HandOff.JoinFallbackAsync(
+                            dialFallback, host, port, request, context, ct, tunnelKeyHost, proxyPort)
+                        .ConfigureAwait(false);
                     if (dialFallback == null)
                         throw;
                 }
@@ -1190,6 +1207,12 @@ namespace TurboHTTP.Transport
         /// <paramref name="lease"/> and both claims from the call on; the stale retry passes none.
         /// <paramref name="proxyKeyHost"/> is null for a direct dial, else
         /// <see cref="ProxyConnector.BuildTunnelProxyKeyHost"/> (a key only, never dialed, #835).
+        /// <para>
+        /// The request goes out before the server has answered the preface (#714). A connection that fails
+        /// before the server's SETTINGS (closed at once, not HTTP/2) is still a failed dial: the request moves
+        /// to another published connection when it may be sent again, else it fails with the cause and is
+        /// not replayed on a new dial.
+        /// </para>
         /// </summary>
         private async Task HandOffToHttp2Async(
             ConnectionLease lease,
@@ -1206,6 +1229,8 @@ namespace TurboHTTP.Transport
             CancellationToken ct,
             CancellationToken callerToken)
         {
+            bool hasFallback = extraDial != null;
+            var dialedStream = lease.Connection.Stream;
             var connection = await _h2HandOff.PublishAsync(
                     lease,
                     holdPermitUntilPublished,
@@ -1215,11 +1240,56 @@ namespace TurboHTTP.Transport
                     proxyPort,
                     extraDial,
                     coldDial,
+                    request,
                     context,
                     ct)
                 .ConfigureAwait(false);
-            await DispatchOnH2ConnectionAsync(connection, request, handler, context, ct, callerToken)
-                .ConfigureAwait(false);
+            Http2RetryableRequestException failure = null;
+            try
+            {
+                // The saturated connection can still take this request, so it is not risked on the new one. When
+                // the new one failed, the dispatch below reports the request as not sent.
+                if (hasFallback)
+                    await Http2HandOff.WaitToJoinAsync(connection, request, context, ct).ConfigureAwait(false);
+
+                await DispatchOnH2ConnectionAsync(connection, request, handler, context, ct, callerToken)
+                    .ConfigureAwait(false);
+                return;
+            }
+            // Only for the connection this request dialed: on another request's connection a failure follows the
+            // normal retry rules (DispatchCoreAsync).
+            catch (Exception ex) when (
+                connection.HandshakeFailure != null &&
+                connection.RunsOver(dialedStream) &&
+                (failure = FindH2Retryable(ex)) != null)
+            {
+                // Handled below, outside the clause.
+            }
+
+            // Not processed means not sent here (the server's SETTINGS never arrived, so no stream was refused):
+            // even a one-shot body was not opened.
+            if (failure.RequestNotProcessed || ShouldRetryH2Request(failure, request, attempt: 0, ct))
+            {
+                var fallback = await _h2HandOff.JoinFallbackAsync(
+                        _h2HandOff.GetAcceptingConnection(host, port, proxyKeyHost, proxyPort),
+                        host,
+                        port,
+                        request,
+                        context,
+                        ct,
+                        proxyKeyHost,
+                        proxyPort)
+                    .ConfigureAwait(false);
+                if (fallback != null)
+                {
+                    context.RecordEvent(hasFallback ? "TransportH2ExtraDialFallback" : "TransportH2DialFallback");
+                    await DispatchOnH2ConnectionAsync(fallback, request, handler, context, ct, callerToken)
+                        .ConfigureAwait(false);
+                    return;
+                }
+            }
+
+            throw new UHttpException(connection.HandshakeFailure);
         }
 
         /// <summary>Moves an owned reference out of a local: the callee owns it from here.</summary>

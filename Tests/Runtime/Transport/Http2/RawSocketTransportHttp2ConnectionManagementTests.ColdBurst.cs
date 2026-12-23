@@ -265,7 +265,8 @@ namespace TurboHTTP.Tests.Transport.Http2
         /// <summary>
         /// A loopback HTTP/2 origin (cleartext frames behind a TLS stand-in that reports ALPN "h2") with a
         /// transport whose pool dials it for real; <c>onHandshake</c> gets the 1-based handshake number
-        /// and can hold the handshake or fail it by throwing.
+        /// and can hold the handshake or fail it by throwing. <c>beforeHttp2</c> (optional) gets the server end
+        /// of the 1-based accepted connection before its HTTP/2 handshake: it can hold or replace it.
         /// </summary>
         private sealed class ColdBurstOrigin : IDisposable
         {
@@ -273,12 +274,17 @@ namespace TurboHTTP.Tests.Transport.Http2
             private readonly CancellationTokenSource _cts = new CancellationTokenSource();
             private readonly ConcurrentBag<TcpClient> _clients = new ConcurrentBag<TcpClient>();
             private readonly Func<int, CancellationToken, Task> _onHandshake;
+            private readonly Func<int, Stream, CancellationToken, Task> _beforeHttp2;
             private int _accepted;
             private int _handshakes;
 
-            public ColdBurstOrigin(Func<int, CancellationToken, Task> onHandshake, int maxConnectionsPerHost)
+            public ColdBurstOrigin(
+                Func<int, CancellationToken, Task> onHandshake,
+                int maxConnectionsPerHost,
+                Func<int, Stream, CancellationToken, Task> beforeHttp2 = null)
             {
                 _onHandshake = onHandshake;
+                _beforeHttp2 = beforeHttp2;
                 _listener = new TcpListener(IPAddress.Loopback, 0);
                 _listener.Start();
                 Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -310,9 +316,12 @@ namespace TurboHTTP.Tests.Transport.Http2
                 return Contexts.Sum(c => c.Timeline.Count(e => e.Name == "TransportConnecting"));
             }
 
-            public Task<UHttpResponse> SendAsync(string path, CancellationToken ct)
+            public Task<UHttpResponse> SendAsync(string path, CancellationToken ct, byte[] postBody = null)
             {
-                var request = new UHttpRequest(HttpMethod.GET, new Uri($"https://127.0.0.1:{Port}{path}"));
+                var request = new UHttpRequest(
+                    postBody == null ? HttpMethod.GET : HttpMethod.POST,
+                    new Uri($"https://127.0.0.1:{Port}{path}"),
+                    body: postBody);
                 var context = new RequestContext(request);
                 Contexts.Add(context);
                 return TransportDispatchHelper.CollectResponseAsync(Transport.DispatchAsync, request, context, ct);
@@ -339,17 +348,20 @@ namespace TurboHTTP.Tests.Transport.Http2
                         return; // listener stopped
                     }
 
-                    Interlocked.Increment(ref _accepted);
+                    int number = Interlocked.Increment(ref _accepted);
                     _clients.Add(client);
-                    _ = ServeClientAsync(client);
+                    _ = ServeClientAsync(client, number);
                 }
             }
 
-            private async Task ServeClientAsync(TcpClient client)
+            private async Task ServeClientAsync(TcpClient client, int number)
             {
                 try
                 {
                     var token = _cts.Token;
+                    if (_beforeHttp2 != null)
+                        await _beforeHttp2(number, client.GetStream(), token);
+
                     var codec = await CompleteHandshakeAsync(client.GetStream(), null, token);
                     await ServeAsync(codec, (c, request) => RespondAsync(c, request, token), token);
                 }

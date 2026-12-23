@@ -607,7 +607,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await serverCodec.ReadFrameAsync(16384, ct);
             }, ct);
 
-            await conn.InitializeAsync(ct);
+            await conn.InitializeAndAwaitSettingsAckAsync(ct);
             await serverTask;
         }
 

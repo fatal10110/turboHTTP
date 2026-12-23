@@ -55,10 +55,10 @@ namespace TurboHTTP.Tests.Transport.Http2
                 using var client = NewClient(harness);
                 // The deadline leaves room for the response to start first on a slow runner.
                 var request = client.Post($"https://{Host}:{Port}/upload")
-                    .WithBody(new byte[4096])
+                    .WithBody(new byte[UploadBeyondInitialWindow])
                     .WithTimeout(TimeSpan.FromSeconds(3));
 
-                // The response started while the upload is blocked on a zero send window, so the request
+                // The response started while the upload is blocked on flow control, so the request
                 // deadline still governs the exchange when the body read is pending.
                 await using var response = await client.SendStreamingAsync(request, cts.Token);
                 var failure = await CaptureAsync(() => response.Body.ReadAsync(new byte[16], 0, 16, CancellationToken.None));
@@ -79,7 +79,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 AddEarlyResponseConnection(harness, cts.Token);
 
                 using var client = NewClient(harness);
-                var request = client.Post($"https://{Host}:{Port}/upload").WithBody(new byte[4096]);
+                var request = client.Post($"https://{Host}:{Port}/upload").WithBody(new byte[UploadBeyondInitialWindow]);
 
                 await using var response = await client.SendStreamingAsync(request, caller.Token);
                 var read = response.Body.ReadAsync(new byte[16], 0, 16, CancellationToken.None);
@@ -93,12 +93,16 @@ namespace TurboHTTP.Tests.Transport.Http2
             });
         }
 
+        private const int UploadBeyondInitialWindow = 2 * Http2Constants.DefaultInitialWindowSize;
+
         private static UHttpClient NewClient(Harness harness) =>
             new UHttpClient(new UHttpClientOptions { Transport = harness.Transport, DisposeTransport = false });
 
         /// <summary>
-        /// SETTINGS_INITIAL_WINDOW_SIZE = 0, and a 200 without END_STREAM as soon as a request's HEADERS
-        /// arrive: the upload stays blocked on flow control while the response has started.
+        /// A 200 without END_STREAM as soon as a request's HEADERS arrive, and no WINDOW_UPDATE: an upload of
+        /// <see cref="UploadBeyondInitialWindow"/> bytes stays blocked on flow control while the response has
+        /// started. SETTINGS_INITIAL_WINDOW_SIZE = 0 alone does not block it: the upload may start before the
+        /// client has seen the server's SETTINGS (#714).
         /// </summary>
         private static void AddEarlyResponseConnection(Harness harness, CancellationToken token)
         {

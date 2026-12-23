@@ -39,6 +39,35 @@ namespace TurboHTTP.Transport.Http2
             TimedOut
         }
 
+        /// <summary>
+        /// The deadline for the peer's ACK of our SETTINGS (RFC 9113 Section 6.5.3, SETTINGS_TIMEOUT), run in
+        /// the background while requests already use the connection (#714). Without the ACK the connection
+        /// fails: its open streams fail as replayable and it is disposed. Ends with the ACK or with the
+        /// connection, whichever comes first (<see cref="FailAllStreams"/> completes the signal).
+        /// </summary>
+        private async Task WatchSettingsAckAsync()
+        {
+            using (var deadlineCts = new CancellationTokenSource())
+            {
+                await Task.WhenAny(_settingsAckSignal.Task, Task.Delay(_settingsAckTimeout, deadlineCts.Token))
+                    .ConfigureAwait(false);
+                deadlineCts.Cancel(); // releases the timer
+            }
+
+            FailIfSettingsNotAcknowledged();
+        }
+
+        /// <summary>What <see cref="WatchSettingsAckAsync"/> does at the deadline; tests call it instead of waiting.</summary>
+        internal void FailIfSettingsNotAcknowledged()
+        {
+            if (_settingsAckSignal.Task.IsCompleted)
+                return;
+
+            FailAllStreams(new UHttpException(new UHttpError(
+                UHttpErrorType.Timeout,
+                "HTTP/2 SETTINGS ACK timeout")));
+        }
+
         private async Task KeepAliveLoopAsync(CancellationToken ct)
         {
             try
