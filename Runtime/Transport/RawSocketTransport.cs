@@ -919,7 +919,7 @@ namespace TurboHTTP.Transport
                         UHttpErrorType.InvalidRequest, invalidField.Message, invalidField));
                 default:
                     // The shared HTTP/1.1 mapping (#669): request faults are InvalidRequest; response
-                    // faults (by kind) and I/O failures are NetworkError.
+                    // faults are NetworkError or LimitExceeded (by kind), I/O failures NetworkError.
                     return Http11Failure.TryMap(ex) ??
                         new UHttpException(new UHttpError(UHttpErrorType.Unknown, ex.Message, ex));
             }

@@ -186,7 +186,7 @@ namespace TurboHTTP.Tests.Transport.Http1
         {
             AssertAsync.Run(async () =>
             {
-                var oversizedValue = new string('a', 7000);
+                var oversizedValue = new string('a', 14000);
                 var bodyBytes = Encoding.ASCII.GetBytes(
                     "1\r\nA\r\n0\r\n" +
                     "X-One: " + oversizedValue + "\r\n" +
@@ -198,7 +198,7 @@ namespace TurboHTTP.Tests.Transport.Http1
 
                 var ex = AssertAsync.ThrowsAsync<UHttpException>(
                     async () => await source.GetTrailersAsync(CancellationToken.None));
-                Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+                Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type);
                 StringAssert.Contains("Response trailers exceed maximum size", ex.HttpError.Message);
             });
         }
