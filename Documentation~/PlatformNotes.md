@@ -6,7 +6,7 @@ TurboHTTP is designed to run reliably across major Unity platforms, supporting b
 
 | Platform | Scripting Backend | Status | HTTP/2 | Notes | Validation |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Windows** | Mono / IL2CPP | ✅ Supported | With `TlsBackend.BouncyCastle` | `SslStream` uses the runtime TLS stack (UnityTls) with a TLS 1.2 floor enforced by TurboHTTP; it negotiated TLS 1.2 where recorded (macOS, Android), and Windows is not recorded yet. See "Negotiated TLS versions" below. | Windows Mono player run done (#404); IL2CPP player rows pending (#1225) |
+| **Windows** | Mono / IL2CPP | ✅ Supported | With `TlsBackend.BouncyCastle` | `SslStream` uses the runtime TLS stack (UnityTls) with a TLS 1.2 floor enforced by TurboHTTP; it negotiated TLS 1.2 where recorded (macOS, Android), and Windows is not recorded yet. See "Negotiated TLS versions" below. | Mono and IL2CPP player runs done (#404, #1225) |
 | **macOS** | Mono / IL2CPP | ✅ Supported | With `TlsBackend.BouncyCastle` (SecTrust verifier validated in the Editor and in Mono and IL2CPP players on Apple Silicon, #286) | As Windows. | Editor, Mono and IL2CPP players run on an M2 Mac (#286); x86_64 not run |
 | **Linux** | Mono / IL2CPP | ⚠️ Partly validated | Unavailable (`TlsProviderSelector.IsBouncyCastleAvailable()` is false: BouncyCastle has no platform verifier on Linux, and selecting it fails before connecting) | Only a Mono standalone player under WSL2 (Ubuntu) was run, with `SslStream`; that Unity runtime crashed in its Boehm GC in 10 of 140 launches before any test ran (a runtime issue, #423). No IL2CPP Linux run, no native Ubuntu or other-distribution run. | Open: #436 |
 | **iOS** | IL2CPP | ✅ Supported | With `TlsBackend.BouncyCastle` (validated on one device: HTTP/2 via ALPN, public chains) | Requires AOT-safe configuration. IPv6-only (NAT64) networks are **not verified** in v1.0 (see "IPv6 and NAT64" below). Only current iOS was validated; older iOS versions are **not verified** (see "iOS versions" below). | Run on one iPhone (iOS 27, Stripping Low and High, network changes, suspend/resume; #99). NAT64: #1283. Older iOS: #1302 |
@@ -66,7 +66,7 @@ Recorded against www.google.com on Unity 2021.3.45f2:
 | `SslStream` | TLS 1.2 (recorded) | TLS 1.2 (recorded) | TLS 1.2 (recorded) | not recorded |
 | BouncyCastle | TLS 1.3 (recorded) | TLS 1.3 (recorded) | TLS 1.3 (recorded) | not recorded |
 
-**Truncation over `SslStream`.** With `TlsBackend.SslStream` (and `Auto`, which uses it), an HTTP/1.1 response with neither `Content-Length` nor chunked coding is delimited by the connection close, and a TCP close without `close_notify` reads as the end of the body (RFC 9112 section 9.8): a truncated body cannot be told from a complete one. This was recorded on .NET 8; the Unity Mono result is pending the next host-editor run and IL2CPP players are not validated on a device. Use `TlsBackend.BouncyCastle`, or servers that frame their bodies, when completeness matters ([Transport](Modules/Transport.md#tls-failures)). `TlsResult.CipherSuite` is a hex code point (for example `0x1301`) with BouncyCastle and `null` with `SslStream`.
+**Truncation over `SslStream`.** With `TlsBackend.SslStream` (and `Auto`, which uses it), an HTTP/1.1 response with neither `Content-Length` nor chunked coding is delimited by the connection close, and a TCP close without `close_notify` reads as the end of the body (RFC 9112 section 9.8): a truncated body cannot be told from a complete one. This was recorded on .NET 8 and, with Unity 2022.3, in the Editor (Mono, Windows), in Windows (Mono and IL2CPP) and Linux (Mono) players, and on Android (IL2CPP: one phone and emulators from API 23 to 36). iOS and macOS are not recorded. Use `TlsBackend.BouncyCastle`, or servers that frame their bodies, when completeness matters ([Transport](Modules/Transport.md#tls-failures)). `TlsResult.CipherSuite` is a hex code point (for example `0x1301`) with BouncyCastle and `null` with `SslStream`.
 
 A custom `ITlsProvider` is accepted only for WebSocket (`WebSocketConnectionOptions.TlsProvider`, `wss://`). It replaces the built-in providers, so it alone must validate the chain, the host name (subjectAltName only) and the TLS 1.2 minimum; see [WebSocket](Modules/WebSocket.md#custom-tls-provider). `UHttpClientOptions` has no such option.
 
@@ -177,10 +177,11 @@ App Store submission requires IPv6 support. TurboHTTP uses standard C# sockets w
 ### Android (IL2CPP)
 
 #### Target architecture: ARM64 only
-v1.0 supports Android on ARM64 (`arm64-v8a`) only. ARMv7 (`armeabi-v7a`, 32-bit) has not been
-tested on a device and is not supported in this release (#1257). In **Player Settings > Other
-Settings > Target Architectures**, select **ARM64** and clear **ARMv7** (a new Unity project may have
-ARMv7 selected).
+v1.0 supports Android on ARM64 (`arm64-v8a`) only. ARMv7 (`armeabi-v7a`, 32-bit) is not supported in
+this release (#1257). The test suite has run once as a 32-bit process on one ARM64 phone (2026-12-22,
+Unity 2022.3, IL2CPP). It found one failure specific to 32-bit: a cookie with a very large `Max-Age` is
+dropped (#1718). No 32-bit-only device has been tested. In **Player Settings > Other Settings > Target
+Architectures**, select **ARM64** and clear **ARMv7** (a new Unity project may have ARMv7 selected).
 
 #### Background Networking (experimental, opt-in)
 With the Android Player Settings define `TURBOHTTP_BACKGROUND_NETWORKING`, the build includes
