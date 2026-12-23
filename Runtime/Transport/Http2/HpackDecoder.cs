@@ -101,7 +101,7 @@ namespace TurboHTTP.Transport.Http2
                     var last = headers[headers.Count - 1];
                     totalDecodedBytes += last.Item1.Length + last.Item2.Length;
                     if (totalDecodedBytes > _maxDecodedHeaderBytes)
-                        throw new HpackDecodingException(
+                        throw new HpackDecodedSizeException(
                             $"Decoded header block exceeds {_maxDecodedHeaderBytes} bytes (decompression bomb protection)");
                 }
             }
@@ -218,5 +218,14 @@ namespace TurboHTTP.Transport.Http2
             offset += stringLength;
             return result;
         }
+    }
+
+    /// <summary>
+    /// The decoded field list is over the client's size cap. The block itself may be valid HPACK, unlike for
+    /// every other <see cref="HpackDecodingException"/>.
+    /// </summary>
+    internal sealed class HpackDecodedSizeException : HpackDecodingException
+    {
+        public HpackDecodedSizeException(string message) : base(message) { }
     }
 }

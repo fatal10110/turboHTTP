@@ -814,9 +814,17 @@ namespace TurboHTTP.Transport.Http2
         /// Nothing is marked once the response started (RFC 9113 Section 8.7 covers unprocessed requests
         /// only, and a replay would deliver a second OnResponseStart). A stream-scoped failure on a working
         /// connection (RST_STREAM other than REFUSED_STREAM, a request-body source error) is not marked.
+        /// An upload can see the closed connection before <see cref="FailAllStreams"/> reaches its stream: when
+        /// that stream's own response went over the hard header block limit, that is still the cause (#1754).
         /// </summary>
-        private Exception ClassifyDispatchFailure(Exception ex, Http2Stream stream) =>
-            ClassifyDispatchFailure(ex, stream != null && stream.ResponseStarted, _cts.IsCancellationRequested);
+        private Exception ClassifyDispatchFailure(Exception ex, Http2Stream stream)
+        {
+            var failure = ClassifyDispatchFailure(ex, stream != null && stream.ResponseStarted, _cts.IsCancellationRequested);
+            if (stream != null && failure is UHttpException mapped && mapped.HttpError.Type == UHttpErrorType.NetworkError)
+                return GetOverLimitError(stream.StreamId) ?? failure;
+
+            return failure;
+        }
 
         /// <summary>
         /// The classification itself, separated from the connection state so each branch is unit-tested

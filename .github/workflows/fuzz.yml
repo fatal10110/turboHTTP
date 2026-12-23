@@ -3,8 +3,9 @@ name: fuzz
 # Coverage-guided fuzzing of the protocol parsers (#112): SharpFuzz instruments the shadow-built
 # TurboHTTP DLLs and libfuzzer-dotnet drives them (Tools~/fuzz/README.md). No Unity license is
 # needed. One job per target. Pull requests that touch a parser get a bounded run (up to 1M execs or
-# 3 minutes per target); the weekly and manual runs take the full budget. A crash, hang or memory
-# blow-up fails the job and uploads the input; file it as an issue (README.md, "Findings").
+# 3 minutes per target); the weekly run takes 15 minutes per target with no execution cap, and a manual
+# run defaults to the same. A crash, hang or memory blow-up fails the job and uploads the input; file it
+# as an issue (README.md, "Findings").
 # Advisory, not required (#880): a path-filtered workflow cannot be a required check (it never reports on
 # PRs it skips) nor a `needs` of ci.yml's required `ci` job. The required gate is the corpus replay of every
 # target in ci.yml's lint job (Tools~/ci/check.sh --full), so a committed crashing seed fails every PR.
@@ -36,13 +37,13 @@ on:
   workflow_dispatch:
     inputs:
       runs:
-        description: "libFuzzer executions per target"
+        description: "libFuzzer executions per target (empty: no cap, the time limit ends the run)"
         required: false
-        default: "1000000"
+        default: ""
       seconds:
         description: "Time limit per target, seconds"
         required: false
-        default: "3600"
+        default: "900"
 
 permissions:
   contents: read
@@ -104,29 +105,50 @@ jobs:
 
       # The libFuzzer work corpus (.build/fuzz/work/<target>) carries over between runs (#902): every run
       # restores the newest one saved for its target (a pull request reads the default branch's), and the
-      # weekly and manual runs save theirs under a new key, so each one starts where the last one stopped.
+      # weekly and manual runs minimize theirs and save it under a new key, so each one starts where the
+      # last one stopped.
       - name: Restore the work corpus
+        id: corpus
         uses: actions/cache/restore@v6
         with:
           path: .build/fuzz/work/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: fuzz-corpus-${{ matrix.target }}-
 
+      # A restore that fails only warns and looks like a miss. If a saved corpus exists all the same,
+      # this run started without it and must not save over it (#1773).
+      - name: Look for a corpus the restore missed
+        id: missed
+        if: github.event_name != 'pull_request' && !steps.corpus.outputs.cache-matched-key
+        uses: actions/cache/restore@v6
+        with:
+          path: .build/fuzz/work/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+          lookup-only: true
+
       - name: Fuzz ${{ matrix.target }}
         env:
           TARGET: ${{ matrix.target }}
-          RUNS: ${{ github.event_name == 'workflow_dispatch' && inputs.runs || '1000000' }}
-          # Pull requests: 180 s keeps the slowest target (h2-connection) shorter than ci.yml.
-          SECONDS_BUDGET: ${{ github.event_name == 'pull_request' && '180' || (github.event_name == 'workflow_dispatch' && inputs.seconds || '3600') }}
+          # Empty: no execution cap, so the time limit ends the run (the weekly run, #1773).
+          RUNS: ${{ github.event_name == 'pull_request' && '1000000' || (github.event_name == 'workflow_dispatch' && inputs.runs || '') }}
+          # Pull requests: 180 s keeps the slowest target (h2-connection) shorter than ci.yml. Weekly: 900 s,
+          # so the 16 jobs hold their runners for minutes, not an hour.
+          SECONDS_BUDGET: ${{ github.event_name == 'pull_request' && '180' || (github.event_name == 'workflow_dispatch' && inputs.seconds || '900') }}
           # Pull requests keep seed 1 (reproducible); the weekly and manual runs take the run number, so each
           # one explores a different mutation sequence. run.sh prints the seed it uses (#902).
           SEED: ${{ github.event_name == 'pull_request' && '1' || github.run_number }}
         run: |
           echo "fuzz seed: $SEED"
-          "Tools~/fuzz/run.sh" --driver libfuzzer --target "$TARGET" --runs "$RUNS" --time "$SECONDS_BUDGET" --seed "$SEED"
+          args=(--driver libfuzzer --target "$TARGET" --runs "$RUNS" --time "$SECONDS_BUDGET" --seed "$SEED")
+          # A saved corpus is minimized first, so a pull request spends little of its budget replaying it.
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then args+=(--minimize); fi
+          "Tools~/fuzz/run.sh" "${args[@]}"
 
+      # Only after a run and a minimization that both succeeded: after a finding, a cancel or a timeout the
+      # previous corpus stays the newest one. The input of a finding is uploaded below.
       - name: Save the work corpus
-        if: always() && github.event_name != 'pull_request'
+        if: success() && github.event_name != 'pull_request' && !steps.missed.outputs.cache-matched-key
         uses: actions/cache/save@v6
         with:
           path: .build/fuzz/work/${{ matrix.target }}

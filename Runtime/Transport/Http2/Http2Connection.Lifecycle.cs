@@ -556,12 +556,13 @@ namespace TurboHTTP.Transport.Http2
                 PumpAdmissionWaitersLocked();
 
             // A connection failure: a request whose response has not started may be replayed on a fresh
-            // connection when it is idempotent (RawSocketTransport.ShouldRetryH2Request).
+            // connection when it is idempotent (RawSocketTransport.ShouldRetryH2Request). Except the one whose
+            // response header block was over the hard limit: a replay would only meet the limit again (#1754).
             var streamError = new Http2RetryableRequestException(failure, requestNotProcessed: false);
             foreach (var kvp in _activeStreams)
             {
                 if (_activeStreams.TryRemove(kvp.Key, out var stream))
-                    FailStreamUnderLease(kvp.Key, stream, streamError);
+                    FailStreamUnderLease(kvp.Key, stream, GetOverLimitError(kvp.Key) ?? streamError);
             }
 
             // After _cts.Cancel(): blocked senders re-check and leave with a network error.
