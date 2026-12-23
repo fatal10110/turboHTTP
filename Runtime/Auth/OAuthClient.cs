@@ -390,7 +390,20 @@ namespace TurboHTTP.Auth
         /// <exception cref="ObjectDisposedException">The client is disposed.</exception>
         /// <exception cref="UHttpException">The token request or, when discovery was needed, the discovery request failed.</exception>
         /// <exception cref="InvalidOperationException">Discovery was needed and the document failed validation (see <see cref="DiscoverAsync"/>) or names another issuer.</exception>
-        public async Task<OAuthToken> GetValidTokenAsync(
+        public Task<OAuthToken> GetValidTokenAsync(
+            string key,
+            OAuthRefreshRequest refreshRequest,
+            CancellationToken ct)
+        {
+            return GetValidTokenCoreAsync(key, refreshRequest, ct).AsTask();
+        }
+
+        /// <summary>
+        /// <see cref="GetValidTokenAsync"/> without a task for a stored token that needs no refresh (#756).
+        /// <paramref name="refreshRequest"/> is read only once the stored token is found expired, and not again
+        /// after that. Every failure is reported by the returned task.
+        /// </summary>
+        internal async ValueTask<OAuthToken> GetValidTokenCoreAsync(
             string key,
             OAuthRefreshRequest refreshRequest,
             CancellationToken ct)
@@ -410,11 +423,12 @@ namespace TurboHTTP.Auth
             if (refreshRequest == null || string.IsNullOrWhiteSpace(token.RefreshToken))
                 return token.IsExpired(_utcNow(), TimeSpan.Zero) ? null : token;
 
-            if (refreshRequest.Config == null)
+            var requestedConfig = refreshRequest.Config;
+            if (requestedConfig == null)
                 throw new ArgumentException("Config is required.", nameof(refreshRequest));
             ThrowIfJsonModuleMissing();
             var scope = refreshRequest.Scope;
-            var config = await ResolveConfigAsync(refreshRequest.Config, ct).ConfigureAwait(false);
+            var config = await ResolveConfigAsync(requestedConfig, ct).ConfigureAwait(false);
 
             // Present the expired access token: when another caller has already replaced it, the
             // refresh returns the stored token without a token request (#745).
