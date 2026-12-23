@@ -65,9 +65,11 @@ namespace TurboHTTP.Files
         /// does when it checks it: <see cref="FileInfo.Length"/> of a symbolic link is the length of the
         /// link, not of the file it points to.
         /// </summary>
-        internal static MultipartSegment FromFile(string path)
+        /// <param name="path">The file.</param>
+        /// <param name="share">What other handles may do to the file while its length is read.</param>
+        internal static MultipartSegment FromFile(string path, FileShare share = FileShare.Read)
         {
-            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1);
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, share, bufferSize: 1);
             return new MultipartSegment(null, path, file.Length);
         }
     }
