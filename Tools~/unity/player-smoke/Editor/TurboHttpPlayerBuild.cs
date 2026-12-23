@@ -18,6 +18,8 @@ using UnityEngine;
 public static class TurboHttpPlayerBuild
 {
     private const string Define = "TURBOHTTP_BOUNCYCASTLE";
+    // Compiles the InternalsVisibleTo grant and the test trust anchor H2Rows/ needs (#869, #924).
+    private const string HarnessDefine = "TURBOHTTP_DEV_HARNESS";
     private const string ScenePath = "Assets/TurboHttpSmoke/Smoke.unity";
 
     public static void Build()
@@ -74,6 +76,13 @@ public static class TurboHttpPlayerBuild
         {
             Debug.LogError("TURBOHTTP_BUILD error " + Define + " is " + (hasDefine ? "set" : "not set") +
                            " for " + group + " (defines '" + defines + "'), expected the opposite");
+            return 1;
+        }
+
+        if (!defines.Split(';').Contains(HarnessDefine))
+        {
+            Debug.LogError("TURBOHTTP_BUILD error " + HarnessDefine + " is not set for " + group + " (defines '" +
+                           defines + "'): H2Rows/ needs it");
             return 1;
         }
 

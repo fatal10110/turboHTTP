@@ -19,6 +19,10 @@ namespace TurboHTTP.Middleware
 
         private const int PartialContentStatusCode = 206;
 
+        // The chain of a single coding, nearly every compressed response (#775). Shared: never written.
+        private static readonly CompressionKind[] s_gzipChain = { CompressionKind.Gzip };
+        private static readonly CompressionKind[] s_deflateChain = { CompressionKind.Deflate };
+
         private readonly IHttpHandler _inner;
         // The one size limit (#773): it caps the decoded body and, through the budget, the compressed input too.
         private readonly long _maxDecompressedBodySizeBytes;
@@ -254,7 +258,11 @@ namespace TurboHTTP.Middleware
             {
                 // Every gzip/zlib layer validates its trailers and reads its input to the end (InflateLayerStream).
                 using var compressedStream = new ReadOnlySequenceStream(new ReadOnlySequence<byte>(compressed));
-                using var decompressionStream = CreateDecompressionStream(compressedStream, compressionChain, budget);
+                using var decompressionStream = CreateDecompressionStream(
+                    compressedStream,
+                    compressionChain,
+                    budget,
+                    compressed.Length);
 
                 Span<byte> probe = stackalloc byte[1];
                 while (true)
@@ -343,7 +351,7 @@ namespace TurboHTTP.Middleware
                 // No read-ahead stream in between: the wire layer buffers its own input, and every read reaches the
                 // inner source through BodySourceStream.ReadAsync (#788).
                 _compressedStream = new BodySourceStream(inner, budget);
-                _decompressionStream = CreateDecompressionStream(_compressedStream, compressionChain, budget);
+                _decompressionStream = CreateDecompressionStream(_compressedStream, compressionChain, budget, inner.Length);
             }
 
             public long? Length
@@ -771,7 +779,8 @@ namespace TurboHTTP.Middleware
         private static Stream CreateDecompressionStream(
             Stream compressedStream,
             CompressionKind[] compressionChain,
-            DecompressionBudget budget)
+            DecompressionBudget budget,
+            long? compressedLength)
         {
             // Content-Encoding lists codings in the order they were applied (RFC 9110 section 8.4), so the last
             // one wraps the wire bytes. The caller owns compressedStream; every decoder created here owns the
@@ -781,7 +790,13 @@ namespace TurboHTTP.Middleware
             var wire = true;
             for (int i = compressionChain.Length - 1; i >= 0; i--)
             {
-                current = CreateSingleDecompressionStream(current, compressionChain[i], wire, budget);
+                // Only the wire length is known (it sizes the input buffer); a layer's decoded length is not.
+                current = CreateSingleDecompressionStream(
+                    current,
+                    compressionChain[i],
+                    wire,
+                    budget,
+                    wire ? compressedLength : null);
                 wire = false;
             }
 
@@ -792,7 +807,8 @@ namespace TurboHTTP.Middleware
             Stream compressedStream,
             CompressionKind compression,
             bool wire,
-            DecompressionBudget budget)
+            DecompressionBudget budget,
+            long? sourceLength)
         {
             // Only the wire stream is owned by the caller (leaveOpen); every decoder owns the decoder below it.
             switch (compression)
@@ -800,10 +816,10 @@ namespace TurboHTTP.Middleware
                 case CompressionKind.Gzip:
                     // Member-aware gzip decoder (RFC 1952 section 2.2): checks every member's CRC32 + ISIZE itself,
                     // because Unity's Mono GZipStream can report a truncated member as a clean end of stream.
-                    return new InflateLayerStream(compressedStream, leaveOpen: wire, gzip: true, budget, wire);
+                    return new InflateLayerStream(compressedStream, leaveOpen: wire, gzip: true, budget, wire, sourceLength);
                 case CompressionKind.Deflate:
                     // RFC 9110 section 8.4.1.2: zlib (RFC 1950) with its Adler-32 checked; raw DEFLATE as fallback.
-                    return new InflateLayerStream(compressedStream, leaveOpen: wire, gzip: false, budget, wire);
+                    return new InflateLayerStream(compressedStream, leaveOpen: wire, gzip: false, budget, wire, sourceLength);
                 default:
                     throw new InvalidOperationException("Compression mode is not active.");
             }
@@ -866,7 +882,7 @@ namespace TurboHTTP.Middleware
             if (fieldLines.Count == 0)
                 return CompressionResolution.PassThrough;
 
-            CompressionKind[] resolved = null;
+            Span<CompressionKind> resolved = stackalloc CompressionKind[MaxContentCodings];
             var count = 0;
             // The shared list rule (#654): every field line, OWS-only trimming, empty members ignored.
             var codings = new HttpFieldListTokenizer(fieldLines);
@@ -883,7 +899,6 @@ namespace TurboHTTP.Middleware
                     // Keep scanning past the cap: an unknown coding later in the list still passes through.
                     if (count < MaxContentCodings)
                     {
-                        resolved ??= new CompressionKind[MaxContentCodings];
                         resolved[count] = compression.Value;
                         count++;
                     }
@@ -900,10 +915,11 @@ namespace TurboHTTP.Middleware
             if (count > MaxContentCodings)
                 return CompressionResolution.TooManyCodings;
 
-            if (count < resolved.Length)
-                Array.Resize(ref resolved, count);
+            if (count == 1)
+                compressionChain = resolved[0] == CompressionKind.Gzip ? s_gzipChain : s_deflateChain;
+            else
+                compressionChain = resolved.Slice(0, count).ToArray();
 
-            compressionChain = resolved;
             return CompressionResolution.Decode;
         }
 

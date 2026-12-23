@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Tests of the package as a release player compiles it (#869, #924): without UNITY_INCLUDE_TESTS and without
+    TURBOHTTP_DEV_HARNESS. Every other test assembly compiles only with a define that adds the test seams, so it
+    cannot show that they are absent. Links the android-release shadow DLLs (Tools~/ci/shadow_build.py) and is
+    named TurboHTTP.Tests.Runtime for the one friend grant a shipped assembly keeps. Run through ../run.sh.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>9.0</LangVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <AssemblyName>TurboHTTP.Tests.Runtime</AssemblyName>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <RunAnalyzers>false</RunAnalyzers>
+    <RepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../../'))</RepoRoot>
+    <ShadowBin Condition="'$(ShadowBin)' == ''">$(RepoRoot).build/shadow/android-release/bin/Debug/netstandard2.1/</ShadowBin>
+    <UnityManaged Condition="'$(UnityManaged)' == ''">$(RepoRoot).tools/unity-managed/$([System.IO.File]::ReadAllText('$(RepoRoot)Tools~/ci/unity-version').Trim())/</UnityManaged>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.8.0" />
+    <PackageReference Include="NUnit" Version="3.14.0" />
+    <PackageReference Include="NUnit3TestAdapter" Version="4.5.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="$(RepoRoot)Tests/Editor/ShippedFriendAssembliesTests.cs" />
+    <Compile Include="$(RepoRoot)Tests/Runtime/Transport/Tls/TestTrustAnchorSeamTests.cs" />
+    <Compile Include="$(RepoRoot)Tests/Runtime/Transport/Tls/ChainValidationTestCertificates.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Every TurboHTTP assembly the variant built; the friend-list test loads them by name. -->
+    <Reference Include="$(ShadowBin)TurboHTTP*.dll" />
+    <Reference Include="UnityEngine" HintPath="$(UnityManaged)UnityEngine.dll" Private="true" />
+    <Reference Include="UnityEngine.CoreModule" HintPath="$(UnityManaged)UnityEngine.CoreModule.dll" Private="true" />
+  </ItemGroup>
+</Project>

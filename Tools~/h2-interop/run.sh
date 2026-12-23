@@ -9,7 +9,7 @@
 #                                                   buffers, 5 minutes by default; no docker. Never part of the default
 #                                                   job (CI runs run.sh without --only). Options: README, "Bidirectional soak"
 #   Tools~/h2-interop/run.sh --row <filter>         only rows whose name contains <filter>
-#   Tools~/h2-interop/run.sh --no-shadow-build      reuse the existing .build/shadow DLLs
+#   Tools~/h2-interop/run.sh --no-shadow-build      reuse the existing .build/shadow/editor-harness DLLs (this script or check.sh --full builds them)
 #   Tools~/h2-interop/run.sh --serve <port>         no rows: Kestrel on 127.0.0.1:<port> (0 = ephemeral), h2 and HTTP/1.1
 #                                                   over TLS with the per-run root, until Ctrl+C, for the Unity
 #                                                   HTTP/2-over-TLS rows (#885); prints TURBOHTTP_H2_ROWS_URL/_ROOT
@@ -58,8 +58,8 @@ fi
 if [ -z "${UNITY_DLLS:-}${UNITY_PATH:-}" ] && [ ! -f ".tools/unity-managed/$(cat Tools~/ci/unity-version)/UnityEngine.dll" ]; then
   "Tools~/ci/fetch-unity-dlls.sh" >/dev/null
 fi
-if [ "$shadow" = 1 ] || [ ! -f .build/shadow/editor/bin/Debug/netstandard2.1/TurboHTTP.Transport.dll ]; then
-  python3 "Tools~/ci/shadow_build.py" --variant editor --no-tests
+if [ "$shadow" = 1 ] || [ ! -f .build/shadow/editor-harness/bin/Debug/netstandard2.1/TurboHTTP.Transport.dll ]; then
+  python3 "Tools~/ci/shadow_build.py" --variant editor-harness --no-tests
 fi
 dotnet build "Tools~/h2-interop/TurboHTTP.H2Interop.csproj" -c Release -nologo -v q
 

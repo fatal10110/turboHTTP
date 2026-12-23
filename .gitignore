@@ -28,6 +28,7 @@ MemoryCaptures/
 !Tools~/bench/*.csproj
 # The Unity-free NUnit harness (Tools~/unit-tests, #879) is a committed plain .NET project.
 !Tools~/unit-tests/*.csproj
+!Tools~/unit-tests/Shipped/*.csproj
 *.sln
 *.suo
 *.user

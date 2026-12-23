@@ -33,6 +33,11 @@ TURBOHTTP_BACKGROUND_NETWORKING) so that code is compiled and analyzed; the edit
 android-defaults variants (#870) drop them, the configuration of a project that opts into neither, so an
 assembly that needs the BouncyCastle assemblies without the define fails as DROPPED and code that only
 compiles with an opt-in define fails as a compile error. Same compile-only rules.
+Two more compile-only variants fix who sees test and harness code (#869, #924):
+  editor-harness   the editor with TURBOHTTP_DEV_HARNESS, the only builds that grant the Tools~ harnesses
+                   InternalsVisibleTo; Tools~/{tls-interop,h2-interop,soak,fuzz} link these DLLs, not the editor ones
+  android-release  an Android player without UNITY_INCLUDE_TESTS: what a release build compiles, so a use of the
+                   test trust anchors outside their #if fails here; Tools~/unit-tests/Shipped runs tests on these DLLs
 --variant all (check.sh --full, CI) includes them.
 
 Usage:
@@ -40,7 +45,8 @@ Usage:
   Tools~/ci/shadow_build.py --variant all       # editor + ios + android + the compile-only define variants
   Tools~/ci/shadow_build.py --variant editor-opt-in   # only the compile-only opt-in define variant
   Tools~/ci/shadow_build.py --variant editor-defaults # only the editor without the package's opt-in defines
-  Tools~/ci/shadow_build.py --no-tests          # runtime assemblies only (tools that need the DLLs)
+  Tools~/ci/shadow_build.py --no-tests          # runtime assemblies only, compiled as shipped (no UNITY_INCLUDE_TESTS)
+  Tools~/ci/shadow_build.py --no-tests --test-define  # the same assemblies as a test build compiles them (unit harness)
   Tools~/ci/shadow_build.py --no-unitask        # offline: skip the UniTask fetch (adapters not built)
   Tools~/ci/shadow_build.py --update-baseline
 """
@@ -97,6 +103,11 @@ VARIANTS = {
     "ios": ("iOS", ["UNITY_IOS", "UNITY_IPHONE", "ENABLE_IL2CPP"], False),
     "android": ("Android", ["UNITY_ANDROID", "ENABLE_IL2CPP"], False),
 }
+# What compiles the InternalsVisibleTo grants of the Tools~ harnesses and the player smoke (#869). Also set by
+# Tools~/unity/build-player.sh for the smoke project; nothing a customer builds sets it.
+HARNESS_DEFINE = "TURBOHTTP_DEV_HARNESS"
+# Set by Unity for every assembly of the Editor and of a test player, never for a release player.
+TEST_DEFINE = "UNITY_INCLUDE_TESTS"
 # Compile-only define variants (#898): name -> (base variant, added defines, removed defines). Every assembly
 # of the base variant is rebuilt with the changed define set into <out>/<name>; analyzers off, no doc
 # snippets, warnings outside the ratchet. Add a define here when code or tests sit behind an opt-in no
@@ -106,6 +117,8 @@ DEFINE_VARIANTS = {
     "editor-opt-in": ("editor", ["TURBOHTTP_INTEGRATION_TESTS", "TURBOHTTP_USE_SYSTEM_TEXT_JSON"], []),
     "editor-defaults": ("editor", [], OPT_IN_DEFINES),
     "android-defaults": ("android", [], OPT_IN_DEFINES),
+    "editor-harness": ("editor", [HARNESS_DEFINE], []),
+    "android-release": ("android", [], [TEST_DEFINE]),
 }
 # NuGet packages an opt-in define needs to compile (#898). Unity 2022.3 ships no System.Text.Json; a project
 # that defines TURBOHTTP_USE_SYSTEM_TEXT_JSON adds the DLL itself. Keep the version patched.
@@ -301,12 +314,13 @@ def nuget_references(asm, nuget):
     return [(n, v) for n, v in nuget if n + ".dll" in listed]
 
 
-def generate(variant, asmdefs, dlls, out=OUT, precompiled=None, tests=True, docs=True, packages=None):
+def generate(variant, asmdefs, dlls, out=OUT, precompiled=None, tests=True, docs=True, packages=None, test_define=None):
     """Writes <out>/<variant>/All.csproj; returns (path, projects, skipped, dropped).
 
     packages maps an installed UPM package name to its version for versionDefines (com.cysharp.unitask
     when UniTask was fetched). dropped lists (name, missing references) for asmdefs that pass their
     platform and define constraints but reference an assembly the build cannot provide; main() fails on them.
+    test_define sets UNITY_INCLUDE_TESTS or not; None follows tests.
     """
     base, added, removed = DEFINE_VARIANTS.get(variant, (variant, [], []))
     compile_only = variant in DEFINE_VARIANTS
@@ -314,7 +328,7 @@ def generate(variant, asmdefs, dlls, out=OUT, precompiled=None, tests=True, docs
     platform, extra, editor_visible = VARIANTS[base]
     precompiled = precompiled or {}
     packages = packages or {}
-    defines = set(COMMON_DEFINES + OPT_IN_DEFINES + extra + added + (["UNITY_INCLUDE_TESTS"] if tests else [])) - set(removed)
+    defines = set(COMMON_DEFINES + OPT_IN_DEFINES + extra + added + ([TEST_DEFINE] if (tests if test_define is None else test_define) else [])) - set(removed)
     nuget = sorted({p for d in defines for p in DEFINE_PACKAGES.get(d, [])})
     candidates = {n: a for n, a in asmdefs.items() if tests or not (a.get("_tests") or a.get("_external"))}
     chosen = {n: a for n, a in candidates.items() if included(a, platform, asmdef_defines(a, defines, packages))}
@@ -445,7 +459,7 @@ def baseline_key(d):
 
 
 def run_variants(variants, asmdefs, dlls, out=OUT, precompiled=None, tests=True, docs=True, packages=None,
-                 required=None):
+                 required=None, test_define=None):
     """Generates and builds each variant; returns (failed, ratchet warning keys, errors).
 
     required maps a variant to the assemblies it must build (main() passes REQUIRED_ASSEMBLIES; the Tests/
@@ -454,7 +468,8 @@ def run_variants(variants, asmdefs, dlls, out=OUT, precompiled=None, tests=True,
     failed = False
     all_errors = []
     for v in variants:
-        project, projects, skipped, dropped = generate(v, asmdefs, dlls, out, precompiled, tests, docs, packages)
+        project, projects, skipped, dropped = generate(v, asmdefs, dlls, out, precompiled, tests, docs, packages,
+                                                        test_define)
         _, added, removed = DEFINE_VARIANTS.get(v, (v, [], []))
         print(f"shadow_build[{v}]: {len(projects)} assemblies (skipped: {', '.join(skipped) or 'none'})"
               + (f"; compile-only with {', '.join(added)}" if added else "")
@@ -504,6 +519,8 @@ def main():
     ap.add_argument("--update-baseline", action="store_true")
     ap.add_argument("--no-tests", action="store_true",
                     help="skip the Tests/ asmdefs (for tools that only need the runtime assemblies)")
+    ap.add_argument("--test-define", action="store_true",
+                    help="with --no-tests: still define UNITY_INCLUDE_TESTS, as Unity does for every assembly of a test build")
     ap.add_argument("--no-unitask", action="store_true",
                     help="do not fetch UniTask (offline); the UniTask adapters are then not built")
     args = ap.parse_args()
@@ -533,7 +550,8 @@ def main():
               "TurboHTTP.Tests.UniTask are not compiled")
     variants = ALL_VARIANTS if args.variant == "all" else [args.variant]
     failed, found, _ = run_variants(variants, asmdefs, dlls, precompiled=precompiled, tests=not args.no_tests,
-                                    packages=packages, required=REQUIRED_ASSEMBLIES)
+                                    packages=packages, required=REQUIRED_ASSEMBLIES,
+                                    test_define=not args.no_tests or args.test_define)
 
     if args.update_baseline:
         with open(BASELINE, "w") as f:
