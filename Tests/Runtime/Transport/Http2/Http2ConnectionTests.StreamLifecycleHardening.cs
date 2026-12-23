@@ -115,9 +115,6 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 // The request body source fails after the response started: the caller's fault (#1345).
                 requestBody.Fail();
-                var dispatchFailure = await TestHelpers.AssertThrowsAsync<UHttpException>(async () => await WithWatchdog(dispatch, cts.Token));
-                Assert.AreEqual(UHttpErrorType.InvalidRequest, dispatchFailure.HttpError.Type);
-                Http2FailureAssert.IsNotMarkedUnprocessed(dispatchFailure);
                 await AssertResetAsync(serverCodec, headers.StreamId, Http2ErrorCode.Cancel, cts.Token);
                 Assert.AreEqual(0, GetActiveStreams(conn).Count, "the reset removed the stream");
 
@@ -125,11 +122,15 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var readFailure = await TestHelpers.AssertThrowsAsync<UHttpException>(
                     async () => await WithWatchdog(ReadBodyToEndAsync(body, cts.Token), cts.Token));
                 Assert.AreEqual(UHttpErrorType.InvalidRequest, readFailure.HttpError.Type);
+                Http2FailureAssert.IsNotMarkedUnprocessed(readFailure);
 
                 await body.DisposeAsync();
                 Assert.AreEqual(0, ReadConnectionBufferedBytes(conn), "the faulted body released its buffered bytes");
 
+                // The failure is the body's alone: the dispatch ends with the handler's callback (#1696).
+                Assert.IsFalse(dispatch.IsCompleted, "the handler's OnResponseStartAsync is still running");
                 handler.Complete();
+                await WithWatchdog(dispatch, cts.Token);
                 await PoolLeakAssertReleasedAsync(conn, new[] { stream }, "after the faulted body was disposed");
                 Assert.IsTrue(conn.IsAlive, "a request-body failure is stream-scoped");
                 conn.Dispose();

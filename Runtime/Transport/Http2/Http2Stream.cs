@@ -314,9 +314,10 @@ namespace TurboHTTP.Transport.Http2
             ResponseBodySource = bodySource;
             if (Interlocked.CompareExchange(ref _outcome, OutcomeResponseStarted, OutcomePending) != OutcomePending)
             {
-                // Fail or Cancel already took this attempt's outcome (and removed the stream from the
-                // active map): the handler must not also get OnResponseStart. The body source was never
-                // handed out and holds no buffers or lifetime references, so it is just dropped.
+                // Fail, Cancel or the failed dispatch (TryClaimUnreportedFailure) already took this attempt's
+                // outcome, after the stream left the active map: the handler must not also get
+                // OnResponseStart. The body source was never handed out and holds no buffers or lifetime
+                // references, so it is just dropped.
                 Interlocked.CompareExchange(ref _responseBodySource, null, bodySource);
                 return false;
             }
@@ -718,12 +719,15 @@ namespace TurboHTTP.Transport.Http2
 
         /// <summary>
         /// Called by the dispatch before it leaves with a failure or a cancellation, which the transport
-        /// answers with a replay or reports. Returns false when <see cref="Fail"/> already queued
-        /// OnResponseError for the handler: the dispatch must then neither report nor replay, and
-        /// <see cref="CompletionTask"/> carries the outcome. Otherwise the claim stands, and a later
-        /// <see cref="Fail"/> reports nothing.
+        /// answers with a replay or reports. Returns false when the dispatch must neither report nor replay,
+        /// and <see cref="CompletionTask"/> carries the handler's outcome: the response started (a later
+        /// failure belongs to its body), or <see cref="Fail"/> already queued OnResponseError. Otherwise the
+        /// claim stands: no OnResponseStart can follow (#728), and a later <see cref="Fail"/> reports nothing.
+        /// The caller took the stream out of the active map first, as for every move to a failed outcome.
         /// </summary>
-        public bool TryClaimUnreportedFailure() => Interlocked.Exchange(ref _responseErrorQueued, 1) == 0;
+        public bool TryClaimUnreportedFailure() =>
+            Interlocked.CompareExchange(ref _outcome, OutcomeFailed, OutcomePending) != OutcomeResponseStarted &&
+            Interlocked.Exchange(ref _responseErrorQueued, 1) == 0;
 
         void IValueTaskSource.GetResult(short token) => _completionSource.GetResult(token);
 

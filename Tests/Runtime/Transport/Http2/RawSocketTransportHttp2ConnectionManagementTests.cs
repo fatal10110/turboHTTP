@@ -205,13 +205,9 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 Assert.AreEqual(1, Volatile.Read(ref handler.ResponseStartCount), "OnResponseStart must never run twice");
                 Assert.IsFalse(Volatile.Read(ref spareUsed), "a request whose response started must not be replayed");
-                Assert.IsNotInstanceOf<Http2RetryableRequestException>(thrown, "no retry marker may escape");
-                // After response start the failure belongs to the body (IResponseBodySource); the dispatch
-                // may also fail (upload aborted by the lost connection), but never twice.
-                Assert.LessOrEqual(
-                    (thrown != null ? 1 : 0) + Volatile.Read(ref handler.ErrorCount),
-                    1,
-                    "at most one dispatch-level error outcome");
+                // After response start the failure belongs to the body (IResponseBodySource) alone (#1696).
+                Assert.IsNull(thrown, thrown?.ToString());
+                Assert.AreEqual(0, Volatile.Read(ref handler.ErrorCount), "OnResponseError never follows OnResponseStart");
 
                 var body = handler.Body;
                 Assert.IsNotNull(body);
