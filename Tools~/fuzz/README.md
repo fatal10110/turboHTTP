@@ -65,13 +65,14 @@ under `.build/fuzz/artifacts/<target>/`.
 | Run | Executions per target | Time limit per target |
 | --- | --- | --- |
 | pull request that touches a parser | up to 1M | 3 minutes |
-| weekly | no cap | 10 minutes (the run ends on it) |
-| manual dispatch | `runs` input, default no cap | `seconds` input, default 10 minutes |
+| weekly | no cap | 15 minutes (the run ends on it) |
+| manual dispatch | `runs` input, default no cap | `seconds` input, default 15 minutes |
 
-Ten minutes keeps the 16 weekly jobs to minutes each, not an hour; the slowest target,
-`h2-connection`, still passes 1M executions. Pull requests use seed 1; the weekly and manual runs use
-the workflow run number as the seed (`fuzz seed: N` in the log), so each run explores a different
-mutation sequence.
+Fifteen minutes keeps the 16 weekly jobs well under an hour each. The slowest target,
+`h2-connection`, ran 1,270 to 1,575 executions per second in CI on a restored corpus, so it should make
+about 1.1M or more in that time (estimated from runs of 90 to 180 s). Pull requests use seed 1; the
+weekly and manual runs use the workflow run number as the seed (`fuzz seed: N` in the log), so each run
+explores a different mutation sequence.
 
 The work corpus `.build/fuzz/work/<target>` persists through `actions/cache`: every run restores the
 newest corpus saved for its target (key prefix `fuzz-corpus-<target>-`; a pull request reads the default
