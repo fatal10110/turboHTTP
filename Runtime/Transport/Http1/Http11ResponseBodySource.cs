@@ -684,13 +684,23 @@ namespace TurboHTTP.Transport.Http1
         /// not <paramref name="ct"/>) is cancelled is a timeout, any other cancellation passes through, and
         /// the rest goes through <see cref="Http11Failure.TryMap"/>. Null means "not ours, rethrow".
         /// A read the idle-read timer (<paramref name="idleSource"/>) ended, and nothing else did, is the
-        /// idle-read Timeout (#1227).
+        /// idle-read Timeout (#1227). Once the transport is disposed, a cancelled read or a closed
+        /// connection is its <see cref="TransportFailure.TransportDisposed"/>, whichever of the two the read
+        /// met first, unless <paramref name="ct"/> fired or the consumer closed the body itself (#656).
         /// </summary>
         private Exception MapReadFailure(Exception ex, CancellationToken ct, CancellationTokenSource idleSource)
         {
             bool deadline = _transportReadToken.CanBeCanceled &&
                 _transportReadToken.IsCancellationRequested &&
                 !ct.IsCancellationRequested;
+            // Dispose closes the connection before or after it cancels the read token, and a streamed body
+            // has no such token: a read that starts then fails with the stream's ObjectDisposedException.
+            if (_transportLifetimeToken.IsCancellationRequested &&
+                !ct.IsCancellationRequested &&
+                Volatile.Read(ref _terminalState) != 2 &&
+                (ex is OperationCanceledException || ex is ObjectDisposedException ||
+                 ex is IOException || ex is SocketException))
+                return TransportFailure.TransportDisposed(ex);
             bool idle = !deadline &&
                 idleSource != null &&
                 idleSource.IsCancellationRequested &&

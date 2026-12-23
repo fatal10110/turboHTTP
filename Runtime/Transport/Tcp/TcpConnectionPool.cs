@@ -170,6 +170,9 @@ namespace TurboHTTP.Transport.Tcp
         private bool _released;
         private bool _disposed;
         private bool _semaphoreReleased;
+        // Set by CloseWhenCancelled and taken by the call that settles the lease, both under _lock.
+        // Disposed outside it: that waits for a running callback, which takes the lock itself.
+        private CancellationTokenRegistration _closeRegistration;
 
         /// <summary> Gets the active pooled connection owned by this lease. </summary>
         public PooledConnection Connection { get; }
@@ -192,18 +195,58 @@ namespace TurboHTTP.Transport.Tcp
         }
 
         /// <summary>
+        /// Closes the connection and gives its permits back when <paramref name="ct"/> fires while this
+        /// lease still holds the connection (at once when it already fired). The transport passes its
+        /// lifetime for a response body on a pool it does not own: such a pool outlives the transport and
+        /// closes nothing for it (#663). Called at most once, by the lease's current owner; the
+        /// registration ends when the lease is settled, so a pooled connection is never closed by it.
+        /// </summary>
+        internal void CloseWhenCancelled(CancellationToken ct)
+        {
+            if (!ct.CanBeCanceled)
+                return;
+
+            var registration = ct.Register(static state =>
+            {
+                try { ((ConnectionLease)state).Dispose(); } catch { /* best effort */ }
+            }, this);
+
+            lock (_lock)
+            {
+                if (!_released && !_disposed)
+                {
+                    _closeRegistration = registration;
+                    return;
+                }
+            }
+
+            registration.Dispose();
+        }
+
+        // Call under _lock; the caller disposes the result outside it.
+        private CancellationTokenRegistration TakeCloseRegistration()
+        {
+            var registration = _closeRegistration;
+            _closeRegistration = default;
+            return registration;
+        }
+
+        /// <summary>
         /// Transfer ownership of the underlying connection to another owner (e.g., Http2ConnectionManager).
         /// The connection will NOT be disposed or returned to the idle pool when this lease is disposed.
         /// The semaphore permit IS still released.
         /// </summary>
         public void TransferOwnership()
         {
+            CancellationTokenRegistration closeRegistration;
             lock (_lock)
             {
                 if (_released)
                     return;
                 _released = true;
+                closeRegistration = TakeCloseRegistration();
             }
+            closeRegistration.Dispose();
             _pool?.UntrackLease(this);
             ReleaseSemaphoreOnce();
         }
@@ -233,18 +276,21 @@ namespace TurboHTTP.Transport.Tcp
         {
             PooledConnection connectionToReturn = null;
             bool shouldReturn = false;
+            CancellationTokenRegistration closeRegistration = default;
             lock (_lock)
             {
                 if (!_released && !_disposed)
                 {
                     shouldReturn = true;
                     _released = true;
+                    closeRegistration = TakeCloseRegistration();
                     connectionToReturn = Connection;
                 }
             }
 
             if (shouldReturn)
             {
+                closeRegistration.Dispose();
                 _pool?.UntrackLease(this);
                 try
                 {
@@ -266,16 +312,19 @@ namespace TurboHTTP.Transport.Tcp
         /// </summary>
         public void Dispose()
         {
+            CancellationTokenRegistration closeRegistration;
             lock (_lock)
             {
                 if (_disposed) return;
                 _disposed = true;
+                closeRegistration = TakeCloseRegistration();
 
                 if (!_released)
                 {
                     Connection?.Dispose();
                 }
             }
+            closeRegistration.Dispose();
             _pool?.UntrackLease(this);
             // Release semaphore OUTSIDE the lock to avoid holding lock during Release().
             // Only release if not already released by TransferOwnership or ReturnToPool.
@@ -391,7 +440,6 @@ namespace TurboHTTP.Transport.Tcp
     /// </summary>
     public sealed class TcpConnectionPool : IDisposable
     {
-        private const int DefaultDnsTimeoutMs = 10000;
         private const int MaxSemaphoreEntries = 1000;
 
         /// <summary>
@@ -511,11 +559,40 @@ namespace TurboHTTP.Transport.Tcp
         /// <summary>The cap of one proxy endpoint across all pool key overrides (#851).</summary>
         internal int MaxConnectionsPerProxy => _maxConnectionsPerProxy;
 
+        /// <summary>
+        /// Creates a pool from <paramref name="options"/>, the options and platform defaults a
+        /// <see cref="UHttpClient"/> uses (<c>UHttpClientOptions.ConnectionPool</c>). The values are copied:
+        /// a later change to <paramref name="options"/> does not reach the pool.
+        /// </summary>
+        /// <param name="options">Pool options; must not be null. <c>new ConnectionPoolOptions()</c> gives the
+        /// defaults, with <see cref="ConnectionPoolOptions.MaxConnectionsPerHost"/> 16 in the Editor and on
+        /// desktop, 8 on iOS/Android players.</param>
+        /// <param name="tlsBackend">TLS backend selection strategy (default Auto), for direct and CONNECT
+        /// tunnel handshakes alike.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="options"/> is null.</exception>
+        public TcpConnectionPool(ConnectionPoolOptions options, TlsBackend tlsBackend = TlsBackend.Auto)
+            : this(
+                maxConnectionsPerHost: (options ?? throw new ArgumentNullException(nameof(options))).MaxConnectionsPerHost,
+                connectionIdleTimeout: options.ConnectionIdleTimeout,
+                tlsBackend: tlsBackend,
+                dnsTimeout: TimeSpan.FromMilliseconds(options.DnsTimeoutMs),
+                happyEyeballsOptions: options.HappyEyeballs,
+                socketIoMode: options.SocketIoMode,
+                connectTimeout: options.ConnectTimeout,
+                reusedConnectionFirstByteTimeout: options.ReusedConnectionFirstByteTimeout)
+        {
+        }
+
+        /// <summary>
+        /// Creates a pool from single values. Prefer
+        /// <see cref="TcpConnectionPool(ConnectionPoolOptions, TlsBackend)"/>, which uses the client's defaults:
+        /// here <paramref name="maxConnectionsPerHost"/> defaults to 6.
+        /// </summary>
         /// <param name="maxConnectionsPerHost">
         /// Maximum concurrent connections per host. The default of 6 (the browser convention) applies only when
-        /// this constructor is called directly; the default pool the transport builds from
-        /// <c>ConnectionPoolOptions.MaxConnectionsPerHost</c> passes 16 in the Editor and on desktop, 8 on
-        /// iOS/Android players. Through a proxy
+        /// this constructor is called directly; <see cref="ConnectionPoolOptions.MaxConnectionsPerHost"/>, which
+        /// the transport's own pool uses, defaults to 16 in the Editor and on desktop, 8 on iOS/Android
+        /// players. Through a proxy
         /// it applies per pool key (per origin for CONNECT tunnels), and the proxy endpoint has a separate
         /// cap of 32 connections, or this value when it is larger (#851).
         /// </param>
@@ -574,7 +651,7 @@ namespace TurboHTTP.Transport.Tcp
             _connectionIdleTimeout = connectionIdleTimeout ?? PlatformConfig.RecommendedConnectionIdleTimeout;
             ReusedConnectionFirstByteTimeout = reusedConnectionFirstByteTimeout ?? PlatformConfig.DefaultReusedConnectionFirstByteTimeout;
             _tlsBackend = tlsBackend;
-            _dnsTimeoutMs = dnsTimeout.HasValue ? (int)dnsTimeout.Value.TotalMilliseconds : DefaultDnsTimeoutMs;
+            _dnsTimeoutMs = dnsTimeout.HasValue ? (int)dnsTimeout.Value.TotalMilliseconds : ConnectionPoolOptions.DefaultDnsTimeoutMs;
             _connectTimeout = connectTimeout ?? ConnectionPoolOptions.DefaultConnectTimeout;
             _happyEyeballsOptions = (happyEyeballsOptions ?? new HappyEyeballsOptions()).Clone();
             _happyEyeballsOptions.Validate();
