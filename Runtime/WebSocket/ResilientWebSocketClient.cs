@@ -646,9 +646,14 @@ namespace TurboHTTP.WebSocket
             // stack of the ConnectAsync call that starts the pump. Once per connection, not per message.
             await new ThreadPoolHop();
 
-            // The session's queue, swapped only by a ConnectAsync that first waits for this pump to end (#1100).
+            // The session's queue and options, swapped only by a ConnectAsync that first waits for this pump to end (#1100).
             var terminalError = await _receiver
-                .PumpAsync(client.ReceiveAsync, _receiver.Queue, ResetReconnectAttempts, ct)
+                .PumpAsync(
+                    client.ReceiveAsync,
+                    _receiver.Queue,
+                    _options.DeliverPooledMessages,
+                    ResetReconnectAttempts,
+                    ct)
                 .ConfigureAwait(false);
 
             if (terminalError != null && !ct.IsCancellationRequested)

@@ -34,8 +34,16 @@ namespace TurboHTTP.WebSocket
         /// <summary> Event raised when a complete message is received. </summary>
         /// <remarks>
         /// <para>
-        /// Each handler receives its own detached copy of the message (disposing it is optional).
-        /// Handlers run on the receive path; a slow handler delays the following messages.
+        /// The handlers receive a detached copy of the message, one for all of them, which they may keep (disposing it
+        /// is optional). Handlers run on the receive path; a slow handler delays the following messages.
+        /// </para>
+        /// <para>
+        /// With <see cref="WebSocketConnectionOptions.DeliverPooledMessages"/> set there is no copy: the handlers
+        /// receive the pooled message itself, and its <see cref="WebSocketMessage.Data"/> is valid only until they
+        /// return. A handler that needs the payload longer, or after an <c>await</c>, must copy it
+        /// (<see cref="WebSocketMessage.CreateDetachedCopy"/>). In this mode the pull queue described below stays empty
+        /// until the first <see cref="ReceiveAsync"/> or <see cref="ReceiveAllAsync"/> read, which therefore returns no
+        /// message received before it.
         /// </para>
         /// <para>
         /// While at least one handler is subscribed, receiving never waits for <see cref="ReceiveAsync"/>:

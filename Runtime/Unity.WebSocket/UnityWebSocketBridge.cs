@@ -56,13 +56,16 @@ namespace TurboHTTP.Unity.WebSocket
 
         /// <summary>
         /// Raised on the Unity main thread with each received message; the handler owns the message and
-        /// disposes it. A message received while no handler is subscribed is disposed, except on a bridge
+        /// disposes it. With <see cref="WebSocketConnectionOptions.DeliverPooledMessages"/> the bridge disposes it
+        /// when the handlers returned or threw, and its data is valid only until then.
+        /// A message received while no handler is subscribed is disposed, except on a bridge
         /// returned by <c>UHttpClient.WebSocket(...)</c>: that bridge is already connected when the caller gets
         /// it, so it holds the messages received before the first subscription (at most 100 messages or 8 MB,
         /// oldest dropped first with <see cref="OnMessageDropped"/>) and delivers them, in order, to the first
         /// subscriber. The hold ends at the first subscription, at the first pull receive
         /// (<see cref="ReceiveAsync"/>, <see cref="ReceiveAllAsync"/>, <see cref="ReceiveAsCoroutine"/>), whose
-        /// queue already holds those messages, or at <see cref="Dispose"/>, which disposes what is held.
+        /// queue already holds those messages (with <c>DeliverPooledMessages</c> it does not: they are dropped with
+        /// <see cref="OnMessageDropped"/>), or at <see cref="Dispose"/>, which disposes what is held.
         /// </summary>
         public event Action<WebSocketMessage> OnMessage
         {
@@ -109,7 +112,8 @@ namespace TurboHTTP.Unity.WebSocket
 
         /// <summary>
         /// Raised when main-thread dispatcher backpressure (<see cref="MainThreadBackpressurePolicy"/>) drops a
-        /// message, metrics, quality or reconnect callback; a dropped message is disposed. Raised synchronously
+        /// message, metrics, quality or reconnect callback, and for a held message that is dropped before the first
+        /// subscription (see <see cref="OnMessage"/>); a dropped message is disposed. Raised synchronously
         /// on the thread that observed the drop (often the WebSocket receive thread), so keep the handler short
         /// and thread-safe. Connected and closed callbacks are never dropped: under backpressure they move to the
         /// dispatcher's control lane. Error callbacks move there too, up to 32 pending at once.
@@ -328,6 +332,10 @@ namespace TurboHTTP.Unity.WebSocket
             if (message == null)
                 return;
 
+            // #1112: the client disposes this message when the handlers return, before the main-thread handler runs.
+            if (message.IsReleasedAfterHandlers)
+                message = message.ShareBuffer();
+
             Action<WebSocketMessage> handler;
             if (Volatile.Read(ref _pendingState) == PendingClosed)
             {
@@ -405,7 +413,8 @@ namespace TurboHTTP.Unity.WebSocket
 
         /// <summary>
         /// Ends the pre-subscription hold and disposes what it holds: on dispose (any state), or on a pull
-        /// receive while no subscriber has taken the held messages (the pull queue already has them).
+        /// receive while no subscriber has taken the held messages (the pull queue already has them, except with
+        /// <see cref="WebSocketConnectionOptions.DeliverPooledMessages"/>, where they are reported as dropped).
         /// </summary>
         private void ReleasePendingMessages(bool onlyWhileBuffering)
         {
@@ -428,7 +437,12 @@ namespace TurboHTTP.Unity.WebSocket
             }
 
             while (released.Count > 0)
-                released.Dequeue().Dispose();
+            {
+                var message = released.Dequeue();
+                message.Dispose();
+                if (onlyWhileBuffering && message.IsReleasedAfterHandlers)
+                    NotifyMessageDropped();
+            }
         }
 
         /// <summary>Test seam: messages currently held for the first <see cref="OnMessage"/> subscriber.</summary>
@@ -452,7 +466,18 @@ namespace TurboHTTP.Unity.WebSocket
             }
 
             Dispatch(
-                () => handler(message),
+                () =>
+                {
+                    try
+                    {
+                        handler(message);
+                    }
+                    finally
+                    {
+                        if (message.IsReleasedAfterHandlers)
+                            message.Dispose();
+                    }
+                },
                 "OnMessage",
                 onDropped: () =>
                 {

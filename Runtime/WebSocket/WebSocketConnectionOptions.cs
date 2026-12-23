@@ -65,8 +65,33 @@ namespace TurboHTTP.WebSocket
         /// the socket until the application consumes messages (pull consumers); with <c>OnMessage</c> subscribers
         /// the oldest queued messages are dropped instead. An empty queue always admits one message, so a message
         /// up to <see cref="MaxMessageSize"/> is delivered even when it exceeds this budget.
+        /// With <see cref="DeliverPooledMessages"/> and <c>OnMessage</c> subscribers the queue holds nothing until
+        /// the first receive call.
         /// </summary>
         public int ReceiveQueueMaxBytes { get; set; } = WebSocketConstants.DefaultReceiveQueueMaxBytes;
+
+        /// <summary>
+        /// Raises <c>OnMessage</c> with the received message itself instead of a copy of it. Default false: a handler
+        /// gets a detached copy and may keep it. For event-only consumers that read each message inside the handler.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// When true, <see cref="WebSocketMessage.Data"/> is valid only until the <c>OnMessage</c> handlers return
+        /// (an <c>async void</c> handler returns at its first incomplete await). The message is then disposed, also
+        /// when a handler throws, and its buffer is reused for other data: a handler that keeps the payload must copy
+        /// it (<see cref="WebSocketMessage.CreateDetachedCopy"/>). <see cref="WebSocketMessage.Text"/> is a string of
+        /// its own and may be kept. All handlers get the same message, so one that disposes it empties it for the
+        /// handlers after it. The Unity bridge keeps the buffer until its main-thread handler returned.
+        /// </para>
+        /// <para>
+        /// While a handler is subscribed, the pull queue gets nothing until the first <c>ReceiveAsync</c> or
+        /// <c>ReceiveAllAsync</c> read of the connection (of the session, for a
+        /// <see cref="ResilientWebSocketClient"/>): messages before it are raised through <c>OnMessage</c> only. From
+        /// then on the queue gets a copy of each message, with the limits and drop-oldest of the default mode.
+        /// Without a handler this setting changes nothing.
+        /// </para>
+        /// </remarks>
+        public bool DeliverPooledMessages { get; set; }
 
         /// <summary>
         /// Bound on each wait of the closing handshake (RFC 6455 section 7.1.1), default 5 s: sending the Close
@@ -296,6 +321,7 @@ namespace TurboHTTP.WebSocket
                 FragmentationThreshold = FragmentationThreshold,
                 ReceiveQueueCapacity = ReceiveQueueCapacity,
                 ReceiveQueueMaxBytes = ReceiveQueueMaxBytes,
+                DeliverPooledMessages = DeliverPooledMessages,
                 CloseHandshakeTimeout = CloseHandshakeTimeout,
                 HandshakeTimeout = HandshakeTimeout,
                 MaxHandshakeHeaderBytes = MaxHandshakeHeaderBytes,
