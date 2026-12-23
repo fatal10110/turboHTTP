@@ -406,9 +406,9 @@ namespace TurboHTTP.Tests.Transport
                 .GetValue(pool);
         }
 
-        private static ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>> IdleMap(TcpConnectionPool pool)
+        private static ConcurrentDictionary<string, IdleConnectionStack> IdleMap(TcpConnectionPool pool)
         {
-            return (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)typeof(TcpConnectionPool)
+            return (ConcurrentDictionary<string, IdleConnectionStack>)typeof(TcpConnectionPool)
                 .GetField("_idleConnections", BindingFlags.NonPublic | BindingFlags.Instance)
                 .GetValue(pool);
         }
@@ -465,7 +465,7 @@ namespace TurboHTTP.Tests.Transport
         /// Scavenger delay the test completes by hand. It holds no reference to the pool. Every call gets
         /// its own task; cancellation (pool Dispose) cancels it.
         /// </summary>
-        private sealed class DelayGate
+        internal sealed class DelayGate
         {
             private readonly object _lock = new object();
             private readonly List<TaskCompletionSource<bool>> _delays = new List<TaskCompletionSource<bool>>();
@@ -517,7 +517,7 @@ namespace TurboHTTP.Tests.Transport
         /// Loopback listener that accepts every connection and keeps the server sockets open (silent peer),
         /// so pooled client connections stay alive until the pool closes them.
         /// </summary>
-        private sealed class LoopbackPeer : IDisposable
+        internal sealed class LoopbackPeer : IDisposable
         {
             private readonly TcpListener _listener;
             private readonly ConcurrentBag<Socket> _accepted = new ConcurrentBag<Socket>();

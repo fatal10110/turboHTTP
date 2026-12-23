@@ -707,7 +707,7 @@ namespace TurboHTTP.Tests.Transport
                 var idleField = typeof(TcpConnectionPool).GetField("_idleConnections", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
 
                 var semaphores = (ConcurrentDictionary<string, HostPermitSemaphore>)semField.GetValue(pool);
-                var idle = (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)idleField.GetValue(pool);
+                var idle = (ConcurrentDictionary<string, IdleConnectionStack>)idleField.GetValue(pool);
 
                 // Inflate semaphore count beyond cap with dummy entries that are not eligible for eviction
                 for (int i = 0; i < 1000; i++)
