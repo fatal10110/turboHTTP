@@ -691,7 +691,7 @@ namespace TurboHTTP.Tests.Middleware
         }
 
         [Test]
-        public void RedirectInterceptor_ClonesPreservedBodyAcrossRedirectHop()
+        public void RedirectInterceptor_SharesPreservedBodyAcrossRedirectHop()
         {
             AssertAsync.Run(async () =>
             {
@@ -724,9 +724,8 @@ namespace TurboHTTP.Tests.Middleware
 
                 using var _ = await pipeline.ExecuteAsync(request, new RequestContext(request));
 
-                originalBody[0] = (byte)'X';
-
                 Assert.NotNull(redirectedRequest);
+                Assert.AreSame(request.Content, redirectedRequest.Content, "the hop sends the caller's body, not a copy (#805)");
                 Assert.AreEqual(HttpMethod.POST, redirectedRequest.Method);
                 Assert.AreEqual("payload", Encoding.UTF8.GetString(GetBufferedBody(redirectedRequest).ToArray()));
             });

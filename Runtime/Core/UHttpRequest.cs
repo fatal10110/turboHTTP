@@ -34,7 +34,8 @@ namespace TurboHTTP.Core
         // _sendInProgress; Dispose's TryCompleteLease reads _sendInProgress after setting _disposeRequested),
         // so at least one side sees the other: either the send never starts, or the lease completes in EndSend.
         // _content/_ownsContent are written by the caller's mutators before the send and by the single
-        // thread that wins the _isLeased CAS (DisposeContent); _disposed is used only by standalone requests.
+        // thread that wins the _isLeased CAS (DisposeContent), and _ownsContent of a redirect hop also between
+        // two dispatches (TakeSharedContentFrom); _disposed is used only by standalone requests.
         private UHttpRequestBody _content;
         private bool _ownsContent;
         private int _isLeased;
@@ -857,6 +858,47 @@ namespace TurboHTTP.Core
                 ownsContent,
                 timeout,
                 metadata);
+        }
+
+        /// <summary>
+        /// The request that follows this one in a redirect chain (#805). It takes <paramref name="ownedHeaders"/>
+        /// and <paramref name="ownedMetadata"/> without copying them: pass fresh copies and keep no reference to
+        /// either. With <paramref name="shareContent"/> it sends the body of this request, which stays its owner
+        /// (<see cref="TakeSharedContentFrom"/>); without, it has no body.
+        /// </summary>
+        internal UHttpRequest CreateFollowUp(
+            HttpMethod method,
+            Uri uri,
+            HttpHeaders ownedHeaders,
+            Dictionary<string, object> ownedMetadata,
+            bool shareContent)
+        {
+            if (uri == null)
+                throw new ArgumentNullException(nameof(uri));
+
+            return new UHttpRequest(
+                method,
+                uri,
+                ownedHeaders,
+                shareContent ? Content : new EmptyRequestBody(),
+                ownsContent: !shareContent,
+                Timeout,
+                ownedMetadata,
+                timeoutExplicit: false);
+        }
+
+        /// <summary>
+        /// Moves the ownership of a body this request shares with <paramref name="source"/> here, when
+        /// <paramref name="source"/> owns it: <paramref name="source"/> can then be disposed and the body stays
+        /// usable. Call it only while neither request is being dispatched.
+        /// </summary>
+        internal void TakeSharedContentFrom(UHttpRequest source)
+        {
+            if (!source._ownsContent || !ReferenceEquals(_content, source._content))
+                return;
+
+            source._ownsContent = false;
+            _ownsContent = true;
         }
 
         private void TryCompleteLease()
