@@ -108,16 +108,22 @@ namespace TurboHTTP.Tests.Transport
         {
             // Once the connection is open the server sends a Close frame (FIN + opcode 0x8, no payload)
             // and then never closes the TCP connection: the loop's read for the transport close stays
-            // pending until CloseHandshakeTimeout closes the stream under it.
+            // pending until CloseHandshakeTimeout closes the stream under it. No real time is involved (#1738):
+            // the option is "no limit", so nothing bounds the Close reply, and the test fires the timeout of
+            // the wait for the transport close itself, once that read is pending.
             var stream = new AbandonedReadStream();
             stream.OnWrite = written => AnswerUpgrade(stream, written);
             AbandonedSocketIoTests.RunOrderingTest(stream, async () =>
             {
-                var connection = new WebSocketConnection();
+                CancellationTokenSource closeTimeout = null;
+                var connection = new WebSocketConnection
+                {
+                    TransportCloseTimerTestHook = source => closeTimeout = source
+                };
                 await connection.ConnectAsync(
                     WsUri,
                     new SingleStreamTransport(stream),
-                    CreateOptions(TimeSpan.FromMilliseconds(50)),
+                    CreateOptions(TimeSpan.Zero),
                     CancellationToken.None);
                 await AbandonedSocketIoTests.AssertCompletesAsync(
                     stream.ReadPending,
@@ -127,10 +133,17 @@ namespace TurboHTTP.Tests.Transport
                 stream.ReadBuffer[stream.ReadOffset + 1] = 0x00;
                 stream.EndRead(2);
 
-                await AbandonedSocketIoTests.WaitUntilAsync(
-                    () => stream.IsDisposed,
-                    "the close-handshake timeout never closed the stream");
+                // EndRead took the frame read, so this is the next one that stays pending.
+                await AbandonedSocketIoTests.AssertCompletesAsync(
+                    stream.ReadPending,
+                    "the receive loop never awaited the transport close");
+                Assert.IsNotNull(closeTimeout, "the pending read must be the wait for the transport close");
+                Assert.IsFalse(stream.IsDisposed, "nothing may close the stream before the timeout");
+                Assert.AreEqual(0, AbandonedSocketIo.PendingCount, "nothing may record the loop before the timeout");
 
+                closeTimeout.Cancel();
+
+                Assert.IsTrue(stream.IsDisposed, "the timeout must close the stream under the loop's read");
                 Assert.AreEqual(1, AbandonedSocketIo.PendingCount, "the receive loop must be recorded at the timeout");
 
                 // A teardown racing the pending read does not record the loop a second time.
