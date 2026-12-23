@@ -95,15 +95,16 @@ namespace TurboHTTP.Tests
         /// <summary>RFC 7541 Section 5.2 Huffman encoding through the encoder's own path.</summary>
         public static byte[] HuffmanEncode(byte[] data)
         {
-            return HuffmanEncode(data, 0, data.Length);
+            string text = EncodingHelper.Latin1.GetString(data);
+            var output = new byte[HpackHuffman.GetEncodedLength(text)];
+            HpackHuffman.Encode(text, output);
+            return output;
         }
 
-        /// <summary>RFC 7541 Section 5.2 Huffman encoding through the encoder's own path.</summary>
-        public static byte[] HuffmanEncode(byte[] data, int offset, int length)
+        /// <summary>RFC 7541 Section 5.2 Huffman decoding through the decoder's own path.</summary>
+        public static byte[] HuffmanDecode(byte[] data)
         {
-            var output = new byte[HpackHuffman.GetEncodedLength(data, offset, length)];
-            HpackHuffman.EncodeInto(data, offset, length, output, 0);
-            return output;
+            return EncodingHelper.Latin1.GetBytes(HpackHuffman.DecodeString(data));
         }
     }
 }

@@ -51,7 +51,7 @@ namespace TurboHTTP.Core
         // means "never configured", not "equal to the defaults".
         private bool _explicitlySet;
 
-        /// <summary>HTTP/1.1 only: largest buffered request body sent together with its headers in one write. Default 32 KiB. Must be positive.</summary>
+        /// <summary>HTTP/1.1 only: largest buffered request body, or first read of a streamed one that is ready without waiting, sent together with its headers in one write. Default 32 KiB. Must be positive.</summary>
         public int SmallBufferedRequestThresholdBytes
         {
             get => _smallBufferedRequestThresholdBytes;
@@ -74,9 +74,9 @@ namespace TurboHTTP.Core
         }
 
         /// <summary>
-        /// HTTP/1.1 only: size, in bytes, of the drain buffer an HTTP/1.1 response body uses to read and
-        /// discard body bytes nobody will consume, so the connection can be reused. A drain the caller
-        /// asks for reads in chunks of this size; the drain of a body disposed unread reads at most
+        /// HTTP/1.1 only: most bytes an HTTP/1.1 response body discards in one read while it drains body
+        /// bytes nobody will consume, so the connection can be reused. It allocates no buffer. A drain the
+        /// caller asks for reads at most this many bytes at a time; the drain of a body disposed unread at most
         /// min(this value, <see cref="BufferedDrainReuseThresholdBytes"/>) at a time. Despite its name it
         /// does not size the socket receive buffers: the HTTP/1.1 response reader keeps its own fixed
         /// buffers, whatever this value is. HTTP/2 does not read it (its per-stream buffer is

@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using TurboHTTP.Transport.Internal;
 
 namespace TurboHTTP.Transport.Http2
@@ -11,13 +10,34 @@ namespace TurboHTTP.Transport.Http2
     /// </summary>
     internal class HpackDynamicTable
     {
-        private readonly LinkedList<(string Name, string Value)> _entries = new LinkedList<(string, string)>();
+        private readonly struct Entry
+        {
+            public readonly string Name;
+            public readonly string Value;
+            public readonly int Size;
+
+            public Entry(string name, string value, int size)
+            {
+                Name = name;
+                Value = value;
+                Size = size;
+            }
+        }
+
+        private const int InitialCapacity = 16;
+
+        // Ring buffer: _head is the newest entry, older ones follow it, wrapping at the end. The length is a
+        // power of two and doubles only when full, so _maxSize bounds it (an entry takes 32 octets or more).
+        // Slots outside the live range are cleared, so an evicted header is not kept alive.
+        private Entry[] _entries = Array.Empty<Entry>();
+        private int _head;
+        private int _count;
         private int _maxSize;
         private int _currentSize;
 
         public int MaxSize => _maxSize;
         public int CurrentSize => _currentSize;
-        public int Count => _entries.Count;
+        public int Count => _count;
 
         public HpackDynamicTable(int maxSize = 4096)
         {
@@ -46,19 +66,18 @@ namespace TurboHTTP.Transport.Http2
 
             if (entrySize > _maxSize)
             {
-                _entries.Clear();
-                _currentSize = 0;
+                EvictTo(0);
                 return;
             }
 
-            while (_currentSize + entrySize > _maxSize && _entries.Count > 0)
-            {
-                var last = _entries.Last.Value;
-                _currentSize -= EntrySize(last.Name, last.Value);
-                _entries.RemoveLast();
-            }
+            EvictTo(_maxSize - entrySize);
 
-            _entries.AddFirst((name, value));
+            if (_count == _entries.Length)
+                Grow();
+
+            _head = (_head - 1) & (_entries.Length - 1);
+            _entries[_head] = new Entry(name, value, entrySize);
+            _count++;
             _currentSize += entrySize;
         }
 
@@ -75,11 +94,12 @@ namespace TurboHTTP.Transport.Http2
                 return HpackStaticTable.Get(index);
 
             int dynamicIndex = index - HpackStaticTable.Length - 1;
-            if (dynamicIndex >= _entries.Count)
+            if (dynamicIndex >= _count)
                 throw new HpackDecodingException(
-                    $"HPACK index {index} out of range (dynamic table has {_entries.Count} entries)");
+                    $"HPACK index {index} out of range (dynamic table has {_count} entries)");
 
-            return GetEntryAt(dynamicIndex);
+            ref readonly var entry = ref EntryAt(dynamicIndex);
+            return (entry.Name, entry.Value);
         }
 
         /// <summary>
@@ -98,11 +118,9 @@ namespace TurboHTTP.Transport.Http2
             int nameMatchIndex = staticIndex;
             HpackMatchType bestMatch = staticMatch;
 
-            int i = 0;
-            var node = _entries.First;
-            while (node != null)
+            for (int i = 0; i < _count; i++)
             {
-                var entry = node.Value;
+                ref readonly var entry = ref EntryAt(i);
                 if (string.Equals(entry.Name, name, StringComparison.Ordinal))
                 {
                     if (string.Equals(entry.Value, value, StringComparison.Ordinal))
@@ -114,9 +132,6 @@ namespace TurboHTTP.Transport.Http2
                         bestMatch = HpackMatchType.NameMatch;
                     }
                 }
-
-                i++;
-                node = node.Next;
             }
 
             return (nameMatchIndex, bestMatch);
@@ -129,49 +144,32 @@ namespace TurboHTTP.Transport.Http2
         public void SetMaxSize(int newMaxSize)
         {
             _maxSize = newMaxSize;
+            EvictTo(newMaxSize);
+        }
 
-            while (_currentSize > _maxSize && _entries.Count > 0)
+        // Evicts the oldest entries until the table holds at most size octets. RFC 7541 Sections 4.3, 4.4.
+        private void EvictTo(int size)
+        {
+            while (_currentSize > size && _count > 0)
             {
-                var last = _entries.Last.Value;
-                _currentSize -= EntrySize(last.Name, last.Value);
-                _entries.RemoveLast();
+                _count--;
+                ref var oldest = ref EntryAt(_count);
+                _currentSize -= oldest.Size;
+                oldest = default;
             }
         }
 
-        private (string Name, string Value) GetEntryAt(int index)
+        // 0 = newest.
+        private ref Entry EntryAt(int index) => ref _entries[(_head + index) & (_entries.Length - 1)];
+
+        private void Grow()
         {
-            if (index < 0 || index >= _entries.Count)
-                throw new ArgumentOutOfRangeException(nameof(index));
+            var grown = new Entry[Math.Max(InitialCapacity, _entries.Length * 2)];
+            for (int i = 0; i < _count; i++)
+                grown[i] = EntryAt(i);
 
-            // Fast path from nearest side to keep indexed lookup near O(n/2) worst-case.
-            if (index <= _entries.Count / 2)
-            {
-                int i = 0;
-                var node = _entries.First;
-                while (node != null)
-                {
-                    if (i == index)
-                        return node.Value;
-
-                    i++;
-                    node = node.Next;
-                }
-            }
-            else
-            {
-                int i = _entries.Count - 1;
-                var node = _entries.Last;
-                while (node != null)
-                {
-                    if (i == index)
-                        return node.Value;
-
-                    i--;
-                    node = node.Previous;
-                }
-            }
-
-            throw new HpackDecodingException("Dynamic table index lookup failed unexpectedly");
+            _entries = grown;
+            _head = 0;
         }
     }
 }
