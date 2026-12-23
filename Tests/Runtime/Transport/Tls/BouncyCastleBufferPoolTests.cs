@@ -14,13 +14,18 @@ namespace TurboHTTP.Tests.Transport.Tls
     /// <summary>
     /// #909: the two ciphertext buffers of a BouncyCastle TLS stream come from the pool and are returned
     /// exactly once on every path; an array that an unfinished inner read or write still uses is never returned.
-    /// The counters are process-wide, so no test here runs other pooled work. The test assembly does not
-    /// reference the BouncyCastle assembly, hence the reflection.
+    /// The oracle is the stream's own buffer fields: a field is the only way to its array, so an array whose field
+    /// is null cannot be given back again. The process-wide counters then tell a missing return from a return and an
+    /// abandoned array from a returned one. They are compared as bounds only, because work of an earlier test may
+    /// still give arrays back during this one. The test assembly does not reference the BouncyCastle assembly, hence
+    /// the reflection.
     /// </summary>
     [TestFixture]
     public class BouncyCastleBufferPoolTests
     {
         private const int SettleMs = 20000;
+        private const string ReadBuffer = "_readBuffer";
+        private const string WriteBuffer = "_writeBuffer";
 
         private static readonly byte[] Payload = Encoding.ASCII.GetBytes("plaintext that must not reach the pool");
 
@@ -38,30 +43,30 @@ namespace TurboHTTP.Tests.Transport.Tls
         {
             RunWithServer(SendPayload, async (provider, port) =>
             {
-                var secure = await BouncyCastleStreamHarness.HandshakeAsync(provider, await BouncyCastleLoopbackServer.ConnectAsync(port));
+                var (secure, _) = await ConnectHeldAsync(provider, port, Timeout.InfiniteTimeSpan);
                 var received = new byte[Payload.Length];
                 await BouncyCastleLoopbackServer.ReadExactAsync(secure, received, received.Length);
                 CollectionAssert.AreEqual(Payload, received);
-                Assert.AreEqual(2, Outstanding, "The read and the write buffer are rented.");
-                byte[] readBuffer = BufferOf(secure, "_readBuffer");
+                byte[] readBuffer = BufferOf(secure, ReadBuffer);
+                Assert.IsNotNull(readBuffer, "The read buffer is rented.");
+                Assert.IsNotNull(BufferOf(secure, WriteBuffer), "The write buffer is rented.");
                 long clearedBefore = ByteArrayPool.GetDiagnostics().ClearOnReturnCount;
 
                 if (async)
                     await secure.DisposeAsync();
                 else
                     secure.Dispose();
-                await UntilOutstanding(0, "Both buffers must be returned.");
+                await UntilReturned(secure, "Both buffers must be returned.");
 
                 // The engine decrypts a record that arrives alone in place, so the read buffer held the payload.
                 // Not compared with zeros: the server in this process may already rent the returned array.
-                Assert.AreEqual(1, ByteArrayPool.GetDiagnostics().ClearOnReturnCount - clearedBefore,
-                    "The read buffer, and only it, is cleared on return.");
+                Assert.GreaterOrEqual(ByteArrayPool.GetDiagnostics().ClearOnReturnCount - clearedBefore, 1,
+                    "The read buffer is cleared on return.");
                 Assert.AreEqual(-1, readBuffer.AsSpan().IndexOf(Payload), "The payload must not stay in the array.");
 
                 secure.Dispose();
                 await secure.DisposeAsync();
-                Assert.AreEqual(0, Outstanding, "A second disposal must not return a buffer again.");
-                Assert.AreEqual(0, Abandoned, "No buffer may be given up.");
+                await UntilReturned(secure, "A second disposal must leave no buffer behind.");
             });
         }
 
@@ -91,8 +96,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 }
 
                 Assert.IsNotNull(failure, "The handshake must fail.");
-                await UntilOutstanding(0, "A failed handshake must return its buffers.");
-                Assert.AreEqual(0, Abandoned, "No buffer may be given up.");
+                await UntilReturned(null, "A failed handshake must return its buffers.");
             });
         }
 
@@ -107,13 +111,13 @@ namespace TurboHTTP.Tests.Transport.Tls
                 await BouncyCastleStreamHarness.AwaitBounded(inner.ReadEntered, "The read must reach the inner stream.");
 
                 secure.Dispose();
-                await UntilOutstanding(1, "Only the idle write buffer may be returned while the read is in flight.");
-                Assert.IsNotNull(BufferOf(secure, "_readBuffer"), "The read still owns its buffer.");
+                await Until(() => BufferOf(secure, WriteBuffer) == null && Outstanding <= 1,
+                    "The idle write buffer must be returned while the read is in flight.");
+                Assert.IsNotNull(BufferOf(secure, ReadBuffer), "The read still owns its buffer.");
 
                 inner.EndRead();
                 await AssertFails(read);
-                await UntilOutstanding(0, "The read must return its buffer when it ends.");
-                Assert.AreEqual(0, Abandoned, "No buffer may be given up.");
+                await UntilReturned(secure, "The read must return its buffer when it ends.");
             });
         }
 
@@ -128,13 +132,13 @@ namespace TurboHTTP.Tests.Transport.Tls
                 await BouncyCastleStreamHarness.AwaitBounded(inner.WriteEntered, "The write must reach the inner stream.");
 
                 secure.Dispose();
-                await UntilOutstanding(1, "Only the idle read buffer may be returned while the write is in flight.");
-                Assert.IsNotNull(BufferOf(secure, "_writeBuffer"), "The write still owns its buffer.");
+                await Until(() => BufferOf(secure, ReadBuffer) == null && Outstanding <= 1,
+                    "The idle read buffer must be returned while the write is in flight.");
+                Assert.IsNotNull(BufferOf(secure, WriteBuffer), "The write still owns its buffer.");
 
                 inner.EndWrite();
                 await AssertFails(write);
-                await UntilOutstanding(0, "The write must return its buffer when it ends.");
-                Assert.AreEqual(0, Abandoned, "No buffer may be given up.");
+                await UntilReturned(secure, "The write must return its buffer when it ends.");
             });
         }
 
@@ -149,13 +153,11 @@ namespace TurboHTTP.Tests.Transport.Tls
                 await BouncyCastleStreamHarness.AwaitBounded(inner.ReadEntered, "The read must reach the inner stream.");
 
                 secure.Dispose();
-                await UntilOutstanding(0, "The buffer of a read that does not end must be given up at the bound.");
-                Assert.AreEqual(1, Abandoned, "Only the read buffer is given up.");
+                await UntilOneAbandoned(secure, "Only the buffer of a read that does not end is given up, at the bound.");
 
                 inner.EndRead();
                 await AssertFails(read);
-                Assert.AreEqual(0, Outstanding, "An abandoned buffer must not be returned too.");
-                Assert.AreEqual(1, Abandoned);
+                await UntilOneAbandoned(secure, "The read must find no buffer to give back when it ends later.");
             });
         }
 
@@ -174,8 +176,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                     cts.Cancel();
                     await AssertFails(wrap);
 
-                    await UntilOutstanding(0, "An abandoned handshake must not keep pooled buffers.");
-                    Assert.AreEqual(1, Abandoned, "Only the buffer of the pending read is given up.");
+                    await UntilOneAbandoned(null, "Only the buffer of the pending read is given up, and none is kept.");
                 }
                 finally
                 {
@@ -191,8 +192,7 @@ namespace TurboHTTP.Tests.Transport.Tls
             {
                 for (int i = 0; i < 25; i++)
                 {
-                    var secure = await BouncyCastleStreamHarness.HandshakeAsync(
-                        provider, await BouncyCastleLoopbackServer.ConnectAsync(port));
+                    var (secure, _) = await ConnectHeldAsync(provider, port, Timeout.InfiniteTimeSpan);
                     var read = Task.Run(() => secure.ReadAsync(new byte[16], 0, 16, CancellationToken.None));
                     var write = Task.Run(async () =>
                     {
@@ -201,10 +201,8 @@ namespace TurboHTTP.Tests.Transport.Tls
                     });
                     await Task.WhenAll(
                         Task.Run(() => secure.Dispose()), AssertFails(read), AssertFails(write));
+                    await UntilReturned(secure, "Every buffer must be returned whatever the order of dispose and I/O.");
                 }
-
-                await UntilOutstanding(0, "Every buffer must be returned whatever the order of dispose and I/O.");
-                Assert.AreEqual(0, Abandoned, "Every I/O ended, so no buffer may be given up.");
             });
         }
 
@@ -228,7 +226,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 }
 
                 CollectionAssert.AreEqual(Payload, destination.Memory.ToArray());
-                Assert.AreEqual(2, Outstanding, "Only the stream's two buffers stay rented.");
+                await Until(() => Outstanding <= 2, "Only the stream's two buffers stay rented.");
             });
         }
 
@@ -259,12 +257,32 @@ namespace TurboHTTP.Tests.Transport.Tls
             Assert.AreEqual(8 * 2000, seen.Count);
         }
 
+        // An upper bound on what this test still holds: an earlier test's array given back meanwhile lowers it.
         private long Outstanding => PoolCounters.Capture().ByteArrays - _begin.ByteArrays;
 
-        private long Abandoned => PoolCounters.Capture().AbandonedByteArrays - _begin.AbandonedByteArrays;
+        /// <summary>Both buffers of <paramref name="secure"/> (null: a stream the test never got) went back to the pool.</summary>
+        private Task UntilReturned(Stream secure, string message) =>
+            Until(() => HoldsNoBuffer(secure) && Outstanding <= 0
+                && PoolCounters.Capture().ArraysAbandonedSince(_begin) == 0, message);
 
-        private Task UntilOutstanding(long count, string message) =>
-            TestWait.UntilAsync(() => Outstanding == count, message, SettleMs);
+        /// <summary>
+        /// The stream holds no buffer and gave exactly one up. Two bounds, because an earlier test's return lowers
+        /// <see cref="PoolCounters.ArraysAbandonedSince"/> and its abandon raises the raw count.
+        /// </summary>
+        private Task UntilOneAbandoned(Stream secure, string message) =>
+            Until(() =>
+            {
+                var now = PoolCounters.Capture();
+                return HoldsNoBuffer(secure) && Outstanding <= 0
+                    && now.AbandonedByteArrays - _begin.AbandonedByteArrays >= 1
+                    && now.ArraysAbandonedSince(_begin) <= 1;
+            }, message);
+
+        private static bool HoldsNoBuffer(Stream secure) =>
+            secure == null || (BufferOf(secure, ReadBuffer) == null && BufferOf(secure, WriteBuffer) == null);
+
+        private static Task Until(Func<bool> condition, string message) =>
+            TestWait.UntilAsync(condition, message, SettleMs);
 
         private static void RunWithServer(Action<Stream> handler, Func<ITlsProvider, int, Task> body) =>
             BouncyCastleStreamHarness.RunWithServer(handler, body);
@@ -285,6 +303,7 @@ namespace TurboHTTP.Tests.Transport.Tls
             BouncyCastleStreamHarness.Drain(stream);
         }
 
+        // An infinite bound keeps the stream from giving a buffer up later, which would hide one it still holds.
         private static async Task<(Stream Secure, HeldStream Inner)> ConnectHeldAsync(
             ITlsProvider provider, int port, TimeSpan bufferReleaseBound)
         {

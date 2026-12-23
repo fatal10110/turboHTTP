@@ -19,8 +19,11 @@ namespace TurboHTTP.Tests.Transport.Tls
         private const int Connections = 20;
         private const int Rounds = 5;
 
-        // Measured on .NET 8 (unit job, unoptimized shadow build): 62949 bytes before #909, 23159 after. The
-        // budget is 36 KiB below the first figure, so either per-connection buffer coming back fails the test.
+        // Measured on .NET 8 (unit job, unoptimized shadow build), before #909 and after:
+        //   this test alone in the process                                  62949 -> 25487
+        //   in a run of the BouncyCastle, Saea, Tls, PoolLeak, Soak tests    60621 -> 23159
+        // 37462 bytes (36.6 KiB) less either way. The budget is 36 KiB below the first "before" figure, so either
+        // per-connection buffer coming back fails the test.
         private const long BytesBefore909 = 62949;
         private const long BudgetBytes = BytesBefore909 - 36 * 1024;
 
