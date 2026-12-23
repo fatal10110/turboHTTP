@@ -122,11 +122,13 @@ namespace TurboHTTP.WebSocket
         private byte[] AcquireMessagePayloadBuffer(
             WebSocketAssembledMessage assembledMessage,
             IMemoryOwner<byte> transformedInbound,
-            out int payloadLength)
+            out int payloadLength,
+            out bool pooled)
         {
             if (transformedInbound == null)
-                return assembledMessage.DetachPayloadBuffer(out payloadLength);
+                return assembledMessage.DetachPayloadBuffer(out payloadLength, out pooled);
 
+            pooled = true;
             var transformedMemory = transformedInbound.Memory;
             payloadLength = transformedMemory.Length;
 
