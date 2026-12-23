@@ -183,6 +183,7 @@ public sealed class TurboHTTP.WebSocket.WebSocketConnectionOptions
   public TurboHTTP.WebSocket.WebSocketProxySettings ProxySettings { get; set; }
   public TurboHTTP.WebSocket.WebSocketReconnectPolicy ReconnectPolicy { get; set; }
   public bool AllowCleartext { get; set; }
+  public bool DeliverPooledMessages { get; set; }
   public bool EnableHealthMonitoring { get; set; }
   public bool RequireNegotiatedExtensions { get; set; }
   public int DnsTimeoutMs { get; set; }

@@ -29,6 +29,7 @@ namespace TurboHTTP.Tests.Core
             var probe = new Http2Options();
             var setters = new Action<Http2Options>[]
             {
+                o => o.Enabled = probe.Enabled,
                 o => o.EnablePush = probe.EnablePush,
                 o => o.MaxConcurrentStreams = probe.MaxConcurrentStreams,
                 o => o.MaxResponseBodySize = probe.MaxResponseBodySize,

@@ -23,7 +23,9 @@ namespace TurboHTTP.WebSocket
     /// Ownership: the queue reference is swapped by the owning client (under its lock, read with
     /// <see cref="Volatile"/>); the exclusivity flags and the handler list are owned by <see cref="Interlocked"/>.
     /// A message taken by <see cref="PumpAsync"/> is owned by the pump until the queue accepts it, and is disposed
-    /// on every path that does not hand it on (enqueue failure, drop-oldest eviction, drain).
+    /// on every path that does not hand it on (enqueue failure, drop-oldest eviction, drain). With
+    /// <see cref="WebSocketConnectionOptions.DeliverPooledMessages"/> the pump lends it to the <c>OnMessage</c>
+    /// handlers and disposes it when they returned or threw (#1112).
     /// </para>
     /// </remarks>
     internal sealed class WebSocketReceiveFrontEnd
@@ -35,6 +37,10 @@ namespace TurboHTTP.WebSocket
         private readonly Action<WebSocketException> _raiseError;
 
         private BoundedAsyncQueue<WebSocketMessage> _queue;
+
+        // The queue of the last ReceiveAsync/ReceiveAllAsync read: the current queue has a pull consumer once it is
+        // this one, so a new connect starts without one (#1112). Written by receivers, read by the pump (Volatile).
+        private BoundedAsyncQueue<WebSocketMessage> _pulledQueue;
         private Action<WebSocketMessage> _onMessage;
         private int _receiveInProgress;
         private int _receiveAllInProgress;
@@ -180,6 +186,7 @@ namespace TurboHTTP.WebSocket
             if (Interlocked.CompareExchange(ref _receiveInProgress, 1, 0) != 0)
                 throw new InvalidOperationException("Concurrent ReceiveAsync calls are not supported.");
 
+            Volatile.Write(ref _pulledQueue, queue);
             try
             {
                 return await queue.DequeueAsync(ct).ConfigureAwait(false);
@@ -228,11 +235,13 @@ namespace TurboHTTP.WebSocket
         /// Moves messages from <paramref name="receiveAsync"/> into <paramref name="queue"/> until the source ends or
         /// <paramref name="ct"/> is canceled, and returns the error that ended it (null when canceled). It never
         /// throws. Pull-only consumers get every message (lossless, the puller drives backpressure); with
-        /// <c>OnMessage</c> handlers subscribed the pump never waits on the queue (#78): each handler gets a detached
-        /// copy and the queue keeps the newest messages (drop-oldest).
+        /// <c>OnMessage</c> handlers subscribed the pump never waits on the queue (#78): the handlers get a detached
+        /// copy and the queue keeps the newest messages (drop-oldest), or, with
+        /// <paramref name="deliverPooledMessages"/>, see <see cref="DeliverPooled"/>.
         /// </summary>
         /// <param name="receiveAsync">The connection-side source; one delegate per connection.</param>
         /// <param name="queue">The queue this pump feeds (the one created for this connection or session, #208).</param>
+        /// <param name="deliverPooledMessages"><see cref="WebSocketConnectionOptions.DeliverPooledMessages"/> of this connection or session.</param>
         /// <param name="onMessageReceived">Runs after each received message; may be null.</param>
         /// <param name="ct">Stops the pump (close, dispose, reconnect).</param>
         /// <param name="onPullWait">
@@ -242,6 +251,7 @@ namespace TurboHTTP.WebSocket
         public async Task<WebSocketException> PumpAsync(
             Func<CancellationToken, ValueTask<WebSocketMessage>> receiveAsync,
             BoundedAsyncQueue<WebSocketMessage> queue,
+            bool deliverPooledMessages,
             Action onMessageReceived,
             CancellationToken ct,
             Action<bool> onPullWait = null)
@@ -277,6 +287,12 @@ namespace TurboHTTP.WebSocket
                             throw;
                         }
 
+                        continue;
+                    }
+
+                    if (deliverPooledMessages)
+                    {
+                        DeliverPooled(queue, messageHandler, message);
                         continue;
                     }
 
@@ -338,11 +354,35 @@ namespace TurboHTTP.WebSocket
             return detachedCopy;
         }
 
-        private void RaiseMessage(Action<WebSocketMessage> messageHandler, WebSocketMessage detachedCopy)
+        /// <summary>
+        /// Raises <c>OnMessage</c> with <paramref name="message"/> itself and disposes it once the handlers returned or
+        /// threw (#1112). The queue gets nothing until a pull consumer read from it, then a detached copy of each
+        /// message without waiting (drop-oldest).
+        /// </summary>
+        private void DeliverPooled(
+            BoundedAsyncQueue<WebSocketMessage> queue,
+            Action<WebSocketMessage> messageHandler,
+            WebSocketMessage message)
         {
             try
             {
-                messageHandler(detachedCopy);
+                if (ReferenceEquals(Volatile.Read(ref _pulledQueue), queue))
+                    queue.EnqueueDropOldest(WebSocketMessage.CreateDetachedCopy(message), DisposeDroppedMessage);
+
+                message.IsReleasedAfterHandlers = true;
+                RaiseMessage(messageHandler, message);
+            }
+            finally
+            {
+                message.Dispose();
+            }
+        }
+
+        private void RaiseMessage(Action<WebSocketMessage> messageHandler, WebSocketMessage message)
+        {
+            try
+            {
+                messageHandler(message);
             }
             catch (Exception ex)
             {

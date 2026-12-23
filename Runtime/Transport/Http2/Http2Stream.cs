@@ -65,6 +65,7 @@ namespace TurboHTTP.Transport.Http2
         private int _rentalGeneration;
         private int _responseErrorQueued;
         private UHttpException _pendingResponseError;
+        private Http2RetryableRequestException _peerRefusal;
         private long _responseBodyLength;
         private long _expectedResponseBodyLength = -1;
         private int _closeFlags;
@@ -122,6 +123,17 @@ namespace TurboHTTP.Transport.Http2
                 var responseBodySource = Volatile.Read(ref _responseBodySource);
                 return responseBodySource != null && responseBodySource.IsAborted;
             }
+        }
+
+        /// <summary>
+        /// Why the peer refused this stream (GOAWAY or RST_STREAM), or null. The read loop writes it, under a
+        /// lease, before the stream leaves the active map: the connection may close as soon as the map is
+        /// empty, and an upload that fails on the closed connection still reports the refusal (#707).
+        /// </summary>
+        public Http2RetryableRequestException PeerRefusal
+        {
+            get => Volatile.Read(ref _peerRefusal);
+            set => Volatile.Write(ref _peerRefusal, value);
         }
 
         /// <summary>END_STREAM was sent, or the request body was abandoned (RFC 9113 Section 5.1).</summary>
@@ -230,6 +242,7 @@ namespace TurboHTTP.Transport.Http2
             Interlocked.Exchange(ref _completionSignaled, 0);
             Interlocked.Exchange(ref _responseErrorQueued, 0);
             _pendingResponseError = null;
+            Volatile.Write(ref _peerRefusal, null);
             Interlocked.Exchange(ref _lifetimeRefCount, 1);
             Interlocked.Exchange(ref _responseBodyLength, 0);
             // A signal that reached the pooled object after PrepareForPool must not complete this
@@ -271,6 +284,7 @@ namespace TurboHTTP.Transport.Http2
             Interlocked.Exchange(ref _completionSignaled, 0);
             Interlocked.Exchange(ref _responseErrorQueued, 0);
             _pendingResponseError = null;
+            Volatile.Write(ref _peerRefusal, null);
             Interlocked.Exchange(ref _lifetimeRefCount, 0);
             Interlocked.Exchange(ref _responseBodyLength, 0);
             _completionSource.Reset();

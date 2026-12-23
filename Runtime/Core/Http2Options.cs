@@ -28,6 +28,7 @@ namespace TurboHTTP.Core
         internal static readonly TimeSpan DefaultPingTimeout = TimeSpan.FromSeconds(10);
         internal static readonly TimeSpan DefaultReuseProbeIdleThreshold = TimeSpan.Zero;
 
+        private bool _enabled = true;
         private bool _enablePush; // RFC 9113 Section 8.4: push is refused, so it is not advertised (#520)
         private int _maxConcurrentStreams = DefaultMaxConcurrentStreams;
         private long _maxResponseBodySize = DefaultMaxResponseBodySize;
@@ -44,6 +45,31 @@ namespace TurboHTTP.Core
         // Set by every setter, even when it assigns the default value (#184, #521), so IsDefault()
         // means "never configured", not "equal to the defaults".
         private bool _explicitlySet;
+
+        /// <summary>
+        /// Whether this client may use HTTP/2. Defaults to true: a direct <c>https://</c> connection offers
+        /// <c>h2</c> then <c>http/1.1</c> in the TLS handshake (ALPN, RFC 7301 Section 3.1) and uses HTTP/2
+        /// when the server selects it. When false, every TLS handshake of the client, direct or inside a
+        /// CONNECT proxy tunnel, offers only <c>http/1.1</c>, every request uses HTTP/1.1, and the other
+        /// options of this class have no effect (<see cref="EnableHttp2ThroughConnectTunnels"/> included).
+        /// There is no per-request override; use a second client.
+        /// </summary>
+        /// <remarks>
+        /// With HTTP/2 enabled, a server can still ask for HTTP/1.1: after the error code HTTP_1_1_REQUIRED
+        /// (RFC 9113 Section 7) the client uses HTTP/1.1 for that origin from then on. The refused request
+        /// is sent once more over HTTP/1.1 when its body can be sent again and either the server did not
+        /// process it (RFC 9113 Section 8.7) or its method is idempotent (RFC 9110 Section 9.2.2);
+        /// otherwise it fails with <see cref="UHttpErrorType.NetworkError"/>.
+        /// </remarks>
+        public bool Enabled
+        {
+            get => _enabled;
+            set
+            {
+                _enabled = value;
+                _explicitlySet = true;
+            }
+        }
 
         /// <summary>
         /// Advertised as SETTINGS_ENABLE_PUSH in the initial SETTINGS frame (RFC 9113 Section 6.5.2).
@@ -222,8 +248,8 @@ namespace TurboHTTP.Core
         /// When true, the tunnel offers <c>h2</c> then <c>http/1.1</c> (RFC 7301 Section 3.1), like a
         /// direct connection, and an origin that selects <c>h2</c> gets one shared HTTP/2 connection
         /// per origin and proxy. HTTP/2 through CONNECT is validated in the Editor only, not yet on
-        /// iOS or Android devices. Direct connections always offer <c>h2</c>; this option does not
-        /// affect them.
+        /// iOS or Android devices. This option does not affect direct connections. It has no effect while
+        /// <see cref="Enabled"/> is false.
         /// </summary>
         public bool EnableHttp2ThroughConnectTunnels
         {
@@ -285,6 +311,7 @@ namespace TurboHTTP.Core
         {
             return new Http2Options
             {
+                _enabled = _enabled,
                 _enablePush = _enablePush,
                 _maxConcurrentStreams = _maxConcurrentStreams,
                 _maxResponseBodySize = _maxResponseBodySize,

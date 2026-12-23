@@ -137,6 +137,9 @@ namespace TurboHTTP.Transport.Http2
         // with or without the lock, for the admission failure message.
         private uint _goawayErrorCode;
         private volatile bool _streamIdsExhausted;
+        // The peer sent HTTP_1_1_REQUIRED on a stream or in GOAWAY (#707): written by the read loop under
+        // _streamCreateLock, never cleared. The connection drains as after GOAWAY.
+        private volatile bool _http11Required;
         private int _drainCloseStarted;
         private int _disposed;
         // Set once FailAllStreams queued Dispose for a failed connection (#694).
@@ -221,11 +224,13 @@ namespace TurboHTTP.Transport.Http2
             !_readLoopTask.IsCompleted;
 
         /// <summary>
-        /// True when new requests may be dispatched here: alive, no GOAWAY received and stream ids left.
+        /// True when new requests may be dispatched here: alive, no GOAWAY or HTTP_1_1_REQUIRED received and
+        /// stream ids left.
         /// </summary>
         public bool AcceptsNewStreams =>
             !_goawayReceived &&
             !_streamIdsExhausted &&
+            !_http11Required &&
             IsAlive;
 
         /// <summary>
@@ -249,6 +254,12 @@ namespace TurboHTTP.Transport.Http2
 
         /// <summary>The <see cref="Http2ConnectionManager"/> key this connection was published under.</summary>
         internal string ManagerKey { get; set; }
+
+        /// <summary>
+        /// Runs on the read loop when the peer sends HTTP_1_1_REQUIRED, before any request observes it
+        /// (#707). Set before <see cref="InitializeAsync"/>; must not throw or block.
+        /// </summary>
+        internal Action Http11RequiredCallback { get; set; }
 
         /// <summary>
         /// Creates a connection over <paramref name="stream"/>, which it owns from here on.
@@ -819,6 +830,13 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         private Exception ClassifyDispatchFailure(Exception ex, Http2Stream stream)
         {
+            // The peer refused the stream, then the read loop closed the connection: the upload failed on the
+            // closed connection, but the refusal decides about the replay (RFC 9113 Section 8.7, #707). A
+            // body source fault stays the caller's.
+            var refusal = stream?.PeerRefusal;
+            if (refusal != null && !(ex is Http11RequestException))
+                ex = refusal;
+
             var failure = ClassifyDispatchFailure(ex, stream != null && stream.ResponseStarted, _cts.IsCancellationRequested);
             if (stream != null && failure is UHttpException mapped && mapped.HttpError.Type == UHttpErrorType.NetworkError)
                 return GetOverLimitError(stream.StreamId) ?? failure;
