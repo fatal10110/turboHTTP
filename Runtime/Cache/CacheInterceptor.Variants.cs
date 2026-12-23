@@ -355,7 +355,10 @@ namespace TurboHTTP.Cache
             signature ??= string.Empty;
             lock (_indexLock)
             {
-                if (!_variantIndex.TryGetValue(baseKey, out var bucket) || bucket.Signatures.Length < 2)
+                if (!_variantIndex.TryGetValue(baseKey, out var bucket))
+                    return null;
+                // signature itself is not registered when its response was too large to store (#1725).
+                if (bucket.Signatures.Length == 1 && string.Equals(bucket.Signatures[0], signature, StringComparison.Ordinal))
                     return null;
 
                 List<string> keys = null;

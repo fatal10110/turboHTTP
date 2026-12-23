@@ -29,6 +29,8 @@ public sealed class TurboHTTP.Cache.CacheEntry
   public string VaryKey { get; }
 public sealed class TurboHTTP.Cache.CacheInterceptor : System.IAsyncDisposable, System.IDisposable, TurboHTTP.Core.IHttpInterceptor, TurboHTTP.Core.IInterceptorRole
   public .ctor(TurboHTTP.Cache.CachePolicy policy = default)
+  public System.Threading.Tasks.Task ClearAsync(System.Threading.CancellationToken cancellationToken = default)
+  public System.Threading.Tasks.Task InvalidateAsync(System.Uri uri, System.Threading.CancellationToken cancellationToken = default)
   public System.Threading.Tasks.ValueTask DisposeAsync()
   public TurboHTTP.Core.DispatchFunc Wrap(TurboHTTP.Core.DispatchFunc next)
   public const string ProvenanceStateKey = "TurboHTTP.Cache.Provenance"
@@ -59,7 +61,9 @@ public interface TurboHTTP.Cache.ICacheStorage
   public System.Threading.Tasks.Task<TurboHTTP.Cache.CacheEntry> GetAsync(string key, System.Threading.CancellationToken cancellationToken = default)
   public System.Threading.Tasks.Task<int> GetCountAsync(System.Threading.CancellationToken cancellationToken = default)
   public System.Threading.Tasks.Task<long> GetSizeAsync(System.Threading.CancellationToken cancellationToken = default)
-public sealed class TurboHTTP.Cache.MemoryCacheStorage : System.IDisposable, TurboHTTP.Cache.ICacheStorage
+public interface TurboHTTP.Cache.ICacheStorageLimits
+  public long MaxEntryBodyBytes { get; }
+public sealed class TurboHTTP.Cache.MemoryCacheStorage : System.IDisposable, TurboHTTP.Cache.ICacheStorage, TurboHTTP.Cache.ICacheStorageLimits
   public .ctor(int maxEntries = 100, long maxSizeBytes = 10485760)
   public System.Threading.Tasks.Task ClearAsync(System.Threading.CancellationToken cancellationToken = default)
   public System.Threading.Tasks.Task RemoveAsync(string key, System.Threading.CancellationToken cancellationToken = default)

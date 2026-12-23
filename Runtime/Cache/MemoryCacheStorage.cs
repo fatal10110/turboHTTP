@@ -17,12 +17,12 @@ namespace TurboHTTP.Cache
     /// removal. Freshness is the cache middleware's decision: a stale entry with a validator is kept
     /// for conditional revalidation (RFC 9111 section 4.3).
     /// </remarks>
-    public sealed class MemoryCacheStorage : ICacheStorage, IDisposable
+    public sealed class MemoryCacheStorage : ICacheStorage, ICacheStorageLimits, IDisposable
     {
         // Deterministic fixed overhead estimate per entry for object graph metadata.
         internal const int FixedMetadataBytesPerEntry = 1024;
 
-        private readonly Dictionary<string, CacheSlot> _entries = new Dictionary<string, CacheSlot>(StringComparer.Ordinal);
+        private readonly Dictionary<string, CacheSlot> _entries;
         private readonly LinkedList<string> _lruKeys = new LinkedList<string>();
         // Guards _entries, _lruKeys, _currentSizeBytes and _disposed (#502). Never held across an await or a call out of
         // this class; every operation completes synchronously under it.
@@ -49,6 +49,12 @@ namespace TurboHTTP.Cache
         /// <param name="maxSizeBytes">Maximum estimated total size in bytes (body plus a fixed per-entry overhead); least recently used entries are evicted beyond it. Default 10 MiB.</param>
         /// <exception cref="ArgumentOutOfRangeException">A limit is not greater than 0.</exception>
         public MemoryCacheStorage(int maxEntries = 100, long maxSizeBytes = 10 * 1024 * 1024)
+            : this(maxEntries, maxSizeBytes, StringComparer.Ordinal)
+        {
+        }
+
+        // Test seam (#501): _lruKeys holds only keys, so visiting an entry takes one key lookup, which keyComparer counts.
+        internal MemoryCacheStorage(int maxEntries, long maxSizeBytes, IEqualityComparer<string> keyComparer)
         {
             if (maxEntries <= 0)
                 throw new ArgumentOutOfRangeException(nameof(maxEntries), maxEntries, "Must be greater than 0.");
@@ -57,7 +63,11 @@ namespace TurboHTTP.Cache
 
             _maxEntries = maxEntries;
             _maxSizeBytes = maxSizeBytes;
+            _entries = new Dictionary<string, CacheSlot>(keyComparer);
         }
+
+        // SetAsync drops every entry whose body is larger, whatever its headers add.
+        long ICacheStorageLimits.MaxEntryBodyBytes => Math.Max(0, _maxSizeBytes - FixedMetadataBytesPerEntry);
 
         /// <summary>Entry limit; bounds the interceptor's in-memory variant index (#60).</summary>
         internal int MaxEntries => _maxEntries;
