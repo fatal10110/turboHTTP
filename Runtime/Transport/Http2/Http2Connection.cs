@@ -830,6 +830,13 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         private Exception ClassifyDispatchFailure(Exception ex, Http2Stream stream)
         {
+            // The peer refused the stream, then the read loop closed the connection: the upload failed on the
+            // closed connection, but the refusal decides about the replay (RFC 9113 Section 8.7, #707). A
+            // body source fault stays the caller's.
+            var refusal = stream?.PeerRefusal;
+            if (refusal != null && !(ex is Http11RequestException))
+                ex = refusal;
+
             var failure = ClassifyDispatchFailure(ex, stream != null && stream.ResponseStarted, _cts.IsCancellationRequested);
             if (stream != null && failure is UHttpException mapped && mapped.HttpError.Type == UHttpErrorType.NetworkError)
                 return GetOverLimitError(stream.StreamId) ?? failure;

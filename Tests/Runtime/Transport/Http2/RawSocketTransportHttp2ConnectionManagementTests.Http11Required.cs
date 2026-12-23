@@ -345,6 +345,15 @@ namespace TurboHTTP.Tests.Transport.Http2
             /// <summary>The server's SETTINGS_MAX_CONCURRENT_STREAMS, when set before the first request.</summary>
             public int? MaxConcurrentStreams { get; set; }
 
+            /// <summary>
+            /// When set, HTTP/2 requests go to <c>onHttp2</c> once their DATA frames carried this many bytes,
+            /// with no body; the server grants no window beyond the default 65535 bytes.
+            /// </summary>
+            public int? AnswerAfterBodyBytes { get; set; }
+
+            /// <summary>When set, a client write on an HTTP/2 connection blocks after this many bytes until the close.</summary>
+            public int? BlockHttp2WritesAfter { get; set; }
+
             /// <summary>The first HTTP/1.1 request for this path gets a closed connection instead of a response.</summary>
             public string CloseOnPath
             {
@@ -459,11 +468,16 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Flags = Http2FrameFlags.Ack,
                     Payload = Array.Empty<byte>()
                 }, _cts.Token);
-                await ServeAsync(codec, (c, request) =>
+                Task Answer(Http2FrameCodec c, ObservedRequest request)
                 {
                     Http2Requests.Enqueue($"{request.Method} {request.Path}");
                     return _onHttp2(c, request, _cts.Token);
-                }, _cts.Token);
+                }
+
+                if (AnswerAfterBodyBytes.HasValue)
+                    await ServeUploadsAsync(codec, AnswerAfterBodyBytes.Value, Answer, _cts.Token);
+                else
+                    await ServeAsync(codec, Answer, _cts.Token);
             }
 
             private async Task ServeHttp11Async(Stream stream, string requestLine)
@@ -564,6 +578,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                 {
                     _origin._offers.Enqueue(alpnProtocols);
                     var negotiated = _origin.ReportH2Always || alpnProtocols.Contains("h2") ? "h2" : "http/1.1";
+                    if (negotiated == "h2" && _origin.BlockHttp2WritesAfter.HasValue)
+                        innerStream = new BlockingWriteStream(innerStream, _origin.BlockHttp2WritesAfter.Value);
                     return Task.FromResult(new TlsResult(innerStream, negotiated, "1.3", providerName: ProviderName));
                 }
             }

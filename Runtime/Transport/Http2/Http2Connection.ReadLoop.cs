@@ -1396,32 +1396,36 @@ namespace TurboHTTP.Transport.Http2
 
             // Streams above lastStreamId were not processed (Section 8.7): the transport replays them on
             // another connection for any method. Streams at or below it keep running (drain).
-            List<KeyValuePair<int, Http2Stream>> unprocessed = null;
+            List<(int StreamId, Http2Stream Stream, Http2RetryableRequestException Refusal)> unprocessed = null;
             foreach (var kvp in _activeStreams)
             {
-                if (kvp.Key > lastStreamId && _activeStreams.TryRemove(kvp.Key, out var stream))
+                if (kvp.Key <= lastStreamId)
+                    continue;
+
+                var refusal = new Http2RetryableRequestException(
+                    new UHttpError(
+                        UHttpErrorType.NetworkError,
+                        $"Server sent GOAWAY (error={(Http2ErrorCode)errorCode}), stream {kvp.Key} was not processed"),
+                    requestNotProcessed: true,
+                    http11Required: _http11Required);
+                RecordPeerRefusalUnderLease(kvp.Key, kvp.Value, refusal);
+                if (_activeStreams.TryRemove(kvp.Key, out var stream))
                 {
-                    unprocessed ??= new List<KeyValuePair<int, Http2Stream>>();
-                    unprocessed.Add(new KeyValuePair<int, Http2Stream>(kvp.Key, stream));
+                    unprocessed ??= new List<(int, Http2Stream, Http2RetryableRequestException)>();
+                    unprocessed.Add((kvp.Key, stream, refusal));
                 }
             }
 
             // Nothing left to drain: close now, before the unprocessed streams' requests observe their
-            // failure, so a replay never finds this connection still published as alive.
+            // failure, so a replay never finds this connection still published as alive. An upload that sees
+            // the closed connection first finds the recorded refusal.
             TryCompleteDrain(inline: true);
 
             if (unprocessed == null)
                 return;
 
-            foreach (var kvp in unprocessed)
-            {
-                FailStreamUnderLease(kvp.Key, kvp.Value, new Http2RetryableRequestException(
-                    new UHttpError(
-                        UHttpErrorType.NetworkError,
-                        $"Server sent GOAWAY (error={(Http2ErrorCode)errorCode}), stream {kvp.Key} was not processed"),
-                    requestNotProcessed: true,
-                    http11Required: _http11Required));
-            }
+            foreach (var (streamId, stream, refusal) in unprocessed)
+                FailStreamUnderLease(streamId, stream, refusal);
         }
 
         private void HandleWindowUpdateFrame(Http2Frame frame)
@@ -1544,38 +1548,46 @@ namespace TurboHTTP.Transport.Http2
             uint errorCode = ((uint)frame.Payload[0] << 24) | ((uint)frame.Payload[1] << 16) |
                              ((uint)frame.Payload[2] << 8) | frame.Payload[3];
 
-            if (TryRemoveActiveStream(frame.StreamId, out var stream))
+            if (!_activeStreams.TryGetValue(frame.StreamId, out var stream))
+                return;
+
+            // After a complete response, RST_STREAM(NO_ERROR) only stops the upload: the response
+            // is kept (RFC 9113 Section 8.1); Fail leaves a completed body untouched.
+            var error = new UHttpError(
+                UHttpErrorType.NetworkError,
+                $"RST_STREAM: {(Http2ErrorCode)errorCode}");
+
+            // REFUSED_STREAM: the peer did no application processing (RFC 9113 Section 8.7), so the
+            // transport may replay the request for any method. A stream error never ends the
+            // connection (Section 5.4.2). HTTP_1_1_REQUIRED (Section 7) is no guarantee that the
+            // request was not processed, and the connection takes no more requests (#707).
+            bool http11Required = errorCode == (uint)Http2ErrorCode.Http11Required;
+            bool refused = errorCode == (uint)Http2ErrorCode.RefusedStream;
+            Http2RetryableRequestException refusal = null;
+            if (refused || http11Required)
             {
-                // After a complete response, RST_STREAM(NO_ERROR) only stops the upload: the response
-                // is kept (RFC 9113 Section 8.1); Fail leaves a completed body untouched.
-                var error = new UHttpError(
-                    UHttpErrorType.NetworkError,
-                    $"RST_STREAM: {(Http2ErrorCode)errorCode}");
-
-                // REFUSED_STREAM: the peer did no application processing (RFC 9113 Section 8.7), so the
-                // transport may replay the request for any method. A stream error never ends the
-                // connection (Section 5.4.2). HTTP_1_1_REQUIRED (Section 7) is no guarantee that the
-                // request was not processed, and the connection takes no more requests (#707).
-                bool http11Required = errorCode == (uint)Http2ErrorCode.Http11Required;
-                if (http11Required)
-                {
-                    lock (_streamCreateLock)
-                    {
-                        MarkHttp11RequiredLocked();
-                        PumpAdmissionWaitersLocked();
-                    }
-                }
-
-                bool refused = errorCode == (uint)Http2ErrorCode.RefusedStream;
-                FailStreamUnderLease(frame.StreamId, stream, refused || http11Required
-                    ? new Http2RetryableRequestException(error, requestNotProcessed: refused, http11Required)
-                    : new UHttpException(error));
-
-                // The stream left before the connection was marked, so nothing else closes an idle one. After
-                // the failure above: an upload in progress must see the reset, not the closed connection.
-                if (http11Required)
-                    TryCompleteDrain(inline: true);
+                refusal = new Http2RetryableRequestException(error, requestNotProcessed: refused, http11Required);
+                RecordPeerRefusalUnderLease(frame.StreamId, stream, refusal);
             }
+
+            // Another path (a cancellation, a finished upload) may have ended the stream meanwhile.
+            if (!TryRemoveActiveStream(frame.StreamId, out stream))
+                return;
+
+            if (http11Required)
+            {
+                lock (_streamCreateLock)
+                {
+                    MarkHttp11RequiredLocked();
+                    PumpAdmissionWaitersLocked();
+                }
+            }
+
+            FailStreamUnderLease(frame.StreamId, stream, refusal ?? new UHttpException(error));
+
+            // The stream left before the connection was marked, so nothing else closes an idle one.
+            if (http11Required)
+                TryCompleteDrain(inline: true);
         }
 
         private void RejectPushPromise(Http2Frame frame)
