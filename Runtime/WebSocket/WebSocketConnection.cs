@@ -324,7 +324,7 @@ namespace TurboHTTP.WebSocket
             error == SocketError.HostNotFound || error == SocketError.NoData || error == SocketError.TryAgain;
 
         /// <summary>
-        /// Current counters; <c>default</c> (every value zero) before the connection opened and when
+        /// Current counters; <c>default</c> (every counter and duration zero) before the connection opened and when
         /// <see cref="WebSocketConnectionOptions.EnableMetrics"/> is off.
         /// </summary>
         public WebSocketMetrics Metrics => _metrics?.GetSnapshot() ?? default;
