@@ -56,14 +56,16 @@ namespace TurboHTTP.Tests.Transport.Http1
         {
             AssertAsync.Run(async () =>
             {
-                // Write 1 is the head (completes), write 2 the first body chunk (stuck).
+                // Write 1 is the head (completes), write 2 the first body read (stuck): the threshold keeps
+                // the ready first read out of the head's write (#634).
                 var stream = new StuckWriteStream(stuckWrite: 2);
                 using var cts = new CancellationTokenSource();
                 var body = Encoding.ASCII.GetBytes("stream-body");
                 var request = new UHttpRequest(HttpMethod.POST, new Uri("http://example.com/"))
                     .WithBodyFactory(_ => new ValueTask<Stream>(new MemoryStream(body, writable: false)), body.Length);
                 long abandonedBefore = ByteArrayPool.GetDiagnostics().AbandonCount;
-                var send = Http11RequestSerializer.SerializeAsync(request, stream, cts.Token, new Http11RequestWriteState());
+                var send = Http11RequestSerializer.SerializeAsync(
+                    request, stream, cts.Token, new Http11RequestWriteState(), BodyAfterHead());
 
                 await stream.WritePending.ConfigureAwait(false);
                 cts.Cancel();
@@ -81,21 +83,22 @@ namespace TurboHTTP.Tests.Transport.Http1
         {
             AssertAsync.Run(async () =>
             {
-                // Write 1 is the head (completes), write 2 the first chunk-size line (stuck).
+                // Write 1 is the head (completes), write 2 the first chunk with its framing (stuck).
                 var stream = new StuckWriteStream(stuckWrite: 2);
                 using var cts = new CancellationTokenSource();
                 var body = Encoding.ASCII.GetBytes("hello");
                 var request = new UHttpRequest(HttpMethod.POST, new Uri("http://example.com/"))
                     .WithBodyFactory(_ => new ValueTask<Stream>(new MemoryStream(body, writable: false)));
                 long abandonedBefore = ByteArrayPool.GetDiagnostics().AbandonCount;
-                var send = Http11RequestSerializer.SerializeAsync(request, stream, cts.Token);
+                var send = Http11RequestSerializer.SerializeAsync(
+                    request, stream, cts.Token, streamingOptions: BodyAfterHead());
 
                 await stream.WritePending.ConfigureAwait(false);
                 cts.Cancel();
 
                 Assert.IsInstanceOf<OperationCanceledException>(await CaptureAsync(send).ConfigureAwait(false));
-                Assert.GreaterOrEqual(ByteArrayPool.GetDiagnostics().AbandonCount, abandonedBefore + 2,
-                    "neither chunk buffer may go back to the pool while the abandoned write runs");
+                Assert.Greater(ByteArrayPool.GetDiagnostics().AbandonCount, abandonedBefore,
+                    "the chunk buffer may not go back to the pool while the abandoned write runs");
                 stream.EndWrite();
                 Assert.IsTrue(stream.IsDisposed);
             }, Guard);
@@ -192,6 +195,10 @@ namespace TurboHTTP.Tests.Transport.Http1
                 StringAssert.StartsWith("GET / HTTP/1.1\r\n", stream.WrittenAscii);
             }, Guard);
         }
+
+        /// <summary>No first read fits beside the head, so the body starts with the second write.</summary>
+        private static StreamingOptions BodyAfterHead() =>
+            new StreamingOptions { SmallBufferedRequestThresholdBytes = 1 };
 
         private static UHttpRequest Get() => new UHttpRequest(HttpMethod.GET, new Uri("http://example.com/"));
 
