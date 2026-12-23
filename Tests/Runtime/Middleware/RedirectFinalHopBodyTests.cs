@@ -189,7 +189,15 @@ namespace TurboHTTP.Tests.Middleware
         public void BodyThatFailsToRelease_DoesNotFailTheDeliveredResponse()
         {
             var messages = new List<string>();
-            TurboDiagnostics.SetSink(messages.Add);
+            // The sink is process-wide: body finalizers of earlier tests may write to it from their own thread.
+            TurboDiagnostics.SetSink(message =>
+            {
+                if (!message.Contains("[Redirect]"))
+                    return;
+
+                lock (messages)
+                    messages.Add(message);
+            });
             try
             {
                 AssertAsync.Run(async () =>
@@ -209,9 +217,12 @@ namespace TurboHTTP.Tests.Middleware
                 TurboDiagnostics.ResetSink();
             }
 
-            Assert.AreEqual(1, messages.Count);
-            StringAssert.Contains(nameof(InvalidOperationException), messages[0]);
-            StringAssert.DoesNotContain("secret", messages[0]);
+            lock (messages)
+            {
+                Assert.AreEqual(1, messages.Count);
+                StringAssert.Contains(nameof(InvalidOperationException), messages[0]);
+                StringAssert.DoesNotContain("secret", messages[0]);
+            }
         }
 
         private static UHttpRequest CreateRequest()
