@@ -90,14 +90,18 @@ namespace TurboHTTP.Tests.Transport.Http1
 
                 using var manager = new Http2ConnectionManager(new Http2Options(), new StreamingOptions());
                 using var cts = new CancellationTokenSource(RequestTimeout);
-                var create = manager.GetOrCreateAsync("h2.example.com", 443, stream, cts.Token).AsTask();
+                var connection = await manager.GetOrCreateAsync("h2.example.com", 443, stream, cts.Token);
+                var request = new UHttpRequest(HttpMethod.GET, new Uri("https://h2.example.com/"));
+                var dispatch = connection.DispatchAsync(
+                    request, new ErrorCapturingHandler(), new RequestContext(request), cts.Token);
 
-                // Shorter than Http2Connection.SettingsAckTimeout (5 s): the request token must win.
-                var winner = await Task.WhenAny(create, Task.Delay(TimeSpan.FromSeconds(4)));
-                Assert.AreSame(create, winner, "HTTP/2 preface wait outlived the request token");
-                AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(() => create);
+                // Shorter than the SETTINGS ACK deadline (5 s): the request token must win.
+                var winner = await Task.WhenAny(dispatch, Task.Delay(TimeSpan.FromSeconds(4)));
+                Assert.AreSame(dispatch, winner, "the request outlived its token");
+                AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(() => dispatch);
 
-                await AssertCompletesAsync(server.ClosedByClient(0), "h2 connection was not disposed on cancel");
+                // The silent connection itself ends at the deadline, not with the request (#714).
+                await AssertCompletesAsync(server.ClosedByClient(0), "h2 connection was not closed without a SETTINGS ACK");
                 Assert.IsFalse(manager.HasConnection("h2.example.com", 443));
             });
         }

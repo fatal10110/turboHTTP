@@ -122,7 +122,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 using var connection = new Http2Connection(
                     tls.SecureStream, new Http2Options(), new StreamingOptions());
 
-                await AssertCompletesAsync(connection.InitializeAsync(cts.Token),
+                await AssertCompletesAsync(connection.InitializeAndAwaitSettingsAckAsync(cts.Token),
                     "SETTINGS ACK must be written while the read loop has a read pending.");
 
                 var responses = new Task<UHttpResponse>[requestCount];

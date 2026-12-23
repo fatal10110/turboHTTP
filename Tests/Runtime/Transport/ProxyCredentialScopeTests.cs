@@ -388,7 +388,6 @@ namespace TurboHTTP.Tests.Transport
             await codec.ReadFrameAsync(16384, ct);
             await codec.WriteFrameAsync(EmptySettings(Http2FrameFlags.None), ct);
             await codec.WriteFrameAsync(EmptySettings(Http2FrameFlags.Ack), ct);
-            await codec.ReadFrameAsync(16384, ct);
 
             var decoder = new HpackDecoder();
             for (int i = 0; i < responseBodies.Length; i++)

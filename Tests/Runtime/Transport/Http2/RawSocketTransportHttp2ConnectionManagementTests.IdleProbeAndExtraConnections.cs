@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Concurrent;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
+using TurboHTTP.Tests.Transport.Http2.Helpers;
 using TurboHTTP.Transport;
 using TurboHTTP.Transport.Http2;
 using TurboHTTP.Transport.Tcp;
@@ -90,11 +92,11 @@ namespace TurboHTTP.Tests.Transport.Http2
                 }
 
                 var taskA = harness.SendAsync(HttpMethod.GET, "/a", null, cts.Token);
-                await WaitForConditionAsync(() => Volatile.Read(ref requestsSeen) == 1, cts.Token);
+                await WaitForConditionAsync(() => Volatile.Read(ref requestsSeen) == 1 && AllAcknowledged(harness), cts.Token);
 
                 // The only stream slot of the first connection is taken: a second connection opens.
                 var taskB = harness.SendAsync(HttpMethod.GET, "/b", null, cts.Token);
-                await WaitForConditionAsync(() => Volatile.Read(ref requestsSeen) == 2, cts.Token);
+                await WaitForConditionAsync(() => Volatile.Read(ref requestsSeen) == 2 && AllAcknowledged(harness), cts.Token);
                 Assert.AreEqual(2, Volatile.Read(ref connectionCount));
 
                 // Both saturated at the maximum: the third request queues for a slot, no third connection.
@@ -124,8 +126,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                 });
 
                 var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                var dialReached = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                var dialGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                GatedWriteStream dialGate = null;
+                Task dialReached = null;
                 var oneStream = new byte[] { 0x00, 0x03, 0x00, 0x00, 0x00, 0x01 }; // MAX_CONCURRENT_STREAMS = 1
                 int connectionCount = 0;
                 int requestsSeen = 0;
@@ -141,20 +143,21 @@ namespace TurboHTTP.Tests.Transport.Http2
                 };
 
                 harness.AddIdleConnection(serve, oneStream, cts.Token);
-                // The extra connection: its handshake is held until the burst has been routed.
-                harness.AddIdleConnection(serve, oneStream, cts.Token, async (server, ct) =>
+                // The extra connection: its preface write is held until the burst has been routed.
+                harness.AddIdleConnection(serve, oneStream, cts.Token, wrapClientStream: inner =>
                 {
-                    dialReached.TrySetResult(true);
-                    await dialGate.Task;
+                    dialGate = new GatedWriteStream(inner);
+                    dialReached = dialGate.BlockWrite(_ => true);
+                    return dialGate;
                 });
                 harness.AddIdleConnection(serve, oneStream, cts.Token);
                 harness.AddIdleConnection(serve, oneStream, cts.Token);
 
                 var taskA = harness.SendAsync(HttpMethod.GET, "/a", null, cts.Token);
-                await WaitForConditionAsync(() => Volatile.Read(ref requestsSeen) == 1, cts.Token);
+                await WaitForConditionAsync(() => Volatile.Read(ref requestsSeen) == 1 && AllAcknowledged(harness), cts.Token);
 
                 var taskB = harness.SendAsync(HttpMethod.GET, "/b", null, cts.Token);
-                await WaitForConditionAsync(() => dialReached.Task.IsCompleted, cts.Token);
+                await WaitForConditionAsync(() => dialReached.IsCompleted, cts.Token);
 
                 // B owns the one extra dial: C and D queue on the saturated connection instead of dialing.
                 var taskC = harness.SendAsync(HttpMethod.GET, "/c", null, cts.Token);
@@ -165,8 +168,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.AreEqual(2, IdlePooledConnections(harness), "no further connection was dialed");
                 Assert.AreEqual(2, QueuedRequests(harness));
 
-                dialGate.TrySetResult(true);
-                await WaitForConditionAsync(() => Volatile.Read(ref requestsSeen) == 2, cts.Token);
+                dialGate.Release();
+                await WaitForConditionAsync(() => Volatile.Read(ref requestsSeen) == 2 && AllAcknowledged(harness), cts.Token);
 
                 release.TrySetResult(true);
                 await AssertOkAsync(taskA);
@@ -215,7 +218,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 });
 
                 var taskA = harness.SendAsync(HttpMethod.GET, "/a", null, cts.Token);
-                await WaitForConditionAsync(() => Volatile.Read(ref requestsSeen) == 1, cts.Token);
+                await WaitForConditionAsync(() => Volatile.Read(ref requestsSeen) == 1 && AllAcknowledged(harness), cts.Token);
 
                 // The failed dial does not fail B: it queues on the saturated connection.
                 var taskB = harness.SendAsync(HttpMethod.GET, "/b", null, cts.Token);
@@ -253,6 +256,10 @@ namespace TurboHTTP.Tests.Transport.Http2
             var connections = (ConcurrentDictionary<string, Http2Connection[]>)field.GetValue(GetManager(harness));
             return connections.TryGetValue(Host + ":" + Port, out var set) ? set : Array.Empty<Http2Connection>();
         }
+
+        // Requests go out before the server's SETTINGS (#714): only now is its MAX_CONCURRENT_STREAMS in force.
+        private static bool AllAcknowledged(Harness harness) =>
+            GetConnections(harness).All(c => c.SettingsAcknowledged.IsCompleted);
 
         private static int QueuedRequests(Harness harness)
         {

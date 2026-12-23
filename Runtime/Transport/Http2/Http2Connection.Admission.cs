@@ -68,9 +68,17 @@ namespace TurboHTTP.Transport.Http2
                 requestNotProcessed: true);
         }
 
+        // Open streams allowed before the server's SETTINGS arrived. The protocol sets no limit then (RFC 9113
+        // Section 6.5.2), but a server may treat streams above the one it is about to announce as errors
+        // (Section 5.1.2). 100 is the smallest limit Section 6.5.2 recommends, so a burst rarely exceeds it.
+        internal const int MaxConcurrentStreamsBeforeServerSettings = 100;
+
+        private int PeerMaxConcurrentStreamsLocked =>
+            _serverSettingsApplied ? _remoteSettings.MaxConcurrentStreams : MaxConcurrentStreamsBeforeServerSettings;
+
         private int FreeStreamSlotsLocked()
         {
-            long free = (long)_remoteSettings.MaxConcurrentStreams - _activeStreams.Count - _pendingAdmissions;
+            long free = (long)PeerMaxConcurrentStreamsLocked - _activeStreams.Count - _pendingAdmissions;
             return free <= 0 ? 0 : free >= int.MaxValue ? int.MaxValue : (int)free;
         }
 

@@ -28,9 +28,9 @@ namespace TurboHTTP.Transport.Internal
         /// <paramref name="host"/>:<paramref name="port"/> (through
         /// <paramref name="proxyHost"/>:<paramref name="proxyPort"/> when the proxy host is set) and
         /// returns the connection the request is sent on: the published one, an existing one the
-        /// manager returned instead, or, when the preface failed and the request was not cancelled, the
-        /// fallback of <see cref="FallBackAfterFailedDial"/>. Throws the preface failure when there is
-        /// no fallback.
+        /// manager returned instead, or, when the preface could not be written (the server's answer is not
+        /// awaited, #714) and the request was not cancelled, the fallback of
+        /// <see cref="FallBackAfterFailedDial"/>. Throws that failure when there is no fallback.
         /// <para>
         /// Owns <paramref name="lease"/>, <paramref name="extraDial"/> and <paramref name="coldDial"/>
         /// from the call on (the caller clears its references first): the lease is disposed and both

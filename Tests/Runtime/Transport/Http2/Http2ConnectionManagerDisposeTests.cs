@@ -34,15 +34,15 @@ namespace TurboHTTP.Tests.Transport.Http2
                 using var cts = new CancellationTokenSource(Bound);
                 var manager = CreateManager();
                 var duplex = new TestDuplexStream();
-                var tracking = new CountingDisposeStream(duplex.ClientStream);
+                var gate = new GatedWriteStream(duplex.ClientStream);
+                var tracking = new CountingDisposeStream(gate);
+                var prefaceHeld = gate.BlockWrite(_ => true);
 
                 var init = manager.GetOrCreateAsync(OriginHost, OriginPort, tracking, CancellationToken.None).AsTask();
 
-                // The client preface and SETTINGS were written: InitializeAsync now awaits the SETTINGS ACK.
-                await ReadClientPrefaceAsync(duplex.ServerStream, cts.Token);
+                // InitializeAsync is blocked writing the client preface, like a socket that takes no bytes.
+                await WithinBoundAsync(prefaceHeld);
                 manager.Dispose();
-                // The server completes the handshake after the Dispose; the old code then published.
-                await TryCompleteHandshakeAsync(duplex.ServerStream, cts.Token);
 
                 var error = await AwaitFailureAsync(init);
                 Assert.IsInstanceOf<UHttpException>(error, error.ToString());
@@ -82,13 +82,14 @@ namespace TurboHTTP.Tests.Transport.Http2
             {
                 using var cts = new CancellationTokenSource(Bound);
                 var manager = CreateManager();
-                var holderDuplex = new TestDuplexStream();
+                var holderGate = new GatedWriteStream(new TestDuplexStream().ClientStream);
+                var holderHeld = holderGate.BlockWrite(_ => true);
                 var waiterDuplex = new TestDuplexStream();
                 var waiterStream = new CountingDisposeStream(waiterDuplex.ClientStream);
 
                 var holder = manager.GetOrCreateAsync(
-                    OriginHost, OriginPort, ProxyHost, ProxyPort, holderDuplex.ClientStream, CancellationToken.None).AsTask();
-                await ReadClientPrefaceAsync(holderDuplex.ServerStream, cts.Token);
+                    OriginHost, OriginPort, ProxyHost, ProxyPort, holderGate, CancellationToken.None).AsTask();
+                await WithinBoundAsync(holderHeld);
 
                 // Runs synchronously up to the init-lock wait: the holder owns the lock, so this queues.
                 var waiter = manager.GetOrCreateAsync(
@@ -133,6 +134,12 @@ namespace TurboHTTP.Tests.Transport.Http2
         private static Http2ConnectionManager CreateManager() =>
             new Http2ConnectionManager(new Http2Options(), new StreamingOptions());
 
+        private static async Task WithinBoundAsync(Task task)
+        {
+            Assert.AreSame(task, await Task.WhenAny(task, Task.Delay(Bound)), "the preface write never started");
+            await task;
+        }
+
         private static async Task<Exception> AwaitFailureAsync(Task task)
         {
             var winner = await Task.WhenAny(task, Task.Delay(Bound)).ConfigureAwait(false);
@@ -160,18 +167,6 @@ namespace TurboHTTP.Tests.Transport.Http2
         {
             await ReadClientPrefaceAsync(serverStream, ct);
             await WriteServerSettingsAsync(serverStream, ct);
-        }
-
-        private static async Task TryCompleteHandshakeAsync(Stream serverStream, CancellationToken ct)
-        {
-            try
-            {
-                await WriteServerSettingsAsync(serverStream, ct);
-            }
-            catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException)
-            {
-                // The client side closed first.
-            }
         }
 
         private static async Task WriteServerSettingsAsync(Stream serverStream, CancellationToken ct)

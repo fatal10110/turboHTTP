@@ -718,6 +718,12 @@ namespace TurboHTTP.Transport
                             var h2Conn = _h2Manager.GetIfExists(host, port, out extraDial);
                             if (h2Conn != null)
                             {
+                                if (!await WaitToJoinHttp2Async(h2Conn, request, ct).ConfigureAwait(false))
+                                {
+                                    dialOwn = true; // as after a failed cold dial it had awaited
+                                    continue;
+                                }
+
                                 context.RecordEvent("TransportH2Reuse");
                                 await DispatchOnH2ConnectionAsync(h2Conn, request, handler, context, ct, cancellationToken)
                                     .ConfigureAwait(false);
@@ -1072,6 +1078,12 @@ namespace TurboHTTP.Transport
                     var existingH2 = _h2Manager.GetIfExists(host, port, tunnelKeyHost, proxyPort, out extraDial);
                     if (existingH2 != null)
                     {
+                        if (!await WaitToJoinHttp2Async(existingH2, request, ct).ConfigureAwait(false))
+                        {
+                            dialOwn = true; // as after a failed cold tunnel it had awaited
+                            continue;
+                        }
+
                         context.RecordEvent("TransportProxyH2Reuse");
                         await DispatchOnH2ConnectionAsync(
                                 existingH2,
@@ -1190,6 +1202,12 @@ namespace TurboHTTP.Transport
         /// <paramref name="lease"/> and both claims from the call on; the stale retry passes none.
         /// <paramref name="proxyKeyHost"/> is null for a direct dial, else
         /// <see cref="ProxyConnector.BuildTunnelProxyKeyHost"/> (a key only, never dialed, #835).
+        /// <para>
+        /// The request goes out before the server has answered the preface (#714). A connection that fails
+        /// before the server's SETTINGS (closed at once, not HTTP/2) is still a failed dial: the request moves
+        /// to another published connection when it may be sent again, else it fails with the cause and is
+        /// not replayed on a new dial.
+        /// </para>
         /// </summary>
         private async Task HandOffToHttp2Async(
             ConnectionLease lease,
@@ -1206,6 +1224,7 @@ namespace TurboHTTP.Transport
             CancellationToken ct,
             CancellationToken callerToken)
         {
+            bool hasFallback = extraDial != null;
             var connection = await _h2HandOff.PublishAsync(
                     lease,
                     holdPermitUntilPublished,
@@ -1218,9 +1237,70 @@ namespace TurboHTTP.Transport
                     context,
                     ct)
                 .ConfigureAwait(false);
-            await DispatchOnH2ConnectionAsync(connection, request, handler, context, ct, callerToken)
-                .ConfigureAwait(false);
+            Http2RetryableRequestException failure = null;
+            try
+            {
+                // The saturated connection can still take this request, so it is not risked on the new one. When
+                // the new one failed, the dispatch below reports the request as not sent.
+                if (hasFallback)
+                    await WaitToJoinHttp2Async(connection, request, ct).ConfigureAwait(false);
+
+                await DispatchOnH2ConnectionAsync(connection, request, handler, context, ct, callerToken)
+                    .ConfigureAwait(false);
+                return;
+            }
+            catch (Exception ex) when (
+                connection.HandshakeFailure != null &&
+                (failure = FindH2Retryable(ex)) != null)
+            {
+                // Handled below, outside the clause.
+            }
+
+            // Not processed means not sent here (the server's SETTINGS never arrived, so no stream was refused):
+            // even a one-shot body was not opened.
+            if (failure.RequestNotProcessed || ShouldRetryH2Request(failure, request, attempt: 0, ct))
+            {
+                var fallback = proxyKeyHost == null
+                    ? _h2Manager.GetAcceptingConnection(host, port)
+                    : _h2Manager.GetAcceptingConnection(host, port, proxyKeyHost, proxyPort);
+                if (fallback != null)
+                {
+                    context.RecordEvent(hasFallback ? "TransportH2ExtraDialFallback" : "TransportH2DialFallback");
+                    await DispatchOnH2ConnectionAsync(fallback, request, handler, context, ct, callerToken)
+                        .ConfigureAwait(false);
+                    return;
+                }
+            }
+
+            throw new UHttpException(connection.HandshakeFailure);
         }
+
+        /// <summary>
+        /// Before <paramref name="request"/> joins a connection another request dialed: a request that could
+        /// not be sent again after a connection failure (<see cref="ShouldRetryH2Request"/>) waits until the
+        /// peer acknowledged our SETTINGS, so a peer that turns out not to speak HTTP/2 costs only the request
+        /// that dialed it (#714). Returns false when the connection failed first: nothing was sent, and the
+        /// caller looks for another one. Every other request returns true at once.
+        /// </summary>
+        private static Task<bool> WaitToJoinHttp2Async(
+            Http2Connection connection,
+            UHttpRequest request,
+            CancellationToken ct)
+        {
+            var acknowledged = connection.SettingsAcknowledged;
+            if (acknowledged.IsCompleted)
+                return acknowledged;
+
+            if (request.Method.IsIdempotent() &&
+                request.Content.Replayability != RequestBodyReplayability.NonReplayable)
+            {
+                return s_joinHttp2Now;
+            }
+
+            return Http2ConnectionManager.WaitForColdDialAsync(acknowledged, ct);
+        }
+
+        private static readonly Task<bool> s_joinHttp2Now = Task.FromResult(true);
 
         /// <summary>Moves an owned reference out of a local: the callee owns it from here.</summary>
         private static T Take<T>(ref T owned) where T : class

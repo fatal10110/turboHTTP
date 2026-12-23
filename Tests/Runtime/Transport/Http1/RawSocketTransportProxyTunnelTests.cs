@@ -1298,7 +1298,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 Payload = Array.Empty<byte>(),
                 Length = 0
             }, ct);
-            await codec.ReadFrameAsync(16384, ct);
+            // The client's SETTINGS ACK is not read here: a request may precede it (#714).
             return codec;
         }
 

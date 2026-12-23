@@ -57,7 +57,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var clientAck = await serverCodec.ReadFrameAsync(16384, ct);
             }, ct);
 
-            await conn.InitializeAsync(ct);
+            await conn.InitializeAndAwaitSettingsAckAsync(ct);
             await serverTask;
 
             return (conn, duplex.ServerStream, duplex);
@@ -477,7 +477,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     var clientAck = await serverCodec.ReadFrameAsync(16384, cts.Token);
                 }, cts.Token);
 
-                await conn.InitializeAsync(cts.Token);
+                await conn.InitializeAndAwaitSettingsAckAsync(cts.Token);
                 await serverInitTask;
 
                 // Send 2048 bytes (bigger than 1024 stream window, but fits in 65535 connection window)
@@ -588,7 +588,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     await serverCodec.ReadFrameAsync(16384, cts.Token);
                 }, cts.Token);
 
-                await conn.InitializeAsync(cts.Token);
+                await conn.InitializeAndAwaitSettingsAckAsync(cts.Token);
                 await serverInitTask;
 
                 var body = new byte[2048];

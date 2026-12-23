@@ -487,7 +487,8 @@ namespace TurboHTTP.Transport.Http2
                     }
 
                     // Create and initialize new connection (consumes tlsStream).
-                    // If InitializeAsync fails (timeout, protocol error, cancellation),
+                    // It returns once the preface and SETTINGS are written; the server's SETTINGS and ACK
+                    // are checked in the background (#714). If it fails (write error, cancellation),
                     // dispose the connection to clean up the stream + read loop.
                     // The lease was already transferred, so we own the stream.
                     newConnection = new Http2Connection(

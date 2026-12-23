@@ -105,24 +105,27 @@ namespace TurboHTTP.Tests.Transport.Http1
                 using var manager = CreateManager();
                 using var permit = new SemaphoreSlim(0, 1);
                 var duplex = new TestDuplexStream();
-                var lease = CreateLease(duplex.ClientStream, permit);
+                var gate = new GatedWriteStream(duplex.ClientStream);
+                var prefaceHeld = gate.BlockWrite(_ => true);
+                var lease = CreateLease(gate, permit);
                 var context = new RequestContext(new UHttpRequest(HttpMethod.GET, new Uri($"https://{Host}/")));
 
                 var publish = new Http2HandOff(manager).PublishAsync(
                     lease, holdPermitUntilPublished, Host, Port, null, 0, null, null, context, cts.Token);
 
-                // The server has not answered the preface yet: the connection is not published.
-                await ReadPrefaceAsync(duplex.ServerStream, cts.Token);
+                // The client preface is not written yet: the connection is not published.
+                Assert.AreSame(prefaceHeld, await Task.WhenAny(prefaceHeld, Task.Delay(Timeout.Infinite, cts.Token)));
                 Assert.IsFalse(publish.IsCompleted);
                 Assert.AreEqual(
                     holdPermitUntilPublished ? 0 : 1,
                     permit.CurrentCount,
                     "the direct dial holds the permit until the publish (#736); the tunnel releases it at once");
 
-                var codec = await CompleteHandshakeAfterPrefaceAsync(duplex.ServerStream, cts.Token);
+                // Written: published at once, with no answer from the server (#714).
+                gate.Release();
                 var connection = await publish;
 
-                Assert.IsNotNull(codec);
+                Assert.IsFalse(connection.SettingsAcknowledged.IsCompleted);
                 Assert.AreSame(connection, manager.GetIfExists(Host, Port));
                 Assert.AreEqual(1, permit.CurrentCount);
                 Assert.IsTrue(context.Timeline.Any(e => e.Name == "TransportH2Init"));
@@ -171,11 +174,12 @@ namespace TurboHTTP.Tests.Transport.Http1
                 new StreamingOptions());
         }
 
-        /// <summary>A lease whose connection's peer closed before the HTTP/2 preface completed.</summary>
+        /// <summary>A lease whose connection fails the client's preface write. A peer that closes after the
+        /// preface fails the request instead (RawSocketTransportHttp2ConnectionManagementTests.EarlyRequest).</summary>
         private static ConnectionLease CreateFailingLease(SemaphoreSlim permit)
         {
             var duplex = new TestDuplexStream();
-            duplex.ServerStream.Dispose();
+            duplex.ClientStream.Dispose();
             return CreateLease(duplex.ClientStream, permit);
         }
 

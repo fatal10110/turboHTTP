@@ -237,7 +237,7 @@ namespace TurboHTTP.Tests.Transport.Http2.Adversarial
             try
             {
                 var handshake = Task.Run(() => server.HandshakeAsync(settings, ct), ct);
-                await server.Client.InitializeAsync(ct).ConfigureAwait(false);
+                await server.Client.InitializeAndAwaitSettingsAckAsync(ct).ConfigureAwait(false);
                 await handshake.ConfigureAwait(false);
                 return server;
             }

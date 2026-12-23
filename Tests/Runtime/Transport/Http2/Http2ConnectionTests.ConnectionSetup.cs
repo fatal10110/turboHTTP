@@ -25,7 +25,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var duplex = new TestDuplexStream();
 
                 var conn = new Http2Connection(duplex.ClientStream, new Http2Options(), new StreamingOptions());
-                var initTask = conn.InitializeAsync(CancellationToken.None);
+                var initTask = conn.InitializeAndAwaitSettingsAckAsync(CancellationToken.None);
 
                 var preface = new byte[24];
                 int read = 0;
@@ -72,7 +72,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             {
                 var duplex = new TestDuplexStream();
                 var conn = new Http2Connection(duplex.ClientStream, new Http2Options(), new StreamingOptions());
-                var initTask = conn.InitializeAsync(CancellationToken.None);
+                var initTask = conn.InitializeAndAwaitSettingsAckAsync(CancellationToken.None);
 
                 var preface = new byte[24];
                 int read = 0;
@@ -123,7 +123,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             {
                 var duplex = new TestDuplexStream();
                 var conn = new Http2Connection(duplex.ClientStream, new Http2Options(), new StreamingOptions());
-                var initTask = conn.InitializeAsync(CancellationToken.None);
+                var initTask = conn.InitializeAndAwaitSettingsAckAsync(CancellationToken.None);
 
                 var preface = new byte[24];
                 int read = 0;
