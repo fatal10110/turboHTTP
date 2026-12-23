@@ -18,6 +18,10 @@ namespace TurboHTTP.Middleware
         InterceptorRole IInterceptorRole.Role => InterceptorRole.Redirect;
 
         private static readonly TimeSpan ResponseDiscardTimeout = TimeSpan.FromSeconds(2);
+
+        // IsCrossSiteRequest and CrossOriginStrippedHeaders, set by BuildRedirectRequest.
+        private const int HopMetadataEntries = 2;
+
         private readonly bool _defaultFollowRedirects;
         private readonly int _defaultMaxRedirects;
         private readonly bool _defaultAllowHttpsToHttpDowngrade;
@@ -113,8 +117,9 @@ namespace TurboHTTP.Middleware
                     // Each hop is dispatched only after the previous hop's dispatch returned, so the
                     // interceptors inside this one release per-hop resources (e.g. concurrency
                     // permits) before the next hop acquires them (#797).
-                    await redirectHandler.RunPendingHopsAsync().ConfigureAwait(false);
-                    await redirectHandler.Completion.ConfigureAwait(false);
+                    if (!redirectHandler.IsCompleted)
+                        await redirectHandler.RunPendingHopsAsync().ConfigureAwait(false);
+                    redirectHandler.ThrowIfFailed();
                 }
                 finally
                 {
@@ -125,6 +130,7 @@ namespace TurboHTTP.Middleware
                     // the request this interceptor received again (#758). The hop URIs stay in the
                     // "Redirect" timeline events.
                     context.UpdateRequest(request);
+                    redirectHandler.DisposeUndispatchedHop();
                 }
             };
         }
@@ -265,7 +271,10 @@ namespace TurboHTTP.Middleware
             Uri siteForCookies = null)
         {
             var followUp = ResolveFollowUpBehavior(source.Method, statusCode);
-            var headers = source.Headers.Clone();
+            var sharesBody = SharesBody(source, statusCode, followUp.DropsBody);
+
+            // The only copy of the fields and of the metadata: the hop takes both (#805).
+            var headers = HttpHeaders.CreateRequestFields(source.Headers);
 
             headers.Remove("Host");
 
@@ -285,7 +294,7 @@ namespace TurboHTTP.Middleware
                 }
             }
 
-            var metadata = CloneMetadata(source.Metadata);
+            var metadata = CopyMetadata(source.Metadata);
 
             // RFC 6265bis section 5.2: a hop is cross-site when its target is not same-site (scheme
             // and registrable domain) with the chain's site for cookies, the first request of the
@@ -302,16 +311,7 @@ namespace TurboHTTP.Middleware
             if (crossOriginStrippedHeaders != null && crossOriginStrippedHeaders.Count > 0)
                 metadata[RequestMetadataKeys.CrossOriginStrippedHeaders] = crossOriginStrippedHeaders;
 
-            var content = CreateRedirectContent(source.Content, source.Method, statusCode, followUp.DropsBody);
-
-            return UHttpRequest.CreateDerived(
-                followUp.Method,
-                targetUri,
-                headers,
-                content.Body,
-                content.OwnsContent,
-                source.Timeout,
-                metadata);
+            return source.CreateFollowUp(followUp.Method, targetUri, headers, metadata, sharesBody);
         }
 
         internal static UHttpRequest ApplyTotalRedirectTimeoutBudget(
@@ -412,36 +412,34 @@ namespace TurboHTTP.Middleware
                 headers.Remove(BodyHeaderNames[i]);
         }
 
-        private static Dictionary<string, object> CloneMetadata(IReadOnlyDictionary<string, object> metadata)
+        private static Dictionary<string, object> CopyMetadata(IReadOnlyDictionary<string, object> metadata)
         {
-            if (metadata == null || metadata.Count == 0)
-                return new Dictionary<string, object>();
+            // Room for the entries BuildRedirectRequest adds, so that they do not make the copy grow.
+            var copy = new Dictionary<string, object>(metadata.Count + HopMetadataEntries);
+            foreach (var pair in metadata)
+                copy[pair.Key] = pair.Value;
 
-            return new Dictionary<string, object>(metadata);
+            return copy;
         }
 
-        private static RedirectContent CreateRedirectContent(
-            UHttpRequestBody content,
-            HttpMethod method,
-            HttpStatusCode statusCode,
-            bool dropsBody)
+        /// <summary>
+        /// Whether the hop sends the body of <paramref name="source"/>. It then sends the same body object, not a
+        /// copy: the hops of a chain are dispatched one after another, and each reads the body from its start.
+        /// </summary>
+        private static bool SharesBody(UHttpRequest source, HttpStatusCode statusCode, bool dropsBody)
         {
+            var content = source.Content;
             if (content == null || content.IsEmpty || dropsBody)
-                return RedirectContent.Owned(new EmptyRequestBody());
+                return false;
 
             if (content.Replayability == RequestBodyReplayability.NonReplayable)
             {
                 throw CreateRedirectRefusal(
                     RedirectRefusalReason.NonReplayableBody,
-                    $"Cannot follow {(int)statusCode} redirect for non-replayable {method.ToUpperString()} request bodies because the redirect requires preserving the request body. Use a replayable body or disable automatic redirect following.");
+                    $"Cannot follow {(int)statusCode} redirect for non-replayable {source.Method.ToUpperString()} request bodies because the redirect requires preserving the request body. Use a replayable body or disable automatic redirect following.");
             }
 
-            if (content is StreamRequestBody)
-                // Redirect follow-ups reuse the original seekable stream instance; the source request
-                // keeps ownership and replay resets the stream position before redispatch.
-                return RedirectContent.Shared(content);
-
-            return RedirectContent.Owned(content.CloneDetached());
+            return true;
         }
 
         private static RedirectFollowUp ResolveFollowUpBehavior(HttpMethod sourceMethod, HttpStatusCode statusCode)
@@ -565,28 +563,6 @@ namespace TurboHTTP.Middleware
 
             internal HttpMethod Method { get; }
             internal bool DropsBody { get; }
-        }
-
-        private readonly struct RedirectContent
-        {
-            private RedirectContent(UHttpRequestBody body, bool ownsContent)
-            {
-                Body = body;
-                OwnsContent = ownsContent;
-            }
-
-            internal UHttpRequestBody Body { get; }
-            internal bool OwnsContent { get; }
-
-            internal static RedirectContent Owned(UHttpRequestBody body)
-            {
-                return new RedirectContent(body, ownsContent: true);
-            }
-
-            internal static RedirectContent Shared(UHttpRequestBody body)
-            {
-                return new RedirectContent(body, ownsContent: false);
-            }
         }
     }
 }
