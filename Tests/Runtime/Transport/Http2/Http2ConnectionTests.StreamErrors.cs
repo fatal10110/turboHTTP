@@ -284,11 +284,11 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 // The reader that consumed a chunk before the abort resumes now.
                 var completeChunk = typeof(Http2ResponseBodySource).GetMethod(
-                    "CompleteDetachedChunkAsync", BindingFlags.Instance | BindingFlags.NonPublic);
+                    "CompleteDetachedChunk", BindingFlags.Instance | BindingFlags.NonPublic);
                 Assert.IsNotNull(completeChunk);
-                var pending = (ValueTask)completeChunk.Invoke(
-                    source, new object[] { new Http2ResponseBodyChunk { FlowControlledLength = 1024 } });
-                await WithWatchdog(pending.AsTask(), cts.Token);
+                // Above the WINDOW_UPDATE threshold (half the 65535-byte window), so it is only held back by the lease.
+                completeChunk.Invoke(
+                    source, new object[] { new Http2ResponseBodyChunk { FlowControlledLength = 40000 } });
 
                 Assert.AreEqual(windowBefore, stream.RecvWindowSize, "the re-rented stream was credited");
 

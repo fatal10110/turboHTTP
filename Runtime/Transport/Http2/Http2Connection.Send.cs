@@ -137,9 +137,6 @@ namespace TurboHTTP.Transport.Http2
         private void QueueRstStream(int streamId, Http2ErrorCode errorCode) =>
             QueueControlFrame(CreateRstStreamFrame(streamId, errorCode));
 
-        private void QueueWindowUpdate(int streamId, int increment) =>
-            QueueControlFrame(CreateWindowUpdateFrame(streamId, increment));
-
         private static QueuedControlFrame CreateRstStreamFrame(int streamId, Http2ErrorCode errorCode) =>
             new QueuedControlFrame(
                 Http2FrameType.RstStream, Http2FrameFlags.None, streamId, 4, (long)(uint)errorCode << 32);
@@ -204,7 +201,7 @@ namespace TurboHTTP.Transport.Http2
 
             lock (_controlFrameQueue)
             {
-                if (_controlFrameQueue.Count >= MaxQueuedControlFrames)
+                if (_controlFrameQueue.Count - _queuedStreamWindowUpdates >= MaxQueuedControlFrames)
                 {
                     throw new Http2ProtocolException(Http2ErrorCode.EnhanceYourCalm,
                         "Too many HTTP/2 control frames are waiting to be written (limit " +
@@ -216,6 +213,30 @@ namespace TurboHTTP.Transport.Http2
             }
 
             return true;
+        }
+
+        /// <summary>
+        /// Counts consumed bytes as stream credit and, once the threshold is reached, queues the stream's
+        /// WINDOW_UPDATE without starting a drain. The entry only names the stream: its increment is taken when
+        /// it is written (<see cref="TryTakeStreamCredit"/>), so credit that arrives while the write lock is held
+        /// joins it and a stream has at most one entry. Returns true when an entry was queued. The caller
+        /// holds a lease on <paramref name="stream"/>.
+        /// </summary>
+        private bool EnqueueStreamWindowUpdateIfDue(Http2Stream stream, int streamId, int consumedBytes)
+        {
+            if (_cts.IsCancellationRequested)
+                return false;
+
+            lock (_controlFrameQueue)
+            {
+                if (!stream.AddConsumedRecvBytes(consumedBytes, _streamWindowUpdateThreshold))
+                    return false;
+
+                _controlFrameQueue.Enqueue(CreateWindowUpdateFrame(streamId, 0));
+                _queuedStreamWindowUpdates++;
+                Volatile.Write(ref _queuedControlFrameCount, _controlFrameQueue.Count);
+                return true;
+            }
         }
 
         /// <summary>
@@ -302,38 +323,23 @@ namespace TurboHTTP.Transport.Http2
         /// Writes the queued control frames in queue order while the caller holds
         /// <see cref="_writeLock"/>, flushing after the last. A failed connection drops them: a write
         /// failure has already failed it (<see cref="WriteFrameLockedAsync"/>). A stream WINDOW_UPDATE
-        /// whose stream is closed for receive is dropped (<see cref="DropClosedStreamWindowUpdatesAtQueueHead"/>,
-        /// #1572). Never throws.
+        /// whose stream is closed for receive is dropped (<see cref="TryTakeStreamCredit"/>, #1572). Never throws.
         /// </summary>
         private async Task WriteQueuedControlFramesLockedAsync()
         {
-            // True once the frame at the queue head passed the closed-stream check in this hold. It is not
-            // checked again: the frame written before it (flush: false) is then always followed by a
-            // written frame, so the last frame written flushes. The check stays valid for the whole hold,
-            // because a RST_STREAM is written only by a lock holder.
-            bool headChecked = false;
+            // The next frame is taken before the current one is written: a frame written with flush: false is
+            // then always followed by a written one, so the last frame written flushes. A closed-stream check
+            // made when a frame was taken stays valid for the whole hold, because a RST_STREAM is written
+            // only by a lock holder.
+            bool hasNext = false;
+            QueuedControlFrame next = default;
             while (true)
             {
-                QueuedControlFrame frame;
-                bool last;
-                lock (_controlFrameQueue)
-                {
-                    if (!headChecked)
-                        DropClosedStreamWindowUpdatesAtQueueHead();
+                QueuedControlFrame frame = next;
+                if (!hasNext && !TryDequeueControlFrame(out frame))
+                    return;
 
-                    if (_controlFrameQueue.Count == 0)
-                    {
-                        Volatile.Write(ref _queuedControlFrameCount, 0);
-                        return;
-                    }
-
-                    frame = _controlFrameQueue.Dequeue();
-                    DropClosedStreamWindowUpdatesAtQueueHead();
-                    last = _controlFrameQueue.Count == 0;
-                    // A frame queued after this point is a new, unchecked head.
-                    headChecked = !last;
-                    Volatile.Write(ref _queuedControlFrameCount, _controlFrameQueue.Count);
-                }
+                hasNext = TryDequeueControlFrame(out next);
 
                 if (_cts.IsCancellationRequested)
                 {
@@ -347,7 +353,7 @@ namespace TurboHTTP.Transport.Http2
 
                 try
                 {
-                    await WriteControlFrameLockedAsync(frame, flush: last).ConfigureAwait(false);
+                    await WriteControlFrameLockedAsync(frame, flush: !hasNext).ConfigureAwait(false);
                 }
                 catch (Exception)
                 {
@@ -362,35 +368,76 @@ namespace TurboHTTP.Transport.Http2
             lock (_controlFrameQueue)
             {
                 _controlFrameQueue.Clear();
+                _queuedStreamWindowUpdates = 0;
                 Volatile.Write(ref _queuedControlFrameCount, 0);
             }
         }
 
         /// <summary>
-        /// Drops the stream WINDOW_UPDATE frames at the queue head whose stream is closed for receive
-        /// (#1572). The read loop checks the stream before it queues one, but an off-loop reset (request
-        /// cancellation, body-source abort, upload abandon) can remove the stream before the frame is
-        /// queued and write its RST_STREAM while it holds <see cref="_writeLock"/>; that holder drains the
-        /// queue on release, after the RST_STREAM. Every RST_STREAM the client sends is queued or written
-        /// only after its stream left <see cref="_activeStreams"/>, and only a lock holder writes frames,
-        /// so this check under the lock sees every reset already on the wire, as in
-        /// <see cref="SendControlFrameAsync"/> (#1565): a stream WINDOW_UPDATE never follows the client's
-        /// own RST_STREAM for that stream (RFC 9113 Section 5.1). The credit the read loop gave the closed
-        /// stream is not withdrawn: that stream receives no more DATA. The caller holds
-        /// <see cref="_writeLock"/> and the <see cref="_controlFrameQueue"/> lock.
+        /// Takes the next queued control frame to write; false when there is none. The caller holds
+        /// <see cref="_writeLock"/> and writes every frame it took, in order, unless the connection failed.
         /// </summary>
-        private void DropClosedStreamWindowUpdatesAtQueueHead()
+        private bool TryDequeueControlFrame(out QueuedControlFrame frame)
         {
-            while (_controlFrameQueue.Count != 0)
+            while (true)
             {
-                var head = _controlFrameQueue.Peek();
-                if (head.Type != Http2FrameType.WindowUpdate || head.StreamId == 0 ||
-                    !IsStreamClosedForReceive(head.StreamId))
+                bool isStreamWindowUpdate;
+                lock (_controlFrameQueue)
                 {
-                    return;
+                    if (_controlFrameQueue.Count == 0)
+                    {
+                        frame = default;
+                        return false;
+                    }
+
+                    frame = _controlFrameQueue.Dequeue();
+                    isStreamWindowUpdate = frame.Type == Http2FrameType.WindowUpdate && frame.StreamId != 0;
+                    if (isStreamWindowUpdate)
+                        _queuedStreamWindowUpdates--;
+                    Volatile.Write(ref _queuedControlFrameCount, _controlFrameQueue.Count);
                 }
 
-                _controlFrameQueue.Dequeue();
+                if (!isStreamWindowUpdate)
+                    return true;
+
+                int increment = TryTakeStreamCredit(frame.StreamId);
+                if (increment > 0)
+                {
+                    frame = CreateWindowUpdateFrame(frame.StreamId, increment);
+                    return true;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Takes the stream's unadvertised credit for the WINDOW_UPDATE about to be written and adds it to the
+        /// local receive window first (RFC 9113 Section 6.9): once the frame is on the wire the peer may send
+        /// DATA with it, which the read loop must already count. Returns 0, and the entry is dropped, when the
+        /// stream is closed for receive (#1565, #1572): every RST_STREAM the client sends is queued or written
+        /// only after its stream left <see cref="_activeStreams"/>, and only a lock holder writes frames, so this
+        /// check under <see cref="_writeLock"/> sees every reset already on the wire and a stream WINDOW_UPDATE
+        /// never follows the client's own RST_STREAM (Section 5.1).
+        /// </summary>
+        private int TryTakeStreamCredit(int streamId)
+        {
+            if (!TryAcquireActiveStream(streamId, out var stream))
+                return 0;
+
+            try
+            {
+                if (stream.IsRemoteClosed)
+                    return 0;
+
+                int increment;
+                lock (_controlFrameQueue)
+                    increment = stream.TakeConsumedRecvBytes();
+                stream.AdjustRecvWindowSize(increment);
+                return increment;
+            }
+            finally
+            {
+                // Outside the queue lock: releasing the last reference returns the stream to the pool.
+                stream.ReleaseLease();
             }
         }
 

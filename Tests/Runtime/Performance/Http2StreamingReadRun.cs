@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Concurrent;
 using System.IO;
+using System.Reflection;
 using System.Threading;
 using NUnit.Framework;
 using TurboHTTP.Core;
@@ -20,6 +22,9 @@ namespace TurboHTTP.Tests.Performance
         internal const int ChunkBytes = 1024;
         internal const int ChunkCount = 512;
 
+        private const int StreamId = 1;
+        private const int InitialWindowBytes = 65535;
+
         private const string TrailerName = "x-phase22a-checksum";
         private const string TrailerValue = "c0ffee";
 
@@ -28,6 +33,8 @@ namespace TurboHTTP.Tests.Performance
         private readonly bool _withTrailers;
         private readonly UHttpRequest _request;
         private readonly Http2Connection _connection;
+        private readonly ConcurrentDictionary<int, Http2Stream> _activeStreams;
+        private readonly Http2Stream _stream;
         private readonly Http2ResponseBodySource _source;
 
         internal Http2StreamingReadRun(bool withTrailers)
@@ -38,27 +45,33 @@ namespace TurboHTTP.Tests.Performance
                 Stream.Null,
                 new Http2Options(),
                 new StreamingOptions { DefaultHttp2PerStreamReceiveBufferBytes = ChunkBytes * ChunkCount });
-            var stream = new Http2Stream();
-            stream.Initialize(
-                1,
+            _stream = new Http2Stream();
+            _stream.Initialize(
+                StreamId,
                 _request,
                 NoOpHttpHandler.Instance,
                 new RequestContext(_request),
-                65535,
-                65535,
+                InitialWindowBytes,
+                InitialWindowBytes,
                 _connection);
+
+            // Active, as a stream that still receives DATA: its reads return flow-control credit (#725).
+            var field = typeof(Http2Connection).GetField("_activeStreams", BindingFlags.Instance | BindingFlags.NonPublic) ??
+                throw new InvalidOperationException("Http2Connection._activeStreams was not found.");
+            _activeStreams = (ConcurrentDictionary<int, Http2Stream>)field.GetValue(_connection);
+            _activeStreams[StreamId] = _stream;
 
             // No declared length with trailers: such a response is typically framed by END_STREAM alone.
             _source = new Http2ResponseBodySource(
                 _connection,
-                stream,
+                _stream,
                 withTrailers ? (long?)null : ChunkBytes * (long)ChunkCount,
                 completed: false);
             for (var i = 0; i < ChunkCount; i++)
             {
                 Assert.AreEqual(
                     Http2ResponseBodyEnqueueResult.Accepted,
-                    _source.TryEnqueueData(s_chunk, 0, s_chunk.Length, flowControlledLength: 0));
+                    _source.TryEnqueueData(s_chunk, 0, s_chunk.Length, flowControlledLength: s_chunk.Length));
             }
 
             if (withTrailers)
@@ -71,6 +84,9 @@ namespace TurboHTTP.Tests.Performance
 
             _source.Complete();
         }
+
+        /// <summary>Stream credit the reads advertised with WINDOW_UPDATE frames.</summary>
+        internal int AdvertisedCreditBytes => _stream.RecvWindowSize - InitialWindowBytes;
 
         /// <summary>One body read: the bytes read, 0 at the end of the body.</summary>
         internal int Read(Memory<byte> buffer) =>
@@ -90,6 +106,7 @@ namespace TurboHTTP.Tests.Performance
             }
             finally
             {
+                _activeStreams.TryRemove(StreamId, out _);
                 _request.Dispose();
                 _connection.Dispose();
             }
