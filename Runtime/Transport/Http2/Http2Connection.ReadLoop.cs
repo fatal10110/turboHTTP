@@ -43,7 +43,11 @@ namespace TurboHTTP.Transport.Http2
                     // Inbound frames are bounded by what WE advertised, and only once the peer has
                     // acknowledged it (_inboundMaxFrameSize, RFC 9113 Sections 4.2 and 6.5.3).
                     // _remoteSettings.MaxFrameSize is what the PEER is willing to receive.
-                    using (var frameLease = await _codec.ReadFrameLeaseAsync(_inboundMaxFrameSize, ct).ConfigureAwait(false))
+                    Http2FrameReadLease frameLease;
+                    while (!_codec.TryReadFrame(_inboundMaxFrameSize, out frameLease))
+                        _codec.CompleteRead(await _codec.ReadMoreAsync(ct).ConfigureAwait(false));
+
+                    using (frameLease)
                     {
                         var frame = frameLease.Frame;
 
@@ -77,7 +81,7 @@ namespace TurboHTTP.Transport.Http2
 
                         switch (frame.Type)
                         {
-                            case Http2FrameType.Data: HandleDataFrame(frame); break;
+                            case Http2FrameType.Data: HandleDataFrame(frame, frameLease); break;
                             case Http2FrameType.Headers: HandleHeadersFrame(frame); break;
                             case Http2FrameType.Continuation: HandleContinuationFrame(frame); break;
                             case Http2FrameType.Settings: HandleSettingsFrame(frame); break;
@@ -134,6 +138,7 @@ namespace TurboHTTP.Transport.Http2
             finally
             {
                 ReleaseHeaderBlockBuffer();
+                _codec.ReleaseReadBuffer();
             }
         }
 
@@ -181,7 +186,9 @@ namespace TurboHTTP.Transport.Http2
                 : streamId >= Volatile.Read(ref _nextStreamId);
         }
 
-        private void HandleDataFrame(Http2Frame frame)
+        // The body source may take the payload buffer over from the lease (#724): frame.Payload is not read
+        // after TryAppendResponseData.
+        private void HandleDataFrame(Http2Frame frame, Http2FrameReadLease frameLease)
         {
             if (frame.StreamId == 0)
                 throw new Http2ProtocolException(Http2ErrorCode.ProtocolError,
@@ -297,7 +304,8 @@ namespace TurboHTTP.Transport.Http2
                         frame.Payload,
                         dataOffset,
                         dataLength,
-                        flowControlledLength);
+                        flowControlledLength,
+                        frameLease);
                 }
                 else
                 {
@@ -309,20 +317,9 @@ namespace TurboHTTP.Transport.Http2
                                         ?? Http2ResponseBodyEnqueueResult.Accepted;
                     }
 
-                    if (enqueueResult == Http2ResponseBodyEnqueueResult.Accepted &&
-                        flowControlledLength > 0 && !IsStreamClosedForReceive(frame.StreamId))
-                    {
-                        // An off-loop reset can still close the stream after this check; the drain checks
-                        // again under the write lock and drops the frame then (#1572).
-                        Volatile.Read(ref TestHookBeforePaddingWindowUpdate)?.Invoke(frame.StreamId);
-
-                        // Credit the window before advertising it (RFC 9113 Section 6.9). A queued frame is
-                        // dropped only when the connection fails or the stream is closed for receive by the
-                        // time it is written, so the credit is never observed by a stream that still
-                        // receives DATA.
-                        stream.AdjustRecvWindowSize(flowControlledLength);
-                        QueueWindowUpdate(frame.StreamId, flowControlledLength);
-                    }
+                    // Padding alone is flow-controlled too (RFC 9113 Section 6.1) and is consumed right here.
+                    if (enqueueResult == Http2ResponseBodyEnqueueResult.Accepted)
+                        OnStreamBytesConsumed(stream, frame.StreamId, flowControlledLength);
                 }
 
                 QueueConnectionWindowUpdateIfNeeded();

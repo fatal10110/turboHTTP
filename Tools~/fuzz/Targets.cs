@@ -253,14 +253,18 @@ namespace TurboHTTP.Tools.Fuzz
                 return;
 
             using var stream = ReadLimited(data);
-            var codec = new Http2FrameCodec(stream);
+            // The connection's reader: small frames through its buffer, large payloads read past their end.
+            var codec = new Http2FrameCodec(stream, Http2FrameCodec.ConnectionReadBufferBytes);
             var settings = new Http2Settings();
             try
             {
                 while (true)
                 {
-                    using var lease = await codec.ReadFrameLeaseAsync(Http2Constants.DefaultMaxFrameSize, CancellationToken.None)
-                        .ConfigureAwait(false);
+                    Http2FrameReadLease next;
+                    while (!codec.TryReadFrame(Http2Constants.DefaultMaxFrameSize, out next))
+                        codec.CompleteRead(await codec.ReadMoreAsync(CancellationToken.None).ConfigureAwait(false));
+
+                    using var lease = next;
                     var frame = lease.Frame;
                     if (frame.Length < 0 || frame.Length > Http2Constants.DefaultMaxFrameSize)
                         throw new FuzzFindingException($"frame length {frame.Length} passed the size check");
@@ -281,6 +285,10 @@ namespace TurboHTTP.Tools.Fuzz
             catch (Http2ProtocolException ex)
             {
                 Expected(ex);
+            }
+            finally
+            {
+                codec.ReleaseReadBuffer();
             }
         }
 

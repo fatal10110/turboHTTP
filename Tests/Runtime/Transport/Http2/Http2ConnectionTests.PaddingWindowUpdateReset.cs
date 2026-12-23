@@ -21,7 +21,9 @@ namespace TurboHTTP.Tests.Transport.Http2
             AssertAsync.Run(async () =>
             {
                 using var cts = new CancellationTokenSource(10000);
-                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token);
+                // The 9-byte padding frame is more than half the window, so it is worth a WINDOW_UPDATE (#725).
+                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(
+                    cts.Token, new Http2Options { InitialWindowSize = 16 });
                 var serverCodec = new Http2FrameCodec(serverStream);
                 var writeLock = GetWriteLock(conn);
                 bool lockHeld = false;
@@ -32,7 +34,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 // On the read loop, after its closed-for-receive check and before it queues the WINDOW_UPDATE:
                 // the request is cancelled, so the stream leaves the active set and its RST_STREAM(CANCEL)
                 // writer waits for the write lock held below.
-                conn.TestHookBeforePaddingWindowUpdate = id =>
+                conn.TestHookBeforeStreamWindowUpdate = id =>
                 {
                     requestCts.Cancel();
                     hookEntered.TrySetResult(id);
@@ -98,7 +100,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 }
                 finally
                 {
-                    conn.TestHookBeforePaddingWindowUpdate = null;
+                    conn.TestHookBeforeStreamWindowUpdate = null;
                     if (lockHeld)
                         writeLock.Release();
                 }
