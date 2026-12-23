@@ -68,6 +68,10 @@ namespace TurboHTTP.Tests.Core
                 o => o.ExpectContinueTimeoutMs = probe.ExpectContinueTimeoutMs,
                 o => o.AutoExpectContinueThresholdBytes = probe.AutoExpectContinueThresholdBytes,
                 o => o.StreamingResponseIdleTimeoutMs = probe.StreamingResponseIdleTimeoutMs,
+                o => o.MaxHttp11FieldLineBytes = probe.MaxHttp11FieldLineBytes,
+                o => o.MaxHttp11HeaderBytes = probe.MaxHttp11HeaderBytes,
+                o => o.MaxHttp11TrailerBytes = probe.MaxHttp11TrailerBytes,
+                o => o.MaxHttp11InterimResponses = probe.MaxHttp11InterimResponses,
             };
 
             for (int i = 0; i < setters.Length; i++)

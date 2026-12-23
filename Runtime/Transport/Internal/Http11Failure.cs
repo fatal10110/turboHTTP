@@ -14,7 +14,7 @@ namespace TurboHTTP.Transport.Internal
         /// </summary>
         ClosedBeforeStatusLine,
 
-        /// <summary>The response violates the HTTP/1.1 message syntax or a size bound (RFC 9112).</summary>
+        /// <summary>The response violates the HTTP/1.1 message syntax (RFC 9112).</summary>
         MalformedResponse,
 
         /// <summary>
@@ -22,6 +22,13 @@ namespace TurboHTTP.Transport.Internal
         /// coding other than chunked (RFC 9112 Section 6).
         /// </summary>
         UnsupportedFraming,
+
+        /// <summary>
+        /// The response head or trailer section is over a limit of this client (#644): a line, a section's
+        /// bytes or field count, or the number of interim responses. The same request meets it again, so
+        /// it is never retried.
+        /// </summary>
+        LimitExceeded,
     }
 
     /// <summary>
@@ -45,6 +52,9 @@ namespace TurboHTTP.Transport.Internal
 
         internal static Http11ResponseException UnsupportedFraming(string message) =>
             new Http11ResponseException(Http11FailureKind.UnsupportedFraming, message);
+
+        internal static Http11ResponseException LimitExceeded(string message) =>
+            new Http11ResponseException(Http11FailureKind.LimitExceeded, message);
     }
 
     /// <summary>
@@ -105,9 +115,10 @@ namespace TurboHTTP.Transport.Internal
     {
         /// <summary>
         /// Returns the <see cref="UHttpException"/> for an HTTP/1.1 failure: a request fault is
-        /// <see cref="UHttpErrorType.InvalidRequest"/>; a response fault and a socket or stream I/O failure
-        /// are <see cref="UHttpErrorType.NetworkError"/>, the documented type for a failed connection or an
-        /// exceeded bound. Returns null for any other exception, which the caller maps itself.
+        /// <see cref="UHttpErrorType.InvalidRequest"/>; a response over a limit is the non-retryable
+        /// <see cref="UHttpErrorType.LimitExceeded"/>; any other response fault and a socket or stream I/O
+        /// failure are <see cref="UHttpErrorType.NetworkError"/>. Returns null for any other exception,
+        /// which the caller maps itself.
         /// </summary>
         internal static UHttpException TryMap(Exception ex)
         {
@@ -117,7 +128,9 @@ namespace TurboHTTP.Transport.Internal
                     return new UHttpException(new UHttpError(UHttpErrorType.InvalidRequest, request.Message, request));
                 case Http11ResponseException response:
                     return new UHttpException(new UHttpError(
-                        UHttpErrorType.NetworkError,
+                        response.Kind == Http11FailureKind.LimitExceeded
+                            ? UHttpErrorType.LimitExceeded
+                            : UHttpErrorType.NetworkError,
                         DescribeResponseFailure(response),
                         response));
                 case IOException _:
@@ -150,6 +163,8 @@ namespace TurboHTTP.Transport.Internal
             {
                 case Http11FailureKind.UnsupportedFraming:
                     return "Unsupported HTTP response: " + response.Message;
+                case Http11FailureKind.LimitExceeded:
+                    return "HTTP response exceeds a client limit: " + response.Message;
                 case Http11FailureKind.ClosedBeforeStatusLine:
                     return response.Message;
                 default:
