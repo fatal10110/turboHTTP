@@ -14,6 +14,8 @@ namespace TurboHTTP.Retry
         // Pipeline ordering role, checked by UHttpClient (#55).
         InterceptorRole IInterceptorRole.Role => InterceptorRole.Retry;
 
+        private const string AttemptStateKey = "RetryAttempt";
+
         private static readonly TimeSpan ResponseDiscardTimeout = TimeSpan.FromSeconds(2);
 
         private readonly Action<string> _log;
@@ -43,6 +45,10 @@ namespace TurboHTTP.Retry
         /// Wraps <paramref name="next"/> with retries per the policy. Requests are not retried when the policy allows zero retries, the body is
         /// non-replayable, or the method is not idempotent and the policy retries only idempotent methods.
         /// </summary>
+        /// <remarks>
+        /// From the second attempt on, the attempt number is in the context state <c>RetryAttempt</c> and in the
+        /// <c>attempt</c> data of a <c>RetryAttempt</c> timeline event; the first attempt records neither.
+        /// </remarks>
         /// <param name="next">The next pipeline stage.</param>
         /// <returns>The retrying dispatch delegate.</returns>
         /// <exception cref="ArgumentNullException"><paramref name="next"/> is null.</exception>
@@ -66,18 +72,17 @@ namespace TurboHTTP.Retry
                     ResponseDiscardTimeout,
                     _policy,
                     _utcNow);
-                var terminalObserver = new RetryTerminalObserverHandler(handler, _policy);
 
                 while (true)
                 {
                     attempt++;
-                    context.SetState("RetryAttempt", attempt);
-                    RecordAttemptEvent(context, attempt);
+                    ReportAttempt(context, attempt);
 
                     var isLastAttempt = attempt > _policy.MaxRetries;
                     if (isLastAttempt)
                     {
-                        terminalObserver.Reset(forwardRequestStart: false);
+                        // Never the first attempt: zero retries returned above.
+                        var terminalObserver = new RetryTerminalObserverHandler(handler, _policy);
                         await next(request, terminalObserver, context, cancellationToken).ConfigureAwait(false);
                         if (attempt > 1)
                         {
@@ -151,8 +156,19 @@ namespace TurboHTTP.Retry
             return true;
         }
 
-        private static void RecordAttemptEvent(RequestContext context, int attempt)
+        // The first attempt reports nothing, so a request that never retries pays nothing (#517). Only a context an
+        // earlier dispatch retried on (a redirect hop shares it) has its attempt number set back to 1.
+        private static void ReportAttempt(RequestContext context, int attempt)
         {
+            if (attempt == 1)
+            {
+                if (context.GetState(AttemptStateKey, 1) != 1)
+                    context.SetState(AttemptStateKey, 1);
+
+                return;
+            }
+
+            context.SetState(AttemptStateKey, attempt);
             context.RecordEvent("RetryAttempt", new Dictionary<string, object>
             {
                 { "attempt", attempt }
@@ -171,7 +187,6 @@ namespace TurboHTTP.Retry
         {
             private readonly IHttpHandler _inner;
             private readonly RetryPolicy _policy;
-            private bool _forwardRequestStart;
 
             internal RetryTerminalObserverHandler(IHttpHandler inner, RetryPolicy policy)
             {
@@ -183,21 +198,9 @@ namespace TurboHTTP.Retry
             internal bool WasCommitted { get; private set; }
             internal bool DeliveredError { get; private set; }
 
-            internal void Reset(bool forwardRequestStart)
-            {
-                WasRetryableFailure = false;
-                WasCommitted = false;
-                DeliveredError = false;
-                _forwardRequestStart = forwardRequestStart;
-            }
-
             public void OnRequestStart(UHttpRequest request, RequestContext context)
             {
-                if (_forwardRequestStart)
-                {
-                    _forwardRequestStart = false;
-                    _inner.OnRequestStart(request, context);
-                }
+                // The detector forwarded the request start on the first attempt.
             }
 
             public ValueTask OnResponseStartAsync(
