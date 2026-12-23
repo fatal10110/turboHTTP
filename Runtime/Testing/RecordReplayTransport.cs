@@ -1,12 +1,12 @@
 #pragma warning disable UAL0010, UAL0013 // Unity 6.7 domain-reload analyzer (#1327)
 using System;
-using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -258,10 +258,26 @@ namespace TurboHTTP.Testing
         /// Largest response body recorded, in bytes (default 16 MB). A larger response fails the request
         /// with a clear <see cref="UHttpException"/> instead of being truncated, and the recording is then
         /// incomplete: <see cref="RecordReplayTransport.SaveRecordings"/> throws and writes no file. The limit
-        /// also bounds a <c>gzip</c>/<c>deflate</c> body decoded for redaction. It is per response: the
-        /// recording file has no total limit, and Replay loads a file of any size Record wrote.
+        /// also bounds a <c>gzip</c>/<c>deflate</c> body decoded for redaction. It is per response:
+        /// <see cref="MaxTotalRecordBytes"/> limits the whole recording, and Replay loads a file of any size
+        /// Record wrote.
         /// </summary>
         public long MaxRecordBytes { get; set; } = RecordReplayTransport.DefaultMaxRecordBytes;
+
+        /// <summary>
+        /// Most request and response body bytes one <see cref="RecordReplayMode.Record"/> transport records in
+        /// total, or <c>null</c> (the default) for no limit. Bodies count as they are stored, after decoding and
+        /// redaction, and stay in memory until the transport is released, so this bounds the memory a long
+        /// session holds for bodies. Headers, URLs and the base64 expansion in the file do not count.
+        /// </summary>
+        /// <remarks>
+        /// Reaching the limit fails like <see cref="MaxRecordBytes"/>: an exchange that does not fit is not
+        /// recorded, its request fails with a <see cref="UHttpException"/> that names this option (the server has
+        /// already answered it; a request that failed anyway keeps its own error), and the recording is then
+        /// incomplete, so <see cref="RecordReplayTransport.SaveRecordings"/> throws and writes no file. A recording
+        /// saved before that stays as it was. A negative value counts as 0.
+        /// </remarks>
+        public long? MaxTotalRecordBytes { get; set; }
     }
 
     /// <summary>
@@ -331,6 +347,10 @@ namespace TurboHTTP.Testing
         private readonly HashSet<string> _matchHeaders;
         private readonly HashSet<string> _excludedMatchHeaders;
         private readonly long _maxRecordBytes;
+        // Null: no limit on the whole recording.
+        private readonly long? _maxTotalRecordBytes;
+        // Body bytes of the queued entries and of those being delivered. Interlocked, see TryReserveBodyBytes.
+        private long _recordedBodyBytes;
         // Per-recording salt for the HMAC of sensitive match-key header values and request body hashes.
         // Generated in Record mode, read from the file in Replay mode (null for older files: raw keys).
         private byte[] _keySalt;
@@ -382,6 +402,9 @@ namespace TurboHTTP.Testing
                 DefaultExcludedMatchHeaders,
                 StringComparer.OrdinalIgnoreCase);
             _maxRecordBytes = Math.Max(0L, options.MaxRecordBytes);
+            _maxTotalRecordBytes = options.MaxTotalRecordBytes.HasValue
+                ? Math.Max(0L, options.MaxTotalRecordBytes.Value)
+                : (long?)null;
 
             // A header the caller names in MatchHeaderNames is matched even if excluded by default
             // (Authorization, Cookie, ...): its value enters the key only as a salted HMAC.
@@ -503,6 +526,18 @@ namespace TurboHTTP.Testing
                 new UHttpError(UHttpErrorType.Unknown, mismatchMessage)), context);
         }
 
+        /// <summary>
+        /// Writes everything recorded so far to <see cref="RecordReplayTransportOptions.RecordingPath"/>, replacing
+        /// the file there; does nothing outside <see cref="RecordReplayMode.Record"/>. It can be called again:
+        /// each call writes the whole recording. The entries go one at a time into a temporary file next to the
+        /// recording (its name plus <c>.tmp-</c> and a random id), which then takes the recording's place, so a
+        /// save that fails leaves the previous file as it was.
+        /// </summary>
+        /// <exception cref="InvalidOperationException">
+        /// The recording is incomplete, for example because a body exceeded
+        /// <see cref="RecordReplayTransportOptions.MaxRecordBytes"/> or
+        /// <see cref="RecordReplayTransportOptions.MaxTotalRecordBytes"/>, or it cannot be written as JSON.
+        /// </exception>
         public void SaveRecordings()
         {
             if (_mode != RecordReplayMode.Record)
@@ -531,15 +566,13 @@ namespace TurboHTTP.Testing
                     Entries = entries
                 };
 
-                var serialized = ToSerializableDictionary(recordingFile);
-                var json = SerializeJson(serialized);
                 var directory = Path.GetDirectoryName(_recordingPath);
                 if (!string.IsNullOrEmpty(directory))
                 {
                     Directory.CreateDirectory(directory);
                 }
 
-                File.WriteAllText(_recordingPath, json, Utf8);
+                ReplaceRecordingFile(recordingFile);
             }
         }
 
@@ -747,12 +780,15 @@ namespace TurboHTTP.Testing
             }
         }
 
-        private void RecordInteraction(
+        // Returns null when the response body cannot be recorded (the recording has then failed). The entry owns its
+        // bodies: responseBody must belong to the caller alone, which may read it afterwards but not change it, and
+        // may itself become the entry's body.
+        private RecordingEntryDto CreateEntry(
             UHttpRequest request,
             string streamingBodyHash,
             HttpStatusCode? statusCode,
             HttpHeaders responseHeaders,
-            ReadOnlySequence<byte> responseBody,
+            byte[] responseBody,
             UHttpError error,
             bool threwException)
         {
@@ -765,6 +801,15 @@ namespace TurboHTTP.Testing
                 // a redacted value never enters it and cannot be guessed from it (#1079). Replay redacts the
                 // incoming request the same way before hashing (ComputeKeyBodyHash).
                 redactedRequestBody = RedactBodyIfNeeded(bufferedRequestBody, request.Headers);
+                // Redaction returns the request's own array when it changes nothing; the caller may reuse that
+                // array before the recording is saved.
+                if (redactedRequestBody != null &&
+                    MemoryMarshal.TryGetArray(bufferedRequestBody, out var requestArray) &&
+                    ReferenceEquals(requestArray.Array, redactedRequestBody))
+                {
+                    redactedRequestBody = (byte[])redactedRequestBody.Clone();
+                }
+
                 requestHash = ComputeBodyHash(redactedRequestBody, _keySalt);
             }
             else
@@ -793,7 +838,7 @@ namespace TurboHTTP.Testing
                 ? ToDictionary(responseHeaders, redact: true)
                 : new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             byte[] recordedResponseBody = null;
-            if (!responseBody.IsEmpty &&
+            if (responseBody != null && responseBody.Length > 0 &&
                 !TryPrepareResponseBody(
                     responseBody,
                     responseHeaders,
@@ -807,31 +852,75 @@ namespace TurboHTTP.Testing
                     request.Method.ToUpperString(),
                     normalizedUrl,
                     bodyFailure));
-                return;
+                return null;
             }
 
-            var entry = new RecordingEntryDto
+            return new RecordingEntryDto
             {
-                Sequence = Interlocked.Increment(ref _sequence),
                 RequestKey = requestKey,
                 Method = request.Method.ToUpperString(),
                 Url = normalizedUrl,
                 RequestHeaders = requestHeaders,
                 RequestBodyHash = requestHash,
-                RequestBodyBase64 = redactedRequestBody != null && redactedRequestBody.Length > 0
-                    ? Convert.ToBase64String(redactedRequestBody)
-                    : null,
+                RequestBody = redactedRequestBody,
                 StatusCode = statusCode.HasValue ? (int)statusCode.Value : 0,
                 ResponseHeaders = recordedResponseHeaders,
-                ResponseBodyBase64 = recordedResponseBody != null && recordedResponseBody.Length > 0
-                    ? Convert.ToBase64String(recordedResponseBody)
-                    : null,
+                ResponseBody = recordedResponseBody,
                 Error = ToErrorDto(error),
-                ThrowsException = threwException,
-                TimestampUtcTicks = DateTime.UtcNow.Ticks
+                ThrowsException = threwException
             };
+        }
 
+        // Counts the entry's bodies against MaxTotalRecordBytes. False when they do not fit: nothing is reserved then,
+        // and an exchange that still fits is unaffected by the refused one. Requests may complete concurrently.
+        private bool TryReserveBodyBytes(RecordingEntryDto entry)
+        {
+            if (!_maxTotalRecordBytes.HasValue)
+                return true;
+
+            var current = Interlocked.Read(ref _recordedBodyBytes);
+            while (true)
+            {
+                if (entry.BodyBytes > _maxTotalRecordBytes.Value - current)
+                    return false;
+
+                var seen = Interlocked.CompareExchange(ref _recordedBodyBytes, current + entry.BodyBytes, current);
+                if (seen == current)
+                    return true;
+
+                current = seen;
+            }
+        }
+
+        // For a reserved entry that is not enqueued.
+        private void ReleaseBodyBytes(RecordingEntryDto entry)
+        {
+            if (_maxTotalRecordBytes.HasValue)
+                Interlocked.Add(ref _recordedBodyBytes, -entry.BodyBytes);
+        }
+
+        // For a reserved entry.
+        private void Enqueue(RecordingEntryDto entry)
+        {
+            entry.Sequence = Interlocked.Increment(ref _sequence);
+            entry.TimestampUtcTicks = DateTime.UtcNow.Ticks;
             _recordedEntries.Enqueue(entry);
+        }
+
+        private string FailTotalLimit(RecordingEntryDto entry)
+        {
+            var message = string.Format(
+                CultureInfo.InvariantCulture,
+                "Recording {0} {1} ({2} body bytes) exceeds RecordReplayTransportOptions.MaxTotalRecordBytes " +
+                "({3} bytes for the whole recording; {4} already recorded). Recordings are never truncated: raise " +
+                "MaxTotalRecordBytes or record a shorter session.",
+                entry.Method,
+                entry.Url,
+                entry.BodyBytes,
+                _maxTotalRecordBytes,
+                Interlocked.Read(ref _recordedBodyBytes));
+            MarkRecordingFailed(message);
+            return message;
         }
 
         private static ValueTask DriveReplayHandlerAsync(
@@ -930,6 +1019,10 @@ namespace TurboHTTP.Testing
                 _responseHeaders = headers?.Clone() ?? new HttpHeaders();
 
                 var bodyToForward = body;
+                // The recorder's own copy of the body.
+                byte[] received = null;
+                // Set when the source was drained here, so the downstream handler needs a buffered one.
+                HttpHeaders drainedTrailers = null;
                 if (body != null)
                 {
                     if (body.TryGetBufferedData(out var buffered))
@@ -942,12 +1035,7 @@ namespace TurboHTTP.Testing
                         }
 
                         if (!buffered.IsEmpty)
-                        {
-                            if (_responseBody == null)
-                                _responseBody = new SegmentedBuffer();
-
-                            _responseBody.Write(buffered.Span);
-                        }
+                            received = buffered.ToArray();
                     }
                     else
                     {
@@ -955,7 +1043,6 @@ namespace TurboHTTP.Testing
                         // bounded by MaxRecordBytes, so the recording holds the whole body (#149), then
                         // hand the downstream handler a buffered copy. This handler owns the original source
                         // from here on and disposes it on every path.
-                        HttpHeaders trailers;
                         try
                         {
                             var oversizeAt = await DrainIntoBufferAsync(body).ConfigureAwait(false);
@@ -966,7 +1053,8 @@ namespace TurboHTTP.Testing
                                 return;
                             }
 
-                            trailers = await body.GetTrailersAsync(_cancellationToken).ConfigureAwait(false);
+                            drainedTrailers = await body.GetTrailersAsync(_cancellationToken).ConfigureAwait(false)
+                                              ?? HttpHeaders.Empty;
                         }
                         catch (OperationCanceledException)
                         {
@@ -990,41 +1078,71 @@ namespace TurboHTTP.Testing
                         }
 
                         await DisposeSourceAsync(body, abort: false).ConfigureAwait(false);
-                        var copy = _responseBody != null
-                            ? _responseBody.AsSequence().ToArray()
-                            : Array.Empty<byte>();
-                        bodyToForward = new BufferedResponseBodySource(copy, trailers);
+                        received = TakeBufferedBody();
                     }
+                }
+
+                // Before the downstream handler runs: the total limit must fail the request instead of delivering a
+                // response the recording lacks, and the drain buffer is already gone when the downstream copy is made.
+                RecordingEntryDto entry;
+                try
+                {
+                    entry = _owner.CreateEntry(
+                        _request,
+                        _streamingBodyHash,
+                        (HttpStatusCode)_statusCode,
+                        _responseHeaders,
+                        received,
+                        error: null,
+                        threwException: false);
+                }
+                catch
+                {
+                    if (body != null && drainedTrailers == null)
+                        await DisposeSourceAsync(body, abort: true).ConfigureAwait(false);
+                    throw;
+                }
+
+                if (entry != null && !_owner.TryReserveBodyBytes(entry))
+                {
+                    if (body != null && drainedTrailers == null)
+                        await DisposeSourceAsync(body, abort: true).ConfigureAwait(false);
+
+                    TerminalCallbackSeen = true;
+                    _inner.OnResponseError(
+                        new UHttpException(new UHttpError(UHttpErrorType.Unknown, _owner.FailTotalLimit(entry))),
+                        context);
+                    return;
                 }
 
                 TerminalCallbackSeen = true;
 
                 try
                 {
+                    if (drainedTrailers != null)
+                    {
+                        // The caller may write into the array it receives, so it never gets the entry's.
+                        var forwarded = received ?? Array.Empty<byte>();
+                        if (received != null && ReferenceEquals(received, entry?.ResponseBody))
+                            forwarded = (byte[])received.Clone();
+                        bodyToForward = new BufferedResponseBodySource(forwarded, drainedTrailers);
+                    }
+
+                    // The downstream handler may hold the response for long: keep only what the entry stores.
+                    received = null;
+
                     await _inner.OnResponseStartAsync(statusCode, headers, bodyToForward, context)
                         .ConfigureAwait(false);
                 }
                 catch
                 {
-                    DisposeBufferedBody();
+                    if (entry != null)
+                        _owner.ReleaseBodyBytes(entry);
                     throw;
                 }
 
-                try
-                {
-                    _owner.RecordInteraction(
-                        _request,
-                        _streamingBodyHash,
-                        (HttpStatusCode)_statusCode,
-                        _responseHeaders,
-                        _responseBody?.AsSequence() ?? ReadOnlySequence<byte>.Empty,
-                        error: null,
-                        threwException: false);
-                }
-                finally
-                {
-                    DisposeBufferedBody();
-                }
+                if (entry != null)
+                    _owner.Enqueue(entry);
             }
 
             public void OnResponseError(UHttpException error, RequestContext context)
@@ -1041,20 +1159,20 @@ namespace TurboHTTP.Testing
                 }
                 else
                 {
-                    try
+                    var entry = _owner.CreateEntry(
+                        _request,
+                        _streamingBodyHash,
+                        _responseHeaders != null ? (HttpStatusCode?)_statusCode : null,
+                        _responseHeaders,
+                        TakeBufferedBody(),
+                        error?.HttpError,
+                        threwException: true);
+                    if (entry != null)
                     {
-                        _owner.RecordInteraction(
-                            _request,
-                            _streamingBodyHash,
-                            _responseHeaders != null ? (HttpStatusCode?)_statusCode : null,
-                            _responseHeaders,
-                            _responseBody?.AsSequence() ?? ReadOnlySequence<byte>.Empty,
-                            error?.HttpError,
-                            threwException: true);
-                    }
-                    finally
-                    {
-                        DisposeBufferedBody();
+                        if (_owner.TryReserveBodyBytes(entry))
+                            _owner.Enqueue(entry);
+                        else
+                            _owner.FailTotalLimit(entry);
                     }
                 }
 
@@ -1076,6 +1194,22 @@ namespace TurboHTTP.Testing
             {
                 _responseBody?.Dispose();
                 _responseBody = null;
+            }
+
+            // The drained bytes in one array the caller owns, or null when there are none; the pooled segments go back.
+            private byte[] TakeBufferedBody()
+            {
+                if (_responseBody == null)
+                    return null;
+
+                try
+                {
+                    return _responseBody.ToArray();
+                }
+                finally
+                {
+                    DisposeBufferedBody();
+                }
             }
 
             // Returns 0 when the body ended within MaxRecordBytes, else the byte count that exceeded it.
@@ -1170,13 +1304,19 @@ namespace TurboHTTP.Testing
             public string Url { get; set; }
             public Dictionary<string, List<string>> RequestHeaders { get; set; }
             public string RequestBodyHash { get; set; }
-            public string RequestBodyBase64 { get; set; }
+            // Record: the body as stored, base64 only in the file. Replay does not read it.
+            public byte[] RequestBody { get; set; }
             public int StatusCode { get; set; }
             public Dictionary<string, List<string>> ResponseHeaders { get; set; }
+            // Record: the body as stored, base64 only in the file.
+            public byte[] ResponseBody { get; set; }
+            // Replay: as read from the file, decoded when the entry is replayed.
             public string ResponseBodyBase64 { get; set; }
             public RecordingErrorDto Error { get; set; }
             public bool ThrowsException { get; set; }
             public long TimestampUtcTicks { get; set; }
+
+            public long BodyBytes => (RequestBody?.LongLength ?? 0) + (ResponseBody?.LongLength ?? 0);
         }
 
         private sealed class RecordingErrorDto
