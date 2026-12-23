@@ -361,18 +361,33 @@ namespace TurboHTTP.Unity.WebSocket
         }
 
         /// <summary>Starts <see cref="SendAsync(string, CancellationToken)"/> without awaiting it; a failure is logged, not thrown.</summary>
+        /// <remarks>
+        /// A large message is encoded, compressed (with permessage-deflate negotiated) and masked on the calling thread, so do
+        /// not send one from the main thread; call this from a thread-pool thread instead. See
+        /// <see cref="IWebSocketClient.SendAsync(string, CancellationToken)"/>.
+        /// </remarks>
         public void Send(string message)
         {
             ObserveTask(SendAsync(message), "send text");
         }
 
         /// <summary>Starts <see cref="SendAsync(byte[], CancellationToken)"/> without awaiting it; a failure is logged, not thrown.</summary>
+        /// <remarks>
+        /// A large message is compressed (with permessage-deflate negotiated) and masked on the calling thread, so do not send
+        /// one from the main thread; call this from a thread-pool thread instead. See
+        /// <see cref="IWebSocketClient.SendAsync(byte[], CancellationToken)"/>.
+        /// </remarks>
         public void Send(byte[] data)
         {
             ObserveTask(SendAsync(data), "send binary");
         }
 
         /// <summary>Sends a text message on the current connection. Throws <see cref="InvalidOperationException"/> when not connected.</summary>
+        /// <remarks>
+        /// A large message is encoded, compressed (with permessage-deflate negotiated) and masked on the calling thread, so do
+        /// not send one from the main thread; call this from a thread-pool thread instead. See
+        /// <see cref="IWebSocketClient.SendAsync(string, CancellationToken)"/>.
+        /// </remarks>
         public async Task SendAsync(string message, CancellationToken ct = default)
         {
             var client = RequireClient();
@@ -381,6 +396,11 @@ namespace TurboHTTP.Unity.WebSocket
         }
 
         /// <summary>Sends a binary message on the current connection. Throws <see cref="InvalidOperationException"/> when not connected.</summary>
+        /// <remarks>
+        /// A large message is compressed (with permessage-deflate negotiated) and masked on the calling thread, so do not send
+        /// one from the main thread; call this from a thread-pool thread instead. See
+        /// <see cref="IWebSocketClient.SendAsync(byte[], CancellationToken)"/>.
+        /// </remarks>
         public async Task SendAsync(byte[] data, CancellationToken ct = default)
         {
             var client = RequireClient();
