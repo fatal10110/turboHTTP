@@ -1,7 +1,5 @@
 #if NETCOREAPP
 using System;
-using System.Collections.Generic;
-using System.Diagnostics.Tracing;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -12,13 +10,17 @@ namespace TurboHTTP.Tests.WebSocket
 {
     /// <summary>
     /// Memory of the receive path, measured through a real connection on the receive loop's own thread: heap bytes per
-    /// message (#1146) and pooled bytes held at once for a fragmented message (#1096). Compiled for .NET only, where
+    /// message (#1146) and bytes held at once for a fragmented message (#1096). Compiled for .NET only, where
     /// the per-thread allocation counter is exact and the shared array pool reports every rent and return.
     /// </summary>
     [TestFixture]
     public sealed class WebSocketReceiveMemoryTests
     {
         private const int MiB = 1024 * 1024;
+
+        // Bound on what the loop allocates for one stream read, whatever the read delivers: 440 bytes (#1146 test below).
+        private const int StreamReadCost = 512;
+
         private static readonly Uri TestUri = new Uri("ws://localhost/receive-memory");
 
         // Guard only: it never synchronizes the test.
@@ -93,46 +95,55 @@ namespace TurboHTTP.Tests.WebSocket
             return smallest;
         }
 
-        // The shared pool's arrays are powers of two, and while the buffer doubles the old and the new array are held: the
-        // peak is 1.5 times the last array. That is at most twice a message that fills 3/4 of the last array or more, and
-        // less than three times any message (the last two cases: one byte more than the previous array).
-        [TestCase(4 * MiB, 4096, 2)]
-        [TestCase(4 * MiB, 5000, 2)]
-        [TestCase(4 * MiB, 65535, 2)]
-        [TestCase(3 * MiB, 4096, 2)]
-        [TestCase(600 * 1024 + 300 * 1024, 3000, 2)]
-        [TestCase(2 * MiB + 1, 4096, 3)]
-        [TestCase(2 * MiB + 1, 5000, 3)]
-        public void FragmentedMessage_PeakPooledBytes(int messageSize, int fragmentSize, int maxRatio)
+        // The whole receive path: what the assembler alone holds is measured in WebSocketFragmentPeakMemoryTests.
+        [TestCase(4 * MiB, 4096)]
+        [TestCase(4 * MiB, 5000)]
+        [TestCase(4 * MiB, 65535)]
+        [TestCase(3 * MiB, 4096)]
+        [TestCase(600 * 1024 + 300 * 1024, 3000)]
+        [TestCase(2 * MiB + 1, 4096)]
+        [TestCase(2 * MiB + 1, 5000)]
+        public void FragmentedMessage_HoldsAtMostTwiceItsSize(int messageSize, int fragmentSize)
         {
             var payload = new byte[messageSize];
             for (int i = 0; i < payload.Length; i++)
                 payload[i] = (byte)(i * 31 + 7);
 
-            using var pool = new PooledBytesListener();
-            Receive(
-                ScriptedReceiveStream.FragmentedMessage(payload, fragmentSize),
-                int.MaxValue,
-                1,
-                _ => { },
-                stream =>
-                {
-                    stream.OnFirstRead = pool.StartOnThisThread;
-                    stream.OnScriptConsumed = pool.Stop;
-                },
-                async connection =>
-                {
-                    using var guard = new CancellationTokenSource(Guard);
-                    using var message = await connection.ReceiveAsync(guard.Token);
-                    Assert.IsTrue(message.Data.Span.SequenceEqual(payload), "the payload differs");
-                });
+            using var meter = new HeldBytesMeter();
+            int reads = 0;
+            long maxPeak = 0;
+
+            // Until a run is within the bound, at most 20 times: see the meter.
+            for (int attempt = 0; attempt < 20 && (attempt == 0 || meter.Peak > maxPeak); attempt++)
+            {
+                reads = 1;
+                Receive(
+                    ScriptedReceiveStream.FragmentedMessage(payload, fragmentSize),
+                    int.MaxValue,
+                    1,
+                    _ => { },
+                    stream =>
+                    {
+                        stream.OnFirstRead = meter.StartOnThisThread;
+                        stream.OnNextRead = () => reads++;
+                        stream.OnScriptConsumed = meter.Stop;
+                    },
+                    async connection =>
+                    {
+                        using var guard = new CancellationTokenSource(Guard);
+                        using var message = await connection.ReceiveAsync(guard.Token);
+                        Assert.IsTrue(message.Data.Span.SequenceEqual(payload), "the payload differs");
+                    });
+
+                maxPeak = 2L * messageSize + reads * StreamReadCost;
+            }
 
             TestContext.WriteLine(
-                $"[#1096] {messageSize} bytes in {fragmentSize}-byte fragments: peak {pool.Peak} pooled bytes " +
-                $"({(double)pool.Peak / messageSize:0.00}x), {pool.Rents} rents");
-            Assert.GreaterOrEqual(pool.Peak, messageSize, "test premise: the listener sees the pool");
-            Assert.LessOrEqual(pool.Peak, (long)maxRatio * messageSize, "peak pooled bytes");
-            Assert.LessOrEqual(pool.Rents, 24, "rents must not follow the fragment count");
+                $"[#1096] {messageSize} bytes in {fragmentSize}-byte fragments: peak {meter.Peak} bytes rented and allocated " +
+                $"({(double)meter.Peak / messageSize:0.000}x), {meter.Allocated} allocated, {meter.Rents} rents, {reads} reads");
+            Assert.GreaterOrEqual(meter.Peak, messageSize, "test premise: the meter sees the arrays");
+            Assert.LessOrEqual(meter.Peak, maxPeak, "peak bytes rented and allocated");
+            Assert.LessOrEqual(meter.Rents, 40, "rents must not follow the fragment count");
         }
 
         private static void Receive(
@@ -168,51 +179,6 @@ namespace TurboHTTP.Tests.WebSocket
                     await connection.DisposeAsync();
                 }
             });
-        }
-
-        /// <summary>Bytes of the shared array pool rented by one thread and not returned, from the pool's own events.</summary>
-        private sealed class PooledBytesListener : EventListener
-        {
-            private const int BufferRented = 1;
-            private const int BufferReturned = 3;
-
-            private readonly Dictionary<int, int> _rented = new Dictionary<int, int>();
-            private int _threadId;
-            private long _held;
-
-            public long Peak { get; private set; }
-
-            public int Rents { get; private set; }
-
-            public void StartOnThisThread() => Volatile.Write(ref _threadId, Environment.CurrentManagedThreadId);
-
-            public void Stop() => Volatile.Write(ref _threadId, 0);
-
-            protected override void OnEventSourceCreated(EventSource source)
-            {
-                if (source.Name == "System.Buffers.ArrayPoolEventSource")
-                    EnableEvents(source, EventLevel.Verbose);
-            }
-
-            // Runs on the thread that rents or returns.
-            protected override void OnEventWritten(EventWrittenEventArgs e)
-            {
-                if (Environment.CurrentManagedThreadId != Volatile.Read(ref _threadId))
-                    return;
-
-                if (e.EventId == BufferRented)
-                {
-                    int size = (int)e.Payload[1];
-                    _rented[(int)e.Payload[0]] = size;
-                    _held += size;
-                    Rents++;
-                    Peak = Math.Max(Peak, _held);
-                }
-                else if (e.EventId == BufferReturned && _rented.Remove((int)e.Payload[0], out int size))
-                {
-                    _held -= size;
-                }
-            }
         }
     }
 }

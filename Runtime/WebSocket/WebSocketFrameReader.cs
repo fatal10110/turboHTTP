@@ -96,7 +96,7 @@ namespace TurboHTTP.WebSocket
         /// <param name="stream">Connected network stream.</param>
         /// <param name="assembler">
         /// Assembles the messages of this stream: it says whether a fragmented message awaits continuation frames,
-        /// and the payload of a fragment is read straight into its message buffer, which it keeps.
+        /// and the payload of a fragment is read straight into its arrays, so the lease's frame has no payload.
         /// </param>
         public ValueTask<WebSocketFrameReadLease> ReadAsync(
             Stream stream,
@@ -183,11 +183,28 @@ namespace TurboHTTP.WebSocket
             if (header.IsMasked)
                 TakeMaskKey(ref header);
 
-            var payload = AcquirePayloadBuffer(header, assembler, out int offset, out bool owned);
-            if (header.PayloadLength > 0)
-                TakeBuffered(payload, offset, header.PayloadLength);
+            if (IsFragmentFor(assembler, header))
+            {
+                assembler.StageFragment(header.Opcode, header.RsvBits, header.IsFinal, header.PayloadLength);
+                for (int received = 0; received < header.PayloadLength;)
+                {
+                    var segment = assembler.TakeSegment(header.PayloadLength - received);
+                    TakeBuffered(segment.Array, segment.Offset, segment.Count);
+                    Unmask(header, segment, received);
+                    received += segment.Count;
+                }
 
-            return CompleteFrame(header, payload, offset, owned);
+                return CompleteFrame(header, null);
+            }
+
+            byte[] payload = header.PayloadLength > 0 ? ByteArrayPool.Rent(header.PayloadLength) : null;
+            if (payload != null)
+            {
+                TakeBuffered(payload, 0, header.PayloadLength);
+                Unmask(header, new ArraySegment<byte>(payload, 0, header.PayloadLength), 0);
+            }
+
+            return CompleteFrame(header, payload);
         }
 
         private async ValueTask<WebSocketFrameReadLease> ReadPartialFrameAsync(
@@ -197,7 +214,6 @@ namespace TurboHTTP.WebSocket
             CancellationToken ct)
         {
             byte[] payload = null;
-            bool owned = false;
 
             try
             {
@@ -220,22 +236,35 @@ namespace TurboHTTP.WebSocket
                     TakeMaskKey(ref header);
                 }
 
-                payload = AcquirePayloadBuffer(header, assembler, out int offset, out owned);
-                if (header.PayloadLength > 0 &&
-                    !await ReadPayloadAsync(stream, payload, offset, header.PayloadLength, ct).ConfigureAwait(false))
+                bool isFragment = IsFragmentFor(assembler, header);
+                if (isFragment)
+                    assembler.StageFragment(header.Opcode, header.RsvBits, header.IsFinal, header.PayloadLength);
+                else if (header.PayloadLength > 0)
+                    payload = ByteArrayPool.Rent(header.PayloadLength);
+
+                for (int received = 0; received < header.PayloadLength;)
                 {
-                    throw new IOException("Unexpected end of stream while reading frame payload.");
+                    var segment = isFragment
+                        ? assembler.TakeSegment(header.PayloadLength - received)
+                        : new ArraySegment<byte>(payload, 0, header.PayloadLength);
+                    if (!await ReadPayloadAsync(stream, segment.Array, segment.Offset, segment.Count, ct)
+                            .ConfigureAwait(false))
+                    {
+                        throw new IOException("Unexpected end of stream while reading frame payload.");
+                    }
+
+                    Unmask(header, segment, received);
+                    received += segment.Count;
                 }
 
-                return CompleteFrame(header, payload, offset, owned);
+                return CompleteFrame(header, payload);
             }
             catch (Exception ex)
             {
                 // One clause: under IL2CPP an exception thrown by an earlier clause of a filtered try is
                 // caught by a later one (#320). The payload buffer goes back on every failure, the
-                // cancellation-mapped ones included; the assembler returns its message buffer in its Reset.
-                if (owned)
-                    ByteArrayPool.Return(payload);
+                // cancellation-mapped ones included; the assembler returns its arrays in its Reset.
+                ByteArrayPool.Return(payload);
 
                 if (ct.IsCancellationRequested && (ex is ObjectDisposedException || ex is IOException))
                     throw new OperationCanceledException("WebSocket frame read was canceled.", ct);
@@ -407,38 +436,20 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <summary>
-        /// The array the payload goes to: the assembler's message buffer for a fragment, else a rented one that the
-        /// lease owns (<paramref name="owned"/>). Null for an empty payload outside a non-empty fragmented message.
+        /// Whether the payload goes to the assembler's arrays rather than to one the lease owns. Control frames are
+        /// final: checked with the length.
         /// </summary>
-        private static byte[] AcquirePayloadBuffer(
-            in FrameHeader header,
-            MessageAssembler assembler,
-            out int offset,
-            out bool owned)
+        private static bool IsFragmentFor(MessageAssembler assembler, in FrameHeader header) =>
+            assembler != null && (header.Opcode == WebSocketOpcode.Continuation || !header.IsFinal);
+
+        /// <param name="payload">The rented array the lease owns; null for an empty payload and for a fragment.</param>
+        private WebSocketFrameReadLease CompleteFrame(in FrameHeader header, byte[] payload)
         {
-            // Control frames are final: checked with the length.
-            if (assembler != null && (header.Opcode == WebSocketOpcode.Continuation || !header.IsFinal))
-            {
-                owned = false;
-                return assembler.StageFragment(
-                    header.Opcode, header.RsvBits, header.IsFinal, header.PayloadLength, out offset);
-            }
-
-            offset = 0;
-            owned = header.PayloadLength > 0;
-            return owned ? ByteArrayPool.Rent(header.PayloadLength) : null;
-        }
-
-        private WebSocketFrameReadLease CompleteFrame(in FrameHeader header, byte[] payload, int offset, bool owned)
-        {
-            var memory = new Memory<byte>(payload, offset, header.PayloadLength);
-            if (header.IsMasked)
-                ApplyMask(memory.Span, header.MaskKey);
-
+            var memory = payload == null ? default : new Memory<byte>(payload, 0, header.PayloadLength);
             _lease.Assign(
                 new WebSocketFrame(
                     header.Opcode, header.IsFinal, header.IsMasked, header.MaskKey, memory, header.RsvBits),
-                owned ? payload : null,
+                payload,
                 checked(2 + header.LengthFieldSize + (header.IsMasked ? 4 : 0) + header.PayloadLength));
             return _lease;
         }
@@ -511,9 +522,9 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <summary>
-        /// Fills [offset, offset + count) of the payload buffer: buffered bytes first, then straight from the stream while a receive buffer
-        /// or more is missing; a shorter tail comes through the receive buffer together with the frames behind it.
-        /// False when the stream ended before any payload byte.
+        /// Fills [offset, offset + count) of <paramref name="payload"/>: buffered bytes first, then straight from the
+        /// stream while a receive buffer or more is missing; a shorter tail comes through the receive buffer together
+        /// with the bytes behind it. False when the stream ended before any of them.
         /// </summary>
         private async ValueTask<bool> ReadPayloadAsync(
             Stream stream,
@@ -573,6 +584,18 @@ namespace TurboHTTP.WebSocket
             public uint MaskKey;
         }
 
+        /// <summary>Unmasks the part of the payload that starts at its byte <paramref name="position"/>.</summary>
+        private static void Unmask(in FrameHeader header, ArraySegment<byte> part, int position)
+        {
+            if (!header.IsMasked)
+                return;
+
+            // The key repeats every four payload bytes (RFC 6455 section 5.3), also across the parts.
+            int shift = (position & 3) * 8;
+            uint key = shift == 0 ? header.MaskKey : (header.MaskKey << shift) | (header.MaskKey >> (32 - shift));
+            ApplyMask(part.AsSpan(), key);
+        }
+
         private static void ApplyMask(Span<byte> payload, uint maskKey)
         {
             byte key0 = (byte)(maskKey >> 24);
@@ -592,7 +615,7 @@ namespace TurboHTTP.WebSocket
 
     /// <summary>
     /// Leases a pooled payload buffer for a parsed frame. One instance per reader, valid until its next read (#1146).
-    /// The payload of a fragment read for an assembler is in the assembler's buffer; the lease does not own it.
+    /// The payload of a fragment read for an assembler is in the assembler's arrays: the lease's frame has none.
     /// </summary>
     internal sealed class WebSocketFrameReadLease : IDisposable
     {
