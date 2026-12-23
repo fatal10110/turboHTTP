@@ -13,9 +13,9 @@ namespace TurboHTTP.Tests.Transport
     [TestFixture]
     public sealed class HttpHeadersTransportAllocationTests
     {
-        // 2976 B on .NET 8: the name and value strings and the presized collection; the framing lookups add
-        // nothing. A list per name took 4168 B.
-        private const long TenFieldBudgetBytes = 3100;
+        // 792 B on .NET 8: the value strings and the presized collection; common names are shared strings
+        // (#657) and the framing lookups add nothing.
+        private const long TenFieldBudgetBytes = 900;
 
         private static readonly string[] ResponseFields =
         {
