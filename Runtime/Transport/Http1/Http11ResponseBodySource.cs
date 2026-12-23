@@ -47,6 +47,10 @@ namespace TurboHTTP.Transport.Http1
         // The owning transport's lifetime (linked into _transportReadToken): once it is cancelled, a read
         // ended by _transportReadToken was ended by the transport's Dispose, not by the deadline (#858).
         private readonly CancellationToken _transportLifetimeToken;
+        // The caller token already linked into _transportReadToken (default: none). A read with it needs no
+        // second linked source (#642), until _requestScopeEnded: the dispatch then disposes the source of
+        // _transportReadToken, which cuts that link.
+        private readonly CancellationToken _linkedCallerToken;
         private readonly TimeSpan _requestTimeout;
         private readonly long? _length;
         private readonly TaskCompletionSource<HttpHeaders> _trailersSource;
@@ -67,6 +71,7 @@ namespace TurboHTTP.Transport.Http1
         private CancellationTokenSource _cachedReadTokenSource;
         private CancellationToken _cachedCallerToken;
         private bool _hasCachedCallerToken;
+        private bool _requestScopeEnded; // Volatile: written by the dispatch, read by the body's reader
         // Guarded by _tokenLock; disposed only under it, by Arm (replacing it) or a terminal transition.
         private CancellationTokenSource _idleReadTokenSource;
         private CancellationToken _idleReadParentToken;
@@ -89,7 +94,8 @@ namespace TurboHTTP.Transport.Http1
             TimeSpan requestTimeout,
             StreamingOptions streamingOptions = null,
             CancellationToken transportLifetimeToken = default,
-            int idleReadTimeoutMs = 0)
+            int idleReadTimeoutMs = 0,
+            CancellationToken linkedCallerToken = default)
             : this(
                 head,
                 SettleLease,
@@ -98,7 +104,8 @@ namespace TurboHTTP.Transport.Http1
                 requestTimeout,
                 streamingOptions,
                 transportLifetimeToken,
-                idleReadTimeoutMs)
+                idleReadTimeoutMs,
+                linkedCallerToken)
         {
             _socket = lease.Connection?.Socket;
         }
@@ -110,6 +117,8 @@ namespace TurboHTTP.Transport.Http1
         /// Null means the caller keeps the connection. Takes ownership of the head's reader.
         /// <paramref name="idleReadTimeoutMs"/> above 0 bounds how long one read may wait for body bytes
         /// (<see cref="StreamingOptions.StreamingResponseIdleTimeoutMs"/>, streamed bodies only).
+        /// <paramref name="linkedCallerToken"/> is a token whose cancellation already cancels
+        /// <paramref name="transportReadToken"/>, until <see cref="EndRequestScope"/>.
         /// </summary>
         internal Http11ResponseBodySource(
             ParsedResponseHead head,
@@ -119,7 +128,8 @@ namespace TurboHTTP.Transport.Http1
             TimeSpan requestTimeout,
             StreamingOptions streamingOptions = null,
             CancellationToken transportLifetimeToken = default,
-            int idleReadTimeoutMs = 0)
+            int idleReadTimeoutMs = 0,
+            CancellationToken linkedCallerToken = default)
         {
             if (head == null)
                 throw new ArgumentNullException(nameof(head));
@@ -132,6 +142,7 @@ namespace TurboHTTP.Transport.Http1
             _keepAlive = head.KeepAlive;
             _transportReadToken = transportReadToken;
             _transportLifetimeToken = transportLifetimeToken;
+            _linkedCallerToken = linkedCallerToken;
             _requestTimeout = requestTimeout;
             _idleReadTimeoutMs = idleReadTimeoutMs > 0 ? idleReadTimeoutMs : 0;
             _drainReadBytes = streamingOptions?.DefaultStreamingReceiveBufferBytes ?? DefaultDrainReadBytes;
@@ -158,6 +169,21 @@ namespace TurboHTTP.Transport.Http1
         public long? Length => _length;
 
         internal bool HasDeferredTrailersForTests => _trailersSource != null;
+
+        internal bool HasLinkedReadSourceForTests
+        {
+            get
+            {
+                lock (_tokenLock)
+                    return _cachedReadTokenSource != null;
+            }
+        }
+
+        /// <summary>
+        /// The dispatch is about to end and dispose the source of the transport read token: later reads
+        /// observe their own token directly again.
+        /// </summary>
+        internal void EndRequestScope() => Volatile.Write(ref _requestScopeEnded, true);
 
         public bool TryGetBufferedData(out ReadOnlyMemory<byte> data)
         {
@@ -544,8 +570,11 @@ namespace TurboHTTP.Transport.Http1
 
         private CancellationToken GetEffectiveReadToken(CancellationToken ct)
         {
-            if (!_transportReadToken.CanBeCanceled || !ct.CanBeCanceled || ct == _transportReadToken)
-                return _transportReadToken.CanBeCanceled ? _transportReadToken : ct;
+            if (!_transportReadToken.CanBeCanceled)
+                return ct;
+            if (!ct.CanBeCanceled || ct == _transportReadToken ||
+                (ct == _linkedCallerToken && !Volatile.Read(ref _requestScopeEnded)))
+                return _transportReadToken;
 
             lock (_tokenLock)
             {

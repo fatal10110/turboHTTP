@@ -1387,6 +1387,7 @@ namespace TurboHTTP.Transport
                         context,
                         writeState,
                         ct,
+                        callerToken,
                         interceptBasicProxyChallenge,
                         _staleRetryPolicy.GetFirstByteTimeout(lease.Connection.IsReused, originalRequest))
                     .ConfigureAwait(false);
@@ -1457,6 +1458,7 @@ namespace TurboHTTP.Transport
                         context,
                         new Http11RequestWriteState(),
                         ct,
+                        callerToken,
                         interceptBasicProxyChallenge)
                     .ConfigureAwait(false);
                 var completedFreshLease = freshLease;
@@ -1584,6 +1586,7 @@ namespace TurboHTTP.Transport
             RequestContext context,
             Http11RequestWriteState requestWriteState,
             CancellationToken ct,
+            CancellationToken callerToken,
             bool interceptBasicProxyChallenge = false,
             TimeSpan firstByteTimeout = default)
         {
@@ -1654,6 +1657,13 @@ namespace TurboHTTP.Transport
                 TransportBehaviorFlags.StreamingResponseRequested,
                 false);
             var transportBodyReadToken = streamingResponse ? CancellationToken.None : ct;
+            // ct is linked to the caller's token, so reads with that token need no source of their own (#642).
+            // Only for a buffered collector (BufferedDispatchBridge sets the flag to false), which awaits its
+            // reads inside the callback: without the flag a handler may leave a read pending past the dispatch,
+            // whose end disposes the source of ct.
+            var linkedCallerToken = context.GetState(TransportBehaviorFlags.StreamingResponseRequested, true)
+                ? CancellationToken.None
+                : callerToken;
             var proxyAuthenticationRequired = head.StatusCode == 407;
 
             // From here the body source holds the lease, possibly past this dispatch. An owned pool closes
@@ -1670,7 +1680,8 @@ namespace TurboHTTP.Transport
                     request.Timeout,
                     _streamingOptions,
                     _lifetimeCts.Token,
-                    streamingResponse ? _streamingOptions.StreamingResponseIdleTimeoutMs : 0)
+                    streamingResponse ? _streamingOptions.StreamingResponseIdleTimeoutMs : 0,
+                    linkedCallerToken)
                 .ConfigureAwait(false);
 
             context.RecordEvent("TransportComplete");
@@ -1688,7 +1699,8 @@ namespace TurboHTTP.Transport
             TimeSpan requestTimeout,
             StreamingOptions streamingOptions,
             CancellationToken transportLifetimeToken,
-            int idleReadTimeoutMs)
+            int idleReadTimeoutMs,
+            CancellationToken linkedCallerToken)
         {
             if (head == null)
                 throw new ArgumentNullException(nameof(head));
@@ -1710,7 +1722,8 @@ namespace TurboHTTP.Transport
                     requestTimeout,
                     streamingOptions,
                     transportLifetimeToken,
-                    idleReadTimeoutMs);
+                    idleReadTimeoutMs,
+                    linkedCallerToken);
 
                 await safeHandler.OnResponseStartAsync(
                         head.StatusCode,
@@ -1718,6 +1731,9 @@ namespace TurboHTTP.Transport
                         bodySource,
                         context)
                     .ConfigureAwait(false);
+
+                // The handler may keep the body; this dispatch and its linked token source end now.
+                bodySource.EndRequestScope();
             }
             catch
             {
