@@ -40,6 +40,9 @@ namespace TurboHTTP.Transport.Http2
         private int _streamId;
         private UHttpRequest _request;
         private RequestContext _context;
+        // The deadline of this request, read once in Initialize: a body read can fail after the dispatch, when a
+        // timeout override is no longer on the context (#979).
+        private TimeSpan _requestTimeout;
         private IHttpHandler _handler;
         private Http2Connection _connection;
         private int _statusCode;
@@ -215,6 +218,7 @@ namespace TurboHTTP.Transport.Http2
             _request = request ?? throw new ArgumentNullException(nameof(request));
             _handler = handler ?? throw new ArgumentNullException(nameof(handler));
             _context = context ?? throw new ArgumentNullException(nameof(context));
+            _requestTimeout = context.GetEffectiveTimeout(request);
             _connection = connection;
             _statusCode = 0;
             _headers = null;
@@ -669,11 +673,10 @@ namespace TurboHTTP.Transport.Http2
                 return TransportFailure.TransportDisposed(new OperationCanceledException(cancellationToken));
             }
 
-            var request = _request;
-            if (cancellationToken.IsCancellationRequested && request != null)
+            if (cancellationToken.IsCancellationRequested && _request != null)
             {
                 return RequestTimeoutError.Create(
-                    request.Timeout,
+                    _requestTimeout,
                     new OperationCanceledException(cancellationToken));
             }
 

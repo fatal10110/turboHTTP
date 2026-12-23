@@ -333,7 +333,8 @@ namespace TurboHTTP.Middleware
                     $"Redirect chain exceeded total timeout budget ({totalTimeoutBudget.TotalSeconds:F0}s)."));
             }
 
-            if (request.Timeout != Timeout.InfiniteTimeSpan && remaining >= request.Timeout)
+            var timeout = context.GetEffectiveTimeout(request);
+            if (timeout != Timeout.InfiniteTimeSpan && remaining >= timeout)
                 return request;
 
             request.SetTimeoutInternal(remaining);

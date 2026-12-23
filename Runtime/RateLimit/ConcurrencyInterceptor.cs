@@ -71,8 +71,8 @@ namespace TurboHTTP.RateLimit
                 context.RecordEvent("ConcurrencyAcquire");
 
                 // The lease returns exactly the permit this request took, once (#509).
-                var lease = await _limiter.AcquireLeaseAsync(host, request.Timeout, cancellationToken)
-                    .ConfigureAwait(false);
+                var timeout = context.GetEffectiveTimeout(request);
+                var lease = await _limiter.AcquireLeaseAsync(host, timeout, cancellationToken).ConfigureAwait(false);
                 try
                 {
                     context.RecordEvent("ConcurrencyAcquired");

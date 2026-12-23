@@ -91,7 +91,7 @@ namespace TurboHTTP.Middleware
 
             _responseDiscardTimeout = responseDiscardTimeout;
             // Timeout.InfiniteTimeSpan means no total budget (ApplyTotalRedirectTimeoutBudget, #1420).
-            _totalTimeoutBudget = initialRequest.Timeout;
+            _totalTimeoutBudget = context.GetEffectiveTimeout(initialRequest);
             _siteForCookies = initialRequest.Uri;
 
             // Snapshot: only observers registered by interceptors outside this redirect interceptor

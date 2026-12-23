@@ -756,7 +756,7 @@ namespace TurboHTTP.Cache
                             }
 
                             if (revalidationRequest != null)
-                                StartBackgroundRevalidation(revalidationRequest, next, baseKey, lookup);
+                                StartBackgroundRevalidation(revalidationRequest, next, baseKey, lookup, context.TimeoutOverride);
                             return;
                         }
 
@@ -940,7 +940,8 @@ namespace TurboHTTP.Cache
             UHttpRequest revalidationRequest,
             DispatchFunc next,
             string baseKey,
-            CacheLookupResult lookup)
+            CacheLookupResult lookup,
+            TimeoutOverride timeoutOverride)
         {
             QueueBackgroundWork(
                 RunBackgroundRevalidationAsync(
@@ -948,6 +949,7 @@ namespace TurboHTTP.Cache
                     next,
                     baseKey,
                     lookup,
+                    timeoutOverride,
                     _backgroundWorkToken),
                 "revalidation");
         }
@@ -978,6 +980,7 @@ namespace TurboHTTP.Cache
             DispatchFunc next,
             string baseKey,
             CacheLookupResult lookup,
+            TimeoutOverride timeoutOverride,
             CancellationToken cancellationToken)
         {
             RequestContext context = null;
@@ -991,7 +994,7 @@ namespace TurboHTTP.Cache
                 if (cancellationToken.IsCancellationRequested)
                     return;
 
-                context = RequestContext.CreateForBackground(request);
+                context = RequestContext.CreateForBackground(request, timeoutOverride);
                 await RevalidateAsync(
                     request,
                     new BackgroundRevalidationSink(cancellationToken),
