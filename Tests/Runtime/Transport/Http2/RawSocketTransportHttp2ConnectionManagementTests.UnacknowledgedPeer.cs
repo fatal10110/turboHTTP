@@ -201,6 +201,62 @@ namespace TurboHTTP.Tests.Transport.Http2
             });
         }
 
+        /// <summary>
+        /// The failed-dial rule is only for a connection the request dialed itself: this one ran on another
+        /// request's connection, so it is replayed instead of failing with that dial's error.
+        /// </summary>
+        [Test]
+        public void ExtraDial_PrefaceWriteFails_FallbackPeerFailsToo_GetIsReplayedNotFailedAsItsOwnDial()
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var cts = new CancellationTokenSource(20000);
+                using var harness = new Harness(new Http2Options
+                {
+                    PingInterval = TimeSpan.Zero,
+                    MaxConnectionsPerOrigin = 2
+                });
+                const int limit = Http2Connection.MaxConcurrentStreamsBeforeServerSettings;
+                var badPeer = AddUnansweredConnection(harness, null, cts.Token);
+                // The extra connection cannot write its preface.
+                harness.AddIdleConnection(NeverServed, null, cts.Token, wrapClientStream: inner =>
+                {
+                    inner.Dispose();
+                    return inner;
+                });
+
+                var open = new List<Task> { harness.SendAsync(HttpMethod.GET, "/0", null, cts.Token) };
+                await WaitForConditionAsync(() => harness.Transport.HasHttp2Connection(Host, Port), cts.Token);
+                for (int i = 1; i < limit; i++)
+                    open.Add(harness.SendAsync(HttpMethod.GET, "/" + i, null, cts.Token));
+                await WaitForConditionAsync(() => badPeer.Requests == limit, cts.Token);
+
+                var get = harness.SendAsync(HttpMethod.GET, "/last", null, null, out var context, cts.Token);
+                await WaitForConditionAsync(() => QueuedRequests(harness) == 1 || get.IsCompleted, cts.Token);
+                Assert.IsTrue(HasEvent(context, "TransportH2ExtraDialFallback"));
+
+                // The next connection is published only after the queued request has left the failed one.
+                GatedWriteStream gate = null;
+                var served = new List<string>();
+                harness.AddIdleConnection(
+                    (codec, server, ct) => ServeRecordingAsync(codec, served, ct), null, cts.Token,
+                    wrapClientStream: inner =>
+                    {
+                        gate = new GatedWriteStream(inner);
+                        gate.BlockWrite(_ => true);
+                        return gate;
+                    });
+                badPeer.Close.TrySetResult(true);
+                await WaitForConditionAsync(
+                    () => HasEvent(context, "TransportH2RetryUnprocessed") || get.IsCompleted, cts.Token);
+                gate.Release();
+
+                await AssertOkAsync(get);
+                CollectionAssert.Contains(Snapshot(served), "/last");
+                await CaptureAsync(() => Task.WhenAll(open));
+            });
+        }
+
         [Test]
         public void ProxyTunnel_PeerFailsThePreface_JoinedPostIsSentOnlyOnTheNextTunnel()
         {
