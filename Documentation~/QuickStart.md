@@ -261,13 +261,13 @@ A `new UHttpClient()` runs no interceptors, so unlike `UnityWebRequest` or `Http
 
 *   **No redirects.** A 3xx response is returned as is. `FollowRedirects` (default `true`) only takes effect together with `RedirectInterceptor`; without one a default client returns the 3xx silently, and a client that sets `FollowRedirects = true` explicitly logs a one-time warning at construction. Add the interceptor, or set `FollowRedirects = false` to return 3xx on purpose.
 *   **No `Accept-Encoding` and no decoding.** No compression is requested, and a `Content-Encoding` body you receive anyway is handed over undecoded. `DecompressionInterceptor` adds `Accept-Encoding` and decodes gzip and deflate with a size bound.
-*   **No cookies.** `Set-Cookie` is ignored and no `Cookie` header is sent. `CookieInterceptor` keeps a per-client jar.
+*   **No cookies.** `Set-Cookie` is ignored and no `Cookie` header is sent. `CookieInterceptor` keeps a per-client jar in memory. To keep a login across restarts, save and restore it with `Jar.CreateSnapshot` and `RestoreSnapshot`; a snapshot holds credentials, so read [Saving and restoring cookies](Modules/Interceptors.md#saving-and-restoring-cookies) first, also for what to do on logout.
 
 All three live in the `TurboHTTP.Middleware` module (reference it from your `.asmdef`); see [Interceptors](Modules/Interceptors.md) for ordering.
 
 ### 5. Large downloads: streaming
 
-A buffered response keeps the whole body in memory. For large bodies read the stream instead; see [Core](Modules/Core.md), "Buffered and streaming responses", or use `FileDownloader` (Samples, "File Download"). The request timeout ends when the response headers arrive and does not bound the body, so pass a `CancellationToken` that you cancel after an overall or per-read limit (`CancellationTokenSource.CancelAfter`); `FileDownloader.DownloadFileAsync` accepts one.
+A buffered response keeps the whole body in memory. For large bodies read the stream instead; see [Core](Modules/Core.md), "Buffered and streaming responses", or use `FileDownloader` (Samples, "File Download"). The request timeout ends when the response headers arrive (over HTTP/2, not before the upload of the request body has ended) and does not bound the rest of the body, so pass a `CancellationToken` that you cancel after an overall or per-read limit (`CancellationTokenSource.CancelAfter`); `FileDownloader.DownloadFileAsync` accepts one.
 
 ## Next Steps
 
@@ -275,7 +275,7 @@ A buffered response keeps the whole body in memory. For large bodies read the st
 *   **Modules deeply explained:**
     *   [Core](Modules/Core.md), [Transport, TLS & proxies](Modules/Transport.md), [WebSockets](Modules/WebSocket.md)
     *   [Unity Integration](Modules/Unity.md), [UniTask Support](Modules/UniTask.md)
-    *   [Auth](Modules/Auth.md), [Interceptors](Modules/Interceptors.md), [Testing](Modules/Testing.md)
-*   [**Samples**](../Samples~): Basic usage, JSON API, file download, authentication and advanced features (retry, cache, concurrency).
+    *   [Auth](Modules/Auth.md), [Interceptors](Modules/Interceptors.md), [Writing an interceptor](Modules/WritingInterceptors.md), [Testing](Modules/Testing.md)
+*   [**Samples**](../Samples~): Basic usage, JSON API, file download, authentication, advanced features (retry, cache, concurrency) and a custom interceptor.
 *   [**Platform Notes**](PlatformNotes.md): iOS, Android, IL2CPP.
 *   [**Troubleshooting**](Troubleshooting.md): If you run into issues.
