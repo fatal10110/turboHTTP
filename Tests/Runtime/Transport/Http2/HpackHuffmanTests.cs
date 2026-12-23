@@ -26,7 +26,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             var data = Encoding.ASCII.GetBytes("");
             var encoded = Http2TestConveniences.HuffmanEncode(data);
             Assert.AreEqual(0, encoded.Length);
-            var decoded = HpackHuffman.Decode(encoded, 0, encoded.Length);
+            var decoded = Http2TestConveniences.HuffmanDecode(encoded);
             Assert.AreEqual(0, decoded.Length);
         }
 
@@ -36,7 +36,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             var data = Enumerable.Range(32, 95).Select(i => (byte)i).ToArray();
 
             var encoded = Http2TestConveniences.HuffmanEncode(data);
-            var decoded = HpackHuffman.Decode(encoded, 0, encoded.Length);
+            var decoded = Http2TestConveniences.HuffmanDecode(encoded);
             Assert.AreEqual(data, decoded);
         }
 
@@ -97,8 +97,8 @@ namespace TurboHTTP.Tests.Transport.Http2
         public void GetEncodedLength_MatchesActualOutput()
         {
             var data = Encoding.ASCII.GetBytes("www.example.com");
-            int predicted = HpackHuffman.GetEncodedLength(data, 0, data.Length);
-            var encoded = Http2TestConveniences.HuffmanEncode(data, 0, data.Length);
+            int predicted = HpackHuffman.GetEncodedLength("www.example.com");
+            var encoded = Http2TestConveniences.HuffmanEncode(data);
             Assert.AreEqual(predicted, encoded.Length);
         }
 
@@ -110,16 +110,16 @@ namespace TurboHTTP.Tests.Transport.Http2
             // of an unfinished code: padding strictly longer than 7 bits, a decoding error (Section 5.2).
             var encoded = Http2TestConveniences.HuffmanEncode(new byte[] { 0x00 });
             Assert.AreEqual(new byte[] { 0xFF, 0xC7 }, encoded);
-            Assert.AreEqual(new byte[] { 0x00 }, HpackHuffman.Decode(encoded, 0, encoded.Length));
+            Assert.AreEqual(new byte[] { 0x00 }, Http2TestConveniences.HuffmanDecode(encoded));
 
-            Assert.Throws<HpackDecodingException>(() => HpackHuffman.Decode(encoded, 0, 1));
+            Assert.Throws<HpackDecodingException>(() => Http2TestConveniences.HuffmanDecode(new byte[] { 0xFF }));
         }
 
         private static void AssertRoundTrip(string s)
         {
             var data = Encoding.ASCII.GetBytes(s);
             var encoded = Http2TestConveniences.HuffmanEncode(data);
-            var decoded = HpackHuffman.Decode(encoded, 0, encoded.Length);
+            var decoded = Http2TestConveniences.HuffmanDecode(encoded);
             Assert.AreEqual(data, decoded, $"Round-trip failed for '{s}'");
         }
 
