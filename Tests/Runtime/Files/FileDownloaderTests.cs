@@ -248,7 +248,12 @@ namespace TurboHTTP.Tests.Files
                 });
 
                 var client = new UHttpClient(new UHttpClientOptions { Transport = transport });
-                var downloader = new FileDownloader(client);
+                // One second passes between two writes, so the 100 ms throttle (#1023) holds no report back.
+                long now = 0;
+                var downloader = new FileDownloader(client)
+                {
+                    MonotonicTimestampProvider = () => now += System.Diagnostics.Stopwatch.Frequency
+                };
                 var dest = Path.Combine(_tempDir, "stream-progress.txt");
 
                 var progress = new RecordingProgress<DownloadProgress>();
@@ -259,7 +264,7 @@ namespace TurboHTTP.Tests.Files
 
                 var reports = progress.Snapshot();
                 Assert.AreEqual(9, result.FileSize);
-                Assert.That(reports.Count, Is.GreaterThanOrEqualTo(3), "one report per chunk");
+                Assert.That(reports.Count, Is.EqualTo(3), "one report per chunk, the last one after the commit");
                 for (int i = 1; i < reports.Count; i++)
                     Assert.GreaterOrEqual(reports[i].BytesDownloaded, reports[i - 1].BytesDownloaded, "reports are ordered");
                 Assert.AreEqual(9, reports[reports.Count - 1].BytesDownloaded);
