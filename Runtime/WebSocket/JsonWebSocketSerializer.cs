@@ -6,7 +6,8 @@ namespace TurboHTTP.WebSocket
     /// <summary>
     /// Sends and receives <typeparamref name="T"/> as JSON text messages through the project's
     /// registered JSON serializer (TurboHTTP.JSON's <c>JsonSerializer.Default</c>, reached through
-    /// the JSON bridge that TurboHTTP's startup bootstrap registers).
+    /// the JSON bridge that TurboHTTP's startup bootstrap registers), or through a serializer of its
+    /// own given to the constructor.
     /// </summary>
     /// <typeparam name="T">Message type.</typeparam>
     /// <remarks>
@@ -27,33 +28,66 @@ namespace TurboHTTP.WebSocket
     /// Failures of either direction are thrown as <see cref="WebSocketException"/> with
     /// <see cref="WebSocketError.SerializationFailed"/>, the serializer's exception as the inner
     /// exception. A JSON <c>null</c> payload deserializes to <c>null</c>. The instance is stateless
-    /// and may be shared between connections and threads.
+    /// and may be shared between connections and threads; with a serializer of its own, when that
+    /// serializer may be.
     /// </para>
     /// <para>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</para>
     /// </remarks>
     public sealed class JsonWebSocketSerializer<T> : IWebSocketMessageSerializer<T>
         where T : class
     {
+        // Both set or both null (the registered serializer).
+        private readonly Func<T, string> _serialize;
+        private readonly Func<string, T> _deserialize;
+
+        /// <summary>Uses the project's registered JSON serializer.</summary>
+        public JsonWebSocketSerializer()
+        {
+        }
+
+        /// <summary>
+        /// Uses the given serializer instead of the project's registered one, so the socket protocol can
+        /// have its own JSON settings. No JSON serializer needs to be registered.
+        /// </summary>
+        /// <param name="serialize">Returns the JSON text of a message.</param>
+        /// <param name="deserialize">Returns the message for a JSON text.</param>
+        /// <exception cref="ArgumentNullException">An argument is null.</exception>
+        /// <example>
+        /// With a TurboHTTP.JSON serializer instance (<c>IJsonSerializer</c>):
+        /// <code>
+        /// var chat = new JsonWebSocketSerializer&lt;ChatMessage&gt;(
+        ///     message => json.Serialize(message),
+        ///     text => json.Deserialize&lt;ChatMessage&gt;(text));
+        /// </code>
+        /// </example>
+        public JsonWebSocketSerializer(Func<T, string> serialize, Func<string, T> deserialize)
+        {
+            _serialize = serialize ?? throw new ArgumentNullException(nameof(serialize));
+            _deserialize = deserialize ?? throw new ArgumentNullException(nameof(deserialize));
+        }
+
         /// <summary>
         /// JSON is sent as text messages.
         /// </summary>
         public WebSocketOpcode MessageType => WebSocketOpcode.Text;
 
         /// <summary>
-        /// Serializes <paramref name="message"/> to UTF-8 JSON with the registered serializer.
+        /// Serializes <paramref name="message"/> to UTF-8 JSON.
         /// </summary>
         /// <exception cref="WebSocketException">
-        /// <see cref="WebSocketError.SerializationFailed"/> when the serializer fails or no JSON
-        /// serializer is registered.
+        /// <see cref="WebSocketError.SerializationFailed"/> when the serializer fails, or when none was
+        /// given to the constructor and no JSON serializer is registered.
         /// </exception>
         public ReadOnlyMemory<byte> Serialize(T message)
         {
             try
             {
-                string json = ProjectJsonBridge.Serialize(
-                    message,
-                    typeof(T),
-                    requiredBy: "WebSocket JSON serialization");
+                string json = _serialize != null
+                    ? _serialize(message)
+                    : ProjectJsonBridge.Serialize(
+                        message,
+                        typeof(T),
+                        requiredBy: "WebSocket JSON serialization");
 
                 return WebSocketConstants.StrictUtf8.GetBytes(json ?? string.Empty);
             }
@@ -67,13 +101,13 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <summary>
-        /// Deserializes a received message to <typeparamref name="T"/> with the registered serializer.
+        /// Deserializes a received message to <typeparamref name="T"/>.
         /// </summary>
         /// <exception cref="ArgumentNullException"><paramref name="raw"/> is null.</exception>
         /// <exception cref="WebSocketException">
         /// <see cref="WebSocketError.SerializationFailed"/> when the payload is not valid UTF-8 or
-        /// JSON, the serializer cannot map it to <typeparamref name="T"/>, or no JSON serializer is
-        /// registered.
+        /// JSON, the serializer cannot map it to <typeparamref name="T"/>, or none was given to the
+        /// constructor and no JSON serializer is registered.
         /// </exception>
         public T Deserialize(WebSocketMessage raw)
         {
@@ -82,8 +116,12 @@ namespace TurboHTTP.WebSocket
 
             try
             {
+                string json = ExtractJson(raw);
+                if (_deserialize != null)
+                    return _deserialize(json);
+
                 object result = ProjectJsonBridge.Deserialize(
-                    ExtractJson(raw),
+                    json,
                     typeof(T),
                     requiredBy: "WebSocket JSON deserialization");
 

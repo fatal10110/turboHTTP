@@ -728,8 +728,8 @@ namespace TurboHTTP.Unity.WebSocket
                     return;
                 }
 
-                byte[] bytes = message.Length == 0 ? Array.Empty<byte>() : message.Data.ToArray();
-                OnBinaryReceivedEvent?.Invoke(bytes);
+                // The message is this handler's own (UnityWebSocketBridge.OnMessage), so its array goes to the listeners.
+                OnBinaryReceivedEvent?.Invoke(message.TakeArray());
             }
             finally
             {

@@ -26,12 +26,10 @@ namespace TurboHTTP.WebSocket
 
             if (serializer.MessageType == WebSocketOpcode.Text)
             {
-                string text;
                 try
                 {
-                    text = payload.Length == 0
-                        ? string.Empty
-                        : WebSocketConstants.StrictUtf8.GetString(payload.Span);
+                    // Throws on invalid UTF-8 without decoding to a string (#1114): such bytes must not reach the wire.
+                    _ = WebSocketConstants.StrictUtf8.GetCharCount(payload.Span);
                 }
                 catch (Exception ex)
                 {
@@ -41,7 +39,7 @@ namespace TurboHTTP.WebSocket
                         ex);
                 }
 
-                await client.SendAsync(text, ct).ConfigureAwait(false);
+                await Utf8TextSender.SendAsync(client, payload, ct).ConfigureAwait(false);
                 return;
             }
 

@@ -59,6 +59,7 @@ public interface TurboHTTP.WebSocket.IWebSocketTransport : System.IDisposable
   public System.Threading.Tasks.Task<System.IO.Stream> ConnectAsync(System.Uri uri, TurboHTTP.WebSocket.WebSocketConnectionOptions options, System.Threading.CancellationToken ct)
 public sealed class TurboHTTP.WebSocket.JsonWebSocketSerializer<T> : TurboHTTP.WebSocket.IWebSocketMessageSerializer<T> where T : class
   public .ctor()
+  public .ctor(System.Func<T, string> serialize, System.Func<string, T> deserialize)
   public System.ReadOnlyMemory<byte> Serialize(T message)
   public T Deserialize(TurboHTTP.WebSocket.WebSocketMessage raw)
   public TurboHTTP.WebSocket.WebSocketOpcode MessageType { get; }
