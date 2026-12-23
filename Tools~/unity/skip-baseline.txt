@@ -145,8 +145,8 @@ Player-iOS-2021.3 35
 # fails until its total is recorded here.
 # min-total <run target> <min cases>
 min-total EditMode 133
-min-total PlayMode 7615
-min-total Player-Android 3798
-min-total Player-StandaloneWindows64 7611
+min-total PlayMode 7898
+min-total Player-Android 7894
+min-total Player-StandaloneWindows64 7894
 min-total Player-StandaloneOSX 3654
 min-total Player-iOS-2021.3 3612

@@ -217,3 +217,115 @@ OnePlus 7 (GM1903), Android 12 / API 31, arm64, IL2CPP Stripping High.
   - **`--network`:** 9 PASS, 10 SKIP; `tls-sslstream` example.com 200.
   - **`--bouncycastle --network`:** 14 PASS, 5 SKIP; `tls-bouncycastle` 200 with `alpn=h2`.
     - h2 rows: download 2 MiB in 2702 ms, upload 1 MiB in 1437 ms, 100 streams in 266 ms, cancel in 2504 ms.
+
+## 2026-12-22/23: Editor, Windows, Linux, Android phone and emulators (main c59e81ef)
+
+The first run on every target since 2026-12-19 that finished everywhere: #1648 no longer crashes the Android player. One
+Unity process at a time. Android suites are IL2CPP, Stripping High unless the row says Low. The phone is the
+OnePlus 7 (GM1903), Android 12 / API 31. ARMv7 ran as a 32-bit process on that arm64 phone.
+
+| Run | Total | Passed | Failed | Skipped | Skip gate |
+| --- | --- | --- | --- | --- | --- |
+| EditMode | 133 | 133 | 0 | 0 | pass |
+| PlayMode | 7898 | 7879 | 1 | 18 | pass (13 of 13) |
+| ExternalNetwork (Editor) | 55 | 42 | 0 | 13 | filtered |
+| UniTask adapters (Editor) | 15 | 15 | 0 | 0 | filtered |
+| Win64 Mono test player | 7894 | 7874 | 0 | 20 | pass (15 of 15) |
+| Win64 IL2CPP test player (High) | 7894 | 7873 | 1 | 20 | pass (15 of 15) |
+| Linux Mono test player (WSL2, incremental GC off), run 1 | 7894 | 7859 | 3 | 32 | no baseline |
+| Linux Mono, run 2 | 7894 | 7857 | 5 | 32 | no baseline |
+| Linux Mono, run 3 | 7894 | 7861 | 1 | 32 | no baseline |
+| Phone, arm64 | 7894 | 7860 | 9 | 25 | **fail**: 20 counted, baseline 18 |
+| Phone, arm64, Stripping Low | 7894 | 7858 | 11 | 25 | **fail**: 20 |
+| Phone, ARMv7 | 7894 | 7856 | 13 | 25 | **fail**: 20 |
+| Phone, ARMv7, ExternalNetwork | 55 | 42 | 0 | 13 | filtered |
+| Emulator API 23 | 7894 | 7859 | 10 | 25 | **fail**: 20 |
+| Emulator API 26 | 7894 | 7860 | 9 | 25 | **fail**: 20 |
+| Emulator API 29 | 7894 | 7860 | 9 | 25 | **fail**: 20 |
+| Emulator API 33 | 7894 | 7860 | 9 | 25 | **fail**: 20 |
+| Emulator API 36 | 7894 | 7859 | 10 | 25 | **fail**: 20 |
+
+**The three phone suites do not count toward certification.** Each is flagged `STALL SUSPECTED (main thread
+blocked)` during the 100 MB case of `Http2ConnectionSplitReadTests(OneByte)` (#1724), and testing.md says to rerun a
+stalled run. They were not rerun, because the same test would flag them again. Emulators API 26 to 36 show no stall.
+API 23 has no readable heartbeat (#1300).
+
+API 26 needed a second attempt: a `com.android.systemui` crash dialog held the foreground in the first, which
+produced no results.
+
+Failures, by issue:
+
+| Issue | Tests | Where |
+| --- | --- | --- |
+| #1519 | 3 `FileDownloaderResumeBindingTests.BasePath_*` and 5 `FileDownloaderLinkRaceTests` | every Android suite |
+| #1486 | `OwnerProbe_LiveProcessIsAlive_MissingProcessIsGone`: a missing process reads as Alive | every Android suite |
+| #1324 | interceptor dispose order | Win64 IL2CPP |
+| #1718 (new) | `OverflowingMaxAge_SaturatesToTheFarFuture`: the cookie is dropped | ARMv7 |
+| #1719 (new) | `+1 ByteArrayPool arrays outstanding` in HTTP/2 tests, different tests each run | ARMv7 (3), arm64 Low (2) |
+| #1720 (new) | `OnClosed_IsRaised_WhenAnOnDisconnectedEventListenerThrows` ends before its log arrives | Editor 4 of 4, Linux 3 of 3 |
+| #1721 (new) | the device heartbeat trips `LogAssert.NoUnexpectedReceived` | API 23 (1), API 36 (1) |
+| #1722 (new) | `TransportDispose_FailsBufferedRequestMidBodyWithNetworkError` reports `Unknown` | Linux, 1 of 3 |
+| #1723 (new) | 2 dispatcher lifecycle tests, `RetryableTerminalException_RecordsRetryExhausted`, `EncoderReleasedByTheHolder`, one throughput benchmark | Linux, 1 of 3 each |
+
+- **#1519 cause:** `symlink(2)` fails with errno 1 (phone, API 29) or 13 (API 23, 26, 33, 36). The test folder is under
+  `Application.temporaryCachePath`, which is external storage on Android. The app-internal cache may allow links; that was
+  not tried.
+- **Android skip gate:** the two skips over the baseline are `Http2Sources_AccessNoLongFieldThroughVolatile` (no sources on
+  a player) and `ResolveRootPath_DefaultPlatformOutsideAndroidPlayers_IsTemporaryCachePath` (not for Android players).
+- **#1300 cause:** the API 23 log has 28 heartbeat lines, but with wall-clock stamps, because logcat has no `-v epoch` before
+  Android 7. `summarize_heartbeats.py` accepts only epoch stamps.
+- **Passing on every full run:** the tests of #1510 to #1518, #1645, #1646, #1648, #1649 and #1667.
+- **`SslStreamTruncationTests`:** 5 of 5 on every Android suite, so `SslStream` hides a truncation there as on desktop
+  (#640, #926). `FileDownloaderDurabilityTests` 4 of 4 and `FileDownloaderExclusionTests` 5 of 5 on Android (#1628).
+- **#1007:** `ResolveRootPath_AndroidPlayer_UsesAppInternalCacheDirectory` passes on API 23, 26, 29, 33 and 36 and on the
+  phone, so audio temp files are app-internal on the levels where the shared cache was exposed (API 29 and lower).
+- **#1326:** `DroppedMidBodyResponses_ReleaseTheirPerHostPermits` passed in all eight Android suites. It is
+  intermittent, so this closes nothing.
+- **Linux:** 3 launches, no GC crash with incremental GC off (#436). The runs took 13, 10 and 9 minutes, against about 6
+  before; other runs loaded the host.
+
+Allocation gates, all pass (bytes per DATA frame or read, observed / budget):
+
+| Target | HTTP/2 uploads | HTTP/2 reads |
+| --- | --- | --- |
+| Win64 Mono | 434 / 448 | 387 / 400 |
+| Win64 IL2CPP | 475 / 488 | 404 / 416 |
+| Linux Mono | 433 / 448 | 386 / 400 |
+| Android arm64 (High, Low) and x86_64 | 474 / 488 | 403 / 416 |
+| Android ARMv7 | 302 / 488 | 234 / 416 |
+
+Three checks in the Editor used temporary test code that was not committed:
+- **#566:** in Play Mode, `Application.isPlaying` read from a pool thread throws `UnityException: get_isPlaying can only be
+  called from the main thread.` The property is main-thread only, so the captured flag is needed.
+- **#1263:** with a deliberate `new byte[64]` per DATA frame, both upload gates fail (96 bytes against a budget of 32).
+- **#610:** a MonoBehaviour in the QuickStart shape (client created in `Awake`) got a 200 from example.com, and the monitor
+  history held that one request. The HTTP Monitor window was not seen: the headless Editor has no graphics device.
+
+`platform_matrix.py --fresh --gate` over the day's 13 full-suite files (Linux run 3) exits 1. The certification metrics
+pass on every row.
+- **pass:** editor-editmode.
+- **fail:** editor-playmode, standalone-windows (IL2CPP; the Mono row passes), standalone-linux, android-il2cpp-arm64 and
+  android-il2cpp-x86_64-emulator, from the failures above.
+- **needs-device-validation:** standalone-macos and ios-il2cpp.
+- **policy-disabled:** webgl.
+
+Player smoke, all PASS (h2 rows: download 2 MiB / upload 1 MiB / 100 streams / cancel, in ms):
+
+| Player | PASS / SKIP | h2 rows |
+| --- | --- | --- |
+| Phone, `--network` | 9 / 10 | - |
+| Phone, `--bouncycastle --network` | 14 / 5 | 3338 / 1643 / 300 / 2786 |
+| API 33 emulator, `--bouncycastle --network --suspend` | 15 / 4 | 2404 / 1231 / 425 / 2221 |
+| API 33 emulator, `--background` | 8 / 11 | - |
+| win64-mono; win64-mono `--stripping High --network`; win64-il2cpp | all pass | - |
+| win64-il2cpp, `--bouncycastle --network` | 13 / 6 | 1573 / 903 / 150 / 1688 |
+
+`ws-suspend-resume` on API 33: a real process freeze of 10 s, `background=11.5s max-ping-gap=11.1s`, ping in flight at the
+pause, `resume-signal=yes`.
+
+Not run:
+- **iOS and macOS:** no Mac on this host.
+- **Wi-Fi to cellular (#1284):** the phone has no mobile service.
+- **ARMv7 smoke and ARMv7 Stripping Low (#1257):** `build-player.sh` has no ARMv7 target.
+- **UniTask on a player (#1644):** `run-tests.sh --with-unitask` covers the Editor only.
+- **The FileDownloader disk-sync trace (#1628).**
