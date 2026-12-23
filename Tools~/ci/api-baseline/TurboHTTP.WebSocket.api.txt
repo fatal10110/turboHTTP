@@ -185,6 +185,7 @@ public sealed class TurboHTTP.WebSocket.WebSocketConnectionOptions
   public bool AllowCleartext { get; set; }
   public bool DeliverPooledMessages { get; set; }
   public bool EnableHealthMonitoring { get; set; }
+  public bool EnableMetrics { get; set; }
   public bool RequireNegotiatedExtensions { get; set; }
   public int DnsTimeoutMs { get; set; }
   public int FragmentationThreshold { get; set; }

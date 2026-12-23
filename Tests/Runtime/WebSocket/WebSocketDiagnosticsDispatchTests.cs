@@ -251,7 +251,7 @@ namespace TurboHTTP.Tests.WebSocket
             }
 
             Assert.IsTrue(
-                collector.ShouldPublishSnapshot(messageInterval: 0, minInterval: TimeSpan.FromTicks(1)),
+                collector.TryTakeDueSnapshot(messageInterval: 0, minInterval: TimeSpan.FromTicks(1), out _),
                 "A sub-millisecond elapsed time was measured as zero.");
 
             Assert.AreEqual(TimeSpan.Zero, WebSocketMetricsCollector.StopwatchDeltaToTimeSpan(0));
