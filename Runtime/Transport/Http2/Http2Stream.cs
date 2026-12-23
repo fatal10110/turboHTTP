@@ -47,6 +47,10 @@ namespace TurboHTTP.Transport.Http2
         private int _disposed;
         private int _sendWindowSize;
         private int _recvWindowSize;
+        // Receive credit of consumed DATA not yet advertised, and whether a WINDOW_UPDATE that will carry it is
+        // queued (#725). Guarded by the connection's control-frame queue lock.
+        private int _consumedRecvBytes;
+        private bool _windowUpdateQueued;
         /// <summary>
         /// <see cref="OutcomePending"/>, <see cref="OutcomeResponseStarted"/> or <see cref="OutcomeFailed"/>;
         /// moved off pending only by CompareExchange, so a handler never gets both OnResponseStart and
@@ -157,6 +161,33 @@ namespace TurboHTTP.Transport.Http2
 
         public int AdjustRecvWindowSize(int delta) => Interlocked.Add(ref _recvWindowSize, delta);
 
+        /// <summary>
+        /// Adds consumed flow-controlled bytes to the unadvertised credit. Returns true when it reached
+        /// <paramref name="threshold"/> and no WINDOW_UPDATE is queued yet: the caller queues one, in the same
+        /// hold of the connection's control-frame queue lock.
+        /// </summary>
+        public bool AddConsumedRecvBytes(int count, int threshold)
+        {
+            _consumedRecvBytes += count;
+            if (_windowUpdateQueued || _consumedRecvBytes < threshold)
+                return false;
+
+            _windowUpdateQueued = true;
+            return true;
+        }
+
+        /// <summary>
+        /// Takes the whole unadvertised credit for the queued WINDOW_UPDATE that is about to be written. The
+        /// caller holds the connection's control-frame queue lock.
+        /// </summary>
+        public int TakeConsumedRecvBytes()
+        {
+            int credit = _consumedRecvBytes;
+            _consumedRecvBytes = 0;
+            _windowUpdateQueued = false;
+            return credit;
+        }
+
         public ValueTask CompletionTask => new ValueTask(this, _completionSource.Version);
 
         public void Initialize(
@@ -186,6 +217,8 @@ namespace TurboHTTP.Transport.Http2
             _lifetimeCancellationToken = default;
             _sendWindowSize = initialSendWindowSize;
             _recvWindowSize = initialRecvWindowSize;
+            _consumedRecvBytes = 0;
+            _windowUpdateQueued = false;
             _expectContinueSource = null;
             _signalExpectationFailedRetry = false;
             lock (_registrationGate)
@@ -230,6 +263,8 @@ namespace TurboHTTP.Transport.Http2
             _lifetimeCancellationToken = default;
             _sendWindowSize = 0;
             _recvWindowSize = 0;
+            _consumedRecvBytes = 0;
+            _windowUpdateQueued = false;
             TryCancelExpectContinueWait();
             _signalExpectationFailedRetry = false;
             Interlocked.Exchange(ref _outcome, OutcomePending);
@@ -538,7 +573,8 @@ namespace TurboHTTP.Transport.Http2
             byte[] source,
             int offset,
             int length,
-            int flowControlledLength)
+            int flowControlledLength,
+            Http2FrameReadLease sourceLease)
         {
             if (length <= 0)
                 return Http2ResponseBodyEnqueueResult.Accepted;
@@ -547,7 +583,7 @@ namespace TurboHTTP.Transport.Http2
             if (bodySource == null)
                 throw new InvalidOperationException("Response body source is not ready.");
 
-            return bodySource.TryEnqueueData(source, offset, length, flowControlledLength);
+            return bodySource.TryEnqueueData(source, offset, length, flowControlledLength, sourceLease);
         }
 
         public void CompleteResponseBody()

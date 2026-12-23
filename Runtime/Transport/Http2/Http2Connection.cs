@@ -112,6 +112,10 @@ namespace TurboHTTP.Transport.Http2
         private readonly Queue<QueuedControlFrame> _controlFrameQueue = new Queue<QueuedControlFrame>();
         // _controlFrameQueue.Count, written under its lock and read with Volatile.Read without it.
         private int _queuedControlFrameCount;
+        // Stream WINDOW_UPDATE entries in _controlFrameQueue, guarded by its lock. At most one per stream
+        // (Http2Stream.AddConsumedRecvBytes), so they do not count towards MaxQueuedControlFrames: many streams
+        // read while a write is held must not fail the connection (#725).
+        private int _queuedStreamWindowUpdates;
         // Payload bytes of the control frame being written; used only by the _writeLock holder.
         private readonly byte[] _controlFramePayload = new byte[8];
         // HPACK encoder release (#692): 0 live, 1 requested by FinalizeResourceDispose, 2 released. The
@@ -178,6 +182,10 @@ namespace TurboHTTP.Transport.Http2
         private readonly int _streamingSendBufferBytes;
         private readonly int _maxConnectionBufferedBytes;
         private readonly int _connectionRecvWindowTarget;
+        // A stream WINDOW_UPDATE is sent once this much consumed DATA is unadvertised (#725): half the stream
+        // window, at least 1. Less than that is always outstanding, so a peer whose DATA was all consumed
+        // still has at least half its window (all of it for a window of 1) and never waits for the rest.
+        private readonly int _streamWindowUpdateThreshold;
         private readonly TimeSpan _maintenanceInterval;
         private readonly int _expectContinueTimeoutMs;
         private readonly int _streamingResponseIdleTimeoutMs;
@@ -238,7 +246,7 @@ namespace TurboHTTP.Transport.Http2
             }
 
             _stream = stream ?? throw new ArgumentNullException(nameof(stream));
-            _codec = new Http2FrameCodec(stream);
+            _codec = new Http2FrameCodec(stream, Http2FrameCodec.ConnectionReadBufferBytes);
             _hpackEncoder = new HpackEncoder();
             _maxHeaderBlockBytes = Math.Min(MaxHeaderBlockBytesCeiling,
                 Math.Max(options.MaxDecodedHeaderBytes, options.MaxHeaderListSize));
@@ -249,6 +257,7 @@ namespace TurboHTTP.Transport.Http2
             _maxConnectionBufferedBytes = testTuning?.MaxConnectionBufferedBytes > 0
                 ? testTuning.MaxConnectionBufferedBytes
                 : streamingOptions.MaxConnectionBufferedBytes;
+            _streamWindowUpdateThreshold = Math.Max(1, _localSettings.InitialWindowSize / 2);
             _connectionRecvWindowTarget = DeriveConnectionReceiveWindowTarget(
                 _localSettings.InitialWindowSize, _maxConnectionBufferedBytes);
             _perStreamReceiveBufferBytes = testTuning?.PerStreamReceiveBufferBytes > 0

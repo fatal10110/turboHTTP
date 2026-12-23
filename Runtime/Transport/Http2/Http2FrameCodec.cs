@@ -7,28 +7,50 @@ using TurboHTTP.Core.Internal;
 namespace TurboHTTP.Transport.Http2
 {
     /// <summary>
-    /// Lease object for frame payload buffers rented from ArrayPool.
-    /// Dispose returns the rented payload buffer to the pool.
+    /// The frame <see cref="Http2FrameCodec.TryReadFrame"/> returned and its pooled payload buffer. The codec
+    /// reuses one lease and one <see cref="Http2Frame"/> for every frame (#724), so both are valid only until
+    /// <see cref="Dispose"/>, which returns the payload buffer unless <see cref="TakePayload"/> handed it over.
     /// </summary>
     internal sealed class Http2FrameReadLease : IDisposable
     {
-        public Http2Frame Frame { get; }
         private byte[] _rentedPayload;
 
-        internal Http2FrameReadLease(Http2Frame frame, byte[] rentedPayload)
+        public Http2Frame Frame { get; } = new Http2Frame();
+
+        internal void Set(int length, Http2FrameType type, Http2FrameFlags flags, int streamId)
         {
-            Frame = frame;
+            Frame.Length = length;
+            Frame.Type = type;
+            Frame.Flags = flags;
+            Frame.StreamId = streamId;
+        }
+
+        /// <summary>The lease owns <paramref name="rentedPayload"/> (null for an empty payload) from here on.</summary>
+        internal void SetPayload(byte[] rentedPayload)
+        {
             _rentedPayload = rentedPayload;
+            Frame.Payload = rentedPayload ?? Array.Empty<byte>();
+        }
+
+        /// <summary>
+        /// Hands the rented payload buffer to the caller, which returns it to <see cref="ByteArrayPool"/>
+        /// exactly once; the frame has no payload afterwards.
+        /// </summary>
+        internal byte[] TakePayload()
+        {
+            var buffer = _rentedPayload ?? throw new InvalidOperationException("The frame owns no payload buffer.");
+            _rentedPayload = null;
+            Frame.Payload = Array.Empty<byte>();
+            return buffer;
         }
 
         public void Dispose()
         {
             var buffer = _rentedPayload;
+            _rentedPayload = null;
+            Frame.Payload = Array.Empty<byte>();
             if (buffer != null)
-            {
-                _rentedPayload = null;
                 ByteArrayPool.Return(buffer);
-            }
         }
     }
 
@@ -41,8 +63,29 @@ namespace TurboHTTP.Transport.Http2
     {
         private readonly Stream _stream;
 
-        // Reusable buffer for 9-byte frame headers (single-threaded read loop)
-        private readonly byte[] _readHeaderBuffer = new byte[Http2Constants.FrameHeaderSize];
+        /// <summary>
+        /// Read buffer of a connection's codec (#724): a frame header plus a payload of
+        /// <see cref="Http2ResponseBodySource.SmallDataFrameBytes"/>. Frames that fit are read through it, so a
+        /// burst of small frames costs one stream read; a larger payload is read straight into its own pooled
+        /// buffer. It is not larger because every payload byte that passes through it is copied once more.
+        /// </summary>
+        internal const int ConnectionReadBufferBytes =
+            Http2Constants.FrameHeaderSize + Http2ResponseBodySource.SmallDataFrameBytes;
+
+        // Read state, owned by the single reader (the connection's read loop). _readBuffer[_readStart.._readEnd)
+        // holds received bytes not yet parsed.
+        private readonly byte[] _readBuffer;
+        // Bytes read past a large payload into the end of its buffer: the next frame's header, so a run of
+        // large frames costs one stream read per frame. 0: never read past the current frame.
+        private readonly int _readAheadBytes;
+        private int _readStart;
+        private int _readEnd;
+        private readonly Http2FrameReadLease _readLease = new Http2FrameReadLease();
+        // Rented buffer of the large payload being read, null between them; ReleaseReadBuffer returns it when
+        // the reader ends inside a payload.
+        private byte[] _pendingPayload;
+        private int _pendingPayloadRead;
+
         // Reused for every frame that fits: the control frames (a payload of at most 8 bytes) and an empty
         // DATA frame, so they rent nothing. Owned by the caller of WriteFrameAsync (writes under lock).
         private readonly byte[] _smallFrameBuffer = new byte[Http2Constants.FrameHeaderSize + 8];
@@ -61,9 +104,18 @@ namespace TurboHTTP.Transport.Http2
         // on 32-bit IL2CPP targets (ARMv7) and a torn read would report a false send stall.
         private long _writeProgressTimestamp;
 
-        public Http2FrameCodec(Stream stream)
+        /// <summary>
+        /// With the default <paramref name="readBufferBytes"/> the codec never reads past the frame it returns;
+        /// a larger buffer (<see cref="ConnectionReadBufferBytes"/>) reads ahead, so the codec must then be the
+        /// only reader of <paramref name="stream"/>.
+        /// </summary>
+        public Http2FrameCodec(Stream stream, int readBufferBytes = Http2Constants.FrameHeaderSize)
         {
             _stream = stream ?? throw new ArgumentNullException(nameof(stream));
+            if (readBufferBytes < Http2Constants.FrameHeaderSize)
+                throw new ArgumentOutOfRangeException(nameof(readBufferBytes));
+            _readBuffer = new byte[readBufferBytes];
+            _readAheadBytes = readBufferBytes > Http2Constants.FrameHeaderSize ? Http2Constants.FrameHeaderSize : 0;
         }
 
         /// <summary>
@@ -86,54 +138,117 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// Read a single HTTP/2 frame and lease pooled payload storage.
-        /// Callers must Dispose the returned lease after consuming the frame.
+        /// Returns the next frame when all its bytes were received, else false: the reader then awaits
+        /// <see cref="ReadMoreAsync"/>, passes the result to <see cref="CompleteRead"/> and tries again. Split
+        /// this way so the only await per stream read is the reader's own and no frame allocates a state
+        /// machine (#724). The caller disposes the lease before the next call. Throws FRAME_SIZE_ERROR from the
+        /// header alone, before any payload buffer is rented (RFC 9113 Section 4.2).
         /// </summary>
-        public async Task<Http2FrameReadLease> ReadFrameLeaseAsync(int maxFrameSize, CancellationToken ct)
+        public bool TryReadFrame(int maxFrameSize, out Http2FrameReadLease lease)
         {
-            // Reuse pre-allocated header buffer (single-threaded read loop)
-            await ReadExactAsync(_readHeaderBuffer, Http2Constants.FrameHeaderSize, ct).ConfigureAwait(false);
-
-            int length = (_readHeaderBuffer[0] << 16) | (_readHeaderBuffer[1] << 8) | _readHeaderBuffer[2];
-            var type = (Http2FrameType)_readHeaderBuffer[3];
-            var flags = (Http2FrameFlags)_readHeaderBuffer[4];
-            int streamId = ((_readHeaderBuffer[5] & 0x7F) << 24) | (_readHeaderBuffer[6] << 16) |
-                           (_readHeaderBuffer[7] << 8) | _readHeaderBuffer[8];
-
-            if (length > maxFrameSize)
-                throw new Http2ProtocolException(Http2ErrorCode.FrameSizeError,
-                    $"Frame length {length} exceeds maximum {maxFrameSize}");
-
-            byte[] payload;
-            byte[] rentedBuffer = null;
-            if (length > 0)
+            lease = null;
+            var frame = _readLease.Frame;
+            if (_pendingPayload == null)
             {
-                try
+                int available = _readEnd - _readStart;
+                if (available < Http2Constants.FrameHeaderSize)
+                    return false;
+
+                var header = new ReadOnlySpan<byte>(_readBuffer, _readStart, Http2Constants.FrameHeaderSize);
+                int length = (header[0] << 16) | (header[1] << 8) | header[2];
+                if (length > maxFrameSize)
+                    throw new Http2ProtocolException(Http2ErrorCode.FrameSizeError,
+                        $"Frame length {length} exceeds maximum {maxFrameSize}");
+
+                int frameBytes = Http2Constants.FrameHeaderSize + length;
+                bool buffered = frameBytes <= _readBuffer.Length;
+                if (buffered && available < frameBytes)
+                    return false;
+
+                int streamId = ((header[5] & 0x7F) << 24) | (header[6] << 16) | (header[7] << 8) | header[8];
+                _readLease.Set(length, (Http2FrameType)header[3], (Http2FrameFlags)header[4], streamId);
+
+                int payloadStart = _readStart + Http2Constants.FrameHeaderSize;
+                if (buffered)
                 {
-                    rentedBuffer = ByteArrayPool.Rent(length);
-                    await ReadExactAsync(rentedBuffer, length, ct).ConfigureAwait(false);
-                    payload = rentedBuffer;
+                    byte[] payload = length == 0 ? null : ByteArrayPool.Rent(length);
+                    if (payload != null)
+                        Buffer.BlockCopy(_readBuffer, payloadStart, payload, 0, length);
+                    _readStart += frameBytes;
+                    _readLease.SetPayload(payload);
+                    lease = _readLease;
+                    return true;
                 }
-                catch
-                {
-                    if (rentedBuffer != null)
-                        ByteArrayPool.Return(rentedBuffer);
-                    throw;
-                }
+
+                // The frame is longer than the read buffer, so everything after its header is its payload.
+                _pendingPayload = ByteArrayPool.Rent(length + _readAheadBytes);
+                _pendingPayloadRead = _readEnd - payloadStart;
+                Buffer.BlockCopy(_readBuffer, payloadStart, _pendingPayload, 0, _pendingPayloadRead);
+                _readStart = 0;
+                _readEnd = 0;
             }
+
+            int ahead = _pendingPayloadRead - frame.Length;
+            if (ahead < 0)
+                return false;
+
+            Buffer.BlockCopy(_pendingPayload, frame.Length, _readBuffer, 0, ahead);
+            _readEnd = ahead;
+            _readLease.SetPayload(_pendingPayload);
+            _pendingPayload = null;
+            lease = _readLease;
+            return true;
+        }
+
+        /// <summary>
+        /// Starts one stream read for the bytes <see cref="TryReadFrame"/> is missing. The awaited count goes to
+        /// <see cref="CompleteRead"/>.
+        /// </summary>
+        public ValueTask<int> ReadMoreAsync(CancellationToken ct)
+        {
+            if (_pendingPayload != null)
+            {
+                return _stream.ReadAsync(
+                    new Memory<byte>(
+                        _pendingPayload,
+                        _pendingPayloadRead,
+                        _readLease.Frame.Length + _readAheadBytes - _pendingPayloadRead),
+                    ct);
+            }
+
+            if (_readStart != 0)
+            {
+                // An incomplete small frame: moved to the front so that it fits.
+                Buffer.BlockCopy(_readBuffer, _readStart, _readBuffer, 0, _readEnd - _readStart);
+                _readEnd -= _readStart;
+                _readStart = 0;
+            }
+
+            return _stream.ReadAsync(new Memory<byte>(_readBuffer, _readEnd, _readBuffer.Length - _readEnd), ct);
+        }
+
+        /// <summary>Accounts the bytes a <see cref="ReadMoreAsync"/> received; 0 is the end of the stream.</summary>
+        public void CompleteRead(int count)
+        {
+            if (count == 0)
+                throw new IOException("Unexpected end of HTTP/2 stream");
+
+            if (_pendingPayload != null)
+                _pendingPayloadRead += count;
             else
-            {
-                payload = Array.Empty<byte>();
-            }
+                _readEnd += count;
+        }
 
-            return new Http2FrameReadLease(new Http2Frame
-            {
-                Length = length,
-                Type = type,
-                Flags = flags,
-                StreamId = streamId,
-                Payload = payload
-            }, rentedBuffer);
+        /// <summary>
+        /// Returns the buffer of a payload that was only partly received. The reader calls it once it stopped
+        /// reading for good.
+        /// </summary>
+        public void ReleaseReadBuffer()
+        {
+            var payload = _pendingPayload;
+            _pendingPayload = null;
+            if (payload != null)
+                ByteArrayPool.Return(payload);
         }
 
         /// <summary>
@@ -212,18 +327,6 @@ namespace TurboHTTP.Transport.Http2
             await _stream.WriteAsync(Http2Constants.ConnectionPreface, 0,
                 Http2Constants.ConnectionPreface.Length, ct).ConfigureAwait(false);
             await _stream.FlushAsync(ct).ConfigureAwait(false);
-        }
-
-        private async Task ReadExactAsync(byte[] buffer, int count, CancellationToken ct)
-        {
-            int offset = 0;
-            while (offset < count)
-            {
-                int read = await _stream.ReadAsync(buffer, offset, count - offset, ct).ConfigureAwait(false);
-                if (read == 0)
-                    throw new IOException("Unexpected end of HTTP/2 stream");
-                offset += read;
-            }
         }
     }
 }

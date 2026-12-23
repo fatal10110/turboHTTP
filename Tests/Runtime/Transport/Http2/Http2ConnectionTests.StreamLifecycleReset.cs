@@ -21,16 +21,18 @@ namespace TurboHTTP.Tests.Transport.Http2
             AssertAsync.Run(async () =>
             {
                 using var cts = new CancellationTokenSource(10000);
-                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token);
+                // The 4 consumed bytes are half the window, so they are worth a WINDOW_UPDATE (#725).
+                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(
+                    cts.Token, new Http2Options { InitialWindowSize = 8 });
                 var serverCodec = new Http2FrameCodec(serverStream);
 
                 // Holds the consumer after its early closed-for-receive check, before it sends the WINDOW_UPDATE.
                 var hookEntered = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-                var hookRelease = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var hookRelease = new ManualResetEventSlim();
                 conn.TestHookBeforeStreamWindowUpdate = id =>
                 {
                     hookEntered.TrySetResult(id);
-                    return hookRelease.Task;
+                    hookRelease.Wait(cts.Token);
                 };
 
                 try
@@ -47,7 +49,8 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                     await using var response = await WithWatchdogResult(responseTask, cts.Token);
                     var buffer = new byte[16];
-                    var readTask = response.Body.ReadAsync(buffer, cts.Token).AsTask();
+                    // On its own thread: the hook blocks the reader.
+                    var readTask = Task.Run(() => response.Body.ReadAsync(buffer, cts.Token).AsTask());
 
                     // The consumer consumed the 4 bytes and passed its check while the stream was still open.
                     Assert.AreEqual(streamId, await WithWatchdogResult(hookEntered.Task, cts.Token));
@@ -58,9 +61,9 @@ namespace TurboHTTP.Tests.Transport.Http2
                         streamId, new Dictionary<string, string> { { "x-checksum", "1" } }), cts.Token);
                     await AssertResetAsync(serverCodec, streamId, Http2ErrorCode.ProtocolError, cts.Token);
 
-                    // The consumer resumes after the reset reached the wire. ReadAsync returns only after its
-                    // WINDOW_UPDATE attempt, so a frame written by it comes before the PING ACK below.
-                    hookRelease.TrySetResult(true);
+                    // The consumer resumes after the reset reached the wire. ReadAsync returns only after it queued
+                    // its WINDOW_UPDATE and tried to drain, so a frame it caused comes before the PING ACK below.
+                    hookRelease.Set();
                     Assert.AreEqual(4, await WithWatchdogResult(readTask, cts.Token));
                     await AssertNoStreamWindowUpdateBeforePingAckAsync(serverCodec, streamId, cts.Token);
 
@@ -70,7 +73,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 finally
                 {
                     conn.TestHookBeforeStreamWindowUpdate = null;
-                    hookRelease.TrySetResult(true);
+                    hookRelease.Set();
                 }
 
                 conn.Dispose();
