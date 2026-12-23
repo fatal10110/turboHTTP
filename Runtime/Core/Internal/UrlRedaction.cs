@@ -43,9 +43,25 @@ namespace TurboHTTP.Core.Internal
             var beforeFragmentLength = fragmentIndex >= 0 ? fragmentIndex : url.Length;
             var queryIndex = url.IndexOf('?', 0, beforeFragmentLength);
             var beforeQueryLength = queryIndex >= 0 ? queryIndex : beforeFragmentLength;
+            var hasUserInfo = TryFindUserInfo(url, beforeQueryLength, out var userInfoStart, out var userInfoEnd);
+
+            // An '@' or '?' that starts neither user-info nor a query (a path such as "/users/@me", or a kept
+            // fragment) leaves nothing to redact (#1050).
+            if (!hasUserInfo && queryIndex < 0 && (fragmentIndex < 0 || !redactOpaque))
+                return url;
 
             var builder = new StringBuilder(url.Length + 16);
-            AppendWithoutUserInfo(builder, url, beforeQueryLength, placeholder);
+            if (hasUserInfo)
+            {
+                builder.Append(url, 0, userInfoStart)
+                    .Append(placeholder)
+                    .Append(url, userInfoEnd, beforeQueryLength - userInfoEnd);
+            }
+            else
+            {
+                builder.Append(url, 0, beforeQueryLength);
+            }
+
             if (queryIndex >= 0)
             {
                 builder.Append('?');
@@ -270,8 +286,15 @@ namespace TurboHTTP.Core.Internal
             return builder.ToString();
         }
 
-        private static void AppendWithoutUserInfo(StringBuilder builder, string url, int length, string placeholder)
+        /// <summary>
+        /// Finds the user-info of the authority in the first <paramref name="length"/> characters of
+        /// <paramref name="url"/>: <paramref name="start"/> is its first character and <paramref name="end"/>
+        /// the <c>@</c> after it.
+        /// </summary>
+        private static bool TryFindUserInfo(string url, int length, out int start, out int end)
         {
+            start = 0;
+            end = 0;
             int authorityStart;
             if (length >= 2 && url[0] == '/' && url[1] == '/')
             {
@@ -282,10 +305,7 @@ namespace TurboHTTP.Core.Internal
             {
                 var schemeEnd = IndexOf(url, "://", 0, length);
                 if (schemeEnd < 0)
-                {
-                    builder.Append(url, 0, length);
-                    return;
-                }
+                    return false;
 
                 authorityStart = schemeEnd + 3;
             }
@@ -298,14 +318,11 @@ namespace TurboHTTP.Core.Internal
                 ? url.LastIndexOf('@', authorityEnd - 1, authorityEnd - authorityStart)
                 : -1;
             if (at < 0)
-            {
-                builder.Append(url, 0, length);
-                return;
-            }
+                return false;
 
-            builder.Append(url, 0, authorityStart)
-                .Append(placeholder)
-                .Append(url, at, length - at);
+            start = authorityStart;
+            end = at;
+            return true;
         }
 
         private static void AppendRedactedQuery(

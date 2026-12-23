@@ -54,7 +54,9 @@ namespace TurboHTTP.Observability
         /// <summary>
         /// Creates a logging interceptor.
         /// </summary>
-        /// <param name="log">Log sink; <c>null</c> discards messages.</param>
+        /// <param name="log">
+        /// Log sink; <c>null</c> logs nothing and does no logging work, like <see cref="LogLevel.None"/>.
+        /// </param>
         /// <param name="logLevel">Verbosity.</param>
         /// <param name="logHeaders">Log headers at <see cref="LogLevel.Detailed"/>.</param>
         /// <param name="logBody">
@@ -81,8 +83,9 @@ namespace TurboHTTP.Observability
             bool redactSensitiveHeaders = true,
             RedactionPolicy redactionPolicy = null)
         {
-            _log = log ?? (_ => { });
-            _logLevel = logLevel;
+            // Without a sink nobody receives the messages, so none are built (#1050).
+            _log = log;
+            _logLevel = log == null ? LogLevel.None : logLevel;
             _logHeaders = logHeaders;
             _logBody = logBody;
             _redactSensitiveHeaders = redactSensitiveHeaders;
