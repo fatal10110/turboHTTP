@@ -39,7 +39,8 @@ namespace TurboHTTP.Cache
         Task RemoveAsync(string key, CancellationToken cancellationToken = default);
 
         /// <summary>
-        /// Clears all cache entries.
+        /// Clears all cache entries. Called by <see cref="CacheInterceptor.ClearAsync"/>, while no other change of that
+        /// interceptor is running.
         /// </summary>
         Task ClearAsync(CancellationToken cancellationToken = default);
 
@@ -52,5 +53,26 @@ namespace TurboHTTP.Cache
         /// Gets total estimated cache size in bytes.
         /// </summary>
         Task<long> GetSizeAsync(CancellationToken cancellationToken = default);
+    }
+
+    /// <summary>
+    /// Optional: an <see cref="ICacheStorage"/> that also implements this tells <see cref="CacheInterceptor"/> which
+    /// response bodies it would not keep, so the interceptor does not collect them first.
+    /// </summary>
+    /// <remarks>
+    /// The interceptor applies the smaller of <see cref="MaxEntryBodyBytes"/> and
+    /// <see cref="CachePolicy.MaxCacheableResponseBodyBytes"/>. A storable response above this limit reaches the caller
+    /// without being copied, and the stored responses it supersedes are removed with
+    /// <see cref="ICacheStorage.RemoveAsync"/>. A storage that does not implement this interface gets every response
+    /// within the policy's limit. A storage that wraps another one should report the limit of the wrapped one.
+    /// </remarks>
+    public interface ICacheStorageLimits
+    {
+        /// <summary>
+        /// Gets the largest response body, in bytes, the storage keeps in one entry; <see cref="long.MaxValue"/> when it
+        /// has no limit. The storage may still drop a smaller one. Must not be negative. Read once, when a
+        /// <see cref="CacheInterceptor"/> is constructed.
+        /// </summary>
+        long MaxEntryBodyBytes { get; }
     }
 }

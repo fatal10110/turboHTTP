@@ -355,7 +355,10 @@ namespace TurboHTTP.Cache
             signature ??= string.Empty;
             lock (_indexLock)
             {
-                if (!_variantIndex.TryGetValue(baseKey, out var bucket) || bucket.Signatures.Length < 2)
+                if (!_variantIndex.TryGetValue(baseKey, out var bucket))
+                    return null;
+                // signature itself is not registered when its response was too large to store (#1725).
+                if (bucket.Signatures.Length == 1 && string.Equals(bucket.Signatures[0], signature, StringComparison.Ordinal))
                     return null;
 
                 List<string> keys = null;
@@ -976,6 +979,18 @@ namespace TurboHTTP.Cache
                     return;
 
                 if (bucket.StorageKeys.Count == 0)
+                    RemoveVariantBucketUnsafe(baseKey, bucket);
+            }
+        }
+
+        // Called after every mutation. A record load adds a bucket before the mutation knows whether anything is stored
+        // for baseKey; left empty (nothing was, or the storage call failed) it would take a slot of the index and evict
+        // a bucket that has entries (#1725).
+        private void DropEmptyVariantBucket(string baseKey)
+        {
+            lock (_indexLock)
+            {
+                if (_variantIndex.TryGetValue(baseKey, out var bucket) && bucket.StorageKeys.Count == 0)
                     RemoveVariantBucketUnsafe(baseKey, bucket);
             }
         }
