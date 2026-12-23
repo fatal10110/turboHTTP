@@ -489,6 +489,20 @@ namespace TurboHTTP.Transport.Http2
                 await AcquireStreamSlotAsync(ct).ConfigureAwait(false);
                 slotReserved = true;
 
+                // Before HEADERS and outside _writeLock (it opens a file), and after the wait for a slot, in
+                // which the file may grow. A failure leaves no stream behind; the slot is released below.
+                if (RequestBodyFraming.NeedsEmptySourceCheck(content, bodyWriteMode))
+                {
+                    try
+                    {
+                        await RequestBodyFraming.CheckEmptySourceAsync(content, ct).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (IsBodySourceFault(ex, ct))
+                    {
+                        throw Http11RequestException.FromBodySource(ex);
+                    }
+                }
+
                 // A buffered body's first DATA frame goes out in the _writeLock hold of HEADERS (#720). Not with
                 // Expect: 100-continue (the body waits for the response), nor where caller code runs before the
                 // frame is known, which it never does under the lock: a streamed body (its source is read first)

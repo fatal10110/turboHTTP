@@ -154,6 +154,20 @@ namespace TurboHTTP.Transport.Http1
             }
             else
             {
+                // Before the head, so a file that is no longer empty fails with nothing on the wire.
+                if (RequestBodyFraming.NeedsEmptySourceCheck(request.Content, bodyWriteMode))
+                {
+                    try
+                    {
+                        await RequestBodyFraming.CheckEmptySourceAsync(request.Content, ct).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        writeState?.MarkBodySourceFailed();
+                        throw Http11RequestException.FromBodySource(ex);
+                    }
+                }
+
                 // Small buffered bodies are appended to the head, so the hot JSON/form path reaches the
                 // stream with a single write.
                 bool bodyWithHead = !bodyWriteMode.BufferedBody.IsEmpty &&

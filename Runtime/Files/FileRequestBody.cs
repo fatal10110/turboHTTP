@@ -16,8 +16,7 @@ namespace TurboHTTP.Files
     /// is replayable for retries and redirects.</para>
     /// <para>The file must not change size until the request is sent: a file that became longer or
     /// shorter fails the send with an <see cref="IOException"/> as the cause, and its last bytes are
-    /// not sent. A change that keeps the size is not detected, nor is growth of a file that was empty
-    /// when the body was created.</para>
+    /// not sent. A change that keeps the size is not detected.</para>
     /// </summary>
     public sealed class FileRequestBody : UHttpRequestBody
     {
@@ -75,6 +74,9 @@ namespace TurboHTTP.Files
             data = default;
             return false;
         }
+
+        // A file that was empty when the body was created may have grown: opening the session checks its size.
+        internal override bool ChecksSourceWhenEmpty => true;
 
         internal override ValueTask<RequestBodyReadSession> OpenReadSessionCoreAsync(CancellationToken ct)
         {

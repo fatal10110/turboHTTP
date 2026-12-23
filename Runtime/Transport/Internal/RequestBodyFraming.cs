@@ -1,4 +1,6 @@
 using System;
+using System.Threading;
+using System.Threading.Tasks;
 using TurboHTTP.Core;
 
 namespace TurboHTTP.Transport.Internal
@@ -41,6 +43,23 @@ namespace TurboHTTP.Transport.Internal
             }
 
             return RequestBodyWriteMode.FromKnownLength(contentLength.Value, default);
+        }
+
+        /// <summary>
+        /// Whether <see cref="CheckEmptySourceAsync"/> must run before the head: the request is sent without
+        /// content, but its body has a source that may hold some by now (#1769).
+        /// </summary>
+        internal static bool NeedsEmptySourceCheck(UHttpRequestBody content, in RequestBodyWriteMode mode) =>
+            mode.Kind == RequestBodyWriteKind.None && content != null && content.ChecksSourceWhenEmpty;
+
+        /// <summary>
+        /// Opens and closes the source of a body that is sent as an empty one. Throws what the opening throws,
+        /// for a file that grew an <see cref="System.IO.IOException"/>; the caller maps it like any other
+        /// failure to open the body source.
+        /// </summary>
+        internal static async ValueTask CheckEmptySourceAsync(UHttpRequestBody content, CancellationToken ct)
+        {
+            using var session = await content.OpenReadSessionAsync(ct).ConfigureAwait(false);
         }
 
         /// <summary>
