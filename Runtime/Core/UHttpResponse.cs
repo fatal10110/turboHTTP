@@ -172,8 +172,7 @@ namespace TurboHTTP.Core
             }
             else
             {
-                var bytes = body.ToArray();
-                text = Encoding.UTF8.GetString(bytes, 0, bytes.Length);
+                text = DecodeSegments(Encoding.UTF8, body);
             }
 
             // Keeps this response, and so its pooled body buffers, alive until decoding is done (#582).
@@ -200,13 +199,89 @@ namespace TurboHTTP.Core
             }
             else
             {
-                var bytes = body.ToArray();
-                text = encoding.GetString(bytes, 0, bytes.Length);
+                text = DecodeSegments(encoding, body);
             }
 
             // Keeps this response, and so its pooled body buffers, alive until decoding is done (#582).
             GC.KeepAlive(this);
             return text;
+        }
+
+        // Decodes a multi-segment body into the text encoding.GetString gives for the same bytes in one piece, without
+        // building that piece where the encoding allows it (#578).
+        private static string DecodeSegments(Encoding encoding, ReadOnlySequence<byte> body)
+        {
+            if (encoding is SingleByteCharsetEncoding singleByte)
+            {
+                return string.Create(checked((int)body.Length), (singleByte, body), static (chars, state) =>
+                {
+                    foreach (var segment in state.body)
+                    {
+                        state.singleByte.Decode(segment.Span, chars);
+                        chars = chars.Slice(segment.Length);
+                    }
+                });
+            }
+
+            if (!DecodesAlikeInPieces(encoding))
+                return DecodeFlattened(encoding, body);
+
+            // Two passes, as GetString makes: the length first, then the characters straight into the string.
+            var decoder = encoding.GetDecoder();
+            var length = CountChars(decoder, body);
+            decoder.Reset();
+            return string.Create(length, (decoder, body), static (chars, state) =>
+            {
+                foreach (var segment in state.body)
+                    chars = chars.Slice(state.decoder.GetChars(segment.Span, chars, flush: false));
+                state.decoder.GetChars(ReadOnlySpan<byte>.Empty, chars, flush: true);
+            });
+        }
+
+        // The runtime's own encodings carry a split character from one call to the next. A caller's Encoding may not: the
+        // base GetDecoder keeps no state. A fallback other than a plain replacement can see where a piece starts
+        // (DecoderFallbackException.Index), and a longer replacement would outgrow the buffer in CountChars.
+        private static bool DecodesAlikeInPieces(Encoding encoding)
+        {
+            return encoding.GetType().Assembly == typeof(Encoding).Assembly
+                && encoding.DecoderFallback is DecoderReplacementFallback replacement
+                && replacement.MaxCharCount <= 1;
+        }
+
+        private static int CountChars(Decoder decoder, ReadOnlySequence<byte> body)
+        {
+            // A byte gives at most one character here; the margin is for a character begun in the previous piece.
+            const int margin = 8;
+            Span<char> scratch = stackalloc char[1024];
+            long count = 0;
+            foreach (var segment in body)
+            {
+                var bytes = segment.Span;
+                while (!bytes.IsEmpty)
+                {
+                    var piece = bytes.Slice(0, Math.Min(bytes.Length, scratch.Length - margin));
+                    count += decoder.GetChars(piece, scratch, flush: false);
+                    bytes = bytes.Slice(piece.Length);
+                }
+            }
+
+            count += decoder.GetChars(ReadOnlySpan<byte>.Empty, scratch, flush: true);
+            return checked((int)count);
+        }
+
+        private static string DecodeFlattened(Encoding encoding, ReadOnlySequence<byte> body)
+        {
+            var length = checked((int)body.Length);
+            var bytes = ByteArrayPool.Rent(length);
+            try
+            {
+                body.CopyTo(bytes);
+                return encoding.GetString(bytes, 0, length);
+            }
+            finally
+            {
+                ByteArrayPool.Return(bytes);
+            }
         }
 
         /// <summary>
@@ -621,17 +696,22 @@ namespace TurboHTTP.Core
             {
                 CheckRange(bytes, byteIndex, byteCount, nameof(bytes));
                 CheckOutput(chars, charIndex, byteCount, nameof(chars));
-                for (var i = 0; i < byteCount; i++)
+                Decode(bytes.AsSpan(byteIndex, byteCount), chars.AsSpan(charIndex));
+                return byteCount;
+            }
+
+            /// <summary>Decodes every byte into the start of <paramref name="chars"/>, which must be as long.</summary>
+            internal void Decode(ReadOnlySpan<byte> bytes, Span<char> chars)
+            {
+                for (var i = 0; i < bytes.Length; i++)
                 {
                     // An int local and an if, not `cond ? high[...] : (char)b`: that merges a 16-bit and an 8-bit value on
                     // the IL stack, the other suspect for the high byte an IL2CPP player lost (#1645).
-                    int value = bytes[byteIndex + i];
+                    int value = bytes[i];
                     if (_high != null && value >= 0x80 && value < 0xA0)
                         value = _high[value - 0x80];
-                    chars[charIndex + i] = (char)value;
+                    chars[i] = (char)value;
                 }
-
-                return byteCount;
             }
 
             public override int GetMaxByteCount(int charCount)
