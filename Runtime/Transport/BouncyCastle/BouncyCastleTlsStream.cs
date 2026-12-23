@@ -43,6 +43,10 @@ namespace TurboHTTP.Transport.BouncyCastle
     /// <item>A read pending when the stream is disposed locally fails with
     /// <see cref="ObjectDisposedException"/> (#915): only the peer's close_notify ends the stream
     /// with 0 (RFC 8446 section 6.1).</item>
+    /// <item>The two ciphertext buffers are pooled (#909). Each is rented, used and returned only by the
+    /// owner of its path (<c>_readInProgress</c>, <c>_writeGate</c>), so an array an I/O still uses is never
+    /// returned: whoever holds or takes that ownership once the inner stream is disposed returns the array. An
+    /// I/O that never ends (#344) forfeits it to the GC at <see cref="BufferReleaseBound"/>.</item>
     /// </list>
     /// </para>
     /// </remarks>
@@ -50,6 +54,11 @@ namespace TurboHTTP.Transport.BouncyCastle
     {
         // One TLS record of plaintext (RFC 8446 section 5.1: 2^14 bytes).
         private const int PlaintextChunkSize = 16 * 1024;
+
+        // A write that ends at most this far past a full record is encrypted with that record, so both
+        // records leave in one inner write (#908): an HTTP/2 DATA frame of the default maximum size is one
+        // record of 2^14 bytes and one of 9. Both fit CiphertextBufferSize; the records are the same.
+        private const int MaxCoalescedTailSize = 1024;
 
         // Ciphertext staging for inner reads/writes. Any size works (the engine buffers partial
         // records); one maximum record (2^14 + 2048 + header) keeps a full record per I/O call.
@@ -72,13 +81,17 @@ namespace TurboHTTP.Transport.BouncyCastle
         private readonly object _protocolLock = new object();
         private readonly SemaphoreSlim _writeGate = new SemaphoreSlim(1, 1);
 
-        // Owned by the current reader (_readInProgress == 1).
-        private readonly byte[] _readBuffer = new byte[CiphertextBufferSize];
-        private byte[] _readScratch;
+        // Owned by the current reader (_readInProgress == 1); rented by its first inner read. Holds
+        // plaintext too: the engine decrypts a record that arrives alone in place. Taken out of the field
+        // only by Interlocked.Exchange, so it is returned or abandoned exactly once.
+        private byte[] _readBuffer;
 
-        // Owned by the _writeGate holder.
-        private readonly byte[] _writeBuffer = new byte[CiphertextBufferSize];
-        private byte[] _writeScratch;
+        // Owned by the _writeGate holder; rented by the first inner write. Ciphertext only. Taken out of
+        // the field like _readBuffer.
+        private byte[] _writeBuffer;
+
+        // The task of the last read that completed synchronously, reused while the count repeats (#911).
+        private Task<int> _lastCompletedRead;
 
         private int _readInProgress;
         private int _disposed;
@@ -105,6 +118,14 @@ namespace TurboHTTP.Transport.BouncyCastle
         /// </summary>
         [UnityEngine.Scripting.Preserve]
         internal int MaxPendingOutputBytes { get; [UnityEngine.Scripting.Preserve] set; } = DefaultMaxPendingOutputBytes;
+
+        /// <summary>
+        /// How long after the inner stream was disposed an unfinished read or write may keep its pooled
+        /// buffer before the array is left to the GC (#909); the I/O then still owns it and nothing is
+        /// returned. Settable for tests, like <see cref="MaxPendingOutputBytes"/>.
+        /// </summary>
+        [UnityEngine.Scripting.Preserve]
+        internal TimeSpan BufferReleaseBound { get; [UnityEngine.Scripting.Preserve] set; } = TimeSpan.FromSeconds(2);
 
         internal BouncyCastleTlsStream(Stream inner)
         {
@@ -134,6 +155,7 @@ namespace TurboHTTP.Transport.BouncyCastle
         /// </remarks>
         internal async Task HandshakeAsync(TlsClient client)
         {
+            EnterRead();
             try
             {
                 lock (_protocolLock)
@@ -155,8 +177,9 @@ namespace TurboHTTP.Transport.BouncyCastle
                         }
                     }
 
-                    int read = await _inner.ReadAsync(_readBuffer, 0, _readBuffer.Length, CancellationToken.None)
-                        .ConfigureAwait(false);
+                    byte[] ciphertext = RentReadBuffer();
+                    int read = await _inner.ReadAsync(
+                        new Memory<byte>(ciphertext, 0, CiphertextBufferSize), CancellationToken.None).ConfigureAwait(false);
                     if (read <= 0)
                     {
                         // A transport close, not a TLS verdict: stays a (retryable) network error.
@@ -165,7 +188,7 @@ namespace TurboHTTP.Transport.BouncyCastle
 
                     lock (_protocolLock)
                     {
-                        _protocol.OfferInput(_readBuffer, 0, read);
+                        _protocol.OfferInput(ciphertext, 0, read);
                     }
 
                     await FlushPendingOutputAsync().ConfigureAwait(false);
@@ -184,20 +207,67 @@ namespace TurboHTTP.Transport.BouncyCastle
                     // Best effort only: the original failure is what the caller needs.
                 }
 
+                ExitRead();
                 Abort();
                 throw;
             }
+
+            ExitRead();
         }
 
         public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         {
             CheckBufferArguments(buffer, offset, count);
-            return ReadCoreAsync(new Memory<byte>(buffer, offset, count), cancellationToken).AsTask();
+            ValueTask<int> read = ReadAsync(new Memory<byte>(buffer, offset, count), cancellationToken);
+            return read.IsCompletedSuccessfully ? CompletedRead(read.Result) : read.AsTask();
         }
 
         public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            return ReadCoreAsync(buffer, cancellationToken);
+            return TryReadDecrypted(buffer, out int read)
+                ? new ValueTask<int>(read)
+                : ReadCoreAsync(buffer, cancellationToken);
+        }
+
+        /// <summary>
+        /// Returns bytes the engine already decrypted without an async state machine (#911). Every other
+        /// outcome (no data, end of stream, an error, another read in progress) is false:
+        /// <see cref="ReadCoreAsync"/> reports it through the returned task.
+        /// </summary>
+        private bool TryReadDecrypted(Memory<byte> destination, out int read)
+        {
+            read = 0;
+            if (destination.IsEmpty ||
+                Volatile.Read(ref _disposed) != 0 ||
+                Interlocked.Exchange(ref _readInProgress, 1) != 0)
+            {
+                return false;
+            }
+
+            try
+            {
+                lock (_protocolLock)
+                {
+                    return TryTakePlaintext(destination, out read);
+                }
+            }
+            finally
+            {
+                ExitRead();
+            }
+        }
+
+        private Task<int> CompletedRead(int count)
+        {
+            var last = Volatile.Read(ref _lastCompletedRead);
+#pragma warning disable RS0030 // A cached task is always completed: Result never blocks.
+            if (last != null && last.Result == count)
+                return last;
+#pragma warning restore RS0030
+
+            last = Task.FromResult(count);
+            Volatile.Write(ref _lastCompletedRead, last);
+            return last;
         }
 
         public override int Read(byte[] buffer, int offset, int count)
@@ -216,12 +286,13 @@ namespace TurboHTTP.Transport.BouncyCastle
                     if (TryReadPlaintext(destination, out int plaintext))
                         return plaintext;
 
-                    int read = _inner.Read(_readBuffer, 0, _readBuffer.Length);
+                    byte[] ciphertext = RentReadBuffer();
+                    int read = _inner.Read(ciphertext, 0, CiphertextBufferSize);
                     // #915: disposal ends the inner read (often with 0); that is not the peer's end.
                     ThrowIfDisposed();
                     try
                     {
-                        ProcessCiphertext(read);
+                        ProcessCiphertext(ciphertext, read);
                     }
                     catch
                     {
@@ -243,7 +314,7 @@ namespace TurboHTTP.Transport.BouncyCastle
             }
             finally
             {
-                Volatile.Write(ref _readInProgress, 0);
+                ExitRead();
             }
         }
 
@@ -277,7 +348,7 @@ namespace TurboHTTP.Transport.BouncyCastle
             }
             finally
             {
-                _writeGate.Release();
+                ExitWrite();
             }
 
             FlushPendingOutput();
@@ -401,7 +472,7 @@ namespace TurboHTTP.Transport.BouncyCastle
 
             if (!pending)
             {
-                _writeGate.Release();
+                ExitWrite();
                 return null;
             }
 
@@ -416,7 +487,7 @@ namespace TurboHTTP.Transport.BouncyCastle
             }
             finally
             {
-                _writeGate.Release();
+                ExitWrite();
             }
         }
 
@@ -435,8 +506,11 @@ namespace TurboHTTP.Transport.BouncyCastle
                 TaskScheduler.Default);
         }
 
-        /// <summary>Closes the transport without a close_notify (failed handshake).</summary>
-        private void Abort()
+        /// <summary>
+        /// Closes the transport without a close_notify (failed or abandoned handshake). Safe while the
+        /// handshake still runs: its pending I/O fails or, when it never ends, forfeits its buffer.
+        /// </summary>
+        internal void Abort()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
                 return;
@@ -450,7 +524,57 @@ namespace TurboHTTP.Transport.BouncyCastle
                 return;
 
             try { _inner.Dispose(); } catch { }
+
+            ReturnReadBufferIfIdle();
+            ReturnWriteBufferIfIdle();
+            if (Volatile.Read(ref _readBuffer) != null || Volatile.Read(ref _writeBuffer) != null)
+            {
+                // An I/O is still in flight: it returns its buffer when it ends, until the bound.
+                _ = Task.Delay(BufferReleaseBound).ContinueWith(
+                    static (_, state) => ((BouncyCastleTlsStream)state).AbandonBuffers(),
+                    this,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
         }
+
+        // Caller owns the read path.
+        private byte[] RentReadBuffer() => _readBuffer ??= TransportBufferPool.Rent(CiphertextBufferSize);
+
+        /// <summary>
+        /// Returns the read buffer unless a read owns it; that read then returns it in
+        /// <see cref="ExitRead"/>. Called only once the inner stream is disposed.
+        /// </summary>
+        private void ReturnReadBufferIfIdle()
+        {
+            if (Interlocked.CompareExchange(ref _readInProgress, 1, 0) != 0)
+                return;
+
+            TransportBufferPool.Return(Interlocked.Exchange(ref _readBuffer, null), clearArray: true);
+            Interlocked.Exchange(ref _readInProgress, 0);
+        }
+
+        /// <summary>Same for the write buffer: a gate holder returns it in <see cref="ExitWrite"/>.</summary>
+        private void ReturnWriteBufferIfIdle()
+        {
+            if (!_writeGate.Wait(0))
+                return;
+
+            TransportBufferPool.Return(Interlocked.Exchange(ref _writeBuffer, null), clearArray: false);
+            _writeGate.Release();
+        }
+
+        // The I/O keeps the array it was given, so it must not reach another renter: only the count changes.
+        private void AbandonBuffers()
+        {
+            TransportBufferPool.Abandon(Interlocked.Exchange(ref _readBuffer, null));
+            TransportBufferPool.Abandon(Interlocked.Exchange(ref _writeBuffer, null));
+        }
+
+        // Full fence: DisposeInner sets the flag and then looks for an idle owner; an owner that leaves
+        // ends its ownership and then reads the flag. One of the two always sees the other.
+        private bool IsInnerDisposed() => Interlocked.CompareExchange(ref _innerDisposed, 0, 0) != 0;
 
         private async ValueTask<int> ReadCoreAsync(Memory<byte> destination, CancellationToken ct)
         {
@@ -466,13 +590,14 @@ namespace TurboHTTP.Transport.BouncyCastle
                     if (TryReadPlaintext(destination, out int plaintext))
                         return plaintext;
 
-                    int read = await _inner.ReadAsync(_readBuffer, 0, _readBuffer.Length, ct)
+                    byte[] ciphertext = RentReadBuffer();
+                    int read = await _inner.ReadAsync(new Memory<byte>(ciphertext, 0, CiphertextBufferSize), ct)
                         .ConfigureAwait(false);
                     // #915: disposal ends the inner read (often with 0); that is not the peer's end.
                     ThrowIfDisposed();
                     try
                     {
-                        ProcessCiphertext(read);
+                        ProcessCiphertext(ciphertext, read);
                     }
                     catch
                     {
@@ -517,7 +642,7 @@ namespace TurboHTTP.Transport.BouncyCastle
             }
             finally
             {
-                Volatile.Write(ref _readInProgress, 0);
+                ExitRead();
             }
         }
 
@@ -538,36 +663,47 @@ namespace TurboHTTP.Transport.BouncyCastle
             }
             finally
             {
-                _writeGate.Release();
+                ExitWrite();
             }
 
             // Records a concurrent reader queued while this write held the gate.
             await FlushPendingOutputAsync().ConfigureAwait(false);
         }
 
-        /// <summary>Encrypts up to one record of plaintext into the engine's output queue.</summary>
+        /// <summary>
+        /// Encrypts up to one record of plaintext, or one and a short tail record, into the engine's output
+        /// queue. The engine splits at 2^14 bytes.
+        /// </summary>
         /// <remarks>Caller holds <c>_writeGate</c>.</remarks>
         private int EncryptChunk(ReadOnlyMemory<byte> source, int offset)
         {
-            int count = Math.Min(source.Length - offset, PlaintextChunkSize);
+            int count = source.Length - offset;
+            if (count > PlaintextChunkSize + MaxCoalescedTailSize)
+                count = PlaintextChunkSize;
+
             var chunk = source.Slice(offset, count);
-            byte[] array;
-            int arrayOffset;
             if (MemoryMarshal.TryGetArray(chunk, out ArraySegment<byte> segment))
             {
-                array = segment.Array;
-                arrayOffset = segment.Offset;
-            }
-            else
-            {
-                array = _writeScratch ??= new byte[PlaintextChunkSize];
-                chunk.CopyTo(array);
-                arrayOffset = 0;
+                lock (_protocolLock)
+                {
+                    _protocol.WriteApplicationData(segment.Array, segment.Offset, count);
+                }
+
+                return count;
             }
 
-            lock (_protocolLock)
+            byte[] scratch = TransportBufferPool.Rent(count);
+            try
             {
-                _protocol.WriteApplicationData(array, arrayOffset, count);
+                chunk.CopyTo(scratch);
+                lock (_protocolLock)
+                {
+                    _protocol.WriteApplicationData(scratch, 0, count);
+                }
+            }
+            finally
+            {
+                TransportBufferPool.Return(scratch, clearArray: true); // plaintext
             }
 
             return count;
@@ -581,21 +717,8 @@ namespace TurboHTTP.Transport.BouncyCastle
         {
             lock (_protocolLock)
             {
-                if (_protocol.GetAvailableInputBytes() > 0)
-                {
-                    if (MemoryMarshal.TryGetArray((ReadOnlyMemory<byte>)destination, out ArraySegment<byte> segment))
-                    {
-                        read = _protocol.ReadInput(segment.Array, segment.Offset, destination.Length);
-                    }
-                    else
-                    {
-                        var scratch = _readScratch ??= new byte[PlaintextChunkSize];
-                        read = _protocol.ReadInput(scratch, 0, Math.Min(destination.Length, scratch.Length));
-                        scratch.AsSpan(0, read).CopyTo(destination.Span);
-                    }
-
+                if (TryTakePlaintext(destination, out read))
                     return true;
-                }
 
                 if (_protocol.IsClosed)
                 {
@@ -614,8 +737,36 @@ namespace TurboHTTP.Transport.BouncyCastle
             return false;
         }
 
+        /// <summary>Moves decrypted bytes out of the engine. Caller owns the read path and holds <c>_protocolLock</c>.</summary>
+        private bool TryTakePlaintext(Memory<byte> destination, out int read)
+        {
+            read = 0;
+            if (_protocol.GetAvailableInputBytes() <= 0)
+                return false;
+
+            if (MemoryMarshal.TryGetArray((ReadOnlyMemory<byte>)destination, out ArraySegment<byte> segment))
+            {
+                read = _protocol.ReadInput(segment.Array, segment.Offset, destination.Length);
+                return true;
+            }
+
+            int count = Math.Min(destination.Length, PlaintextChunkSize);
+            byte[] scratch = TransportBufferPool.Rent(count);
+            try
+            {
+                read = _protocol.ReadInput(scratch, 0, count);
+                scratch.AsSpan(0, read).CopyTo(destination.Span);
+            }
+            finally
+            {
+                TransportBufferPool.Return(scratch, clearArray: true); // plaintext
+            }
+
+            return true;
+        }
+
         /// <summary>Feeds ciphertext (or end of stream) read from the inner stream to the engine.</summary>
-        private void ProcessCiphertext(int read)
+        private void ProcessCiphertext(byte[] ciphertext, int read)
         {
             lock (_protocolLock)
             {
@@ -627,7 +778,7 @@ namespace TurboHTTP.Transport.BouncyCastle
                 }
                 else
                 {
-                    _protocol.OfferInput(_readBuffer, 0, read);
+                    _protocol.OfferInput(ciphertext, 0, read);
                 }
             }
         }
@@ -705,11 +856,19 @@ namespace TurboHTTP.Transport.BouncyCastle
                 "The TLS peer caused more queued output than the connection can send; connection aborted.");
         }
 
-        private int TakeOutput()
+        // Caller holds _writeGate.
+        private int TakeOutput(out byte[] ciphertext)
         {
             lock (_protocolLock)
             {
-                return _protocol.ReadOutput(_writeBuffer, 0, _writeBuffer.Length);
+                if (_protocol.GetAvailableOutputBytes() <= 0)
+                {
+                    ciphertext = null;
+                    return 0;
+                }
+
+                ciphertext = _writeBuffer ??= TransportBufferPool.Rent(CiphertextBufferSize);
+                return _protocol.ReadOutput(ciphertext, 0, CiphertextBufferSize);
             }
         }
 
@@ -723,9 +882,10 @@ namespace TurboHTTP.Transport.BouncyCastle
             try
             {
                 int count;
-                while ((count = TakeOutput()) > 0)
+                while ((count = TakeOutput(out byte[] ciphertext)) > 0)
                 {
-                    await _inner.WriteAsync(_writeBuffer, 0, count, CancellationToken.None).ConfigureAwait(false);
+                    await _inner.WriteAsync(new ReadOnlyMemory<byte>(ciphertext, 0, count), CancellationToken.None)
+                        .ConfigureAwait(false);
                 }
             }
             catch
@@ -741,9 +901,9 @@ namespace TurboHTTP.Transport.BouncyCastle
             try
             {
                 int count;
-                while ((count = TakeOutput()) > 0)
+                while ((count = TakeOutput(out byte[] ciphertext)) > 0)
                 {
-                    _inner.Write(_writeBuffer, 0, count);
+                    _inner.Write(ciphertext, 0, count);
                 }
             }
             catch
@@ -774,7 +934,7 @@ namespace TurboHTTP.Transport.BouncyCastle
                 }
                 finally
                 {
-                    _writeGate.Release();
+                    ExitWrite();
                 }
             }
         }
@@ -789,7 +949,7 @@ namespace TurboHTTP.Transport.BouncyCastle
                 }
                 finally
                 {
-                    _writeGate.Release();
+                    ExitWrite();
                 }
             }
         }
@@ -797,7 +957,25 @@ namespace TurboHTTP.Transport.BouncyCastle
         private void EnterRead()
         {
             if (Interlocked.Exchange(ref _readInProgress, 1) != 0)
+            {
+                // Disposal takes the read path for a moment to return the buffer.
+                ThrowIfDisposed();
                 throw new InvalidOperationException("Concurrent reads on a TLS stream are not supported.");
+            }
+        }
+
+        private void ExitRead()
+        {
+            Interlocked.Exchange(ref _readInProgress, 0);
+            if (IsInnerDisposed())
+                ReturnReadBufferIfIdle();
+        }
+
+        private void ExitWrite()
+        {
+            _writeGate.Release();
+            if (IsInnerDisposed())
+                ReturnWriteBufferIfIdle();
         }
 
         private void ThrowIfDisposed()

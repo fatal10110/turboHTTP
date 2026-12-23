@@ -39,6 +39,9 @@ namespace TurboHTTP.Tests.Transport.Tls
         private int _accepted;
         private Exception _handlerError;
         private int _disposed;
+        // This server and every connection it serves. The last one to finish disposes the certificate: freeing it
+        // during a native SslStream handshake corrupted the heap ("double free", .NET 8 with OpenSSL 3).
+        private int _certificateUsers = 1;
 
         private BouncyCastleLoopbackServer(
             X509Certificate2 certificate, Action<Stream> handler, Func<Stream, Task> asyncHandler = null)
@@ -223,7 +226,13 @@ namespace TurboHTTP.Tests.Transport.Tls
                 }
                 _clients.Clear();
             }
-            _certificate?.Dispose();
+            ReleaseCertificate();
+        }
+
+        private void ReleaseCertificate()
+        {
+            if (Interlocked.Decrement(ref _certificateUsers) == 0)
+                _certificate?.Dispose();
         }
 
         private void AcceptLoop()
@@ -249,6 +258,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                         return;
                     }
                     _clients.Add(client);
+                    Interlocked.Increment(ref _certificateUsers); // before Dispose can take the lock
                 }
 
                 if (_asyncHandler != null)
@@ -296,6 +306,7 @@ namespace TurboHTTP.Tests.Transport.Tls
             finally
             {
                 try { client.Close(); } catch { }
+                ReleaseCertificate();
             }
         }
 
@@ -321,6 +332,7 @@ namespace TurboHTTP.Tests.Transport.Tls
             finally
             {
                 try { client.Close(); } catch { }
+                ReleaseCertificate();
             }
         }
 
