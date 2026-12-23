@@ -507,8 +507,10 @@ namespace TurboHTTP.Tests.Transport.Http2
                     "_idleConnections",
                     BindingFlags.NonPublic | BindingFlags.Instance);
                 Assert.IsNotNull(idleField);
-                var idle = (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)idleField.GetValue(Pool);
-                idle.GetOrAdd(poolKey, _ => new ConcurrentQueue<PooledConnection>()).Enqueue(connection);
+                var idle = (ConcurrentDictionary<string, IdleConnectionStack>)idleField.GetValue(Pool);
+                // At the longest-idle end: the pool hands out the newest first (#852), so the connections are
+                // used in the order a test adds them.
+                idle.GetOrAdd(poolKey, _ => new IdleConnectionStack()).InsertAt(0, connection);
             }
 
             public Task<UHttpResponse> SendAsync(HttpMethod method, string path, string body, CancellationToken ct)

@@ -395,9 +395,17 @@ namespace TurboHTTP.Core
         /// copy of the headers of a <see cref="UHttpRequest"/> keeps the request-field rule (#522). The
         /// two collections are independent; their values are copied on the first change to a name.
         /// </remarks>
-        public HttpHeaders Clone()
+        public HttpHeaders Clone() => Copy(frozen: false);
+
+        /// <summary>
+        /// This collection when it is frozen, else a frozen copy: a writer gets <see cref="InvalidOperationException"/>,
+        /// so one instance can be shared by any number of readers (#488).
+        /// </summary>
+        internal HttpHeaders ToFrozen() => _frozen ? this : Copy(frozen: true);
+
+        private HttpHeaders Copy(bool frozen)
         {
-            var clone = new HttpHeaders(frozen: false, requestFields: _requestFields, _headers.Count);
+            var clone = new HttpHeaders(frozen, requestFields: _requestFields, _headers.Count);
             foreach (var kvp in _headers)
             {
                 clone._headers[kvp.Key] = kvp.Value.Share();

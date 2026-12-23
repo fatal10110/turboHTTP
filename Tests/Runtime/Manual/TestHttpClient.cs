@@ -146,7 +146,7 @@ namespace TurboHTTP.Tests.Runtime
             Ensure(response.StatusCode == System.Net.HttpStatusCode.OK, "TLS test request failed");
 
             var idleField = typeof(TcpConnectionPool).GetField("_idleConnections", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-            var idle = (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)idleField.GetValue(_pool);
+            var idle = (ConcurrentDictionary<string, IdleConnectionStack>)idleField.GetValue(_pool);
 
             foreach (var kvp in idle)
             {

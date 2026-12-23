@@ -331,9 +331,14 @@ namespace TurboHTTP.Cache
         private Func<long> _monotonicTimestamp = static () => Stopwatch.GetTimestamp();
         private int _disposed;
 
+        // What a lookup tries when only the unvaried key can match. Shared: never written to.
+        private static readonly string[] UnvariedSignatures = { string.Empty };
+
         private sealed class VariantBucket
         {
-            public readonly HashSet<string> Signatures = new HashSet<string>(StringComparer.Ordinal);
+            // The keys of SignatureRefCounts in ordinal order. Lookups read the array outside _indexLock, so a change
+            // replaces it and never writes to it (#468).
+            public string[] Signatures = Array.Empty<string>();
             // Every registered storage key; a Vary key maps to its node in VariedKeyOrder, the
             // unvaried key maps to null (it is reachable without the index and never evicted here).
             public readonly Dictionary<string, LinkedListNode<string>> StorageKeys =
@@ -824,22 +829,20 @@ namespace TurboHTTP.Cache
                 { "key", BuildEventKey(baseKey) }
             });
 
-            var conditionalHeaders = request.Headers.Clone();
-            if (!string.IsNullOrEmpty(lookup.Entry.ETag))
-                conditionalHeaders.Set("If-None-Match", lookup.Entry.ETag);
-            if (TryFormatIfModifiedSince(lookup.Entry.LastModified, out var ifModifiedSince))
-                conditionalHeaders.Set("If-Modified-Since", ifModifiedSince);
-
-            var conditionalRequest = request
-                .CreateDerived()
-                .WithHeaders(conditionalHeaders);
-
             // The validation response is not buffered: RevalidationHandler sees the status first, serves the
             // merged stored entry for 304 and streams any other response to the caller (teeing it into the
             // store when storable). StreamingResponseRequested is left as the caller set it.
             var revalidationHandler = new RevalidationHandler(this, handler, request, baseKey, lookup, cancellationToken);
+
+            // CreateDerived copies the request headers; the conditional fields go into that copy.
+            var conditionalRequest = request.CreateDerived();
             try
             {
+                if (!string.IsNullOrEmpty(lookup.Entry.ETag))
+                    conditionalRequest.WithHeader("If-None-Match", lookup.Entry.ETag);
+                if (TryFormatIfModifiedSince(lookup.Entry.LastModified, out var ifModifiedSince))
+                    conditionalRequest.WithHeader("If-Modified-Since", ifModifiedSince);
+
                 await context
                     .DispatchDerivedAsync(next, request, conditionalRequest, revalidationHandler, cancellationToken)
                     .ConfigureAwait(false);
@@ -1065,7 +1068,7 @@ namespace TurboHTTP.Cache
 
             var signatures = GetSignatureSnapshot(baseKey, out var consultRecord);
             if (signatures.Length == 0)
-                signatures = new[] { string.Empty };
+                signatures = UnvariedSignatures;
 
             // RFC 9111 section 4.1: when several stored responses match, the most recent one is used (#479).
             CacheLookupResult selected = default;
@@ -1131,6 +1134,9 @@ namespace TurboHTTP.Cache
             return candidate.CachedAtUtc > current.CachedAtUtc;
         }
 
+        /// <summary>The entry of a full response, or default when it must not be stored.</summary>
+        /// <param name="responseHeaders">The fields as received, handed over: they are changed and become the entry's
+        /// headers (#488).</param>
         internal PreparedCacheEntry PrepareEntryForStorage(
             Uri requestUri,
             HttpHeaders requestHeaders,
@@ -1148,12 +1154,12 @@ namespace TurboHTTP.Cache
             // the headers the cache looked up with, or null when they are the same request.
             requestHeaders = requestHeaders ?? new HttpHeaders();
 
-            // The stored copy; the shared builder evaluates it as received and then strips it (#481, #486).
+            // The shared builder evaluates responseHeaders as received, then strips them (#481, #486).
             return BuildEntryForStorage(
                 requestHeaders,
                 lookupRequestHeaders,
                 statusCode,
-                responseHeaders?.Clone() ?? new HttpHeaders(),
+                responseHeaders ?? new HttpHeaders(),
                 bodySnapshot,
                 trailers,
                 responseUrl ?? requestUri,
@@ -1207,7 +1213,6 @@ namespace TurboHTTP.Cache
             var entry = new CacheEntry(
                 key: storageKey,
                 statusCode: statusCode,
-                headers: headers,
                 body: body,
                 cachedAtUtc: fields.ReceivedAtUtc,
                 expiresAtUtc: fields.ExpiresAtUtc,
@@ -1219,7 +1224,8 @@ namespace TurboHTTP.Cache
                 staleWhileRevalidate: fields.StaleWhileRevalidate,
                 alwaysValidate: fields.AlwaysValidate,
                 noStaleReuse: fields.NoStaleReuse,
-                trailers: trailers).WithMonotonicAnchor(_utcNow(), _monotonicTimestamp());
+                trailers: trailers,
+                ownedHeaders: headers).WithMonotonicAnchor(_utcNow(), _monotonicTimestamp());
 
             return new PreparedCacheEntry(entry, signature);
         }
@@ -1490,6 +1496,7 @@ namespace TurboHTTP.Cache
             string provenance,
             IReadOnlyList<string> responseSetCookies = null)
         {
+            // The one header copy of a hit (#488): the entry may be the storage's own instance and is never changed.
             var headers = entry.Headers.Clone();
             var ageSeconds = ComputeCurrentAgeSeconds(entry, GetEntryNowUtc(entry));
             headers.Set("Age", ageSeconds.ToString(CultureInfo.InvariantCulture));
@@ -1510,7 +1517,7 @@ namespace TurboHTTP.Cache
             await handler.OnResponseStartAsync(
                 (int)entry.StatusCode,
                 headers,
-                new BufferedResponseBodySource(entry.Body, entry.Trailers),
+                new BufferedResponseBodySource(entry.Body, entry.Trailers.Count == 0 ? null : entry.Trailers),
                 context).ConfigureAwait(false);
         }
 
@@ -1761,6 +1768,9 @@ namespace TurboHTTP.Cache
                 throw new ObjectDisposedException(nameof(CacheInterceptor));
         }
 
+        /// <summary>Stores a response in the background, after the mutations of its base key queued before it.</summary>
+        /// <remarks>The header collections are handed over: the caller must not change them again, and
+        /// <paramref name="responseHeaders"/> are changed into the stored fields (#488).</remarks>
         internal void QueueStoreResponse(
             HttpMethod requestMethod,
             Uri requestUri,

@@ -102,25 +102,26 @@ namespace TurboHTTP.Cache
             IResponseBodySource body,
             RequestContext context)
         {
-            var capturedHeaders = headers?.Clone() ?? new HttpHeaders();
+            // The consumer owns the received headers, as without a cache; only a response to store is copied (#488).
+            headers = headers ?? new HttpHeaders();
             // #494: a response to another target (a redirect followed inside the cache) is not the looked-up
             // resource's response, so it is delivered but never stored under the looked-up key.
             if (Volatile.Read(ref _targetChanged) != 0 ||
                 !CacheInterceptor.ShouldConsiderForStorage(_requestMethod, statusCode))
             {
-                await _inner.OnResponseStartAsync(statusCode, capturedHeaders, body, context).ConfigureAwait(false);
+                await _inner.OnResponseStartAsync(statusCode, headers, body, context).ConfigureAwait(false);
                 return;
             }
 
             if (body == null)
             {
-                await _inner.OnResponseStartAsync(statusCode, capturedHeaders, body, context).ConfigureAwait(false);
+                await _inner.OnResponseStartAsync(statusCode, headers, body, context).ConfigureAwait(false);
                 return;
             }
 
             if (body.Length.HasValue && body.Length.Value > _maxCacheableResponseBodyBytes)
             {
-                await _inner.OnResponseStartAsync(statusCode, capturedHeaders, body, context).ConfigureAwait(false);
+                await _inner.OnResponseStartAsync(statusCode, headers, body, context).ConfigureAwait(false);
                 return;
             }
 
@@ -132,9 +133,9 @@ namespace TurboHTTP.Cache
             var storeRequestHeaders = effectiveHeaders ?? _requestHeaders;
             var lookupRequestHeaders = effectiveHeaders != null ? _requestHeaders : null;
             // #492: a response its header fields rule out keeps its own body: no tee, no copy, no background store.
-            if (!FieldsAllowStorage(statusCode, capturedHeaders, storeRequestHeaders, lookupRequestHeaders, responseTimeUtc))
+            if (!FieldsAllowStorage(statusCode, headers, storeRequestHeaders, lookupRequestHeaders, responseTimeUtc))
             {
-                await _inner.OnResponseStartAsync(statusCode, capturedHeaders, body, context).ConfigureAwait(false);
+                await _inner.OnResponseStartAsync(statusCode, headers, body, context).ConfigureAwait(false);
                 return;
             }
 
@@ -142,7 +143,7 @@ namespace TurboHTTP.Cache
             {
                 if ((long)buffered.Length > _maxCacheableResponseBodyBytes)
                 {
-                    await _inner.OnResponseStartAsync(statusCode, capturedHeaders, body, context).ConfigureAwait(false);
+                    await _inner.OnResponseStartAsync(statusCode, headers, body, context).ConfigureAwait(false);
                     return;
                 }
 
@@ -160,14 +161,14 @@ namespace TurboHTTP.Cache
                 catch (Exception ex)
                 {
                     TurboDiagnostics.Log("[TurboHTTP][Cache] Response not stored: body or trailers unavailable", ex);
-                    await _inner.OnResponseStartAsync(statusCode, capturedHeaders, body, context).ConfigureAwait(false);
+                    await _inner.OnResponseStartAsync(statusCode, headers, body, context).ConfigureAwait(false);
                     return;
                 }
 
-                // The consumer owns capturedHeaders (UHttpResponse.Headers) and may mutate it while the background
+                // The consumer owns headers (UHttpResponse.Headers) and may mutate them while the background
                 // store runs; the store gets its own copy, taken before the consumer sees the headers (#61).
-                var headersToStore = capturedHeaders.Clone();
-                await _inner.OnResponseStartAsync(statusCode, capturedHeaders, body, context).ConfigureAwait(false);
+                var headersToStore = headers.Clone();
+                await _inner.OnResponseStartAsync(statusCode, headers, body, context).ConfigureAwait(false);
 
                 try
                 {
@@ -192,6 +193,8 @@ namespace TurboHTTP.Cache
                 return;
             }
 
+            // The tee keeps its own copy of the response headers, taken before the consumer sees them (#61). The request
+            // headers are this handler's snapshots, which nothing changes.
             var tee = new TeeBodySource(
                 body,
                 _owner,
@@ -200,13 +203,13 @@ namespace TurboHTTP.Cache
                 storeRequestHeaders,
                 _baseKey,
                 statusCode,
-                capturedHeaders,
+                headers.Clone(),
                 responseTimeUtc,
                 _requestTimeUtc,
                 _maxCacheableResponseBodyBytes,
                 lookupRequestHeaders);
 
-            await _inner.OnResponseStartAsync(statusCode, capturedHeaders, tee, context).ConfigureAwait(false);
+            await _inner.OnResponseStartAsync(statusCode, headers, tee, context).ConfigureAwait(false);
         }
 
         private bool FieldsAllowStorage(
@@ -277,6 +280,7 @@ namespace TurboHTTP.Cache
         private int _aborted;
         private int _disposed;
 
+        /// <remarks>The header collections are handed over: the caller must not change them again (#488).</remarks>
         internal TeeBodySource(
             IResponseBodySource inner,
             CacheInterceptor owner,
@@ -295,11 +299,11 @@ namespace TurboHTTP.Cache
             _owner = owner ?? throw new ArgumentNullException(nameof(owner));
             _requestMethod = requestMethod;
             _requestUri = requestUri ?? throw new ArgumentNullException(nameof(requestUri));
-            _requestHeaders = requestHeaders?.Clone() ?? new HttpHeaders();
-            _lookupRequestHeaders = lookupRequestHeaders?.Clone();
+            _requestHeaders = requestHeaders ?? new HttpHeaders();
+            _lookupRequestHeaders = lookupRequestHeaders;
             _baseKey = baseKey ?? throw new ArgumentNullException(nameof(baseKey));
             _statusCode = statusCode;
-            _responseHeaders = responseHeaders?.Clone() ?? new HttpHeaders();
+            _responseHeaders = responseHeaders ?? new HttpHeaders();
             _responseTimeUtc = responseTimeUtc;
             _requestTimeUtc = requestTimeUtc;
             if (maxCacheableResponseBodyBytes <= 0)
@@ -540,8 +544,14 @@ namespace TurboHTTP.Cache
             CancellationTokenSource timeoutCts = null;
             try
             {
-                timeoutCts = new CancellationTokenSource(TrailerLoadTimeout);
-                SetLoadedTrailers(await _inner.GetTrailersAsync(timeoutCts.Token).ConfigureAwait(false));
+                timeoutCts = new CancellationTokenSource();
+                var loading = _inner.GetTrailersAsync(timeoutCts.Token);
+                // The body has ended, so the trailers are normally there: only a source still waiting for them needs
+                // the timer (#488).
+                if (!loading.IsCompleted)
+                    timeoutCts.CancelAfter(TrailerLoadTimeout);
+
+                SetLoadedTrailers(await loading.ConfigureAwait(false));
                 return true;
             }
             catch
