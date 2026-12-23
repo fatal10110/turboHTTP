@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -110,6 +111,66 @@ namespace TurboHTTP.Tests.Transport.Http2
         }
 
         /// <summary>
+        /// The response was received completely before the upload failed: it stays delivered and readable.
+        /// </summary>
+        [Test]
+        public void UploadAfterCompleteResponse_BodySourceThrows_KeepsTheResponse()
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var cts = new CancellationTokenSource(20000);
+                long streamsBefore = ActiveStreamCount();
+                using var harness = new Harness();
+                var source = new ReleasedFaultStream(new IOException(BodySourceFault));
+                var log = new ExpectLog();
+                var responseReceived = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                harness.AddIdleConnection(
+                    (codec, ct) => ServeExpectAsync(
+                        codec,
+                        log,
+                        async (request, _) =>
+                        {
+                            if (request.Path != "/upload")
+                                return;
+
+                            await source.ReadStarted;
+                            await WriteCompleteResponseAsync(codec, request.StreamId, "done", ct);
+                            responseReceived.TrySetResult(true);
+                        },
+                        request => RespondAsync(codec, request, ct),
+                        ct),
+                    cts.Token);
+                var spareUsed = AddSpareConnection(harness, cts.Token);
+
+                var upload = NewUpload().WithStreamBody(source, 4096);
+                var handler = new RecordingHandler();
+                var dispatch = DispatchCapturingAsync(harness, upload, handler, new RequestContext(upload), cts.Token);
+                await WaitForConditionAsync(
+                    () => responseReceived.Task.IsCompleted && handler.ResponseStarted.Task.IsCompleted, cts.Token);
+                Assert.IsFalse(dispatch.IsCompleted, "the body source is still being read");
+
+                source.Release();
+                var thrown = await dispatch;
+
+                AssertOnlyResponseStart(handler, thrown);
+                var body = new MemoryStream();
+                var buffer = new byte[16];
+                int read;
+                while ((read = await handler.Body.ReadAsync(buffer, cts.Token)) > 0)
+                    body.Write(buffer, 0, read);
+                Assert.AreEqual("done", Encoding.ASCII.GetString(body.ToArray()));
+                await handler.Body.DisposeAsync();
+                await WaitForQueuedCallbacksAsync(streamsBefore, cts.Token);
+
+                await AssertConnectionStaysAsync(harness, spareUsed, cts.Token);
+                Assert.AreEqual(
+                    1,
+                    log.Snapshot().Count(e => e.StartsWith("RST", StringComparison.Ordinal)),
+                    "the unfinished upload ends with one RST_STREAM");
+            });
+        }
+
+        /// <summary>
         /// The body source answers the request token with an exception of its own: the caller's cancellation
         /// still leaves as a cancellation, and the deadline still fails the body with Timeout (#711).
         /// </summary>
@@ -210,6 +271,40 @@ namespace TurboHTTP.Tests.Transport.Http2
                 },
                 request => RespondAsync(codec, request, ct),
                 ct);
+
+        /// <summary>
+        /// Writes 200 with <paramref name="text"/> and END_STREAM, and returns once the client has processed
+        /// it: the client answers the PING behind the DATA frame in order (RFC 9113 Section 6.7).
+        /// </summary>
+        private static async Task WriteCompleteResponseAsync(
+            Http2FrameCodec codec, int streamId, string text, CancellationToken ct)
+        {
+            await WriteResponseHeadersAsync(codec, streamId, ct);
+            var payload = Encoding.ASCII.GetBytes(text);
+            await codec.WriteFrameAsync(new Http2Frame
+            {
+                Type = Http2FrameType.Data,
+                Flags = Http2FrameFlags.EndStream,
+                StreamId = streamId,
+                Payload = payload,
+                Length = payload.Length
+            }, ct);
+            await codec.WriteFrameAsync(new Http2Frame
+            {
+                Type = Http2FrameType.Ping,
+                Flags = Http2FrameFlags.None,
+                StreamId = 0,
+                Payload = new byte[8],
+                Length = 8
+            }, ct);
+
+            Http2Frame frame;
+            do
+            {
+                frame = await codec.ReadFrameAsync(16384, ct);
+            }
+            while (frame.Type != Http2FrameType.Ping || !frame.HasFlag(Http2FrameFlags.Ack));
+        }
 
         private static void AssertOnlyResponseStart(RecordingHandler handler, Exception thrown)
         {

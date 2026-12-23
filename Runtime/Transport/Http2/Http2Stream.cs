@@ -314,9 +314,10 @@ namespace TurboHTTP.Transport.Http2
             ResponseBodySource = bodySource;
             if (Interlocked.CompareExchange(ref _outcome, OutcomeResponseStarted, OutcomePending) != OutcomePending)
             {
-                // Fail or Cancel already took this attempt's outcome (and removed the stream from the
-                // active map): the handler must not also get OnResponseStart. The body source was never
-                // handed out and holds no buffers or lifetime references, so it is just dropped.
+                // Fail, Cancel or the failed dispatch (TryClaimUnreportedFailure) already took this attempt's
+                // outcome, after the stream left the active map: the handler must not also get
+                // OnResponseStart. The body source was never handed out and holds no buffers or lifetime
+                // references, so it is just dropped.
                 Interlocked.CompareExchange(ref _responseBodySource, null, bodySource);
                 return false;
             }
