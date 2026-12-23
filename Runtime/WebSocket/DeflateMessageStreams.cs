@@ -96,13 +96,13 @@ namespace TurboHTTP.WebSocket
 
         /// <summary>
         /// Starts a message with room for <paramref name="initialCapacity"/> bytes, which can never grow past
-        /// <paramref name="maxLength"/>.
+        /// <paramref name="maxLength"/> or <see cref="MaxArrayLength"/>.
         /// </summary>
         public void Begin(int initialCapacity, int maxLength)
         {
             Release();
-            _array = ByteArrayPool.Rent(Math.Min(initialCapacity, maxLength));
-            _maxLength = maxLength;
+            _maxLength = Math.Min(maxLength, MaxArrayLength);
+            _array = ByteArrayPool.Rent(Math.Min(initialCapacity, _maxLength));
         }
 
         /// <summary>The part of the current array not written yet: empty when it is full or at the maximum length.</summary>
