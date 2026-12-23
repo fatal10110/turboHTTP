@@ -3,7 +3,7 @@ name: fuzz
 # Coverage-guided fuzzing of the protocol parsers (#112): SharpFuzz instruments the shadow-built
 # TurboHTTP DLLs and libfuzzer-dotnet drives them (Tools~/fuzz/README.md). No Unity license is
 # needed. One job per target. Pull requests that touch a parser get a bounded run (up to 1M execs or
-# 10 minutes per target); the weekly and manual runs take the full budget. A crash, hang or memory
+# 3 minutes per target); the weekly and manual runs take the full budget. A crash, hang or memory
 # blow-up fails the job and uploads the input; file it as an issue (README.md, "Findings").
 # Advisory, not required (#880): a path-filtered workflow cannot be a required check (it never reports on
 # PRs it skips) nor a `needs` of ci.yml's required `ci` job. The required gate is the corpus replay of every
@@ -116,7 +116,8 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           RUNS: ${{ github.event_name == 'workflow_dispatch' && inputs.runs || '1000000' }}
-          SECONDS_BUDGET: ${{ github.event_name == 'pull_request' && '600' || (github.event_name == 'workflow_dispatch' && inputs.seconds || '3600') }}
+          # Pull requests: 180 s keeps the slowest target (h2-connection) shorter than ci.yml.
+          SECONDS_BUDGET: ${{ github.event_name == 'pull_request' && '180' || (github.event_name == 'workflow_dispatch' && inputs.seconds || '3600') }}
           # Pull requests keep seed 1 (reproducible); the weekly and manual runs take the run number, so each
           # one explores a different mutation sequence. run.sh prints the seed it uses (#902).
           SEED: ${{ github.event_name == 'pull_request' && '1' || github.run_number }}

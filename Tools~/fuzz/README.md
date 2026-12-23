@@ -60,7 +60,7 @@ under `.build/fuzz/artifacts/<target>/`.
   only run under `libfuzzer-dotnet` (outside it they fail with `AccessViolationException`).
 
 `.github/workflows/fuzz.yml` runs the libfuzzer driver, one job per target: on pull requests that
-touch a parser, up to 1M executions or 10 minutes per target; weekly and on manual dispatch, the
+touch a parser, up to 1M executions or 3 minutes per target; weekly and on manual dispatch, the
 dispatch budget (default 1M executions, 1 hour per target). Pull requests use seed 1; the weekly and
 manual runs use the workflow run number as the seed (`fuzz seed: N` in the log), so each run explores a
 different mutation sequence. The work corpus `.build/fuzz/work/<target>` persists through
