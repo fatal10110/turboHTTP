@@ -430,6 +430,8 @@ namespace TurboHTTP.Transport.Http2
         /// ends the dispatch with <see cref="ExpectationFailedRetrySignal"/>, without reaching the handler,
         /// when the request can be repeated without <c>Expect</c>
         /// (<see cref="ExpectContinueHelper.CanRepeatWithoutExpectation"/>, #391); the caller repeats it.
+        /// With <paramref name="omitProxyAuthorization"/> (a request inside a CONNECT tunnel, #834) a caller
+        /// <c>Proxy-Authorization</c> is not sent: it is for the proxy, never the origin (RFC 9110 Section 11.7.2).
         /// </summary>
         public async Task DispatchAsync(
             UHttpRequest request,
@@ -438,7 +440,8 @@ namespace TurboHTTP.Transport.Http2
             CancellationToken ct,
             CancellationToken callerToken,
             CancellationToken lifetimeToken = default,
-            bool signalExpectationFailedRetry = false)
+            bool signalExpectationFailedRetry = false,
+            bool omitProxyAuthorization = false)
         {
             context.SetState(TransportBehaviorFlags.SelfDrainsResponseBody, true);
 
@@ -552,6 +555,8 @@ namespace TurboHTTP.Transport.Http2
                         // value that disagrees with the DATA total makes the request malformed.
                         if (IsHttp2ForbiddenHeader(name) ||
                             string.Equals(name, "content-length", StringComparison.OrdinalIgnoreCase) ||
+                            (omitProxyAuthorization &&
+                             string.Equals(name, "proxy-authorization", StringComparison.OrdinalIgnoreCase)) ||
                             (hasRequestTrailers &&
                              string.Equals(name, "trailer", StringComparison.OrdinalIgnoreCase)))
                         {

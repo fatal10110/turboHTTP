@@ -25,7 +25,8 @@ namespace TurboHTTP.Transport.Http1
             int proxyPort,
             string poolKeyOverride,
             bool establishTunnel,
-            ProxySettings proxy)
+            ProxySettings proxy,
+            string proxyAuthorization)
         {
             ViaProxyConnection = viaProxy;
             Host = host;
@@ -36,6 +37,7 @@ namespace TurboHTTP.Transport.Http1
             PoolKeyOverride = poolKeyOverride;
             EstablishTunnel = establishTunnel;
             Proxy = proxy;
+            Hop = !viaProxy ? default : establishTunnel ? ProxyHop.Tunnel : ProxyHop.Forward(proxyAuthorization);
         }
 
         /// <summary>True through a forward proxy or CONNECT tunnel; false for a direct connection.</summary>
@@ -51,9 +53,19 @@ namespace TurboHTTP.Transport.Http1
         public bool EstablishTunnel { get; }
         public ProxySettings Proxy { get; }
 
-        public static Http11RetryRoute Direct(string host, int port, bool secure) =>
-            new Http11RetryRoute(false, host, port, secure, null, 0, null, false, null);
+        /// <summary>
+        /// How the request head is written on this route, the first attempt and the retry alike (#834): the
+        /// <c>Proxy-Authorization</c> of a forward proxy never goes into a tunnel or to an origin.
+        /// </summary>
+        public ProxyHop Hop { get; }
 
+        public static Http11RetryRoute Direct(string host, int port, bool secure) =>
+            new Http11RetryRoute(false, host, port, secure, null, 0, null, false, null, null);
+
+        /// <summary>
+        /// A route through a proxy. <paramref name="proxyAuthorization"/> is the <c>Proxy-Authorization</c> of a
+        /// request to a forward proxy, or null; a tunnel does not use it (its CONNECT builds its own).
+        /// </summary>
         public static Http11RetryRoute ViaProxy(
             string proxyHost,
             int proxyPort,
@@ -61,7 +73,8 @@ namespace TurboHTTP.Transport.Http1
             bool establishTunnel,
             string targetHost,
             int targetPort,
-            ProxySettings proxy) =>
+            ProxySettings proxy,
+            string proxyAuthorization) =>
             new Http11RetryRoute(
                 true,
                 targetHost,
@@ -71,7 +84,8 @@ namespace TurboHTTP.Transport.Http1
                 proxyPort,
                 poolKeyOverride,
                 establishTunnel,
-                proxy);
+                proxy,
+                proxyAuthorization);
 
         /// <summary>
         /// A proxy connection ready for the request on this route (<see cref="ViaProxyConnection"/>

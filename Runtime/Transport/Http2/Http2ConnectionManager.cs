@@ -5,6 +5,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
+using TurboHTTP.Transport.Internal;
 
 namespace TurboHTTP.Transport.Http2
 {
@@ -24,6 +25,9 @@ namespace TurboHTTP.Transport.Http2
         private readonly StreamingOptions _streamingOptions;
 
         private readonly int _maxConnectionsPerOrigin;
+
+        // The tunnel keys by origin and proxy, so a request on a warm tunnel builds none (#834).
+        private readonly EndpointPairKeyCache _tunnelKeys = new EndpointPairKeyCache(BuildTunnelKey);
 
         // Per key, an immutable array replaced by compare-and-swap (TryUpdate / ICollection.Remove compare
         // the array by reference), so removal stays instance-exact and the read path takes no lock.
@@ -119,7 +123,7 @@ namespace TurboHTTP.Transport.Http2
             int proxyPort,
             out ExtraDialClaim extraDial)
         {
-            return GetForRequest(BuildTunnelKey(originHost, originPort, proxyHost, proxyPort), out extraDial);
+            return GetForRequest(_tunnelKeys.Get(originHost, originPort, proxyHost, proxyPort), out extraDial);
         }
 
         private Http2Connection GetForRequest(string key, out ExtraDialClaim extraDial)
@@ -195,7 +199,7 @@ namespace TurboHTTP.Transport.Http2
             string proxyHost,
             int proxyPort)
         {
-            return GetAcceptingConnection(BuildTunnelKey(originHost, originPort, proxyHost, proxyPort));
+            return GetAcceptingConnection(_tunnelKeys.Get(originHost, originPort, proxyHost, proxyPort));
         }
 
         private Http2Connection GetAcceptingConnection(string key)
@@ -232,7 +236,7 @@ namespace TurboHTTP.Transport.Http2
             out ColdDialClaim coldDial)
         {
             return ClaimOrJoinColdDial(
-                BuildTunnelKey(originHost, originPort, proxyHost, proxyPort),
+                _tunnelKeys.Get(originHost, originPort, proxyHost, proxyPort),
                 out coldDial);
         }
 
@@ -413,7 +417,7 @@ namespace TurboHTTP.Transport.Http2
                 return DisposedResult();
             }
 
-            string key = BuildTunnelKey(originHost, originPort, proxyHost, proxyPort);
+            string key = _tunnelKeys.Get(originHost, originPort, proxyHost, proxyPort);
 
             // Fast path: an existing connection that can take the request and has answered our preface
             var existing = SelectConnection(key, out bool openAnother);

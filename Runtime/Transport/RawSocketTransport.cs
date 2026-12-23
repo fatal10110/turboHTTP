@@ -398,11 +398,13 @@ namespace TurboHTTP.Transport
         /// <summary>
         /// Dispatches on an HTTP/2 connection. After a failure the connection is evicted (instance-exact)
         /// only when it no longer accepts streams; a stream-scoped failure leaves it and its other streams
-        /// in place (RFC 9113 Section 5.4.2).
+        /// in place (RFC 9113 Section 5.4.2). <paramref name="inTunnel"/>: the connection runs through a CONNECT
+        /// tunnel, so a caller <c>Proxy-Authorization</c> is not sent (#834).
         /// </summary>
         private async Task DispatchOnH2ConnectionAsync(
             Http2Connection connection,
             UHttpRequest request,
+            bool inTunnel,
             IHttpHandler handler,
             RequestContext context,
             CancellationToken ct,
@@ -419,7 +421,8 @@ namespace TurboHTTP.Transport
                         ct,
                         callerToken,
                         _lifetimeCts.Token,
-                        signalExpectationFailedRetry: true)
+                        signalExpectationFailedRetry: true,
+                        omitProxyAuthorization: inTunnel)
                     .ConfigureAwait(false);
             }
             catch (Exception) when (!connection.AcceptsNewStreams)
@@ -725,7 +728,7 @@ namespace TurboHTTP.Transport
                                 }
 
                                 context.RecordEvent("TransportH2Reuse");
-                                await DispatchOnH2ConnectionAsync(h2Conn, request, handler, context, ct, cancellationToken)
+                                await DispatchOnH2ConnectionAsync(h2Conn, request, inTunnel: false, handler, context, ct, cancellationToken)
                                     .ConfigureAwait(false);
                                 return;
                             }
@@ -765,7 +768,7 @@ namespace TurboHTTP.Transport
 
                         if (dialFallback != null)
                         {
-                            await DispatchOnH2ConnectionAsync(dialFallback, request, handler, context, ct, cancellationToken)
+                            await DispatchOnH2ConnectionAsync(dialFallback, request, inTunnel: false, handler, context, ct, cancellationToken)
                                 .ConfigureAwait(false);
                             return;
                         }
@@ -812,7 +815,6 @@ namespace TurboHTTP.Transport
                     await DispatchHttp11WithStaleRetryAsync(
                             Http11RetryRoute.Direct(host, port, secure),
                             h1Lease,
-                            request,
                             request,
                             handler,
                             context,
@@ -995,16 +997,13 @@ namespace TurboHTTP.Transport
                 // request drops the record. Proxy-Authorization stays on this hop (RFC 9110 section 11.7.2).
                 var canSendBasic = proxy.Credentials != null && proxy.AllowPlaintextProxyAuth;
                 var basicAuthKey = canSendBasic
-                    ? ProxyConnector.BuildForwardProxyAuthKey(proxyHost, proxyPort, proxy)
+                    ? ProxyConnector.BuildForwardProxyAuthKey(
+                        _proxyConnector.GetTunnelProxyKeyHost(proxyHost, proxy), proxyPort)
                     : null;
                 var preemptiveBasic = basicAuthKey != null && _proxyConnector.HasForwardBasicAuth(basicAuthKey);
                 var answerBasicChallenge = canSendBasic &&
                     !preemptiveBasic &&
                     request.Content.Replayability != RequestBodyReplayability.NonReplayable;
-                var forwardedRequest = ProxyConnector.PrepareHttpProxyForwardRequest(
-                    request,
-                    proxy,
-                    includeCredentials: preemptiveBasic);
                 if (preemptiveBasic)
                     context.RecordEvent("TransportProxyAuthPreemptive");
 
@@ -1016,7 +1015,7 @@ namespace TurboHTTP.Transport
                         targetHost: host,
                         targetPort: port,
                         proxy,
-                        forwardedRequest,
+                        preemptiveBasic ? ProxyConnector.BuildProxyAuthorization(proxy) : null,
                         request,
                         handler,
                         context,
@@ -1036,7 +1035,6 @@ namespace TurboHTTP.Transport
                     return;
 
                 context.RecordEvent("TransportProxyAuthRetry");
-                var authenticatedRequest = ProxyConnector.PrepareHttpProxyForwardRequest(request, proxy, includeCredentials: true);
                 var authenticatedOutcome = await DispatchProxyHttp11WithRetryAsync(
                         proxyHost,
                         proxyPort,
@@ -1045,7 +1043,7 @@ namespace TurboHTTP.Transport
                         targetHost: host,
                         targetPort: port,
                         proxy,
-                        authenticatedRequest,
+                        ProxyConnector.BuildProxyAuthorization(proxy),
                         request,
                         handler,
                         context,
@@ -1062,8 +1060,8 @@ namespace TurboHTTP.Transport
             // Both tunnel keys (pool and HTTP/2) carry the credential discriminator, so a tunnel is
             // reused only with the proxy credentials it was authenticated with (#835). proxyHost stays
             // the dial target; tunnelKeyHost is only ever a key.
-            var tunnelKeyHost = ProxyConnector.BuildTunnelProxyKeyHost(proxyHost, proxy);
-            var tunnelPoolKey = ProxyConnector.BuildConnectTunnelPoolKey(tunnelKeyHost, proxyPort, host, port);
+            var tunnelKeyHost = _proxyConnector.GetTunnelProxyKeyHost(proxyHost, proxy);
+            var tunnelPoolKey = _proxyConnector.GetConnectTunnelPoolKey(tunnelKeyHost, proxyPort, host, port);
             // extraDial: this request opens the one extra tunnel of a saturated tunneled origin (#238).
             // coldDial: this request establishes the first tunnel of a cold tunnel key and the others
             // await it (#1180, as #736 on the direct path). Both are released as soon as the tunnel
@@ -1089,7 +1087,8 @@ namespace TurboHTTP.Transport
                         context.RecordEvent("TransportProxyH2Reuse");
                         await DispatchOnH2ConnectionAsync(
                                 existingH2,
-                                ProxyConnector.PrepareHttpsProxyTunnelRequest(request),
+                                request,
+                                inTunnel: true,
                                 handler,
                                 context,
                                 ct,
@@ -1140,10 +1139,9 @@ namespace TurboHTTP.Transport
                         throw;
                 }
 
-                var tunneledRequest = ProxyConnector.PrepareHttpsProxyTunnelRequest(request);
                 if (dialFallback != null)
                 {
-                    await DispatchOnH2ConnectionAsync(dialFallback, tunneledRequest, handler, context, ct, callerToken)
+                    await DispatchOnH2ConnectionAsync(dialFallback, request, inTunnel: true, handler, context, ct, callerToken)
                         .ConfigureAwait(false);
                     return;
                 }
@@ -1161,7 +1159,7 @@ namespace TurboHTTP.Transport
                             proxyPort,
                             Take(ref extraDial),
                             Take(ref coldDial),
-                            tunneledRequest,
+                            request,
                             handler,
                             context,
                             ct,
@@ -1183,7 +1181,7 @@ namespace TurboHTTP.Transport
                         host,
                         port,
                         proxy,
-                        tunneledRequest,
+                        proxyAuthorization: null,
                         request,
                         handler,
                         context,
@@ -1230,6 +1228,7 @@ namespace TurboHTTP.Transport
             CancellationToken callerToken)
         {
             bool hasFallback = extraDial != null;
+            bool inTunnel = proxyKeyHost != null;
             var dialedStream = lease.Connection.Stream;
             var connection = await _h2HandOff.PublishAsync(
                     lease,
@@ -1252,7 +1251,7 @@ namespace TurboHTTP.Transport
                 if (hasFallback)
                     await Http2HandOff.WaitToJoinAsync(connection, request, context, ct).ConfigureAwait(false);
 
-                await DispatchOnH2ConnectionAsync(connection, request, handler, context, ct, callerToken)
+                await DispatchOnH2ConnectionAsync(connection, request, inTunnel, handler, context, ct, callerToken)
                     .ConfigureAwait(false);
                 return;
             }
@@ -1283,7 +1282,7 @@ namespace TurboHTTP.Transport
                 if (fallback != null)
                 {
                     context.RecordEvent(hasFallback ? "TransportH2ExtraDialFallback" : "TransportH2DialFallback");
-                    await DispatchOnH2ConnectionAsync(fallback, request, handler, context, ct, callerToken)
+                    await DispatchOnH2ConnectionAsync(fallback, request, inTunnel, handler, context, ct, callerToken)
                         .ConfigureAwait(false);
                     return;
                 }
@@ -1307,6 +1306,8 @@ namespace TurboHTTP.Transport
         /// <paramref name="interceptBasicProxyChallenge"/> is set and the proxy answered with a
         /// Basic 407, which was consumed (connection pooled or closed) without reaching the handler.
         /// <paramref name="preparedLease"/>, when given, is owned by this call from its start.
+        /// <paramref name="proxyAuthorization"/> goes out with a forwarded request only
+        /// (<see cref="Http11RetryRoute.Hop"/>, #834).
         /// </summary>
         private async Task<LeaseDispatchResult> DispatchProxyHttp11WithRetryAsync(
             string proxyHost,
@@ -1316,8 +1317,8 @@ namespace TurboHTTP.Transport
             string targetHost,
             int targetPort,
             ProxySettings proxy,
-            UHttpRequest dispatchRequest,
-            UHttpRequest originalRequest,
+            string proxyAuthorization,
+            UHttpRequest request,
             IHttpHandler handler,
             RequestContext context,
             CancellationToken ct,
@@ -1332,7 +1333,8 @@ namespace TurboHTTP.Transport
                 establishTunnel,
                 targetHost,
                 targetPort,
-                proxy);
+                proxy,
+                proxyAuthorization);
             var lease = preparedLease ?? await route.AcquirePreparedProxyLeaseAsync(
                     _proxyConnector,
                     skipIdle: false,
@@ -1343,8 +1345,7 @@ namespace TurboHTTP.Transport
             return await DispatchHttp11WithStaleRetryAsync(
                     route,
                     lease,
-                    dispatchRequest,
-                    originalRequest,
+                    request,
                     handler,
                     context,
                     ct,
@@ -1368,8 +1369,7 @@ namespace TurboHTTP.Transport
         private async Task<LeaseDispatchResult> DispatchHttp11WithStaleRetryAsync(
             Http11RetryRoute route,
             ConnectionLease lease,
-            UHttpRequest dispatchRequest,
-            UHttpRequest originalRequest,
+            UHttpRequest request,
             IHttpHandler handler,
             RequestContext context,
             CancellationToken ct,
@@ -1382,14 +1382,15 @@ namespace TurboHTTP.Transport
             {
                 var result = await DispatchOnLeaseAsync(
                         lease,
-                        dispatchRequest,
+                        request,
+                        route.Hop,
                         handler,
                         context,
                         writeState,
                         ct,
                         callerToken,
                         interceptBasicProxyChallenge,
-                        _staleRetryPolicy.GetFirstByteTimeout(lease.Connection.IsReused, originalRequest))
+                        _staleRetryPolicy.GetFirstByteTimeout(lease.Connection.IsReused, request))
                     .ConfigureAwait(false);
                 var completedLease = lease;
                 lease = null;
@@ -1403,7 +1404,7 @@ namespace TurboHTTP.Transport
                 (failure = _staleRetryPolicy.ClassifyAttemptFailure(
                     ex,
                     lease != null && lease.Connection.IsReused,
-                    originalRequest,
+                    request,
                     writeState,
                     ct)) != Http11AttemptFailure.Rethrow)
             {
@@ -1436,11 +1437,11 @@ namespace TurboHTTP.Transport
                             holdPermitUntilPublished: !route.ViaProxyConnection,
                             route.Host,
                             route.Port,
-                            ProxyConnector.BuildTunnelProxyKeyHost(route.ProxyHost, route.Proxy),
+                            _proxyConnector.GetTunnelProxyKeyHost(route.ProxyHost, route.Proxy),
                             route.ProxyPort,
                             extraDial: null,
                             coldDial: null,
-                            dispatchRequest,
+                            request,
                             handler,
                             context,
                             ct,
@@ -1453,7 +1454,8 @@ namespace TurboHTTP.Transport
                 // retries nothing else), so no committed non-replayable body can fail here.
                 var retryResult = await DispatchOnLeaseAsync(
                         freshLease,
-                        dispatchRequest,
+                        request,
+                        route.Hop,
                         handler,
                         context,
                         new Http11RequestWriteState(),
@@ -1486,9 +1488,6 @@ namespace TurboHTTP.Transport
         // Forwarders to ProxyConnector for the existing tests that reach these members by name or by
         // reflection (#826 keeps those tests unchanged).
         internal string[] ConnectTunnelAlpnProtocols => _proxyConnector.ConnectTunnelAlpnProtocols;
-
-        internal static UHttpRequest PrepareHttpsProxyTunnelRequest(UHttpRequest request) =>
-            ProxyConnector.PrepareHttpsProxyTunnelRequest(request);
 
         internal static void RebindConnectTunnelLease(
             ConnectionLease lease,
@@ -1582,6 +1581,7 @@ namespace TurboHTTP.Transport
         private async Task<LeaseDispatchResult> DispatchOnLeaseAsync(
             ConnectionLease lease,
             UHttpRequest request,
+            ProxyHop hop,
             IHttpHandler handler,
             RequestContext context,
             Http11RequestWriteState requestWriteState,
@@ -1595,7 +1595,7 @@ namespace TurboHTTP.Transport
             {
                 try
                 {
-                    parsedHead = await SendOnLeaseAsync(lease, request, context, requestWriteState, ct, firstByteTimeout)
+                    parsedHead = await SendOnLeaseAsync(lease, request, hop, context, requestWriteState, ct, firstByteTimeout)
                         .ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ConnectionCancellation.IsFailureFromCancellation(ex, ct))
@@ -1769,6 +1769,7 @@ namespace TurboHTTP.Transport
         private Task<ParsedResponseHead> SendOnLeaseAsync(
             ConnectionLease lease,
             UHttpRequest request,
+            ProxyHop hop,
             RequestContext context,
             Http11RequestWriteState requestWriteState,
             CancellationToken ct,
@@ -1787,7 +1788,8 @@ namespace TurboHTTP.Transport
                     AbortLeaseConnection,
                     lease,
                     lease.Connection.Socket,
-                    earlyResponseOverTls: lease.Connection.IsSecure),
+                    earlyResponseOverTls: lease.Connection.IsSecure,
+                    hop),
                 context,
                 requestWriteState,
                 ct);
