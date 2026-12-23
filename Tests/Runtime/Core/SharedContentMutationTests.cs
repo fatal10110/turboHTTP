@@ -68,8 +68,8 @@ namespace TurboHTTP.Tests.Core
                 using var response = await request.SendBufferedAsync();
 
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
-                Assert.AreNotSame(request, transport.Request, "the adapted timeout must go on a copy");
-                Assert.LessOrEqual(transport.Request.Timeout, policy.MaxTimeout, "the timeout was not adapted");
+                Assert.AreSame(request, transport.Request, "a timeout-only change sends the request itself (#979)");
+                Assert.AreEqual(TimeSpan.FromSeconds(8), transport.EffectiveTimeout, "the timeout was not adapted");
                 Assert.AreEqual(originalTimeout, request.Timeout);
                 Assert.AreSame(originalContent, transport.Content, "a timeout-only change must share the request content");
             });
@@ -93,11 +93,13 @@ namespace TurboHTTP.Tests.Core
         {
             internal UHttpRequest Request { get; private set; }
             internal UHttpRequestBody Content { get; private set; }
+            internal TimeSpan EffectiveTimeout { get; private set; }
 
             public Task DispatchAsync(UHttpRequest request, IHttpHandler handler, RequestContext context, CancellationToken cancellationToken = default)
             {
                 Request = request;
                 Content = request.Content;
+                EffectiveTimeout = context.GetEffectiveTimeout(request);
                 handler.OnRequestStart(request, context);
                 return handler.OnResponseStartAsync(
                         (int)HttpStatusCode.OK,

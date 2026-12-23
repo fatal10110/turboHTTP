@@ -197,7 +197,7 @@ namespace TurboHTTP.Auth
                     return;
                 }
 
-                var token = await GetProviderTokenAsync(request, rejectedToken: null, cancellationToken)
+                var token = await GetProviderTokenAsync(request, context, rejectedToken: null, cancellationToken)
                     .ConfigureAwait(false);
 
                 if (_invalidator == null || string.IsNullOrEmpty(token) ||
@@ -221,7 +221,7 @@ namespace TurboHTTP.Auth
                     return;
 
                 DropAuthorizationValue(token);
-                var replacement = await GetProviderTokenAsync(request, token, cancellationToken)
+                var replacement = await GetProviderTokenAsync(request, context, token, cancellationToken)
                     .ConfigureAwait(false);
                 detector.BeginFinalAttempt();
                 await DispatchWithTokenAsync(
@@ -325,11 +325,12 @@ namespace TurboHTTP.Auth
         /// </summary>
         private async ValueTask<string> GetProviderTokenAsync(
             UHttpRequest request,
+            RequestContext context,
             string rejectedToken,
             CancellationToken cancellationToken)
         {
             var providerTask = CallProviderAsync(rejectedToken, cancellationToken);
-            var timeout = request.Timeout;
+            var timeout = context.GetEffectiveTimeout(request);
             if (providerTask.IsCompleted || timeout <= TimeSpan.Zero || timeout.TotalMilliseconds > int.MaxValue)
                 return await providerTask.ConfigureAwait(false);
 

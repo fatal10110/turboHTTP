@@ -141,6 +141,7 @@ public sealed class TurboHTTP.Testing.RecordReplayTransportOptions
   public System.Action<string> Logger { get; set; }
   public System.Collections.Generic.IEnumerable<string> ExcludedMatchHeaderNames { get; set; }
   public System.Collections.Generic.IEnumerable<string> MatchHeaderNames { get; set; }
+  public System.Nullable<long> MaxTotalRecordBytes { get; set; }
   public TurboHTTP.Testing.RecordReplayMismatchPolicy MismatchPolicy { get; set; }
   public TurboHTTP.Testing.RecordReplayMode Mode { get; set; }
   public TurboHTTP.Testing.RecordReplayRedactionPolicy RedactionPolicy { get; set; }

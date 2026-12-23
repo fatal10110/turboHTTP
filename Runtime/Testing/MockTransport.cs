@@ -335,7 +335,7 @@ namespace TurboHTTP.Testing
             var safeHandler = HandlerCallbackSafetyWrapper.Wrap(handler, context);
 
             // #1074: the request deadline, as the real transport enforces it (RawSocketTransport.DispatchCoreAsync).
-            var deadline = new DispatchDeadline(request, cancellationToken);
+            var deadline = new DispatchDeadline(request, context, cancellationToken);
             try
             {
                 Interlocked.Increment(ref _requestCount);
@@ -344,7 +344,7 @@ namespace TurboHTTP.Testing
                     if (HasStreamedBody(request))
                         await CaptureStreamedRequestAsync(request, context, deadline.Token()).ConfigureAwait(false);
                     else
-                        RecordCapture(SnapshotRequest(request, null));
+                        RecordCapture(SnapshotRequest(request, null, context));
                 }
 
                 safeHandler.OnRequestStart(request, context);
@@ -361,7 +361,7 @@ namespace TurboHTTP.Testing
                         }
                         catch (OperationCanceledException) when (deadline.Expired)
                         {
-                            safeHandler.OnResponseError(RequestTimeoutError.Create(request.Timeout), context);
+                            safeHandler.OnResponseError(RequestTimeoutError.Create(context.GetEffectiveTimeout(request)), context);
                             return;
                         }
                     }
@@ -410,7 +410,7 @@ namespace TurboHTTP.Testing
                     if (ex is OperationCanceledException)
                     {
                         // The handler observed the deadline token (#1074).
-                        safeHandler.OnResponseError(RequestTimeoutError.Create(request.Timeout), context);
+                        safeHandler.OnResponseError(RequestTimeoutError.Create(context.GetEffectiveTimeout(request)), context);
                     }
                     else if (ex is UHttpException httpError)
                     {
@@ -467,7 +467,7 @@ namespace TurboHTTP.Testing
 
             // MockHttpServer reuses a complete capture instead of reading the body again.
             context.SetState(MockRequestBodyReader.ContextStateKey, body);
-            RecordCapture(SnapshotRequest(request, body));
+            RecordCapture(SnapshotRequest(request, body, context));
         }
 
         private void RecordCapture(UHttpRequest snapshot)
@@ -503,7 +503,7 @@ namespace TurboHTTP.Testing
             if (!deadlineExpired)
                 return false;
 
-            handler.OnResponseError(RequestTimeoutError.Create(request.Timeout), context);
+            handler.OnResponseError(RequestTimeoutError.Create(context.GetEffectiveTimeout(request)), context);
             return true;
         }
 
@@ -579,7 +579,10 @@ namespace TurboHTTP.Testing
             return new UHttpError(error.Type, error.Message, error.InnerException, statusCode);
         }
 
-        private static UHttpRequest SnapshotRequest(UHttpRequest request, MockCapturedBody body)
+        private static UHttpRequest SnapshotRequest(
+            UHttpRequest request,
+            MockCapturedBody body,
+            RequestContext context)
         {
             if (request == null)
                 return null;
@@ -609,7 +612,7 @@ namespace TurboHTTP.Testing
                 request.Uri,
                 request.Headers,
                 bodyCopy,
-                request.Timeout,
+                context.GetEffectiveTimeout(request),
                 metadata);
         }
 
@@ -627,9 +630,9 @@ namespace TurboHTTP.Testing
             private readonly CancellationToken _callerToken;
             private CancellationTokenSource _timer;
 
-            internal DispatchDeadline(UHttpRequest request, CancellationToken callerToken)
+            internal DispatchDeadline(UHttpRequest request, RequestContext context, CancellationToken callerToken)
             {
-                var timeout = request?.Timeout ?? Timeout.InfiniteTimeSpan;
+                var timeout = request != null ? context.GetEffectiveTimeout(request) : Timeout.InfiniteTimeSpan;
                 _timeout = timeout > TimeSpan.Zero && timeout.TotalMilliseconds <= int.MaxValue
                     ? timeout
                     : TimeSpan.Zero;
