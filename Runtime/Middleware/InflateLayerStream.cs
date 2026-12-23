@@ -3,6 +3,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Threading;
 using System.Threading.Tasks;
+using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Middleware
 {
@@ -41,7 +42,14 @@ namespace TurboHTTP.Middleware
     /// <see cref="_disposed"/> and <see cref="_inflater"/> are read with <see cref="Volatile"/> or swapped with
     /// <see cref="Interlocked"/> because an abort may dispose the stream from another thread; every read step
     /// re-checks <see cref="_disposed"/>, and an inflater created after a racing dispose is disposed at once.
-    /// <see cref="_in"/> is a plain array (not pooled), so a dispose racing a read never returns a buffer in use.
+    /// </para>
+    /// <para>
+    /// Input buffer (#775): <see cref="_in"/> is pooled, rented by the first source read, sized from the compressed
+    /// length when that is known and small, and grown to <see cref="InputBufferBytes"/> when the input needs more.
+    /// <see cref="_inputOwner"/> gives it one owner: a running read owns it until the read unwinds, so a dispose
+    /// that races the read leaves the release to it. It is released once, at the first of: the body ended, the body
+    /// failed, the layer was disposed. If any source read threw (cancelled, aborted or failed), the array goes to
+    /// the GC instead of the pool: a source that gave up a read may still write into it.
     /// </para>
     /// <para>
     /// Input feeding (#788, #791): the inflater never reads the source. Its feeder (<see cref="InflaterInput"/>)
@@ -82,15 +90,26 @@ namespace TurboHTTP.Middleware
 
         private const int NeedsInput = -1;
 
+        private const int InputIdle = 0;
+        private const int InputOwnedByRead = 1;
+        private const int InputReleased = 2;
+
         private static readonly uint[] Crc32Table = BuildCrc32Table();
 
         private readonly Stream _source;
         private readonly bool _leaveOpen;
         private readonly bool _gzip;
-        private readonly byte[] _in = new byte[InputBufferBytes];
         private readonly InflaterInput _inflaterInput;
         private readonly DecompressionBudget _budget;
         private readonly bool _sourceIsWire;
+        private readonly int _initialInputBytes;
+
+        // Pooled input buffer (class remarks); empty before the first source read and after the release.
+        private byte[] _in = Array.Empty<byte>();
+        private int _inputOwner;
+
+        // Source reads that started and did not return: nonzero after one threw, and then never zero again.
+        private int _unreturnedSourceReads;
 
         // _in holds [0, _inEnd); bytes before _inPos were consumed (header) or handed to the inflater.
         private int _inPos;
@@ -166,18 +185,27 @@ namespace TurboHTTP.Middleware
         /// when it is the layer below (charged as intermediate output). Only the wire layer skips a bounded number of
         /// bytes after its last gzip member (#789); an inner layer accepts only end of input there.
         /// </param>
+        /// <param name="sourceLength">
+        /// Number of bytes <paramref name="source"/> is expected to deliver, when known. It only sizes the first input
+        /// buffer: a source that delivers more or fewer bytes decodes the same.
+        /// </param>
         internal InflateLayerStream(
             Stream source,
             bool leaveOpen,
             bool gzip,
             DecompressionBudget budget = null,
-            bool sourceIsWire = false)
+            bool sourceIsWire = false,
+            long? sourceLength = null)
         {
             _source = source ?? throw new ArgumentNullException(nameof(source));
             _leaveOpen = leaveOpen;
             _gzip = gzip;
             _budget = budget;
             _sourceIsWire = sourceIsWire;
+            // One byte more than the whole input, so the read that finds the end of the source has room too.
+            _initialInputBytes = sourceLength >= 0 && sourceLength < InputBufferBytes
+                ? (int)sourceLength.Value + 1
+                : InputBufferBytes;
             _inflaterInput = new InflaterInput(this);
             _phase = gzip ? Phase.GzipHeader : Phase.DeflateHeader;
             _format = gzip ? Format.Gzip : Format.RawDeflate;
@@ -207,6 +235,7 @@ namespace TurboHTTP.Middleware
             if (buffer.IsEmpty || !CheckReadable())
                 return 0;
 
+            EnterRead();
             try
             {
                 while (true)
@@ -244,6 +273,10 @@ namespace TurboHTTP.Middleware
                 Volatile.Write(ref _state, StateFailed);
                 throw;
             }
+            finally
+            {
+                ExitRead();
+            }
         }
 
         public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
@@ -261,6 +294,7 @@ namespace TurboHTTP.Middleware
 
         private async ValueTask<int> ReadCoreAsync(Memory<byte> buffer, CancellationToken cancellationToken)
         {
+            EnterRead();
             try
             {
                 while (true)
@@ -303,6 +337,47 @@ namespace TurboHTTP.Middleware
                 Volatile.Write(ref _state, StateFailed);
                 throw;
             }
+            finally
+            {
+                ExitRead();
+            }
+        }
+
+        private void EnterRead()
+        {
+            if (Interlocked.CompareExchange(ref _inputOwner, InputOwnedByRead, InputIdle) == InputIdle)
+                return;
+
+            ThrowIfDisposed();
+            throw new InvalidOperationException("Another read of this decoder is already in progress.");
+        }
+
+        private void ExitRead()
+        {
+            // Full fence before the checks: a racing Dispose sets _disposed before it looks at the owner, so either
+            // it finds the buffer idle and releases it, or this read sees the dispose.
+            Interlocked.Exchange(ref _inputOwner, InputIdle);
+            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _state) != StateReading)
+                ReleaseInputIfIdle();
+        }
+
+        private void ReleaseInputIfIdle()
+        {
+            if (Interlocked.CompareExchange(ref _inputOwner, InputReleased, InputIdle) != InputIdle)
+                return;
+
+            ReplaceInput(Array.Empty<byte>());
+        }
+
+        /// <summary>Gives up the current input buffer, once: only its owner (a read, or the release) calls this.</summary>
+        private void ReplaceInput(byte[] replacement)
+        {
+            var previous = _in;
+            _in = replacement;
+            if (_unreturnedSourceReads == 0)
+                ByteArrayPool.Return(previous);
+            else
+                ByteArrayPool.Abandon(previous);
         }
 
         private bool CheckReadable()
@@ -715,14 +790,32 @@ namespace TurboHTTP.Middleware
         private int PrepareFill()
         {
             Compact(_phase == Phase.Trailer ? _windowStart : _inPos);
-            if (_inEnd == _in.Length)
-                throw new InvalidOperationException("Decoder input buffer has no room.");
+            return BeginSourceRead();
+        }
 
+        /// <summary>
+        /// Rents the buffer for the first source read and grows a small one that is full, so a source read always
+        /// asks for at least one byte: a zero-length read would look like the end of the source.
+        /// </summary>
+        private int BeginSourceRead()
+        {
+            if (_inEnd == _in.Length)
+            {
+                if (_in.Length >= InputBufferBytes)
+                    throw new InvalidOperationException("Decoder input buffer has no room.");
+
+                var larger = ByteArrayPool.Rent(_in.Length == 0 ? _initialInputBytes : InputBufferBytes);
+                Buffer.BlockCopy(_in, 0, larger, 0, _inEnd);
+                ReplaceInput(larger);
+            }
+
+            _unreturnedSourceReads++;
             return _inEnd;
         }
 
         private void FillFromSource(int read)
         {
+            _unreturnedSourceReads--;
             if (read <= 0)
             {
                 _sourceEnded = true;
@@ -761,7 +854,7 @@ namespace TurboHTTP.Middleware
         private int PrepareInflaterFill()
         {
             Compact(Math.Max(_windowStart, _inPos - HistoryBytes));
-            return _inEnd;
+            return BeginSourceRead();
         }
 
         private int ReadForInflater(Span<byte> destination)
@@ -874,6 +967,7 @@ namespace TurboHTTP.Middleware
                 }
                 finally
                 {
+                    ReleaseInputIfIdle();
                     if (!_leaveOpen)
                         _source.Dispose();
                 }
