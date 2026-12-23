@@ -139,7 +139,7 @@ namespace TurboHTTP.Tests.WebSocket
                     {
                         using var lease = await reader.ReadAsync(
                             stream,
-                            assembler.FragmentedMessageInProgress,
+                            assembler,
                             CancellationToken.None).ConfigureAwait(false);
 
                         Assert.IsNotNull(lease);
