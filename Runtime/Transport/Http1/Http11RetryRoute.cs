@@ -26,7 +26,8 @@ namespace TurboHTTP.Transport.Http1
             string poolKeyOverride,
             bool establishTunnel,
             ProxySettings proxy,
-            string proxyAuthorization)
+            string proxyAuthorization,
+            bool offerHttp2)
         {
             ViaProxyConnection = viaProxy;
             Host = host;
@@ -37,6 +38,7 @@ namespace TurboHTTP.Transport.Http1
             PoolKeyOverride = poolKeyOverride;
             EstablishTunnel = establishTunnel;
             Proxy = proxy;
+            OfferHttp2 = offerHttp2;
             Hop = !viaProxy ? default : establishTunnel ? ProxyHop.Tunnel : ProxyHop.Forward(proxyAuthorization);
         }
 
@@ -54,13 +56,19 @@ namespace TurboHTTP.Transport.Http1
         public ProxySettings Proxy { get; }
 
         /// <summary>
+        /// False when a new TLS connection on this route offers only <c>http/1.1</c>: HTTP/2 is switched off,
+        /// or the origin answered HTTP_1_1_REQUIRED (#707).
+        /// </summary>
+        public bool OfferHttp2 { get; }
+
+        /// <summary>
         /// How the request head is written on this route, the first attempt and the retry alike (#834): the
         /// <c>Proxy-Authorization</c> of a forward proxy never goes into a tunnel or to an origin.
         /// </summary>
         public ProxyHop Hop { get; }
 
-        public static Http11RetryRoute Direct(string host, int port, bool secure) =>
-            new Http11RetryRoute(false, host, port, secure, null, 0, null, false, null, null);
+        public static Http11RetryRoute Direct(string host, int port, bool secure, bool offerHttp2) =>
+            new Http11RetryRoute(false, host, port, secure, null, 0, null, false, null, null, offerHttp2);
 
         /// <summary>
         /// A route through a proxy. <paramref name="proxyAuthorization"/> is the <c>Proxy-Authorization</c> of a
@@ -74,7 +82,8 @@ namespace TurboHTTP.Transport.Http1
             string targetHost,
             int targetPort,
             ProxySettings proxy,
-            string proxyAuthorization) =>
+            string proxyAuthorization,
+            bool offerHttp2) =>
             new Http11RetryRoute(
                 true,
                 targetHost,
@@ -85,7 +94,8 @@ namespace TurboHTTP.Transport.Http1
                 poolKeyOverride,
                 establishTunnel,
                 proxy,
-                proxyAuthorization);
+                proxyAuthorization,
+                offerHttp2);
 
         /// <summary>
         /// A proxy connection ready for the request on this route (<see cref="ViaProxyConnection"/>
@@ -108,7 +118,8 @@ namespace TurboHTTP.Transport.Http1
                 Proxy,
                 context,
                 ct,
-                skipIdle);
+                skipIdle,
+                OfferHttp2);
         }
 
         /// <summary>
@@ -128,16 +139,20 @@ namespace TurboHTTP.Transport.Http1
                     AcquirePreparedProxyLeaseAsync(proxyConnector, skipIdle: true, context, ct));
             }
 
-            return pool.GetNewConnectionAsync(Host, Port, Secure, ct);
+            return pool.GetNewConnectionAsync(Host, Port, Secure, ct, OfferHttp2);
         }
 
         /// <summary>
         /// True when <paramref name="lease"/>, acquired on this route, negotiated HTTP/2 and goes to
         /// the HTTP/2 hand-off instead of the HTTP/1.1 exchange: a direct connection through ALPN, a
-        /// CONNECT tunnel only when HTTP/2 through tunnels is enabled (#103); never a forward proxy.
+        /// CONNECT tunnel only when HTTP/2 through tunnels is enabled (#103); never a forward proxy, and
+        /// never when <see cref="OfferHttp2"/> is false.
         /// </summary>
         public bool NegotiatedHttp2(ConnectionLease lease, ProxyConnector proxyConnector)
         {
+            if (!OfferHttp2)
+                return false;
+
             if (!ViaProxyConnection)
                 return lease.Connection.NegotiatedAlpnProtocol == AlpnProtocols.H2;
 

@@ -37,12 +37,12 @@ namespace TurboHTTP.Transport.Http2
             }
         }
 
-        // GOAWAY received or stream ids used up: no new streams, the open ones finish, then the
-        // connection closes itself (TryCompleteDrain).
-        private bool IsDraining => _goawayReceived || _streamIdsExhausted;
+        // GOAWAY or HTTP_1_1_REQUIRED received, or stream ids used up: no new streams, the open ones
+        // finish, then the connection closes itself (TryCompleteDrain).
+        private bool IsDraining => _goawayReceived || _streamIdsExhausted || _http11Required;
 
         private bool AcceptsNewStreamsCore() =>
-            !_goawayReceived && !_streamIdsExhausted && !_cts.IsCancellationRequested;
+            !_goawayReceived && !_streamIdsExhausted && !_http11Required && !_cts.IsCancellationRequested;
 
         private UHttpException CreateNotAcceptingException()
         {
@@ -51,12 +51,25 @@ namespace TurboHTTP.Transport.Http2
                 reason = "HTTP/2 connection is closed";
             else if (_goawayReceived)
                 reason = $"HTTP/2 connection received GOAWAY (error={(Http2ErrorCode)Volatile.Read(ref _goawayErrorCode)})";
+            else if (_http11Required)
+                reason = "HTTP/2 peer requires HTTP/1.1";
             else
                 reason = "HTTP/2 stream ID space exhausted";
 
             return new Http2RetryableRequestException(
                 new UHttpError(UHttpErrorType.NetworkError, reason + "; the request was not sent"),
-                requestNotProcessed: true);
+                requestNotProcessed: true,
+                http11Required: _http11Required);
+        }
+
+        /// <summary>
+        /// The peer requires HTTP/1.1 (RFC 9113 Section 7, #707): the origin is remembered first, then this
+        /// connection takes no more requests; its open streams finish (<see cref="TryCompleteDrain"/>).
+        /// </summary>
+        private void MarkHttp11RequiredLocked()
+        {
+            Http11RequiredCallback?.Invoke();
+            _http11Required = true;
         }
 
         private static UHttpException CreateLimitLoweredException()
@@ -188,7 +201,7 @@ namespace TurboHTTP.Transport.Http2
 
         /// <summary>
         /// Called by every path that removed a stream from <see cref="_activeStreams"/>: frees its slot
-        /// for a waiter and closes a GOAWAY-draining connection once nothing is left on it.
+        /// for a waiter and closes a draining connection once nothing is left on it.
         /// </summary>
         private void OnActiveStreamRemoved()
         {

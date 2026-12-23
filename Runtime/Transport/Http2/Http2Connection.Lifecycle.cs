@@ -186,6 +186,19 @@ namespace TurboHTTP.Transport.Http2
             }
         }
 
+        /// <summary>
+        /// Records <see cref="Http2Stream.PeerRefusal"/> under a lease. Call before the stream leaves the
+        /// active map; <see cref="FailStreamUnderLease"/> follows once it left.
+        /// </summary>
+        private void RecordPeerRefusalUnderLease(int streamId, Http2Stream stream, Http2RetryableRequestException refusal)
+        {
+            if (!stream.TryAcquireLease(streamId, this))
+                return;
+
+            stream.PeerRefusal = refusal;
+            stream.ReleaseLease();
+        }
+
         internal void HandleRequestCancellation(Http2Stream stream, CancellationToken cancellationToken)
         {
             if (stream == null)

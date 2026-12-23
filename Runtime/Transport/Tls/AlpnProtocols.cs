@@ -23,9 +23,9 @@ namespace TurboHTTP.Transport.Tls
         internal static readonly string[] H2AndHttp11 = { H2, Http11 };
 
         /// <summary>
-        /// "http/1.1" only: the CONNECT tunnel offer while
-        /// <c>Http2Options.EnableHttp2ThroughConnectTunnels</c> is off (#103), so the origin cannot
-        /// select HTTP/2 inside the tunnel.
+        /// "http/1.1" only, so the server cannot select HTTP/2: every offer while <c>Http2Options.Enabled</c>
+        /// is off and to an origin that answered HTTP_1_1_REQUIRED (#707), and the CONNECT tunnel offer
+        /// while <c>Http2Options.EnableHttp2ThroughConnectTunnels</c> is off (#103).
         /// </summary>
         internal static readonly string[] Http11Only = { Http11 };
     }

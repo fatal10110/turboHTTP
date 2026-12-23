@@ -748,7 +748,7 @@ namespace TurboHTTP.Transport.Tcp
             string poolKeyOverride,
             CancellationToken ct)
         {
-            return GetConnectionCoreAsync(host, port, secure, poolKeyOverride, permitKeyOverride: null, skipIdle: false, skipAfterPermitWait: null, ct);
+            return GetConnectionCoreAsync(host, port, secure, poolKeyOverride, permitKeyOverride: null, skipIdle: false, skipAfterPermitWait: null, offerHttp2: true, ct);
         }
 
         /// <summary>
@@ -756,16 +756,18 @@ namespace TurboHTTP.Transport.Tcp
         /// who had to wait for the per-host permit asks <paramref name="skipAfterPermitWait"/> (with host
         /// and port) once the permit is granted: when it returns true the permit is released at once and
         /// the result is null, because the connection is no longer needed (an HTTP/2 connection to the
-        /// origin was published while the caller waited, #736).
+        /// origin was published while the caller waited, #736). With <paramref name="offerHttp2"/> false a
+        /// new TLS connection offers only <c>http/1.1</c> (#707).
         /// </summary>
         internal ValueTask<ConnectionLease> GetConnectionOrSkipAsync(
             string host,
             int port,
             bool secure,
             Func<string, int, bool> skipAfterPermitWait,
-            CancellationToken ct)
+            CancellationToken ct,
+            bool offerHttp2 = true)
         {
-            return GetConnectionCoreAsync(host, port, secure, poolKeyOverride: null, permitKeyOverride: null, skipIdle: false, skipAfterPermitWait, ct);
+            return GetConnectionCoreAsync(host, port, secure, poolKeyOverride: null, permitKeyOverride: null, skipIdle: false, skipAfterPermitWait, offerHttp2, ct);
         }
 
         /// <summary>
@@ -773,23 +775,24 @@ namespace TurboHTTP.Transport.Tcp
         /// a reused connection failed or stayed silent (RFC 9112 section 9.3.1: "open a new
         /// connection"): when NAT dropped every idle connection at once, the next idle one is just
         /// as dead and <see cref="PooledConnection.IsAlive"/> cannot tell. The per-host permit is
-        /// taken as usual.
+        /// taken as usual. With <paramref name="offerHttp2"/> false the TLS handshake offers only
+        /// <c>http/1.1</c> (#707).
         /// </summary>
         internal ValueTask<ConnectionLease> GetNewConnectionAsync(
-            string host, int port, bool secure, CancellationToken ct)
+            string host, int port, bool secure, CancellationToken ct, bool offerHttp2 = true)
         {
-            return GetConnectionCoreAsync(host, port, secure, poolKeyOverride: null, permitKeyOverride: null, skipIdle: true, skipAfterPermitWait: null, ct);
+            return GetConnectionCoreAsync(host, port, secure, poolKeyOverride: null, permitKeyOverride: null, skipIdle: true, skipAfterPermitWait: null, offerHttp2, ct);
         }
 
         /// <summary>
-        /// As <see cref="GetNewConnectionAsync(string, int, bool, CancellationToken)"/>, under
+        /// As <see cref="GetNewConnectionAsync(string, int, bool, CancellationToken, bool)"/>, under
         /// <paramref name="poolKeyOverride"/> (a proxy connection or CONNECT tunnel key): the stale
         /// retry through a proxy opens a new proxy connection instead of taking the next idle one (#831).
         /// </summary>
         internal ValueTask<ConnectionLease> GetNewConnectionAsync(
             string host, int port, bool secure, string poolKeyOverride, CancellationToken ct)
         {
-            return GetConnectionCoreAsync(host, port, secure, poolKeyOverride, permitKeyOverride: null, skipIdle: true, skipAfterPermitWait: null, ct);
+            return GetConnectionCoreAsync(host, port, secure, poolKeyOverride, permitKeyOverride: null, skipIdle: true, skipAfterPermitWait: null, offerHttp2: true, ct);
         }
 
         /// <summary>
@@ -811,7 +814,7 @@ namespace TurboHTTP.Transport.Tcp
             if (string.IsNullOrEmpty(poolKey))
                 throw new ArgumentException("A proxy leg needs a pool key.", nameof(poolKey));
 
-            return GetConnectionCoreAsync(host, port, secure, poolKey, permitKey, skipIdle, skipAfterPermitWait: null, ct);
+            return GetConnectionCoreAsync(host, port, secure, poolKey, permitKey, skipIdle, skipAfterPermitWait: null, offerHttp2: true, ct);
         }
 
         private ValueTask<ConnectionLease> GetConnectionCoreAsync(
@@ -822,6 +825,7 @@ namespace TurboHTTP.Transport.Tcp
             string permitKeyOverride,
             bool skipIdle,
             Func<string, int, bool> skipAfterPermitWait,
+            bool offerHttp2,
             CancellationToken ct)
         {
             if (Volatile.Read(ref _disposed) != 0)
@@ -861,7 +865,7 @@ namespace TurboHTTP.Transport.Tcp
             if (semaphore.Wait(0, CancellationToken.None))
             {
                 return AcquireEndpointPermitThenConnection(
-                    poolKey, endpointPermitKey, host, port, secure, semaphore, skipIdle, ct);
+                    poolKey, endpointPermitKey, host, port, secure, semaphore, skipIdle, offerHttp2, ct);
             }
 
             return new ValueTask<ConnectionLease>(AcquireConnectionAfterWaitAsync(
@@ -873,6 +877,7 @@ namespace TurboHTTP.Transport.Tcp
                 semaphore,
                 skipIdle,
                 skipAfterPermitWait,
+                offerHttp2,
                 ct));
         }
 
@@ -885,6 +890,7 @@ namespace TurboHTTP.Transport.Tcp
             HostPermitSemaphore semaphore,
             bool skipIdle,
             Func<string, int, bool> skipAfterPermitWait,
+            bool offerHttp2,
             CancellationToken ct)
         {
             await WaitForPermitAsync(semaphore, ct).ConfigureAwait(false);
@@ -911,7 +917,7 @@ namespace TurboHTTP.Transport.Tcp
             }
 
             return await AcquireEndpointPermitThenConnection(
-                    poolKey, endpointPermitKey, host, port, secure, semaphore, skipIdle, ct)
+                    poolKey, endpointPermitKey, host, port, secure, semaphore, skipIdle, offerHttp2, ct)
                 .ConfigureAwait(false);
         }
 
@@ -966,10 +972,11 @@ namespace TurboHTTP.Transport.Tcp
             bool secure,
             HostPermitSemaphore semaphore,
             bool skipIdle,
+            bool offerHttp2,
             CancellationToken ct)
         {
             if (endpointPermitKey == null)
-                return AcquireConnectionWithOwnedPermit(poolKey, host, port, secure, semaphore, null, skipIdle, ct);
+                return AcquireConnectionWithOwnedPermit(poolKey, host, port, secure, semaphore, null, skipIdle, offerHttp2, ct);
 
             HostPermitSemaphore endpointPermit;
             try
@@ -983,7 +990,7 @@ namespace TurboHTTP.Transport.Tcp
             }
 
             if (endpointPermit.Wait(0, CancellationToken.None))
-                return AcquireConnectionWithOwnedPermit(poolKey, host, port, secure, semaphore, endpointPermit, skipIdle, ct);
+                return AcquireConnectionWithOwnedPermit(poolKey, host, port, secure, semaphore, endpointPermit, skipIdle, offerHttp2, ct);
 
             return new ValueTask<ConnectionLease>(AcquireConnectionAfterEndpointWaitAsync(
                 poolKey,
@@ -993,6 +1000,7 @@ namespace TurboHTTP.Transport.Tcp
                 semaphore,
                 endpointPermit,
                 skipIdle,
+                offerHttp2,
                 ct));
         }
 
@@ -1004,6 +1012,7 @@ namespace TurboHTTP.Transport.Tcp
             HostPermitSemaphore semaphore,
             HostPermitSemaphore endpointPermit,
             bool skipIdle,
+            bool offerHttp2,
             CancellationToken ct)
         {
             try
@@ -1018,7 +1027,7 @@ namespace TurboHTTP.Transport.Tcp
             }
 
             return await AcquireConnectionWithOwnedPermit(
-                    poolKey, host, port, secure, semaphore, endpointPermit, skipIdle, ct)
+                    poolKey, host, port, secure, semaphore, endpointPermit, skipIdle, offerHttp2, ct)
                 .ConfigureAwait(false);
         }
 
@@ -1043,6 +1052,7 @@ namespace TurboHTTP.Transport.Tcp
             HostPermitSemaphore semaphore,
             HostPermitSemaphore endpointPermit,
             bool skipIdle,
+            bool offerHttp2,
             CancellationToken ct)
         {
             // From this point, the semaphore permit (and the endpoint permit, if any) is owned. ALL paths
@@ -1085,6 +1095,7 @@ namespace TurboHTTP.Transport.Tcp
                     poolKey,
                     semaphore,
                     endpointPermit,
+                    offerHttp2,
                     ct));
             }
             catch
@@ -1101,11 +1112,12 @@ namespace TurboHTTP.Transport.Tcp
             string poolKey,
             HostPermitSemaphore semaphore,
             HostPermitSemaphore endpointPermit,
+            bool offerHttp2,
             CancellationToken ct)
         {
             try
             {
-                var connection = await CreateConnectionAsync(host, port, secure, ct).ConfigureAwait(false);
+                var connection = await CreateConnectionAsync(host, port, secure, offerHttp2, ct).ConfigureAwait(false);
                 if (!string.Equals(connection.PoolKey, poolKey, StringComparison.OrdinalIgnoreCase))
                 {
                     connection.UpdateTransportBinding(
@@ -1314,7 +1326,7 @@ namespace TurboHTTP.Transport.Tcp
         }
 
         private async Task<PooledConnection> CreateConnectionAsync(
-            string host, int port, bool secure, CancellationToken ct)
+            string host, int port, bool secure, bool offerHttp2, CancellationToken ct)
         {
             // The TLS provider first (#827, #934): a backend the build lacks or this platform cannot
             // use fails as a TlsHandshakeException before any DNS lookup or socket.
@@ -1362,7 +1374,11 @@ namespace TurboHTTP.Transport.Tcp
                     // The zone id of a scoped IPv6 literal (#825) is local to this host: never a
                     // server name or certificate reference identity (RFC 6874 Section 2).
                     var tlsResult = await tlsProvider.WrapAsync(
-                        stream, WireHost.WithoutZone(host), AlpnProtocols.H2AndHttp11, ct).ConfigureAwait(false);
+                            stream,
+                            WireHost.WithoutZone(host),
+                            offerHttp2 ? AlpnProtocols.H2AndHttp11 : AlpnProtocols.Http11Only,
+                            ct)
+                        .ConfigureAwait(false);
 
                     stream = tlsResult.SecureStream;
                     negotiatedAlpn = tlsResult.NegotiatedAlpn;
