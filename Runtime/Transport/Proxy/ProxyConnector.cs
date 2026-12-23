@@ -605,7 +605,8 @@ namespace TurboHTTP.Transport.Proxy
         /// <param name="includeAuth">Send <paramref name="proxyAuthorization"/> with the first CONNECT (the reconnect after a non-reusable 407).</param>
         /// <param name="ct">Cancels the exchange.</param>
         /// <exception cref="UHttpException">
-        /// <see cref="UHttpErrorType.NetworkError"/> for a malformed reply or a body that cannot be drained.
+        /// <see cref="UHttpErrorType.NetworkError"/> for a malformed reply or a body that cannot be drained,
+        /// <see cref="UHttpErrorType.LimitExceeded"/> for a reply over a limit of <see cref="ConnectReplyReader"/>.
         /// </exception>
         internal static async Task<ConnectNegotiation> NegotiateConnectAsync(
             Stream proxyStream,

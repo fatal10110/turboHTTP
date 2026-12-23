@@ -31,7 +31,8 @@ namespace TurboHTTP.Tests.Transport.Http1
             var ex = AssertAsync.ThrowsAsync<UHttpException>(
                 () => ConnectReplyReader.ReadAsync(stream, CancellationToken.None));
 
-            Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+            Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type);
+            Assert.IsFalse(ex.HttpError.IsRetryable());
             StringAssert.Contains("line exceeded", ex.HttpError.Message);
             Assert.LessOrEqual(stream.Position, ConnectReplyReader.MaxLineBytes + 1);
         }
@@ -47,13 +48,14 @@ namespace TurboHTTP.Tests.Transport.Http1
             var ex = AssertAsync.ThrowsAsync<UHttpException>(
                 () => ConnectReplyReader.ReadAsync(stream, CancellationToken.None));
 
-            Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+            Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type);
+            Assert.IsFalse(ex.HttpError.IsRetryable());
             StringAssert.Contains("line exceeded", ex.HttpError.Message);
             Assert.Less(stream.Position, 2 * ConnectReplyReader.MaxLineBytes);
         }
 
         [Test]
-        public void BareCarriageReturnFlood_FailsAtLineCap()
+        public void BareCarriageReturnFlood_FailsAsMalformed()
         {
             var flood = new byte[64 * 1024];
             for (var i = 0; i < flood.Length; i++)
@@ -82,7 +84,8 @@ namespace TurboHTTP.Tests.Transport.Http1
             var ex = AssertAsync.ThrowsAsync<UHttpException>(
                 () => ConnectReplyReader.ReadAsync(stream, CancellationToken.None));
 
-            Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+            Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type);
+            Assert.IsFalse(ex.HttpError.IsRetryable());
             StringAssert.Contains("header block exceeded", ex.HttpError.Message);
             Assert.LessOrEqual(stream.Position, ConnectReplyReader.MaxHeaderBytes + 1);
         }
@@ -101,6 +104,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             var ex = AssertAsync.ThrowsAsync<UHttpException>(
                 () => ConnectReplyReader.ReadAsync(stream, CancellationToken.None));
 
+            Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type);
             StringAssert.Contains("header block exceeded", ex.HttpError.Message);
         }
 
@@ -221,7 +225,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 var reply = await ConnectReplyReader.ReadAsync(stream, CancellationToken.None);
                 var ex = AssertAsync.ThrowsAsync<UHttpException>(
                     () => ConnectReplyReader.DrainBodyAsync(stream, reply, CancellationToken.None));
-                Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+                Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type);
                 Assert.AreEqual(head.Length, stream.Position);
             });
         }

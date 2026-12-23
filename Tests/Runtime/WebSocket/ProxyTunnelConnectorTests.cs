@@ -4,6 +4,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
+using TurboHTTP.Core;
 using TurboHTTP.Transport.Http1;
 using TurboHTTP.WebSocket;
 using TurboHTTP.WebSocket.Transport;
@@ -142,7 +143,24 @@ namespace TurboHTTP.Tests.WebSocket
                 () => ProxyTunnelConnector.EstablishAsync(proxy, Target, Proxy, true, false, CancellationToken.None));
 
             Assert.AreEqual(WebSocketError.ProxyTunnelFailed, ex.Error);
+            // #1729: the same reply meets the same limit on a retry, as on the HTTP transport.
+            Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type);
+            Assert.IsFalse(ex.HttpError.IsRetryable());
+            Assert.IsFalse(ex.IsRetryable());
             Assert.LessOrEqual(proxy.ReadOffset, ConnectReplyReader.MaxLineBytes + 1);
+        }
+
+        [Test]
+        public void MalformedConnectReply_StaysARetryableNetworkError()
+        {
+            var proxy = new ScriptedProxyStream("HTTP/1.1 2x0 OK\r\n\r\n");
+
+            var ex = AssertAsync.ThrowsAsync<WebSocketException>(
+                () => ProxyTunnelConnector.EstablishAsync(proxy, Target, Proxy, true, false, CancellationToken.None));
+
+            Assert.AreEqual(WebSocketError.ProxyTunnelFailed, ex.Error);
+            Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+            Assert.IsTrue(ex.IsRetryable());
         }
 
         // #85: Basic credentials answer only a Basic challenge (RFC 9110 section 11.7.1).
