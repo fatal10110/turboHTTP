@@ -1,5 +1,6 @@
 using System;
 using System.Net;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -68,10 +69,27 @@ namespace TurboHTTP.Tests.Middleware
         }
 
         [Test]
-        public void Dispose_WhileStoreHoldsTheLock_DoesNotThrowAndStoreCompletes()
+        public void Dispose_WhileAnotherThreadHoldsTheLock_ReturnsWithoutBlocking()
         {
-            // The public-suffix callback runs inside the jar's lock: disposing from it is a
-            // deterministic stand-in for a Dispose that lands while a store holds the lock.
+            // No caller code runs under the jar's lock (#769), so the test takes the lock itself.
+            var jar = new CookieJar();
+            var jarLock = typeof(CookieJar).GetField("_lock", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(jar);
+
+            lock (jarLock)
+            {
+                var dispose = Task.Run(() => jar.Dispose());
+                Assert.IsTrue(dispose.Wait(TimeSpan.FromSeconds(10)), "Dispose waited for the lock");
+            }
+
+            Assert.Throws<ObjectDisposedException>(() => _ = jar.Count);
+            Assert.DoesNotThrow(() => jar.Dispose());
+        }
+
+        [Test]
+        public void Dispose_FromInsideAStore_DoesNotThrowAndStoreCompletes()
+        {
+            // The public-suffix callback runs inside the store: disposing from it is a deterministic
+            // stand-in for a Dispose that lands between the store's disposed check and its end.
             CookieJar jar = null;
             int disposeCalls = 0;
             jar = new CookieJar(isPublicSuffix: domain =>
@@ -108,9 +126,9 @@ namespace TurboHTTP.Tests.Middleware
             var store = Task.Run(() => Store(jar, "https://www.example.com/", "sid=1; Path=/", T0));
             try
             {
-                Assert.IsTrue(entered.Wait(TimeSpan.FromSeconds(10)), "store did not reach the lock");
+                Assert.IsTrue(entered.Wait(TimeSpan.FromSeconds(10)), "store did not reach the predicate");
 
-                // Dispose takes no lock, so it returns while the store is still inside.
+                // Dispose waits for nobody, so it returns while the store is still inside.
                 Assert.DoesNotThrow(() => jar.Dispose());
                 Assert.IsFalse(store.IsCompleted);
             }

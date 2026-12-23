@@ -239,12 +239,30 @@ namespace TurboHTTP.Middleware
         /// <summary>RFC 6265bis 5.6: an attribute value longer than this is ignored.</summary>
         internal const int MaxAttributeValueLength = 1024;
 
-        private static readonly Comparison<KeyValuePair<string, CookieRecord>> LeastRecentlyUsedFirst = CompareLeastRecentlyUsedFirst;
+        private static readonly Comparison<CookieRecord> LeastRecentlyUsedFirst = CompareLeastRecentlyUsedFirst;
+        private static readonly Comparison<CookieRecord> StorageOrder = (a, b) => a.Slot.CompareTo(b.Slot);
 
-        // Guards _cookies and every CookieRecord.LastAccessedTicks. A plain monitor, never disposed,
-        // so Dispose cannot race a thread inside or waiting for the lock (#757).
+        // Guards every field below up to _recordVisits, and CookieRecord.LastAccessedTicks and
+        // DomainIndex. A plain monitor, never disposed, so Dispose cannot race a thread inside or
+        // waiting for the lock (#757). No caller code (the public-suffix predicate, the header or
+        // snapshot list) runs under it (#769).
         private readonly object _lock = new object();
         private readonly Dictionary<string, CookieRecord> _cookies = new Dictionary<string, CookieRecord>(StringComparer.Ordinal);
+
+        // Kept in step with _cookies by StoreUnsafe, RemoveUnsafe and Clear: the cookies of each exact
+        // Domain (#762) and the number of cookies of each LimitGroup (#769), neither with empty entries.
+        private readonly Dictionary<DomainTail, List<CookieRecord>> _cookiesByDomain =
+            new Dictionary<DomainTail, List<CookieRecord>>(DomainTailComparer.Instance);
+        private readonly Dictionary<string, int> _limitGroupCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+
+        // Slots of removed cookies, reused last-freed-first (CookieRecord.Slot).
+        private readonly Stack<int> _freeSlots = new Stack<int>();
+
+        // No stored cookie expires before this time, so an earlier clock needs no sweep. May be too
+        // early after a removal: that costs one sweep, which corrects it.
+        private long _earliestExpiryTicks = long.MaxValue;
+        private long _recordVisits;
+
         private readonly int _maxCookiesPerDomain;
         private readonly int _maxTotalCookies;
         private readonly Func<string, bool> _isPublicSuffix;
@@ -265,12 +283,67 @@ namespace TurboHTTP.Middleware
             public CookieSameSite SameSite;
             public DateTime CreatedAtUtc;
 
+            // Identity of the cookie (BuildCookieKey), the key in _cookies.
+            public string Key;
+
             // Registrable domain the per-domain limit counts against (GetLimitGroup); set before
-            // the record is stored.
+            // the record is stored. Null in a parsed Set-Cookie line that deletes its cookie.
             public string LimitGroup;
+
+            // Rank in storage order: the entry a Dictionary without the index would enumerate the
+            // cookie at (a replacement keeps it, a new cookie takes the last freed one). It orders the
+            // header's cookies that tie on every RFC 6265 section 5.4 rule. Set when stored, then fixed.
+            public int Slot;
+
+            // Position in the _cookiesByDomain list; only under the jar's lock.
+            public int DomainIndex;
 
             // Read and written only under the jar's lock (no torn 64-bit access on 32-bit IL2CPP).
             public long LastAccessedTicks;
+        }
+
+        // A domain, or the tail of a host from Start on, as an index key: a lookup probes the parent
+        // domains of the host without allocating their strings. Stored keys have Start 0.
+        private readonly struct DomainTail
+        {
+            public readonly string Text;
+            public readonly int Start;
+            public readonly int Hash;
+
+            public DomainTail(string text, int start, int hash)
+            {
+                Text = text;
+                Start = start;
+                Hash = hash;
+            }
+
+            public DomainTail(string domain)
+                : this(domain, 0, 0)
+            {
+                for (int i = domain.Length - 1; i >= 0; i--)
+                    Hash = ExtendHash(Hash, domain[i]);
+            }
+
+            // Hashes from the last character to the first, so one pass over a host gives the hash of
+            // each of its tails.
+            public static int ExtendHash(int hash, char previous)
+            {
+                return unchecked((hash * 31) + previous);
+            }
+        }
+
+        private sealed class DomainTailComparer : IEqualityComparer<DomainTail>
+        {
+            public static readonly DomainTailComparer Instance = new DomainTailComparer();
+
+            public bool Equals(DomainTail x, DomainTail y)
+            {
+                int length = x.Text.Length - x.Start;
+                return length == y.Text.Length - y.Start
+                       && string.CompareOrdinal(x.Text, x.Start, y.Text, y.Start, length) == 0;
+            }
+
+            public int GetHashCode(DomainTail tail) => tail.Hash;
         }
 
         /// <summary>Creates an empty, bounded cookie jar.</summary>
@@ -291,9 +364,11 @@ namespace TurboHTTP.Middleware
         /// suffix either way. A <c>Domain</c> attribute naming a public suffix is rejected unless it
         /// equals the request host, in which case the cookie becomes host-only (RFC 6265 section 5.3
         /// step 5). It also drives the per-domain limit grouping (see
-        /// <paramref name="maxCookiesPerDomain"/>): it is called for each tail of every stored cookie
-        /// domain, host-only cookies included, once per distinct domain per response. Called under
-        /// the jar's lock; it must be fast, thread-safe and must not call back into the jar.
+        /// <paramref name="maxCookiesPerDomain"/>): it is called for each tail of every cookie domain
+        /// of a response, host-only cookies included, once per distinct domain per response, also for
+        /// a cookie the jar then ignores. Called on the thread that stores the cookies, outside the
+        /// jar's lock, so calls can overlap; it must be fast, thread-safe and must not call back into
+        /// the jar.
         /// </param>
         public CookieJar(int maxCookiesPerDomain = 50, int maxTotalCookies = 3000, Func<string, bool> isPublicSuffix = null)
             : this(maxCookiesPerDomain, maxTotalCookies, isPublicSuffix, useRegisteredPublicSuffixList: true, utcNow: null)
@@ -332,7 +407,7 @@ namespace TurboHTTP.Middleware
         /// </summary>
         /// <param name="isPublicSuffix">
         /// Reports whether a lower-case A-label domain with at least two labels is a public suffix;
-        /// called under a jar's lock, so it must be thread-safe and must not call back into a jar.
+        /// called by any thread that stores cookies, so it must be thread-safe; must not call back into a jar.
         /// </param>
         internal static void RegisterPublicSuffixList(Func<string, bool> isPublicSuffix)
         {
@@ -370,6 +445,21 @@ namespace TurboHTTP.Middleware
             }
         }
 
+        /// <summary>
+        /// Test seam (#762, #769): how many times the jar has looked at a stored cookie while it looked
+        /// for matching, expired, shadowed or least recently used ones.
+        /// </summary>
+        internal long RecordVisits
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _recordVisits;
+                }
+            }
+        }
+
         /// <summary>Number of stored cookies whose domain equals <paramref name="domain"/> (compared case-insensitively in A-label form, leading dot ignored); 0 for a null or blank domain. Thread-safe.</summary>
         public int GetDomainCount(string domain)
         {
@@ -380,14 +470,7 @@ namespace TurboHTTP.Middleware
             var normalizedDomain = NormalizeLookupDomain(domain);
             lock (_lock)
             {
-                int count = 0;
-                foreach (var cookie in _cookies.Values)
-                {
-                    if (string.Equals(cookie.Domain, normalizedDomain, StringComparison.Ordinal))
-                        count++;
-                }
-
-                return count;
+                return _cookiesByDomain.TryGetValue(new DomainTail(normalizedDomain), out var cookies) ? cookies.Count : 0;
             }
         }
 
@@ -416,7 +499,7 @@ namespace TurboHTTP.Middleware
             var key = BuildCookieKey(name, NormalizeLookupDomain(domain), NormalizePath(path));
             lock (_lock)
             {
-                return _cookies.Remove(key);
+                return RemoveUnsafe(key);
             }
         }
 
@@ -428,6 +511,10 @@ namespace TurboHTTP.Middleware
             lock (_lock)
             {
                 _cookies.Clear();
+                _cookiesByDomain.Clear();
+                _limitGroupCounts.Clear();
+                _freeSlots.Clear();
+                _earliestExpiryTicks = long.MaxValue;
             }
         }
 
@@ -522,9 +609,18 @@ namespace TurboHTTP.Middleware
 
             var nowUtc = ResolveUtcNow(null);
             var isPublicSuffix = ResolvePublicSuffixMatcher();
-            var accepted = new List<CookieRecord>();
+            var parsed = new List<CookieRecord>();
             Dictionary<string, string> limitGroups = null;
+            for (int i = 0; i < snapshot.Count; i++)
+            {
+                if (!TryParseSnapshotEntry(snapshot[i], nowUtc, isPublicSuffix, out var cookie, out var isIpHost))
+                    continue;
 
+                cookie.LimitGroup = ResolveLimitGroup(ref limitGroups, cookie.Domain, isIpHost, isPublicSuffix);
+                parsed.Add(cookie);
+            }
+
+            var accepted = new List<CookieRecord>(parsed.Count);
             lock (_lock)
             {
                 RemoveExpiredUnsafe(nowUtc);
@@ -532,22 +628,16 @@ namespace TurboHTTP.Middleware
                 // Accept first, store afterwards: the shadowing check compares with the cookies the jar
                 // held before the call, not with other entries. A Secure cookie and a non-secure one on
                 // a deeper path are a pair an https origin can set, so they must round-trip together.
-                for (int i = 0; i < snapshot.Count; i++)
+                for (int i = 0; i < parsed.Count; i++)
                 {
-                    if (!TryParseSnapshotEntry(snapshot[i], nowUtc, isPublicSuffix, out var cookie, out var isIpHost))
-                        continue;
-
-                    if (!cookie.Secure && ShadowsSecureCookieUnsafe(cookie))
-                        continue;
-
-                    cookie.LimitGroup = ResolveLimitGroup(ref limitGroups, cookie.Domain, isIpHost, isPublicSuffix);
-                    accepted.Add(cookie);
+                    if (parsed[i].Secure || !ShadowsSecureCookieUnsafe(parsed[i]))
+                        accepted.Add(parsed[i]);
                 }
 
                 for (int i = 0; i < accepted.Count; i++)
                     StoreUnsafe(accepted[i]);
 
-                EnforceLimitsUnsafe(nowUtc);
+                EnforceLimitsUnsafe(limitGroups);
             }
         }
 
@@ -654,39 +744,47 @@ namespace TurboHTTP.Middleware
             bool isIpHost = requestUri.HostNameType == UriHostNameType.IPv4 ||
                             requestUri.HostNameType == UriHostNameType.IPv6;
 
+            // Parsing and the public-suffix checks need no jar state, so they run before the lock is
+            // taken: a long response or a slow predicate does not hold up other requests (#769).
             // Every stored domain domain-matches the request host, so one response names at most
             // one domain per label of the host: resolve each limit group once per response.
+            var parsed = new List<CookieRecord>(setCookieHeaders.Count);
             Dictionary<string, string> limitGroups = null;
+            for (int i = 0; i < setCookieHeaders.Count; i++)
+            {
+                var line = setCookieHeaders[i];
+                if (string.IsNullOrWhiteSpace(line))
+                    continue;
+
+                if (!TryParseSetCookie(requestUri, line, nowUtc, isPublicSuffix, out var cookie, out var shouldDelete))
+                    continue;
+
+                if (!shouldDelete)
+                    cookie.LimitGroup = ResolveLimitGroup(ref limitGroups, cookie.Domain, isIpHost, isPublicSuffix);
+
+                parsed.Add(cookie);
+            }
 
             lock (_lock)
             {
                 RemoveExpiredUnsafe(nowUtc);
 
-                for (int i = 0; i < setCookieHeaders.Count; i++)
+                for (int i = 0; i < parsed.Count; i++)
                 {
-                    var line = setCookieHeaders[i];
-                    if (string.IsNullOrWhiteSpace(line))
-                        continue;
-
-                    if (!TryParseSetCookie(requestUri, line, nowUtc, isPublicSuffix, out var cookie, out var shouldDelete))
-                        continue;
+                    var cookie = parsed[i];
 
                     // RFC 6265bis 5.7 ("leave secure cookies alone"): a non-secure origin can neither
                     // create, overwrite nor delete a cookie that shadows an existing Secure cookie.
                     if (!cookie.Secure && !isSecureOrigin && ShadowsSecureCookieUnsafe(cookie))
                         continue;
 
-                    if (shouldDelete)
-                    {
-                        _cookies.Remove(BuildCookieKey(cookie.Name, cookie.Domain, cookie.Path));
-                        continue;
-                    }
-
-                    cookie.LimitGroup = ResolveLimitGroup(ref limitGroups, cookie.Domain, isIpHost, isPublicSuffix);
-                    StoreUnsafe(cookie);
+                    if (cookie.LimitGroup == null)
+                        RemoveUnsafe(cookie.Key);
+                    else
+                        StoreUnsafe(cookie);
                 }
 
-                EnforceLimitsUnsafe(nowUtc);
+                EnforceLimitsUnsafe(limitGroups);
             }
         }
 
@@ -709,6 +807,16 @@ namespace TurboHTTP.Middleware
             if (requestUri == null)
                 throw new ArgumentNullException(nameof(requestUri));
 
+            // An empty jar answers without allocating (#762). A relative URI still fails below.
+            if (requestUri.IsAbsoluteUri)
+            {
+                lock (_lock)
+                {
+                    if (_cookies.Count == 0)
+                        return null;
+                }
+            }
+
             var nowUtc = ResolveUtcNow(utcNowOverride);
             var nowTicks = nowUtc.Ticks;
             // RFC 6265 5.1.2: match on the canonical (A-label) host; a host with no A-label form
@@ -718,44 +826,60 @@ namespace TurboHTTP.Middleware
 
             var path = string.IsNullOrEmpty(requestUri.AbsolutePath) ? "/" : requestUri.AbsolutePath;
             bool isHttps = string.Equals(requestUri.Scheme, "https", StringComparison.OrdinalIgnoreCase);
-            bool sawExpired = false;
-            var matches = new List<CookieRecord>();
+            List<CookieRecord> matches = null;
+            bool severalDomains = false;
 
-            // The lock covers the scan, the last-access stamps and the expired-cookie sweep. A stored
-            // record is never mutated apart from LastAccessedTicks (a replacement is a new record),
-            // so the matches are sorted and serialized outside the lock.
+            // The lock covers the expired-cookie sweep, the lookup and the last-access stamps. The
+            // fields of a stored record that are read below never change (a replacement is a new
+            // record), so the matches are sorted and serialized outside the lock.
             lock (_lock)
             {
-                foreach (var cookie in _cookies.Values)
+                RemoveExpiredUnsafe(nowUtc);
+
+                // RFC 6265 5.1.3: only the host itself and its parent domains, that is its tails after
+                // a dot, can match. Walk them from the shortest; a host-only cookie needs the whole host.
+                int hash = 0;
+                for (int start = host.Length; start >= 0; start--)
                 {
-                    if (cookie.ExpiresAtUtc.HasValue && cookie.ExpiresAtUtc.Value <= nowUtc)
+                    if ((start == 0 || host[start - 1] == '.')
+                        && _cookiesByDomain.TryGetValue(new DomainTail(host, start, hash), out var cookies))
                     {
-                        sawExpired = true;
-                        continue;
+                        int matchesBefore = matches?.Count ?? 0;
+                        _recordVisits += cookies.Count;
+                        foreach (var cookie in cookies)
+                        {
+                            if (cookie.Secure && !isHttps)
+                                continue;
+
+                            if (cookie.HostOnly && start != 0)
+                                continue;
+
+                            if (!PathMatches(path, cookie.Path))
+                                continue;
+
+                            if (!SameSiteAllows(cookie.SameSite, method, isCrossSiteRequest))
+                                continue;
+
+                            cookie.LastAccessedTicks = nowTicks;
+                            (matches ??= new List<CookieRecord>()).Add(cookie);
+                        }
+
+                        severalDomains |= matchesBefore > 0 && matches.Count > matchesBefore;
                     }
 
-                    if (cookie.Secure && !isHttps)
-                        continue;
-
-                    if (!DomainMatches(host, cookie.Domain, cookie.HostOnly))
-                        continue;
-
-                    if (!PathMatches(path, cookie.Path))
-                        continue;
-
-                    if (!SameSiteAllows(cookie.SameSite, method, isCrossSiteRequest))
-                        continue;
-
-                    cookie.LastAccessedTicks = nowTicks;
-                    matches.Add(cookie);
+                    if (start > 0)
+                        hash = DomainTail.ExtendHash(hash, host[start - 1]);
                 }
-
-                if (sawExpired)
-                    RemoveExpiredUnsafe(nowUtc);
             }
 
-            if (matches.Count == 0)
+            if (matches == null)
                 return null;
+
+            // Cookies of different domains can tie on every rule below (same path length, creation-time
+            // and name). List.Sort is not stable, so the order of such cookies depends on its input:
+            // start from the storage order.
+            if (severalDomains)
+                matches.Sort(StorageOrder);
 
             // RFC 6265 section 5.4 step 2: longer paths first, then earlier creation-time first.
             matches.Sort((a, b) =>
@@ -985,13 +1109,15 @@ namespace TurboHTTP.Middleware
                 return false;
             }
 
+            path = NormalizePath(path);
             cookie = new CookieRecord
             {
+                Key = BuildCookieKey(name, domain, path),
                 Name = name,
                 Value = value,
                 Domain = domain,
                 HostOnly = hostOnly,
-                Path = NormalizePath(path),
+                Path = path,
                 ExpiresAtUtc = expiresUtc,
                 Secure = secure,
                 HttpOnly = httpOnly,
@@ -1008,11 +1134,65 @@ namespace TurboHTTP.Middleware
         // refresh. The caller swept expired cookies, so only a live cookie passes its time on.
         private void StoreUnsafe(CookieRecord cookie)
         {
-            var key = BuildCookieKey(cookie.Name, cookie.Domain, cookie.Path);
-            if (_cookies.TryGetValue(key, out var replaced))
+            if (_cookies.TryGetValue(cookie.Key, out var replaced))
+            {
                 cookie.CreatedAtUtc = replaced.CreatedAtUtc;
+                cookie.Slot = replaced.Slot;
+            }
+            else
+            {
+                cookie.Slot = _freeSlots.Count > 0 ? _freeSlots.Pop() : _cookies.Count;
+            }
 
-            _cookies[key] = cookie;
+            _cookies[cookie.Key] = cookie;
+
+            var domain = new DomainTail(cookie.Domain);
+            if (!_cookiesByDomain.TryGetValue(domain, out var cookies))
+            {
+                cookies = new List<CookieRecord>();
+                _cookiesByDomain.Add(domain, cookies);
+            }
+
+            cookie.DomainIndex = cookies.Count;
+            cookies.Add(cookie);
+            _limitGroupCounts.TryGetValue(cookie.LimitGroup, out var groupCount);
+            _limitGroupCounts[cookie.LimitGroup] = groupCount + 1;
+
+            // After the new record is in, so a list that holds only this cookie is not dropped.
+            if (replaced != null)
+                RemoveFromIndexUnsafe(replaced);
+
+            if (cookie.ExpiresAtUtc.HasValue)
+                _earliestExpiryTicks = Math.Min(_earliestExpiryTicks, cookie.ExpiresAtUtc.Value.Ticks);
+        }
+
+        private bool RemoveUnsafe(string key)
+        {
+            if (!_cookies.Remove(key, out var removed))
+                return false;
+
+            _freeSlots.Push(removed.Slot);
+            RemoveFromIndexUnsafe(removed);
+            return true;
+        }
+
+        private void RemoveFromIndexUnsafe(CookieRecord cookie)
+        {
+            var domain = new DomainTail(cookie.Domain);
+            var cookies = _cookiesByDomain[domain];
+            int last = cookies.Count - 1;
+            var moved = cookies[last];
+            cookies[cookie.DomainIndex] = moved;
+            moved.DomainIndex = cookie.DomainIndex;
+            cookies.RemoveAt(last);
+            if (last == 0)
+                _cookiesByDomain.Remove(domain);
+
+            int groupCount = _limitGroupCounts[cookie.LimitGroup] - 1;
+            if (groupCount == 0)
+                _limitGroupCounts.Remove(cookie.LimitGroup);
+            else
+                _limitGroupCounts[cookie.LimitGroup] = groupCount;
         }
 
         // GetLimitGroup, resolved once per distinct domain of one call.
@@ -1032,63 +1212,81 @@ namespace TurboHTTP.Middleware
             return limitGroup;
         }
 
-        private void EnforceLimitsUnsafe(DateTime nowUtc)
+        // Brings the jar back within its limits after a call stored cookies of the given groups (the
+        // values of the ResolveLimitGroup memo; null when it stored none). Every other group is within
+        // its limit since the call that last stored into it.
+        private void EnforceLimitsUnsafe(Dictionary<string, string> storedLimitGroups)
         {
-            // Same clock as the rest of the store (utcNowOverride), never the wall clock.
-            RemoveExpiredUnsafe(nowUtc);
-
-            // RFC 6265 section 5.3: expired cookies go first, then the excess cookies of a domain
-            // that holds more than its share, and only then any cookie to meet the total limit.
+            // RFC 6265 section 5.3: expired cookies go first (the caller swept them and stores only
+            // live ones), then the excess cookies of a domain that holds more than its share, and only
+            // then any cookie to meet the total limit.
             // Trimming per domain first keeps one site from evicting every other site's cookies.
             // The per-domain count groups by registrable domain (LimitGroup) so a response cannot
             // multiply its share by setting cookies on every parent domain of a deep host.
-            var groupCounts = new Dictionary<string, int>(StringComparer.Ordinal);
-            foreach (var cookie in _cookies.Values)
+            if (AnyOverDomainLimitUnsafe(storedLimitGroups))
             {
-                groupCounts.TryGetValue(cookie.LimitGroup, out var count);
-                groupCounts[cookie.LimitGroup] = count + 1;
-            }
+                // One scan however many groups are over.
+                var overLimit = new Dictionary<string, List<CookieRecord>>(StringComparer.Ordinal);
+                _recordVisits += _cookies.Count;
+                foreach (var cookie in _cookies.Values)
+                {
+                    int count = _limitGroupCounts[cookie.LimitGroup];
+                    if (count <= _maxCookiesPerDomain)
+                        continue;
 
-            foreach (var pair in groupCounts)
-            {
-                if (pair.Value > _maxCookiesPerDomain)
-                    EvictLeastRecentlyUsedUnsafe(pair.Key, pair.Value - _maxCookiesPerDomain);
+                    if (!overLimit.TryGetValue(cookie.LimitGroup, out var group))
+                    {
+                        group = new List<CookieRecord>(count);
+                        overLimit.Add(cookie.LimitGroup, group);
+                    }
+
+                    group.Add(cookie);
+                }
+
+                foreach (var pair in overLimit)
+                    EvictLeastRecentlyUsedUnsafe(pair.Value, pair.Value.Count - _maxCookiesPerDomain);
             }
 
             if (_cookies.Count > _maxTotalCookies)
-                EvictLeastRecentlyUsedUnsafe(group: null, _cookies.Count - _maxTotalCookies);
+            {
+                _recordVisits += _cookies.Count;
+                EvictLeastRecentlyUsedUnsafe(new List<CookieRecord>(_cookies.Values), _cookies.Count - _maxTotalCookies);
+            }
+        }
+
+        private bool AnyOverDomainLimitUnsafe(Dictionary<string, string> limitGroups)
+        {
+            if (limitGroups == null)
+                return false;
+
+            foreach (var pair in limitGroups)
+            {
+                if (_limitGroupCounts.TryGetValue(pair.Value, out var count) && count > _maxCookiesPerDomain)
+                    return true;
+            }
+
+            return false;
         }
 
         /// <summary>
-        /// Removes the <paramref name="count"/> least recently used cookies of <paramref name="group"/>
-        /// (every cookie when null): last access, then creation time, then key, so the order is
-        /// deterministic. One sort per call instead of a scan per evicted cookie.
+        /// Removes the <paramref name="count"/> least recently used of <paramref name="candidates"/>:
+        /// last access, then creation time, then key, so the order is deterministic. One sort per call
+        /// instead of a scan per evicted cookie.
         /// </summary>
-        private void EvictLeastRecentlyUsedUnsafe(string group, int count)
+        private void EvictLeastRecentlyUsedUnsafe(List<CookieRecord> candidates, int count)
         {
-            var candidates = new List<KeyValuePair<string, CookieRecord>>();
-            foreach (var pair in _cookies)
-            {
-                if (group == null || string.Equals(pair.Value.LimitGroup, group, StringComparison.Ordinal))
-                    candidates.Add(pair);
-            }
-
             candidates.Sort(LeastRecentlyUsedFirst);
-
-            int evict = Math.Min(count, candidates.Count);
-            for (int i = 0; i < evict; i++)
-                _cookies.Remove(candidates[i].Key);
+            for (int i = 0; i < count; i++)
+                RemoveUnsafe(candidates[i].Key);
         }
 
-        private static int CompareLeastRecentlyUsedFirst(
-            KeyValuePair<string, CookieRecord> x,
-            KeyValuePair<string, CookieRecord> y)
+        private static int CompareLeastRecentlyUsedFirst(CookieRecord x, CookieRecord y)
         {
-            int byAccess = x.Value.LastAccessedTicks.CompareTo(y.Value.LastAccessedTicks);
+            int byAccess = x.LastAccessedTicks.CompareTo(y.LastAccessedTicks);
             if (byAccess != 0)
                 return byAccess;
 
-            int byCreation = x.Value.CreatedAtUtc.CompareTo(y.Value.CreatedAtUtc);
+            int byCreation = x.CreatedAtUtc.CompareTo(y.CreatedAtUtc);
             if (byCreation != 0)
                 return byCreation;
 
@@ -1168,15 +1366,29 @@ namespace TurboHTTP.Middleware
 
         private void RemoveExpiredUnsafe(DateTime nowUtc)
         {
-            var expiredKeys = new List<string>();
-            foreach (var pair in _cookies)
+            if (nowUtc.Ticks < _earliestExpiryTicks)
+                return;
+
+            List<CookieRecord> expired = null;
+            long earliestExpiryTicks = long.MaxValue;
+            _recordVisits += _cookies.Count;
+            foreach (var cookie in _cookies.Values)
             {
-                if (pair.Value.ExpiresAtUtc.HasValue && pair.Value.ExpiresAtUtc.Value <= nowUtc)
-                    expiredKeys.Add(pair.Key);
+                if (!cookie.ExpiresAtUtc.HasValue)
+                    continue;
+
+                if (cookie.ExpiresAtUtc.Value <= nowUtc)
+                    (expired ??= new List<CookieRecord>()).Add(cookie);
+                else
+                    earliestExpiryTicks = Math.Min(earliestExpiryTicks, cookie.ExpiresAtUtc.Value.Ticks);
             }
 
-            for (int i = 0; i < expiredKeys.Count; i++)
-                _cookies.Remove(expiredKeys[i]);
+            _earliestExpiryTicks = earliestExpiryTicks;
+            if (expired == null)
+                return;
+
+            for (int i = 0; i < expired.Count; i++)
+                RemoveUnsafe(expired[i].Key);
         }
 
         private static bool DomainMatches(string host, string cookieDomain, bool hostOnly)
@@ -1414,15 +1626,27 @@ namespace TurboHTTP.Middleware
 
         private bool ShadowsSecureCookieUnsafe(CookieRecord candidate)
         {
-            foreach (var existing in _cookies.Values)
+            // Both directions: a subdomain of the candidate's domain overlaps it too, so the check
+            // compares every stored domain, but looks only at the cookies of those that overlap.
+            foreach (var pair in _cookiesByDomain)
             {
-                if (!existing.Secure || !string.Equals(existing.Name, candidate.Name, StringComparison.Ordinal))
+                var domain = pair.Key.Text;
+                if (!DomainMatches(domain, candidate.Domain, hostOnly: false)
+                    && !DomainMatches(candidate.Domain, domain, hostOnly: false))
+                {
                     continue;
+                }
 
-                bool domainsOverlap = DomainMatches(existing.Domain, candidate.Domain, hostOnly: false)
-                                      || DomainMatches(candidate.Domain, existing.Domain, hostOnly: false);
-                if (domainsOverlap && PathMatches(candidate.Path, existing.Path))
-                    return true;
+                _recordVisits += pair.Value.Count;
+                foreach (var existing in pair.Value)
+                {
+                    if (existing.Secure
+                        && string.Equals(existing.Name, candidate.Name, StringComparison.Ordinal)
+                        && PathMatches(candidate.Path, existing.Path))
+                    {
+                        return true;
+                    }
+                }
             }
 
             return false;
