@@ -56,9 +56,22 @@ namespace TurboHTTP.WebSocket
             return buffer;
         }
 
+        /// <summary>
+        /// Sends valid UTF-8 as a text message. The bytes are copied into a pooled buffer before this returns, as the
+        /// string overload encodes them, so the caller may reuse its buffer while the send waits (#1114).
+        /// </summary>
         public Task SendTextAsync(ReadOnlyMemory<byte> utf8Payload, CancellationToken ct)
         {
-            return SendMessageAsync(WebSocketOpcode.Text, utf8Payload, ct);
+            if (utf8Payload.IsEmpty)
+                return SendMessageAsync(WebSocketOpcode.Text, utf8Payload, ct);
+
+            byte[] pooledPayload = ByteArrayPool.Rent(utf8Payload.Length);
+            utf8Payload.CopyTo(pooledPayload);
+            return SendMessageAsync(
+                WebSocketOpcode.Text,
+                new ReadOnlyMemory<byte>(pooledPayload, 0, utf8Payload.Length),
+                ct,
+                pooledPayload);
         }
 
         public Task SendBinaryAsync(ReadOnlyMemory<byte> payload, CancellationToken ct)

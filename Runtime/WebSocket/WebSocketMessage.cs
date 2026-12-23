@@ -86,6 +86,31 @@ namespace TurboHTTP.WebSocket
                 ByteArrayPool.Return(buffer);
         }
 
+        /// <summary>
+        /// Hands the payload over as an array the caller owns and disposes the message. An unpooled buffer of exactly the
+        /// payload's size, as a detached copy has, is handed over itself; a pooled or larger one is copied (#948). An
+        /// empty array for an empty or disposed message; of racing calls and disposals one claims the buffer.
+        /// </summary>
+        internal byte[] TakeArray()
+        {
+            int length = Volatile.Read(ref _length);
+            var buffer = Interlocked.Exchange(ref _buffer, null);
+            if (buffer == null)
+                return Array.Empty<byte>();
+
+            Volatile.Write(ref _length, 0);
+
+            if (!_returnToPool && buffer.Length == length)
+                return buffer;
+
+            byte[] payload = length == 0 ? Array.Empty<byte>() : new byte[length];
+            Buffer.BlockCopy(buffer, 0, payload, 0, length);
+            if (_returnToPool)
+                ByteArrayPool.Return(buffer);
+
+            return payload;
+        }
+
         /// <summary>Copies <paramref name="source"/> into a message that does not share its pooled buffer, so the copy stays valid after <paramref name="source"/> is disposed.</summary>
         public static WebSocketMessage CreateDetachedCopy(WebSocketMessage source)
         {

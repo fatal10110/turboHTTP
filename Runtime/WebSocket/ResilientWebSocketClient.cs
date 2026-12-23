@@ -10,7 +10,7 @@ namespace TurboHTTP.WebSocket
     /// <summary>
     /// IWebSocketClient wrapper with automatic reconnect support.
     /// </summary>
-    public sealed class ResilientWebSocketClient : IWebSocketClient, IWebSocketReconnectEvents
+    public sealed class ResilientWebSocketClient : IWebSocketClient, IWebSocketReconnectEvents, IUtf8TextSender
     {
         private readonly object _sync = new object();
         private readonly IWebSocketTransport _providedTransport;
@@ -297,6 +297,22 @@ namespace TurboHTTP.WebSocket
             try
             {
                 await client.SendAsync(message, ct).ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException ex)
+            {
+                throw CreateReplacedClientException(ex);
+            }
+        }
+
+        /// <inheritdoc />
+        async Task IUtf8TextSender.SendUtf8TextAsync(ReadOnlyMemory<byte> utf8Text, CancellationToken ct)
+        {
+            ThrowIfDisposed();
+
+            var client = RequireOpenClient();
+            try
+            {
+                await Utf8TextSender.SendAsync(client, utf8Text, ct).ConfigureAwait(false);
             }
             catch (ObjectDisposedException ex)
             {

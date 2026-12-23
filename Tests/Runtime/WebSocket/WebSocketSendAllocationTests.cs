@@ -50,7 +50,7 @@ namespace TurboHTTP.Tests.WebSocket
             });
         }
 
-        private static void RunConnected(Action<WebSocketClient, HeldWriteStream> test)
+        internal static void RunConnected(Action<WebSocketClient, HeldWriteStream> test)
         {
             AssertAsync.Run(async () =>
             {
@@ -73,7 +73,7 @@ namespace TurboHTTP.Tests.WebSocket
         }
 
         /// <summary>From <see cref="HoldWrites"/> on, a write is discarded and pends until <see cref="CompleteWrite"/>.</summary>
-        private sealed class HeldWriteStream : DelegatingClientStream
+        internal sealed class HeldWriteStream : DelegatingClientStream
         {
             // Created up front, so the stream allocates nothing while a send is measured.
             private readonly TaskCompletionSource<bool>[] _writes = new TaskCompletionSource<bool>[1024];

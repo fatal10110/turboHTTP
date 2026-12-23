@@ -160,6 +160,8 @@ namespace TurboHTTP.Tests.UnityModule
 
         public void EmitMessage(string text) => OnMessage?.Invoke(CreateTextMessage(text));
 
+        public void EmitMessage(WebSocketMessage message) => OnMessage?.Invoke(message);
+
         public void EmitError(string message) =>
             OnError?.Invoke(new WebSocketException(WebSocketError.ConnectionClosed, message));
 

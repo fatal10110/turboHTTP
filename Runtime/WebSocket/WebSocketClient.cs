@@ -11,7 +11,7 @@ namespace TurboHTTP.WebSocket
     /// <summary>
     /// Default WebSocket client implementation backed by <see cref="WebSocketConnection"/>.
     /// </summary>
-    public sealed class WebSocketClient : IWebSocketClient
+    public sealed class WebSocketClient : IWebSocketClient, IUtf8TextSender
     {
         private readonly object _sync = new object();
         private readonly IWebSocketTransport _providedTransport;
@@ -343,6 +343,21 @@ namespace TurboHTTP.WebSocket
             catch (Exception ex)
             {
                 // Not async, so a pending send boxes no state machine here (#1120); the task still reports the failure.
+                return Task.FromException(ex);
+            }
+        }
+
+        /// <inheritdoc />
+        Task IUtf8TextSender.SendUtf8TextAsync(ReadOnlyMemory<byte> utf8Text, CancellationToken ct)
+        {
+            try
+            {
+                ThrowIfDisposed();
+
+                return RequireSendableConnection().SendTextAsync(utf8Text, ct);
+            }
+            catch (Exception ex)
+            {
                 return Task.FromException(ex);
             }
         }

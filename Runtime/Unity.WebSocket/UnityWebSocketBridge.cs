@@ -13,7 +13,7 @@ namespace TurboHTTP.Unity.WebSocket
     /// <summary>
     /// Main-thread dispatch bridge for IWebSocketClient.
     /// </summary>
-    public sealed class UnityWebSocketBridge : IWebSocketClient, IWebSocketReconnectEvents
+    public sealed class UnityWebSocketBridge : IWebSocketClient, IWebSocketReconnectEvents, IUtf8TextSender
     {
         private readonly IWebSocketClient _client;
         private readonly IWebSocketReconnectEvents _reconnectEvents;
@@ -181,6 +181,13 @@ namespace TurboHTTP.Unity.WebSocket
         {
             ThrowIfDisposed();
             return _client.SendAsync(message, ct);
+        }
+
+        /// <inheritdoc />
+        Task IUtf8TextSender.SendUtf8TextAsync(ReadOnlyMemory<byte> utf8Text, CancellationToken ct)
+        {
+            ThrowIfDisposed();
+            return Utf8TextSender.SendAsync(_client, utf8Text, ct);
         }
 
         /// <inheritdoc />
