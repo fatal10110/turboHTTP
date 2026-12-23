@@ -20,7 +20,7 @@ namespace TurboHTTP.Transport.Http1
     // mapping, the trailers task, and settling the connection exactly once through a callback (#675).
     internal sealed class Http11ResponseBodySource : IResponseBodySource
     {
-        private const int DefaultDrainBufferBytes = 64 * 1024;
+        private const int DefaultDrainReadBytes = 64 * 1024;
         private const int BufferedDrainReuseThresholdBytes = 64 * 1024;
         private const int ChunkedDrainWireBudgetMultiplier = 5;
         private static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(2);
@@ -51,7 +51,7 @@ namespace TurboHTTP.Transport.Http1
         private readonly long? _length;
         private readonly TaskCompletionSource<HttpHeaders> _trailersSource;
         private readonly object _tokenLock = new object();
-        private readonly int _drainBufferBytes;
+        private readonly int _drainReadBytes;
         private readonly int _bufferedDrainReuseThresholdBytes;
         // StreamingOptions.StreamingResponseIdleTimeoutMs for a streamed body (0: off). Each read arms
         // _idleReadTokenSource (linked to that read's token) for this long and disarms it when the read
@@ -71,8 +71,11 @@ namespace TurboHTTP.Transport.Http1
         private CancellationTokenSource _idleReadTokenSource;
         private CancellationToken _idleReadParentToken;
 
-        /// <summary>Size of the drain buffer: <see cref="StreamingOptions.DefaultStreamingReceiveBufferBytes"/>, 64 KiB without options (#637).</summary>
-        internal int DrainBufferBytes => _drainBufferBytes;
+        /// <summary>
+        /// Most bytes one drain read discards: <see cref="StreamingOptions.DefaultStreamingReceiveBufferBytes"/>,
+        /// 64 KiB without options (#637). They are discarded inside the reader: a drain rents no buffer (#638).
+        /// </summary>
+        internal int DrainReadBytes => _drainReadBytes;
 
         /// <summary>
         /// A body whose connection is <paramref name="lease"/>: returned to the pool after a complete
@@ -131,7 +134,7 @@ namespace TurboHTTP.Transport.Http1
             _transportLifetimeToken = transportLifetimeToken;
             _requestTimeout = requestTimeout;
             _idleReadTimeoutMs = idleReadTimeoutMs > 0 ? idleReadTimeoutMs : 0;
-            _drainBufferBytes = streamingOptions?.DefaultStreamingReceiveBufferBytes ?? DefaultDrainBufferBytes;
+            _drainReadBytes = streamingOptions?.DefaultStreamingReceiveBufferBytes ?? DefaultDrainReadBytes;
             _bufferedDrainReuseThresholdBytes = streamingOptions?.BufferedDrainReuseThresholdBytes ?? BufferedDrainReuseThresholdBytes;
             if (head.BodyKind == Http11ResponseBodyKind.Chunked)
             {
@@ -187,12 +190,21 @@ namespace TurboHTTP.Transport.Http1
             return false;
         }
 
-        public async ValueTask<int> ReadAsync(Memory<byte> destination, CancellationToken ct)
+        public ValueTask<int> ReadAsync(Memory<byte> destination, CancellationToken ct) =>
+            ReadOrDiscardAsync(destination, destination.Length, ct);
+
+        // A drain read: ReadAsync in every respect (gate, tokens, idle timer, failure mapping), but the
+        // bytes are dropped inside the reader instead of copied out (#638).
+        private ValueTask<int> DiscardAsync(int maxBytes, CancellationToken ct) =>
+            ReadOrDiscardAsync(default, maxBytes, ct);
+
+        // `destination` holds `count` bytes, or is empty when the bytes are discarded.
+        private async ValueTask<int> ReadOrDiscardAsync(Memory<byte> destination, int count, CancellationToken ct)
         {
             ThrowIfClosed();
             Interlocked.Exchange(ref _hasReadData, 1);
 
-            if (destination.IsEmpty)
+            if (count == 0)
                 return 0;
 
             if (Volatile.Read(ref _terminalState) == 1)
@@ -217,8 +229,10 @@ namespace TurboHTTP.Transport.Http1
                             readToken = idleSource.Token;
                     }
 
-                    var read = await _decoder.ReadAsync(destination, readToken, ct)
-                        .ConfigureAwait(false);
+                    var pending = destination.IsEmpty
+                        ? _decoder.DiscardAsync(count, readToken, ct)
+                        : _decoder.ReadAsync(destination, readToken, ct);
+                    var read = await pending.ConfigureAwait(false);
                     if (idleSource != null)
                         DisarmIdleReadTimer(idleSource);
 
@@ -260,19 +274,11 @@ namespace TurboHTTP.Transport.Http1
 
             Interlocked.Exchange(ref _hasReadData, 1);
 
-            var buffer = ByteArrayPool.Rent(_drainBufferBytes);
-            try
+            while (Volatile.Read(ref _terminalState) == 0)
             {
-                while (Volatile.Read(ref _terminalState) == 0)
-                {
-                    var read = await ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false);
-                    if (read == 0)
-                        break;
-                }
-            }
-            finally
-            {
-                ByteArrayPool.Return(buffer);
+                var read = await DiscardAsync(_drainReadBytes, ct).ConfigureAwait(false);
+                if (read == 0)
+                    break;
             }
         }
 
@@ -389,33 +395,25 @@ namespace TurboHTTP.Transport.Http1
                 return false;
             }
 
-            var buffer = ByteArrayPool.Rent(Math.Min(_drainBufferBytes, _bufferedDrainReuseThresholdBytes));
             long remainingBudget = _bufferedDrainReuseThresholdBytes;
-            try
+            while (Volatile.Read(ref _terminalState) == 0)
             {
-                while (Volatile.Read(ref _terminalState) == 0)
-                {
-                    if (remainingBudget <= 0)
-                        return false;
+                if (remainingBudget <= 0)
+                    return false;
 
-                    var maxDecodedRead = GetMaxDrainReadBytes(remainingBudget);
-                    if (maxDecodedRead <= 0)
-                        return false;
+                var maxDecodedRead = GetMaxDrainReadBytes(remainingBudget);
+                if (maxDecodedRead <= 0)
+                    return false;
 
-                    var toRead = (int)Math.Min(buffer.Length, maxDecodedRead);
-                    var read = await ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
-                    if (read == 0)
-                        return true;
+                var toRead = (int)Math.Min(_drainReadBytes, maxDecodedRead);
+                var read = await DiscardAsync(toRead, ct).ConfigureAwait(false);
+                if (read == 0)
+                    return true;
 
-                    remainingBudget -= GetDrainBudgetCharge(read);
-                }
-
-                return Volatile.Read(ref _terminalState) == 1;
+                remainingBudget -= GetDrainBudgetCharge(read);
             }
-            finally
-            {
-                ByteArrayPool.Return(buffer);
-            }
+
+            return Volatile.Read(ref _terminalState) == 1;
         }
 
         /// <summary>
@@ -425,15 +423,13 @@ namespace TurboHTTP.Transport.Http1
         /// socket already holds bytes for it (Socket.Available): those need no peer, and the 2 s drain
         /// timeout bounds a TLS record whose rest has not arrived. A complete message settled the
         /// connection reusable; otherwise the body is closed. A read that would wait is left pending:
-        /// <see cref="CloseBody"/> disposes the reader, which fails it at once (#656), and the drain
-        /// buffer belongs to that read until it ends (a read that won the race against the dispose may
-        /// still copy into it). The body is closed before the timeout source is disposed.
+        /// <see cref="CloseBody"/> disposes the reader, which fails it at once (#656) and leaves the buffer
+        /// it reads into, the reader's own (#638), to the GC. The body is closed before the timeout source
+        /// is disposed.
         /// </summary>
         private async ValueTask DisposeChunkedAsync()
         {
-            var buffer = ByteArrayPool.Rent(Math.Min(_drainBufferBytes, _bufferedDrainReuseThresholdBytes));
             long remainingBudget = _bufferedDrainReuseThresholdBytes;
-            bool bufferOwnedByRead = false;
             CancellationTokenSource timeoutCts = null;
             try
             {
@@ -452,12 +448,13 @@ namespace TurboHTTP.Transport.Http1
                         readToken = timeoutCts.Token;
                     }
 
-                    var toRead = (int)Math.Min(buffer.Length, maxDecodedRead);
-                    var pending = ReadAsync(buffer.AsMemory(0, toRead), readToken);
+                    var toRead = (int)Math.Min(_drainReadBytes, maxDecodedRead);
+                    var pending = DiscardAsync(toRead, readToken);
                     if (!pending.IsCompleted && !socketHasBytes)
                     {
-                        bufferOwnedByRead = true;
-                        ReturnBufferWhenReadEnds(pending, buffer);
+                        // Consumes the ValueTask once and observes the fault the dispose gives it, so it
+                        // never reaches TaskScheduler.UnobservedTaskException.
+                        AbandonableTask.Observe(pending.AsTask());
                         break;
                     }
 
@@ -478,8 +475,6 @@ namespace TurboHTTP.Transport.Http1
             finally
             {
                 timeoutCts?.Dispose();
-                if (!bufferOwnedByRead)
-                    ByteArrayPool.Return(buffer);
             }
         }
 
@@ -520,22 +515,6 @@ namespace TurboHTTP.Transport.Http1
                 : new CancellationTokenSource();
             source.CancelAfter(DrainTimeout);
             return source;
-        }
-
-        private static void ReturnBufferWhenReadEnds(ValueTask<int> pending, byte[] buffer)
-        {
-            // Consumes the ValueTask once; runs inline when it already ended. Reading Exception marks a
-            // fault observed, so it never reaches TaskScheduler.UnobservedTaskException.
-            _ = pending.AsTask().ContinueWith(
-                static (task, state) =>
-                {
-                    _ = task.Exception;
-                    ByteArrayPool.Return((byte[])state);
-                },
-                buffer,
-                CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default);
         }
 
         private long GetDrainBudgetCharge(int decodedBytesRead)

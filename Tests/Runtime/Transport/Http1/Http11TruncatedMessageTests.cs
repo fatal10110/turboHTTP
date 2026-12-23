@@ -154,8 +154,9 @@ namespace TurboHTTP.Tests.Transport.Http1
                 _bytesPerRead = bytesPerRead;
             }
 
-            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
-                base.ReadAsync(buffer, offset, Math.Min(count, _bytesPerRead), cancellationToken);
+            // Every MemoryStream read overload ends here, for a subclass too.
+            public override int Read(byte[] buffer, int offset, int count) =>
+                base.Read(buffer, offset, Math.Min(count, _bytesPerRead));
         }
     }
 }
