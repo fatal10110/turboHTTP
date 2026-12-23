@@ -34,8 +34,10 @@ recorded in the PR and in this table.
 | `TurboHTTP.Complete` | Core, Transport, WebSocket, WebSocket.Transport, Unity.WebSocket, Retry, Cache, Auth, Observability, Files, Unity, Testing, RateLimit, JSON, Middleware | aggregation asmdef plus the startup defaults that need both UnityEngine and optional modules, all in `Runtime/Bootstrap/`: `TurboHttpBootstrap` (default transport and JSON-bridge registration, `[AlwaysLinkAssembly]` in `AssemblyInfo.cs`, #216) and `JsonUtilitySerializer` (public `IJsonSerializer` over `UnityEngine.JsonUtility`, namespace `TurboHTTP.JSON`, #271). The bootstrap installs it as the default only when no custom serializer is registered (`RegisterAsDefaultIfBuiltIn`), so a project's own serializer is kept. `TurboHTTP.JSON` itself stays engine-free (LiteJson) for projects without Complete. Omits the optional `Transport.BouncyCastle`, `UniTask` and `UniTask.WebSocket` |
 
 - String references in asmdefs, never GUIDs. Namespaces are `TurboHTTP.<Module>`, enforced by `check_repo.py namespace`; the reasoned exceptions are listed in `NAMESPACE_EXCEPTIONS` (#809).
-- Modules reach `Core.Internal` through `InternalsVisibleTo` in `Runtime/Core/AssemblyInfo.cs`; third-party
-  interceptors cannot (#76). Do not widen that list casually.
+- Modules reach `Core.Internal` through `InternalsVisibleTo` in `Runtime/Core/AssemblyInfo.cs`. Do
+  not widen that list casually. Third-party interceptors have public members instead (#76, #1698):
+  `UHttpRequest.CreateDerived`, `RequestContext.DispatchDerivedAsync` and `DiscardResponseBodyAsync`, described
+  in [`WritingInterceptors.md`](../../../Documentation~/Modules/WritingInterceptors.md).
 - Auth reaches JSON through a registration slot (`ProjectJsonBridge` in Core: `TurboHTTP.JSON` registers itself at startup, `Runtime/JSON/link.xml`), a hidden dependency without reflection (#67): without registration, JSON calls fail.
 
 ## Request pipeline
@@ -110,9 +112,10 @@ recorded in the PR and in this table.
   leave every completion source resolved; handler faults are wrapped in `HandlerCallbackException`,
   never re-reported to the same handler, and never tear down a shared HTTP/2 connection.
 - **Request mutation.** `UHttpRequest.With*` mutates in place. Interceptors that rewrite a request
-  use `CopyWithSharedContent()` (same dispatch) or `Clone()` (detached), call
-  `context.UpdateRequest(...)`, restore the original in `finally`, and dispose the copy if `next()`
-  throws. Stream bodies cannot be detached-cloned.
+  send a `CreateDerived()` copy (own headers and metadata, shared body) with
+  `context.DispatchDerivedAsync(...)`, which puts the copy on the context, restores the original
+  afterwards and disposes the copy if the dispatch fails. `Clone()` is for a separate request; a
+  single-use stream body cannot be cloned, a factory body can.
 - **Body wrappers** (decompression, tee, observed, plugins) delegate `DrainAsync`, `Abort`,
   `GetTrailersAsync` and `TryGetBufferedData`. Logging, metrics, monitor and cache completion hook on
   `DisposeAsync`, not EOF; a cache commit needs natural EOF plus trailers.
