@@ -121,7 +121,8 @@ namespace TurboHTTP.Transport.Http1
             if (head == null)
                 throw new ArgumentNullException(nameof(head));
 
-            _decoder = new Http11BodyDecoder(head.TransferReaderOwnership(), head.BodyKind, head.ContentLength);
+            _decoder = new Http11BodyDecoder(
+                head.TransferReaderOwnership(), head.BodyKind, head.ContentLength, streamingOptions);
             _settleConnection = settleConnection;
             _settleState = settleState;
             _bodyKind = head.BodyKind;

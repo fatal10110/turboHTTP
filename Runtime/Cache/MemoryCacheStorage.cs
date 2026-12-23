@@ -11,8 +11,8 @@ namespace TurboHTTP.Cache
     /// Thread-safe in-memory cache with bounded size and LRU eviction. Defaults: 100 entries and 10 MiB.
     /// </summary>
     /// <remarks>
-    /// <see cref="GetAsync"/> and <see cref="SetAsync"/> clone the entry, so callers and the storage never share
-    /// mutable state.
+    /// <see cref="SetAsync"/> keeps a read-only copy of the entry and <see cref="GetAsync"/> returns that copy itself, so
+    /// callers and the storage never share mutable state.
     /// Entries leave only through the entry/size bounds (least recently used first) or explicit
     /// removal. Freshness is the cache middleware's decision: a stale entry with a validator is kept
     /// for conditional revalidation (RFC 9111 section 4.3).
@@ -36,7 +36,8 @@ namespace TurboHTTP.Cache
 
         private sealed class CacheSlot
         {
-            public CacheEntry Entry;
+            // Holds the stored read-only entry; one completed task serves every GetAsync.
+            public Task<CacheEntry> EntryTask;
             public LinkedListNode<string> LruNode;
             public long SizeBytes;
         }
@@ -62,8 +63,9 @@ namespace TurboHTTP.Cache
         internal int MaxEntries => _maxEntries;
 
         /// <summary>
-        /// Gets a copy of the entry for <paramref name="key"/> and marks it most recently used. Returns null when missing.
-        /// The caller owns the returned clone; mutating it does not change the stored entry.
+        /// Gets the entry for <paramref name="key"/> and marks it most recently used. Returns null when missing.
+        /// The entry is the stored one, shared by every caller and read-only: changing its headers or trailers throws
+        /// <see cref="InvalidOperationException"/>. Use <see cref="CacheEntry.Clone"/> for a copy to change.
         /// </summary>
         /// <remarks>Completes synchronously, like every operation of this storage.</remarks>
         /// <exception cref="ArgumentException"><paramref name="key"/> is null or empty.</exception>
@@ -85,7 +87,7 @@ namespace TurboHTTP.Cache
                     return MissingEntryTask;
 
                 TouchUnsafe(slot);
-                return Task.FromResult(slot.Entry.Clone());
+                return slot.EntryTask;
             }
         }
 
@@ -108,8 +110,8 @@ namespace TurboHTTP.Cache
                 return Task.FromCanceled(cancellationToken);
 
             // The copy and the size estimate are taken outside the lock.
-            var normalized = EnsureKey(entry, key);
-            var entrySizeBytes = EstimateEntrySizeBytes(normalized);
+            var stored = entry.ToReadOnly(key);
+            var entrySizeBytes = EstimateEntrySizeBytes(stored);
 
             lock (_lock)
             {
@@ -135,7 +137,7 @@ namespace TurboHTTP.Cache
 
                 _entries[key] = new CacheSlot
                 {
-                    Entry = normalized,
+                    EntryTask = Task.FromResult(stored),
                     LruNode = node,
                     SizeBytes = entrySizeBytes
                 };
@@ -242,29 +244,6 @@ namespace TurboHTTP.Cache
             {
                 _disposed = true;
             }
-        }
-
-        private static CacheEntry EnsureKey(CacheEntry entry, string key)
-        {
-            if (string.Equals(entry.Key, key, StringComparison.Ordinal))
-                return entry.Clone();
-
-            return new CacheEntry(
-                key: key,
-                statusCode: entry.StatusCode,
-                headers: entry.Headers,
-                body: entry.Body,
-                cachedAtUtc: entry.CachedAtUtc,
-                expiresAtUtc: entry.ExpiresAtUtc,
-                eTag: entry.ETag,
-                lastModified: entry.LastModified,
-                responseUrl: entry.ResponseUrl,
-                varyHeaders: entry.VaryHeaders,
-                varyKey: entry.VaryKey,
-                staleWhileRevalidate: entry.StaleWhileRevalidate,
-                alwaysValidate: entry.AlwaysValidate,
-                noStaleReuse: entry.NoStaleReuse,
-                trailers: entry.Trailers).WithMonotonicAnchorOf(entry);
         }
 
         internal static long EstimateEntrySizeBytes(CacheEntry entry)

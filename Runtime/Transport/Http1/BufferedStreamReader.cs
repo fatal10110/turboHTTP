@@ -297,7 +297,7 @@ namespace TurboHTTP.Transport.Http1
                     if (segmentLength > 0)
                     {
                         if (accumulatorCount + segmentLength > maxLength + 2)
-                            throw Http11ResponseException.Malformed(LineTooLongMessage);
+                            throw Http11ResponseException.LimitExceeded(LineTooLongMessage);
 
                         EnsureCapacity(ref accumulator, accumulatorCount + segmentLength, accumulatorCount);
                         Buffer.BlockCopy(_buffer, _start, accumulator, accumulatorCount, segmentLength);
@@ -639,7 +639,7 @@ namespace TurboHTTP.Transport.Http1
                 payloadLength--;
 
             if (payloadLength > maxLength)
-                throw Http11ResponseException.Malformed(LineTooLongMessage);
+                throw Http11ResponseException.LimitExceeded(LineTooLongMessage);
             if (payloadLength == 0)
                 return string.Empty;
 
@@ -659,7 +659,7 @@ namespace TurboHTTP.Transport.Http1
 
             int payloadLength = length - 2;
             if (payloadLength > maxLength)
-                throw Http11ResponseException.Malformed(LineTooLongMessage);
+                throw Http11ResponseException.LimitExceeded(LineTooLongMessage);
 
             if (!HttpFieldSyntax.TryParseChunkSizeLine(new ReadOnlySpan<byte>(source, offset, payloadLength), out var chunkSize))
                 throw Http11ResponseException.Malformed(Http11ResponseParser.InvalidChunkSizeMessage);

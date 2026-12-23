@@ -191,7 +191,7 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void Parse_ChunkedBody_OverlongTrailerLine_ThrowsFormatException()
         {
-            var overlongValue = new string('a', 8200);
+            var overlongValue = new string('a', StreamingOptions.DefaultMaxHttp11FieldLineBytes);
             var response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" +
                            "1\r\nA\r\n" +
                            "0\r\n" +
@@ -203,7 +203,7 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void Parse_ChunkedBody_TotalTrailerBytesExceedLimit_ThrowsFormatException()
         {
-            var oversizedValue = new string('a', 7000);
+            var oversizedValue = new string('a', StreamingOptions.DefaultMaxHttp11TrailerBytes / 5);
             var response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" +
                            "1\r\nA\r\n" +
                            "0\r\n" +
@@ -411,7 +411,7 @@ namespace TurboHTTP.Tests.Transport
             using var ms = new MemoryStream(bytes);
             using var reader = new BufferedStreamReader(ms);
             AssertAsync.ThrowsAsync<Http11ResponseException>(async () =>
-                await reader.ReadLineAsync(CancellationToken.None, Http11ResponseParser.MaxHeaderLineLength));
+                await reader.ReadLineAsync(CancellationToken.None, 8192));
         }
 
         [Test]

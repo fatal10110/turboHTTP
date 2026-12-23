@@ -54,7 +54,8 @@ namespace TurboHTTP.Core
         /// <summary>
         /// Not retryable. A size limit configured on the client was exceeded, for example a buffered
         /// response body larger than <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/> or a
-        /// compressed body over a size limit of the Middleware module's decompression interceptor. The
+        /// compressed body over a size limit of the Middleware module's decompression interceptor, or an
+        /// HTTP/1.1 response head or trailer section over a limit of <see cref="StreamingOptions"/>. The
         /// same request would exceed it again, so retrying only repeats the download; raise the limit or
         /// use a streaming API instead.
         /// </summary>
