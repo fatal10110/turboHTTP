@@ -146,6 +146,50 @@ namespace TurboHTTP.Tests.Transport.Http1
             }, Guard);
         }
 
+        [Test]
+        public void Abort_AfterTheTransportWasDisposed_StillFailsThePendingReadAsDisposed()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var stream = new AbandonedReadStream();
+                using var socket = NewSocket();
+                using var lifetime = new CancellationTokenSource();
+                var source = NewSource(
+                    stream, socket, Http11ResponseBodyKind.ContentLength, 100, transportLifetimeToken: lifetime.Token);
+                var read = source.ReadAsync(new byte[100], CancellationToken.None).AsTask();
+                await stream.ReadPending.ConfigureAwait(false);
+
+                lifetime.Cancel();
+                source.Abort();
+
+                // The consumer closed the body itself: that, not the transport's Dispose, ended the read.
+                Assert.IsInstanceOf<ObjectDisposedException>(await CaptureAsync(read).ConfigureAwait(false));
+                stream.EndRead(0);
+            }, Guard);
+        }
+
+        [Test]
+        public void ReadAsync_CallerCancelsAfterTheTransportWasDisposed_IsTheCallersCancellation()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var stream = new AbandonedReadStream();
+                using var socket = NewSocket();
+                using var lifetime = new CancellationTokenSource();
+                using var caller = new CancellationTokenSource();
+                var source = NewSource(
+                    stream, socket, Http11ResponseBodyKind.ContentLength, 100, transportLifetimeToken: lifetime.Token);
+                var read = source.ReadAsync(new byte[100], caller.Token).AsTask();
+                await stream.ReadPending.ConfigureAwait(false);
+
+                lifetime.Cancel();
+                caller.Cancel();
+                stream.FailRead(new ObjectDisposedException("stream"));
+
+                Assert.IsInstanceOf<OperationCanceledException>(await CaptureAsync(read).ConfigureAwait(false));
+            }, Guard);
+        }
+
         [TestCase(false)]
         [TestCase(true)]
         public void ReadAsync_StreamThrowsSynchronously_EndsTheReadAndLeavesNothingAbandoned(bool abortDuringRead)
@@ -405,8 +449,9 @@ namespace TurboHTTP.Tests.Transport.Http1
             Socket socket,
             Http11ResponseBodyKind kind,
             long? contentLength,
-            bool keepAlive = false) =>
-            NewSource(new BufferedStreamReader(stream), stream, socket, kind, contentLength, keepAlive);
+            bool keepAlive = false,
+            CancellationToken transportLifetimeToken = default) =>
+            NewSource(new BufferedStreamReader(stream), stream, socket, kind, contentLength, keepAlive, transportLifetimeToken);
 
         private static Http11ResponseBodySource NewSource(
             BufferedStreamReader reader,
@@ -414,7 +459,8 @@ namespace TurboHTTP.Tests.Transport.Http1
             Socket socket,
             Http11ResponseBodyKind kind,
             long? contentLength,
-            bool keepAlive)
+            bool keepAlive,
+            CancellationToken transportLifetimeToken = default)
         {
             reader.BeginBody();
             var head = new ParsedResponseHead(reader)
@@ -430,7 +476,12 @@ namespace TurboHTTP.Tests.Transport.Http1
                 null,
                 new SemaphoreSlim(0, 1),
                 new PooledConnection(socket, stream, "example.test", 80, false));
-            return new Http11ResponseBodySource(head, lease, CancellationToken.None, TimeSpan.FromSeconds(30));
+            return new Http11ResponseBodySource(
+                head,
+                lease,
+                CancellationToken.None,
+                TimeSpan.FromSeconds(30),
+                transportLifetimeToken: transportLifetimeToken);
         }
 
         // A buffer a pending read may still write into must not be handed to the next renter.
