@@ -14,33 +14,29 @@ namespace TurboHTTP.Tests
     /// <summary>
     /// The process-wide ownership counters a test must leave where it found them (#894): arrays rented from
     /// <see cref="ByteArrayPool"/> and not returned or abandoned, pooled
-    /// <c>HeaderParseScratch</c> and <c>Http2Stream</c> instances not handed back, and streaming responses
+    /// <c>Http2Stream</c> instances not handed back, and streaming responses
     /// finalized without Dispose (<see cref="StreamingResponseLeakCheck"/>).
     /// </summary>
     internal readonly struct PoolCounters
     {
         public readonly long ByteArrays;
-        public readonly long HeaderParseScratch;
         public readonly long Http2Streams;
         public readonly long UndisposedStreamingResponses;
         public readonly long AbandonedByteArrays;
 
         private PoolCounters(
             ByteArrayPoolDiagnostics byteArrays,
-            long headerParseScratch,
             long http2Streams,
             long undisposedStreamingResponses)
         {
             ByteArrays = byteArrays.ActiveCount;
             AbandonedByteArrays = byteArrays.AbandonCount;
-            HeaderParseScratch = headerParseScratch;
             Http2Streams = http2Streams;
             UndisposedStreamingResponses = undisposedStreamingResponses;
         }
 
         public static PoolCounters Capture() => new PoolCounters(
             ByteArrayPool.GetDiagnostics(),
-            HeaderParseScratchPool.GetDiagnostics().ActiveCount,
             Http2StreamPool.GetDiagnostics().ActiveCount,
             UHttpStreamingResponse.UndisposedFinalizedCountForTesting);
 
@@ -49,7 +45,6 @@ namespace TurboHTTP.Tests
         {
             StringBuilder growth = null;
             Append(ref growth, "ByteArrayPool arrays outstanding", ByteArrays - begin.ByteArrays);
-            Append(ref growth, "HeaderParseScratch instances outstanding", HeaderParseScratch - begin.HeaderParseScratch);
             Append(ref growth, "Http2Stream instances outstanding", Http2Streams - begin.Http2Streams);
             Append(ref growth, "UHttpStreamingResponse instances finalized without Dispose", UndisposedStreamingResponses - begin.UndisposedStreamingResponses);
             return growth?.ToString();
