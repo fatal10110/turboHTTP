@@ -29,7 +29,7 @@ namespace TurboHTTP.Core
         /// Credentials go only to the proxy hop.
         /// </summary>
         public const string ProxySettings = "turbohttp.proxy.settings";
-        /// <summary><see cref="bool"/>: set by the transport when it sends the request line in absolute form (RFC 9112 section 3.2.2) to an <c>http://</c> proxy; <c>false</c> inside a CONNECT tunnel. Not meant to be set by callers.</summary>
+        /// <summary><see cref="bool"/>: <c>true</c> sends the request line in absolute form (RFC 9112 section 3.2.2) on an HTTP/1.1 request sent without a proxy. Ignored on a proxied request: the transport always uses absolute form to an <c>http://</c> proxy and origin form inside a CONNECT tunnel. The transport never sets it, and callers are not meant to.</summary>
         public const string ProxyAbsoluteForm = "turbohttp.proxy.absolute_form";
         /// <summary><see cref="bool"/>: the request bypasses every proxy, including the environment (<see cref="ProxyRequestBuilderExtensions.WithoutProxy"/>).</summary>
         public const string ProxyDisabled = "turbohttp.proxy.disabled";

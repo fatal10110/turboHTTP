@@ -18,7 +18,7 @@ namespace TurboHTTP.Transport.Proxy
     /// <summary>
     /// The connection side of an HTTP proxy hop (#826): the forward-proxy connection, the CONNECT
     /// tunnel with its TLS session and pool key, the Basic proxy authentication of both (RFC 9110
-    /// sections 9.3.6 and 11.7, RFC 7617), and the request copies each mode sends. Routing (HTTP/2
+    /// sections 9.3.6 and 11.7, RFC 7617); how each mode writes the request is a <see cref="ProxyHop"/>. Routing (HTTP/2
     /// hand-off, HTTP/1.1 dispatch with the stale retry) and the error mapping stay in
     /// <see cref="RawSocketTransport"/>. <c>Proxy-Authorization</c> is built here only, from
     /// <see cref="ProxySettings.Credentials"/>, and goes on the proxy hop only: never inside a tunnel
@@ -49,6 +49,13 @@ namespace TurboHTTP.Transport.Proxy
         // transport; owned by _forwardBasicAuthLock.
         private readonly object _forwardBasicAuthLock = new object();
         private readonly HashSet<string> _forwardBasicAuth = new HashSet<string>(StringComparer.Ordinal);
+
+        // #834: the tunnel pool keys by proxy and origin, so a request on a warm tunnel builds none.
+        private readonly EndpointPairKeyCache _tunnelPoolKeys = new EndpointPairKeyCache(BuildConnectTunnelPoolKey);
+
+        // #834: the last credentialed proxy's key host. Immutable once published; written and read with
+        // Volatile, so concurrent requests at worst build it twice.
+        private CredentialedKeyHost _lastKeyHost;
 
         /// <summary>
         /// A connector over <paramref name="pool"/>, whose backend (and test resolver) also selects the
@@ -97,6 +104,10 @@ namespace TurboHTTP.Transport.Proxy
                 TcpConnectionPool.BuildConnectionKey(targetHost, targetPort, true);
         }
 
+        /// <summary><see cref="BuildConnectTunnelPoolKey"/>, built once per proxy and origin (#834).</summary>
+        internal string GetConnectTunnelPoolKey(string proxyKeyHost, int proxyPort, string targetHost, int targetPort) =>
+            _tunnelPoolKeys.Get(proxyKeyHost, proxyPort, targetHost, targetPort);
+
         /// <summary>
         /// The pool key of forwarded <c>http://</c> requests through a proxy (#1504):
         /// <c>forward|proxyHost:proxyPort:</c>. Every origin behind the proxy shares these idle connections
@@ -127,13 +138,12 @@ namespace TurboHTTP.Transport.Proxy
         /// <summary>
         /// The key of a forward-proxy Basic record (#829):
         /// <c>forward-auth|[cred@]proxyHost:proxyPort:</c>, with the credential discriminator of
-        /// <see cref="BuildTunnelProxyKeyHost"/>, so a record never lets other credentials (or none) go
-        /// out preemptively. Never contains the user name or the password.
+        /// <see cref="BuildTunnelProxyKeyHost"/> in <paramref name="proxyKeyHost"/>, so a record never lets
+        /// other credentials (or none) go out preemptively. Never contains the user name or the password.
         /// </summary>
-        internal static string BuildForwardProxyAuthKey(string proxyHost, int proxyPort, ProxySettings proxy)
+        internal static string BuildForwardProxyAuthKey(string proxyKeyHost, int proxyPort)
         {
-            return "forward-auth|" +
-                TcpConnectionPool.BuildConnectionKey(BuildTunnelProxyKeyHost(proxyHost, proxy), proxyPort, false);
+            return "forward-auth|" + TcpConnectionPool.BuildConnectionKey(proxyKeyHost, proxyPort, false);
         }
 
         /// <summary>
@@ -180,13 +190,66 @@ namespace TurboHTTP.Transport.Proxy
             if (credentials == null)
                 return proxyHost;
 
-            return BuildCredentialDiscriminator(
-                    credentials.UserName ?? string.Empty,
-                    credentials.Password ?? string.Empty,
-                    credentials.Domain ?? string.Empty) +
-                "@" +
-                proxyHost;
+            return BuildCredentialedKeyHost(proxyHost, credentials.UserName, credentials.Password, credentials.Domain);
         }
+
+        /// <summary>
+        /// <see cref="BuildTunnelProxyKeyHost"/> without the HMAC while proxy and credentials stay the same
+        /// (#834). The credential values are compared on every call, not the settings object: both
+        /// <see cref="ProxySettings"/> and <see cref="NetworkCredential"/> are mutable, and a tunnel is
+        /// never shared across credentials (#835).
+        /// </summary>
+        internal string GetTunnelProxyKeyHost(string proxyHost, ProxySettings proxy)
+        {
+            var credentials = proxy?.Credentials;
+            if (credentials == null)
+                return proxyHost;
+
+            var userName = credentials.UserName;
+            var password = credentials.Password;
+            var domain = credentials.Domain;
+            var last = Volatile.Read(ref _lastKeyHost);
+            if (last != null && last.IsFor(proxyHost, userName, password, domain))
+                return last.KeyHost;
+
+            var keyHost = BuildCredentialedKeyHost(proxyHost, userName, password, domain);
+            Volatile.Write(ref _lastKeyHost, new CredentialedKeyHost(proxyHost, userName, password, domain, keyHost));
+            return keyHost;
+        }
+
+        /// <summary>
+        /// One proxy and credential with their key host. Holds the password, as the proxy settings it came
+        /// from do; private, one per transport, and it formats only as its type name.
+        /// </summary>
+        private sealed class CredentialedKeyHost
+        {
+            private readonly string _proxyHost;
+            private readonly string _userName;
+            private readonly string _password;
+            private readonly string _domain;
+
+            public CredentialedKeyHost(string proxyHost, string userName, string password, string domain, string keyHost)
+            {
+                _proxyHost = proxyHost;
+                _userName = userName;
+                _password = password;
+                _domain = domain;
+                KeyHost = keyHost;
+            }
+
+            public string KeyHost { get; }
+
+            public bool IsFor(string proxyHost, string userName, string password, string domain) =>
+                string.Equals(_proxyHost, proxyHost, StringComparison.Ordinal) &&
+                string.Equals(_userName, userName, StringComparison.Ordinal) &&
+                string.Equals(_password, password, StringComparison.Ordinal) &&
+                string.Equals(_domain, domain, StringComparison.Ordinal);
+        }
+
+        private static string BuildCredentialedKeyHost(string proxyHost, string userName, string password, string domain) =>
+            BuildCredentialDiscriminator(userName ?? string.Empty, password ?? string.Empty, domain ?? string.Empty) +
+            "@" +
+            proxyHost;
 
         private static string BuildCredentialDiscriminator(string userName, string password, string domain)
         {
@@ -230,34 +293,6 @@ namespace TurboHTTP.Transport.Proxy
         }
 
         /// <summary>
-        /// Clones <paramref name="request"/> for absolute-form forwarding. A caller-supplied
-        /// Proxy-Authorization never goes out; with <paramref name="includeCredentials"/> the clone
-        /// carries Basic credentials from <paramref name="proxy"/> (the answer to a Basic 407, #236)
-        /// when they are configured and <see cref="ProxySettings.AllowPlaintextProxyAuth"/> is set.
-        /// The user's request is never modified.
-        /// </summary>
-        internal static UHttpRequest PrepareHttpProxyForwardRequest(
-            UHttpRequest request,
-            ProxySettings proxy,
-            bool includeCredentials)
-        {
-            var metadata = CloneMetadataWith(request.Metadata, RequestMetadataKeys.ProxyAbsoluteForm, true);
-            var headers = request.Headers.Clone();
-            headers.Remove("Proxy-Authorization");
-            if (includeCredentials && proxy != null && proxy.AllowPlaintextProxyAuth)
-            {
-                var proxyAuthValue = BuildProxyAuthorizationHeaderValue(proxy);
-                if (!string.IsNullOrEmpty(proxyAuthValue))
-                    headers.Set("Proxy-Authorization", proxyAuthValue);
-            }
-
-            return request
-                .CreateDerived()
-                .WithHeaders(headers)
-                .WithMetadata(metadata);
-        }
-
-        /// <summary>
         /// <paramref name="request"/> for a direct connection (no proxy, bypass list or NO_PROXY): a
         /// caller-supplied <c>Proxy-Authorization</c> is for the next-hop proxy only (RFC 9110 section
         /// 11.7.2) and there is none, so the copy goes without it (#833). The request itself when it has
@@ -273,22 +308,6 @@ namespace TurboHTTP.Transport.Proxy
             return request
                 .CreateDerived()
                 .WithHeaders(headers);
-        }
-
-        /// <summary>
-        /// Clones <paramref name="request"/> for a CONNECT tunnel: origin-form, and without any
-        /// Proxy-Authorization (the tunnel carries the request to the origin, not to the proxy).
-        /// </summary>
-        internal static UHttpRequest PrepareHttpsProxyTunnelRequest(UHttpRequest request)
-        {
-            var metadata = CloneMetadataWith(request.Metadata, RequestMetadataKeys.ProxyAbsoluteForm, false);
-            var headers = request.Headers.Clone();
-            headers.Remove("Proxy-Authorization");
-
-            return request
-                .CreateDerived()
-                .WithHeaders(headers)
-                .WithMetadata(metadata);
         }
 
         /// <summary>
@@ -492,11 +511,7 @@ namespace TurboHTTP.Transport.Proxy
         {
             var authority = BuildAuthority(targetHost, targetPort);
 
-            // RFC 9110 section 11.7.1 / RFC 7617 section 4: Basic goes out on the cleartext proxy leg
-            // only with credentials and the AllowPlaintextProxyAuth opt-in.
-            var proxyAuthorization = proxy != null && proxy.AllowPlaintextProxyAuth
-                ? BuildProxyAuthorizationHeaderValue(proxy)
-                : null;
+            var proxyAuthorization = BuildProxyAuthorization(proxy);
             var negotiation = await NegotiateConnectAsync(proxyStream, authority, proxyAuthorization, includeAuth, ct)
                 .ConfigureAwait(false);
             if (negotiation.NeedsReconnect)
@@ -784,9 +799,14 @@ namespace TurboHTTP.Transport.Proxy
             return HttpAuthority.FormatHost(host) + ":" + port.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
 
-        private static string BuildProxyAuthorizationHeaderValue(ProxySettings proxy)
+        /// <summary>
+        /// The Basic value <paramref name="proxy"/> allows on the cleartext proxy leg, for the CONNECT and
+        /// for a forwarded request: null without credentials or without the
+        /// <see cref="ProxySettings.AllowPlaintextProxyAuth"/> opt-in (RFC 9110 section 11.7.1, RFC 7617 section 4).
+        /// </summary>
+        internal static string BuildProxyAuthorization(ProxySettings proxy)
         {
-            if (proxy?.Credentials == null)
+            if (proxy?.Credentials == null || !proxy.AllowPlaintextProxyAuth)
                 return null;
 
             return BuildBasicProxyAuthorization(proxy.Credentials.UserName, proxy.Credentials.Password);
@@ -802,19 +822,6 @@ namespace TurboHTTP.Transport.Proxy
         {
             var userPass = (userName ?? string.Empty) + ":" + (password ?? string.Empty);
             return "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes(userPass));
-        }
-
-        private static IReadOnlyDictionary<string, object> CloneMetadataWith(
-            IReadOnlyDictionary<string, object> source,
-            string key,
-            object value)
-        {
-            var clone = source != null
-                ? new Dictionary<string, object>(source)
-                : new Dictionary<string, object>();
-
-            clone[key] = value;
-            return clone;
         }
     }
 }

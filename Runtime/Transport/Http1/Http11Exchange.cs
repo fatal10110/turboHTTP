@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using TurboHTTP.Core;
 using TurboHTTP.Core.Internal;
 using TurboHTTP.Transport.Internal;
+using TurboHTTP.Transport.Proxy;
 
 namespace TurboHTTP.Transport.Http1
 {
@@ -38,13 +39,15 @@ namespace TurboHTTP.Transport.Http1
         /// ciphertext, so received bytes start one head read through the reader instead of a peek
         /// (<see cref="Http11TlsEarlyResponseRead"/>, #1470).
         /// </param>
+        /// <param name="hop">The proxy hop the request head is written for (#834); the default is a direct request.</param>
         internal Http11ExchangeOptions(
             StreamingOptions streamingOptions,
             TimeSpan firstByteTimeout = default,
             Action<object> abortConnection = null,
             object connectionState = null,
             Socket earlyResponseSocket = null,
-            bool earlyResponseOverTls = false)
+            bool earlyResponseOverTls = false,
+            ProxyHop hop = default)
         {
             StreamingOptions = streamingOptions ?? throw new ArgumentNullException(nameof(streamingOptions));
             FirstByteTimeout = firstByteTimeout;
@@ -52,6 +55,7 @@ namespace TurboHTTP.Transport.Http1
             ConnectionState = connectionState;
             EarlyResponseSocket = earlyResponseSocket;
             EarlyResponseOverTls = earlyResponseOverTls;
+            Hop = hop;
         }
 
         internal StreamingOptions StreamingOptions { get; }
@@ -60,6 +64,7 @@ namespace TurboHTTP.Transport.Http1
         internal object ConnectionState { get; }
         internal Socket EarlyResponseSocket { get; }
         internal bool EarlyResponseOverTls { get; }
+        internal ProxyHop Hop { get; }
 
         internal bool IsFirstByteWatchdogArmed =>
             FirstByteTimeout > TimeSpan.Zero && FirstByteTimeout != Timeout.InfiniteTimeSpan;
@@ -139,7 +144,8 @@ namespace TurboHTTP.Transport.Http1
                             requestWriteState,
                             options.StreamingOptions,
                             options.EarlyResponseOverTls ? null : options.EarlyResponseSocket,
-                            tlsEarlyResponse)
+                            tlsEarlyResponse,
+                            options.Hop)
                         .ConfigureAwait(false);
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested
@@ -296,7 +302,7 @@ namespace TurboHTTP.Transport.Http1
             try
             {
                 context?.RecordEvent("TransportSending");
-                await Http11RequestSerializer.SerializeHeadersAsync(request, stream, ct)
+                await Http11RequestSerializer.SerializeHeadersAsync(request, stream, ct, options.Hop)
                     .ConfigureAwait(false);
                 await stream.FlushAsync(ct).ConfigureAwait(false);
 
