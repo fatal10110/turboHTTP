@@ -237,7 +237,9 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <summary>
-        /// Writes a single frame. Client frames are always masked.
+        /// Writes a single frame; client frames are always masked. The header leaves with the first payload chunk, any
+        /// payload beyond <see cref="MaxPayloadBytesPerWrite"/> follows in further chunks, and the write buffer is held
+        /// until the last chunk is written. One async method, so a pending write boxes one state machine (#1120).
         /// </summary>
         public async Task WriteFrameAsync(
             Stream stream,
@@ -246,6 +248,50 @@ namespace TurboHTTP.WebSocket
             ReadOnlyMemory<byte> payload,
             CancellationToken ct,
             byte rsvBits = 0)
+        {
+            ValidateFrame(stream, opcode, isFinal, payload, rsvBits);
+
+            uint maskKey = NextMaskKey();
+            int chunk = Math.Min(payload.Length, MaxPayloadBytesPerWrite);
+            byte[] buffer = ByteArrayPool.Rent(MaxHeaderLength + chunk);
+            try
+            {
+                int start = BuildHeader(buffer, opcode, isFinal, rsvBits, payload.Length, maskKey);
+                int offset = 0;
+                do
+                {
+                    payload.Slice(offset, chunk).CopyTo(new Memory<byte>(buffer, start, chunk));
+                    ApplyMaskInPlace(buffer, start, chunk, maskKey, offset);
+                    await stream.WriteAsync(buffer, 0, start + chunk, ct).ConfigureAwait(false);
+
+                    start = 0;
+                    offset += chunk;
+                    chunk = Math.Min(payload.Length - offset, MaxPayloadBytesPerWrite);
+                }
+                while (chunk > 0);
+            }
+            finally
+            {
+                ByteArrayPool.Return(buffer);
+            }
+
+            await stream.FlushAsync(ct).ConfigureAwait(false);
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0)
+                return;
+
+            _rng.Dispose();
+        }
+
+        private void ValidateFrame(
+            Stream stream,
+            WebSocketOpcode opcode,
+            bool isFinal,
+            ReadOnlyMemory<byte> payload,
+            byte rsvBits)
         {
             ThrowIfDisposed();
 
@@ -287,55 +333,6 @@ namespace TurboHTTP.WebSocket
                         "Control frames must not set RSV bits.",
                         nameof(rsvBits));
                 }
-            }
-
-            var maskKey = NextMaskKey();
-            await WriteMaskedFrameAsync(stream, opcode, isFinal, rsvBits, payload, maskKey, ct).ConfigureAwait(false);
-            await stream.FlushAsync(ct).ConfigureAwait(false);
-        }
-
-        public void Dispose()
-        {
-            if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0)
-                return;
-
-            _rng.Dispose();
-        }
-
-        /// <summary>
-        /// Writes the header together with the first payload chunk, then any payload beyond
-        /// <see cref="MaxPayloadBytesPerWrite"/> in further chunks. The write buffer is held for this frame only.
-        /// </summary>
-        private static async Task WriteMaskedFrameAsync(
-            Stream stream,
-            WebSocketOpcode opcode,
-            bool isFinal,
-            byte rsvBits,
-            ReadOnlyMemory<byte> payload,
-            uint maskKey,
-            CancellationToken ct)
-        {
-            int chunk = Math.Min(payload.Length, MaxPayloadBytesPerWrite);
-            byte[] buffer = ByteArrayPool.Rent(MaxHeaderLength + chunk);
-            try
-            {
-                int start = BuildHeader(buffer, opcode, isFinal, rsvBits, payload.Length, maskKey);
-                int offset = 0;
-                do
-                {
-                    payload.Slice(offset, chunk).CopyTo(new Memory<byte>(buffer, start, chunk));
-                    ApplyMaskInPlace(buffer, start, chunk, maskKey, offset);
-                    await stream.WriteAsync(buffer, 0, start + chunk, ct).ConfigureAwait(false);
-
-                    start = 0;
-                    offset += chunk;
-                    chunk = Math.Min(payload.Length - offset, MaxPayloadBytesPerWrite);
-                }
-                while (chunk > 0);
-            }
-            finally
-            {
-                ByteArrayPool.Return(buffer);
             }
         }
 
@@ -390,37 +387,47 @@ namespace TurboHTTP.WebSocket
             return maskKey;
         }
 
-        private static void ApplyMaskInPlace(
+        /// <summary>
+        /// XORs payload octet i with key octet (i mod 4) (RFC 6455 section 5.3). <paramref name="payloadOffset"/> is the
+        /// position in the payload of the first of the <paramref name="count"/> bytes at <paramref name="start"/>.
+        /// </summary>
+        internal static void ApplyMaskInPlace(
             byte[] buffer,
             int start,
             int count,
             uint maskKey,
             int payloadOffset)
         {
-            byte key0 = (byte)(maskKey >> 24);
-            byte key1 = (byte)(maskKey >> 16);
-            byte key2 = (byte)(maskKey >> 8);
-            byte key3 = (byte)maskKey;
+            // Rotated so its first (most significant) octet masks the first byte. A shift by 32 is a shift by 0 in C#.
+            int rotation = (payloadOffset & 0x3) * 8;
+            uint key = (maskKey << rotation) | (maskKey >> (32 - rotation));
 
-            for (int i = 0; i < count; i++)
+            var bytes = new Span<byte>(buffer, start, count);
+            for (int i = MaskWords(bytes, key); i < bytes.Length; i++)
+                bytes[i] ^= (byte)(key >> (24 - ((i & 0x3) * 8)));
+        }
+
+        /// <summary>
+        /// Masks the whole 8-byte words at the front of <paramref name="bytes"/> and returns how many bytes that is; fewer
+        /// than eight are left. The first byte takes the most significant octet of <paramref name="key"/>.
+        /// </summary>
+        /// <remarks>
+        /// The payload starts behind a 6, 8 or 14-byte header, so words are not aligned: BinaryPrimitives reads and
+        /// writes them unaligned, where a span cast to ulong could fault on 32-bit ARM (#1150).
+        /// </remarks>
+        internal static int MaskWords(Span<byte> bytes, uint key)
+        {
+            // Little-endian words, the byte order of every target, so no word is swapped.
+            uint littleEndianKey = BinaryPrimitives.ReverseEndianness(key);
+            ulong wideKey = ((ulong)littleEndianKey << 32) | littleEndianKey;
+            var rest = bytes;
+            while (rest.Length >= sizeof(ulong))
             {
-                int index = start + i;
-                switch ((payloadOffset + i) & 0x3)
-                {
-                    case 0:
-                        buffer[index] ^= key0;
-                        break;
-                    case 1:
-                        buffer[index] ^= key1;
-                        break;
-                    case 2:
-                        buffer[index] ^= key2;
-                        break;
-                    default:
-                        buffer[index] ^= key3;
-                        break;
-                }
+                BinaryPrimitives.WriteUInt64LittleEndian(rest, BinaryPrimitives.ReadUInt64LittleEndian(rest) ^ wideKey);
+                rest = rest.Slice(sizeof(ulong));
             }
+
+            return bytes.Length - rest.Length;
         }
 
         private void ThrowIfDisposed()

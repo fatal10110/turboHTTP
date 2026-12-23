@@ -148,16 +148,34 @@ namespace TurboHTTP.WebSocket
         Task ConnectAsync(Uri uri, WebSocketConnectionOptions options, CancellationToken ct = default);
 
         /// <summary> Sends a text message. </summary>
+        /// <remarks>
+        /// The work of a send is not moved to another thread: UTF-8 encoding, compression (with permessage-deflate
+        /// negotiated) and masking run on the calling thread until the send first has to wait, for another send or for a
+        /// stream write, and all of it does when nothing waits. The time grows with the message, so do not send large
+        /// messages from the Unity main thread; call this from a thread-pool thread instead.
+        /// </remarks>
         /// <exception cref="System.InvalidOperationException">The client has not connected yet (state None, or Connecting before the first connect completed).</exception>
         /// <exception cref="WebSocketException">With <see cref="WebSocketError.ConnectionClosed"/> and the close status when the connection is closing, closed, or being replaced by a reconnect.</exception>
         Task SendAsync(string message, CancellationToken ct = default);
 
         /// <summary> Sends a binary message. </summary>
+        /// <remarks>
+        /// The work of a send is not moved to another thread: compression (with permessage-deflate negotiated) and
+        /// masking run on the calling thread until the send first has to wait, for another send or for a stream write,
+        /// and all of it does when nothing waits. The time grows with the message, so do not send large messages from the
+        /// Unity main thread; call this from a thread-pool thread instead.
+        /// </remarks>
         /// <exception cref="System.InvalidOperationException">The client has not connected yet (state None, or Connecting before the first connect completed).</exception>
         /// <exception cref="WebSocketException">With <see cref="WebSocketError.ConnectionClosed"/> and the close status when the connection is closing, closed, or being replaced by a reconnect.</exception>
         Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct = default);
 
         /// <summary> Sends a binary message. </summary>
+        /// <remarks>
+        /// The work of a send is not moved to another thread: compression (with permessage-deflate negotiated) and
+        /// masking run on the calling thread until the send first has to wait, for another send or for a stream write,
+        /// and all of it does when nothing waits. The time grows with the message, so do not send large messages from the
+        /// Unity main thread; call this from a thread-pool thread instead.
+        /// </remarks>
         /// <exception cref="System.InvalidOperationException">The client has not connected yet (state None, or Connecting before the first connect completed).</exception>
         /// <exception cref="WebSocketException">With <see cref="WebSocketError.ConnectionClosed"/> and the close status when the connection is closing, closed, or being replaced by a reconnect.</exception>
         Task SendAsync(byte[] data, CancellationToken ct = default);

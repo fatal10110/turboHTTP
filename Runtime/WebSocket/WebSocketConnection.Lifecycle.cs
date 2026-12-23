@@ -539,7 +539,23 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <summary>
-        /// Read-through wrapper that drains prefetched bytes before delegating to the inner stream.
+        /// The stream to read the next frame from: the transport's own once the bytes prefetched with the 101 response
+        /// are used up (#1119). Called by the receive loop between frame reads.
+        /// </summary>
+        private Stream UnwrapDrainedStream(Stream stream)
+        {
+            if (!(stream is PrefetchedStream prefetched) || !prefetched.IsDrained)
+                return stream;
+
+            // Only the wrapper is replaced: a null left by FinalizeClose stays, and it disposes the inner stream through
+            // the wrapper it took. A sender that already read the wrapper writes through it to the same stream.
+            Interlocked.CompareExchange(ref _stream, prefetched.Inner, prefetched);
+            return prefetched.Inner;
+        }
+
+        /// <summary>
+        /// Read-through wrapper that drains prefetched bytes before delegating to the inner stream. The receive loop,
+        /// its only reader, replaces it with <see cref="Inner"/> once it <see cref="IsDrained"/> (#1119).
         /// </summary>
         private sealed class PrefetchedStream : Stream
         {
@@ -553,6 +569,10 @@ namespace TurboHTTP.WebSocket
                 _inner = inner ?? throw new ArgumentNullException(nameof(inner));
                 _prefetched = prefetched ?? Array.Empty<byte>();
             }
+
+            public Stream Inner => _inner;
+
+            public bool IsDrained => _prefetchedOffset >= _prefetched.Length;
 
             public override bool CanRead => _inner.CanRead;
 
@@ -586,16 +606,16 @@ namespace TurboHTTP.WebSocket
                 return _inner.Read(buffer, offset, count);
             }
 
-            public override async Task<int> ReadAsync(
+            public override Task<int> ReadAsync(
                 byte[] buffer,
                 int offset,
                 int count,
                 CancellationToken cancellationToken)
             {
                 if (TryReadPrefetched(buffer, offset, count, out var read))
-                    return read;
+                    return Task.FromResult(read);
 
-                return await _inner.ReadAsync(buffer, offset, count, cancellationToken).ConfigureAwait(false);
+                return _inner.ReadAsync(buffer, offset, count, cancellationToken);
             }
 
             public override ValueTask<int> ReadAsync(
