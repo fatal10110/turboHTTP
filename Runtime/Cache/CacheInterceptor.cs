@@ -319,8 +319,11 @@ namespace TurboHTTP.Cache
         private readonly Dictionary<string, DateTime> _invalidatedAtUtc = new Dictionary<string, DateTime>(StringComparer.Ordinal);
         private DateTime _invalidationFloorUtc = DateTime.MinValue;
         private DateTime _latestInvalidationUtc = DateTime.MinValue;
-        private Func<IStreamingCacheAccumulator> _streamingAccumulatorFactory =
-            static () => new SegmentedBufferStreamingCacheAccumulator();
+        // Given the announced body length, or null when it is unknown. Replaced only by tests.
+        private Func<long?, IStreamingCacheAccumulator> _streamingAccumulatorFactory =
+            static bodyLength => ExactLengthStreamingCacheAccumulator.Supports(bodyLength)
+                ? new ExactLengthStreamingCacheAccumulator((int)bodyLength.Value)
+                : (IStreamingCacheAccumulator)new SegmentedBufferStreamingCacheAccumulator();
         // Clock for freshness and age (lookup, store, 304 merge, served Age). Replaced only by tests.
         private Func<DateTime> _utcNow = static () => DateTime.UtcNow;
         // Monotonic clock (Stopwatch ticks) for the resident time of entries this process stored (#471). Replaced only
@@ -375,7 +378,7 @@ namespace TurboHTTP.Cache
             public readonly HttpHeaders Trailers;
             public readonly DateTime? ResponseTimeUtc;
             public readonly DateTime? RequestTimeUtc;
-            public readonly SegmentedBuffer Body;
+            public readonly CacheStoreBody Body;
             public readonly HttpHeaders LookupRequestHeaders;
 
             public StoreResponseState(
@@ -387,7 +390,7 @@ namespace TurboHTTP.Cache
                 HttpHeaders trailers,
                 DateTime? responseTimeUtc,
                 DateTime? requestTimeUtc,
-                SegmentedBuffer body,
+                CacheStoreBody body,
                 HttpHeaders lookupRequestHeaders)
             {
                 RequestMethod = requestMethod;
@@ -404,7 +407,7 @@ namespace TurboHTTP.Cache
 
             public void Dispose()
             {
-                Body?.Dispose();
+                Body.Dispose();
             }
         }
 
@@ -467,6 +470,39 @@ namespace TurboHTTP.Cache
             {
                 Entry = entry;
                 Signature = signature;
+            }
+        }
+
+        // What TryEvaluateFields derives from the header fields of a storable response.
+        private readonly struct EvaluatedFields
+        {
+            public readonly string[] VaryHeaders;
+            public readonly DateTime ReceivedAtUtc;
+            public readonly DateTime? ExpiresAtUtc;
+            public readonly string ETag;
+            public readonly string LastModified;
+            public readonly TimeSpan? StaleWhileRevalidate;
+            public readonly bool AlwaysValidate;
+            public readonly bool NoStaleReuse;
+
+            public EvaluatedFields(
+                string[] varyHeaders,
+                DateTime receivedAtUtc,
+                DateTime? expiresAtUtc,
+                string eTag,
+                string lastModified,
+                TimeSpan? staleWhileRevalidate,
+                bool alwaysValidate,
+                bool noStaleReuse)
+            {
+                VaryHeaders = varyHeaders;
+                ReceivedAtUtc = receivedAtUtc;
+                ExpiresAtUtc = expiresAtUtc;
+                ETag = eTag;
+                LastModified = lastModified;
+                StaleWhileRevalidate = staleWhileRevalidate;
+                AlwaysValidate = alwaysValidate;
+                NoStaleReuse = noStaleReuse;
             }
         }
 
@@ -1152,23 +1188,98 @@ namespace TurboHTTP.Cache
             DateTime? requestTimeUtc,
             string baseKey)
         {
+            if (!TryEvaluateFields(
+                    requestHeaders,
+                    lookupRequestHeaders,
+                    statusCode,
+                    headers,
+                    responseTimeUtc,
+                    requestTimeUtc,
+                    out var fields))
+            {
+                return default;
+            }
+
+            var varyKey = BuildVaryKey(lookupRequestHeaders ?? requestHeaders, fields.VaryHeaders);
+            var storageKey = BuildStorageKey(baseKey, varyKey);
+            var signature = BuildSignature(fields.VaryHeaders);
+
+            var entry = new CacheEntry(
+                key: storageKey,
+                statusCode: statusCode,
+                headers: headers,
+                body: body,
+                cachedAtUtc: fields.ReceivedAtUtc,
+                expiresAtUtc: fields.ExpiresAtUtc,
+                eTag: fields.ETag,
+                lastModified: fields.LastModified,
+                responseUrl: responseUrl,
+                varyHeaders: fields.VaryHeaders,
+                varyKey: varyKey,
+                staleWhileRevalidate: fields.StaleWhileRevalidate,
+                alwaysValidate: fields.AlwaysValidate,
+                noStaleReuse: fields.NoStaleReuse,
+                trailers: trailers).WithMonotonicAnchor(_utcNow(), _monotonicTimestamp());
+
+            return new PreparedCacheEntry(entry, signature);
+        }
+
+        /// <summary>
+        /// Whether the header fields of a full response allow storing it, known before its body is read (#492). The
+        /// same evaluation <see cref="PrepareEntryForStorage"/> runs, on a copy: <paramref name="responseHeaders"/>
+        /// stay as received.
+        /// </summary>
+        internal bool FieldsAllowStorage(
+            HttpHeaders requestHeaders,
+            HttpHeaders lookupRequestHeaders,
+            int statusCode,
+            HttpHeaders responseHeaders,
+            DateTime responseTimeUtc,
+            DateTime requestTimeUtc)
+        {
+            return TryEvaluateFields(
+                requestHeaders,
+                lookupRequestHeaders,
+                (HttpStatusCode)statusCode,
+                responseHeaders.Clone(),
+                responseTimeUtc,
+                requestTimeUtc,
+                out _);
+        }
+
+        /// <summary>
+        /// The header-only storability decision (RFC 9111 sections 3 and 4.1) and what it derives from the fields.
+        /// Parameters as in <see cref="BuildEntryForStorage"/>; <paramref name="headers"/> are changed in place into
+        /// the fields to store. The decision does not depend on the clock, only the derived times do.
+        /// </summary>
+        private bool TryEvaluateFields(
+            HttpHeaders requestHeaders,
+            HttpHeaders lookupRequestHeaders,
+            HttpStatusCode statusCode,
+            HttpHeaders headers,
+            DateTime? responseTimeUtc,
+            DateTime? requestTimeUtc,
+            out EvaluatedFields fields)
+        {
+            fields = default;
+
             // RFC 9110 section 7.6.1, RFC 9111 section 3.1: Cache-Control, Set-Cookie, Vary and Pragma are evaluated on
             // the fields as received; a field the Connection header names is dropped only from the stored copy (#481).
             var cacheControl = ParseCacheControl(headers.GetValues("Cache-Control"));
             // A 304 can make the stored response unstorable (no-store, private) or arrive for a request that forbids
             // storing (no-store, Authorization): the same rules as a full response (#487).
             if (!PassesStorageRules(requestHeaders, headers, cacheControl))
-                return default;
+                return false;
 
             if (!TryResolveVary(headers, out var varyHeaders, out var varyIsWildcard))
-                return default;
+                return false;
             if (varyIsWildcard)
-                return default;
+                return false;
 
             if (TryResolveSensitiveVaryFlags(varyHeaders, out var hasCookieVary, out var hasAuthVary))
             {
                 if ((hasCookieVary && !_policy.AllowVaryCookie) || (hasAuthVary && !_policy.AllowVaryAuthorization))
-                    return default;
+                    return false;
             }
 
             var pragmaNoCache = HasPragmaNoCache(headers);
@@ -1199,7 +1310,7 @@ namespace TurboHTTP.Cache
                     lastModified,
                     out expiresAtUtc))
             {
-                return default;
+                return false;
             }
 
             // RFC 9111 section 4.1: a stored response is selected by the lookup-time headers of later requests, but
@@ -1208,31 +1319,19 @@ namespace TurboHTTP.Cache
             if (lookupRequestHeaders != null &&
                 !VaryNominatedHeadersMatch(lookupRequestHeaders, requestHeaders, varyHeaders, headers))
             {
-                return default;
+                return false;
             }
 
-            var varyKey = BuildVaryKey(lookupRequestHeaders ?? requestHeaders, varyHeaders);
-            var storageKey = BuildStorageKey(baseKey, varyKey);
-            var signature = BuildSignature(varyHeaders);
-
-            var entry = new CacheEntry(
-                key: storageKey,
-                statusCode: statusCode,
-                headers: headers,
-                body: body,
-                cachedAtUtc: nowUtc,
-                expiresAtUtc: expiresAtUtc,
-                eTag: eTag,
-                lastModified: lastModified,
-                responseUrl: responseUrl,
-                varyHeaders: varyHeaders,
-                varyKey: varyKey,
-                staleWhileRevalidate: cacheControl.StaleWhileRevalidate,
-                alwaysValidate: alwaysValidate,
-                noStaleReuse: noStaleReuse,
-                trailers: trailers).WithMonotonicAnchor(_utcNow(), _monotonicTimestamp());
-
-            return new PreparedCacheEntry(entry, signature);
+            fields = new EvaluatedFields(
+                varyHeaders,
+                nowUtc,
+                expiresAtUtc,
+                eTag,
+                lastModified,
+                cacheControl.StaleWhileRevalidate,
+                alwaysValidate,
+                noStaleReuse);
+            return true;
         }
 
         // RFC 9111 sections 3, 5.2.1.5, 5.2.2.3, 5.2.2.5 and 3.5 plus the policy: the request and response rules every
@@ -1669,7 +1768,7 @@ namespace TurboHTTP.Cache
             string baseKey,
             int statusCode,
             HttpHeaders responseHeaders,
-            SegmentedBuffer body,
+            CacheStoreBody body,
             HttpHeaders trailers = null,
             DateTime? responseTimeUtc = null,
             DateTime? requestTimeUtc = null,
@@ -1720,7 +1819,7 @@ namespace TurboHTTP.Cache
             HttpHeaders trailers,
             DateTime? responseTimeUtc,
             DateTime? requestTimeUtc,
-            SegmentedBuffer body,
+            CacheStoreBody body,
             HttpHeaders lookupRequestHeaders,
             CancellationToken cancellationToken)
         {
@@ -1744,15 +1843,12 @@ namespace TurboHTTP.Cache
                 if (!ShouldConsiderForStorage(requestMethod, statusCodeForStorage))
                     return;
 
-                var bodySnapshot = body == null
-                    ? ReadOnlyMemory<byte>.Empty
-                    : body.AsSequence().ToArray();
                 var prepared = PrepareEntryForStorage(
                     requestUri,
                     requestHeaders,
                     statusCodeForStorage,
                     responseHeaders,
-                    bodySnapshot,
+                    body.ToEntryBody(),
                     trailers,
                     responseTimeUtc,
                     requestTimeUtc,
@@ -1769,7 +1865,7 @@ namespace TurboHTTP.Cache
             }
             finally
             {
-                body?.Dispose();
+                body.Dispose();
             }
         }
 
@@ -2315,7 +2411,7 @@ namespace TurboHTTP.Cache
             }
         }
 
-        internal Func<IStreamingCacheAccumulator> StreamingAccumulatorFactory
+        internal Func<long?, IStreamingCacheAccumulator> StreamingAccumulatorFactory
         {
             get => _streamingAccumulatorFactory;
             set => _streamingAccumulatorFactory = value ?? throw new ArgumentNullException(nameof(value));
@@ -2364,9 +2460,10 @@ namespace TurboHTTP.Cache
             return monotonicNowUtc > wallNowUtc ? monotonicNowUtc : wallNowUtc;
         }
 
-        internal IStreamingCacheAccumulator CreateStreamingAccumulator()
+        /// <param name="bodyLength">The announced length, already checked against the storage limit, or null.</param>
+        internal IStreamingCacheAccumulator CreateStreamingAccumulator(long? bodyLength)
         {
-            return _streamingAccumulatorFactory();
+            return _streamingAccumulatorFactory(bodyLength);
         }
 
         internal static bool ShouldConsiderForStorage(HttpMethod requestMethod, int statusCode)

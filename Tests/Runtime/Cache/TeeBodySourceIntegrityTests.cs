@@ -201,7 +201,7 @@ namespace TurboHTTP.Tests.Cache
             HttpMethod method = HttpMethod.GET)
         {
             var owner = new CacheInterceptor(new CachePolicy { Storage = new MemoryCacheStorage() });
-            owner.StreamingAccumulatorFactory = () => accumulator;
+            owner.StreamingAccumulatorFactory = _ => accumulator;
             var responseHeaders = new HttpHeaders();
             responseHeaders.Set("Cache-Control", "max-age=60");
             var now = DateTime.UtcNow;
@@ -344,7 +344,7 @@ namespace TurboHTTP.Tests.Cache
                 _release.Set();
             }
 
-            public SegmentedBuffer DetachBuffer()
+            public CacheStoreBody DetachBuffer()
             {
                 Interlocked.Increment(ref _detachBufferCount);
                 var buffer = _buffer;
