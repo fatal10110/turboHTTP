@@ -41,6 +41,8 @@ namespace TurboHTTP.Transport
         // Asked by the pool once a request that waited for the per-host permit got it: true when an
         // HTTP/2 connection the request can use was published meanwhile, so it skips its dial (#736).
         private readonly Func<string, int, bool> _h2UsableAfterPermitWait;
+        // Http2Options.Enabled (#707), fixed at construction: false offers no h2 and looks for no h2 connection.
+        private readonly bool _http2Enabled;
         private readonly StreamingOptions _streamingOptions;
         // The proxy hop: forward connection, CONNECT tunnel, Basic proxy auth, tunnel pool keys (#826).
         private readonly ProxyConnector _proxyConnector;
@@ -163,13 +165,15 @@ namespace TurboHTTP.Transport
             // races their reads. Every HTTP/2 setting below is read from this copy.
             var h2Options = http2Options.Clone();
             _h2Manager = new Http2ConnectionManager(h2Options, _streamingOptions);
-            _h2UsableAfterPermitWait = (h, p) => _h2Manager.GetIfExists(h, p) != null;
+            _http2Enabled = h2Options.Enabled;
+            // Also true once the origin requires HTTP/1.1 (#707): the caller looks again and dials for it.
+            _h2UsableAfterPermitWait = (h, p) => _h2Manager.RequiresHttp11(h, p) || _h2Manager.GetIfExists(h, p) != null;
             _h2HandOff = new Http2HandOff(_h2Manager);
             // EnableHttp2ThroughConnectTunnels (#103) is fixed here; read-only afterwards.
             // The pool owns the TLS backend for direct and tunnelled handshakes alike (#918).
             _proxyConnector = new ProxyConnector(
                 _pool,
-                h2Options.EnableHttp2ThroughConnectTunnels);
+                h2Options.Enabled && h2Options.EnableHttp2ThroughConnectTunnels);
         }
 
         /// <summary>
@@ -337,7 +341,9 @@ namespace TurboHTTP.Transport
         /// <summary>
         /// A not-processed failure is replayed for any method (RFC 9113 Section 8.7); a connection
         /// failure before the response started only for idempotent methods (RFC 9110 Section 9.2.2) and
-        /// once. Both need a body that can be sent again.
+        /// once. A failure with HTTP_1_1_REQUIRED (#707) follows the same method rule whatever
+        /// <paramref name="attempt"/> is: its replay goes over HTTP/1.1, so it cannot fail that way again.
+        /// All need a body that can be sent again.
         /// </summary>
         internal static bool ShouldRetryH2Request(
             Http2RetryableRequestException failure,
@@ -351,6 +357,9 @@ namespace TurboHTTP.Transport
             {
                 return false;
             }
+
+            if (failure.Http11Required)
+                return failure.RequestNotProcessed || request.Method.IsIdempotent();
 
             return failure.RequestNotProcessed
                 ? attempt < MaxH2UnprocessedRetries
@@ -624,12 +633,14 @@ namespace TurboHTTP.Transport
 
             // 4. Dispatch. An HTTP/2 failure marked retryable (stream refused or above a GOAWAY
             // last-stream-id, or the connection failed before the response started) is replayed on a
-            // fresh attempt, bounded, within the same timeout. An early 417 to a replayable request is
+            // fresh attempt, bounded, within the same timeout; after HTTP_1_1_REQUIRED (RFC 9113 Section 7,
+            // #707) that attempt and any later one use HTTP/1.1 only. An early 417 to a replayable request is
             // repeated once without Expect (RFC 9110 Section 10.1.1; HTTP/1.1 #214, HTTP/2 #391): the copy
             // has no Expect header, so it cannot raise the signal again. One filtered clause, not two:
             // IL2CPP nests the clauses of a filtered try (#320).
             var dispatchRequest = request;
             int h2Attempt = 0;
+            bool allowHttp2 = secure && _http2Enabled;
             while (true)
             {
                 try
@@ -642,6 +653,7 @@ namespace TurboHTTP.Transport
                             port,
                             secure,
                             proxy,
+                            allowHttp2,
                             timeoutCts,
                             cancellationToken)
                         .ConfigureAwait(false);
@@ -661,9 +673,14 @@ namespace TurboHTTP.Transport
                         continue;
                     }
 
-                    context.RecordEvent(FindH2Retryable(ex).RequestNotProcessed
-                        ? "TransportH2RetryUnprocessed"
-                        : "TransportH2StaleRetry");
+                    var h2Failure = FindH2Retryable(ex);
+                    if (h2Failure.Http11Required)
+                        allowHttp2 = false;
+                    context.RecordEvent(h2Failure.Http11Required
+                        ? "TransportH2Http11RequiredRetry"
+                        : h2Failure.RequestNotProcessed
+                            ? "TransportH2RetryUnprocessed"
+                            : "TransportH2StaleRetry");
                     h2Attempt++;
                 }
             }
@@ -677,6 +694,7 @@ namespace TurboHTTP.Transport
             int port,
             bool secure,
             ProxySettings proxy,
+            bool allowHttp2,
             CancellationTokenSource timeoutCts,
             CancellationToken cancellationToken)
         {
@@ -693,6 +711,7 @@ namespace TurboHTTP.Transport
                         port,
                         secure,
                         proxy,
+                        allowHttp2,
                         ct,
                         cancellationToken).ConfigureAwait(false);
                     return;
@@ -712,11 +731,15 @@ namespace TurboHTTP.Transport
                 try
                 {
                     bool dialOwn = false;
+                    bool offerHttp2;
                     while (true)
                     {
+                        // Decided again on every pass: the origin may have required HTTP/1.1 meanwhile (#707).
+                        offerHttp2 = allowHttp2 && !_h2Manager.RequiresHttp11(host, port);
+
                         // 4a. HTTP/2 fast path (TLS only), checked again after awaiting another request's
                         // dial and after a permit wait that an HTTP/2 publish made unnecessary.
-                        if (secure)
+                        if (offerHttp2)
                         {
                             var h2Conn = _h2Manager.GetIfExists(host, port, out extraDial);
                             if (h2Conn != null)
@@ -754,12 +777,12 @@ namespace TurboHTTP.Transport
                         try
                         {
                             lease = await _pool.GetConnectionOrSkipAsync(
-                                    host, port, secure, secure ? _h2UsableAfterPermitWait : null, ct)
+                                    host, port, secure, offerHttp2 ? _h2UsableAfterPermitWait : null, ct, offerHttp2)
                                 .ConfigureAwait(false);
                         }
                         catch
                         {
-                            dialFallback = _h2HandOff.FallBackAfterFailedDial(ref extraDial, ref coldDial, host, port, secure, context, ct);
+                            dialFallback = _h2HandOff.FallBackAfterFailedDial(ref extraDial, ref coldDial, host, port, offerHttp2, context, ct);
                             dialFallback = await _h2HandOff.JoinFallbackAsync(dialFallback, host, port, request, context, ct)
                                 .ConfigureAwait(false);
                             if (dialFallback == null)
@@ -776,14 +799,15 @@ namespace TurboHTTP.Transport
                         if (lease != null)
                             break;
 
-                        // An HTTP/2 connection was published while this request waited for the per-host
-                        // permit: use it instead of dialing.
+                        // An HTTP/2 connection was published, or the origin required HTTP/1.1, while this request
+                        // waited for the per-host permit: use that instead of dialing for HTTP/2.
                         _h2Manager.ReleaseExtraDial(ref extraDial);
                         _h2Manager.CompleteColdDial(ref coldDial, Http2ConnectionManager.ColdDialOutcome.Http2);
                     }
 
-                    // 4c. Protocol routing based on ALPN
-                    if (lease.Connection.NegotiatedAlpnProtocol == AlpnProtocols.H2)
+                    // 4c. Protocol routing based on ALPN. h2 reported although it was not offered is not
+                    // trusted, as in a tunnel (ProxyConnector.IsHttp2Tunnel).
+                    if (offerHttp2 && lease.Connection.NegotiatedAlpnProtocol == AlpnProtocols.H2)
                     {
                         // The permit stays held until the connection is published or its preface failed:
                         // a request woken by an earlier release would find no connection yet and dial a
@@ -813,7 +837,7 @@ namespace TurboHTTP.Transport
                     var h1Lease = lease;
                     lease = null; // the stale-retry routine owns it now
                     await DispatchHttp11WithStaleRetryAsync(
-                            Http11RetryRoute.Direct(host, port, secure),
+                            Http11RetryRoute.Direct(host, port, secure, offerHttp2),
                             h1Lease,
                             request,
                             handler,
@@ -965,6 +989,7 @@ namespace TurboHTTP.Transport
             int port,
             bool secure,
             ProxySettings proxy,
+            bool allowHttp2,
             CancellationToken ct,
             CancellationToken callerToken)
         {
@@ -1072,8 +1097,17 @@ namespace TurboHTTP.Transport
             try
             {
                 bool dialOwn = false;
+                bool offerHttp2;
                 while (true)
                 {
+                    // Only when the tunnel can negotiate h2 at all (#103); decided again on every pass: the
+                    // origin may have required HTTP/1.1 meanwhile (#707).
+                    offerHttp2 = allowHttp2 &&
+                        _proxyConnector.Http2ThroughConnectTunnels &&
+                        !_h2Manager.RequiresHttp11(host, port);
+                    if (!offerHttp2)
+                        break;
+
                     // HTTP/2 fast path, checked again after awaiting another request's tunnel.
                     var existingH2 = _h2Manager.GetIfExists(host, port, tunnelKeyHost, proxyPort, out extraDial);
                     if (existingH2 != null)
@@ -1097,10 +1131,10 @@ namespace TurboHTTP.Transport
                         return;
                     }
 
-                    // Cold tunnel key: one CONNECT tunnel at a time (RFC 9113 Section 9.1). Only when the
-                    // tunnel can negotiate h2 at all; HTTP/1.1 tunnels open in parallel. A request whose
-                    // awaited tunnel did not yield HTTP/2 opens its own instead of awaiting again.
-                    if (!_proxyConnector.Http2ThroughConnectTunnels || extraDial != null || dialOwn)
+                    // Cold tunnel key: one CONNECT tunnel at a time (RFC 9113 Section 9.1); HTTP/1.1 tunnels
+                    // open in parallel. A request whose awaited tunnel did not yield HTTP/2 opens its own
+                    // instead of awaiting again.
+                    if (extraDial != null || dialOwn)
                         break;
 
                     var pendingDial = _h2Manager.ClaimOrJoinColdDial(host, port, tunnelKeyHost, proxyPort, out coldDial);
@@ -1125,13 +1159,14 @@ namespace TurboHTTP.Transport
                             port,
                             proxy,
                             context,
-                            ct)
+                            ct,
+                            offerHttp2: offerHttp2)
                         .ConfigureAwait(false);
                 }
                 catch
                 {
                     dialFallback = _h2HandOff.FallBackAfterFailedDial(
-                        ref extraDial, ref coldDial, host, port, secure: true, context, ct, tunnelKeyHost, proxyPort);
+                        ref extraDial, ref coldDial, host, port, secure: offerHttp2, context, ct, tunnelKeyHost, proxyPort);
                     dialFallback = await _h2HandOff.JoinFallbackAsync(
                             dialFallback, host, port, request, context, ct, tunnelKeyHost, proxyPort)
                         .ConfigureAwait(false);
@@ -1146,7 +1181,7 @@ namespace TurboHTTP.Transport
                     return;
                 }
 
-                if (_proxyConnector.IsHttp2Tunnel(lease))
+                if (offerHttp2 && _proxyConnector.IsHttp2Tunnel(lease))
                 {
                     // The tunnel's permit is released at once; the hand-off owns the lease and both
                     // claims from here.
@@ -1187,7 +1222,8 @@ namespace TurboHTTP.Transport
                         context,
                         ct,
                         callerToken,
-                        preparedLease)
+                        preparedLease,
+                        offerHttp2: offerHttp2)
                     .ConfigureAwait(false);
             }
             finally
@@ -1307,7 +1343,8 @@ namespace TurboHTTP.Transport
         /// Basic 407, which was consumed (connection pooled or closed) without reaching the handler.
         /// <paramref name="preparedLease"/>, when given, is owned by this call from its start.
         /// <paramref name="proxyAuthorization"/> goes out with a forwarded request only
-        /// (<see cref="Http11RetryRoute.Hop"/>, #834).
+        /// (<see cref="Http11RetryRoute.Hop"/>, #834). With <paramref name="offerHttp2"/> false (a forwarded
+        /// request, or #707) a new tunnel offers only <c>http/1.1</c>.
         /// </summary>
         private async Task<LeaseDispatchResult> DispatchProxyHttp11WithRetryAsync(
             string proxyHost,
@@ -1324,7 +1361,8 @@ namespace TurboHTTP.Transport
             CancellationToken ct,
             CancellationToken callerToken,
             ConnectionLease preparedLease = null,
-            bool interceptBasicProxyChallenge = false)
+            bool interceptBasicProxyChallenge = false,
+            bool offerHttp2 = false)
         {
             var route = Http11RetryRoute.ViaProxy(
                 proxyHost,
@@ -1334,7 +1372,8 @@ namespace TurboHTTP.Transport
                 targetHost,
                 targetPort,
                 proxy,
-                proxyAuthorization);
+                proxyAuthorization,
+                offerHttp2);
             var lease = preparedLease ?? await route.AcquirePreparedProxyLeaseAsync(
                     _proxyConnector,
                     skipIdle: false,

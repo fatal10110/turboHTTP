@@ -72,6 +72,15 @@ namespace TurboHTTP.Transport.Http2
 
         private const int MaxRememberedNonHttp2Origins = 256;
 
+        // Origins ("host:port", whatever proxy the connection used) that answered HTTP_1_1_REQUIRED
+        // (RFC 9113 Section 7, #707): the transport uses HTTP/1.1 for them while they are remembered.
+        // Guarded by lock (_http11Origins); cleared when a new origin finds it full. The count is written
+        // under the lock and read with Volatile.Read, so the request path builds no key while it is 0.
+        private readonly HashSet<string> _http11Origins = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private int _http11OriginCount;
+
+        internal const int MaxRememberedHttp11Origins = 256;
+
         // Connections evicted after GOAWAY that still drain in-flight streams (RFC 9113 Section 6.8).
         // Each closes itself once drained; the manager only keeps them to dispose them on its own Dispose.
         private readonly ConcurrentDictionary<Http2Connection, byte> _draining
@@ -83,6 +92,32 @@ namespace TurboHTTP.Transport.Http2
             _options = options ?? throw new ArgumentNullException(nameof(options));
             _streamingOptions = streamingOptions ?? throw new ArgumentNullException(nameof(streamingOptions));
             _maxConnectionsPerOrigin = Math.Max(1, options.MaxConnectionsPerOrigin);
+        }
+
+        /// <summary>
+        /// True when this origin answered HTTP_1_1_REQUIRED on a connection of this manager, direct or through
+        /// a proxy (#707): the caller neither looks for an HTTP/2 connection nor offers <c>h2</c>.
+        /// </summary>
+        internal bool RequiresHttp11(string originHost, int originPort)
+        {
+            if (Volatile.Read(ref _http11OriginCount) == 0)
+                return false;
+
+            string origin = $"{originHost}:{originPort}";
+            lock (_http11Origins)
+                return _http11Origins.Contains(origin);
+        }
+
+        internal void RememberHttp11Required(string originHost, int originPort)
+        {
+            string origin = $"{originHost}:{originPort}";
+            lock (_http11Origins)
+            {
+                if (_http11Origins.Count >= MaxRememberedHttp11Origins && !_http11Origins.Contains(origin))
+                    _http11Origins.Clear();
+                _http11Origins.Add(origin);
+                Volatile.Write(ref _http11OriginCount, _http11Origins.Count);
+            }
         }
 
         /// <summary>
@@ -509,6 +544,7 @@ namespace TurboHTTP.Transport.Http2
                         _options,
                         _streamingOptions);
                     tlsStream = null;
+                    newConnection.Http11RequiredCallback = () => RememberHttp11Required(host, port);
 
                     await newConnection.InitializeAsync(initToken).ConfigureAwait(false);
                     newConnection.ManagerKey = key;

@@ -10,11 +10,18 @@ namespace TurboHTTP.Transport.Http2
     /// </summary>
     internal sealed class Http2RetryableRequestException : UHttpException
     {
-        internal Http2RetryableRequestException(UHttpError error, bool requestNotProcessed)
+        internal Http2RetryableRequestException(UHttpError error, bool requestNotProcessed, bool http11Required = false)
             : base(error)
         {
             RequestNotProcessed = requestNotProcessed;
+            Http11Required = http11Required;
         }
+
+        /// <summary>
+        /// True when the peer ended the request, or the connection before the request was sent, with
+        /// HTTP_1_1_REQUIRED (RFC 9113 Section 7): a replay goes over HTTP/1.1 (#707).
+        /// </summary>
+        internal bool Http11Required { get; }
 
         /// <summary>
         /// True when the peer cannot have processed the request: a stream above a GOAWAY last-stream-id,

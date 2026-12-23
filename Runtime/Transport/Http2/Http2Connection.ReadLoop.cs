@@ -1389,6 +1389,8 @@ namespace TurboHTTP.Transport.Http2
                 _lastGoawayStreamId = lastStreamId;
                 Volatile.Write(ref _goawayErrorCode, errorCode);
                 _goawayReceived = true;
+                if (errorCode == (uint)Http2ErrorCode.Http11Required)
+                    MarkHttp11RequiredLocked();
                 PumpAdmissionWaitersLocked();
             }
 
@@ -1417,7 +1419,8 @@ namespace TurboHTTP.Transport.Http2
                     new UHttpError(
                         UHttpErrorType.NetworkError,
                         $"Server sent GOAWAY (error={(Http2ErrorCode)errorCode}), stream {kvp.Key} was not processed"),
-                    requestNotProcessed: true));
+                    requestNotProcessed: true,
+                    http11Required: _http11Required));
             }
         }
 
@@ -1551,10 +1554,27 @@ namespace TurboHTTP.Transport.Http2
 
                 // REFUSED_STREAM: the peer did no application processing (RFC 9113 Section 8.7), so the
                 // transport may replay the request for any method. A stream error never ends the
-                // connection (Section 5.4.2).
-                FailStreamUnderLease(frame.StreamId, stream, errorCode == (uint)Http2ErrorCode.RefusedStream
-                    ? new Http2RetryableRequestException(error, requestNotProcessed: true)
+                // connection (Section 5.4.2). HTTP_1_1_REQUIRED (Section 7) is no guarantee that the
+                // request was not processed, and the connection takes no more requests (#707).
+                bool http11Required = errorCode == (uint)Http2ErrorCode.Http11Required;
+                if (http11Required)
+                {
+                    lock (_streamCreateLock)
+                    {
+                        MarkHttp11RequiredLocked();
+                        PumpAdmissionWaitersLocked();
+                    }
+                }
+
+                bool refused = errorCode == (uint)Http2ErrorCode.RefusedStream;
+                FailStreamUnderLease(frame.StreamId, stream, refused || http11Required
+                    ? new Http2RetryableRequestException(error, requestNotProcessed: refused, http11Required)
                     : new UHttpException(error));
+
+                // The stream left before the connection was marked, so nothing else closes an idle one. After
+                // the failure above: an upload in progress must see the reset, not the closed connection.
+                if (http11Required)
+                    TryCompleteDrain(inline: true);
             }
         }
 
