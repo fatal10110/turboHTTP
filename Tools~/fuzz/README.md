@@ -40,6 +40,7 @@ format forbids it, a hang or a memory blow-up is a finding.
 ```
 
 Common options: `--target <name>` (repeatable, default all), `--seed N`, `--max-len N` (default 4096),
+`--minimize` (libfuzzer: shrink the work corpus after a run that succeeded),
 `--no-shadow-build` (reuse `.build/shadow/editor-harness`, which `check.sh --full` or an earlier harness run built;
 a plain `check.sh` does not refresh it). Exit 3 means a tool is missing; exit 1 means a finding, with the input saved
 under `.build/fuzz/artifacts/<target>/`.
@@ -59,15 +60,31 @@ under `.build/fuzz/artifacts/<target>/`.
   libFuzzer runs the corpus itself first, so this driver skips the separate replay: instrumented DLLs
   only run under `libfuzzer-dotnet` (outside it they fail with `AccessViolationException`).
 
-`.github/workflows/fuzz.yml` runs the libfuzzer driver, one job per target: on pull requests that
-touch a parser, up to 1M executions or 3 minutes per target; weekly and on manual dispatch, the
-dispatch budget (default 1M executions, 1 hour per target). Pull requests use seed 1; the weekly and
-manual runs use the workflow run number as the seed (`fuzz seed: N` in the log), so each run explores a
-different mutation sequence. The work corpus `.build/fuzz/work/<target>` persists through
-`actions/cache`: every run restores the newest corpus saved for its target (key prefix
-`fuzz-corpus-<target>-`; a pull request reads the default branch's), and the weekly and manual runs save
-theirs under a new key, so the next one starts from it (`work corpus ...: N inputs` in the log). Inputs
-worth keeping for every run still go into `corpus/<target>/` as committed files.
+`.github/workflows/fuzz.yml` runs the libfuzzer driver, one job per target:
+
+| Run | Executions per target | Time limit per target |
+| --- | --- | --- |
+| pull request that touches a parser | up to 1M | 3 minutes |
+| weekly | no cap | 15 minutes (the run ends on it) |
+| manual dispatch | `runs` input, default no cap | `seconds` input, default 15 minutes |
+
+Fifteen minutes keeps the 16 weekly jobs well under an hour each. The slowest target,
+`h2-connection`, ran 1,270 to 1,575 executions per second in CI on a restored corpus, so it should make
+about 1.1M or more in that time (estimated from runs of 90 to 180 s). Pull requests use seed 1; the
+weekly and manual runs use the workflow run number as the seed (`fuzz seed: N` in the log), so each run
+explores a different mutation sequence.
+
+The work corpus `.build/fuzz/work/<target>` persists through `actions/cache`: every run restores the
+newest corpus saved for its target (key prefix `fuzz-corpus-<target>-`; a pull request reads the default
+branch's), and the weekly and manual runs save theirs under a new key, so the next one starts from it
+(`work corpus ...: N inputs` in the log). Before saving, `run.sh --minimize` shrinks it with libFuzzer
+`-merge=1` (`minimize.sh`, `minimized work corpus ...: A -> B inputs`), so a pull request spends little
+of its budget replaying it. Nothing is saved after a finding, a failed or partial merge (including an
+input that crashes only during the merge, which lands in the artifacts), an empty result, a cancelled or
+timed-out job, or a restore that failed while a saved corpus exists: the previous corpus stays the newest.
+`h2-connection` runs on several threads, so its coverage counts vary from run to run and a minimized
+corpus replays with fewer features than the full one. Inputs worth keeping for every run still go into
+`corpus/<target>/` as committed files.
 
 ## Corpus
 

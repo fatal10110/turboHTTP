@@ -6,7 +6,8 @@
 #   Tools~/fuzz/run.sh --driver libfuzzer --runs 1000000 coverage guided: SharpFuzz + libfuzzer-dotnet
 #
 # Options: --target <name> (repeatable, default: all), --runs N / --time S (libfuzzer budget per
-# target), --execs N (mutate budget), --seed N, --max-len N, --no-shadow-build.
+# target), --execs N (mutate budget), --seed N, --max-len N, --no-shadow-build, --minimize (libfuzzer:
+# after a target's run succeeds, shrink its work corpus with -merge=1, minimize.sh).
 # The libfuzzer driver needs `sharpfuzz` (dotnet tool SharpFuzz.CommandLine) and `libfuzzer-dotnet`
 # on PATH, or LIBFUZZER_DOTNET=<path>; .github/workflows/fuzz.yml installs both. Exit 3: a tool is
 # missing. Exit 1: a finding (crash, hang or memory blow-up); inputs land in .build/fuzz/artifacts.
@@ -21,6 +22,7 @@ execs=1000000
 seed=1
 max_len=4096
 shadow=1
+minimize=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --driver) driver="$2"; shift 2 ;;
@@ -31,7 +33,8 @@ while [ $# -gt 0 ]; do
     --seed) seed="$2"; shift 2 ;;
     --max-len) max_len="$2"; shift 2 ;;
     --no-shadow-build) shadow=0; shift ;;
-    *) echo "usage: $0 [--driver replay|mutate|libfuzzer] [--target <name>]... [--runs N] [--time S] [--execs N] [--seed N] [--max-len N] [--no-shadow-build]" >&2; exit 2 ;;
+    --minimize) minimize=1; shift ;;
+    *) echo "usage: $0 [--driver replay|mutate|libfuzzer] [--target <name>]... [--runs N] [--time S] [--execs N] [--seed N] [--max-len N] [--no-shadow-build] [--minimize]" >&2; exit 2 ;;
   esac
 done
 case "$driver" in replay|mutate|libfuzzer) ;; *) echo "run.sh: unknown driver '$driver'" >&2; exit 2 ;; esac
@@ -97,16 +100,24 @@ for target in "${targets[@]}"; do
       ;;
     libfuzzer)
       # New inputs go to the work corpus (first directory); the committed corpus stays read-only. The
-      # weekly workflow restores and saves the work corpus with actions/cache, so it grows across runs (#902).
+      # weekly workflow restores and saves the work corpus with actions/cache, so it carries across runs (#902).
       work="$out/work/$target"
       mkdir -p "$work"
       echo "work corpus $work: $(find "$work" -type f | wc -l | tr -d ' ') inputs"
-      flags=(-timeout=30 -rss_limit_mb=2560 -max_len="$max_len" -seed="$seed" -print_final_stats=1
-        -artifact_prefix="$artifacts/")
+      fuzzer=("$libfuzzer_dotnet" --target_path=dotnet --target_arg="$bin/TurboHTTP.Fuzz.dll"
+        -timeout=30 -rss_limit_mb=2560 -max_len="$max_len" -artifact_prefix="$artifacts/")
+      flags=(-seed="$seed" -print_final_stats=1)
       [ -n "$runs" ] && flags+=(-runs="$runs")
       [ -n "$time_budget" ] && flags+=(-max_total_time="$time_budget")
-      TURBOHTTP_FUZZ_TARGET="$target" "$libfuzzer_dotnet" --target_path=dotnet --target_arg="$bin/TurboHTTP.Fuzz.dll" \
-        "${flags[@]}" "$work" "$corpus" 2>&1 | tee "$out/$target.libfuzzer.log" || status=1
+      if TURBOHTTP_FUZZ_TARGET="$target" "${fuzzer[@]}" "${flags[@]}" "$work" "$corpus" 2>&1 |
+        tee "$out/$target.libfuzzer.log"; then
+        if [ "$minimize" = 1 ]; then
+          TURBOHTTP_FUZZ_TARGET="$target" "Tools~/fuzz/minimize.sh" "$work" "$out/$target.merge.libfuzzer.log" \
+            "${fuzzer[@]}" || status=1
+        fi
+      else
+        status=1
+      fi
       ;;
   esac
 done
