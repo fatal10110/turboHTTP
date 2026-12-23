@@ -128,15 +128,18 @@ namespace TurboHTTP.Tests.Transport.Http1
             var aliceAgain = new ProxySettings { Credentials = new NetworkCredential("alice", "s3cret-a") };
             var bob = new ProxySettings { Credentials = new NetworkCredential("bob", "s3cret-b") };
 
-            var key = ProxyConnector.BuildForwardProxyAuthKey("proxy.test", 3128, alice);
+            var key = AuthKey("proxy.test", 3128, alice);
 
-            Assert.AreEqual(key, ProxyConnector.BuildForwardProxyAuthKey("proxy.test", 3128, aliceAgain));
-            Assert.AreNotEqual(key, ProxyConnector.BuildForwardProxyAuthKey("proxy.test", 3128, bob));
-            Assert.AreNotEqual(key, ProxyConnector.BuildForwardProxyAuthKey("proxy.test", 8080, alice));
-            Assert.AreNotEqual(key, ProxyConnector.BuildForwardProxyAuthKey("other.test", 3128, alice));
-            Assert.AreNotEqual(key, ProxyConnector.BuildForwardProxyAuthKey("proxy.test", 3128, new ProxySettings()));
+            Assert.AreEqual(key, AuthKey("proxy.test", 3128, aliceAgain));
+            Assert.AreNotEqual(key, AuthKey("proxy.test", 3128, bob));
+            Assert.AreNotEqual(key, AuthKey("proxy.test", 8080, alice));
+            Assert.AreNotEqual(key, AuthKey("other.test", 3128, alice));
+            Assert.AreNotEqual(key, AuthKey("proxy.test", 3128, new ProxySettings()));
             StringAssert.DoesNotContain("alice", key);
             StringAssert.DoesNotContain("s3cret", key);
         }
+
+        private static string AuthKey(string proxyHost, int proxyPort, ProxySettings proxy) =>
+            ProxyConnector.BuildForwardProxyAuthKey(ProxyConnector.BuildTunnelProxyKeyHost(proxyHost, proxy), proxyPort);
     }
 }

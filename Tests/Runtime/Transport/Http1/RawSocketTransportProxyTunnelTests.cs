@@ -559,21 +559,6 @@ namespace TurboHTTP.Tests.Transport.Http1
         }
 
         [Test]
-        public void PrepareHttpsProxyTunnelRequest_StripsProxyAuthorizationBeforeOriginDispatch()
-        {
-            var request = new UHttpRequest(
-                HttpMethod.GET,
-                new Uri("https://api.example.com/resource"))
-                .WithHeader("Proxy-Authorization", "Basic should-not-leak")
-                .WithHeader("X-Test", "kept");
-
-            var tunneled = InvokePrepareHttpsProxyTunnelRequest(request);
-
-            Assert.IsFalse(tunneled.Headers.Contains("Proxy-Authorization"));
-            Assert.AreEqual("kept", tunneled.Headers.Get("X-Test"));
-        }
-
-        [Test]
         public void EstablishConnectTunnelAsync_ProxyAuthChallenge_SendsProxyAuthorizationOnlyToProxy()
         {
             AssertAsync.Run(async () =>
@@ -1230,16 +1215,6 @@ namespace TurboHTTP.Tests.Transport.Http1
             return (Task<TlsResult>)method.Invoke(
                 transport,
                 new object[] { stream, targetHost, targetPort, proxy, false, ct });
-        }
-
-        private static UHttpRequest InvokePrepareHttpsProxyTunnelRequest(UHttpRequest request)
-        {
-            var method = typeof(RawSocketTransport).GetMethod(
-                "PrepareHttpsProxyTunnelRequest",
-                BindingFlags.NonPublic | BindingFlags.Static);
-            Assert.IsNotNull(method);
-
-            return (UHttpRequest)method.Invoke(null, new object[] { request });
         }
 
         private static async Task RunHttp2OriginAsync(

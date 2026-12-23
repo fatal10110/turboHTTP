@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using TurboHTTP.Core;
 using TurboHTTP.Core.Internal;
 using TurboHTTP.Transport.Internal;
+using TurboHTTP.Transport.Proxy;
 
 namespace TurboHTTP.Transport.Http1
 {
@@ -110,6 +111,7 @@ namespace TurboHTTP.Transport.Http1
         /// <paramref name="earlyResponseSocket"/>: the socket holds ciphertext, so the check reads the
         /// response through the exchange's reader. Null when not armed.
         /// </param>
+        /// <param name="hop">The proxy hop the head is written for (#834); the default is a direct request.</param>
         public static async Task SerializeAsync(
             UHttpRequest request,
             Stream stream,
@@ -117,7 +119,8 @@ namespace TurboHTTP.Transport.Http1
             Http11RequestWriteState writeState = null,
             StreamingOptions streamingOptions = null,
             Socket earlyResponseSocket = null,
-            Http11TlsEarlyResponseRead tlsEarlyResponse = null)
+            Http11TlsEarlyResponseRead tlsEarlyResponse = null,
+            ProxyHop hop = default)
         {
             if (request == null) throw new ArgumentNullException(nameof(request));
             if (stream == null) throw new ArgumentNullException(nameof(stream));
@@ -145,6 +148,7 @@ namespace TurboHTTP.Transport.Http1
                         streamingSendBufferBytes,
                         smallBufferedRequestThresholdBytes,
                         earlyResponse,
+                        hop,
                         ct)
                     .ConfigureAwait(false);
             }
@@ -157,7 +161,7 @@ namespace TurboHTTP.Transport.Http1
                 var headerWriter = new PooledHeaderWriter(InitialHeadBytes);
                 try
                 {
-                    AppendHeaders(ref headerWriter, request, bodyWriteMode, hasRequestTrailers);
+                    AppendHeaders(ref headerWriter, request, bodyWriteMode, hasRequestTrailers, hop);
                     if (bodyWithHead)
                     {
                         writeState?.RecordBodyBytesWritten(bodyWriteMode.BufferedBody.Length);
@@ -211,7 +215,8 @@ namespace TurboHTTP.Transport.Http1
         internal static async Task SerializeHeadersAsync(
             UHttpRequest request,
             Stream stream,
-            CancellationToken ct)
+            CancellationToken ct,
+            ProxyHop hop = default)
         {
             if (request == null) throw new ArgumentNullException(nameof(request));
             if (stream == null) throw new ArgumentNullException(nameof(stream));
@@ -223,7 +228,7 @@ namespace TurboHTTP.Transport.Http1
             var headerWriter = new PooledHeaderWriter(InitialHeadBytes);
             try
             {
-                AppendHeaders(ref headerWriter, request, bodyWriteMode, hasRequestTrailers);
+                AppendHeaders(ref headerWriter, request, bodyWriteMode, hasRequestTrailers, hop);
                 await headerWriter.WriteToAsync(stream, ct).ConfigureAwait(false);
             }
             finally
@@ -307,6 +312,7 @@ namespace TurboHTTP.Transport.Http1
             int sendBufferBytes,
             int maxBytesWithHead,
             EarlyResponseProbe earlyResponse,
+            ProxyHop hop,
             CancellationToken ct)
         {
             // Ends a source still working when the head cannot be sent. It lives as long as the body write:
@@ -323,7 +329,7 @@ namespace TurboHTTP.Transport.Http1
             var headerWriter = new PooledHeaderWriter(InitialHeadBytes);
             try
             {
-                AppendHeaders(ref headerWriter, request, bodyWriteMode, hasRequestTrailers);
+                AppendHeaders(ref headerWriter, request, bodyWriteMode, hasRequestTrailers, hop);
 
                 var open = StartOpen(request.Content, sourceCts.Token);
                 if (open.IsCompletedSuccessfully)
@@ -590,11 +596,15 @@ namespace TurboHTTP.Transport.Http1
             ref PooledHeaderWriter headerWriter,
             UHttpRequest request,
             RequestBodyWriteMode bodyWriteMode,
-            bool hasRequestTrailers)
+            bool hasRequestTrailers,
+            ProxyHop hop)
         {
+            // A forwarded or tunneled request takes its form from the hop, never from metadata (#834).
+            bool absoluteForm = hop.OmitsCallerProxyAuthorization ? hop.IsForward : IsProxyAbsoluteForm(request);
+
             // 1. Request line: METHOD /path HTTP/1.1\r\n. The target is checked before anything is
             // written (RFC 9112 Section 3.2, #636).
-            var requestTarget = GetRequestTarget(request);
+            var requestTarget = GetRequestTarget(request, absoluteForm);
             ValidateRequestTarget(requestTarget);
             headerWriter.Append(request.Method.ToUpperString());
             headerWriter.Append(' ');
@@ -602,16 +612,28 @@ namespace TurboHTTP.Transport.Http1
             headerWriter.Append(" HTTP/1.1\r\n");
 
             // 2. Host header, exactly one and first (RFC 9112 Section 3.2; #628).
-            var hostValue = ResolveHostValue(request);
+            var hostValue = ResolveHostValue(request, absoluteForm);
             ValidateHeader("Host", hostValue);
             headerWriter.Append("Host: ");
             headerWriter.Append(hostValue);
             headerWriter.Append("\r\n");
 
             // 3. User headers — framing headers are transport-owned in 22a; Host was written above.
+            var proxyAuthorization = hop.ProxyAuthorization;
             foreach (var field in request.Headers.Fields)
             {
                 var name = field.Name;
+
+                // Proxy-Authorization is for the next-hop proxy only (RFC 9110 Section 11.7.2): the
+                // transport's own value takes the place of the caller's, or nothing does (#834).
+                if (hop.OmitsCallerProxyAuthorization &&
+                    string.Equals(name, "Proxy-Authorization", StringComparison.OrdinalIgnoreCase))
+                {
+                    AppendProxyAuthorization(ref headerWriter, proxyAuthorization);
+                    proxyAuthorization = null;
+                    continue;
+                }
+
                 if (IsFramingHeader(name) ||
                     string.Equals(name, "Host", StringComparison.OrdinalIgnoreCase) ||
                     (hasRequestTrailers && string.Equals(name, "Trailer", StringComparison.OrdinalIgnoreCase)))
@@ -643,6 +665,8 @@ namespace TurboHTTP.Transport.Http1
                 }
             }
 
+            AppendProxyAuthorization(ref headerWriter, proxyAuthorization);
+
             // 4. Transport-owned framing headers. The Content-Length value is the decision HTTP/2 shares
             // (RequestBodyFraming): the body's known length, or 0 for a method that defines content
             // but has none (RFC 9110 Section 8.6, #631). A caller-set Content-Length was skipped
@@ -671,6 +695,17 @@ namespace TurboHTTP.Transport.Http1
                 headerWriter.Append("Connection: keep-alive\r\n");
 
             // 7. End of headers
+            headerWriter.Append("\r\n");
+        }
+
+        private static void AppendProxyAuthorization(ref PooledHeaderWriter headerWriter, string value)
+        {
+            if (value == null)
+                return;
+
+            ValidateHeader("Proxy-Authorization", value);
+            headerWriter.Append("Proxy-Authorization: ");
+            headerWriter.Append(value);
             headerWriter.Append("\r\n");
         }
 
@@ -994,7 +1029,7 @@ namespace TurboHTTP.Transport.Http1
         /// the two must agree (RFC 9112 Section 3.2.2). Otherwise a single caller value overrides the
         /// URI authority (A-label IDN host, single-bracketed IPv6 literal, #46).
         /// </summary>
-        private static string ResolveHostValue(UHttpRequest request)
+        private static string ResolveHostValue(UHttpRequest request, bool absoluteForm)
         {
             if (request.Headers.Contains("Host"))
             {
@@ -1009,7 +1044,7 @@ namespace TurboHTTP.Transport.Http1
                         " Host header values; HTTP/1.1 allows exactly one.");
                 }
 
-                if (values.Count == 1 && !IsProxyAbsoluteForm(request))
+                if (values.Count == 1 && !absoluteForm)
                     return values[0];
             }
 
@@ -1061,9 +1096,9 @@ namespace TurboHTTP.Transport.Http1
             }
         }
 
-        private static string GetRequestTarget(UHttpRequest request)
+        private static string GetRequestTarget(UHttpRequest request, bool absoluteForm)
         {
-            if (IsProxyAbsoluteForm(request))
+            if (absoluteForm)
             {
                 // RFC 9112 Section 3.2.2: the absolute URI, with the same ASCII authority as Host.
                 var pathAndQuery = request.Uri.PathAndQuery;
