@@ -57,9 +57,25 @@ using var response = await client.Get("https://api.example.com/me")
     .SendBufferedAsync();
 ```
 
+`WithMetadata(RequestMetadataKeys.SkipAuth, true)` sends a request without a credential from the interceptor: the token provider is not asked and no `Authorization` header is added. An `Authorization` header already on the request is sent unchanged, and redirect hops of the request keep the setting.
+
 ## Token providers
 
-`IAuthTokenProvider` has one method, `Task<string> GetTokenAsync(CancellationToken)`. Implement it to fetch or refresh tokens your own way:
+`IAuthTokenProvider` has one method, `Task<string> GetTokenAsync(CancellationToken)`. Implement it to fetch or refresh tokens your own way.
+
+A provider that calls its token endpoint through the same client must set `RequestMetadataKeys.SkipAuth` on that request. Otherwise the request carries the access token or asks the provider again, which can deadlock a refresh:
+
+<!-- snippet: with UHttpClient client = null; CancellationToken ct = default; -->
+```csharp
+using TurboHTTP.Core;
+
+using var response = await client.Post("https://auth.example.com/token")
+    .WithMetadata(RequestMetadataKeys.SkipAuth, true)
+    .WithBody("grant_type=client_credentials")
+    .SendBufferedAsync(ct);
+```
+
+A provider looks like this:
 
 ```csharp
 using System.Threading;

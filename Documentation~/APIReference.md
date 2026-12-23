@@ -29,6 +29,7 @@ Snippets assume the usual Unity script header (`using System; using System.Threa
 *   [UniTask Support](Modules/UniTask.md)
 *   [Authentication](Modules/Auth.md)
 *   [Interceptors](Modules/Interceptors.md)
+*   [Writing an interceptor](Modules/WritingInterceptors.md)
 *   [Testing](Modules/Testing.md)
 
 ---
@@ -84,7 +85,7 @@ A mutable request bound to the client that created it. It is single-use: sending
 | `WithStreamBody(stream, ...)`, `WithLeasedBody(owner, length)`, `WithBodyFactory(...)` | Streamed, pooled or re-creatable bodies. Dispose the request (or the body) to close the stream or release the memory owner: a dropped request is not released by a finalizer, and development builds log "`<Type>` was not disposed". After a streaming send, the release can come shortly after `Dispose`, on another thread, because the send may still be finishing internally: do not rely on the file of a stream body being closed as soon as `Dispose` returns. | |
 | `WithRequestTrailers(...)` | Send request trailers | |
 | `WithExpectContinue(...)` | Send `Expect: 100-continue`. If a `417` arrives before any of the body was sent and the body can be sent again, the request is repeated once without `Expect`, over HTTP/1.1 and HTTP/2 | |
-| `WithTimeout(timespan)` | Timeout for this request: positive and at most `Int32.MaxValue` milliseconds, or `Timeout.InfiniteTimeSpan`; zero, other negative and larger values throw `ArgumentOutOfRangeException`. For `SendStreamingAsync` it ends when the response headers arrive; body reads are bounded only by `StreamingOptions.StreamingResponseIdleTimeoutMs` (off by default) or your token, see [Streaming](Modules/Core.md) | `.WithTimeout(TimeSpan.FromSeconds(30))` |
+| `WithTimeout(timespan)` | Timeout for this request: positive and at most `Int32.MaxValue` milliseconds, or `Timeout.InfiniteTimeSpan`; zero, other negative and larger values throw `ArgumentOutOfRangeException`. For `SendStreamingAsync` it ends when the response headers arrive, with one exception: over HTTP/2 a server may answer before the request body has been sent, and the timeout then still applies until the upload ends. If it expires in that time, the upload is stopped and a response body that is not complete yet fails with `Timeout`. After the timeout has ended, body reads are bounded only by `StreamingOptions.StreamingResponseIdleTimeoutMs` (off by default) or your token, see [Streaming](Modules/Core.md) | `.WithTimeout(TimeSpan.FromSeconds(30))` |
 | `WithMetadata(key, value)` | Attach data for interceptors | `.WithMetadata("tag", "login")` |
 | `SendBufferedAsync(ct)` | Send; buffer the body (`ValueTask<UHttpResponse>`) | `await request.SendBufferedAsync()` |
 | `SendStreamingAsync(ct)` | Send; stream the body (`ValueTask<UHttpStreamingResponse>`) | `await request.SendStreamingAsync()` |
@@ -152,7 +153,7 @@ Configuration options for `UHttpClient`.
 | Property | Type | Description |
 | :--- | :--- | :--- |
 | `BaseUrl` | `string` | Prefix that relative request URLs are appended to (leading slashes stripped): `https://host/api/v1` + `/users` gives `https://host/api/v1/users`. Must be an absolute `http://` or `https://` URI with a host; the `UHttpClient` constructor throws `ArgumentException` otherwise |
-| `DefaultTimeout` | `TimeSpan` | Default timeout (default: 30 s in the Editor and on desktop, 45 s on iOS and Android players), with the same range as `WithTimeout` (positive up to `Int32.MaxValue` ms, or `Timeout.InfiniteTimeSpan`; otherwise `ArgumentOutOfRangeException`). For streaming responses it ends when the response headers arrive; body reads are bounded only by `Streaming.StreamingResponseIdleTimeoutMs` (off by default) or your token |
+| `DefaultTimeout` | `TimeSpan` | Default timeout (default: 30 s in the Editor and on desktop, 45 s on iOS and Android players), with the same range as `WithTimeout` (positive up to `Int32.MaxValue` ms, or `Timeout.InfiniteTimeSpan`; otherwise `ArgumentOutOfRangeException`). For streaming responses it ends when the response headers arrive, or over HTTP/2 when the upload of the request body ends, if that is later (see `WithTimeout`); body reads after that are bounded only by `Streaming.StreamingResponseIdleTimeoutMs` (off by default) or your token |
 | `DefaultHeaders` | `HttpHeaders` | Headers applied to every request. Validated like `WithHeader`: an invalid name or value makes `CreateRequest` throw `ArgumentException` |
 | `Transport` | `IHttpTransport` | Transport to use instead of the shared default: a `RawSocketTransport` or a `TurboHTTP.Testing` transport (`MockTransport`, `MockHttpServer.CreateTransport()`, `RecordReplayTransport`). Third-party `IHttpTransport` implementations are not supported in 1.0 ([Supported transports](Modules/Transport.md#supported-transports)) |
 | `DisposeTransport` | `bool` | Dispose the `Transport` you set together with the client, also when the `UHttpClient` constructor throws (see below) |
@@ -165,7 +166,7 @@ Configuration options for `UHttpClient`.
 | `Proxy` | `ProxySettings` | HTTP proxy configuration; environment variables are used when unset (read once per client). The `UHttpClient` constructor validates it; an `Address` with `user:password@` is rejected |
 | `TlsBackend` | `TlsBackend` | `Auto` (default, SslStream), `SslStream` or `BouncyCastle` (opt-in, needed for HTTP/2 on Unity); see [Transport](Modules/Transport.md) |
 | `AllowCleartext` | `bool` | Allow `http://` and `http://` proxies (default `false` on iOS/Android players) |
-| `Streaming` | `StreamingOptions` | Streaming response settings, including `StreamingResponseIdleTimeoutMs` (a per-read idle bound for streamed bodies, off by default; see [Core](Modules/Core.md)) |
+| `Streaming` | `StreamingOptions` | Streaming response settings, including `StreamingResponseIdleTimeoutMs` (a per-read idle bound for streamed bodies, off by default; see [Core](Modules/Core.md)) and the [HTTP/1.1 response limits](Modules/Transport.md#http11-response-limits) |
 | `PluginShutdownTimeout` | `TimeSpan` | How long plugin shutdown callbacks may take: positive up to `Int32.MaxValue` ms, or `Timeout.InfiniteTimeSpan`; the `UHttpClient` constructor throws `ArgumentOutOfRangeException` otherwise |
 
 **A failed construction hands the components over.** If `new UHttpClient(options)` throws (an invalid option, a rejected interceptor order, ...), it disposes `options.Transport` when `DisposeTransport` is set and the `IDisposable` entries of `options.Interceptors` when `DisposeInterceptors` is set, as a client that was created would have. Do not reuse them after a failed construction. Without those flags nothing is disposed and the components stay yours.
@@ -316,6 +317,8 @@ options.Interceptors.Add(new ConcurrencyInterceptor(maxConnectionsPerHost: 6));
 
 `AuthInterceptor` sends the token only over `https` or to a loopback host (`localhost`, `127.0.0.0/8`, `::1`) by default. `AuthInterceptorOptions.AllowCleartext` (`bool`, default `false`) also allows it over plain `http` to other hosts: enable it only for trusted networks such as a LAN development server. Other `AuthInterceptorOptions`: `AllowedOrigins`, `Scheme`, `OverrideExistingAuthorization`, `RetryOnUnauthorized` (see [Auth](Modules/Auth.md)).
 
+`CookieInterceptor.Jar` is its `CookieJar`. `CreateSnapshot(includeSessionCookies: false)` returns the unexpired cookies as `CookieSnapshotEntry` values (name, value, domain, host-only flag, path, expiry, `Secure`, `HttpOnly`, `SameSite`, creation time), `RestoreSnapshot(entries)` adds them back under the rules of `Set-Cookie`, and `Clear()` empties the jar. A snapshot holds credentials: see [Saving and restoring cookies](Modules/Interceptors.md#saving-and-restoring-cookies).
+
 The client disposes these interceptors only when `DisposeInterceptors` is `true`; otherwise the code that created them disposes them (see [Interceptor lifetime](Modules/Interceptors.md#interceptor-lifetime)).
 
 ---
@@ -329,7 +332,7 @@ The client disposes these interceptors only when `DisposeInterceptors` is `true`
 | `NetworkError` | Connection failed (DNS, refused, reset), a bounded size was exceeded on the wire, or a `gzip`/`deflate` body is truncated or corrupt (retryable; it was `Unknown` before) |
 | `Timeout` | A timeout expired: the request timeout, `ConnectTimeout` (including DNS), the WebSocket handshake timeout, `StreamingResponseIdleTimeoutMs` on a streamed body, or a `ConcurrencyLimiter.MaxWait` permit wait. The 30-second TLS handshake bound is a retryable `NetworkError`, not `Timeout` |
 | `HttpError` | HTTP error status (4xx, 5xx), raised by `EnsureSuccessStatusCode()`, and a failed proxy CONNECT (see below) |
-| `LimitExceeded` | Not retryable. A size limit configured on the client was exceeded: a buffered response over `MaxBufferedResponseBodySize` and a body over the HTTP/2 `Http2.MaxResponseBodySize` cap fail with it (both were `NetworkError` before), and so does a decompressed body over the decompression limit (or a bound derived from it; it was `Unknown` before). A `ConcurrencyLimiter` whose `MaxQueueLength` waiters are already queued fails the next call with it too. Raise the limit or use `SendStreamingAsync` |
+| `LimitExceeded` | Not retryable. A size limit configured on the client was exceeded: a buffered response over `MaxBufferedResponseBodySize` and a body over the HTTP/2 `Http2.MaxResponseBodySize` cap fail with it (both were `NetworkError` before), and so does a decompressed body over the decompression limit (or a bound derived from it; it was `Unknown` before). An HTTP/1.1 response over a limit of the [HTTP/1.1 response limits](Modules/Transport.md#http11-response-limits) fails with it too (it was `NetworkError` before), and so does a `ConcurrencyLimiter` call when `MaxQueueLength` waiters are already queued. Raise the limit or use `SendStreamingAsync` |
 | `CertificateError` | TLS certificate rejection only (the platform or the certificate verifier rejected the server's chain or name, or the server rejected the client certificate). Other TLS handshake failures are a non-retryable `Unknown` whose `Message` carries the provider detail (the inner exception is a `TlsHandshakeException` with a `Category`); a TLS backend missing from the build is `InvalidRequest` |
 | `Cancelled` | Not retryable. Raised only when background networking's expiry (not your token) ended a request that was not queued; the inner exception is the `OperationCanceledException`. Cancelling through your `CancellationToken` throws `OperationCanceledException` |
 | `InvalidRequest` | Bad request configuration (for example a refused cleartext request, a URI path or query with a raw space, control or non-ASCII character, or a request-trailer provider that throws). On HTTP/2 as on HTTP/1.1, a request body source that fails to open or read, or that ends before its declared `Content-Length`, is `InvalidRequest`: it is not retryable and the source's exception is the cause. A redirect that `RedirectInterceptor` refuses to follow is `InvalidRequest` too: `UHttpError.RedirectRefusal` says why (`HopLimitExceeded`, `LoopDetected`, `HttpsDowngrade`, `NonReplayableBody` or `InvalidLocation`; new values may be added) and is `null` on every other error |
@@ -408,6 +411,12 @@ multipart.ApplyTo(request);
 using var response = await request.SendBufferedAsync();
 ```
 
+`ApplyTo` and `WithMultipartBody` stream a body that has a file added with `AddFileFromDisk`, or that is larger than 1 MiB, with a known `Content-Length`: memory use does not grow with the size of the files, and each send (a retry or a redirect too) opens them again. Such a request has no buffered content: `TryGetBufferedContent` returns `false`, logs and the HTTP Monitor do not show the body, and with body redaction on (the default) `RecordReplayTransport` does not compare it. Any other body is copied into a pooled buffer.
+
+Size rule: the builder has no size limit of its own. `Build` and `BuildAsOwner` return one array and throw `InvalidOperationException` above 2,147,483,591 bytes (the largest byte array), `ApplyTo` has no limit, and `WriteTo` is limited by the writer you give it.
+
+`AddFileFromDisk` only checks that the file exists and remembers its path. The length is read when the body is built or applied and the content when it is written or sent, so keep the file in place and unchanged until the request completes. A file whose size changed in between fails with an `IOException`; a send reports it as a `UHttpException` (`InvalidRequest`, not retried) with that `IOException` as the cause. A change that keeps the size is not detected.
+
 `request.WithMultipartBody(multipart)` is the fluent form of `multipart.ApplyTo(request)`: it does the same and returns the request, so a call can be chained (`client.Post(url).WithMultipartBody(multipart)`). `ApplyTo` throws `ArgumentNullException` for a null request and `ObjectDisposedException` for a disposed one; `WithMultipartBody` also throws `ArgumentNullException` for a null builder.
 
 `AddField`, `AddFile` and `AddFileFromDisk` throw `ArgumentException` for a field name or filename with a control character (U+0000 to U+001F or U+007F); before, only CR and LF were rejected. A `"` in a name or filename is sent as `%22` (the encoding browsers use, RFC 7578 section 4.2) and a backslash is sent unchanged; before, they were sent as `\"` and `\\`. A fixed boundary that contains one of `( ) , / : = ?` is sent as a quoted string in the `Content-Type` header, because those characters are `tspecials` that a bare parameter value may not contain (RFC 2046 section 5.1.1, RFC 2045 section 5.1).
@@ -421,7 +430,10 @@ using var response = await request.SendBufferedAsync();
 ### Plugins
 
 An `IHttpPlugin` is an extension module that can contribute interceptors when it is registered. A plugin declares what it
-may do in `Capabilities`; the client enforces it. `RegisterInterceptor` throws a `PluginException` (reported as a plugin
+may do in `Capabilities`; the client checks it. The capabilities guard against accidents and are not a security
+boundary: a plugin is trusted code in the application's process. A plugin interceptor that calls `next` must pass on
+at least one of the handler, context or request it received, before its dispatch completes; otherwise the call fails
+with a `PluginException`. `RegisterInterceptor` throws a `PluginException` (reported as a plugin
 initialization failure) when the plugin declares `PluginCapabilities.None` or only `Diagnostics`/`AllowRedispatch`.
 
 | Flag | Allows |

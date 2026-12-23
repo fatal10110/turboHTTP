@@ -74,6 +74,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rises on a fast link no longer lower the quality.
 - `PluginLifecycleState.Created` and `Initializing` are obsolete, because they are never reported.
 - `UnityWebSocketClient` closes with the reason "Client disconnected." (before: "Unity component disabled.").
+- The HTTP/1.1 response limits are configurable and larger by default: a field line up to 64 KiB (was 8 KiB)
+  and a trailer section up to 64 KiB (was 32 KiB). A response over a limit fails with a non-retryable
+  `UHttpErrorType.LimitExceeded` instead of a retryable `NetworkError`.
+- `MultipartFormDataBuilder.ApplyTo` and `WithMultipartBody` stream a body with a file from disk, or larger
+  than 1 MiB, with a known `Content-Length`; the 64 MiB cap of `ApplyTo` and `BuildAsOwner` is removed.
+  `AddFileFromDisk` no longer reads the file when called, so keep it unchanged until the request completes,
+  and `TryGetBufferedContent` returns `false` for a streamed multipart body.
+- The plugin capability guard no longer reads request body bytes, and it guards against accidents, not as a
+  security boundary: a plugin interceptor passes on at least one of the handler, context or request it received.
+  `GetHashCode()` of `BufferedRequestBody` and `OwnedMemoryRequestBody` is no longer a content hash.
+- `UHttpResponse`: the public constructor ignores `bodyFromPool` and never returns the caller's array to a
+  pool. The parameter is obsolete and will be removed in v1.2.
+- HTTP/2 sends each frame in one stream write (one TLS record for frames up to 16 KB), and a buffered request
+  body starts right behind its headers.
+- The first request on a new HTTP/2 connection no longer waits for the server's SETTINGS ACK.
+- The connection pool reuses the most recently returned idle connection first, so surplus connections reach
+  `ConnectionIdleTimeout` and close.
+- An entry returned by `MemoryCacheStorage.GetAsync` is read-only; use `CacheEntry.Clone()` to change one.
 
 ### Added
 - `PluginContext.RegisterInterceptor(IHttpInterceptor, InterceptorPlacement)` and `InterceptorPlacement`.
@@ -103,6 +121,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `UnityWebSocketBridge` implement it.
 - `UnityWebSocketClient.ConfigureOptions` adjusts the options of each connect, and its `OnClosed` event gives
   the close code and description (`UnityWebSocketCloseReason`).
+- `UHttpRequest.CreateDerived()` and `CreateDerived(TimeSpan)`, `RequestContext.DispatchDerivedAsync` and
+  `RequestContext.DiscardResponseBodyAsync`, for interceptors that rewrite or re-send a request.
+- `DetachedBufferedBody.Sequence` and `Dispose()` (it implements `IDisposable`), and
+  `HttpHeaders.TryParseHttpDate`.
+- Sample `Custom Interceptor`: a retry interceptor written with the public API only.
+- `RequestMetadataKeys.SkipAuth`: a request sent without a credential from `AuthInterceptor`.
+- `CookieJar` snapshot and restore: `CreateSnapshot`, `RestoreSnapshot` and `CookieSnapshotEntry` (#759).
+- `RawSocketTransport(TcpConnectionPool, Http2Options, StreamingOptions, bool ownsPool = true)` and
+  `TcpConnectionPool(ConnectionPoolOptions, TlsBackend)`: transports can share a pool they do not own.
+- `StreamingOptions.MaxHttp11FieldLineBytes`, `MaxHttp11HeaderBytes`, `MaxHttp11TrailerBytes` and
+  `MaxHttp11InterimResponses`.
 
 ### Fixed
 - `PooledBuffer<T>.Memory` throws `ObjectDisposedException` after `Dispose` in release builds.
@@ -143,6 +172,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `InvalidRequest` instead of sending them.
 - A `Dispose` that overlaps `ConnectAsync` no longer leaves the factory's WebSocket transport undisposed.
 - HTTP/2 repeats a request once without `Expect: 100-continue` after an early 417, like HTTP/1.1 (#391).
+- A response body read that starts after its transport was disposed fails with `NetworkError`.
+- Discarding an intermediate response no longer fails when the body's `Abort` throws.
 
 ## [1.1.1] - 2026-12-14
 

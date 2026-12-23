@@ -13,7 +13,7 @@ Common issues and solutions for TurboHTTP.
 2.  **Network Check:** Verify device connectivity.
 3.  **DNS Issues:** If DNS is slow, raise `UHttpClientOptions.ConnectionPool.DnsTimeoutMs` (and `ConnectTimeout`).
 4.  **Mobile:** Mobile networks can be high latency; default timeout increases on mobile (45s), but you may need more.
-5.  **Stalled streamed body:** the request timeout ends when the response headers arrive. Set `UHttpClientOptions.Streaming.StreamingResponseIdleTimeoutMs` to fail a streamed body whose read waits too long (`Timeout`; off by default).
+5.  **Stalled streamed body:** the request timeout ends when the response headers arrive (over HTTP/2, not before the upload of the request body has ended). Set `UHttpClientOptions.Streaming.StreamingResponseIdleTimeoutMs` to fail a streamed body whose read waits too long (`Timeout`; off by default).
 6.  **Timeout values:** a timeout must be positive up to `Int32.MaxValue` ms, or `Timeout.InfiniteTimeSpan`; zero or a larger value throws `ArgumentOutOfRangeException`.
 7.  **Waiting for a permit:** the request timeout starts in the transport, so it does not cover the wait for a `ConcurrencyInterceptor` permit, and by default that wait has no bound. A request that never starts is queued behind busy hosts: raise the limits, or build a `ConcurrencyLimiter` with `maxQueueLength` and `maxWait` so waiting fails with `LimitExceeded` or `Timeout` ([Interceptors](Modules/Interceptors.md#concurrencyinterceptor)).
 
@@ -86,11 +86,11 @@ See [Transport](Modules/Transport.md#tls-failures) for how each TLS failure maps
 
 ### Response head or chunked body rejected over HTTP/1.1
 
-**Symptom:** a `UHttpException` for a malformed response from a server that other clients accept.
+**Symptom:** a `UHttpException` (`LimitExceeded`, or `NetworkError` for a malformed response) for a response that other clients accept.
 
-**Cause:** the client enforces the limits in [Transport](Modules/Transport.md#http11-response-limits): a response head over 100 KB or 512 field lines (each `1xx` interim response has its own budget), trailers over 32 KB or 512 lines, and chunk-size lines that do not follow RFC 9112 section 7.1 (whitespace before the size, bare LF, trailing garbage).
+**Cause:** the client enforces the limits in [Transport](Modules/Transport.md#http11-response-limits): a response head over 100 KiB or 512 field lines (each `1xx` interim response has its own budget), a line over 64 KiB, trailers over 64 KiB or 512 lines, more than 10 interim responses, and chunk-size lines that do not follow RFC 9112 section 7.1 (whitespace before the size, bare LF, trailing garbage).
 
-**Solutions:** fix the server or proxy, or reduce the size and number of its headers (for example oversized cookies).
+**Solutions:** fix the server or proxy, or reduce the size and number of its headers (for example oversized cookies). For `LimitExceeded`, you can also raise the matching `MaxHttp11...` limit on `UHttpClientOptions.Streaming` (the 512-line and chunk-size caps are fixed).
 
 ### JSON Deserialization Errors
 

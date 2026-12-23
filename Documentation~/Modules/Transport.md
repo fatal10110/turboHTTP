@@ -108,8 +108,11 @@ Every peer-controlled size (header bytes and lines, frames, CONTINUATION blocks,
 
 ### HTTP/1.1 response limits
 
-*   A response head (status line and field lines) is capped at 100 KB of wire bytes, counting the CRLF of every line, and at 512 field lines. The budget is per head: every `1xx` interim response has its own budget, and the final head starts a new one. An over-limit head fails the response with a `UHttpException` and a fixed message that never echoes peer bytes.
-*   A trailer section is capped at 32 KB and 512 field lines. As in the head, a folded line (obs-fold) in a chunked trailer section is unfolded, with one space per fold (RFC 9112 section 5.2), instead of failing the response.
+*   The limits below are properties of `UHttpClientOptions.Streaming`. A limit can be raised (up to 4 MiB, or 100 interim responses) but not switched off. A response over a limit fails with a non-retryable `UHttpException` (`LimitExceeded`; it was a retryable `NetworkError` before).
+*   A response head (status line and field lines) is capped at 100 KiB of wire bytes (`MaxHttp11HeaderBytes`), counting the CRLF of every line, and at 512 field lines. The budget is per head: every `1xx` interim response has its own budget, and the final head starts a new one. An over-limit head fails the response with a `UHttpException` and a fixed message that never echoes peer bytes.
+*   One line of a head or trailer section (the status line, or a field line) is capped at 64 KiB (`MaxHttp11FieldLineBytes`).
+*   At most 10 interim 1xx responses are read before the final one (`MaxHttp11InterimResponses`).
+*   A trailer section is capped at 64 KiB (`MaxHttp11TrailerBytes`) and 512 field lines. As in the head, a folded line (obs-fold) in a chunked trailer section is unfolded, with one space per fold (RFC 9112 section 5.2), instead of failing the response.
 *   Chunk-size lines follow RFC 9112 section 7.1 exactly: hexadecimal size, optional well-formed chunk extensions (checked, then ignored), CRLF, at most 256 bytes. A bare LF or CR, whitespace before the size, or trailing garbage fails the response with a `UHttpException` instead of being tolerated. The same grammar applies when a proxy CONNECT reply body is drained.
 *   `Content-Length` is `1*DIGIT` per member. A list such as `Content-Length: 5, 5` (or two lines with the same number) whose members are numerically identical is accepted as one length (RFC 9110 section 8.6); different values, a non-digit member, an empty member or a value above `long.MaxValue` fail the response (RFC 9112 section 6.3). In every other list-valued field an empty list member is ignored, and optional whitespace around a member is SP or HTAB only.
 
@@ -124,6 +127,8 @@ A server that sends more than 1024 tiny DATA frames (payload under 16 bytes) or 
 *   **HTTP/2.** A `Host` header you set becomes `:authority` and is not sent as a field. It must be `host[:port]` without userinfo; two `Host` values or an invalid one fail the request with `UHttpException` (`InvalidRequest`). When the server has sent a complete response while an upload is still blocked on flow control, the client ends the stream with `RST_STREAM(NO_ERROR)` instead of waiting for window.
 
 ### Connection reuse after a response
+
+The pool reuses the most recently returned idle connection first, so connections that a lower load no longer needs stay idle and are closed after `ConnectionIdleTimeout`.
 
 A keep-alive HTTP/1.1 connection is returned to the pool only when nothing but the complete response arrived. Bytes the server sent after the end of a response (a protocol violation, or a response smuggled onto the connection) close the connection instead of being parsed as the answer to the next request. Detection depends on the TLS backend:
 
@@ -140,5 +145,21 @@ TurboHTTP 1.0 supports only its own transports as `UHttpClientOptions.Transport`
 | `MockTransport`, `MockHttpServer.CreateTransport()`, `RecordReplayTransport` | `TurboHTTP.Testing` | Tests without the network; see [Testing](Testing.md). |
 
 The factory owns the default transport it created: `Register`, `SetForTesting` and `Reset` dispose a default that the previous factory already created, so register a factory before you send requests. A transport you pin with `SetForTesting` stays yours, and a failed default creation is retried on the next `Default` read.
+
+### Sharing a connection pool
+
+Several `RawSocketTransport`s can use one `TcpConnectionPool`, for example to give clients different `Http2Options`. Pass `ownsPool: false`: disposing such a transport ends only its own requests and response bodies, closes the connections they hold and its HTTP/2 connections, and leaves the pool and its idle HTTP/1.1 connections usable. You dispose the pool after the last transport that uses it. With the default, `ownsPool: true`, `Dispose` disposes the pool.
+
+```csharp
+using TurboHTTP.Core;
+using TurboHTTP.Transport;
+using TurboHTTP.Transport.Tcp;
+
+using var pool = new TcpConnectionPool(new ConnectionPoolOptions()); // disposed last
+var transport = new RawSocketTransport(pool, new Http2Options(), new StreamingOptions(), ownsPool: false);
+using var client = new UHttpClient(new UHttpClientOptions { Transport = transport, DisposeTransport = true });
+```
+
+Transports on one pool share its idle HTTP/1.1 connections and its per-host connection limit; HTTP/2 connections are never shared. The pool uses one TLS backend, chosen when it is created (`new TcpConnectionPool(options, tlsBackend)`).
 
 Third-party `IHttpTransport` implementations are not supported in 1.0. A transport needs contracts that are still internal (reading stream and factory request bodies, request trailers, the transport behavior flags), so a custom transport cannot send `WithStreamBody` or `WithBodyFactory` uploads, and members may be added to `IHttpTransport` in a minor release until custom transports are supported. Public custom transport support is planned (#1237). To count, log, change or short-circuit requests, write an interceptor instead ([Interceptors](Interceptors.md)).
