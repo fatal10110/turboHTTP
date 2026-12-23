@@ -1471,21 +1471,8 @@ namespace TurboHTTP.Middleware
                 return true;
             }
 
-            string idnHost;
-            try
+            if (!WireHost.TryGetIdnHost(requestUri, out var idnHost))
             {
-                idnHost = requestUri.IdnHost;
-            }
-            catch (UriFormatException)
-            {
-                // .NET and Unity Mono throw for a name IDNA disallows (WireHost.TryFromUri, #319).
-                host = null;
-                return false;
-            }
-            catch (IndexOutOfRangeException)
-            {
-                // Mono decodes an "xn--" label inside IdnHost and indexes out of range when the
-                // punycode is malformed ("xn--1.com"); .NET returns such a name unchanged.
                 host = null;
                 return false;
             }
