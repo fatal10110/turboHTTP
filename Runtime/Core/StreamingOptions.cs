@@ -51,7 +51,7 @@ namespace TurboHTTP.Core
         // means "never configured", not "equal to the defaults".
         private bool _explicitlySet;
 
-        /// <summary>HTTP/1.1 only: largest buffered request body sent together with its headers in one write. Default 32 KiB. Must be positive.</summary>
+        /// <summary>HTTP/1.1 only: largest buffered request body, or first read of a streamed one that is ready without waiting, sent together with its headers in one write. Default 32 KiB. Must be positive.</summary>
         public int SmallBufferedRequestThresholdBytes
         {
             get => _smallBufferedRequestThresholdBytes;
