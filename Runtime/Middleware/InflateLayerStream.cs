@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core.Internal;
@@ -58,7 +59,12 @@ namespace TurboHTTP.Middleware
     /// library inflater loops natively until its output buffer is full or the feeder returns 0, so a feeder that
     /// read the source would hold every read until the destination filled and park a thread in a synchronous wait
     /// for each pending network read. The inflater only runs over buffered input, so its synchronous
-    /// <see cref="Stream.Read(Span{byte})"/> is CPU work on both paths.
+    /// <see cref="Stream.Read(byte[], int, int)"/> is CPU work on both paths.
+    /// </para>
+    /// <para>
+    /// Output (#778): the inflater decodes straight into the caller's array. A <see cref="DeflateStream"/> without a
+    /// span override (Mono's class library) serves <see cref="Stream.Read(Span{byte})"/> from a rented array and
+    /// copies, so this layer has no span override either: its callers pass arrays, or memory backed by one.
     /// </para>
     /// </remarks>
     internal sealed class InflateLayerStream : Stream
@@ -94,7 +100,12 @@ namespace TurboHTTP.Middleware
         private const int InputOwnedByRead = 1;
         private const int InputReleased = 2;
 
-        private static readonly uint[] Crc32Table = BuildCrc32Table();
+        // Slicing-by-8 (#792): eight 256-entry tables in one array. Entry k * 256 + b is the CRC of byte b followed
+        // by k zero bytes.
+        private const int Crc32TableEntries = 256;
+        private const int Crc32SliceBytes = 8;
+
+        private static readonly uint[] Crc32Tables = BuildCrc32Tables();
 
         private readonly Stream _source;
         private readonly bool _leaveOpen;
@@ -124,6 +135,13 @@ namespace TurboHTTP.Middleware
         private int _headerBytes;
 
         private DeflateStream _inflater;
+
+        /// <summary>
+        /// Test seam (#778): creates the inflater over the feeder, to observe the reads it gets. Null uses
+        /// <see cref="DeflateStream"/>. Set before the first read.
+        /// </summary>
+        internal Func<Stream, DeflateStream> InflaterFactoryForTesting;
+
         private bool _inflaterStarved;
 
         // Set once the first member's (or the deflate data's) inflater was created; before that, input that ends
@@ -227,10 +245,10 @@ namespace TurboHTTP.Middleware
 
         public override int Read(byte[] buffer, int offset, int count)
         {
-            return Read(new Span<byte>(buffer, offset, count));
+            return ReadCore(new Memory<byte>(buffer, offset, count));
         }
 
-        public override int Read(Span<byte> buffer)
+        private int ReadCore(Memory<byte> buffer)
         {
             if (buffer.IsEmpty || !CheckReadable())
                 return 0;
@@ -302,7 +320,7 @@ namespace TurboHTTP.Middleware
                     ThrowIfDisposed();
                     if (_phase == Phase.Body)
                     {
-                        var read = InflateBuffered(buffer.Span);
+                        var read = InflateBuffered(buffer);
                         if (read > 0)
                             return read;
 
@@ -416,17 +434,29 @@ namespace TurboHTTP.Middleware
         }
 
         /// <summary>
+        /// One inflater read into the caller's array (#778, class remarks). Only memory that no array backs goes
+        /// through the span overload.
+        /// </summary>
+        private int RunInflater(Memory<byte> buffer)
+        {
+            var inflater = CurrentInflater();
+            return MemoryMarshal.TryGetArray((ReadOnlyMemory<byte>)buffer, out var segment)
+                ? inflater.Read(segment.Array, segment.Offset, segment.Count)
+                : inflater.Read(buffer.Span);
+        }
+
+        /// <summary>
         /// Runs the inflater over the buffered input only (the feeder never reads the source). Returns the decoded
         /// byte count, 0 once the DEFLATE data ended (the phase moved on), or <see cref="NeedsInput"/> when the
         /// inflater consumed every buffered byte before producing output and the source has more.
         /// </summary>
-        private int InflateBuffered(Span<byte> buffer)
+        private int InflateBuffered(Memory<byte> buffer)
         {
             _inflaterNeedsInput = false;
-            var read = CurrentInflater().Read(buffer);
+            var read = RunInflater(buffer);
             if (read > 0)
             {
-                Observe(buffer.Slice(0, read));
+                Observe(buffer.Span.Slice(0, read));
                 return read;
             }
 
@@ -450,13 +480,13 @@ namespace TurboHTTP.Middleware
         /// <paramref name="read"/> when the extra run still produced output.
         /// </summary>
         /// <exception cref="InvalidDataException">The DEFLATE data ended before its final block.</exception>
-        private bool InflaterFinishedAfterStarving(Span<byte> buffer, out int read)
+        private bool InflaterFinishedAfterStarving(Memory<byte> buffer, out int read)
         {
             _inflaterStarved = false;
-            read = CurrentInflater().Read(buffer);
+            read = RunInflater(buffer);
             if (read > 0)
             {
-                Observe(buffer.Slice(0, read));
+                Observe(buffer.Span.Slice(0, read));
                 return false;
             }
 
@@ -650,7 +680,8 @@ namespace TurboHTTP.Middleware
             // this inflater or the check below sees the dispose and takes the inflater back.
             Interlocked.Exchange(
                 ref _inflater,
-                new DeflateStream(_inflaterInput, CompressionMode.Decompress, leaveOpen: true));
+                InflaterFactoryForTesting?.Invoke(_inflaterInput)
+                    ?? new DeflateStream(_inflaterInput, CompressionMode.Decompress, leaveOpen: true));
             if (Volatile.Read(ref _disposed) != 0)
             {
                 Interlocked.Exchange(ref _inflater, null)?.Dispose();
@@ -919,19 +950,40 @@ namespace TurboHTTP.Middleware
             return (uint)(_in[offset] | (_in[offset + 1] << 8) | (_in[offset + 2] << 16) | (_in[offset + 3] << 24));
         }
 
-        private static uint UpdateCrc32(uint crc32, ReadOnlySpan<byte> data)
+        /// <summary>
+        /// Advances the CRC-32 of RFC 1952 section 8 over <paramref name="data"/>. <paramref name="crc32"/> is the
+        /// running value before the final inversion (all ones at the start); the data may be split anywhere.
+        /// </summary>
+        internal static uint UpdateCrc32(uint crc32, ReadOnlySpan<byte> data)
         {
+            var tables = Crc32Tables;
             var crc = crc32;
-            for (var i = 0; i < data.Length; i++)
-                crc = Crc32Table[(int)((crc ^ data[i]) & 0xFF)] ^ (crc >> 8);
+            var i = 0;
+            for (; i <= data.Length - Crc32SliceBytes; i += Crc32SliceBytes)
+            {
+                // The running value only reaches the first four bytes. Bytes are combined by shifts, so the result
+                // depends on neither the byte order nor the alignment of the platform.
+                crc ^= (uint)(data[i] | (data[i + 1] << 8) | (data[i + 2] << 16) | (data[i + 3] << 24));
+                crc = tables[(7 * Crc32TableEntries) + (int)(crc & 0xFF)]
+                    ^ tables[(6 * Crc32TableEntries) + (int)((crc >> 8) & 0xFF)]
+                    ^ tables[(5 * Crc32TableEntries) + (int)((crc >> 16) & 0xFF)]
+                    ^ tables[(4 * Crc32TableEntries) + (int)(crc >> 24)]
+                    ^ tables[(3 * Crc32TableEntries) + data[i + 4]]
+                    ^ tables[(2 * Crc32TableEntries) + data[i + 5]]
+                    ^ tables[Crc32TableEntries + data[i + 6]]
+                    ^ tables[data[i + 7]];
+            }
+
+            for (; i < data.Length; i++)
+                crc = tables[(int)((crc ^ data[i]) & 0xFF)] ^ (crc >> 8);
 
             return crc;
         }
 
-        private static uint[] BuildCrc32Table()
+        private static uint[] BuildCrc32Tables()
         {
-            var table = new uint[256];
-            for (uint i = 0; i < table.Length; i++)
+            var tables = new uint[Crc32SliceBytes * Crc32TableEntries];
+            for (uint i = 0; i < Crc32TableEntries; i++)
             {
                 var value = i;
                 for (var bit = 0; bit < 8; bit++)
@@ -941,10 +993,16 @@ namespace TurboHTTP.Middleware
                         : value >> 1;
                 }
 
-                table[(int)i] = value;
+                tables[(int)i] = value;
             }
 
-            return table;
+            for (var i = Crc32TableEntries; i < tables.Length; i++)
+            {
+                var previous = tables[i - Crc32TableEntries];
+                tables[i] = tables[(int)(previous & 0xFF)] ^ (previous >> 8);
+            }
+
+            return tables;
         }
 
         public override void Flush()
