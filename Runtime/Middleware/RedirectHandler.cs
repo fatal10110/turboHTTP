@@ -311,8 +311,9 @@ namespace TurboHTTP.Middleware
         /// <see cref="RedirectInterceptor"/> once its first <c>next</c> call has returned.
         /// A dispatch (the first one included) that returns with neither a terminal callback nor a
         /// recorded hop fails the chain (#799); the chain always has an outcome when the task ends.
-        /// A hop is disposed once its dispatch has returned (its upload may outlive its response), unless it is the
-        /// one whose response was delivered. The received request is never disposed here.
+        /// A hop is disposed once its dispatch has returned (its upload may outlive its response). The hop whose
+        /// response was delivered is <see cref="UHttpResponse.Request"/>: it stays usable and only a body it owns is
+        /// released (#1763). The received request and its body are never released here.
         /// </summary>
         internal async Task RunPendingHopsAsync()
         {
@@ -355,7 +356,20 @@ namespace TurboHTTP.Middleware
         private void ReleaseHop(UHttpRequest hop)
         {
             if (_deliveredResponse)
+            {
+                try
+                {
+                    hop.ReleaseOwnedContent();
+                }
+                catch (Exception ex)
+                {
+                    // The response is delivered: a caller's stream or memory owner that fails to dispose must not
+                    // fail the send, nor replace the failure the dispatch ended with.
+                    TurboDiagnostics.Log("[TurboHTTP][Redirect] Releasing the body of the final hop failed", ex);
+                }
+
                 return;
+            }
 
             // A body an inner interceptor put on this hop is sent by the next one too.
             _pendingHop?.TakeSharedContentFrom(hop);
