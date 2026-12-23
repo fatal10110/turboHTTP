@@ -55,6 +55,10 @@ namespace TurboHTTP.Core
         // by the caller's constructor/mutators before the send, read by the send that copies the request.
         private bool _timeoutExplicit;
 
+        // How often a timeout was set on this request or the requests it was copied from: a TimeoutOverride tells by
+        // it whether the timeout it replaces is still the one the request has (#979). Written with Timeout.
+        private int _timeoutRevision;
+
         // The one pipeline stage that may change this request in place instead of copying it (#785), see
         // HandOffTo. Null for every request a caller creates. Written and matched on the flow that dispatches the
         // request: HandOffTo is followed at once by the call of that stage, whose first statement takes it.
@@ -84,6 +88,9 @@ namespace TurboHTTP.Core
 
         /// <summary> Gets the timeout duration for this request. </summary>
         public TimeSpan Timeout { get; private set; }
+
+        /// <summary>Changes whenever <see cref="Timeout"/> is set; copies that keep the timeout keep it too.</summary>
+        internal int TimeoutRevision => _timeoutRevision;
 
         /// <summary>
         /// User-provided key-value metadata attached to this request.
@@ -181,7 +188,8 @@ namespace TurboHTTP.Core
                 metadata != null
                     ? new Dictionary<string, object>(metadata)
                     : new Dictionary<string, object>(),
-                timeoutExplicit: false)
+                timeoutExplicit: false,
+                timeoutRevision: 0)
         {
         }
 
@@ -195,7 +203,8 @@ namespace TurboHTTP.Core
             bool ownsContent,
             TimeSpan timeout,
             Dictionary<string, object> ownedMetadata,
-            bool timeoutExplicit)
+            bool timeoutExplicit,
+            int timeoutRevision)
         {
             Method = method;
             Uri = uri;
@@ -205,6 +214,7 @@ namespace TurboHTTP.Core
             Timeout = timeout;
             _metadata = ownedMetadata;
             _timeoutExplicit = timeoutExplicit;
+            _timeoutRevision = timeoutRevision;
             _hasManagedTrailerHeader = _content != null && _content.TrailerProvider != null ? 1 : 0;
             if (_hasManagedTrailerHeader != 0)
                 SyncManagedTrailerHeader();
@@ -224,7 +234,8 @@ namespace TurboHTTP.Core
                 ownsContent: true,
                 Timeout,
                 new Dictionary<string, object>(_metadata),
-                _timeoutExplicit);
+                _timeoutExplicit,
+                _timeoutRevision);
         }
 
         /// <summary>
@@ -252,7 +263,7 @@ namespace TurboHTTP.Core
         public UHttpRequest CreateDerived()
         {
             ThrowIfDisposed();
-            return CreateDerivedCore(Timeout);
+            return CreateDerivedCore(Timeout, _timeoutRevision);
         }
 
         /// <summary>
@@ -266,7 +277,7 @@ namespace TurboHTTP.Core
         public UHttpRequest CreateDerived(TimeSpan timeout)
         {
             ThrowIfDisposed();
-            return CreateDerivedCore(ValidateTimeout(timeout, nameof(timeout)));
+            return CreateDerivedCore(ValidateTimeout(timeout, nameof(timeout)), _timeoutRevision + 1);
         }
 
         /// <summary>
@@ -476,6 +487,7 @@ namespace TurboHTTP.Core
         {
             ThrowIfDisposed();
             Timeout = ValidateTimeout(timeout, nameof(timeout));
+            _timeoutRevision++;
             _timeoutExplicit = true;
             _metadata[RequestMetadataKeys.ExplicitTimeout] = true;
             return this;
@@ -789,6 +801,7 @@ namespace TurboHTTP.Core
         {
             ThrowIfDisposed();
             Timeout = timeout;
+            _timeoutRevision++;
         }
 
         internal UHttpRequest WithLeasedBody(IMemoryOwner<byte> bodyOwner)
@@ -832,7 +845,7 @@ namespace TurboHTTP.Core
             return true;
         }
 
-        private UHttpRequest CreateDerivedCore(TimeSpan timeout)
+        private UHttpRequest CreateDerivedCore(TimeSpan timeout, int timeoutRevision)
         {
             return new UHttpRequest(
                 Method,
@@ -842,7 +855,8 @@ namespace TurboHTTP.Core
                 ownsContent: false,
                 timeout,
                 new Dictionary<string, object>(_metadata),
-                _timeoutExplicit);
+                _timeoutExplicit,
+                timeoutRevision);
         }
 
         internal static UHttpRequest CreateDerived(
@@ -888,7 +902,8 @@ namespace TurboHTTP.Core
                 ownsContent: !shareContent,
                 Timeout,
                 ownedMetadata,
-                timeoutExplicit: false);
+                timeoutExplicit: false,
+                _timeoutRevision);
         }
 
         /// <summary>

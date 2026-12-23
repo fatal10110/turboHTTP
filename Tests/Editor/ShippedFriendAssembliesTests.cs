@@ -27,8 +27,8 @@ namespace TurboHTTP.Tests.Editor
             ["TurboHTTP.Core"] = new[]
             {
                 "TurboHTTP.Transport", "TurboHTTP.Testing", "TurboHTTP.JSON", "TurboHTTP.Files", "TurboHTTP.Auth",
-                "TurboHTTP.Cache", "TurboHTTP.Middleware", "TurboHTTP.Observability", "TurboHTTP.WebSocket",
-                "TurboHTTP.WebSocket.Transport", "TurboHTTP.Unity", "TurboHTTP.Complete", Tests,
+                "TurboHTTP.Cache", "TurboHTTP.Middleware", "TurboHTTP.Observability", "TurboHTTP.RateLimit",
+                "TurboHTTP.WebSocket", "TurboHTTP.WebSocket.Transport", "TurboHTTP.Unity", "TurboHTTP.Complete", Tests,
             },
             ["TurboHTTP.Transport"] = new[] { Tests, "TurboHTTP.Transport.BouncyCastle", "TurboHTTP.WebSocket.Transport" },
             ["TurboHTTP.WebSocket"] = new[] { Tests, "TurboHTTP.Unity.WebSocket", "TurboHTTP.WebSocket.Transport" },

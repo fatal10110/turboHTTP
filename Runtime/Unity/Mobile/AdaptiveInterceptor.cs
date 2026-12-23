@@ -2,18 +2,34 @@ using System;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
+using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Unity.Mobile
 {
     /// <summary>
     /// Applies request timeout adaptation from recent network quality samples.
     /// </summary>
+    /// <remarks>
+    /// The request is sent as it is: <see cref="UHttpRequest.Timeout"/> keeps the caller's value, also for the
+    /// interceptors behind this one, and the transport and the built-in interceptors use the adapted timeout for this
+    /// send. An interceptor behind this one that sets a timeout itself, for example with
+    /// <see cref="UHttpRequest.CreateDerived(TimeSpan)"/>, replaces the adapted one for that dispatch.
+    /// </remarks>
     public sealed class AdaptiveInterceptor : IHttpInterceptor
     {
         private static readonly TimeSpan MaxCancelAfter = TimeSpan.FromMilliseconds(int.MaxValue);
 
+        // The values of the "adaptive.*" context state, boxed once; the qualities are indexed by their value.
+        private static readonly QualityValues[] Qualities = CreateQualityValues();
+
         private readonly AdaptivePolicy _policy;
         private readonly NetworkQualityDetector _detector;
+
+        // The last override and the last boxed sample count, reused while the next request needs the same ones: the
+        // timeout, the quality and the count of a full window rarely change. One instance serves concurrent requests:
+        // both objects are immutable, go through Volatile, and are used only when their value matches.
+        private TimeoutOverride _lastOverride;
+        private object _lastSampleCount;
 
         public AdaptiveInterceptor(AdaptivePolicy policy, NetworkQualityDetector detector)
         {
@@ -47,31 +63,59 @@ namespace TurboHTTP.Unity.Mobile
                 && explicitTimeoutFlag is bool value
                 && value;
 
-            var timeoutMultiplier = GetTimeoutMultiplier(snapshot.Quality);
-            var requestForNext = request;
+            var quality = Qualities[(int)snapshot.Quality];
 
+            // The value of an interceptor outside this one, put back below.
+            var outerOverride = context.TimeoutOverride;
+            var timeoutOverride = outerOverride;
             if (!explicitTimeout)
             {
-                var adaptedTimeout = AdaptTimeout(request.Timeout, timeoutMultiplier, _policy.MinTimeout, _policy.MaxTimeout);
-                if (adaptedTimeout != request.Timeout)
-                    requestForNext = request.CreateDerived(adaptedTimeout);
+                var timeout = context.GetEffectiveTimeout(request);
+                var adaptedTimeout = AdaptTimeout(timeout, quality.Multiplier, _policy.MinTimeout, _policy.MaxTimeout);
+                if (adaptedTimeout != timeout)
+                    timeoutOverride = GetOverride(request, adaptedTimeout);
             }
 
-            context.SetState("adaptive.quality", snapshot.Quality);
-            context.SetState("adaptive.timeout_multiplier", timeoutMultiplier);
-            context.SetState("adaptive.sample_count", snapshot.SampleCount);
+            context.SetState("adaptive.quality", quality.BoxedQuality);
+            context.SetState("adaptive.timeout_multiplier", quality.BoxedMultiplier);
+            context.SetState("adaptive.sample_count", GetBoxedSampleCount(snapshot.SampleCount));
             context.RecordEvent("adaptive.applied");
 
-            var adaptiveHandler = new AdaptiveHandler(handler, _detector, requestForNext.Content.Length ?? 0, context.Elapsed);
+            var adaptiveHandler = new AdaptiveHandler(handler, _detector, request.Content.Length ?? 0, context.Elapsed);
 
-            // Copy on the context while it is dispatched, caller's request restored after on every
-            // path, copy disposed when next() fails synchronously, faults or is cancelled (#758, #980).
-            await context.DispatchDerivedAsync(
-                next,
-                request,
-                requestForNext,
-                adaptiveHandler,
-                cancellationToken).ConfigureAwait(false);
+            // The caller's request is sent as it is; the adapted timeout is on the context only while next() runs, so
+            // another attempt on this context starts from the request's own timeout again (#979).
+            context.TimeoutOverride = timeoutOverride;
+            try
+            {
+                await next(request, adaptiveHandler, context, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                context.TimeoutOverride = outerOverride;
+            }
+        }
+
+        private TimeoutOverride GetOverride(UHttpRequest request, TimeSpan adaptedTimeout)
+        {
+            var last = Volatile.Read(ref _lastOverride);
+            if (last != null && last.Timeout == adaptedTimeout && last.AppliesTo(request))
+                return last;
+
+            var created = new TimeoutOverride(request, adaptedTimeout);
+            Volatile.Write(ref _lastOverride, created);
+            return created;
+        }
+
+        private object GetBoxedSampleCount(int sampleCount)
+        {
+            var last = Volatile.Read(ref _lastSampleCount);
+            if (last is int count && count == sampleCount)
+                return last;
+
+            object boxed = sampleCount;
+            Volatile.Write(ref _lastSampleCount, boxed);
+            return boxed;
         }
 
         /// <summary>
@@ -110,6 +154,15 @@ namespace TurboHTTP.Unity.Mobile
             return TimeSpan.FromTicks(Math.Max(1L, (long)scaledTicks));
         }
 
+        private static QualityValues[] CreateQualityValues()
+        {
+            var values = new QualityValues[(int)NetworkQuality.Poor + 1];
+            for (int i = 0; i < values.Length; i++)
+                values[i] = new QualityValues((NetworkQuality)i, GetTimeoutMultiplier((NetworkQuality)i));
+
+            return values;
+        }
+
         private static double GetTimeoutMultiplier(NetworkQuality quality)
         {
             switch (quality)
@@ -124,6 +177,20 @@ namespace TurboHTTP.Unity.Mobile
                 default:
                     return 2.0;
             }
+        }
+
+        private readonly struct QualityValues
+        {
+            internal QualityValues(NetworkQuality quality, double multiplier)
+            {
+                Multiplier = multiplier;
+                BoxedQuality = quality;
+                BoxedMultiplier = multiplier;
+            }
+
+            internal double Multiplier { get; }
+            internal object BoxedQuality { get; }
+            internal object BoxedMultiplier { get; }
         }
     }
 }

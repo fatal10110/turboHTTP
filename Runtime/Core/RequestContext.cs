@@ -60,6 +60,8 @@ namespace TurboHTTP.Core
         // 0 = live, 1 = completed by CompleteAfterResponse. Set once with Interlocked.Exchange.
         private int _completed;
         private volatile UHttpRequest _request;
+        // Set by the interceptor that adapts the timeout for the dispatch it awaits, and put back by it afterwards.
+        private volatile TimeoutOverride _timeoutOverride;
 
         /// <summary> Gets the current HTTP request. </summary>
         public UHttpRequest Request => _request;
@@ -122,9 +124,36 @@ namespace TurboHTTP.Core
             _clock = _startTimestamp;
         }
 
-        internal static RequestContext CreateForBackground(UHttpRequest request)
+        /// <summary>
+        /// The context of a background send that a foreground dispatch started. <paramref name="timeoutOverride"/> is
+        /// the <see cref="TimeoutOverride"/> of that dispatch, read while it was still running.
+        /// </summary>
+        internal static RequestContext CreateForBackground(UHttpRequest request, TimeoutOverride timeoutOverride = null)
         {
-            return new RequestContext(request);
+            return new RequestContext(request) { TimeoutOverride = timeoutOverride };
+        }
+
+        /// <summary>
+        /// Replaces the timeout of the request during the current dispatch, or null (#979). The interceptor that sets
+        /// it awaits the dispatch and then puts the previous value back, on every path.
+        /// </summary>
+        internal TimeoutOverride TimeoutOverride
+        {
+            get => _timeoutOverride;
+            set => _timeoutOverride = value;
+        }
+
+        /// <summary>
+        /// The timeout to enforce and report for <paramref name="request"/>: the <see cref="TimeoutOverride"/> when it
+        /// applies to it, otherwise its own <see cref="UHttpRequest.Timeout"/>. Read it during the dispatch; code that
+        /// needs the value later (a response body) keeps the result.
+        /// </summary>
+        internal TimeSpan GetEffectiveTimeout(UHttpRequest request)
+        {
+            var timeoutOverride = _timeoutOverride;
+            return timeoutOverride != null && timeoutOverride.AppliesTo(request)
+                ? timeoutOverride.Timeout
+                : request.Timeout;
         }
 
         /// <summary>

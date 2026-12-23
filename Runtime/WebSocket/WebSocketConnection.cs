@@ -121,8 +121,13 @@ namespace TurboHTTP.WebSocket
         // wide: a suspension freezes every connection. Interlocked written and read (64-bit, 32-bit IL2CPP).
         private static long s_applicationResumedTimestamp;
         private TaskCompletionSource<long> _pongWaiter;
+
+        // Null when WebSocketConnectionOptions.EnableMetrics is off (#1136); assigned once, before the loops start.
         private WebSocketMetricsCollector _metrics;
-        private WebSocketHealthMonitor _healthMonitor;
+
+        // Interface typed: the implementation is reached only through the options' opt-in, see
+        // WebSocketConnectionOptions.EnableHealthMonitoring (#1136).
+        private IWebSocketHealthMonitor _healthMonitor;
 
         // #1480: raises MetricsUpdated and ConnectionQualityChanged off the receive loop, the keep-alive loop and
         // senders. Created with the connection, stopped by FinalizeClose; owns its own lock and worker.
@@ -208,6 +213,10 @@ namespace TurboHTTP.WebSocket
 
         /// <summary>Tests only (#1480): the diagnostics dispatcher's current or last worker.</summary>
         internal Task DiagnosticsWorkerTask => _diagnostics.WorkerTask;
+
+        // Tests only (#1136, #1156): the collector, null when metrics are off, and the lock publishing takes.
+        internal WebSocketMetricsCollector MetricsCollector => _metrics;
+        internal object DiagnosticsSyncRoot => _diagnostics.SyncRoot;
 
         /// <summary>
         /// Reports that the application resumed from a suspension (iOS/Android backgrounding, #1132). A keep-alive
@@ -314,6 +323,10 @@ namespace TurboHTTP.WebSocket
         private static bool IsResolverFailure(SocketError error) =>
             error == SocketError.HostNotFound || error == SocketError.NoData || error == SocketError.TryAgain;
 
+        /// <summary>
+        /// Current counters; <c>default</c> (every counter and duration zero) before the connection opened and when
+        /// <see cref="WebSocketConnectionOptions.EnableMetrics"/> is off.
+        /// </summary>
         public WebSocketMetrics Metrics => _metrics?.GetSnapshot() ?? default;
 
         public WebSocketHealthSnapshot Health =>
@@ -464,10 +477,12 @@ namespace TurboHTTP.WebSocket
                 DisposeUnselectedExtensions(configuredExtensions, _activeExtensions);
                 configuredExtensions = null;
                 _allowedRsvMask = extensionNegotiationResult.AllowedRsvMask;
-                _metrics = new WebSocketMetricsCollector();
-                if (options.EnableHealthMonitoring)
+                if (options.EnableMetrics)
+                    _metrics = new WebSocketMetricsCollector();
+
+                var healthMonitor = options.CreateHealthMonitor();
+                if (healthMonitor != null)
                 {
-                    var healthMonitor = new WebSocketHealthMonitor(options.QualityBands);
                     healthMonitor.OnQualityChanged += HandleHealthQualityChanged;
                     Volatile.Write(ref _healthMonitor, healthMonitor);
                 }

@@ -8,8 +8,8 @@ using TurboHTTP.Unity.Mobile;
 namespace TurboHTTP.Tests.UnityModule
 {
     /// <summary>
-    /// A shortened timeout never rounds down to zero, which is not a valid request timeout:
-    /// <see cref="UHttpRequest.CreateDerived(TimeSpan)"/> rejects it (#978).
+    /// A shortened timeout never rounds down to zero, which is not a valid request timeout and which the
+    /// transport would not enforce (#978).
     /// </summary>
     [TestFixture]
     public class AdaptiveTimeoutFloorTests
@@ -65,7 +65,7 @@ namespace TurboHTTP.Tests.UnityModule
 
                 await interceptor.Wrap((req, handler, ctx, ct) =>
                 {
-                    sent = req.Timeout;
+                    sent = ctx.GetEffectiveTimeout(req);
                     return Task.CompletedTask;
                 })(request, new NullHandler(), context, CancellationToken.None);
 

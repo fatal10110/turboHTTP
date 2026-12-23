@@ -146,6 +146,16 @@ namespace TurboHTTP.WebSocket
         public TimeSpan PongTimeout { get; set; } = WebSocketConstants.DefaultPongTimeout;
 
         /// <summary>
+        /// Collects connection metrics (default true). When false the connection creates no collector and counts
+        /// nothing: <c>Metrics</c> returns <c>default(WebSocketMetrics)</c> (every counter and duration zero),
+        /// <c>OnMetricsUpdated</c> is never raised, and <see cref="MetricsUpdateMessageInterval"/> and
+        /// <see cref="MetricsUpdateInterval"/> have no effect. <see cref="EnableHealthMonitoring"/> still measures
+        /// round trips and quality, but its throughput, derived from the metrics, stays zero.
+        /// </summary>
+        /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
+        public bool EnableMetrics { get; set; } = true;
+
+        /// <summary>
         /// Fire metrics update events every N message send/receive operations (0 = disable message-based trigger).
         /// </summary>
         /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
@@ -161,7 +171,19 @@ namespace TurboHTTP.WebSocket
         /// Enables connection health diagnostics (RTT windowing, throughput estimate, quality bands).
         /// </summary>
         /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
-        public bool EnableHealthMonitoring { get; set; }
+        public bool EnableHealthMonitoring
+        {
+            get => _healthMonitorFactory != null;
+
+            // The only reference to the monitor's implementation (#1136): in a build that never calls this setter a
+            // linker can drop WebSocketHealthMonitor. Clone copies the field, so it does not call the setter.
+            set => _healthMonitorFactory = value ? bands => new WebSocketHealthMonitor(bands) : null;
+        }
+
+        private Func<ConnectionQualityBands, IWebSocketHealthMonitor> _healthMonitorFactory;
+
+        /// <summary>A new health monitor, or null when <see cref="EnableHealthMonitoring"/> is off.</summary>
+        internal IWebSocketHealthMonitor CreateHealthMonitor() => _healthMonitorFactory?.Invoke(QualityBands);
 
         /// <summary>
         /// Round-trip time and jitter limits that rate <see cref="ConnectionQuality"/> when
@@ -334,9 +356,10 @@ namespace TurboHTTP.WebSocket
                 MaxHandshakeHeaderBytes = MaxHandshakeHeaderBytes,
                 PingInterval = PingInterval,
                 PongTimeout = PongTimeout,
+                EnableMetrics = EnableMetrics,
                 MetricsUpdateMessageInterval = MetricsUpdateMessageInterval,
                 MetricsUpdateInterval = MetricsUpdateInterval,
-                EnableHealthMonitoring = EnableHealthMonitoring,
+                _healthMonitorFactory = _healthMonitorFactory,
                 QualityBands = QualityBands,
                 IdleTimeout = IdleTimeout,
                 DnsTimeoutMs = DnsTimeoutMs,

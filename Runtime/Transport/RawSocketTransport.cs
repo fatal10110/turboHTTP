@@ -544,7 +544,7 @@ namespace TurboHTTP.Transport
                     new ObjectDisposedException(nameof(RawSocketTransport))));
             }
 
-            var timeout = request.Timeout;
+            var timeout = context.GetEffectiveTimeout(request);
             bool enforceTimeout = IsTimerTimeout(timeout);
 
             // 1. Create timeout enforcement (the transport lifetime is linked in: Dispose cancels it, #858)
@@ -912,7 +912,7 @@ namespace TurboHTTP.Transport
                     if (mapped.HttpError != null && mapped.HttpError.Type == UHttpErrorType.NetworkError)
                     {
                         if (timedOut)
-                            return RequestTimeoutError.Create(request.Timeout, mapped);
+                            return RequestTimeoutError.Create(context.GetEffectiveTimeout(request), mapped);
                         if (callerCanceled)
                             return new OperationCanceledException("Request was cancelled", mapped, cancellationToken);
                     }
@@ -935,7 +935,7 @@ namespace TurboHTTP.Transport
                 case Http11RequestException _ when (timedOut || callerCanceled) &&
                     (ex.InnerException is IOException || ex.InnerException is SocketException):
                     return timedOut
-                        ? RequestTimeoutError.Create(request.Timeout)
+                        ? RequestTimeoutError.Create(context.GetEffectiveTimeout(request))
                         : new OperationCanceledException("Request was cancelled", cancellationToken);
                 case TlsHandshakeException tls:
                     // A classified handshake failure (#906): only a certificate verdict is a
@@ -1716,7 +1716,7 @@ namespace TurboHTTP.Transport
                     handler,
                     context,
                     transportBodyReadToken,
-                    request.Timeout,
+                    context.GetEffectiveTimeout(request),
                     _streamingOptions,
                     _lifetimeCts.Token,
                     streamingResponse ? _streamingOptions.StreamingResponseIdleTimeoutMs : 0,

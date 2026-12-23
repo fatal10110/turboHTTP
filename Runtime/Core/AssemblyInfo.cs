@@ -8,6 +8,7 @@ using System.Runtime.CompilerServices;
 [assembly: InternalsVisibleTo("TurboHTTP.Cache")]
 [assembly: InternalsVisibleTo("TurboHTTP.Middleware")]
 [assembly: InternalsVisibleTo("TurboHTTP.Observability")]
+[assembly: InternalsVisibleTo("TurboHTTP.RateLimit")]
 [assembly: InternalsVisibleTo("TurboHTTP.WebSocket")]
 [assembly: InternalsVisibleTo("TurboHTTP.WebSocket.Transport")]
 [assembly: InternalsVisibleTo("TurboHTTP.Unity")]

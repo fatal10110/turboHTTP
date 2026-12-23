@@ -116,7 +116,7 @@ namespace TurboHTTP.WebSocket
         /// handler delays no frame read or Pong reply (#1480); one handler runs at a time, snapshots arrive in the
         /// order they were taken (newer ones replace those still pending while a handler runs), and none posted
         /// after close or still pending at close is raised (one the worker had already taken may still be raised
-        /// once).
+        /// once). Never raised when <see cref="WebSocketConnectionOptions.EnableMetrics"/> is off.
         /// </remarks>
         event Action<WebSocketMetrics> OnMetricsUpdated;
 
@@ -135,7 +135,11 @@ namespace TurboHTTP.WebSocket
         string SubProtocol { get; }
 
         /// <summary> Gets the current connection metrics. </summary>
-        /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
+        /// <remarks>
+        /// Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).
+        /// Returns <c>default</c> (every counter and duration zero) when
+        /// <see cref="WebSocketConnectionOptions.EnableMetrics"/> is off.
+        /// </remarks>
         WebSocketMetrics Metrics { get; }
 
         /// <summary> Gets a snapshot of the current connection health. </summary>
