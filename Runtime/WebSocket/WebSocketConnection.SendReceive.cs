@@ -315,7 +315,12 @@ namespace TurboHTTP.WebSocket
                         throw new IOException("Unexpected end of stream while reading WebSocket frame.");
                     }
 
-                    _metrics?.RecordFrameReceived(frameLease.FrameByteCount);
+                    // The last frame of a message is counted together with its message, in one locked call (#1156);
+                    // every other frame is counted here, as it arrives.
+                    int frameByteCount = frameLease.FrameByteCount;
+                    bool frameCounted = frameLease.Frame.IsControlFrame || !frameLease.Frame.IsFinal;
+                    if (frameCounted)
+                        _metrics?.RecordFrameReceived(frameByteCount);
 
                     if (frameLease.Frame.IsControlFrame)
                     {
@@ -331,16 +336,19 @@ namespace TurboHTTP.WebSocket
                         continue;
                     }
 
-                    if (!_messageAssembler.TryAssemble(frameLease, out var assembledMessage))
-                        continue;
-
-                    if (assembledMessage == null)
-                        continue;
-
+                    WebSocketAssembledMessage assembledMessage = null;
+                    int compressedSize = 0;
+                    bool publishDue = false;
                     try
                     {
+                        if (!_messageAssembler.TryAssemble(frameLease, out assembledMessage))
+                            continue;
+
+                        if (assembledMessage == null)
+                            continue;
+
                         if (IsCompressionRsvBitSet(assembledMessage.RsvBits))
-                            _metrics?.RecordCompressedInboundBytes(assembledMessage.PayloadLength);
+                            compressedSize = assembledMessage.PayloadLength;
 
                         using var transformedInbound = ApplyInboundExtensions(assembledMessage);
                         string decodedText = null;
@@ -380,16 +388,29 @@ namespace TurboHTTP.WebSocket
                         // Count the message and touch activity before it enters the delivery queue: once queued,
                         // ReceiveAsync can return it on another thread, and the consumer must see it counted (#1271).
                         // A parked enqueue therefore counts a message the application has not dequeued yet.
-                        _metrics?.RecordMessageReceived();
+                        var metrics = _metrics;
+                        if (metrics != null)
+                        {
+                            publishDue = metrics.RecordMessageReceived(
+                                frameByteCount,
+                                compressedSize,
+                                _options.MetricsUpdateMessageInterval,
+                                _options.MetricsUpdateInterval);
+                        }
+
+                        frameCounted = true;
                         TouchActivity(applicationMessage: true);
 
                         try
                         {
-                            if (!_receiveQueue.TryEnqueue(wsMessage) &&
-                                await EnqueueWhileParkedAsync(wsMessage, ct).ConfigureAwait(false))
+                            if (!_receiveQueue.TryEnqueue(wsMessage))
                             {
+                                // The time interval can elapse while the delivery is parked: check again after it.
+                                publishDue = true;
+
                                 // Restart the idle timer once a parked delivery completes, as before the reorder.
-                                TouchActivity(applicationMessage: true);
+                                if (await EnqueueWhileParkedAsync(wsMessage, ct).ConfigureAwait(false))
+                                    TouchActivity(applicationMessage: true);
                             }
                         }
                         catch
@@ -404,11 +425,17 @@ namespace TurboHTTP.WebSocket
                     }
                     finally
                     {
-                        assembledMessage.Dispose();
+                        // A rejected message (assembly, inflate, UTF-8) still counts its last frame, before the
+                        // failure is handled and reported.
+                        if (!frameCounted)
+                            _metrics?.RecordFrameReceived(frameByteCount, compressedSize);
+
+                        assembledMessage?.Dispose();
                     }
 
                     // #1118: after the message's try block; WebSocketCallbacks isolates a throwing handler.
-                    TryPublishMetricsUpdate();
+                    if (publishDue)
+                        TryPublishMetricsUpdate();
                 }
 
                 if (eofWithoutCloseFrame)
@@ -782,6 +809,7 @@ namespace TurboHTTP.WebSocket
                 // The caller token may cancel the wait for the message lock and anything before the first byte.
                 await _messageLock.WaitAsync(ct).ConfigureAwait(false);
                 bool resourcesHeld = false;
+                bool publishDue;
                 try
                 {
                     ThrowIfCannotSend(allowClosingState: false);
@@ -790,7 +818,7 @@ namespace TurboHTTP.WebSocket
                         throw CreateClosedException();
                     resourcesHeld = true;
 
-                    await WriteMessageWithExtensionsAsync(opcode, payload, ct).ConfigureAwait(false);
+                    publishDue = await WriteMessageWithExtensionsAsync(opcode, payload, ct).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (
                     (ex is WebSocketException failed &&
@@ -827,7 +855,8 @@ namespace TurboHTTP.WebSocket
 
                 // #1118: raised after the message lock is released and outside the send's failure handling, so a slow
                 // handler holds no other sender and a handler cannot turn a sent message into a failed send.
-                TryPublishMetricsUpdate();
+                if (publishDue)
+                    TryPublishMetricsUpdate();
             }
             finally
             {

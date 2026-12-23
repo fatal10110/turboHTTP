@@ -186,7 +186,22 @@ namespace TurboHTTP.WebSocket
         public ConnectionQuality Quality { get; }
     }
 
-    internal sealed class WebSocketHealthMonitor
+    /// <summary>
+    /// What a connection needs from its health monitor. The connection names only this interface, so a linker can
+    /// drop <see cref="WebSocketHealthMonitor"/> from a build that never turns health monitoring on (#1136).
+    /// </summary>
+    internal interface IWebSocketHealthMonitor
+    {
+        event Action<ConnectionQuality> OnQualityChanged;
+
+        void RecordMetricsSnapshot(WebSocketMetrics metrics);
+
+        void RecordRttSample(TimeSpan rtt);
+
+        WebSocketHealthSnapshot GetSnapshot();
+    }
+
+    internal sealed class WebSocketHealthMonitor : IWebSocketHealthMonitor
     {
         private static readonly double StopwatchFrequency = System.Diagnostics.Stopwatch.Frequency;
 
