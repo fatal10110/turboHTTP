@@ -16,11 +16,15 @@ namespace TurboHTTP.Tests.Performance
         private const int Rounds = 5;
 
         // Code compiled without optimization (the unit job's shadow build is a Debug build, as Test Runner
-        // players are) allocates the state machine of every async method a read calls: ReadAsync 168 B,
-        // OnStreamChunkConsumedAsync 80 B and CompleteDetachedChunkAsync 72 B, 320 B per read measured on
-        // .NET 8. The margin stays below the smallest managed object (24 B) and the smallest step that failed
-        // the player gates (24 B, #1575). Optimized code allocates nothing per read (budget 0).
-        private const long UnoptimizedBytesPerRead = 336;
+        // players are) allocates the state machine of every async method a read calls: only ReadAsync, 184 B, since
+        // the consumed credit is batched and its WINDOW_UPDATE queued without an await (#725); the frame writes, one
+        // per half window (32 reads here), add 12 B per read. The margin stays below the smallest managed object
+        // (24 B) and the smallest step that failed the player gates (24 B, #1575). Optimized code allocates nothing
+        // per read (budget 0).
+        private const long UnoptimizedBytesPerRead = 212;
+
+        // Half the 65535-byte window: less credit than that may stay unadvertised (#725).
+        private const int WindowUpdateThreshold = 32767;
 
         [TestCase(false)]
         [TestCase(true)]
@@ -40,6 +44,7 @@ namespace TurboHTTP.Tests.Performance
 
                 Assert.AreEqual(Http2StreamingReadRun.ChunkBytes * Http2StreamingReadRun.ChunkCount, bytes, "body bytes read");
                 Assert.AreEqual(0, run.Read(buffer), "end of body");
+                Assert.Greater(run.AdvertisedCreditBytes, bytes - WindowUpdateThreshold, "stream credit advertised");
                 rounds.AddRound(allocated, Http2StreamingReadRun.ChunkCount);
             }
 

@@ -34,31 +34,6 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// Sends a stream WINDOW_UPDATE under the connection token only. Returns false when it was not
-        /// sent because the connection is shutting down or the stream closed for receive before the
-        /// write lock was taken (<see cref="SendControlFrameAsync"/>); the caller then withdraws the
-        /// credit it applied.
-        /// </summary>
-        private Task<bool> SendStreamWindowUpdateAsync(int streamId, int increment)
-        {
-            // Tested here, not in OnStreamChunkConsumedAsync: awaiting the hook there adds 24 bytes to a state
-            // machine that unoptimized (development) builds allocate for every consumed chunk (#1518).
-            var hook = Volatile.Read(ref TestHookBeforeStreamWindowUpdate);
-            return hook == null
-                ? SendStreamWindowUpdateFrameAsync(streamId, increment)
-                : SendStreamWindowUpdateAfterHookAsync(hook, streamId, increment);
-        }
-
-        private Task<bool> SendStreamWindowUpdateFrameAsync(int streamId, int increment) =>
-            SendControlFrameAsync(CreateWindowUpdateFrame(streamId, increment), skipIfStreamClosedForReceive: true);
-
-        private async Task<bool> SendStreamWindowUpdateAfterHookAsync(Func<int, Task> hook, int streamId, int increment)
-        {
-            await hook(streamId).ConfigureAwait(false);
-            return await SendStreamWindowUpdateFrameAsync(streamId, increment).ConfigureAwait(false);
-        }
-
-        /// <summary>
         /// The read loop's GOAWAY before it fails the connection on a connection error (RFC 9113
         /// Section 5.4.1, a SHOULD). Written only when <see cref="_writeLock"/> is free at once: the read
         /// loop never waits for a writer (#686), whose write may be held by TCP back-pressure, so the
@@ -86,19 +61,11 @@ namespace TurboHTTP.Transport.Http2
         /// <summary>
         /// Writes one connection-owned control frame through <see cref="WriteControlFrameLockedAsync"/>.
         /// The lock wait and the write both use the connection token only, never a caller's token: a
-        /// control frame (WINDOW_UPDATE in particular, RFC 9113 Section 6.9) is connection bookkeeping and
-        /// must not be dropped because a request or read was cancelled. Returns true once the frame is
-        /// written and false when it was not written because the connection is shutting down; other write
-        /// failures fail the connection and propagate.
-        /// With <paramref name="skipIfStreamClosedForReceive"/> the frame is also not written (false) when
-        /// the stream is closed for receive once the lock is held (#1565). Every RST_STREAM the client
-        /// sends is queued or written only after its stream left <see cref="_activeStreams"/>, and only a
-        /// lock holder writes frames, so this re-check under the lock sees every reset already on the
-        /// wire; a reset that removes the stream after the check is written behind this frame. A stream
-        /// WINDOW_UPDATE therefore never follows the client's own RST_STREAM for that stream (RFC 9113
-        /// Section 5.1: a closed stream gets no frames but PRIORITY).
+        /// control frame is connection bookkeeping and must not be dropped because a request was cancelled.
+        /// The frame is silently not written when the connection is shutting down; other write failures fail
+        /// the connection and propagate.
         /// </summary>
-        private async Task<bool> SendControlFrameAsync(QueuedControlFrame frame, bool skipIfStreamClosedForReceive = false)
+        private async Task SendControlFrameAsync(QueuedControlFrame frame)
         {
             try
             {
@@ -107,27 +74,20 @@ namespace TurboHTTP.Transport.Http2
                 await _writeLock.WaitAsync(_cts.Token).ConfigureAwait(false);
                 try
                 {
-                    if (skipIfStreamClosedForReceive && IsStreamClosedForReceive(frame.StreamId))
-                        return false;
-
                     await WriteControlFrameLockedAsync(frame).ConfigureAwait(false);
                 }
                 finally
                 {
                     await ReleaseWriteLockAsync().ConfigureAwait(false);
                 }
-
-                return true;
             }
             catch (OperationCanceledException) when (_cts.IsCancellationRequested)
             {
                 // Connection is shutting down.
-                return false;
             }
             catch (ObjectDisposedException)
             {
                 // Connection is shutting down.
-                return false;
             }
         }
 
@@ -309,51 +269,35 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// Advertises the stream window freed by a consumed body chunk. Deliberately takes no reader
-        /// token: the bytes are already consumed, so a cancelled read must not drop the WINDOW_UPDATE
-        /// while the credit stays applied (that would shrink the peer's window for good, RFC 9113
-        /// Section 6.9.1). The frame is sent under the connection token only.
+        /// Returns the stream window of consumed DATA (RFC 9113 Section 6.9): called by body readers for each
+        /// finished chunk and by the read loop for padding-only frames. The credit is batched and a
+        /// WINDOW_UPDATE queued once it reaches <see cref="_streamWindowUpdateThreshold"/> (#725). Never waits
+        /// for <see cref="_writeLock"/>, and takes no reader token: the bytes are consumed, so a cancelled read
+        /// must not lose their credit (Section 6.9.1).
         /// <paramref name="streamId"/> is the id the body source captured when it was created: the stream is
         /// touched only under a lease for that id (#688), so a reader that resumes after the body source
         /// was aborted and the stream went back to the pool (or was re-rented for another request) never
         /// credits that stream or sends a WINDOW_UPDATE for it.
         /// </summary>
-        internal async ValueTask OnStreamChunkConsumedAsync(Http2Stream stream, int streamId, int flowControlledLength)
+        internal void OnStreamBytesConsumed(Http2Stream stream, int streamId, int flowControlledLength)
         {
             if (stream == null || flowControlledLength <= 0 || !stream.TryAcquireLease(streamId, this))
                 return;
 
             try
             {
-                // A cheap early exit only: the stream can still be reset before the write lock is taken,
-                // so SendStreamWindowUpdateAsync checks again under the lock (#1565).
+                // A cheap early exit only: the stream can still be reset before the frame is written, so the
+                // writer checks again under the write lock (TryTakeStreamCredit, #1565, #1572).
                 if (IsStreamClosedForReceive(streamId))
                     return;
 
-                // Credit the local receive window BEFORE the WINDOW_UPDATE is written (RFC 9113 Section
-                // 6.9). The read loop runs concurrently with this consumer: once the frame is on the wire
-                // the peer may send DATA using the new credit, and the read loop must already count it.
-                // Withdrawn again when the frame was not sent (SendStreamWindowUpdateAsync returned false
-                // because the connection is shutting down or the stream was closed meanwhile, or the
-                // write threw).
-                stream.AdjustRecvWindowSize(flowControlledLength);
-                bool sent;
-                try
-                {
-                    sent = await SendStreamWindowUpdateAsync(streamId, flowControlledLength).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    stream.AdjustRecvWindowSize(-flowControlledLength);
-                    FailAllStreams(ex);
-                    return;
-                }
-
-                if (!sent)
-                {
-                    // Connection is shutting down, or the stream was closed: nothing is advertised.
-                    stream.AdjustRecvWindowSize(-flowControlledLength);
-                }
+                Volatile.Read(ref TestHookBeforeStreamWindowUpdate)?.Invoke(streamId);
+                if (EnqueueStreamWindowUpdateIfDue(stream, streamId, flowControlledLength))
+                    TryStartControlFrameDrain();
+            }
+            catch (ObjectDisposedException)
+            {
+                // The connection released its write lock: nothing is advertised any more.
             }
             finally
             {
@@ -362,19 +306,12 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// Test seam (#1565): awaited by <see cref="SendStreamWindowUpdateAsync"/> with the stream id, after the
-        /// early closed-for-receive check in <see cref="OnStreamChunkConsumedAsync"/> and before the
-        /// WINDOW_UPDATE is sent, so a test can reset the stream in that gap. Always null outside tests.
+        /// Test seam (#1565, #1572): called synchronously with the stream id by
+        /// <see cref="OnStreamBytesConsumed"/>, after its closed-for-receive check and before the credit is
+        /// counted, so a test can reset the stream in that gap. It runs on the reader's thread, or on the read
+        /// loop (which must not block) for a padding-only frame. Always null outside tests.
         /// </summary>
-        internal Func<int, Task> TestHookBeforeStreamWindowUpdate;
-
-        /// <summary>
-        /// Test seam (#1572): called synchronously on the read loop with the stream id after its
-        /// closed-for-receive check for a padding-only DATA frame and before that frame's stream
-        /// WINDOW_UPDATE is queued, so a test can reset the stream in that gap. The read loop never waits,
-        /// so the hook must not block. Always null outside tests.
-        /// </summary>
-        internal Action<int> TestHookBeforePaddingWindowUpdate;
+        internal Action<int> TestHookBeforeStreamWindowUpdate;
 
         internal async Task AbortStreamFromBodySourceAsync(Http2Stream stream)
         {

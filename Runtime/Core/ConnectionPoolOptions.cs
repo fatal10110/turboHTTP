@@ -54,10 +54,13 @@ namespace TurboHTTP.Core
         /// <summary>Default <see cref="ConnectTimeout"/>: 10 seconds.</summary>
         internal static readonly TimeSpan DefaultConnectTimeout = TimeSpan.FromSeconds(10);
 
+        /// <summary>Default <see cref="DnsTimeoutMs"/>: 10 seconds.</summary>
+        internal const int DefaultDnsTimeoutMs = 10000;
+
         private int _maxConnectionsPerHost = PlatformConfig.RecommendedMaxConnectionsPerHost;
         private TimeSpan _connectionIdleTimeout = PlatformConfig.RecommendedConnectionIdleTimeout;
         private TimeSpan _reusedConnectionFirstByteTimeout = PlatformConfig.DefaultReusedConnectionFirstByteTimeout;
-        private int _dnsTimeoutMs = 10000;
+        private int _dnsTimeoutMs = DefaultDnsTimeoutMs;
         private TimeSpan _connectTimeout = DefaultConnectTimeout;
         private HappyEyeballsOptions _happyEyeballs = new HappyEyeballsOptions();
         private SocketIoMode _socketIoMode = SocketIoMode.NetworkStream;

@@ -9,13 +9,14 @@ using TurboHTTP.Transport.Http2;
 
 namespace TurboHTTP.Tests.Transport.Http2
 {
-    // #687, #689: the stream WINDOW_UPDATE for a consumed chunk is sent under the connection token, so
-    // a body read whose token is cancelled while the write lock is held never drops it (RFC 9113
-    // Section 6.9.1: the peer's window only grows through WINDOW_UPDATE).
+    // #687, #689, #725: the stream WINDOW_UPDATE for a consumed chunk is queued without waiting for the write
+    // lock, so a body read returns while the lock is held and cancelling its token afterwards never drops the
+    // credit (RFC 9113 Section 6.9.1: the peer's window only grows through WINDOW_UPDATE).
     public partial class Http2ConnectionTests
     {
         private const int WindowTestChunkBytes = 16384;
-        private const int WindowTestInitialWindow = 65535;
+        // One chunk is half the window, so every consumed chunk is worth a WINDOW_UPDATE.
+        private const int WindowTestInitialWindow = 2 * WindowTestChunkBytes;
         private const int MissingWindowUpdateTimeoutMs = 5000;
 
         [Test]
@@ -35,7 +36,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             {
                 using var cts = new CancellationTokenSource(30000);
 
-                // 5 x 16384 bytes exceeds the initial 65535-byte stream window, so the download only
+                // 5 x 16384 bytes exceeds the initial 32768-byte stream window, so the download only
                 // finishes when every cancelled read still advertised its credit.
                 await RunCancelledReadDownloadAsync(rounds: 5, cts.Token);
             });
@@ -44,8 +45,8 @@ namespace TurboHTTP.Tests.Transport.Http2
         /// <summary>
         /// Plays a peer that honours flow control: each round sends one DATA chunk within the stream and
         /// connection windows it was given, holds the client's write lock with a held HEADERS write,
-        /// reads the chunk with a token that is cancelled while the read waits for that lock, then
-        /// releases the write and expects the stream WINDOW_UPDATE for the chunk.
+        /// reads the chunk (the read must not wait for that lock) and cancels its token, then releases the
+        /// write and expects the stream WINDOW_UPDATE for the chunk.
         /// </summary>
         private async Task RunCancelledReadDownloadAsync(int rounds, CancellationToken ct)
         {
@@ -58,7 +59,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             // The gated-connection server wrote an empty SETTINGS and a SETTINGS ACK.
             long bytesSentToClient = 2 * FrameHeaderBytes;
             long peerStreamWindow = WindowTestInitialWindow;
-            long peerConnectionWindow = WindowTestInitialWindow;
+            long peerConnectionWindow = Http2Constants.DefaultInitialWindowSize;
             long delivered = 0;
 
             var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/download"));
@@ -110,15 +111,13 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                     using (var readCts = new CancellationTokenSource())
                     {
-                        // The chunk is queued, so the read consumes it synchronously and then waits
-                        // for the write lock to advertise the freed window.
+                        // The chunk is queued, so the read consumes it and returns while the write lock is
+                        // held; its WINDOW_UPDATE is queued for the lock holder.
                         var read = response.Body.ReadAsync(readBuffer, 0, readBuffer.Length, readCts.Token);
-                        Assert.IsFalse(read.IsCompleted, "the read must wait behind the held write");
+                        await WithWatchdog(read, ct);
 
                         readCts.Cancel();
                         gate.Release();
-
-                        await WithWatchdog(read, ct);
                         Assert.AreEqual(WindowTestChunkBytes, read.Result, "the consumed bytes are still returned");
                     }
 

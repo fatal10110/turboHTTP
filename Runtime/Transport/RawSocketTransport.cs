@@ -29,6 +29,8 @@ namespace TurboHTTP.Transport
     public sealed class RawSocketTransport : IHttpTransport
     {
         private readonly TcpConnectionPool _pool;
+        // False: the caller disposes _pool, and Dispose ends only this transport's own work on it (#663).
+        private readonly bool _ownsPool;
 
         /// <summary>The connection pool this transport dispatches through (test seam, #808).</summary>
         internal TcpConnectionPool Pool => _pool;
@@ -51,10 +53,12 @@ namespace TurboHTTP.Transport
         private readonly CancellationTokenSource _lifetimeCts = new CancellationTokenSource();
 
         /// <summary>
-        /// Backward-compatible constructor signature retained for binary compatibility.
+        /// Creates a transport with default <see cref="Http2Options"/> and <see cref="StreamingOptions"/>.
         /// </summary>
         /// <param name="pool">Connection pool; null creates one capped at 16 connections per host in the
-        /// Editor and on desktop, 8 on iOS/Android players (#808). The transport disposes the pool it uses.</param>
+        /// Editor and on desktop, 8 on iOS/Android players (#808). The transport takes ownership of the pool,
+        /// including one you pass, and disposes it in <see cref="Dispose"/>. To share a pool, use
+        /// <see cref="RawSocketTransport(TcpConnectionPool, Http2Options, StreamingOptions, bool)"/>.</param>
         /// <param name="tlsBackend">TLS backend of the pool created when <paramref name="pool"/> is null.
         /// A pool you pass keeps the backend it was built with, for direct and CONNECT tunnel handshakes alike (#918).</param>
         public RawSocketTransport(TcpConnectionPool pool = null, TlsBackend tlsBackend = TlsBackend.Auto)
@@ -65,8 +69,9 @@ namespace TurboHTTP.Transport
         /// <summary>
         /// Creates a transport with explicit HTTP/2 options and default <see cref="StreamingOptions"/>.
         /// </summary>
-        /// <param name="pool">Connection pool; null creates one. The transport takes ownership of the
-        /// pool, including one you pass, and disposes it in <c>Dispose</c>; do not share it with another owner.</param>
+        /// <param name="pool">Connection pool; null creates one. The transport takes ownership of the pool,
+        /// including one you pass, and disposes it in <see cref="Dispose"/>. To share a pool, use
+        /// <see cref="RawSocketTransport(TcpConnectionPool, Http2Options, StreamingOptions, bool)"/>.</param>
         /// <param name="tlsBackend">TLS backend of the pool created when <paramref name="pool"/> is null.
         /// A pool you pass keeps the backend it was built with, for direct and CONNECT tunnel handshakes alike (#918).</param>
         /// <param name="http2Options">HTTP/2 settings; must not be null.</param>
@@ -84,7 +89,9 @@ namespace TurboHTTP.Transport
         /// copied, so later changes to the instances you pass have no effect.
         /// </summary>
         /// <param name="pool">Connection pool; null creates one capped at 16 connections per host in the
-        /// Editor and on desktop, 8 on iOS/Android players (#808). The transport disposes the pool it uses.</param>
+        /// Editor and on desktop, 8 on iOS/Android players (#808). The transport takes ownership of the pool,
+        /// including one you pass, and disposes it in <see cref="Dispose"/>. To share a pool, use
+        /// <see cref="RawSocketTransport(TcpConnectionPool, Http2Options, StreamingOptions, bool)"/>.</param>
         /// <param name="tlsBackend">TLS backend of the pool created when <paramref name="pool"/> is null.
         /// A pool you pass keeps the backend it was built with, for direct and CONNECT tunnel handshakes alike (#918).</param>
         /// <param name="http2Options">HTTP/2 settings; must not be null.</param>
@@ -95,6 +102,48 @@ namespace TurboHTTP.Transport
             TlsBackend tlsBackend,
             Http2Options http2Options,
             StreamingOptions streamingOptions)
+            : this(pool, tlsBackend, http2Options, streamingOptions, ownsPool: true)
+        {
+        }
+
+        /// <summary>
+        /// Creates a transport on an existing pool and says who disposes that pool. With
+        /// <paramref name="ownsPool"/> false several transports can share one pool, for example to use
+        /// different <see cref="Http2Options"/>. Both option objects are copied. TLS handshakes, direct and
+        /// inside CONNECT tunnels, use the backend the pool was built with, so there is none to pass here.
+        /// </summary>
+        /// <remarks>
+        /// Transports on one pool share its idle HTTP/1.1 connections and its per-host connection limit.
+        /// HTTP/2 connections are never shared: each transport opens and closes its own.
+        /// </remarks>
+        /// <param name="pool">Connection pool; must not be null.</param>
+        /// <param name="http2Options">HTTP/2 settings; must not be null.</param>
+        /// <param name="streamingOptions">Buffer sizes and thresholds for streaming bodies; must not be null.</param>
+        /// <param name="ownsPool">True (the default): <see cref="Dispose"/> disposes the pool. False: the pool
+        /// stays usable, and you dispose it after the last transport that uses it. <see cref="Dispose"/> then
+        /// closes only the connections this transport's requests and response bodies hold, and leaves idle
+        /// connections in the pool.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="pool"/> or an options argument is null.</exception>
+        public RawSocketTransport(
+            TcpConnectionPool pool,
+            Http2Options http2Options,
+            StreamingOptions streamingOptions,
+            bool ownsPool = true)
+            : this(
+                pool ?? throw new ArgumentNullException(nameof(pool)),
+                TlsBackend.Auto, // not read: it configures only a pool created here
+                http2Options,
+                streamingOptions,
+                ownsPool)
+        {
+        }
+
+        private RawSocketTransport(
+            TcpConnectionPool pool,
+            TlsBackend createdPoolTlsBackend,
+            Http2Options http2Options,
+            StreamingOptions streamingOptions,
+            bool ownsPool)
         {
             if (http2Options == null)
             {
@@ -105,9 +154,8 @@ namespace TurboHTTP.Transport
                 throw new ArgumentNullException(nameof(streamingOptions));
             }
 
-            _pool = pool ?? new TcpConnectionPool(
-                maxConnectionsPerHost: PlatformConfig.RecommendedMaxConnectionsPerHost,
-                tlsBackend: tlsBackend);
+            _pool = pool ?? new TcpConnectionPool(new ConnectionPoolOptions(), createdPoolTlsBackend);
+            _ownsPool = ownsPool;
             _staleRetryPolicy = new Http11StaleRetryPolicy(_pool.ReusedConnectionFirstByteTimeout);
             _streamingOptions = streamingOptions.Clone();
             // #820: the transport's own copy, so a later change to the caller's instance neither reaches
@@ -179,15 +227,7 @@ namespace TurboHTTP.Transport
                     throw new ArgumentNullException(nameof(streamingOptions));
 
                 return new RawSocketTransport(
-                    pool: new TcpConnectionPool(
-                        maxConnectionsPerHost: poolOptions.MaxConnectionsPerHost,
-                        connectionIdleTimeout: poolOptions.ConnectionIdleTimeout,
-                        tlsBackend: tlsBackend,
-                        dnsTimeout: TimeSpan.FromMilliseconds(poolOptions.DnsTimeoutMs),
-                        happyEyeballsOptions: poolOptions.HappyEyeballs,
-                        socketIoMode: poolOptions.SocketIoMode,
-                        connectTimeout: poolOptions.ConnectTimeout,
-                        reusedConnectionFirstByteTimeout: poolOptions.ReusedConnectionFirstByteTimeout),
+                    pool: new TcpConnectionPool(poolOptions, tlsBackend),
                     tlsBackend: tlsBackend,
                     http2Options: http2Options,
                     streamingOptions: streamingOptions);
@@ -1546,6 +1586,11 @@ namespace TurboHTTP.Transport
             var transportBodyReadToken = streamingResponse ? CancellationToken.None : ct;
             var proxyAuthenticationRequired = head.StatusCode == 407;
 
+            // From here the body source holds the lease, possibly past this dispatch. An owned pool closes
+            // it in Dispose; on a shared pool this transport's Dispose has to (#663).
+            if (!_ownsPool)
+                lease.CloseWhenCancelled(_lifetimeCts.Token);
+
             await EmitParsedResponseHeadAsync(
                     head,
                     lease,
@@ -1704,8 +1749,9 @@ namespace TurboHTTP.Transport
 
         /// <summary>
         /// Cancels every request in flight (they fail with <see cref="UHttpErrorType.NetworkError"/>), then
-        /// closes the HTTP/2 connections and disposes the connection pool, which closes the connections
-        /// of outstanding HTTP/1.1 exchanges, streamed response bodies included. Idempotent.
+        /// closes the HTTP/2 connections and the connections of outstanding HTTP/1.1 exchanges, streamed
+        /// response bodies included. Disposes the connection pool too, unless the transport was created with
+        /// <c>ownsPool: false</c>: that pool stays usable and keeps its idle connections. Idempotent.
         /// </summary>
         public void Dispose()
         {
@@ -1720,7 +1766,8 @@ namespace TurboHTTP.Transport
             catch { /* best effort: a linked callback threw */ }
 
             _h2Manager?.Dispose();
-            _pool?.Dispose();
+            if (_ownsPool)
+                _pool.Dispose();
         }
     }
 }

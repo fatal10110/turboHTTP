@@ -58,7 +58,9 @@ namespace TurboHTTP.Tests.Transport.Http2
         }
 
         [Test]
-        public void ReadFrameLeaseAsync_EveryFrameType_DecodesUnderSplitReads([Values] Schedule schedule)
+        public void ReadFrameLeaseAsync_EveryFrameType_DecodesUnderSplitReads(
+            [Values] Schedule schedule,
+            [Values(Http2Constants.FrameHeaderSize, Http2FrameCodec.ConnectionReadBufferBytes)] int readBufferBytes)
         {
             AssertAsync.Run(async () =>
             {
@@ -66,7 +68,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 using var server = duplex.ServerStream;
                 using var client = duplex.ClientStream;
                 var writer = new Http2FrameCodec(server);
-                var reader = new Http2FrameCodec(client);
+                var reader = new Http2FrameCodec(client, readBufferBytes);
                 var frames = EveryFrameType();
 
                 foreach (var frame in frames)

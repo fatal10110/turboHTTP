@@ -4,6 +4,7 @@ public static class TurboHTTP.Transport.Connection.HappyEyeballsConnector
   public static System.Threading.Tasks.Task<System.Net.Sockets.Socket> ConnectAsync(System.Net.IPAddress[] addresses, int port, System.TimeSpan connectTimeout, TurboHTTP.Transport.Connection.HappyEyeballsOptions options, System.Threading.CancellationToken cancellationToken, System.Func<System.Net.IPAddress, int, System.Threading.CancellationToken, System.Threading.Tasks.Task<System.Net.Sockets.Socket>> connector = default)
 public sealed class TurboHTTP.Transport.RawSocketTransport : System.IDisposable, TurboHTTP.Core.IHttpTransport
   public .ctor(TurboHTTP.Transport.Tcp.TcpConnectionPool pool = default, TurboHTTP.Core.TlsBackend tlsBackend = 0)
+  public .ctor(TurboHTTP.Transport.Tcp.TcpConnectionPool pool, TurboHTTP.Core.Http2Options http2Options, TurboHTTP.Core.StreamingOptions streamingOptions, bool ownsPool = true)
   public .ctor(TurboHTTP.Transport.Tcp.TcpConnectionPool pool, TurboHTTP.Core.TlsBackend tlsBackend, TurboHTTP.Core.Http2Options http2Options)
   public .ctor(TurboHTTP.Transport.Tcp.TcpConnectionPool pool, TurboHTTP.Core.TlsBackend tlsBackend, TurboHTTP.Core.Http2Options http2Options, TurboHTTP.Core.StreamingOptions streamingOptions)
   public System.Threading.Tasks.Task DispatchAsync(TurboHTTP.Core.UHttpRequest request, TurboHTTP.Core.IHttpHandler handler, TurboHTTP.Core.RequestContext context, System.Threading.CancellationToken cancellationToken = default)
@@ -29,6 +30,7 @@ public sealed class TurboHTTP.Transport.Tcp.PooledConnection : System.IDisposabl
   public string TlsVersion { get; }
   public void Dispose()
 public sealed class TurboHTTP.Transport.Tcp.TcpConnectionPool : System.IDisposable
+  public .ctor(TurboHTTP.Core.ConnectionPoolOptions options, TurboHTTP.Core.TlsBackend tlsBackend = 0)
   public .ctor(int maxConnectionsPerHost = 6, System.Nullable<System.TimeSpan> connectionIdleTimeout = default, TurboHTTP.Core.TlsBackend tlsBackend = 0, System.Nullable<System.TimeSpan> dnsTimeout = default, TurboHTTP.Transport.Connection.HappyEyeballsOptions happyEyeballsOptions = default, TurboHTTP.Core.SocketIoMode socketIoMode = 0, System.Nullable<System.TimeSpan> connectTimeout = default, System.Nullable<System.TimeSpan> reusedConnectionFirstByteTimeout = default)
   public System.Threading.Tasks.ValueTask<TurboHTTP.Transport.Tcp.ConnectionLease> GetConnectionAsync(string host, int port, bool secure, System.Threading.CancellationToken ct)
   public System.Threading.Tasks.ValueTask<TurboHTTP.Transport.Tcp.ConnectionLease> GetConnectionAsync(string host, int port, bool secure, string poolKeyOverride, System.Threading.CancellationToken ct)

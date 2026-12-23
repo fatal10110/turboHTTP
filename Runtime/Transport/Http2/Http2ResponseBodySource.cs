@@ -22,6 +22,8 @@ namespace TurboHTTP.Transport.Http2
     internal struct Http2ResponseBodyChunk
     {
         public byte[] Buffer;
+        // Start of the payload in Buffer: 1 for a padded frame's buffer taken over from the read loop (#724).
+        public int Offset;
         public int Length;
         public int FlowControlledLength;
     }
@@ -43,7 +45,10 @@ namespace TurboHTTP.Transport.Http2
         // a payload of at least SmallDataFrameBytes, a staged chunk holding more than
         // CoalescedChunkBytes - SmallDataFrameBytes bytes or followed by such a payload, or one of at most
         // two small chunks published while the queue was empty: at most 2 pooled arrays and queue slots
-        // per SmallDataFrameBytes of buffered payload, plus 3.
+        // per SmallDataFrameBytes of buffered payload, plus 3. A payload that is its own chunk keeps the frame's
+        // buffer (#724) only when that is at most twice the payload plus a frame header, the most ArrayPool's
+        // rounding made of a copy; else it is copied to a buffer of its size. So neither padding nor a scarce
+        // pool bucket pins more memory per buffered byte than the copy did.
         internal const int SmallDataFrameBytes = 1024;
         internal const int CoalescedChunkBytes = 4096;
         // A DATA payload shorter than this (the smallest ArrayPool bucket) is a tiny frame; an empty DATA
@@ -225,8 +230,8 @@ namespace TurboHTTP.Transport.Http2
                 {
                     var chunk = detachedChunks[0];
                     body = new DetachedBufferedBody(
-                        new ReadOnlyMemory<byte>(chunk.Buffer, 0, chunk.Length),
-                        new ArrayPoolMemoryOwner<byte>(chunk.Buffer, chunk.Length));
+                        new ReadOnlyMemory<byte>(chunk.Buffer, chunk.Offset, chunk.Length),
+                        new ArrayPoolMemoryOwner<byte>(chunk.Buffer, chunk.Buffer.Length));
                     return true;
                 }
 
@@ -265,7 +270,7 @@ namespace TurboHTTP.Transport.Http2
                 if (TryReadCurrentChunk(destination, out var bytesRead, out var completedChunk))
                 {
                     if (completedChunk.Buffer != null)
-                        await CompleteDetachedChunkAsync(completedChunk).ConfigureAwait(false);
+                        CompleteDetachedChunk(completedChunk);
 
                     if (bytesRead > 0)
                         return bytesRead;
@@ -452,11 +457,18 @@ namespace TurboHTTP.Transport.Http2
                 : Http2ResponseBodyEnqueueResult.Accepted;
         }
 
+        /// <summary>
+        /// Adds one DATA payload to the body. With <paramref name="sourceLease"/>, the owner of
+        /// <paramref name="source"/>, the payload's buffer is taken over instead of copied unless the payload
+        /// is coalesced or its buffer is oversized (#724); without it the payload is always copied. Whatever
+        /// the result, the buffer has one owner afterwards: this body or still the lease.
+        /// </summary>
         internal Http2ResponseBodyEnqueueResult TryEnqueueData(
             byte[] source,
             int offset,
             int length,
-            int flowControlledLength)
+            int flowControlledLength,
+            Http2FrameReadLease sourceLease = null)
         {
             if (length <= 0)
                 return Http2ResponseBodyEnqueueResult.Accepted;
@@ -497,11 +509,23 @@ namespace TurboHTTP.Transport.Http2
                                     Volatile.Read(ref _queuedChunkCount) > 0 &&
                                     Volatile.Read(ref _terminalState) == TerminalStateActive;
 
-                        buffer = ByteArrayPool.Rent(stage ? CoalescedChunkBytes : length);
-                        Buffer.BlockCopy(source, offset, buffer, 0, length);
+                        var chunkOffset = 0;
+                        if (!stage && sourceLease != null &&
+                            source.Length <= 2 * (length + Http2Constants.FrameHeaderSize))
+                        {
+                            buffer = sourceLease.TakePayload();
+                            chunkOffset = offset;
+                        }
+                        else
+                        {
+                            buffer = ByteArrayPool.Rent(stage ? CoalescedChunkBytes : length);
+                            Buffer.BlockCopy(source, offset, buffer, 0, length);
+                        }
+
                         var chunk = new Http2ResponseBodyChunk
                         {
                             Buffer = buffer,
+                            Offset = chunkOffset,
                             Length = length,
                             FlowControlledLength = flowControlledLength
                         };
@@ -630,9 +654,9 @@ namespace TurboHTTP.Transport.Http2
                 stallTimeoutMs);
         }
 
-        // No reader token: the chunk is consumed, so its WINDOW_UPDATE must be sent even when the
-        // read that consumed it is cancelled (#687, #689).
-        private async ValueTask CompleteDetachedChunkAsync(Http2ResponseBodyChunk chunk)
+        // Not async and never waits (#725): the read that finished the chunk returns its bytes at once, and a
+        // cancelled reader does not lose their credit (#687, #689).
+        private void CompleteDetachedChunk(Http2ResponseBodyChunk chunk)
         {
             if (chunk.Buffer != null)
             {
@@ -641,8 +665,7 @@ namespace TurboHTTP.Transport.Http2
                 _connection.OnResponseBytesConsumed(chunk.FlowControlledLength);
             }
 
-            await _connection.OnStreamChunkConsumedAsync(_stream, _streamId, chunk.FlowControlledLength)
-                .ConfigureAwait(false);
+            _connection.OnStreamBytesConsumed(_stream, _streamId, chunk.FlowControlledLength);
         }
 
         private Task BeginCleanup(bool sendRst)
@@ -844,7 +867,7 @@ namespace TurboHTTP.Transport.Http2
                 }
 
                 bytesRead = Math.Min(destination.Length, remaining);
-                new ReadOnlySpan<byte>(_currentChunk.Buffer, _currentChunkOffset, bytesRead)
+                new ReadOnlySpan<byte>(_currentChunk.Buffer, _currentChunk.Offset + _currentChunkOffset, bytesRead)
                     .CopyTo(destination.Span);
                 _currentChunkOffset += bytesRead;
                 Volatile.Write(ref _hasReadData, 1);
@@ -953,7 +976,7 @@ namespace TurboHTTP.Transport.Http2
                     return ReadOnlySequence<byte>.Empty;
 
                 if (chunks.Length == 1)
-                    return new ReadOnlySequence<byte>(new ReadOnlyMemory<byte>(chunks[0].Buffer, 0, chunks[0].Length));
+                    return new ReadOnlySequence<byte>(new ReadOnlyMemory<byte>(chunks[0].Buffer, chunks[0].Offset, chunks[0].Length));
 
                 DetachedChunkSequenceSegment head = null;
                 DetachedChunkSequenceSegment tail = null;
@@ -962,7 +985,7 @@ namespace TurboHTTP.Transport.Http2
                 for (var i = 0; i < chunks.Length; i++)
                 {
                     var segment = new DetachedChunkSequenceSegment(
-                        new ReadOnlyMemory<byte>(chunks[i].Buffer, 0, chunks[i].Length),
+                        new ReadOnlyMemory<byte>(chunks[i].Buffer, chunks[i].Offset, chunks[i].Length),
                         runningIndex);
 
                     if (head == null)
