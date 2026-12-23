@@ -419,8 +419,10 @@ namespace TurboHTTP.Tools.Fuzz
                         return;
 
                     var frame = lease.Frame;
-                    if (frame.PayloadLength > WsMaxFrameSize)
-                        throw new FuzzFindingException($"frame of {frame.PayloadLength} bytes passed the size check");
+
+                    // The payload of a fragment is in the assembler, so take the size on the wire: a 14-byte header at most.
+                    if (lease.FrameByteCount > WsMaxFrameSize + 14)
+                        throw new FuzzFindingException($"frame of {lease.FrameByteCount} bytes passed the size check");
                     if (frame.IsControlFrame && (frame.PayloadLength > 125 || !frame.IsFinal))
                         throw new FuzzFindingException("oversized or fragmented control frame accepted");
 

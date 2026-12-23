@@ -62,7 +62,9 @@ namespace TurboHTTP.Tests.WebSocket
                             return;
 
                         var frame = lease.Frame;
-                        Assert.LessOrEqual(frame.PayloadLength, MaxFrameSize);
+
+                        // The payload of a fragment is in the assembler: the size on the wire, a 14-byte header at most.
+                        Assert.LessOrEqual(lease.FrameByteCount, MaxFrameSize + 14);
                         if (frame.IsControlFrame)
                             Assert.IsTrue(frame.IsFinal && frame.PayloadLength <= 125, "invalid control frame accepted");
 

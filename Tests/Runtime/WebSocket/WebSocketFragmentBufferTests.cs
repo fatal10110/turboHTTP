@@ -9,8 +9,8 @@ using TurboHTTP.WebSocket;
 namespace TurboHTTP.Tests.WebSocket
 {
     /// <summary>
-    /// #1096: the fragments of a message are read into one pooled buffer that grows under MaxMessageSize. The limits are
-    /// checked on the fragment's header, before the buffer grows, and the buffer goes back once however the message ends.
+    /// #1096: the fragments of a message are read into a few arrays that grow under MaxMessageSize. The limits are checked
+    /// on the fragment's header, before memory grows, and pooled arrays go back once however the message ends.
     /// </summary>
     [TestFixture]
     public sealed class WebSocketFragmentBufferTests
@@ -51,7 +51,7 @@ namespace TurboHTTP.Tests.WebSocket
         }
 
         [Test]
-        public void Fragments_AreReadIntoOneGrowingBuffer([Values(1, 125, 4096, 40000)] int fragmentSize)
+        public void Fragments_AreReadIntoAFewArrays([Values(1, 125, 4096, 40000)] int fragmentSize)
         {
             AssertAsync.Run(async () =>
             {
@@ -70,7 +70,7 @@ namespace TurboHTTP.Tests.WebSocket
                 reader.Dispose();
                 var after = ByteArrayPool.GetDiagnostics();
 
-                // The receive buffer, and at most one array per doubling up to 128 KiB.
+                // The receive buffer, and a few arrays per doubling at most up to 128 KiB.
                 Assert.LessOrEqual(after.RentCount - before.RentCount, 1 + 18, "rents");
                 Assert.AreEqual(before.ActiveCount, after.ActiveCount, "pooled arrays outstanding");
             });
