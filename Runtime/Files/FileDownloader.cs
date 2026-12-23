@@ -16,9 +16,13 @@ namespace TurboHTTP.Files
 {
     /// <summary>
     /// Progress information for file downloads.
-    /// <para><b>Note:</b> Progress is reported incrementally as response bytes are written to disk.
-    /// When the server does not send <c>Content-Length</c>, <see cref="TotalBytes"/> remains 0
-    /// until completion.</para>
+    /// <para>While the body is written to disk, the first write is reported at once and later ones
+    /// at most every 100 ms. A successful download then makes exactly one final report, after the
+    /// file is verified and at its destination: only there <see cref="BytesDownloaded"/> reaches
+    /// <see cref="TotalBytes"/>, and both are the size of the file. A failed or cancelled download
+    /// makes no final report.</para>
+    /// <para>Each report is a new object that the downloader never changes or reuses, so a handler
+    /// may keep it.</para>
     /// </summary>
     public class DownloadProgress
     {
@@ -29,7 +33,8 @@ namespace TurboHTTP.Files
 
         /// <summary>
         /// Expected size of the complete file: the resumed partial plus the response's
-        /// <c>Content-Length</c>; 0 when the response has no valid <c>Content-Length</c>.
+        /// <c>Content-Length</c>; 0 when the response has no valid <c>Content-Length</c>. The final
+        /// report of a successful download always has the size of the file.
         /// </summary>
         public long TotalBytes { get; set; }
 
@@ -111,7 +116,13 @@ namespace TurboHTTP.Files
         /// </summary>
         public string ExpectedSha256 { get; set; }
 
-        /// <summary>Receives progress as bytes are written to disk; <c>null</c> for none.</summary>
+        /// <summary>
+        /// Receives progress as bytes are written to disk, at most every 100 ms, and one final report
+        /// after the file is at its destination (see <see cref="DownloadProgress"/>); <c>null</c> for
+        /// none. <see cref="IProgress{T}.Report"/> is called on the download's own flow: a slow
+        /// handler slows the download, and an exception it throws fails the call. When the final
+        /// report throws, the complete file is already at the destination and stays there.
+        /// </summary>
         public IProgress<DownloadProgress> Progress { get; set; }
 
         private long _maxBytes;
@@ -217,6 +228,9 @@ namespace TurboHTTP.Files
         // The sidecar is "<validator>\n<SHA-256 hex of the request URL>" (#1027): room for both lines.
         private const int MaxValidatorRecordLength = MaxValidatorLength + 128;
 
+        // Shortest time between two progress reports of a running body (100 ms), in Stopwatch ticks (#1023).
+        private static readonly long ProgressIntervalTicks = Stopwatch.Frequency / 10;
+
         /// <summary>Suffix of the in-progress file written next to the destination.</summary>
         internal const string PartFileSuffix = ".part";
 
@@ -279,6 +293,11 @@ namespace TurboHTTP.Files
         /// The flush-to-disk and commit steps; replaced only by tests, to observe their order (#1024).
         /// </summary>
         internal IPartFileOperations PartFileOperations { get; set; } = DefaultPartFileOperations.Instance;
+
+        /// <summary>
+        /// Test seam: the monotonic clock, in <see cref="Stopwatch"/> ticks, that spaces progress reports (#1023).
+        /// </summary>
+        internal Func<long> MonotonicTimestampProvider { get; set; } = Stopwatch.GetTimestamp;
 
         /// <summary>
         /// Creates a downloader that sends its requests through <paramref name="client"/> (its
@@ -365,7 +384,8 @@ namespace TurboHTTP.Files
                 destinationPath,
                 options,
                 BasePath,
-                PartFileOperations ?? DefaultPartFileOperations.Instance);
+                PartFileOperations ?? DefaultPartFileOperations.Instance,
+                MonotonicTimestampProvider ?? Stopwatch.GetTimestamp);
             if (session.BasePath != null)
                 EnsureWithinBasePath(session);
 
@@ -380,6 +400,7 @@ namespace TurboHTTP.Files
 
                 UHttpStreamingResponse response = await NegotiateResponseAsync(session, cancellationToken)
                     .ConfigureAwait(false);
+                DownloadResult result;
                 try
                 {
                     PrepareDestination(session, response, out long totalSize, out long expectedCompleteLength);
@@ -391,12 +412,16 @@ namespace TurboHTTP.Files
                             timer,
                             cancellationToken)
                         .ConfigureAwait(false);
-                    return CommitDownload(session, timer);
+                    result = CommitDownload(session, timer);
                 }
                 finally
                 {
                     await response.DisposeAsync().ConfigureAwait(false);
                 }
+
+                // Last: nothing after it can fail, so only a successful download reports completion (#1023).
+                ReportCompletion(session, result);
+                return result;
             }
             finally
             {
@@ -785,8 +810,8 @@ namespace TurboHTTP.Files
 
                         downloadedThisSession += bytesRead;
                         hashState.Append(buffer, bytesRead);
-                        ReportProgress(
-                            session.Progress,
+                        ReportBodyProgress(
+                            session,
                             existingSize + downloadedThisSession,
                             downloadedThisSession,
                             totalSize,
@@ -1289,17 +1314,52 @@ namespace TurboHTTP.Files
                 statusCode: response.StatusCode));
         }
 
-        private static void ReportProgress(
-            IProgress<DownloadProgress> progress,
+        /// <summary>
+        /// Reports a body write, unless the previous report is less than 100 ms old or the write
+        /// reached the announced size: the length and hash checks, the flush and the commit can
+        /// still fail, so "all bytes" is only said by <see cref="ReportCompletion"/> (#1023).
+        /// </summary>
+        private static void ReportBodyProgress(
+            DownloadSession session,
             long bytesDownloaded,
             long bytesTransferredThisOperation,
             long totalBytes,
             Stopwatch timer)
         {
-            if (progress == null)
+            if (session.Progress == null || (totalBytes > 0 && bytesDownloaded >= totalBytes))
                 return;
 
-            var elapsed = timer.Elapsed;
+            long now = session.MonotonicTimestamp();
+            if (session.LastProgressTimestamp.HasValue &&
+                now - session.LastProgressTimestamp.Value < ProgressIntervalTicks)
+                return;
+
+            session.LastProgressTimestamp = now;
+            Report(session.Progress, bytesDownloaded, bytesTransferredThisOperation, totalBytes, timer.Elapsed);
+        }
+
+        /// <summary>The one final report of a successful download, never throttled (#1023).</summary>
+        private static void ReportCompletion(DownloadSession session, DownloadResult result)
+        {
+            if (session.Progress == null)
+                return;
+
+            Report(
+                session.Progress,
+                result.FileSize,
+                result.FileSize - session.ExistingSize,
+                result.FileSize,
+                result.ElapsedTime);
+        }
+
+        private static void Report(
+            IProgress<DownloadProgress> progress,
+            long bytesDownloaded,
+            long bytesTransferredThisOperation,
+            long totalBytes,
+            TimeSpan elapsed)
+        {
+            // A new object per report is the documented contract: a handler may keep it.
             progress.Report(new DownloadProgress
             {
                 BytesDownloaded = bytesDownloaded,
@@ -1387,11 +1447,13 @@ namespace TurboHTTP.Files
                 string destinationPath,
                 DownloadOptions options,
                 string basePath,
-                IPartFileOperations partFileOperations)
+                IPartFileOperations partFileOperations,
+                Func<long> monotonicTimestamp)
             {
                 Url = url;
                 BasePath = basePath;
                 PartFileOperations = partFileOperations;
+                MonotonicTimestamp = monotonicTimestamp;
                 FlushToDisk = options.FlushToDisk;
                 DestinationPath = destinationPath;
                 PartPath = destinationPath + PartFileSuffix;
@@ -1409,6 +1471,7 @@ namespace TurboHTTP.Files
             internal string BasePath { get; }
 
             internal IPartFileOperations PartFileOperations { get; }
+            internal Func<long> MonotonicTimestamp { get; }
             internal bool FlushToDisk { get; }
             internal string DestinationPath { get; }
             internal string PartPath { get; }
@@ -1418,6 +1481,9 @@ namespace TurboHTTP.Files
             internal string ExpectedMd5 { get; }
             internal string ExpectedSha256 { get; }
             internal long MaxBytes { get; }
+
+            /// <summary>When the last progress report was made; <c>null</c> before the first one.</summary>
+            internal long? LastProgressTimestamp { get; set; }
 
             /// <summary>Bytes of the partial being continued; 0 for a download from scratch.</summary>
             internal long ExistingSize { get; set; }

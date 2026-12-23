@@ -347,7 +347,8 @@ namespace TurboHTTP.WebSocket
                         var buffer = AcquireMessagePayloadBuffer(
                             assembledMessage,
                             transformedInbound,
-                            out int payloadLength);
+                            out int payloadLength,
+                            out bool pooled);
 
                         if (assembledMessage.Opcode == WebSocketOpcode.Text)
                         {
@@ -359,7 +360,7 @@ namespace TurboHTTP.WebSocket
                             }
                             catch (Exception ex)
                             {
-                                if (buffer != null)
+                                if (pooled)
                                     ByteArrayPool.Return(buffer);
 
                                 throw new WebSocketProtocolException(
@@ -374,7 +375,7 @@ namespace TurboHTTP.WebSocket
                             ? WebSocketMessageType.Text
                             : WebSocketMessageType.Binary;
 
-                        var wsMessage = new WebSocketMessage(messageType, buffer, payloadLength, decodedText);
+                        var wsMessage = new WebSocketMessage(messageType, buffer, payloadLength, decodedText, pooled);
 
                         // Count the message and touch activity before it enters the delivery queue: once queued,
                         // ReceiveAsync can return it on another thread, and the consumer must see it counted (#1271).

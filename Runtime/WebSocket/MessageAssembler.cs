@@ -1,17 +1,27 @@
 using System;
+using System.Collections.Generic;
 using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.WebSocket
 {
     /// <summary>
     /// Reassembles fragmented data frames into complete messages. The frame reader stages each fragment here
-    /// before it reads the payload, so the payload lands in one pooled buffer per message, without a copy (#1096).
+    /// before it reads the payload, so the payload lands in the assembler's memory directly.
     /// Control frames are surfaced immediately and do not affect fragment state.
     /// Used by one receive loop only.
     /// </summary>
+    /// <remarks>
+    /// The arrays a fragmented message holds at once, rented and allocated together, never exceed twice its size
+    /// (#1096). The size is known only from the last fragment's header, so the fragments before it wait in chunks that
+    /// grow with the message. That header then gives the one array of the message; the chunks are copied into it, and
+    /// must not exceed the message themselves. A pooled array can be almost twice the message, so where chunks and
+    /// pooled array together break the bound the array is allocated at the exact size.
+    /// </remarks>
     internal sealed class MessageAssembler
     {
-        private const int MaxArrayLength = 0x7FFFFFC7;
+        // The shared pool's arrays are powers of two from this size up; a smaller chunk is allocated.
+        private const int SmallestPooledArray = 16;
+        private const int LargestPowerOfTwo = 1 << 30;
 
         private readonly int _maxMessageSize;
         private readonly int _maxFragmentCount;
@@ -19,8 +29,15 @@ namespace TurboHTTP.WebSocket
         // The one message this assembler hands out, again for every message (#1146).
         private readonly WebSocketAssembledMessage _message = new WebSocketAssembledMessage();
 
-        // The payload of the fragmented message so far, bytes [0, _accumulatedPayloadBytes); null while it is empty.
+        // The payload before the last fragment, in order. All chunks but the last are full.
+        private readonly List<byte[]> _chunks = new List<byte[]>();
+        private long _chunkCapacity;
+        private int _writeChunk;
+        private int _writeOffset;
+
+        // The whole payload, from the last fragment's header on; null for an empty message.
         private byte[] _messageBuffer;
+        private bool _messageBufferPooled;
         private bool _fragmentStaged;
         private bool _fragmentedMessageInProgress;
         private WebSocketOpcode _fragmentedOpcode;
@@ -55,18 +72,11 @@ namespace TurboHTTP.WebSocket
         public bool FragmentedMessageInProgress => _fragmentedMessageInProgress;
 
         /// <summary>
-        /// Accepts the next fragment by its header, before its payload is read, and returns where the payload goes:
-        /// <paramref name="payloadLength"/> bytes of the message buffer from <paramref name="offset"/>. The
-        /// assembler keeps the buffer. The reader has checked that the opcode fits the fragmentation state; the
-        /// fragment-count and message-size limits are checked here, before the buffer grows.
+        /// Accepts the next fragment by its header, before its payload is read, and makes room for the payload; the
+        /// reader then fills it through <see cref="TakeSegment"/>. The reader has checked that the opcode fits the
+        /// fragmentation state; the fragment-count and message-size limits are checked here, before memory grows.
         /// </summary>
-        /// <returns>The message buffer; null while the message is empty.</returns>
-        internal byte[] StageFragment(
-            WebSocketOpcode opcode,
-            byte rsvBits,
-            bool isFinal,
-            int payloadLength,
-            out int offset)
+        internal void StageFragment(WebSocketOpcode opcode, byte rsvBits, bool isFinal, int payloadLength)
         {
             if (opcode == WebSocketOpcode.Continuation)
             {
@@ -104,12 +114,37 @@ namespace TurboHTTP.WebSocket
                     WebSocketCloseCode.MessageTooBig);
             }
 
-            offset = _accumulatedPayloadBytes;
-            EnsureCapacity(offset + payloadLength, isFinal);
-            _accumulatedPayloadBytes = offset + payloadLength;
+            int messageSize = _accumulatedPayloadBytes + payloadLength;
+            if (isFinal)
+                AcquireMessageBuffer(messageSize);
+            else
+                EnsureChunkCapacity(messageSize);
+
+            _accumulatedPayloadBytes = messageSize;
             _fragmentCount++;
             _fragmentStaged = true;
-            return _messageBuffer;
+        }
+
+        /// <summary>
+        /// Where the next bytes of the staged fragment go: at most <paramref name="missing"/> bytes, the part of its
+        /// payload not taken yet. The assembler keeps the array.
+        /// </summary>
+        internal ArraySegment<byte> TakeSegment(int missing)
+        {
+            // The last fragment is one segment, at the end of the message.
+            if (_messageBuffer != null)
+                return new ArraySegment<byte>(_messageBuffer, _accumulatedPayloadBytes - missing, missing);
+
+            if (_writeOffset == _chunks[_writeChunk].Length)
+            {
+                _writeChunk++;
+                _writeOffset = 0;
+            }
+
+            var chunk = _chunks[_writeChunk];
+            var segment = new ArraySegment<byte>(chunk, _writeOffset, Math.Min(missing, chunk.Length - _writeOffset));
+            _writeOffset += segment.Count;
+            return segment;
         }
 
         /// <summary>
@@ -172,7 +207,7 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <summary>
-        /// Clears fragment state and returns the message buffer. Never called while a read into it is in flight.
+        /// Clears fragment state and returns the message's arrays. Never called while a read into them is in flight.
         /// </summary>
         public void Reset()
         {
@@ -184,35 +219,149 @@ namespace TurboHTTP.WebSocket
             _fragmentedFirstRsvBits = 0;
             _fragmentCount = 0;
             _accumulatedPayloadBytes = 0;
-            ByteArrayPool.Return(buffer);
+            if (_messageBufferPooled)
+                ByteArrayPool.Return(buffer);
+
+            _messageBufferPooled = false;
+            ReturnChunks();
         }
 
         /// <summary>
-        /// Doubles the buffer up to the message limit, so growing copies each byte about once on average however
-        /// finely the message is fragmented. The last fragment gives the message size: no spare room is requested.
+        /// Makes the chunks hold <paramref name="required"/> bytes. A chunk is more than half of the message so far, so
+        /// their number is logarithmic however finely the message is fragmented, and at most all of it, so together
+        /// they stay below twice the message.
         /// </summary>
-        private void EnsureCapacity(int required, bool isFinal)
+        private void EnsureChunkCapacity(int required)
         {
-            int capacity = _messageBuffer?.Length ?? 0;
-            if (required <= capacity)
+            // One chunk for the whole first fragment: a message that ends inside it is handed over without a copy.
+            if (_chunks.Count == 0 && required > 0)
+                AddChunk(RoundUpToPowerOfTwo(required));
+
+            while (_chunkCapacity < required)
+                AddChunk(RoundDownToPowerOfTwo(required));
+        }
+
+        /// <summary>
+        /// Acquires the array of the whole message, whose size the last fragment has given, and moves the chunks into it.
+        /// </summary>
+        private void AcquireMessageBuffer(int messageSize)
+        {
+            if (messageSize == 0)
                 return;
 
-            int requested = isFinal
-                ? required
-                : (int)Math.Max(required, Math.Min(2L * capacity, Math.Min(_maxMessageSize, MaxArrayLength)));
+            if (_chunks.Count == 1 && messageSize <= _chunkCapacity)
+            {
+                _messageBuffer = _chunks[0];
+                _messageBufferPooled = IsPooledChunk(_messageBuffer);
+                ForgetChunks();
+                return;
+            }
 
-            var grown = ByteArrayPool.Rent(requested);
-            if (_accumulatedPayloadBytes > 0)
-                Buffer.BlockCopy(_messageBuffer, 0, grown, 0, _accumulatedPayloadBytes);
+            if (_chunkCapacity > messageSize)
+                ShrinkLastChunk(messageSize);
 
-            ByteArrayPool.Return(_messageBuffer);
-            _messageBuffer = grown;
+            long pooledSize = Math.Max(SmallestPooledArray, RoundUpToPowerOfTwo(messageSize));
+            bool pooled = _chunkCapacity + pooledSize <= 2L * messageSize;
+            _messageBuffer = pooled ? ByteArrayPool.Rent(messageSize) : new byte[messageSize];
+            _messageBufferPooled = pooled;
+
+            int copied = 0;
+            foreach (var chunk in _chunks)
+            {
+                int count = Math.Min(chunk.Length, _accumulatedPayloadBytes - copied);
+                Buffer.BlockCopy(chunk, 0, _messageBuffer, copied, count);
+                copied += count;
+            }
+
+            ReturnChunks();
+        }
+
+        /// <summary>
+        /// Moves the bytes of the last, partly filled chunk into smaller ones, so that the chunks hold at most
+        /// <paramref name="messageSize"/> bytes. The last chunk is not the first one here, so it is no larger than the
+        /// message, and holding it together with its replacements stays within twice the message.
+        /// </summary>
+        private void ShrinkLastChunk(int messageSize)
+        {
+            int index = _chunks.Count - 1;
+            var last = _chunks[index];
+            int room = (int)(messageSize - (_chunkCapacity - last.Length));
+
+            // The pieces go behind the chunk they replace, which leaves the list last: a failed rent loses no array.
+            for (int moved = 0; moved < _writeOffset;)
+            {
+                int remaining = _writeOffset - moved;
+                int size = RoundUpToPowerOfTwo(remaining);
+                if (size > room - moved)
+                    size = remaining < SmallestPooledArray ? remaining : RoundDownToPowerOfTwo(remaining);
+
+                var piece = AddChunk(size);
+                int count = Math.Min(remaining, size);
+                Buffer.BlockCopy(last, moved, piece, 0, count);
+                moved += count;
+            }
+
+            _chunks.RemoveAt(index);
+            _chunkCapacity -= last.Length;
+            if (IsPooledChunk(last))
+                ByteArrayPool.Return(last);
+        }
+
+        private byte[] AddChunk(int size)
+        {
+            var chunk = size < SmallestPooledArray ? new byte[size] : ByteArrayPool.Rent(size);
+            _chunks.Add(chunk);
+            _chunkCapacity += chunk.Length;
+            return chunk;
+        }
+
+        private static bool IsPooledChunk(byte[] chunk) => chunk.Length >= SmallestPooledArray;
+
+        private void ReturnChunks()
+        {
+            foreach (var chunk in _chunks)
+            {
+                if (IsPooledChunk(chunk))
+                    ByteArrayPool.Return(chunk);
+            }
+
+            ForgetChunks();
+        }
+
+        private void ForgetChunks()
+        {
+            _chunks.Clear();
+            _chunkCapacity = 0;
+            _writeChunk = 0;
+            _writeOffset = 0;
+        }
+
+        private static int RoundDownToPowerOfTwo(int value)
+        {
+            int power = LargestPowerOfTwo;
+            while (power > value)
+                power >>= 1;
+
+            return power;
+        }
+
+        /// <summary>The value itself above the largest power of two, where the pool allocates exact sizes.</summary>
+        private static int RoundUpToPowerOfTwo(int value)
+        {
+            int power = RoundDownToPowerOfTwo(value);
+            return power == value || power == LargestPowerOfTwo ? value : power << 1;
         }
 
         private WebSocketAssembledMessage TakeFragmentedMessage()
         {
-            _message.Assign(_fragmentedOpcode, _messageBuffer, _accumulatedPayloadBytes, _fragmentedFirstRsvBits);
+            _message.Assign(
+                _fragmentedOpcode,
+                _messageBuffer,
+                _messageBufferPooled,
+                _accumulatedPayloadBytes,
+                _fragmentedFirstRsvBits);
             _messageBuffer = null;
+            _messageBufferPooled = false;
             Reset();
             return _message;
         }
@@ -221,19 +370,20 @@ namespace TurboHTTP.WebSocket
         {
             var frame = frameLease.Frame;
             var buffer = frameLease.DetachPayloadBuffer(out var length);
-            _message.Assign(frame.Opcode, buffer, length, frame.RsvBits);
+            _message.Assign(frame.Opcode, buffer, pooled: true, length, frame.RsvBits);
             return _message;
         }
     }
 
     /// <summary>
     /// Leased assembled message payload.
-    /// Dispose to return pooled payload buffer to ArrayPool. One instance per assembler, valid until the next
+    /// Dispose to return a pooled payload buffer to ArrayPool. One instance per assembler, valid until the next
     /// message (#1146).
     /// </summary>
     internal sealed class WebSocketAssembledMessage : IDisposable
     {
         private byte[] _payloadBuffer;
+        private bool _pooled;
         private int _payloadLength;
 
         internal void ThrowIfHeld()
@@ -242,7 +392,12 @@ namespace TurboHTTP.WebSocket
                 throw new InvalidOperationException("The previous message was not disposed.");
         }
 
-        internal void Assign(WebSocketOpcode opcode, byte[] payloadBuffer, int payloadLength, byte rsvBits)
+        internal void Assign(
+            WebSocketOpcode opcode,
+            byte[] payloadBuffer,
+            bool pooled,
+            int payloadLength,
+            byte rsvBits)
         {
             if (payloadLength < 0)
                 throw new ArgumentOutOfRangeException(nameof(payloadLength), payloadLength, "Length cannot be negative.");
@@ -265,6 +420,7 @@ namespace TurboHTTP.WebSocket
             Opcode = opcode;
             RsvBits = (byte)(rsvBits & 0x70);
             _payloadBuffer = payloadBuffer;
+            _pooled = pooled;
             _payloadLength = payloadLength;
         }
 
@@ -298,9 +454,11 @@ namespace TurboHTTP.WebSocket
 
         public bool IsControl => WebSocketFrame.IsControlOpcode(Opcode);
 
-        internal byte[] DetachPayloadBuffer(out int length)
+        /// <summary>Hands the buffer over; the new owner returns it to the pool only if it is pooled.</summary>
+        internal byte[] DetachPayloadBuffer(out int length, out bool pooled)
         {
             var buffer = _payloadBuffer;
+            pooled = _pooled;
             length = _payloadLength;
             _payloadBuffer = null;
             _payloadLength = 0;
@@ -315,7 +473,8 @@ namespace TurboHTTP.WebSocket
 
             _payloadBuffer = null;
             _payloadLength = 0;
-            ByteArrayPool.Return(buffer);
+            if (_pooled)
+                ByteArrayPool.Return(buffer);
         }
     }
 }
