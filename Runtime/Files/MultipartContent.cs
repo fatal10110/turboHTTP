@@ -60,8 +60,16 @@ namespace TurboHTTP.Files
 
         internal static MultipartSegment FromBytes(byte[] data) => new MultipartSegment(data, null, data.Length);
 
-        internal static MultipartSegment FromFile(string path) =>
-            new MultipartSegment(null, path, new FileInfo(path).Length);
+        /// <summary>
+        /// Reads the current length of the file from an open handle, as <see cref="MultipartReadStream"/>
+        /// does when it checks it: <see cref="FileInfo.Length"/> of a symbolic link is the length of the
+        /// link, not of the file it points to.
+        /// </summary>
+        internal static MultipartSegment FromFile(string path)
+        {
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1);
+            return new MultipartSegment(null, path, file.Length);
+        }
     }
 
     /// <summary>

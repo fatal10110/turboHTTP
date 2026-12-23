@@ -291,7 +291,7 @@ namespace TurboHTTP.Files
         /// </summary>
         /// <exception cref="InvalidOperationException">The boundary was supplied by the caller and
         /// occurs as a delimiter in a part's content; the request is left unchanged.</exception>
-        /// <exception cref="IOException">A file from disk no longer exists; the request is left unchanged.</exception>
+        /// <exception cref="IOException">A file from disk cannot be opened; the request is left unchanged.</exception>
         /// <exception cref="ArgumentNullException"><paramref name="request"/> is null.</exception>
         /// <exception cref="ObjectDisposedException"><paramref name="request"/> is disposed; no body is built.</exception>
         public void ApplyTo(UHttpRequest request)

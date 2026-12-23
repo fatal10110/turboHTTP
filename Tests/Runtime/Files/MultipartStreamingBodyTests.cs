@@ -76,6 +76,24 @@ namespace TurboHTTP.Tests.Files
             Assert.AreEqual(inMemory.Build(), owner.Memory.ToArray());
         }
 
+        // The length of a link itself differs from the length of the file it points to.
+        [Test]
+        public void FileFromDisk_ThroughASymbolicLink_SendsTheTargetContent()
+        {
+            var target = CreateFile("target.bin", 5000);
+            var link = Path.Combine(_directory, "link.bin");
+            FileDownloaderResumeBindingTests.CreateSymlinkOrIgnore(target, link);
+            var builder = new MultipartFormDataBuilder("bnd").AddFileFromDisk("f", link);
+            var expected = new MultipartFormDataBuilder("bnd").AddFile("f", "link.bin", Pattern(5000)).Build();
+            using var request = NewRequest();
+
+            builder.ApplyTo(request);
+
+            Assert.AreEqual(expected, builder.Build());
+            Assert.AreEqual(expected.Length, request.Content.Length);
+            AssertAsync.Run(async () => Assert.AreEqual(expected, await ReadAllAsync(request.Content, 4096)));
+        }
+
         [Test]
         public void ApplyTo_LargeInMemoryFile_IsStreamedWithoutACopy()
         {

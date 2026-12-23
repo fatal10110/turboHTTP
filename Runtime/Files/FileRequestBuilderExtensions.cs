@@ -49,7 +49,7 @@ namespace TurboHTTP.Files
         /// is built.</exception>
         /// <exception cref="InvalidOperationException">The boundary was supplied by the caller and
         /// occurs as a delimiter in a part's content; the request is left unchanged.</exception>
-        /// <exception cref="System.IO.IOException">A file from disk no longer exists; the request is left
+        /// <exception cref="System.IO.IOException">A file from disk cannot be opened; the request is left
         /// unchanged.</exception>
         public static UHttpRequest WithMultipartBody(
             this UHttpRequest request,
