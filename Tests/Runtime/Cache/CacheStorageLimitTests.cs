@@ -43,6 +43,25 @@ namespace TurboHTTP.Tests.Cache
             });
         }
 
+        // An empty bucket would take a slot of the bounded index and push out one that has entries.
+        [Test]
+        public void AboveStorageLimit_WithoutAStoredEntry_LeavesNoIndexBucket()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var storage = new LimitedCacheStorage(Large.Length - 1);
+                using var cache = new CacheInterceptor(new CachePolicy { Storage = storage });
+
+                await SendAsync(cache, Body(Large));
+                Assert.AreEqual(0, cache.VariantIndexCount);
+                await SendAsync(cache, Body(Large), vary: "Accept-Encoding", acceptEncoding: "gzip");
+                Assert.AreEqual(0, cache.VariantIndexCount);
+
+                await SendAsync(cache, Body("small"));
+                Assert.AreEqual(1, cache.VariantIndexCount);
+            });
+        }
+
         [Test]
         public void KnownLengthAtStorageLimit_IsStored()
         {

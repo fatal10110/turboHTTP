@@ -28,9 +28,11 @@ namespace TurboHTTP.Cache
         /// the old response.
         /// </para>
         /// <para>
-        /// With a <see cref="CachePolicy.PartitionKeyProvider"/> this covers the shared partition and every partition
-        /// whose responses for the URI this interceptor tracks. A storage that outlives the interceptor may hold
-        /// responses of partitions it has not seen for this URI; <see cref="ClearAsync"/> removes those too.
+        /// With a <see cref="CachePolicy.PartitionKeyProvider"/> this covers every partition. A storage cannot be searched
+        /// by URI, so a response of a partition this interceptor does not track at the time of the call is not used any
+        /// more but may stay in the storage until that partition requests the URI again. Only this interceptor knows
+        /// that: another one on the same storage, for example after a restart, can still use the response.
+        /// <see cref="ClearAsync"/> removes those responses too.
         /// </para>
         /// </remarks>
         /// <param name="uri">The absolute URI whose stored responses are removed.</param>
@@ -137,8 +139,9 @@ namespace TurboHTTP.Cache
             if (_policy.PartitionKeyProvider == null)
                 return;
 
-            // Before the scan: a store of a partition it misses starts later, finds this mark and is dropped.
-            RecordInvalidation(PartitionKeyPrefix + AllPartitionsToken + " " + targetKey, invalidatedAtUtc);
+            // Before the scan: a store of a partition it misses starts later, finds this mark and is dropped. An entry the
+            // scan misses (its bucket was evicted, or was never loaded after a restart) is refused at its next lookup.
+            RecordAllPartitionsInvalidation(targetKey, invalidatedAtUtc);
             foreach (var baseKey in FindPartitionedBaseKeys(targetKey))
                 QueueBaseKeyInvalidation(baseKey, invalidatedAtUtc, invalidations, reportFailures: true);
         }
@@ -185,6 +188,43 @@ namespace TurboHTTP.Cache
             return PartitionKeyPrefix + AllPartitionsToken + baseKey.Substring(baseKey.IndexOf(' '));
         }
 
+        private void RecordAllPartitionsInvalidation(string targetKey, DateTime invalidatedAtUtc)
+        {
+            lock (_invalidationLock)
+            {
+                RecordInvalidation(PartitionKeyPrefix + AllPartitionsToken + " " + targetKey, invalidatedAtUtc);
+                if (_latestAllPartitionsInvalidationUtc < invalidatedAtUtc)
+                    _latestAllPartitionsInvalidationUtc = invalidatedAtUtc;
+            }
+        }
+
+        // Whether InvalidateAsync covered this stored entry of a partition. An entry received in the clock tick of the
+        // call counts as older, as in PrecedesInvalidation. Unpartitioned entries need no check: their keys are known, so
+        // InvalidateAsync removes them itself.
+        private bool IsInvalidatedInAllPartitions(string baseKey, CacheEntry entry)
+        {
+            if (_policy.PartitionKeyProvider == null)
+                return false;
+
+            lock (_invalidationLock)
+            {
+                // No mark is later than this one, so a usable entry normally ends here without building a key.
+                if (_latestAllPartitionsInvalidationUtc == DateTime.MinValue
+                    || entry.CachedAtUtc > _latestAllPartitionsInvalidationUtc)
+                {
+                    return false;
+                }
+
+                var allPartitionsKey = BuildAllPartitionsKey(baseKey);
+                if (allPartitionsKey == null)
+                    return false;
+
+                return (_allPartitionsFloorUtc != DateTime.MinValue && entry.CachedAtUtc <= _allPartitionsFloorUtc)
+                       || (_invalidatedAtUtc.TryGetValue(allPartitionsKey, out var invalidatedAtUtc)
+                           && entry.CachedAtUtc <= invalidatedAtUtc);
+            }
+        }
+
         private void RecordInvalidationOfEverything(DateTime invalidatedAtUtc)
         {
             lock (_invalidationLock)
@@ -192,8 +232,7 @@ namespace TurboHTTP.Cache
                 if (_latestInvalidationUtc < invalidatedAtUtc)
                     _latestInvalidationUtc = invalidatedAtUtc;
 
-                _invalidationFloorUtc = _latestInvalidationUtc;
-                _invalidatedAtUtc.Clear();
+                ClearInvalidationTableUnsafe();
             }
         }
 

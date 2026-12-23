@@ -983,6 +983,18 @@ namespace TurboHTTP.Cache
             }
         }
 
+        // Called after every mutation. A record load adds a bucket before the mutation knows whether anything is stored
+        // for baseKey; left empty (nothing was, or the storage call failed) it would take a slot of the index and evict
+        // a bucket that has entries (#1725).
+        private void DropEmptyVariantBucket(string baseKey)
+        {
+            lock (_indexLock)
+            {
+                if (_variantIndex.TryGetValue(baseKey, out var bucket) && bucket.StorageKeys.Count == 0)
+                    RemoveVariantBucketUnsafe(baseKey, bucket);
+            }
+        }
+
         private string[] TakeStorageKeys(string baseKey)
         {
             lock (_indexLock)

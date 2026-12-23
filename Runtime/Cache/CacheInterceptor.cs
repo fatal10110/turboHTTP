@@ -329,6 +329,10 @@ namespace TurboHTTP.Cache
         private readonly Dictionary<string, DateTime> _invalidatedAtUtc = new Dictionary<string, DateTime>(StringComparer.Ordinal);
         private DateTime _invalidationFloorUtc = DateTime.MinValue;
         private DateTime _latestInvalidationUtc = DateTime.MinValue;
+        // The same two times for the all-partitions marks of InvalidateAsync only, which also decide lookups (#498): an
+        // unsafe request must not make the entries of other partitions unusable when the table overflows.
+        private DateTime _allPartitionsFloorUtc = DateTime.MinValue;
+        private DateTime _latestAllPartitionsInvalidationUtc = DateTime.MinValue;
         // Given the announced body length, or null when it is unknown. Replaced only by tests.
         private Func<long?, IStreamingCacheAccumulator> _streamingAccumulatorFactory =
             static bodyLength => ExactLengthStreamingCacheAccumulator.Supports(bodyLength)
@@ -1068,8 +1072,7 @@ namespace TurboHTTP.Cache
                 {
                     // Bounded: the floor stands in for every cleared key. It can only drop more stores, never keep
                     // one that precedes an invalidation.
-                    _invalidationFloorUtc = _latestInvalidationUtc;
-                    _invalidatedAtUtc.Clear();
+                    ClearInvalidationTableUnsafe();
                 }
 
                 if (!_invalidatedAtUtc.TryGetValue(baseKey, out var previous) || previous < invalidatedAtUtc)
@@ -1077,6 +1080,13 @@ namespace TurboHTTP.Cache
                 if (_latestInvalidationUtc < invalidatedAtUtc)
                     _latestInvalidationUtc = invalidatedAtUtc;
             }
+        }
+
+        private void ClearInvalidationTableUnsafe()
+        {
+            _invalidationFloorUtc = _latestInvalidationUtc;
+            _allPartitionsFloorUtc = _latestAllPartitionsInvalidationUtc;
+            _invalidatedAtUtc.Clear();
         }
 
         // RFC 9111 section 4.4 (#491): a response to a request that started before the last invalidation of its base key
@@ -1153,6 +1163,13 @@ namespace TurboHTTP.Cache
                 if (entry == null)
                 {
                     UnregisterStoredVariant(baseKey, storageKey);
+                    continue;
+                }
+
+                if (IsInvalidatedInAllPartitions(baseKey, entry))
+                {
+                    await RemoveUnusableEntryBestEffortAsync(
+                        baseKey, new CacheLookupResult(entry, storageKey), cancellationToken).ConfigureAwait(false);
                     continue;
                 }
 
@@ -2129,6 +2146,13 @@ namespace TurboHTTP.Cache
             if (!IsSameStoredEntry(current, existingEntry))
                 return;
 
+            // Merging would give the invalidated entry a new CachedAtUtc, and lookups would use it again (#498).
+            if (IsInvalidatedInAllPartitions(baseKey, current))
+            {
+                await RemoveStoredEntryCoreAsync(baseKey, existingStorageKey, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
             await StorePreparedEntryCoreAsync(baseKey, prepared, cancellationToken).ConfigureAwait(false);
 
             if (!string.Equals(existingStorageKey, prepared.Entry.Key, StringComparison.Ordinal))
@@ -2181,9 +2205,9 @@ namespace TurboHTTP.Cache
             return exception is OperationCanceledException && cancellationToken.IsCancellationRequested;
         }
 
-        // A stale entry that cannot be revalidated is dropped before the request goes to the network. Storage is
-        // best-effort on the foreground path (#462): a failed removal is logged and the entry stays indexed, so
-        // unsafe-method invalidation still reaches it and the network response's store replaces it.
+        // An invalidated entry, or a stale one that cannot be revalidated, is dropped before the request goes to the
+        // network. Storage is best-effort on the foreground path (#462): a failed removal is logged and the entry stays
+        // indexed, so unsafe-method invalidation still reaches it and the network response's store replaces it.
         // Queued like every other removal and skipped when a newer entry replaced the looked-up one (#477).
         private async Task RemoveUnusableEntryBestEffortAsync(
             string baseKey,
@@ -2385,6 +2409,7 @@ namespace TurboHTTP.Cache
             }
             finally
             {
+                DropEmptyVariantBucket(baseKey);
                 if (pinned)
                     UnpinMutatingBaseKey(baseKey);
             }

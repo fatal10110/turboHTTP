@@ -95,6 +95,104 @@ namespace TurboHTTP.Tests.Cache
             });
         }
 
+        // The index is bounded: the bucket of the oldest URI is gone, its unvaried entry is still in the storage.
+        [Test]
+        public void InvalidateAsync_CoversAPartitionedEntryWhoseIndexBucketWasEvicted()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var policy = new CachePolicy { PartitionKeyProvider = _ => "alice", VariantIndexCapacity = 2 };
+                var fixture = new Fixture(policy) { Vary = null };
+                await fixture.SendAsync(Profile, "gzip");
+                for (int i = 0; i < 3; i++)
+                    await fixture.SendAsync(Other + i, "gzip");
+                await fixture.SendAsync(Profile, "gzip");
+                Assert.AreEqual(4, fixture.OriginCalls, "The entry is served without its bucket.");
+
+                await fixture.Cache.InvalidateAsync(new Uri(Profile));
+
+                await fixture.SendAsync(Profile, "gzip");
+                Assert.AreEqual(5, fixture.OriginCalls, "The invalidated entry was served.");
+                await fixture.SendAsync(Profile, "gzip");
+                await fixture.SendAsync(Other + 0, "gzip");
+                Assert.AreEqual(5, fixture.OriginCalls, "The new response and the other URIs are cached.");
+            });
+        }
+
+        [TestCase(null)]
+        [TestCase("Accept-Encoding")]
+        public void InvalidateAsync_CoversAPartitionedEntryServedAfterARestart(string vary)
+        {
+            AssertAsync.Run(async () =>
+            {
+                var storage = new MemoryCacheStorage();
+                await StoreWithEarlierInterceptorAsync(storage, vary);
+                var fixture = new Fixture(Partitioned(storage)) { Vary = vary };
+                await fixture.SendAsync(Profile, "gzip");
+                Assert.AreEqual(0, fixture.OriginCalls);
+
+                await fixture.Cache.InvalidateAsync(new Uri(Profile));
+
+                await fixture.SendAsync(Profile, "gzip");
+                Assert.AreEqual(1, fixture.OriginCalls, "The invalidated entry was served.");
+                await fixture.SendAsync(Profile, "gzip");
+                Assert.AreEqual(1, fixture.OriginCalls, "The new response is cached.");
+            });
+        }
+
+        [Test]
+        public void InvalidateAsync_LateNotModified_DoesNotBringAPartitionedEntryBack()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var storage = new MemoryCacheStorage();
+                await StoreWithEarlierInterceptorAsync(storage, vary: null, cacheControl: "no-cache");
+                var fixture = new Fixture(Partitioned(storage))
+                {
+                    Vary = null,
+                    CacheControl = "no-cache",
+                    HoldOrigin = NewSignal()
+                };
+                var revalidation = fixture.SendAsync(Profile, "gzip");
+                await WithinBoundAsync(fixture.OriginReached.Task);
+
+                await fixture.Cache.InvalidateAsync(new Uri(Profile));
+                fixture.HoldOrigin.SetResult(null);
+                await WithinBoundAsync(revalidation);
+
+                Assert.AreEqual(1, fixture.ConditionalCalls);
+                Assert.AreEqual(0, await storage.GetCountAsync(), "The 304 refreshed the invalidated entry.");
+                await fixture.SendAsync(Profile, "gzip");
+                Assert.AreEqual(1, fixture.ConditionalCalls, "The invalidated entry was used again.");
+            });
+        }
+
+        // The table of invalidation times is bounded; unsafe requests to other URIs overflow it.
+        [Test]
+        public void InvalidateAsync_OutlivesATableOverflow_WhichKeepsOtherPartitionedEntries()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var storage = new MemoryCacheStorage();
+                await StoreWithEarlierInterceptorAsync(storage, vary: null);
+                var fixture = new Fixture(Partitioned(storage)) { Vary = null };
+                await fixture.Cache.InvalidateAsync(new Uri(Profile));
+                await fixture.SendAsync(Other, "gzip");
+
+                // Each records GET and HEAD in the shared and in alice's partition.
+                for (int i = 0; i <= CacheInterceptor.MaxTrackedInvalidations / 4; i++)
+                    await fixture.SendAsync(Other + i, "gzip", HttpMethod.POST);
+
+                await fixture.Cache.InvalidateAsync(new Uri(Other + 0));
+
+                var calls = fixture.OriginCalls;
+                await fixture.SendAsync(Other, "gzip");
+                Assert.AreEqual(calls, fixture.OriginCalls, "Unsafe requests to other URIs dropped the entry.");
+                await fixture.SendAsync(Profile, "gzip");
+                Assert.AreEqual(calls + 1, fixture.OriginCalls, "The invalidated entry was served.");
+            });
+        }
+
         [TestCase(false, false, TestName = "InvalidateAsync_DropsTheStoreOfAnEarlierRequest")]
         [TestCase(false, true, TestName = "InvalidateAsync_DropsTheStoreOfAnEarlierRequestOfAnUnseenPartition")]
         [TestCase(true, false, TestName = "ClearAsync_DropsTheStoreOfAnEarlierRequest")]
@@ -227,6 +325,22 @@ namespace TurboHTTP.Tests.Cache
             Assert.Throws<ObjectDisposedException>(() => cache.ClearAsync());
         }
 
+        private static CachePolicy Partitioned(ICacheStorage storage)
+        {
+            return new CachePolicy { Storage = storage, PartitionKeyProvider = _ => "alice" };
+        }
+
+        private static async Task StoreWithEarlierInterceptorAsync(
+            ICacheStorage storage,
+            string vary,
+            string cacheControl = "max-age=600")
+        {
+            var earlier = new Fixture(Partitioned(storage)) { Vary = vary, CacheControl = cacheControl };
+            await earlier.SendAsync(Profile, "gzip");
+            await earlier.Cache.DisposeAsync();
+            Assert.AreEqual(vary == null ? 1 : 2, await storage.GetCountAsync());
+        }
+
         private static TaskCompletionSource<object> NewSignal()
         {
             return new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -253,14 +367,16 @@ namespace TurboHTTP.Tests.Cache
         }
 
         /// <summary>
-        /// A cache in front of a counting origin that answers with Vary: Accept-Encoding. The clock moves with every
-        /// read, so a request sent after an invalidation is never stamped in the same tick.
+        /// A cache in front of a counting origin that answers with an ETag and, unless changed, Vary: Accept-Encoding.
+        /// The clock, shared by all fixtures, moves with every read, so a request sent after an invalidation is never
+        /// stamped in the same tick.
         /// </summary>
         private sealed class Fixture
         {
+            private static long s_ticks = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc).Ticks;
             private readonly TestInterceptorPipeline _pipeline;
-            private long _ticks = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc).Ticks;
             private int _originCalls;
+            private int _conditionalCalls;
 
             internal Fixture(CachePolicy policy)
             {
@@ -268,7 +384,7 @@ namespace TurboHTTP.Tests.Cache
                 Cache = new CacheInterceptor(policy)
                 {
                     UtcNowProvider = () => new DateTime(
-                        Interlocked.Add(ref _ticks, TimeSpan.TicksPerMillisecond), DateTimeKind.Utc)
+                        Interlocked.Add(ref s_ticks, TimeSpan.TicksPerMillisecond), DateTimeKind.Utc)
                 };
                 var transport = new MockTransport(async (request, context, cancellationToken) =>
                 {
@@ -277,8 +393,17 @@ namespace TurboHTTP.Tests.Cache
                     if (HoldOrigin != null)
                         await HoldOrigin.Task;
                     var headers = new HttpHeaders();
-                    headers.Set("Cache-Control", "max-age=600");
-                    headers.Set("Vary", "Accept-Encoding");
+                    headers.Set("Cache-Control", CacheControl);
+                    headers.Set("ETag", "\"v1\"");
+                    if (Vary != null)
+                        headers.Set("Vary", Vary);
+                    if (request.Headers.Contains("If-None-Match"))
+                    {
+                        Interlocked.Increment(ref _conditionalCalls);
+                        return new UHttpResponse(
+                            HttpStatusCode.NotModified, headers, Array.Empty<byte>(), TimeSpan.Zero, request);
+                    }
+
                     return new UHttpResponse(
                         HttpStatusCode.OK, headers, Encoding.ASCII.GetBytes("body"), TimeSpan.Zero, request);
                 });
@@ -290,6 +415,12 @@ namespace TurboHTTP.Tests.Cache
             internal ICacheStorage Storage { get; }
 
             internal int OriginCalls => Volatile.Read(ref _originCalls);
+
+            internal int ConditionalCalls => Volatile.Read(ref _conditionalCalls);
+
+            internal string Vary { get; set; } = "Accept-Encoding";
+
+            internal string CacheControl { get; set; } = "max-age=600";
 
             internal TaskCompletionSource<object> OriginReached { get; } = NewSignal();
 
