@@ -116,7 +116,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           RUNS: ${{ github.event_name == 'workflow_dispatch' && inputs.runs || '1000000' }}
-          # Pull requests: 180 s keeps the slowest target (h2-connection, about 1,300 execs/s) shorter than ci.yml.
+          # Pull requests: 180 s keeps the slowest target (h2-connection) shorter than ci.yml.
           SECONDS_BUDGET: ${{ github.event_name == 'pull_request' && '180' || (github.event_name == 'workflow_dispatch' && inputs.seconds || '3600') }}
           # Pull requests keep seed 1 (reproducible); the weekly and manual runs take the run number, so each
           # one explores a different mutation sequence. run.sh prints the seed it uses (#902).
