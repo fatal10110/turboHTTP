@@ -34,7 +34,18 @@ namespace TurboHTTP.Core
 
         public void OnRequestStart(UHttpRequest request, RequestContext context)
         {
-            InvokeNonTerminal(() => _inner.OnRequestStart(request, context ?? _context));
+            if (Volatile.Read(ref _terminated) != 0)
+                return;
+
+            // Inline, not through a delegate: this runs on every dispatch and must not allocate (#535).
+            try
+            {
+                _inner.OnRequestStart(request, context ?? _context);
+            }
+            catch (Exception ex)
+            {
+                ReportFailure(ex);
+            }
         }
 
         public ValueTask OnResponseStartAsync(
@@ -90,23 +101,6 @@ namespace TurboHTTP.Core
             catch (Exception ex)
             {
                 TryAbort(body);
-                ReportFailure(ex);
-            }
-        }
-
-        private void InvokeNonTerminal(Action callback)
-        {
-            if (callback == null)
-                throw new ArgumentNullException(nameof(callback));
-            if (Volatile.Read(ref _terminated) != 0)
-                return;
-
-            try
-            {
-                callback();
-            }
-            catch (Exception ex)
-            {
                 ReportFailure(ex);
             }
         }
