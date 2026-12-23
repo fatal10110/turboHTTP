@@ -183,22 +183,40 @@ namespace TurboHTTP.Tests.Transport.Http1
             }, Guard);
         }
 
-        [Test]
-        public void SendFailure_ThenOverLimitHead_ReportsTheLimitNotTheRetryableSendFailure([Values] bool expectContinue)
+        public enum SendFailurePath
         {
+            OneShot,
+            ContinueReceived,
+            ContinueWaitExpired
+        }
+
+        [Test]
+        public void SendFailure_ThenOverLimitHead_ReportsTheLimitNotTheRetryableSendFailure([Values] SendFailurePath path)
+        {
+            const string rejection = "HTTP/1.1 413 Too Large\r\n";
             AssertAsync.Run(async () =>
             {
+                bool waitExpires = path == SendFailurePath.ContinueWaitExpired;
                 var stream = new Http11ExchangeTests.ScriptedDuplexStream();
-                stream.Enqueue((expectContinue ? Continue : "") + "HTTP/1.1 413 Too Large\r\n" + Line(2000) + "\r\n");
+                if (!waitExpires)
+                    stream.Enqueue((path == SendFailurePath.ContinueReceived ? Continue : "") + rejection + Line(2000) + "\r\n");
+
                 stream.FailWritesAfterFlushes(
-                    expectContinue ? 1 : 0,
+                    path == SendFailurePath.OneShot ? 0 : 1,
                     new IOException("broken pipe", new SocketException((int)SocketError.ConnectionReset)));
 
+                // The exchange reads the body only once the expect wait expired: the head arrives then.
+                var body = waitExpires
+                    ? new HookedBodyStream(() => stream.Enqueue(rejection + Line(2000) + "\r\n"))
+                    : null;
                 await AssertExchangeAsync(
                     stream,
                     new StreamingOptions { MaxHttp11FieldLineBytes = 1000 },
                     accepted: false,
-                    expectContinue: expectContinue);
+                    expectContinue: path != SendFailurePath.OneShot,
+                    body: body,
+                    expectContinueTimeoutMs: waitExpires ? 500 : 30000);
+                Assert.IsTrue(body == null || body.WasRead);
             }, Guard);
         }
 
@@ -222,6 +240,19 @@ namespace TurboHTTP.Tests.Transport.Http1
                 var ex = AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseHeadAsync(wire, options));
                 Assert.AreEqual(Http11FailureKind.LimitExceeded, ex.Kind);
             }
+        }
+
+        [Test]
+        public void UnfinishedLine_FailsAtTheHeadOrTrailerLimit_WhenItIsBelowTheLineLimit()
+        {
+            AssertAsync.Run(async () =>
+            {
+                // The line never ends: a client that buffered it up to the line limit would report a truncated response.
+                using (var server = new CannedServer(Status + "a:" + new string('v', 2000)))
+                    await AssertLimitExceededAsync(server, new StreamingOptions { MaxHttp11HeaderBytes = 1000 });
+                using (var server = new CannedServer(Chunked + "a:" + new string('v', 2000)))
+                    await AssertLimitExceededAsync(server, new StreamingOptions { MaxHttp11TrailerBytes = 1000 });
+            }, Guard);
         }
 
         [Test]
@@ -301,10 +332,13 @@ namespace TurboHTTP.Tests.Transport.Http1
             StreamingOptions options,
             bool accepted,
             bool expectContinue = true,
-            Socket tlsSocket = null)
+            Socket tlsSocket = null,
+            Stream body = null,
+            int expectContinueTimeoutMs = 30000)
         {
-            options.ExpectContinueTimeoutMs = 30000;
-            var request = new UHttpRequest(HttpMethod.POST, new Uri("http://example.test/upload")).WithBody("body");
+            options.ExpectContinueTimeoutMs = expectContinueTimeoutMs;
+            var request = new UHttpRequest(HttpMethod.POST, new Uri("http://example.test/upload"));
+            request = body == null ? request.WithBody("body") : request.WithStreamBody(body, body.Length);
             if (expectContinue)
                 request = request.WithExpectContinue();
 
@@ -360,6 +394,32 @@ namespace TurboHTTP.Tests.Transport.Http1
         }
 
         private static string Repeat(string value, int count) => new StringBuilder().Insert(0, value, count).ToString();
+
+        /// <summary>A four-byte request body that runs a hook before its first read.</summary>
+        private sealed class HookedBodyStream : MemoryStream
+        {
+            private readonly Action _onFirstRead;
+
+            internal HookedBodyStream(Action onFirstRead)
+                : base(Encoding.ASCII.GetBytes("body"), writable: false)
+            {
+                _onFirstRead = onFirstRead;
+            }
+
+            internal bool WasRead { get; private set; }
+
+            // The async overloads of a derived MemoryStream all end here.
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                if (!WasRead)
+                {
+                    WasRead = true;
+                    _onFirstRead();
+                }
+
+                return base.Read(buffer, offset, count);
+            }
+        }
 
         /// <summary>Loopback server that answers one request per connection with the same bytes, then closes.</summary>
         private sealed class CannedServer : IDisposable

@@ -407,9 +407,9 @@ namespace TurboHTTP.Transport.Http1
                     {
                         await initialHeadTask.ConfigureAwait(false);
                     }
-                    catch when (timeoutBodySendException != null)
+                    catch (Exception responseReadException) when (timeoutBodySendException != null)
                     {
-                        ExceptionDispatchInfo.Capture(timeoutBodySendException).Throw();
+                        ThrowCapturedBodySendException(timeoutBodySendException, context, responseReadException);
                         throw;
                     }
 

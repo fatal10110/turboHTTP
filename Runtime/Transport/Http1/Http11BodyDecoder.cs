@@ -49,8 +49,10 @@ namespace TurboHTTP.Transport.Http1
         {
             _reader = reader ?? throw new ArgumentNullException(nameof(reader));
             _bodyKind = bodyKind;
-            _maxTrailerLineBytes = options?.MaxHttp11FieldLineBytes ?? StreamingOptions.DefaultMaxHttp11FieldLineBytes;
             _maxTrailerBytes = options?.MaxHttp11TrailerBytes ?? StreamingOptions.DefaultMaxHttp11TrailerBytes;
+            _maxTrailerLineBytes = Math.Min(
+                options?.MaxHttp11FieldLineBytes ?? StreamingOptions.DefaultMaxHttp11FieldLineBytes,
+                _maxTrailerBytes);
             if (bodyKind == Http11ResponseBodyKind.ContentLength)
                 _remainingContentLength = contentLength.GetValueOrDefault();
 

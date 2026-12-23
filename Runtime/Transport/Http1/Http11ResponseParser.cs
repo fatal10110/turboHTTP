@@ -202,8 +202,11 @@ namespace TurboHTTP.Transport.Http1
             if (head == null)
                 throw new ArgumentNullException(nameof(head));
 
-            int maxLineBytes = options?.MaxHttp11FieldLineBytes ?? StreamingOptions.DefaultMaxHttp11FieldLineBytes;
             int maxHeaderBytes = options?.MaxHttp11HeaderBytes ?? StreamingOptions.DefaultMaxHttp11HeaderBytes;
+            // A line longer than the whole head may be fails while it is read, before it is buffered.
+            int maxLineBytes = Math.Min(
+                options?.MaxHttp11FieldLineBytes ?? StreamingOptions.DefaultMaxHttp11FieldLineBytes,
+                maxHeaderBytes);
             var reader = head.Reader;
             var scratch = HeaderParseScratchPool.Rent();
             try
