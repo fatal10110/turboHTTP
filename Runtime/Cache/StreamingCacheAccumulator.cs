@@ -13,11 +13,18 @@ namespace TurboHTTP.Cache
         private readonly SegmentedBuffer _segments;
         private readonly byte[] _array;
 
-        private CacheStoreBody(SegmentedBuffer segments, byte[] array)
+        private CacheStoreBody(SegmentedBuffer segments, byte[] array, bool isTooLargeForStorage = false)
         {
             _segments = segments;
             _array = array;
+            IsTooLargeForStorage = isTooLargeForStorage;
         }
+
+        /// <summary>A body above the storage's own limit, never collected: its store only removes what the response
+        /// supersedes (#1725).</summary>
+        internal static CacheStoreBody TooLargeForStorage => new CacheStoreBody(null, null, isTooLargeForStorage: true);
+
+        internal bool IsTooLargeForStorage { get; }
 
         /// <summary>Takes over <paramref name="array"/>: nobody else may write to it or return it to a pool.</summary>
         internal static CacheStoreBody FromOwnedArray(byte[] array)

@@ -402,19 +402,19 @@ namespace TurboHTTP.Cache
         }
 
         /// <summary>
-        /// Consumer for background (stale-while-revalidate) revalidation: reads a streamed replacement to its
-        /// natural end so the tee stores it, bounded by the cacheable body size; anything larger is aborted.
+        /// Consumer for background (stale-while-revalidate) revalidation (#464): reads a replacement only while its tee
+        /// collects it for the store, and aborts it once it goes over a limit. Every other body (not storable, an answer
+        /// that keeps the stored entry, a served entry) is disposed unread: nobody wants it, and the transport's bounded
+        /// dispose drain gives the connection back or closes it.
         /// </summary>
         private sealed class BackgroundRevalidationSink : IHttpHandler
         {
             private const int ReadBufferBytes = 16 * 1024;
 
-            private readonly long _maxBodyBytes;
             private readonly CancellationToken _cancellationToken;
 
-            internal BackgroundRevalidationSink(long maxBodyBytes, CancellationToken cancellationToken)
+            internal BackgroundRevalidationSink(CancellationToken cancellationToken)
             {
-                _maxBodyBytes = maxBodyBytes;
                 _cancellationToken = cancellationToken;
             }
 
@@ -431,7 +431,7 @@ namespace TurboHTTP.Cache
                 if (body == null)
                     return;
 
-                if (body.TryGetBufferedData(out _))
+                if (!(body is TeeBodySource tee))
                 {
                     await body.DisposeAsync().ConfigureAwait(false);
                     return;
@@ -441,25 +441,20 @@ namespace TurboHTTP.Cache
                 var buffer = ByteArrayPool.Rent(ReadBufferBytes);
                 try
                 {
-                    long total = 0;
-                    while (true)
+                    while (tee.IsCollecting)
                     {
-                        var read = await body.ReadAsync(buffer.AsMemory(0, ReadBufferBytes), _cancellationToken)
+                        var read = await tee.ReadAsync(buffer.AsMemory(0, ReadBufferBytes), _cancellationToken)
                             .ConfigureAwait(false);
                         if (read == 0)
                         {
                             completed = true;
                             break;
                         }
-
-                        total += read;
-                        if (total > _maxBodyBytes)
-                            break;
                     }
                 }
                 catch
                 {
-                    body.Abort();
+                    tee.Abort();
                     throw;
                 }
                 finally
@@ -468,9 +463,9 @@ namespace TurboHTTP.Cache
                 }
 
                 if (completed)
-                    await body.DisposeAsync().ConfigureAwait(false);
+                    await tee.DisposeAsync().ConfigureAwait(false);
                 else
-                    body.Abort();
+                    tee.Abort();
             }
 
             public void OnResponseError(UHttpException error, RequestContext context)

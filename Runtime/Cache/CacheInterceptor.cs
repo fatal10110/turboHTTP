@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -98,7 +99,10 @@ namespace TurboHTTP.Cache
         public bool AllowVaryAuthorization { get; set; }
         /// <summary> Gets or sets whether to invalidate cache on unsafe methods like POST, PUT, DELETE. Default true. </summary>
         public bool InvalidateOnUnsafeMethods { get; set; } = true;
-        /// <summary> Gets or sets the maximum response body size retained for cache writes. Default 8 MiB. </summary>
+        /// <summary>
+        /// Gets or sets the maximum response body size retained for cache writes. Default 8 MiB. A smaller limit reported
+        /// by <see cref="Storage"/> through <see cref="ICacheStorageLimits"/> applies instead.
+        /// </summary>
         public long MaxCacheableResponseBodyBytes
         {
             get => _maxCacheableResponseBodyBytes;
@@ -177,7 +181,8 @@ namespace TurboHTTP.Cache
         /// </para>
         /// <para>
         /// An unsafe request (RFC 9111 section 4.4) invalidates the target in its own partition and in the shared one;
-        /// entries of other partitions stay until they expire, are replaced, or the storage is cleared.
+        /// entries of other partitions stay until they expire, are replaced or invalidated with
+        /// <see cref="CacheInterceptor.InvalidateAsync"/>, or the cache is cleared.
         /// </para>
         /// </remarks>
         public Func<UHttpRequest, string> PartitionKeyProvider { get; set; }
@@ -270,6 +275,8 @@ namespace TurboHTTP.Cache
 
         private readonly CachePolicy _policy;
         private readonly bool _ownsStorage;
+        // The storage's own body limit when it is smaller than the policy's, else long.MaxValue (#1725).
+        private readonly long _maxStorageBodyBytes;
         private readonly object _indexLock = new object();
         // Variant index: the only route from a base key to its Vary storage keys. Entries are ref-counted
         // per signature and cleaned up as storage keys are removed or invalidated. Each bucket mirrors a
@@ -289,7 +296,7 @@ namespace TurboHTTP.Cache
         // bucket outlives its record load, register and record write (#1387, #1593).
         private readonly HashSet<string> _mutatingBaseKeys = new HashSet<string>(StringComparer.Ordinal);
         private int _maxVariantsPerBaseKey = DefaultMaxVariantsPerBaseKey;
-        // Guards _pendingMutations only. A mutation is queued under it and started after it is released (#493): no
+        // Guards _pendingMutations and _pendingClear only. A mutation is queued under it and started after it is released (#493): no
         // interceptor lock is held across an ICacheStorage call.
         private readonly object _pendingMutationLock = new object();
         // Base keys with a stale-while-revalidate background revalidation in flight (#475), guarded by
@@ -298,6 +305,9 @@ namespace TurboHTTP.Cache
         private readonly HashSet<string> _backgroundRevalidations = new HashSet<string>(StringComparer.Ordinal);
         private int _maxBackgroundRevalidations = DefaultMaxBackgroundRevalidations;
         private readonly Dictionary<string, Task> _pendingMutations = new Dictionary<string, Task>(StringComparer.Ordinal);
+        // Completes (never faults) when the last ClearAsync has run; null without one. Every base key without a newer
+        // mutation waits for it (#498).
+        private Task _pendingClear;
         private readonly CancellationTokenSource _backgroundWorkCancellation = new CancellationTokenSource();
         // Captured once: CancellationTokenSource.Token throws after Dispose, the captured token does not.
         private readonly CancellationToken _backgroundWorkToken;
@@ -319,6 +329,10 @@ namespace TurboHTTP.Cache
         private readonly Dictionary<string, DateTime> _invalidatedAtUtc = new Dictionary<string, DateTime>(StringComparer.Ordinal);
         private DateTime _invalidationFloorUtc = DateTime.MinValue;
         private DateTime _latestInvalidationUtc = DateTime.MinValue;
+        // The same two times for the all-partitions marks of InvalidateAsync only, which also decide lookups (#498): an
+        // unsafe request must not make the entries of other partitions unusable when the table overflows.
+        private DateTime _allPartitionsFloorUtc = DateTime.MinValue;
+        private DateTime _latestAllPartitionsInvalidationUtc = DateTime.MinValue;
         // Given the announced body length, or null when it is unknown. Replaced only by tests.
         private Func<long?, IStreamingCacheAccumulator> _streamingAccumulatorFactory =
             static bodyLength => ExactLengthStreamingCacheAccumulator.Supports(bodyLength)
@@ -568,7 +582,8 @@ namespace TurboHTTP.Cache
         /// interceptor built from the policy claimed it first (see <see cref="CachePolicy.Storage"/>).
         /// </remarks>
         /// <exception cref="ArgumentNullException"><see cref="CachePolicy.Storage"/> is null.</exception>
-        /// <exception cref="ArgumentOutOfRangeException"><see cref="CachePolicy.HeuristicFreshnessLifetime"/> is negative.</exception>
+        /// <exception cref="ArgumentOutOfRangeException"><see cref="CachePolicy.HeuristicFreshnessLifetime"/> or the
+        /// storage's <see cref="ICacheStorageLimits.MaxEntryBodyBytes"/> is negative.</exception>
         public CacheInterceptor(CachePolicy policy = null)
             : this(policy ?? new CachePolicy(), ownsStorage: false)
         {
@@ -593,6 +608,7 @@ namespace TurboHTTP.Cache
                     "CachePolicy.HeuristicFreshnessLifetime must not be negative.");
             }
 
+            _maxStorageBodyBytes = ResolveMaxStorageBodyBytes(snapshot);
             _policy = snapshot;
             _ownsStorage = policy.TryClaimCreatedStorage(snapshot.Storage) || ownsStorage;
 
@@ -601,6 +617,23 @@ namespace TurboHTTP.Cache
             // the entry limit of a MemoryCacheStorage bounds the live index; storages with no known limit get a fixed cap.
             _variantIndexCapacity = ResolveVariantIndexCapacity(_policy);
             _variantEvictionIndexOnly = IsVariantEvictionIndexOnly(_policy);
+        }
+
+        private static long ResolveMaxStorageBodyBytes(CachePolicy policy)
+        {
+            if (!(policy.Storage is ICacheStorageLimits limits))
+                return long.MaxValue;
+
+            var maxBodyBytes = limits.MaxEntryBodyBytes;
+            if (maxBodyBytes < 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(policy),
+                    maxBodyBytes,
+                    "ICacheStorageLimits.MaxEntryBodyBytes must not be negative.");
+            }
+
+            return maxBodyBytes < policy.MaxCacheableResponseBodyBytes ? maxBodyBytes : long.MaxValue;
         }
 
         // Automatic bound with a storage whose limits the interceptor cannot know: the index never removes from it (#1593).
@@ -961,7 +994,7 @@ namespace TurboHTTP.Cache
                 context = RequestContext.CreateForBackground(request);
                 await RevalidateAsync(
                     request,
-                    new BackgroundRevalidationSink(MaxCacheableResponseBodyBytes, cancellationToken),
+                    new BackgroundRevalidationSink(cancellationToken),
                     context,
                     next,
                     cancellationToken,
@@ -1012,13 +1045,19 @@ namespace TurboHTTP.Cache
             QueueBaseKeyInvalidation(BuildBaseKey(HttpMethod.HEAD, uri, partitionToken), invalidatedAtUtc, invalidations);
         }
 
-        private void QueueBaseKeyInvalidation(string baseKey, DateTime invalidatedAtUtc, List<Task> invalidations)
+        // reportFailures: the task faults with the first failed storage call, after every removal was attempted.
+        private void QueueBaseKeyInvalidation(
+            string baseKey,
+            DateTime invalidatedAtUtc,
+            List<Task> invalidations,
+            bool reportFailures = false)
         {
             RecordInvalidation(baseKey, invalidatedAtUtc);
             var invalidation = QueueMutationAsync(
                 baseKey,
-                static (owner, key, token, state) => owner.InvalidateBaseKeyCoreAsync(key, token),
-                _backgroundWorkToken);
+                static (owner, key, token, state) => owner.InvalidateBaseKeyCoreAsync(key, state != null, token),
+                _backgroundWorkToken,
+                reportFailures ? s_reportFailures : null);
             // Owned by the background tracker too, so dispose waits for it after the caller stops waiting. Its
             // faults reach the caller, which logs them; the tracker does not log them again.
             QueueBackgroundWork(invalidation, null);
@@ -1033,8 +1072,7 @@ namespace TurboHTTP.Cache
                 {
                     // Bounded: the floor stands in for every cleared key. It can only drop more stores, never keep
                     // one that precedes an invalidation.
-                    _invalidationFloorUtc = _latestInvalidationUtc;
-                    _invalidatedAtUtc.Clear();
+                    ClearInvalidationTableUnsafe();
                 }
 
                 if (!_invalidatedAtUtc.TryGetValue(baseKey, out var previous) || previous < invalidatedAtUtc)
@@ -1044,14 +1082,29 @@ namespace TurboHTTP.Cache
             }
         }
 
+        private void ClearInvalidationTableUnsafe()
+        {
+            _invalidationFloorUtc = _latestInvalidationUtc;
+            _allPartitionsFloorUtc = _latestAllPartitionsInvalidationUtc;
+            _invalidatedAtUtc.Clear();
+        }
+
         // RFC 9111 section 4.4 (#491): a response to a request that started before the last invalidation of its base key
         // may predate the unsafe change, so storing it would bring the invalidated representation back. A request stamped
         // in the same clock tick as the invalidation has an unknown order, so it is treated as preceding it (<=): the
         // conservative choice only skips a store, it never keeps an invalidated representation.
         private bool PrecedesInvalidation(string baseKey, DateTime requestTimeUtc)
         {
+            var allPartitionsKey = BuildAllPartitionsKey(baseKey);
             lock (_invalidationLock)
             {
+                if (allPartitionsKey != null
+                    && _invalidatedAtUtc.TryGetValue(allPartitionsKey, out var allInvalidatedAtUtc)
+                    && requestTimeUtc <= allInvalidatedAtUtc)
+                {
+                    return true;
+                }
+
                 if (_invalidationFloorUtc != DateTime.MinValue && requestTimeUtc <= _invalidationFloorUtc)
                     return true;
 
@@ -1110,6 +1163,13 @@ namespace TurboHTTP.Cache
                 if (entry == null)
                 {
                     UnregisterStoredVariant(baseKey, storageKey);
+                    continue;
+                }
+
+                if (IsInvalidatedInAllPartitions(baseKey, entry))
+                {
+                    await RemoveUnusableEntryBestEffortAsync(
+                        baseKey, new CacheLookupResult(entry, storageKey), cancellationToken).ConfigureAwait(false);
                     continue;
                 }
 
@@ -1819,6 +1879,44 @@ namespace TurboHTTP.Cache
                 "store");
         }
 
+        /// <summary>
+        /// Queues the removal of what a storable response supersedes when its body is above the storage's own limit
+        /// (#1725): the entry under its key and the variants of every other Vary signature, exactly what storing it would
+        /// replace. Best-effort like a store: a failure is logged.
+        /// </summary>
+        /// <remarks>The header collections are handed over, as for <see cref="QueueStoreResponse"/>.</remarks>
+        internal void QueueSupersededRemoval(
+            HttpMethod requestMethod,
+            Uri requestUri,
+            HttpHeaders requestHeaders,
+            string baseKey,
+            int statusCode,
+            HttpHeaders responseHeaders,
+            DateTime responseTimeUtc,
+            DateTime requestTimeUtc,
+            HttpHeaders lookupRequestHeaders)
+        {
+            try
+            {
+                QueueStoreResponse(
+                    requestMethod,
+                    requestUri,
+                    requestHeaders,
+                    baseKey,
+                    statusCode,
+                    responseHeaders,
+                    CacheStoreBody.TooLargeForStorage,
+                    trailers: null,
+                    responseTimeUtc,
+                    requestTimeUtc,
+                    lookupRequestHeaders);
+            }
+            catch (Exception ex)
+            {
+                TurboDiagnostics.Log("[TurboHTTP][Cache] Failed to queue the removal of a superseded response", ex);
+            }
+        }
+
         private async Task StoreResponseAsync(
             HttpMethod requestMethod,
             Uri requestUri,
@@ -1868,7 +1966,8 @@ namespace TurboHTTP.Cache
                 if (prepared.Entry == null)
                     return;
 
-                await StorePreparedEntryAsync(baseKey, prepared, cancellationToken).ConfigureAwait(false);
+                await StorePreparedEntryAsync(baseKey, prepared, body.IsTooLargeForStorage, cancellationToken)
+                    .ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -1882,11 +1981,15 @@ namespace TurboHTTP.Cache
         private async Task StorePreparedEntryAsync(
             string baseKey,
             PreparedCacheEntry prepared,
+            bool removeSupersededOnly,
             CancellationToken cancellationToken)
         {
             try
             {
-                await StorePreparedEntryCoreAsync(baseKey, prepared, cancellationToken).ConfigureAwait(false);
+                if (removeSupersededOnly)
+                    await RemoveSupersededEntriesCoreAsync(baseKey, prepared, cancellationToken).ConfigureAwait(false);
+                else
+                    await StorePreparedEntryCoreAsync(baseKey, prepared, cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (
                 cancellationToken.IsCancellationRequested || _backgroundWorkToken.IsCancellationRequested)
@@ -1974,6 +2077,23 @@ namespace TurboHTTP.Cache
                 await WriteVariantRecordAsync(baseKey).ConfigureAwait(false);
         }
 
+        // StorePreparedEntryCoreAsync without the entry (#1725): prepared carries only the key and the signature.
+        private async Task RemoveSupersededEntriesCoreAsync(
+            string baseKey,
+            PreparedCacheEntry prepared,
+            CancellationToken cancellationToken)
+        {
+            var recordSynced = await EnsureVariantRecordLoadedAsync(baseKey, cancellationToken).ConfigureAwait(false);
+            if (!ShouldStoreVariant(baseKey, prepared.Signature, prepared.Entry.Key))
+                return;
+
+            await _policy.Storage.RemoveAsync(prepared.Entry.Key, cancellationToken).ConfigureAwait(false);
+            UnregisterStoredVariant(baseKey, prepared.Entry.Key);
+            var supersededRemoved = await RemoveSupersededVariantsAsync(baseKey, prepared.Signature).ConfigureAwait(false);
+            if (recordSynced && (prepared.Signature.Length != 0 || supersededRemoved))
+                await WriteVariantRecordAsync(baseKey).ConfigureAwait(false);
+        }
+
         // RFC 9111 section 4.1 (#479): a response stored with one Vary signature supersedes the stored responses of
         // every other signature for its target (the origin changed what it varies on). Runs inside the base key's
         // mutation. Each entry leaves storage before the index, so a failed removal keeps it tracked (and reachable
@@ -2025,6 +2145,13 @@ namespace TurboHTTP.Cache
             var current = await _policy.Storage.GetAsync(existingStorageKey, cancellationToken).ConfigureAwait(false);
             if (!IsSameStoredEntry(current, existingEntry))
                 return;
+
+            // Merging would give the invalidated entry a new CachedAtUtc, and lookups would use it again (#498).
+            if (IsInvalidatedInAllPartitions(baseKey, current))
+            {
+                await RemoveStoredEntryCoreAsync(baseKey, existingStorageKey, cancellationToken).ConfigureAwait(false);
+                return;
+            }
 
             await StorePreparedEntryCoreAsync(baseKey, prepared, cancellationToken).ConfigureAwait(false);
 
@@ -2078,9 +2205,9 @@ namespace TurboHTTP.Cache
             return exception is OperationCanceledException && cancellationToken.IsCancellationRequested;
         }
 
-        // A stale entry that cannot be revalidated is dropped before the request goes to the network. Storage is
-        // best-effort on the foreground path (#462): a failed removal is logged and the entry stays indexed, so
-        // unsafe-method invalidation still reaches it and the network response's store replaces it.
+        // An invalidated entry, or a stale one that cannot be revalidated, is dropped before the request goes to the
+        // network. Storage is best-effort on the foreground path (#462): a failed removal is logged and the entry stays
+        // indexed, so unsafe-method invalidation still reaches it and the network response's store replaces it.
         // Queued like every other removal and skipped when a newer entry replaced the looked-up one (#477).
         private async Task RemoveUnusableEntryBestEffortAsync(
             string baseKey,
@@ -2097,8 +2224,9 @@ namespace TurboHTTP.Cache
             }
         }
 
-        private async Task InvalidateBaseKeyCoreAsync(string baseKey, CancellationToken cancellationToken)
+        private async Task InvalidateBaseKeyCoreAsync(string baseKey, bool reportFailures, CancellationToken cancellationToken)
         {
+            ExceptionDispatchInfo failure = null;
             var keys = new HashSet<string>(StringComparer.Ordinal)
             {
                 BuildStorageKey(baseKey, string.Empty)
@@ -2127,6 +2255,7 @@ namespace TurboHTTP.Cache
                 // The record may still exist; removing it is all that is left to do.
                 TurboDiagnostics.Log("[TurboHTTP][Cache] Variant record read failed", ex);
                 removeRecord = true;
+                failure = ExceptionDispatchInfo.Capture(ex);
             }
 
             var removals = new List<string>(keys);
@@ -2144,8 +2273,12 @@ namespace TurboHTTP.Cache
                 catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
                 {
                     TurboDiagnostics.Log("[TurboHTTP][Cache] Invalidation removal failed", ex);
+                    failure ??= ExceptionDispatchInfo.Capture(ex);
                 }
             }
+
+            if (reportFailures)
+                failure?.Throw();
         }
 
         private Task QueueMutationAsync(
@@ -2166,7 +2299,8 @@ namespace TurboHTTP.Cache
             Task queuedTask;
             lock (_pendingMutationLock)
             {
-                _pendingMutations.TryGetValue(baseKey, out var previousTask);
+                if (!_pendingMutations.TryGetValue(baseKey, out var previousTask))
+                    previousTask = _pendingClear;
                 queuedTask = RunQueuedMutationAsync(baseKey, startGate.Task, previousTask, mutation, state, cancellationToken);
                 _pendingMutations[baseKey] = queuedTask;
             }
@@ -2192,7 +2326,8 @@ namespace TurboHTTP.Cache
             Task pendingTask;
             lock (_pendingMutationLock)
             {
-                _pendingMutations.TryGetValue(baseKey, out pendingTask);
+                if (!_pendingMutations.TryGetValue(baseKey, out pendingTask))
+                    pendingTask = _pendingClear;
             }
 
             if (pendingTask == null)
@@ -2274,6 +2409,7 @@ namespace TurboHTTP.Cache
             }
             finally
             {
+                DropEmptyVariantBucket(baseKey);
                 if (pinned)
                     UnpinMutatingBaseKey(baseKey);
             }
@@ -2346,6 +2482,8 @@ namespace TurboHTTP.Cache
 
         internal long MaxCacheableResponseBodyBytes => _policy.MaxCacheableResponseBodyBytes;
 
+        internal long MaxStorageBodyBytes => _maxStorageBodyBytes;
+
         /// <summary>Background token; stays cancelled (not throwing) after <see cref="Dispose"/>. For tests.</summary>
         internal CancellationToken BackgroundWorkToken => _backgroundWorkToken;
 
@@ -2416,7 +2554,7 @@ namespace TurboHTTP.Cache
             {
                 lock (_pendingMutationLock)
                 {
-                    return _pendingMutations.Count;
+                    return _pendingMutations.Count + (_pendingClear != null ? 1 : 0);
                 }
             }
         }

@@ -16,6 +16,8 @@ namespace TurboHTTP.Cache
         private readonly HttpHeaders _requestHeaders;
         private readonly string _baseKey;
         private readonly long _maxCacheableResponseBodyBytes;
+        // The storage's own body limit when it is the smaller one, else long.MaxValue (#1725).
+        private readonly long _maxStorageBodyBytes;
         // RFC 9111 section 4.2.3 request_time: when the request that elicits the response was sent (#306).
         private readonly DateTime _requestTimeUtc;
 
@@ -50,6 +52,7 @@ namespace TurboHTTP.Cache
             _requestHeaders = request.Headers.Clone();
             _baseKey = baseKey ?? throw new ArgumentNullException(nameof(baseKey));
             _maxCacheableResponseBodyBytes = owner.MaxCacheableResponseBodyBytes;
+            _maxStorageBodyBytes = owner.MaxStorageBodyBytes;
             _requestTimeUtc = requestTimeUtc ?? owner.GetUtcNow();
         }
 
@@ -139,7 +142,27 @@ namespace TurboHTTP.Cache
                 return;
             }
 
-            if (body.TryGetBufferedData(out var buffered))
+            var isBuffered = body.TryGetBufferedData(out var buffered);
+            var bodyLength = isBuffered ? buffered.Length : GetContentLength(_requestMethod, statusCode, body);
+            if (bodyLength.HasValue && bodyLength.Value > _maxStorageBodyBytes)
+            {
+                // #1725: the storage would drop this entry, so the body is not collected. What the response supersedes
+                // leaves the storage all the same: it must not be served after this newer response (RFC 9111 section 4).
+                _owner.QueueSupersededRemoval(
+                    _requestMethod,
+                    _requestUri,
+                    storeRequestHeaders,
+                    _baseKey,
+                    statusCode,
+                    headers.Clone(),
+                    responseTimeUtc,
+                    _requestTimeUtc,
+                    lookupRequestHeaders);
+                await _inner.OnResponseStartAsync(statusCode, headers, body, context).ConfigureAwait(false);
+                return;
+            }
+
+            if (isBuffered)
             {
                 if ((long)buffered.Length > _maxCacheableResponseBodyBytes)
                 {
@@ -207,9 +230,17 @@ namespace TurboHTTP.Cache
                 responseTimeUtc,
                 _requestTimeUtc,
                 _maxCacheableResponseBodyBytes,
-                lookupRequestHeaders);
+                lookupRequestHeaders,
+                _maxStorageBodyBytes);
 
             await _inner.OnResponseStartAsync(statusCode, headers, tee, context).ConfigureAwait(false);
+        }
+
+        // The announced length of the content, or null when it is unknown. RFC 9110 sections 9.3.2, 15.3.5, 15.4.5: HEAD,
+        // 204 and 304 responses have no content whatever Content-Length says.
+        internal static long? GetContentLength(HttpMethod requestMethod, int statusCode, IResponseBodySource body)
+        {
+            return requestMethod == HttpMethod.HEAD || statusCode == 204 || statusCode == 304 ? null : body.Length;
         }
 
         private bool FieldsAllowStorage(
@@ -260,6 +291,8 @@ namespace TurboHTTP.Cache
         private readonly DateTime _responseTimeUtc;
         private readonly DateTime _requestTimeUtc;
         private readonly long _maxCacheableResponseBodyBytes;
+        // As CacheStoringHandler._maxStorageBodyBytes: reached only by a body of unknown length.
+        private readonly long _maxStorageBodyBytes;
         // Body length the inner source announced (Content-Length), or null when unknown or when the response has
         // no content by definition. A naturally ended body of another length is not stored (#496).
         private readonly long? _expectedBodyLength;
@@ -293,7 +326,8 @@ namespace TurboHTTP.Cache
             DateTime responseTimeUtc,
             DateTime requestTimeUtc,
             long maxCacheableResponseBodyBytes,
-            HttpHeaders lookupRequestHeaders = null)
+            HttpHeaders lookupRequestHeaders = null,
+            long maxStorageBodyBytes = long.MaxValue)
         {
             _inner = inner ?? throw new ArgumentNullException(nameof(inner));
             _owner = owner ?? throw new ArgumentNullException(nameof(owner));
@@ -310,15 +344,16 @@ namespace TurboHTTP.Cache
                 throw new ArgumentOutOfRangeException(nameof(maxCacheableResponseBodyBytes));
 
             _maxCacheableResponseBodyBytes = maxCacheableResponseBodyBytes;
-            // RFC 9110 sections 9.3.2, 15.3.5, 15.4.5: HEAD, 204 and 304 responses have no content whatever
-            // Content-Length says.
-            _expectedBodyLength = requestMethod == HttpMethod.HEAD || statusCode == 204 || statusCode == 304
-                ? null
-                : inner.Length;
+            _maxStorageBodyBytes = maxStorageBodyBytes;
+            _expectedBodyLength = CacheStoringHandler.GetContentLength(requestMethod, statusCode, inner);
             _accumulator = owner.CreateStreamingAccumulator(_expectedBodyLength);
         }
 
         public long? Length => _inner.Length;
+
+        /// <summary>False once nothing can be stored any more: the body went over a limit or past its announced length,
+        /// or was aborted. Read between reads, by the reader: a read in flight may hold the accumulator.</summary>
+        internal bool IsCollecting => Volatile.Read(ref _accumulator) != null;
 
         public bool TryGetBufferedData(out ReadOnlyMemory<byte> data)
         {
@@ -478,6 +513,26 @@ namespace TurboHTTP.Cache
                 return;
 
             var accumulatedBytes = _accumulatedBytes;
+            // #1725: the storage would drop the entry; only what the response supersedes is still removed. A known length
+            // was checked before this tee was built. Runs once: the accumulator is gone afterwards. First, because this limit
+            // is the smaller one: a chunk may cross both.
+            if (!_expectedBodyLength.HasValue && accumulatedBytes > _maxStorageBodyBytes - chunk.Length)
+            {
+                Interlocked.Exchange(ref _accumulatorDetached, 1);
+                accumulator.Dispose();
+                _owner.QueueSupersededRemoval(
+                    _requestMethod,
+                    _requestUri,
+                    _requestHeaders,
+                    _baseKey,
+                    _statusCode,
+                    _responseHeaders,
+                    _responseTimeUtc,
+                    _requestTimeUtc,
+                    _lookupRequestHeaders);
+                return;
+            }
+
             if (accumulatedBytes > _maxCacheableResponseBodyBytes - chunk.Length)
             {
                 Interlocked.Exchange(ref _accumulatorDetached, 1);
