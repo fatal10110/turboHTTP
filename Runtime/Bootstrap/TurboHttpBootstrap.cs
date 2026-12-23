@@ -40,8 +40,9 @@ namespace TurboHTTP
     /// host, whatever the app's network security configuration says.</description></item>
     /// <item><description><see cref="RawSocketWebSocketTransport.EnsureRegistered"/>: only with
     /// WebSockets.</description></item>
-    /// <item><description><see cref="JsonModuleRegistration.EnsureRegistered"/>: only with OAuth, the
-    /// JSON mocks, <c>GetJsonCoroutine&lt;T&gt;</c> or WebSocket JSON messages.</description></item>
+    /// <item><description><see cref="JsonModuleRegistration.EnsureRegistered"/>: only with OAuth, JSON in
+    /// the TurboHTTP.Testing mocks, record/replay, <c>GetJsonCoroutine&lt;T&gt;</c> or WebSocket JSON
+    /// messages.</description></item>
     /// <item><description><see cref="JsonSerializer.SetDefault"/>: for custom types.
     /// <see cref="JsonUtilitySerializer"/> is part of this assembly and is left out with it, so the
     /// default stays the built-in LiteJson serializer.</description></item>
