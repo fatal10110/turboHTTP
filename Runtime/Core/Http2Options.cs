@@ -165,7 +165,9 @@ namespace TurboHTTP.Core
         /// Hard limit, in bytes, on one HTTP/2 header block: the decoded field bytes (name + value) and
         /// the buffered encoded block. Used as decompression-bomb protection for HPACK decoding; a block
         /// above it is a connection error, because the HPACK state cannot be kept in sync without
-        /// decoding the block (RFC 9113 Section 4.3). The connection uses the larger of this value and
+        /// decoding the block (RFC 9113 Section 4.3): the request it answers fails with a non-retryable
+        /// <see cref="UHttpErrorType.LimitExceeded"/>, the other requests on the connection with a retryable
+        /// <see cref="UHttpErrorType.NetworkError"/>. The connection uses the larger of this value and
         /// <see cref="MaxHeaderListSize"/>, so every list within the advertised size is accepted, capped
         /// at 4 MiB (the transport's absolute header block ceiling). Default is 256KB.
         /// </summary>
