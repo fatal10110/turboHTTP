@@ -637,7 +637,7 @@ namespace TurboHTTP.Transport.Http2
                                 .ConfigureAwait(false)
                             : await SendDataAsync(streamId, content, stream, ct).ConfigureAwait(false);
 
-                        context.SetState(TransportBehaviorFlags.RequestBodyBytesSent, requestBodyBytesSent);
+                        context.SetRequestBodyBytesSent(requestBodyBytesSent);
                         requestEndStreamSent = stream.IsLocalClosed;
                         if (!requestEndStreamSent)
                         {
@@ -652,7 +652,7 @@ namespace TurboHTTP.Transport.Http2
                         // Early final response to Expect: 100-continue (RFC 9110 Section 10.1.1): the body
                         // is never sent, and the stream ends with RST_STREAM(NO_ERROR) once the response
                         // is complete (RFC 9113 Section 8.1), so the server keeps no half-open stream.
-                        context.SetState(TransportBehaviorFlags.RequestBodyBytesSent, 0L);
+                        context.SetRequestBodyBytesSent(0);
                         requestEndStreamSent = true;
                         if (stream.MarkLocalAbandoned())
                         {

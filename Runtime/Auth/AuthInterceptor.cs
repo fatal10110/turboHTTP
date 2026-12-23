@@ -92,6 +92,11 @@ namespace TurboHTTP.Auth
         // AuthInterceptorOptions.AllowCleartext; false = credential only over https or loopback (#739).
         private readonly bool _allowCleartext;
 
+        // The last token and its Authorization value (#756); null = none kept. One instance serves concurrent
+        // requests: the pair is immutable, published through Volatile, and used only when its token equals the one
+        // the provider returned for this request. Which request may carry the value is decided per request before.
+        private AuthorizationValue _lastAuthorization;
+
         /// <summary>
         /// Creates an interceptor that attaches the token to <c>https</c> and loopback requests for
         /// every origin and leaves a request that already carries an <c>Authorization</c> header
@@ -215,6 +220,7 @@ namespace TurboHTTP.Auth
                 if (!detector.Rejected)
                     return;
 
+                DropAuthorizationValue(token);
                 var replacement = await GetProviderTokenAsync(request, token, cancellationToken)
                     .ConfigureAwait(false);
                 detector.BeginFinalAttempt();
@@ -242,7 +248,7 @@ namespace TurboHTTP.Auth
                 if (token.Contains('\r') || token.Contains('\n'))
                     throw new ArgumentException("Auth token must not contain CR or LF characters");
 
-                authorization = BuildAuthorizationValue(token);
+                authorization = GetAuthorizationValue(token);
                 if (!ownsRequest)
                     requestForNext = request.CreateDerived();
                 try
@@ -256,6 +262,11 @@ namespace TurboHTTP.Auth
                         requestForNext.Dispose();
                     throw;
                 }
+            }
+            else
+            {
+                // The provider has no token any more: do not keep the last one.
+                Volatile.Write(ref _lastAuthorization, null);
             }
 
             // Outside a redirect interceptor this interceptor never sees the hops: remember the value it
@@ -312,7 +323,7 @@ namespace TurboHTTP.Auth
         /// The provider gets the caller's token; the bound ends only this wait (a refresh shared with
         /// other requests keeps running). No timer is created when the provider answers synchronously.
         /// </summary>
-        private async Task<string> GetProviderTokenAsync(
+        private async ValueTask<string> GetProviderTokenAsync(
             UHttpRequest request,
             string rejectedToken,
             CancellationToken cancellationToken)
@@ -439,12 +450,39 @@ namespace TurboHTTP.Auth
             return HttpOrigin.IsSameOrigin(bound, uri);
         }
 
-        private string BuildAuthorizationValue(string token)
+        private string GetAuthorizationValue(string token)
         {
             if (string.IsNullOrEmpty(_scheme))
                 return token;
 
-            return _scheme + " " + token;
+            var last = Volatile.Read(ref _lastAuthorization);
+            if (last != null && string.Equals(last.Token, token, StringComparison.Ordinal))
+                return last.Value;
+
+            var value = _scheme + " " + token;
+            Volatile.Write(ref _lastAuthorization, new AuthorizationValue(token, value));
+            return value;
+        }
+
+        // The server rejected the token (401). A pair that another request stored for a newer token stays.
+        private void DropAuthorizationValue(string rejectedToken)
+        {
+            var last = Volatile.Read(ref _lastAuthorization);
+            if (last != null && string.Equals(last.Token, rejectedToken, StringComparison.Ordinal))
+                Interlocked.CompareExchange(ref _lastAuthorization, null, last);
+        }
+
+        // Holds a credential: never log it.
+        private sealed class AuthorizationValue
+        {
+            internal readonly string Token;
+            internal readonly string Value;
+
+            internal AuthorizationValue(string token, string value)
+            {
+                Token = token;
+                Value = value;
+            }
         }
 
         /// <summary>
