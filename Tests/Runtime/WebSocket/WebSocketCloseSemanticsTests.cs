@@ -106,11 +106,7 @@ namespace TurboHTTP.Tests.WebSocket
                     // The peer echoed the Close and the client processed it, but the server keeps TCP open.
                     await WebSocketReceiveBackpressureTests.WaitWithTimeout(peer.ReaderCompleted, Guard,
                         "Peer did not receive the client Close.").ConfigureAwait(false);
-                    await WaitUntilAsync(() => connection.CloseStatus.HasValue, "The peer's Close was not processed.")
-                        .ConfigureAwait(false);
-
-                    // Negative window: the old code disposed the stream right after the Close reply.
-                    await Task.WhenAny(closeTask, Task.Delay(200)).ConfigureAwait(false);
+                    await WaitForServerFinWaitAsync(connection, peer).ConfigureAwait(false);
                     Assert.IsFalse(closeTask.IsCompleted, "CloseAsync closed TCP before the server did.");
                     Assert.IsFalse(clientStream.IsDisposed, "The client closed the transport first.");
                     Assert.AreEqual(WebSocketState.Closing, connection.State);
@@ -276,6 +272,20 @@ namespace TurboHTTP.Tests.WebSocket
         internal static WebSocketConnectionOptions CreateOptions()
         {
             return WebSocketReceiveBackpressureTests.CreateOptions(capacity: 8);
+        }
+
+        /// <summary>
+        /// Waits until the client, done with the Close exchange, reads on for the server's FIN (RFC 6455
+        /// section 7.1.1). The receive loop is the only reader, so a read pending once the peer's Close was
+        /// processed is that wait; a client that closes TCP first never starts it (#1333).
+        /// </summary>
+        internal static async Task WaitForServerFinWaitAsync(WebSocketConnection connection, InMemoryWebSocketPeer peer)
+        {
+            await WaitUntilAsync(() => connection.CloseStatus.HasValue, "The peer's Close was not processed.")
+                .ConfigureAwait(false);
+            await WaitUntilAsync(() => peer.ClientReadPending || connection.State == WebSocketState.Closed,
+                "The client neither waited for the server's FIN nor closed.").ConfigureAwait(false);
+            Assert.IsTrue(peer.ClientReadPending, "The client closed without waiting for the server's FIN.");
         }
 
         internal static async Task WaitUntilAsync(Func<bool> condition, string message)

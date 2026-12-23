@@ -164,8 +164,7 @@ namespace TurboHTTP.WebSocket
 
             // Zero means no limit, as on the reply and protocol-error paths (#1122): only ct bounds the close.
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            if (_options.CloseHandshakeTimeout > TimeSpan.Zero)
-                timeoutCts.CancelAfter(_options.CloseHandshakeTimeout);
+            timeoutCts.CancelAfter(GetCloseHandshakeLimit(_options));
             var closeToken = timeoutCts.Token;
 
             bool timedOut = false;
@@ -548,8 +547,7 @@ namespace TurboHTTP.WebSocket
                         : remoteStatus.Code;
 
                     using var replyCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    if (_options.CloseHandshakeTimeout > TimeSpan.Zero)
-                        replyCts.CancelAfter(_options.CloseHandshakeTimeout);
+                    replyCts.CancelAfter(GetCloseHandshakeLimit(_options));
 
                     // The reply can stall on TCP backpressure and ignore its token like CloseAsync's own Close
                     // write (#1374): when the reply budget expires the connection is aborted, which disposes the
@@ -642,8 +640,7 @@ namespace TurboHTTP.WebSocket
             // on TCP backpressure can hold indefinitely: bound it by CloseHandshakeTimeout (#1129). On timeout
             // the connection is finalized, and disposing the stream faults a write that ignores the token.
             using var closeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            if (_options.CloseHandshakeTimeout > TimeSpan.Zero)
-                closeCts.CancelAfter(_options.CloseHandshakeTimeout);
+            closeCts.CancelAfter(GetCloseHandshakeLimit(_options));
 
             using var finalizeOnTimeout = closeCts.Token.Register(
                 static state =>
@@ -682,10 +679,8 @@ namespace TurboHTTP.WebSocket
                 return;
 
             // Zero means no limit, as in CloseCoreAsync (#1122): only ct (close or dispose) ends the wait.
-            var timeout = _options.CloseHandshakeTimeout;
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            if (timeout > TimeSpan.Zero)
-                timeoutCts.CancelAfter(timeout);
+            timeoutCts.CancelAfter(GetCloseHandshakeLimit(_options));
 
             // Disposing the stream faults a read the platform does not cancel (#226), so the read below
             // always completes before its buffer is returned. The read is the receive loop's: it is

@@ -45,6 +45,17 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <summary>
+        /// The timer of every wait in the closing handshake: the configured
+        /// <see cref="WebSocketConnectionOptions.CloseHandshakeTimeout"/>, or <see cref="Timeout.InfiniteTimeSpan"/>
+        /// for zero, which means no limit (#1122): <c>CancelAfter(TimeSpan.Zero)</c> would cancel at once.
+        /// </summary>
+        internal static TimeSpan GetCloseHandshakeLimit(WebSocketConnectionOptions options)
+        {
+            var timeout = options.CloseHandshakeTimeout;
+            return timeout > TimeSpan.Zero ? timeout : Timeout.InfiniteTimeSpan;
+        }
+
+        /// <summary>
         /// How long <see cref="DisposeAsync"/> waits for the closing handshake before it aborts: the configured
         /// <see cref="WebSocketConnectionOptions.CloseHandshakeTimeout"/> (#1122). Zero means no limit for
         /// <see cref="CloseAsync"/>, but disposal must not hang on a silent peer, so it falls back to the default.
