@@ -244,26 +244,6 @@ namespace TurboHTTP.Cache
         private const string EmptyVaryKeyToken = "~";
         private const int MaxVaryHeaders = 32;
 
-        // Credential-bearing request fields (RedactionPolicy.DefaultSensitiveHeaderNames; Cache cannot reference
-        // Observability, so a test keeps the copies in step, #465). Every Vary value is stored only hashed; of these,
-        // Vary: Cookie and Vary: Authorization are also refused unless AllowVaryCookie / AllowVaryAuthorization.
-        private static readonly string[] SensitiveVaryHeaders =
-        {
-            "authorization",
-            "proxy-authorization",
-            "www-authenticate",
-            "proxy-authenticate",
-            "cookie",
-            "set-cookie",
-            "x-api-key",
-            "api-key",
-            "x-auth-token",
-            "x-amz-security-token",
-            "x-goog-api-key",
-            "x-csrf-token",
-            "x-xsrf-token"
-        };
-
         private static readonly string[] HopByHopHeaderNames =
         {
             "Connection",

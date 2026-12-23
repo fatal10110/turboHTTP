@@ -274,9 +274,9 @@ namespace TurboHTTP.Middleware
 
             if (crossOrigin)
             {
-                headers.Remove("Authorization");
-                headers.Remove("Proxy-Authorization");
-                headers.Remove("Cookie");
+                var originBound = SensitiveHeaders.OriginBoundNames;
+                for (int i = 0; i < originBound.Length; i++)
+                    headers.Remove(originBound[i]);
 
                 if (crossOriginStrippedHeaders != null)
                 {
