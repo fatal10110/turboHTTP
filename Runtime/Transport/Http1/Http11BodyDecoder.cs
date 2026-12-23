@@ -233,22 +233,16 @@ namespace TurboHTTP.Transport.Http1
             CancellationToken readToken,
             CancellationToken callerToken)
         {
-            // ResponseTrailerSection applies the caps (#647), obs-fold unfolding (#1430) and
+            // ResponseFieldLines applies the caps (#647), obs-fold unfolding (#1430) and
             // ResponseFieldValidator verdicts (a malformed line throws, a prohibited trailer is dropped).
-            var section = new Http11ResponseParser.ResponseTrailerSection(_maxTrailerBytes);
-            while (true)
-            {
-                // RFC 9112 Section 7.1: the trailer section ends with an empty line.
-                var line = await AwaitReaderOperationAsync(
-                        _reader.ReadLineAsync(readToken, _maxTrailerLineBytes),
-                        readToken,
-                        callerToken)
-                    .ConfigureAwait(false);
-                if (line.Length == 0)
-                    return section.Complete();
-
-                section.AddLine(line);
-            }
+            // RFC 9112 Section 7.1: the trailer section ends with an empty line.
+            var section = await AwaitReaderOperationAsync(
+                    Http11ResponseParser.ResponseFieldLines.ForTrailers(_maxTrailerBytes)
+                        .ReadAsync(_reader, readToken, _maxTrailerLineBytes),
+                    readToken,
+                    callerToken)
+                .ConfigureAwait(false);
+            return section.Complete();
         }
 
         private ValueTask<int> ReadFromReaderAsync(

@@ -70,7 +70,7 @@ namespace TurboHTTP.Tools.Soak
         {
             Directory.CreateDirectory(_options.OutDir);
             _samples = new StreamWriter(Path.Combine(_options.OutDir, "samples.csv")) { AutoFlush = true };
-            _samples.WriteLine("seconds,ops,failures,heap_bytes,sockets,h2_stream_active,scratch_active,byte_buffers_held,gen0,gen1,gen2");
+            _samples.WriteLine("seconds,ops,failures,heap_bytes,sockets,h2_stream_active,byte_buffers_held,gen0,gen1,gen2");
             TaskScheduler.UnobservedTaskException += (_, e) =>
             {
                 Interlocked.Increment(ref _unobserved);
@@ -283,7 +283,7 @@ namespace TurboHTTP.Tools.Soak
             _samples.WriteLine(string.Join(",", new object[]
             {
                 Math.Round(seconds, 1).ToString(CultureInfo.InvariantCulture), Interlocked.Read(ref _ops), Interlocked.Read(ref _failureCount),
-                heap, sockets, pools["Http2Stream"], pools["HeaderParseScratch"], ByteBuffersHeld(),
+                heap, sockets, pools["Http2Stream"], ByteBuffersHeld(),
                 GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2),
             }));
             Console.WriteLine("t=" + Math.Round(seconds) + "s ops=" + Interlocked.Read(ref _ops) + " failures=" + Interlocked.Read(ref _failureCount) +
@@ -293,7 +293,6 @@ namespace TurboHTTP.Tools.Soak
         private static Dictionary<string, long> PoolActive() => new Dictionary<string, long>
         {
             ["Http2Stream"] = Http2StreamPool.GetDiagnostics().ActiveCount,
-            ["HeaderParseScratch"] = HeaderParseScratchPool.GetDiagnostics().ActiveCount,
         };
 
         // Library byte buffers outstanding beyond the count before the client was created (#292).

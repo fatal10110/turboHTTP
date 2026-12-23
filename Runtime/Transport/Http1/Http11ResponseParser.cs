@@ -106,8 +106,15 @@ namespace TurboHTTP.Transport.Http1
 
         /// <summary>Message of <see cref="Http11FailureKind.ClosedBeforeStatusLine"/>: the peer closed before any response.</summary>
         internal const string ClosedBeforeStatusLineMessage = "Connection closed before the HTTP status line";
-        private const string Http10Version = "HTTP/1.0";
-        private const string Http11Version = "HTTP/1.1";
+
+        // Room for the fields of a head that is not buffered whole, so their number is not known yet.
+        private const int DefaultHeaderFieldCapacity = 16;
+
+        // A longer status line, always a long reason phrase or a malformed one, is widened on the heap.
+        private const int MaxStackStatusLineChars = 256;
+
+        // Cached: a method group conversion allocates a delegate per call in C# 9.
+        private static readonly BufferedStreamReader.LineParser<StatusLine> s_parseStatusLine = ParseStatusLine;
 
         /// <summary>
         /// Reads the final response head from <paramref name="stream"/>, skipping interim 1xx heads. The
@@ -208,129 +215,72 @@ namespace TurboHTTP.Transport.Http1
                 options?.MaxHttp11FieldLineBytes ?? StreamingOptions.DefaultMaxHttp11FieldLineBytes,
                 maxHeaderBytes);
             var reader = head.Reader;
-            var scratch = HeaderParseScratchPool.Rent();
-            try
+
+            // RFC 9112 Section 2.2: empty lines before the start-line are ignored, at most
+            // MaxLeadingEmptyLines of them (#646). A stream that ends here sent no byte other than
+            // those CRLFs: no response started, so it is not a truncated message, and the kind, not
+            // the message, makes RawSocketTransport retry it as a stale reused connection
+            // (RFC 9112 Section 9.3.1, #669).
+            int leadingEmptyLines = 0;
+            StatusLine statusLine;
+            while (true)
             {
-                // RFC 9112 Section 2.2: empty lines before the start-line are ignored, at most
-                // MaxLeadingEmptyLines of them (#646). A stream that ends here sent no byte other than
-                // those CRLFs: no response started, so it is not a truncated message, and the kind, not
-                // the message, makes RawSocketTransport retry it as a stale reused connection
-                // (RFC 9112 Section 9.3.1, #669).
-                int leadingEmptyLines = 0;
-                string statusLine;
-                while (true)
+                if (!await reader.EnsureBufferedAsync(ct).ConfigureAwait(false))
                 {
-                    if (!await reader.EnsureBufferedAsync(ct).ConfigureAwait(false))
-                    {
-                        throw new Http11ResponseException(
-                            Http11FailureKind.ClosedBeforeStatusLine,
-                            ClosedBeforeStatusLineMessage);
-                    }
-
-                    statusLine = await reader.ReadLineAsync(ct, maxLineBytes).ConfigureAwait(false);
-                    if (statusLine.Length != 0)
-                        break;
-
-                    if (++leadingEmptyLines > MaxLeadingEmptyLines)
-                        throw Http11ResponseException.Malformed("Too many empty lines before the HTTP status line");
+                    throw new Http11ResponseException(
+                        Http11FailureKind.ClosedBeforeStatusLine,
+                        ClosedBeforeStatusLineMessage);
                 }
 
-                ParseStatusLine(statusLine, out var httpVersion, out var statusCode);
+                statusLine = await reader.ReadLinesAsync(default, s_parseStatusLine, ct, maxLineBytes)
+                    .ConfigureAwait(false);
+                if (statusLine.Length != 0)
+                    break;
 
-                scratch.RawHeaders.Clear();
-                // #647: the status line and every field line are charged their bytes plus CRLF, and
-                // a line past either cap fails before it is parsed or stored. Skipped leading empty
-                // lines and obs-fold continuation lines are charged too.
-                int totalHeaderBytes = (leadingEmptyLines * 2) + statusLine.Length + 2;
-                if (totalHeaderBytes > maxHeaderBytes)
-                    throw Http11ResponseException.LimitExceeded("Response headers exceed maximum size");
-
-                // RFC 9112 Section 5.2: a user agent replaces each obs-fold with SP before
-                // interpreting the message (#651). The field being read stays pending until the next
-                // field line or the end of the head, so a continuation line joins its value before
-                // anything (framing included) reads it. A continuation never creates a field and is
-                // not counted against MaxHeaderFieldCount; its bytes are.
-                string pendingName = null;
-                string pendingValue = null;
-                StringBuilder foldedValue = null;
-                bool pendingFolded = false;
-                while (true)
-                {
-                    var line = await reader.ReadLineAsync(ct, maxLineBytes).ConfigureAwait(false);
-                    if (line.Length == 0)
-                        break;
-
-                    totalHeaderBytes += line.Length + 2;
-                    if (totalHeaderBytes > maxHeaderBytes)
-                        throw Http11ResponseException.LimitExceeded("Response headers exceed maximum size");
-
-                    if (HttpFieldSyntax.IsOws(line[0]))
-                    {
-                        // RFC 9112 Section 2.2: whitespace between the start-line and the first
-                        // field line is invalid; it is not a fold of anything.
-                        if (pendingName == null)
-                        {
-                            throw Http11ResponseException.Malformed(
-                                "Whitespace-led line before the first response header field");
-                        }
-
-                        if (!pendingFolded)
-                        {
-                            foldedValue ??= new StringBuilder();
-                            foldedValue.Clear();
-                            foldedValue.Append(pendingValue);
-                            pendingFolded = true;
-                        }
-
-                        AppendObsFoldContinuation(foldedValue, line);
-                        continue;
-                    }
-
-                    if (pendingName != null)
-                    {
-                        AddResponseHeader(scratch.RawHeaders, pendingName, pendingValue, pendingFolded ? foldedValue : null);
-                        pendingFolded = false;
-                    }
-
-                    if (scratch.RawHeaders.Count >= MaxHeaderFieldCount)
-                        throw Http11ResponseException.LimitExceeded("Response header field count exceeds maximum");
-
-                    ParseResponseHeaderLine(line, out pendingName, out pendingValue);
-                }
-
-                if (pendingName != null)
-                    AddResponseHeader(scratch.RawHeaders, pendingName, pendingValue, pendingFolded ? foldedValue : null);
-
-                var headers = new HttpHeaders(scratch.RawHeaders.Count);
-                foreach (var (n, v) in scratch.RawHeaders)
-                    headers.Add(n, v);
-
-                bool isHttp10 = string.Equals(httpVersion, Http10Version, StringComparison.Ordinal);
-                RecordDualFraming(headers, context);
-                var framing = DetermineBodyKind(requestMethod, statusCode, isHttp10, headers);
-                if (framing.DiscardsContentLength)
-                    headers.Remove("Content-Length");
-
-                bool keepAlive = IsKeepAlive(httpVersion, headers);
-                if (framing.Kind == Http11ResponseBodyKind.ReadToEnd || framing.IsFaulty)
-                    keepAlive = false;
-
-                // RFC 9110 sec 15.2.2 / sec 7.8: after a 101 the connection speaks the protocol
-                // named in Upgrade, so it can never carry another HTTP/1.1 request.
-                if (statusCode == 101)
-                    keepAlive = false;
-
-                head.StatusCode = statusCode;
-                head.Headers = headers;
-                head.KeepAlive = keepAlive;
-                head.IsHttp10 = isHttp10;
-                head.BodyKind = framing.Kind;
-                head.ContentLength = framing.ContentLength;
+                if (++leadingEmptyLines > MaxLeadingEmptyLines)
+                    throw Http11ResponseException.Malformed("Too many empty lines before the HTTP status line");
             }
-            finally
-            {
-                HeaderParseScratchPool.Return(scratch);
-            }
+
+            // #647: the status line and every field line are charged their bytes plus CRLF, and
+            // a line past either cap fails before it is parsed or stored. Skipped leading empty
+            // lines and obs-fold continuation lines are charged too.
+            int chargedBytes = (leadingEmptyLines * 2) + statusLine.Length + 2;
+            if (chargedBytes > maxHeaderBytes)
+                throw Http11ResponseException.LimitExceeded("Response headers exceed maximum size");
+
+            // The collection is created only now, with the size the buffered bytes show, and filled
+            // line by line (#645, #648).
+            int fieldLines = reader.CountBufferedFieldLines(MaxHeaderFieldCount, out bool isWholeHead);
+            var section = await ResponseFieldLines.ForHeaders(
+                    new HttpHeaders(isWholeHead ? fieldLines : Math.Max(fieldLines, DefaultHeaderFieldCapacity)),
+                    maxHeaderBytes,
+                    chargedBytes)
+                .ReadAsync(reader, ct, maxLineBytes)
+                .ConfigureAwait(false);
+            var headers = section.Complete();
+
+            int statusCode = statusLine.StatusCode;
+            bool isHttp10 = statusLine.IsHttp10;
+            RecordDualFraming(headers, context);
+            var framing = DetermineBodyKind(requestMethod, statusCode, isHttp10, headers);
+            if (framing.DiscardsContentLength)
+                headers.Remove("Content-Length");
+
+            bool keepAlive = IsKeepAlive(isHttp10, headers);
+            if (framing.Kind == Http11ResponseBodyKind.ReadToEnd || framing.IsFaulty)
+                keepAlive = false;
+
+            // RFC 9110 sec 15.2.2 / sec 7.8: after a 101 the connection speaks the protocol
+            // named in Upgrade, so it can never carry another HTTP/1.1 request.
+            if (statusCode == 101)
+                keepAlive = false;
+
+            head.StatusCode = statusCode;
+            head.Headers = headers;
+            head.KeepAlive = keepAlive;
+            head.IsHttp10 = isHttp10;
+            head.BodyKind = framing.Kind;
+            head.ContentLength = framing.ContentLength;
         }
 
         /// <summary>The framing <see cref="DetermineBodyKind"/> decided for one response head.</summary>
@@ -505,7 +455,7 @@ namespace TurboHTTP.Transport.Http1
             }
         }
 
-        private static bool IsKeepAlive(string httpVersion, HttpHeaders headers)
+        private static bool IsKeepAlive(bool isHttp10, HttpHeaders headers)
         {
             bool sawKeepAliveToken = false;
             var options = new HttpFieldListTokenizer(headers.GetFieldValues("Connection"));
@@ -522,128 +472,76 @@ namespace TurboHTTP.Transport.Http1
             if (sawKeepAliveToken)
                 return true;
 
-            // HTTP/1.1 defaults to keep-alive; HTTP/1.0 defaults to close. ParseStatusLine only
-            // admits exactly "HTTP/1.0" or "HTTP/1.1" (RFC 9112 Section 2.3).
-            return string.Equals(httpVersion, Http11Version, StringComparison.Ordinal);
+            // HTTP/1.1 defaults to keep-alive; HTTP/1.0 defaults to close (RFC 9112 Section 9.3).
+            return !isHttp10;
+        }
+
+        // Length: the line's bytes without its terminator; 0 is an empty line and leaves the rest unset.
+        private readonly struct StatusLine
+        {
+            internal StatusLine(int length, int statusCode, bool isHttp10)
+            {
+                Length = length;
+                StatusCode = statusCode;
+                IsHttp10 = isHttp10;
+            }
+
+            internal int Length { get; }
+
+            internal int StatusCode { get; }
+
+            internal bool IsHttp10 { get; }
         }
 
         // The status-line rule is shared with the WebSocket handshake (#1153): RFC 9112 Section 2.3
         // HTTP-version (exactly HTTP/1.0, or HTTP/1.1..HTTP/1.9 processed as HTTP/1.1 per RFC 9110
-        // Section 2.5) and a three-digit status code.
-        private static void ParseStatusLine(string statusLine, out string httpVersion, out int statusCode)
+        // Section 2.5) and a three-digit status code. It reads chars, so the Latin-1 bytes are widened
+        // on the stack; no string is made.
+        private static bool ParseStatusLine(ref StatusLine result, byte[] source, int offset, int length, int maxLength)
         {
-            if (!HttpResponseHeadReader.TryParseStatusLine(statusLine.AsSpan(), out bool isHttp10, out statusCode, out _, out var error))
+            int lineLength = BufferedStreamReader.GetTextLineLength(source, offset, length, maxLength);
+            if (lineLength == 0)
+                return true;
+
+            Span<char> line = lineLength <= MaxStackStatusLineChars
+                ? stackalloc char[MaxStackStatusLineChars]
+                : new char[lineLength];
+            line = line.Slice(0, lineLength);
+            for (int i = 0; i < line.Length; i++)
+                line[i] = (char)source[offset + i];
+
+            if (!HttpResponseHeadReader.TryParseStatusLine(line, out bool isHttp10, out int statusCode, out _, out var error))
                 throw Http11ResponseException.Malformed(error);
 
-            httpVersion = isHttp10 ? Http10Version : Http11Version;
+            result = new StatusLine(lineLength, statusCode, isHttp10);
+            return true;
         }
 
         /// <summary>
-        /// Parses one response header field line (RFC 9112 Section 5) and rejects it unless
-        /// <see cref="ResponseFieldValidator"/> accepts it. A header field is never dropped.
+        /// The field lines of one header section or of the trailer section of one chunked response (RFC 9112
+        /// Sections 5 and 7.1.2), parsed from the reader's bytes and added to the collection one by one.
+        /// One rule covers both sections (#888): a malformed line fails the response with
+        /// <see cref="Http11FailureKind.MalformedResponse"/>, never skipped: a missing colon, an empty name,
+        /// whitespace between name and colon (Section 5.1). Every line's bytes plus CRLF count against the
+        /// byte limit of the section (#647, #644) and every field against <see cref="MaxHeaderFieldCount"/>.
+        /// <para>RFC 9112 Section 5.2: a user agent replaces each obs-fold with SP before interpreting the
+        /// message (headers #651, trailers #1430). The field being read stays pending until the next field
+        /// line or the end of the section, so a continuation line joins its value before anything (framing
+        /// included) reads it. A continuation never creates a field and is not counted as one; with no field
+        /// to continue it is rejected (Section 2.2).</para>
+        /// <para>Name and value rules are <see cref="ResponseFieldValidator"/>'s; the only difference between
+        /// the sections is its verdict for a well-formed prohibited trailer: dropped, with its continuation
+        /// lines. Messages never echo the line.</para>
+        /// A mutable struct owned by the one reading flow; an empty trailer section allocates nothing.
         /// </summary>
-        private static void ParseResponseHeaderLine(string line, out string name, out string value)
+        internal struct ResponseFieldLines
         {
-            ParseFieldLine(line, ResponseFieldSection.Header, out name, out value);
-            if (ResponseFieldValidator.Validate(name, value, ResponseFieldProtocol.Http11,
-                    ResponseFieldSection.Header, out var reason) != ResponseFieldVerdict.Accept)
-            {
-                throw Http11ResponseException.Malformed("Response header " + reason);
-            }
-        }
+            // Cached: a method group conversion allocates a delegate per call in C# 9.
+            private static readonly BufferedStreamReader.LineParser<ResponseFieldLines> s_addLine = AddLine;
 
-        /// <summary>
-        /// Appends one obs-fold continuation line to a field value: the fold becomes one SP and the
-        /// line's surrounding OWS is dropped (RFC 9112 Section 5.2). A whitespace-only line adds nothing.
-        /// </summary>
-        private static void AppendObsFoldContinuation(StringBuilder value, string line)
-        {
-            var continuation = HttpFieldSyntax.TrimOws(line.AsSpan());
-            if (continuation.Length == 0)
-                return;
-
-            if (value.Length != 0)
-                value.Append(' ');
-            value.Append(continuation);
-        }
-
-        /// <summary>
-        /// Adds one parsed header field. A field joined from obs-fold continuation lines
-        /// (<paramref name="foldedValue"/> non-null) is validated again as a whole, since its
-        /// continuation text was never checked (RFC 9112 Section 5.2, #651).
-        /// </summary>
-        private static void AddResponseHeader(
-            List<(string Name, string Value)> rawHeaders,
-            string name,
-            string value,
-            StringBuilder foldedValue)
-        {
-            if (foldedValue != null)
-            {
-                value = foldedValue.ToString();
-                if (ResponseFieldValidator.Validate(name, value, ResponseFieldProtocol.Http11,
-                        ResponseFieldSection.Header, out var reason) != ResponseFieldVerdict.Accept)
-                {
-                    throw Http11ResponseException.Malformed("Response header " + reason);
-                }
-            }
-
-            rawHeaders.Add((name, value));
-        }
-
-        /// <summary>
-        /// Splits one header or trailer field line. One rule covers both sections (RFC 9112
-        /// Sections 5 and 7.1.2, #888): they share the field-line grammar, so a malformed line fails
-        /// the response with <see cref="Http11FailureKind.MalformedResponse"/> in either section,
-        /// never skipped: a missing colon, an empty name, whitespace between name and colon
-        /// (Section 5.1). Both sections unfold obs-fold continuation lines into the previous field
-        /// before they reach here (Section 5.2: headers #651, trailers #1430), and both reject a
-        /// whitespace-led line that has no field to continue (Section 2.2), so a whitespace-led line
-        /// reaching here is rejected as well. The value has its OWS removed. Name and value rules
-        /// are <see cref="ResponseFieldValidator"/>'s; the only difference between the sections is
-        /// its verdict for a well-formed prohibited trailer (dropped, never a header). Messages
-        /// never echo the line.
-        /// </summary>
-        private static void ParseFieldLine(string line, ResponseFieldSection section, out string name, out string value)
-        {
-            // The grammar is shared with the WebSocket handshake (HttpFieldSyntax, #1153).
-            if (!HttpFieldSyntax.TrySplitFieldLine(line.AsSpan(), section == ResponseFieldSection.Trailer,
-                    out name, out value, out var error))
-            {
-                throw Http11ResponseException.Malformed(error);
-            }
-        }
-
-        // A well-formed prohibited trailer is dropped (ResponseFieldValidator); a rejected one fails the response.
-        private static void AddResponseTrailerField(HttpHeaders trailers, string name, string value)
-        {
-            switch (ResponseFieldValidator.Validate(name, value, ResponseFieldProtocol.Http11,
-                        ResponseFieldSection.Trailer, out var reason))
-            {
-                case ResponseFieldVerdict.Accept:
-                    trailers.Add(name, value);
-                    return;
-                case ResponseFieldVerdict.Drop:
-                    return;
-                default:
-                    throw Http11ResponseException.Malformed("Response trailer " + reason);
-            }
-        }
-
-        /// <summary>
-        /// The trailer section of one chunked response (RFC 9112 Section 7.1.2), read by
-        /// <see cref="Http11BodyDecoder"/>. Trailer field lines follow the header
-        /// rules: an obs-fold continuation line is joined to the previous trailer with SP before the
-        /// value is validated (Section 5.2, #1430), so it never creates a field, and it is not counted
-        /// against <see cref="MaxHeaderFieldCount"/>; every line's bytes plus CRLF count against
-        /// the byte limit it is created with (#647, #644). A continuation with no previous trailer is
-        /// rejected. A prohibited trailer is dropped together with its continuation lines. A mutable
-        /// struct owned by the one reading flow; an empty section allocates nothing.
-        /// </summary>
-        internal struct ResponseTrailerSection
-        {
+            private readonly ResponseFieldSection _section;
             private readonly int _maxTotalBytes;
-            private HttpHeaders _trailers;
+            private HttpHeaders _fields;
             private int _totalBytes;
             private int _fieldCount;
             private string _pendingName;
@@ -651,61 +549,132 @@ namespace TurboHTTP.Transport.Http1
             private StringBuilder _foldedValue;
             private bool _pendingFolded;
 
-            internal ResponseTrailerSection(int maxTotalBytes)
+            private ResponseFieldLines(
+                ResponseFieldSection section,
+                HttpHeaders fields,
+                int maxTotalBytes,
+                int chargedBytes)
                 : this()
             {
+                _section = section;
+                _fields = fields;
                 _maxTotalBytes = maxTotalBytes;
+                _totalBytes = chargedBytes;
             }
 
-            /// <summary>Adds one trailer line (CRLF removed); the empty line ending the section is the caller's.</summary>
-            internal void AddLine(string line)
+            /// <summary>
+            /// Header lines added to <paramref name="headers"/>; <paramref name="chargedBytes"/> of
+            /// <paramref name="maxTotalBytes"/> are already used (the status line).
+            /// </summary>
+            internal static ResponseFieldLines ForHeaders(HttpHeaders headers, int maxTotalBytes, int chargedBytes) =>
+                new ResponseFieldLines(ResponseFieldSection.Header, headers, maxTotalBytes, chargedBytes);
+
+            /// <summary>Trailer lines; their collection is created with the first one.</summary>
+            internal static ResponseFieldLines ForTrailers(int maxTotalBytes) =>
+                new ResponseFieldLines(ResponseFieldSection.Trailer, null, maxTotalBytes, chargedBytes: 0);
+
+            private bool IsTrailer => _section == ResponseFieldSection.Trailer;
+
+            /// <summary>Reads the section up to and including its empty line; <see cref="Complete"/> the result.</summary>
+            internal ValueTask<ResponseFieldLines> ReadAsync(
+                BufferedStreamReader reader,
+                CancellationToken ct,
+                int maxLineBytes) =>
+                reader.ReadLinesAsync(this, s_addLine, ct, maxLineBytes);
+
+            /// <summary>Ends the section and returns its fields.</summary>
+            internal HttpHeaders Complete()
             {
-                if (string.IsNullOrEmpty(line))
-                    throw new ArgumentException("A trailer line is never empty.", nameof(line));
+                FlushPending();
+                return IsTrailer && (_fields == null || _fields.Count == 0)
+                    ? HttpHeaders.Empty
+                    : _fields;
+            }
 
-                _totalBytes += line.Length + 2;
+            private static bool AddLine(ref ResponseFieldLines section, byte[] source, int offset, int length, int maxLength)
+            {
+                int lineLength = BufferedStreamReader.GetTextLineLength(source, offset, length, maxLength);
+                if (lineLength == 0)
+                    return true;
+
+                section.AddLine(source, offset, lineLength);
+                return false;
+            }
+
+            private void AddLine(byte[] source, int offset, int length)
+            {
+                _totalBytes += length + 2;
                 if (_totalBytes > _maxTotalBytes)
-                    throw Http11ResponseException.LimitExceeded("Response trailers exceed maximum size");
-
-                if (HttpFieldSyntax.IsOws(line[0]))
                 {
-                    // RFC 9112 Section 5.2: an obs-fold continues the previous field; with no
-                    // previous trailer it continues nothing and is invalid (as in Section 2.2).
-                    if (_pendingName == null)
-                    {
-                        throw Http11ResponseException.Malformed(
-                            "Whitespace-led line before the first response trailer field");
-                    }
+                    throw Http11ResponseException.LimitExceeded(
+                        IsTrailer ? "Response trailers exceed maximum size" : "Response headers exceed maximum size");
+                }
 
-                    if (!_pendingFolded)
-                    {
-                        _foldedValue ??= new StringBuilder();
-                        _foldedValue.Clear();
-                        _foldedValue.Append(_pendingValue);
-                        _pendingFolded = true;
-                    }
-
-                    AppendObsFoldContinuation(_foldedValue, line);
+                var line = new ReadOnlySpan<byte>(source, offset, length);
+                if (HttpFieldSyntax.IsOws((char)line[0]))
+                {
+                    AddContinuation(line);
                     return;
                 }
 
                 FlushPending();
                 if (++_fieldCount > MaxHeaderFieldCount)
-                    throw Http11ResponseException.LimitExceeded("Response trailer field count exceeds maximum");
+                {
+                    throw Http11ResponseException.LimitExceeded(
+                        IsTrailer
+                            ? "Response trailer field count exceeds maximum"
+                            : "Response header field count exceeds maximum");
+                }
 
-                ParseFieldLine(line, ResponseFieldSection.Trailer, out _pendingName, out _pendingValue);
+                if (!HttpFieldSyntax.TrySplitFieldLineOctets(line, IsTrailer,
+                        out int nameLength, out int valueStart, out int valueLength, out var error))
+                {
+                    throw Http11ResponseException.Malformed(error);
+                }
+
+                var name = Http11FieldNames.GetString(source, offset, nameLength);
+                var value = valueLength == 0
+                    ? string.Empty
+                    : EncodingHelper.Latin1.GetString(source, offset + valueStart, valueLength);
+
+                // A header fails on its own line. A trailer is validated once, when it is added.
+                if (!IsTrailer)
+                    Validate(name, value);
+
+                _pendingName = name;
+                _pendingValue = value;
             }
 
-            /// <summary>Ends the section (its empty line was read) and returns the kept trailers.</summary>
-            internal HttpHeaders Complete()
+            // The fold becomes one SP and the line's surrounding OWS is dropped (RFC 9112 Section 5.2). A
+            // whitespace-only line adds nothing.
+            private void AddContinuation(ReadOnlySpan<byte> line)
             {
-                FlushPending();
-                return _trailers == null || _trailers.Count == 0
-                    ? HttpHeaders.Empty
-                    : _trailers;
+                if (_pendingName == null)
+                {
+                    throw Http11ResponseException.Malformed(
+                        IsTrailer
+                            ? "Whitespace-led line before the first response trailer field"
+                            : "Whitespace-led line before the first response header field");
+                }
+
+                if (!_pendingFolded)
+                {
+                    _foldedValue ??= new StringBuilder();
+                    _foldedValue.Clear();
+                    _foldedValue.Append(_pendingValue);
+                    _pendingFolded = true;
+                }
+
+                var continuation = HttpFieldSyntax.TrimOwsOctets(line);
+                if (continuation.Length == 0)
+                    return;
+
+                if (_foldedValue.Length != 0)
+                    _foldedValue.Append(' ');
+                foreach (byte b in continuation)
+                    _foldedValue.Append((char)b);
             }
 
-            // The joined value is validated as a whole: continuation text was never checked.
             private void FlushPending()
             {
                 if (_pendingName == null)
@@ -713,11 +682,32 @@ namespace TurboHTTP.Transport.Http1
 
                 var name = _pendingName;
                 var value = _pendingFolded ? _foldedValue.ToString() : _pendingValue;
+
+                // A joined value is validated as a whole: continuation text was never checked.
+                bool isKept = (!IsTrailer && !_pendingFolded) || Validate(name, value);
                 _pendingName = null;
                 _pendingValue = null;
                 _pendingFolded = false;
-                _trailers ??= new HttpHeaders();
-                AddResponseTrailerField(_trailers, name, value);
+                if (!isKept)
+                    return;
+
+                _fields ??= new HttpHeaders();
+                _fields.Add(name, value);
+            }
+
+            // False: a well-formed prohibited trailer, which is dropped. A rejected field fails the response.
+            private bool Validate(string name, string value)
+            {
+                switch (ResponseFieldValidator.Validate(name, value, ResponseFieldProtocol.Http11, _section, out var reason))
+                {
+                    case ResponseFieldVerdict.Accept:
+                        return true;
+                    case ResponseFieldVerdict.Drop:
+                        return false;
+                    default:
+                        throw Http11ResponseException.Malformed(
+                            (IsTrailer ? "Response trailer " : "Response header ") + reason);
+                }
             }
         }
     }
