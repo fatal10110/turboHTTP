@@ -57,6 +57,15 @@ namespace TurboHTTP.Core
         /// A request created via <see cref="UHttpClient.CreateRequest"/> is itself disposed when its
         /// send completes (see <see cref="UHttpRequest"/>), so treat the returned reference as read-only
         /// context for the response and do not mutate or re-send it.
+        /// <para>After a followed redirect this is the request of the last hop, and its
+        /// <see cref="UHttpRequest.Content"/> is the body that hop sent. When an interceptor gave the hop that body
+        /// (<see cref="UHttpRequest.WithLeasedBody(System.Buffers.IMemoryOwner{byte}, int)"/>,
+        /// <see cref="UHttpRequest.WithStreamBody"/>), it was released when the dispatch of the hop ended:
+        /// <c>Content</c> still returns it, and its <see cref="UHttpRequestBody.IsEmpty"/> and
+        /// <see cref="UHttpRequestBody.Length"/> stay valid, but its data is gone
+        /// (<see cref="UHttpRequest.TryGetBufferedContent"/> throws <see cref="ObjectDisposedException"/> for a
+        /// leased body, and a stream is closed unless it was passed with <c>leaveOpen</c>). A body the hop shares
+        /// with the request that was sent is released with that request, not with the hop.</para>
         /// </remarks>
         public UHttpRequest Request
         {

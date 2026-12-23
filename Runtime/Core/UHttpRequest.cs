@@ -68,6 +68,10 @@ namespace TurboHTTP.Core
         /// <summary> Gets the headers associated with this request. </summary>
         public HttpHeaders Headers => _headers;
         /// <summary> Gets the request body model. </summary>
+        /// <remarks>
+        /// On <see cref="UHttpResponse.Request"/> the body may be released already; see the remarks there.
+        /// </remarks>
+        /// <exception cref="ObjectDisposedException">This request was disposed.</exception>
         public UHttpRequestBody Content
         {
             get
@@ -899,6 +903,21 @@ namespace TurboHTTP.Core
 
             source._ownsContent = false;
             _ownsContent = true;
+        }
+
+        /// <summary>
+        /// Disposes the body this request owns and leaves the request itself usable: <see cref="Content"/> keeps
+        /// returning that body (#1763). A body shared with another request is not touched. Call it once the
+        /// dispatch of this request has returned.
+        /// </summary>
+        /// <remarks>
+        /// Writes no field, because the caller may hold this request already (<see cref="UHttpResponse.Request"/>)
+        /// and read or dispose it on another thread; disposing the body twice is a no-op.
+        /// </remarks>
+        internal void ReleaseOwnedContent()
+        {
+            if (_ownsContent)
+                _content?.Dispose();
         }
 
         private void TryCompleteLease()
