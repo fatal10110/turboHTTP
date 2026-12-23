@@ -210,7 +210,9 @@ using var response2 = await client.Post(url).WithJsonBody(data).SendBufferedAsyn
 ### JSON serializers
 
 Every JSON helper (`AsJson<T>`, `TryAsJson`, `WithJsonBody`, `GetJsonAsync`/`PostJsonAsync`/..., the mocks,
-`GetJsonCoroutine<T>`, `JsonWebSocketSerializer<T>`) goes through `JsonSerializer.Default`:
+`GetJsonCoroutine<T>`, `JsonWebSocketSerializer<T>`) goes through `JsonSerializer.Default` (a
+`JsonWebSocketSerializer<T>` that was given its own serialize and deserialize functions,
+`new JsonWebSocketSerializer<T>(serialize, deserialize)`, uses those instead):
 
 - **At startup** (TurboHTTP.Complete's bootstrap, every platform except WebGL, where builds need the
   `TURBOHTTP_ALLOW_WEBGL_BUILD` opt-out and TurboHTTP.Complete is not compiled) the default is
@@ -329,10 +331,10 @@ The client disposes these interceptors only when `DisposeInterceptors` is `true`
 
 | Value | Meaning |
 | :--- | :--- |
-| `NetworkError` | Connection failed (DNS, refused, reset), a bounded size was exceeded on the wire, or a `gzip`/`deflate` body is truncated or corrupt (retryable; it was `Unknown` before) |
+| `NetworkError` | Connection failed (DNS, refused, reset), an HTTP/2 header block is so large that it ends the whole connection, or a `gzip`/`deflate` body is truncated or corrupt (retryable; it was `Unknown` before) |
 | `Timeout` | A timeout expired: the request timeout, `ConnectTimeout` (including DNS), the WebSocket handshake timeout, `StreamingResponseIdleTimeoutMs` on a streamed body, or a `ConcurrencyLimiter.MaxWait` permit wait. The 30-second TLS handshake bound is a retryable `NetworkError`, not `Timeout` |
 | `HttpError` | HTTP error status (4xx, 5xx), raised by `EnsureSuccessStatusCode()`, and a failed proxy CONNECT (see below) |
-| `LimitExceeded` | Not retryable. A size limit configured on the client was exceeded: a buffered response over `MaxBufferedResponseBodySize` and a body over the HTTP/2 `Http2.MaxResponseBodySize` cap fail with it (both were `NetworkError` before), and so does a decompressed body over the decompression limit (or a bound derived from it; it was `Unknown` before). An HTTP/1.1 response over a limit of the [HTTP/1.1 response limits](Modules/Transport.md#http11-response-limits) fails with it too (it was `NetworkError` before), and so does a `ConcurrencyLimiter` call when `MaxQueueLength` waiters are already queued. Raise the limit or use `SendStreamingAsync` |
+| `LimitExceeded` | Not retryable. A size limit configured on the client was exceeded: a buffered response over `MaxBufferedResponseBodySize` and a body over the HTTP/2 `Http2.MaxResponseBodySize` cap fail with it (both were `NetworkError` before), and so does a decompressed body over the decompression limit (or a bound derived from it; it was `Unknown` before). An HTTP/1.1 response over a limit of the [HTTP/1.1 response limits](Modules/Transport.md#http11-response-limits) fails with it too (it was `NetworkError` before), and so does a `ConcurrencyLimiter` call when `MaxQueueLength` waiters are already queued. So do an HTTP/2 header or trailer list over `Http2.MaxHeaderListSize`, too many interim (1xx) responses on an HTTP/2 stream, and a proxy CONNECT reply over a line, header block or interim limit (all were a retryable `NetworkError` before). Raise the limit, where it is configurable, or use `SendStreamingAsync` for a body limit |
 | `CertificateError` | TLS certificate rejection only (the platform or the certificate verifier rejected the server's chain or name, or the server rejected the client certificate). Other TLS handshake failures are a non-retryable `Unknown` whose `Message` carries the provider detail (the inner exception is a `TlsHandshakeException` with a `Category`); a TLS backend missing from the build is `InvalidRequest` |
 | `Cancelled` | Not retryable. Raised only when background networking's expiry (not your token) ended a request that was not queued; the inner exception is the `OperationCanceledException`. Cancelling through your `CancellationToken` throws `OperationCanceledException` |
 | `InvalidRequest` | Bad request configuration (for example a refused cleartext request, a URI path or query with a raw space, control or non-ASCII character, or a request-trailer provider that throws). On HTTP/2 as on HTTP/1.1, a request body source that fails to open or read, or that ends before its declared `Content-Length`, is `InvalidRequest`: it is not retryable and the source's exception is the cause. A redirect that `RedirectInterceptor` refuses to follow is `InvalidRequest` too: `UHttpError.RedirectRefusal` says why (`HopLimitExceeded`, `LoopDetected`, `HttpsDowngrade`, `NonReplayableBody` or `InvalidLocation`; new values may be added) and is `null` on every other error |
@@ -340,7 +342,7 @@ The client disposes these interceptors only when `DisposeInterceptors` is `true`
 
 Disposing the transport (or a client that owns it) while a response is in flight is `NetworkError`, never `Timeout`; `Timeout` is raised only when a timeout expired.
 
-A failed proxy CONNECT is an error, not a response. A 407 the client cannot answer is `InvalidRequest` with `StatusCode` 407; any other non-2xx reply is `HttpError` with the proxy's `StatusCode` (not retryable, except 500, 502, 503 and 504, which are); before, these were `NetworkError`. `UHttpError.ResponseHeaders` holds a copy of the proxy's reply headers (for example `Retry-After`) with credential-bearing values replaced by `[REDACTED]`. The client accepts up to 10 interim 1xx responses before the CONNECT reply.
+A failed proxy CONNECT is an error, not a response. A 407 the client cannot answer is `InvalidRequest` with `StatusCode` 407; any other non-2xx reply is `HttpError` with the proxy's `StatusCode` (not retryable, except 500, 502, 503 and 504, which are); before, these were `NetworkError`. `UHttpError.ResponseHeaders` holds a copy of the proxy's reply headers (for example `Retry-After`) with credential-bearing values replaced by `[REDACTED]`. The client accepts up to 10 interim 1xx responses before the CONNECT reply. A reply over a line, header block or interim limit is a non-retryable `LimitExceeded`.
 
 `UHttpException.ToString()` prints the structured `[Type] (HTTP n) Message` line, then the inner exception and the stack trace.
 

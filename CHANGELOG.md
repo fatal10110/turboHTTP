@@ -92,6 +92,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The connection pool reuses the most recently returned idle connection first, so surplus connections reach
   `ConnectionIdleTimeout` and close.
 - An entry returned by `MemoryCacheStorage.GetAsync` is read-only; use `CacheEntry.Clone()` to change one.
+- An HTTP/2 header or trailer list over `Http2Options.MaxHeaderListSize`, too many interim responses on an HTTP/2
+  stream, and a proxy CONNECT reply over a line, header block or interim limit fail with a non-retryable
+  `UHttpErrorType.LimitExceeded` instead of a retryable `NetworkError`, also for a WebSocket tunnel. The HTTP/2
+  messages start with "HTTP/2 response exceeds a client limit: ".
+- The `RetryAttempt` state and timeline event start with the second attempt; before it,
+  `GetState<int>("RetryAttempt")` returns 0 instead of 1.
+- A redirect hop that keeps the method (such as 307 or 308) sends the body of the original request instead of a
+  copy, so `response.Request` shares it: a leased body is not readable there after the request was released.
+- A stale-while-revalidate revalidation no longer downloads a replacement body the cache will not store. A
+  storable response above the storage's own body limit is not copied for the cache, and the entries it
+  supersedes are removed without waiting for its body.
+- `CookieJar` calls the `isPublicSuffix` predicate outside its lock, possibly on several threads at once and also
+  for cookies it then ignores. A predicate that throws leaves the jar unchanged.
+- A WebSocket fragment over the message-size or fragment-count limit, or a continuation frame with RSV1, fails
+  on its header, before the payload is read. The close codes are unchanged.
+- HTTP/1.1 writes each chunk of a streamed request body in one stream write and sends a ready first read with the
+  head (up to `SmallBufferedRequestThresholdBytes`). A chunk holds at most `DefaultStreamingSendBufferBytes`, also when that is not a power of two.
+- `DefaultStreamingReceiveBufferBytes` is now the exact bound of one HTTP/1.1 drain read and sizes no buffer.
 
 ### Added
 - `PluginContext.RegisterInterceptor(IHttpInterceptor, InterceptorPlacement)` and `InterceptorPlacement`.
@@ -132,6 +150,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `TcpConnectionPool(ConnectionPoolOptions, TlsBackend)`: transports can share a pool they do not own.
 - `StreamingOptions.MaxHttp11FieldLineBytes`, `MaxHttp11HeaderBytes`, `MaxHttp11TrailerBytes` and
   `MaxHttp11InterimResponses`.
+- `CacheInterceptor.InvalidateAsync(Uri, CancellationToken)` and `ClearAsync(CancellationToken)`.
+- `ICacheStorageLimits` (`MaxEntryBodyBytes`): an `ICacheStorage` reports the largest body it keeps.
+  `MemoryCacheStorage` implements it.
+- `JsonWebSocketSerializer<T>(Func<T, string> serialize, Func<string, T> deserialize)`: a serializer of its own
+  instead of the registered one.
 
 ### Fixed
 - `PooledBuffer<T>.Memory` throws `ObjectDisposedException` after `Dispose` in release builds.
@@ -174,6 +197,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HTTP/2 repeats a request once without `Expect: 100-continue` after an early 417, like HTTP/1.1 (#391).
 - A response body read that starts after its transport was disposed fails with `NetworkError`.
 - Discarding an intermediate response no longer fails when the body's `Abort` throws.
+- Over HTTP/2, a failure of the upload after the response started (a lost connection, a body source that throws,
+  the deadline) is reported only through the response body; an `IHttpHandler` no longer also gets
+  `OnResponseError` after `OnResponseStart`.
+- `WithFileBody` fails the send of a file that changed size instead of sending a truncated file, sends the whole
+  target of a symbolic link, and reports an unreadable file when the body is created.
+- A streamed HTTP/1.1 request body whose source returns an invalid read count fails the request instead of
+  writing past the buffer or the `Content-Length`.
+- On Mono, a URI with a malformed punycode host label no longer lets an `IndexOutOfRangeException` escape; it is
+  rejected like any other host without an A-label form.
 
 ## [1.1.1] - 2026-12-14
 

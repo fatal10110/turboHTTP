@@ -149,6 +149,8 @@ await ws.SendAsync(data);                                // binary frame
 await ws.SendAsync(new ReadOnlyMemory<byte>(data, 0, 2));
 ```
 
+A send does not move its work to another thread: UTF-8 encoding, compression (with permessage-deflate negotiated) and masking run on the calling thread until the send first has to wait, for another send or for a stream write, and all of it does when nothing waits. The time grows with the message, so do not send a large message from the Unity main thread, also not through `UnityWebSocketClient`; send it from a thread-pool thread.
+
 ### Receiving
 
 Pull messages with `ReceiveAsync` (one message) or `ReceiveAllAsync` (an async stream). A `WebSocketMessage` holds a leased payload buffer and is `IDisposable`: dispose it once you have consumed it. `ReceiveAllAsync` holds the receive side of the client from the start of an enumeration until the enumerator is disposed (the `await foreach` ends); creating the sequence takes nothing.
