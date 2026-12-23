@@ -137,7 +137,9 @@ namespace TurboHTTP.Tests.Files
             AssertAsync.Run(async () =>
             {
                 var progress = await DownloadWithContentLength(contentLength);
-                Assert.AreEqual(0L, progress.Last.TotalBytes, "Content-Length is 1*DIGIT (RFC 9110 section 8.6)");
+                Assert.AreEqual(
+                    0L, progress.Snapshot()[0].TotalBytes, "Content-Length is 1*DIGIT (RFC 9110 section 8.6)");
+                Assert.AreEqual(10L, progress.Last.TotalBytes, "the final report has the size of the file (#1023)");
                 Assert.AreEqual(10L, progress.Last.BytesDownloaded);
             });
         }
