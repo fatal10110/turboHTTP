@@ -218,7 +218,7 @@ namespace TurboHTTP.Tests.Transport
             sb.Append("Content-Length: 0\r\n\r\n");
 
             var ex = AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(sb.ToString()));
-            Assert.AreEqual(Http11FailureKind.MalformedResponse, ex.Kind);
+            Assert.AreEqual(Http11FailureKind.LimitExceeded, ex.Kind);
             Assert.AreEqual("Response headers exceed maximum size", ex.Message);
         }
 

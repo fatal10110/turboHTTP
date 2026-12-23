@@ -26,6 +26,8 @@ namespace TurboHTTP.Transport.Http1
 
         private readonly BufferedStreamReader _reader;
         private readonly Http11ResponseBodyKind _bodyKind;
+        private readonly int _maxTrailerLineBytes;
+        private readonly int _maxTrailerBytes;
 
         private long _remainingContentLength; // Interlocked: the owner's dispose-drain policy reads it
         private long _chunkBytesRemaining;
@@ -36,15 +38,19 @@ namespace TurboHTTP.Transport.Http1
 
         /// <summary>
         /// Creates a decoder that takes ownership of <paramref name="reader"/>, which must be in its body
-        /// phase (<see cref="BufferedStreamReader.BeginBody"/>).
+        /// phase (<see cref="BufferedStreamReader.BeginBody"/>). <paramref name="options"/> sets the
+        /// trailer limits (#644); null applies their defaults.
         /// </summary>
         internal Http11BodyDecoder(
             BufferedStreamReader reader,
             Http11ResponseBodyKind bodyKind,
-            long? contentLength)
+            long? contentLength,
+            StreamingOptions options = null)
         {
             _reader = reader ?? throw new ArgumentNullException(nameof(reader));
             _bodyKind = bodyKind;
+            _maxTrailerLineBytes = options?.MaxHttp11FieldLineBytes ?? StreamingOptions.DefaultMaxHttp11FieldLineBytes;
+            _maxTrailerBytes = options?.MaxHttp11TrailerBytes ?? StreamingOptions.DefaultMaxHttp11TrailerBytes;
             if (bodyKind == Http11ResponseBodyKind.ContentLength)
                 _remainingContentLength = contentLength.GetValueOrDefault();
 
@@ -77,7 +83,7 @@ namespace TurboHTTP.Transport.Http1
         /// Decodes body bytes into <paramref name="destination"/>; 0 at the end of the message.
         /// <paramref name="readToken"/> bounds every reader operation; a read it cancelled surfaces as
         /// <see cref="OperationCanceledException"/> carrying <paramref name="callerToken"/> when that one
-        /// fired (#345). Truncation is an <see cref="IOException"/>, malformed framing an
+        /// fired (#345). Truncation is an <see cref="IOException"/>, malformed framing or an exceeded limit an
         /// <see cref="Http11ResponseException"/>.
         /// </summary>
         internal ValueTask<int> ReadAsync(
@@ -206,12 +212,12 @@ namespace TurboHTTP.Transport.Http1
         {
             // ResponseTrailerSection applies the caps (#647), obs-fold unfolding (#1430) and
             // ResponseFieldValidator verdicts (a malformed line throws, a prohibited trailer is dropped).
-            var section = default(Http11ResponseParser.ResponseTrailerSection);
+            var section = new Http11ResponseParser.ResponseTrailerSection(_maxTrailerBytes);
             while (true)
             {
                 // RFC 9112 Section 7.1: the trailer section ends with an empty line.
                 var line = await AwaitReaderOperationAsync(
-                        _reader.ReadLineAsync(readToken, Http11ResponseParser.MaxHeaderLineLength),
+                        _reader.ReadLineAsync(readToken, _maxTrailerLineBytes),
                         readToken,
                         callerToken)
                     .ConfigureAwait(false);

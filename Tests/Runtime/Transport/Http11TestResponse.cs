@@ -45,7 +45,7 @@ namespace TurboHTTP.Tests.Transport
         }
 
         /// <summary>
-        /// Reads a response. The body source reports a fault as a NetworkError; this checks that mapping and
+        /// Reads a response. The body source reports a fault through the shared mapping; this checks that mapping and
         /// rethrows the fault itself, so a test names one exception type whether the head or the body is at fault.
         /// </summary>
         internal static async Task<Http11TestResponse> ReadAsync(
@@ -71,7 +71,8 @@ namespace TurboHTTP.Tests.Transport
             catch (UHttpException ex) when (ex.HttpError.InnerException is IOException ||
                                             ex.HttpError.InnerException is Http11ResponseException)
             {
-                Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+                bool overLimit = ex.HttpError.InnerException is Http11ResponseException { Kind: Http11FailureKind.LimitExceeded };
+                Assert.AreEqual(overLimit ? UHttpErrorType.LimitExceeded : UHttpErrorType.NetworkError, ex.HttpError.Type);
                 ExceptionDispatchInfo.Capture(ex.HttpError.InnerException).Throw();
                 throw;
             }

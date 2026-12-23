@@ -82,26 +82,20 @@ namespace TurboHTTP.Transport.Http1
     /// </summary>
     internal static class Http11ResponseParser
     {
-        internal const int MaxHeaderLineLength = 8192;
-        internal const int MaxTotalTrailerBytes = 32 * 1024;
-        /// <summary>
-        /// Byte budget of one response head: the status line and every field line, each charged its
-        /// length plus a CRLF whatever terminator it used (#647). The budget is per head: each 1xx
-        /// interim head gets a fresh one. At most <see cref="Max1xxResponses"/> interim heads are read,
-        /// so the heads of one response total at most (Max1xxResponses + 1) times this, and only one
-        /// head's fields are held at a time.
-        /// </summary>
-        private const int MaxTotalHeaderBytes = 102400; // 100KB
-
         /// <summary>
         /// Most field lines one response head may carry (#647), with the per-head scope of
-        /// <see cref="MaxTotalHeaderBytes"/>. Bounds the parsed field list, not only its bytes:
+        /// <see cref="StreamingOptions.MaxHttp11HeaderBytes"/>. Bounds the parsed field list, not only its bytes:
         /// minimal "a:" lines would otherwise fit tens of thousands of fields in the byte budget.
         /// </summary>
         internal const int MaxHeaderFieldCount = 512;
 
         internal const string InvalidChunkSizeMessage = "Invalid chunk size";
-        internal const int Max1xxResponses = 10;
+
+        /// <summary>
+        /// Most interim 1xx heads read before a final one where no option sets it: HTTP/2 responses and
+        /// CONNECT replies. HTTP/1.1 responses use <see cref="StreamingOptions.MaxHttp11InterimResponses"/>.
+        /// </summary>
+        internal const int Max1xxResponses = StreamingOptions.DefaultMaxHttp11InterimResponses;
 
         /// <summary>
         /// Most empty lines skipped before a status line (RFC 9112 Section 2.2 asks a recipient to
@@ -118,13 +112,15 @@ namespace TurboHTTP.Transport.Http1
         /// <summary>
         /// Reads the final response head from <paramref name="stream"/>, skipping interim 1xx heads. The
         /// returned head owns a reader positioned at the body; <see cref="Http11ResponseBodySource"/>
-        /// takes the reader over and decodes the body.
+        /// takes the reader over and decodes the body. <paramref name="options"/> sets the head limits
+        /// (#644); null applies their defaults.
         /// </summary>
         internal static async Task<ParsedResponseHead> ParseHeadAsync(
             Stream stream,
             HttpMethod requestMethod,
             CancellationToken ct,
-            RequestContext context = null)
+            RequestContext context = null,
+            StreamingOptions options = null)
         {
             if (stream == null)
                 throw new ArgumentNullException(nameof(stream));
@@ -134,7 +130,8 @@ namespace TurboHTTP.Transport.Http1
             try
             {
                 reader = new BufferedStreamReader(stream);
-                head = await ParseHeadAsync(reader, requestMethod, ct, context).ConfigureAwait(false);
+                head = await ParseHeadAsync(reader, requestMethod, ct, context, options: options)
+                    .ConfigureAwait(false);
 
                 reader = null;
                 var toReturn = head;
@@ -153,7 +150,8 @@ namespace TurboHTTP.Transport.Http1
             HttpMethod requestMethod,
             CancellationToken ct,
             RequestContext context = null,
-            int initialInterim1xxCount = 0)
+            int initialInterim1xxCount = 0,
+            StreamingOptions options = null)
         {
             if (reader == null)
                 throw new ArgumentNullException(nameof(reader));
@@ -162,33 +160,50 @@ namespace TurboHTTP.Transport.Http1
             int interim1xxCount = initialInterim1xxCount;
             while (true)
             {
-                await ParseNextHeadAsync(head, requestMethod, ct, context).ConfigureAwait(false);
+                await ParseNextHeadAsync(head, requestMethod, ct, context, options).ConfigureAwait(false);
                 if (!head.IsInterim)
                 {
                     reader.BeginBody();
                     return head;
                 }
 
-                interim1xxCount++;
-                if (interim1xxCount > Max1xxResponses)
-                    throw Http11ResponseException.Malformed("Too many 1xx interim responses");
+                interim1xxCount = CountInterimResponse(interim1xxCount, options);
             }
+        }
+
+        /// <summary>
+        /// Counts one more interim 1xx head; fails once the count passes
+        /// <see cref="StreamingOptions.MaxHttp11InterimResponses"/>.
+        /// </summary>
+        internal static int CountInterimResponse(int interim1xxCount, StreamingOptions options)
+        {
+            interim1xxCount++;
+            if (interim1xxCount > (options?.MaxHttp11InterimResponses ?? StreamingOptions.DefaultMaxHttp11InterimResponses))
+                throw Http11ResponseException.LimitExceeded("Too many 1xx interim responses");
+
+            return interim1xxCount;
         }
 
         /// <summary>
         /// Reads the next head, interim or final, from the head's reader into <paramref name="head"/>. Its
         /// values are set together once the whole head is valid. The caller ends the head phase
-        /// (<see cref="BufferedStreamReader.BeginBody"/>) when it accepts the head as final.
+        /// (<see cref="BufferedStreamReader.BeginBody"/>) when it accepts the head as final. Each call has
+        /// its own <see cref="StreamingOptions.MaxHttp11HeaderBytes"/> budget (#647), so the heads of one
+        /// response total at most (MaxHttp11InterimResponses + 1) times that, and only one head's fields
+        /// are held at a time.
         /// </summary>
         internal static async Task ParseNextHeadAsync(
             ParsedResponseHead head,
             HttpMethod requestMethod,
             CancellationToken ct,
-            RequestContext context = null)
+            RequestContext context = null,
+            StreamingOptions options = null)
         {
             if (head == null)
                 throw new ArgumentNullException(nameof(head));
 
+            int maxLineBytes = options?.MaxHttp11FieldLineBytes ?? StreamingOptions.DefaultMaxHttp11FieldLineBytes;
+            int maxHeaderBytes = options?.MaxHttp11HeaderBytes ?? StreamingOptions.DefaultMaxHttp11HeaderBytes;
             var reader = head.Reader;
             var scratch = HeaderParseScratchPool.Rent();
             try
@@ -209,7 +224,7 @@ namespace TurboHTTP.Transport.Http1
                             ClosedBeforeStatusLineMessage);
                     }
 
-                    statusLine = await reader.ReadLineAsync(ct, MaxHeaderLineLength).ConfigureAwait(false);
+                    statusLine = await reader.ReadLineAsync(ct, maxLineBytes).ConfigureAwait(false);
                     if (statusLine.Length != 0)
                         break;
 
@@ -224,6 +239,8 @@ namespace TurboHTTP.Transport.Http1
                 // a line past either cap fails before it is parsed or stored. Skipped leading empty
                 // lines and obs-fold continuation lines are charged too.
                 int totalHeaderBytes = (leadingEmptyLines * 2) + statusLine.Length + 2;
+                if (totalHeaderBytes > maxHeaderBytes)
+                    throw Http11ResponseException.LimitExceeded("Response headers exceed maximum size");
 
                 // RFC 9112 Section 5.2: a user agent replaces each obs-fold with SP before
                 // interpreting the message (#651). The field being read stays pending until the next
@@ -236,13 +253,13 @@ namespace TurboHTTP.Transport.Http1
                 bool pendingFolded = false;
                 while (true)
                 {
-                    var line = await reader.ReadLineAsync(ct, MaxHeaderLineLength).ConfigureAwait(false);
+                    var line = await reader.ReadLineAsync(ct, maxLineBytes).ConfigureAwait(false);
                     if (line.Length == 0)
                         break;
 
                     totalHeaderBytes += line.Length + 2;
-                    if (totalHeaderBytes > MaxTotalHeaderBytes)
-                        throw Http11ResponseException.Malformed("Response headers exceed maximum size");
+                    if (totalHeaderBytes > maxHeaderBytes)
+                        throw Http11ResponseException.LimitExceeded("Response headers exceed maximum size");
 
                     if (HttpFieldSyntax.IsOws(line[0]))
                     {
@@ -273,7 +290,7 @@ namespace TurboHTTP.Transport.Http1
                     }
 
                     if (scratch.RawHeaders.Count >= MaxHeaderFieldCount)
-                        throw Http11ResponseException.Malformed("Response header field count exceeds maximum");
+                        throw Http11ResponseException.LimitExceeded("Response header field count exceeds maximum");
 
                     ParseResponseHeaderLine(line, out pendingName, out pendingValue);
                 }
@@ -616,12 +633,13 @@ namespace TurboHTTP.Transport.Http1
         /// rules: an obs-fold continuation line is joined to the previous trailer with SP before the
         /// value is validated (Section 5.2, #1430), so it never creates a field, and it is not counted
         /// against <see cref="MaxHeaderFieldCount"/>; every line's bytes plus CRLF count against
-        /// <see cref="MaxTotalTrailerBytes"/> (#647). A continuation with no previous trailer is
+        /// the byte limit it is created with (#647, #644). A continuation with no previous trailer is
         /// rejected. A prohibited trailer is dropped together with its continuation lines. A mutable
         /// struct owned by the one reading flow; an empty section allocates nothing.
         /// </summary>
         internal struct ResponseTrailerSection
         {
+            private readonly int _maxTotalBytes;
             private HttpHeaders _trailers;
             private int _totalBytes;
             private int _fieldCount;
@@ -630,6 +648,12 @@ namespace TurboHTTP.Transport.Http1
             private StringBuilder _foldedValue;
             private bool _pendingFolded;
 
+            internal ResponseTrailerSection(int maxTotalBytes)
+                : this()
+            {
+                _maxTotalBytes = maxTotalBytes;
+            }
+
             /// <summary>Adds one trailer line (CRLF removed); the empty line ending the section is the caller's.</summary>
             internal void AddLine(string line)
             {
@@ -637,8 +661,8 @@ namespace TurboHTTP.Transport.Http1
                     throw new ArgumentException("A trailer line is never empty.", nameof(line));
 
                 _totalBytes += line.Length + 2;
-                if (_totalBytes > MaxTotalTrailerBytes)
-                    throw Http11ResponseException.Malformed("Response trailers exceed maximum size");
+                if (_totalBytes > _maxTotalBytes)
+                    throw Http11ResponseException.LimitExceeded("Response trailers exceed maximum size");
 
                 if (HttpFieldSyntax.IsOws(line[0]))
                 {
@@ -664,7 +688,7 @@ namespace TurboHTTP.Transport.Http1
 
                 FlushPending();
                 if (++_fieldCount > MaxHeaderFieldCount)
-                    throw Http11ResponseException.Malformed("Response trailer field count exceeds maximum");
+                    throw Http11ResponseException.LimitExceeded("Response trailer field count exceeds maximum");
 
                 ParseFieldLine(line, ResponseFieldSection.Trailer, out _pendingName, out _pendingValue);
             }

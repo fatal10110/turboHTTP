@@ -38,6 +38,13 @@ namespace TurboHTTP.Tests.Transport
             return ex;
         }
 
+        private static Http11ResponseException AssertOverLimit(string response)
+        {
+            var ex = AssertAsync.ThrowsAsync<Http11ResponseException>(async () => await ParseAsync(response));
+            Assert.AreEqual(Http11FailureKind.LimitExceeded, ex.Kind);
+            return ex;
+        }
+
         private static string Repeat(string line, int count)
         {
             var sb = new StringBuilder(line.Length * count);
@@ -73,7 +80,7 @@ namespace TurboHTTP.Tests.Transport
         public void Head_51200MinimalFields_IsRejected()
         {
             // 51,200 x "a:" is exactly 102,400 characters: within the old character-only cap.
-            var ex = AssertMalformed("HTTP/1.1 200 OK\r\n" + Repeat("a:\r\n", 51200) + "\r\n");
+            var ex = AssertOverLimit("HTTP/1.1 200 OK\r\n" + Repeat("a:\r\n", 51200) + "\r\n");
             AssertNoPeerBytes(ex.Message);
         }
 
@@ -85,7 +92,7 @@ namespace TurboHTTP.Tests.Transport
                 "HTTP/1.1 200 OK\r\n" + Repeat("a:\r\n", cap - 1) + "Content-Length: 0\r\n\r\n");
             Assert.AreEqual(200, (int)ok.StatusCode);
 
-            var ex = AssertMalformed("HTTP/1.1 200 OK\r\n" + Repeat("a:\r\n", cap) + "Content-Length: 0\r\n\r\n");
+            var ex = AssertOverLimit("HTTP/1.1 200 OK\r\n" + Repeat("a:\r\n", cap) + "Content-Length: 0\r\n\r\n");
             StringAssert.Contains("field count", ex.Message);
         }
 
@@ -101,14 +108,14 @@ namespace TurboHTTP.Tests.Transport
         public void Head_StatusLineAndCrlfCharged_OneByteOverBudget_IsRejected()
         {
             const string status = "HTTP/1.1 200 OK\r\n";
-            var ex = AssertMalformed(status + FieldLinesOfWireBytes(HeadBudget - status.Length + 1) + "\r\n");
+            var ex = AssertOverLimit(status + FieldLinesOfWireBytes(HeadBudget - status.Length + 1) + "\r\n");
             StringAssert.Contains("exceed maximum size", ex.Message);
         }
 
         [Test]
         public void InterimHead_51200MinimalFields_IsRejected()
         {
-            AssertMalformed(
+            AssertOverLimit(
                 "HTTP/1.1 103 Early Hints\r\n" + Repeat("a:\r\n", 51200) + "\r\n" +
                 "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
         }
@@ -125,7 +132,7 @@ namespace TurboHTTP.Tests.Transport
             var parsed = AssertParses(Repeat(interim, Http11ResponseParser.Max1xxResponses) + final);
             Assert.AreEqual(200, (int)parsed.StatusCode);
 
-            var ex = AssertMalformed(Repeat(interim, Http11ResponseParser.Max1xxResponses + 1) + final);
+            var ex = AssertOverLimit(Repeat(interim, Http11ResponseParser.Max1xxResponses + 1) + final);
             StringAssert.Contains("Too many 1xx", ex.Message);
         }
 
@@ -135,7 +142,7 @@ namespace TurboHTTP.Tests.Transport
             var cap = Http11ResponseParser.MaxHeaderFieldCount;
             AssertParses(ChunkedHead + "1\r\nA\r\n0\r\n" + Repeat("a:\r\n", cap) + "\r\n");
 
-            var ex = AssertMalformed(ChunkedHead + "1\r\nA\r\n0\r\n" + Repeat("a:\r\n", cap + 1) + "\r\n");
+            var ex = AssertOverLimit(ChunkedHead + "1\r\nA\r\n0\r\n" + Repeat("a:\r\n", cap + 1) + "\r\n");
             StringAssert.Contains("trailer field count", ex.Message);
         }
 
