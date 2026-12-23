@@ -2,8 +2,8 @@
   <!--
     TLS interop job (#230, #113): the production TLS providers against OpenSSL 3 s_server. Not a Unity
     assembly: Tools~ is ignored by Unity. It links the shadow-build DLLs (Tools~/ci/shadow_build.py,
-    editor variant, which defines TURBOHTTP_BOUNCYCASTLE) instead of compiling Runtime/ again, so it
-    exercises exactly the netstandard2.1 assemblies the analyzers checked. Build output goes to
+    editor-harness variant: the editor defines plus TURBOHTTP_DEV_HARNESS, which grants it Transport internals) instead of compiling Runtime/ again, so it
+    exercises the netstandard2.1 build of the sources the analyzers checked. Build output goes to
     .build/tls-interop (Directory.Build.props). Run it through Tools~/tls-interop/run.sh.
   -->
   <PropertyGroup>
@@ -14,7 +14,7 @@
     <RootNamespace>TurboHTTP.Tools.TlsInterop</RootNamespace>
     <InvariantGlobalization>true</InvariantGlobalization>
     <RepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../'))</RepoRoot>
-    <ShadowBin Condition="'$(ShadowBin)' == ''">$(RepoRoot).build/shadow/editor/bin/Debug/netstandard2.1/</ShadowBin>
+    <ShadowBin Condition="'$(ShadowBin)' == ''">$(RepoRoot).build/shadow/editor-harness/bin/Debug/netstandard2.1/</ShadowBin>
     <UnityManaged Condition="'$(UnityManaged)' == ''">$(RepoRoot).tools/unity-managed/$([System.IO.File]::ReadAllText('$(RepoRoot)Tools~/ci/unity-version').Trim())/</UnityManaged>
   </PropertyGroup>
   <ItemGroup>

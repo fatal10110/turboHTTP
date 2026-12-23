@@ -1,8 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <!--
     Parser fuzz harness (#112). Not a Unity assembly: Tools~ is ignored by Unity. It links the
-    shadow-build DLLs (Tools~/ci/shadow_build.py) so it exercises the netstandard2.1 assemblies the
-    analyzers checked. The assembly name matches the InternalsVisibleTo grants in the AssemblyInfo.cs of
+    shadow-build DLLs (Tools~/ci/shadow_build.py, editor-harness variant) so it exercises the netstandard2.1 build of
+    the sources the analyzers checked. The assembly name matches the TURBOHTTP_DEV_HARNESS grants in the AssemblyInfo.cs of
     Runtime/Core, Transport, WebSocket, Middleware and Cache. Run it through Tools~/fuzz/run.sh (README.md).
 
     Two drivers:
@@ -20,7 +20,7 @@
     <InvariantGlobalization>true</InvariantGlobalization>
     <ServerGarbageCollection>false</ServerGarbageCollection>
     <RepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../'))</RepoRoot>
-    <ShadowBin Condition="'$(ShadowBin)' == ''">$(RepoRoot).build/shadow/editor/bin/Debug/netstandard2.1/</ShadowBin>
+    <ShadowBin Condition="'$(ShadowBin)' == ''">$(RepoRoot).build/shadow/editor-harness/bin/Debug/netstandard2.1/</ShadowBin>
     <UnityManaged Condition="'$(UnityManaged)' == ''">$(RepoRoot).tools/unity-managed/$([System.IO.File]::ReadAllText('$(RepoRoot)Tools~/ci/unity-version').Trim())/</UnityManaged>
   </PropertyGroup>
   <PropertyGroup Condition="'$(FuzzDriver)' == 'libfuzzer'">

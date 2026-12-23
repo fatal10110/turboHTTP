@@ -977,16 +977,11 @@ namespace TurboHTTP.Cache
                 return bucket.StorageKeys.Keys.ToArray();
             }
         }
-        internal static bool IsSensitiveVaryHeader(string headerName)
-        {
-            for (int i = 0; i < SensitiveVaryHeaders.Length; i++)
-            {
-                if (string.Equals(SensitiveVaryHeaders[i], headerName, StringComparison.OrdinalIgnoreCase))
-                    return true;
-            }
 
-            return false;
-        }
+        // Credential-bearing request fields, from the shared Core table (#800). Every Vary value is stored only
+        // hashed; of these, Vary: Cookie and Vary: Authorization are also refused unless AllowVaryCookie /
+        // AllowVaryAuthorization.
+        internal static bool IsSensitiveVaryHeader(string headerName) => SensitiveHeaders.IsDefaultName(headerName);
 
         private static bool TryResolveSensitiveVaryFlags(
             string[] varyHeaders,

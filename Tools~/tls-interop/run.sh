@@ -3,7 +3,7 @@
 #
 #   Tools~/tls-interop/run.sh                    full job: shadow build, harness build, PKI, every row
 #   Tools~/tls-interop/run.sh --row <filter>     only rows whose name contains <filter>
-#   Tools~/tls-interop/run.sh --no-shadow-build  reuse the existing .build/shadow DLLs
+#   Tools~/tls-interop/run.sh --no-shadow-build  reuse the existing .build/shadow/editor-harness DLLs (this script or check.sh --full builds them)
 #
 # Rows: BouncyCastle handshakes pinned to 0xC030 (TLS 1.2) and 0x1302 (TLS 1.3) plus one HTTP/1.1
 # request through BouncyCastleTlsStream; the negative certificate suite and a TLS 1.1 server for the
@@ -32,8 +32,8 @@ command -v "${TURBO_TLS_INTEROP_OPENSSL:-openssl}" >/dev/null || { echo "run.sh:
 if [ -z "${UNITY_DLLS:-}${UNITY_PATH:-}" ] && [ ! -f ".tools/unity-managed/$(cat Tools~/ci/unity-version)/UnityEngine.dll" ]; then
   "Tools~/ci/fetch-unity-dlls.sh" >/dev/null
 fi
-if [ "$shadow" = 1 ] || [ ! -f .build/shadow/editor/bin/Debug/netstandard2.1/TurboHTTP.Transport.BouncyCastle.dll ]; then
-  python3 "Tools~/ci/shadow_build.py" --variant editor --no-tests
+if [ "$shadow" = 1 ] || [ ! -f .build/shadow/editor-harness/bin/Debug/netstandard2.1/TurboHTTP.Transport.BouncyCastle.dll ]; then
+  python3 "Tools~/ci/shadow_build.py" --variant editor-harness --no-tests
 fi
 dotnet build "Tools~/tls-interop/TurboHTTP.TlsInterop.csproj" -c Release -nologo -v q
 

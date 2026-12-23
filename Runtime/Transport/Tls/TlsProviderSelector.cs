@@ -136,9 +136,9 @@ namespace TurboHTTP.Transport.Tls
         /// (<see cref="ServerCertificateVerifier.LinuxUnsupportedDetail"/>), so it is refused there: the
         /// verifier rejects every chain. The exception is <paramref name="testTrustAnchors"/>: loopback
         /// fixtures and the interop harnesses register test anchors
-        /// (<see cref="ServerCertificateVerifier.AddTestTrustAnchor"/>, internal), and the verifier then
-        /// accepts only chains to those anchors, so it no longer rejects every chain. Production registers
-        /// none. Selection only: certificate verification itself is unchanged.
+        /// (<c>ServerCertificateVerifier.AddTestTrustAnchor</c>, compiled only for tests and harnesses), and
+        /// the verifier then accepts only chains to those anchors, so it no longer rejects every chain. A
+        /// shipped build has none. Selection only: certificate verification itself is unchanged.
         /// </summary>
         internal static bool IsBouncyCastleUsable(
             ITlsProvider registered, VerifierPlatform platform, bool testTrustAnchors = false)

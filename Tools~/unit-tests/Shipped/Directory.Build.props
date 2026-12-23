@@ -1,0 +1,7 @@
+<Project>
+  <!-- Its own output, apart from TurboHTTP.UnitTests.csproj: two projects cannot share an obj folder. -->
+  <PropertyGroup>
+    <BaseIntermediateOutputPath>$(MSBuildThisFileDirectory)../../../.build/unit-shipped/obj/</BaseIntermediateOutputPath>
+    <BaseOutputPath>$(MSBuildThisFileDirectory)../../../.build/unit-shipped/bin/</BaseOutputPath>
+  </PropertyGroup>
+</Project>

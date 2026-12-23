@@ -40,7 +40,8 @@ format forbids it, a hang or a memory blow-up is a finding.
 ```
 
 Common options: `--target <name>` (repeatable, default all), `--seed N`, `--max-len N` (default 4096),
-`--no-shadow-build`. Exit 3 means a tool is missing; exit 1 means a finding, with the input saved
+`--no-shadow-build` (reuse `.build/shadow/editor-harness`, which `check.sh --full` or an earlier harness run built;
+a plain `check.sh` does not refresh it). Exit 3 means a tool is missing; exit 1 means a finding, with the input saved
 under `.build/fuzz/artifacts/<target>/`.
 
 - **replay** runs every corpus file once. It needs only dotnet and the Unity managed DLLs the shadow
@@ -50,7 +51,7 @@ under `.build/fuzz/artifacts/<target>/`.
   guidance**: use it where libFuzzer is not available, and do not report its runs as coverage-guided.
 - **libfuzzer** is coverage guided. `run.sh` builds with `-p:FuzzDriver=libfuzzer` (adds the SharpFuzz
   package), instruments the TurboHTTP DLL copies in `.build/fuzz/bin` with `sharpfuzz` (never
-  `.build/shadow`, which the Autobahn and TLS interop jobs share) and starts `libfuzzer-dotnet` with
+  `.build/shadow`, which the interop and soak harnesses share) and starts `libfuzzer-dotnet` with
   `-timeout=30 -rss_limit_mb=2560`. It needs `sharpfuzz` (`dotnet tool install --global
   SharpFuzz.CommandLine --version 2.3.0`) and `libfuzzer-dotnet` (built with clang from
   [Metalnem/libfuzzer-dotnet](https://github.com/Metalnem/libfuzzer-dotnet); set `LIBFUZZER_DOTNET`

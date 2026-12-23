@@ -1,10 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <!--
     HTTP/2 adversarial-server and interop job (#111). Not a Unity assembly: Tools~ is ignored by Unity.
-    It links the shadow-build DLLs (Tools~/ci/shadow_build.py, editor variant) like Tools~/tls-interop,
-    so it exercises the netstandard2.1 assemblies the analyzers checked, and compiles the scripted-server
+    It links the shadow-build DLLs (Tools~/ci/shadow_build.py, editor-harness variant) like Tools~/tls-interop,
+    so it exercises the netstandard2.1 build of the sources the analyzers checked, and compiles the scripted-server
     scenarios straight from Tests/Runtime/Transport/Http2/Adversarial (the same files the NUnit suite runs).
-    Transport grants it InternalsVisibleTo for Http2Connection, Http2FrameCodec and HPACK. Kestrel comes
+    Under TURBOHTTP_DEV_HARNESS Transport grants it InternalsVisibleTo for Http2Connection, Http2FrameCodec and HPACK. Kestrel comes
     from the ASP.NET Core shared framework. Build output goes to .build/h2-interop. Run it through run.sh.
   -->
   <PropertyGroup>
@@ -16,7 +16,7 @@
     <AssemblyName>TurboHTTP.H2Interop</AssemblyName>
     <InvariantGlobalization>true</InvariantGlobalization>
     <RepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../'))</RepoRoot>
-    <ShadowBin Condition="'$(ShadowBin)' == ''">$(RepoRoot).build/shadow/editor/bin/Debug/netstandard2.1/</ShadowBin>
+    <ShadowBin Condition="'$(ShadowBin)' == ''">$(RepoRoot).build/shadow/editor-harness/bin/Debug/netstandard2.1/</ShadowBin>
     <UnityManaged Condition="'$(UnityManaged)' == ''">$(RepoRoot).tools/unity-managed/$([System.IO.File]::ReadAllText('$(RepoRoot)Tools~/ci/unity-version').Trim())/</UnityManaged>
   </PropertyGroup>
   <ItemGroup>

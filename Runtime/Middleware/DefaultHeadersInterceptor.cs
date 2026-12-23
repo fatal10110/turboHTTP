@@ -57,8 +57,11 @@ namespace TurboHTTP.Middleware
             if (next == null)
                 throw new ArgumentNullException(nameof(next));
 
-            return async (request, handler, context, cancellationToken) =>
+            DispatchFunc self = null;
+            self = async (request, handler, context, cancellationToken) =>
             {
+                // A copy the interceptor before this one made for us is changed in place (#785).
+                var ownsRequest = request.TryTakeHandOff(self);
                 var requestForNext = request;
                 try
                 {
@@ -69,14 +72,14 @@ namespace TurboHTTP.Middleware
                         {
                             var name = field.Name;
                             if (!boundOrigin &&
-                                (IsCredentialHeader(name) ||
+                                (SensitiveHeaders.IsOriginBound(name) ||
                                  RedirectInterceptor.IsListedCrossOriginStrippedHeader(request.Metadata, name)))
                                 continue;
 
                             if (!_overrideExisting && request.Headers.Contains(name))
                                 continue;
 
-                            if (ReferenceEquals(requestForNext, request))
+                            if (!ownsRequest && ReferenceEquals(requestForNext, request))
                                 requestForNext = request.CreateDerived();
 
                             var values = field.Values;
@@ -95,22 +98,15 @@ namespace TurboHTTP.Middleware
                     throw;
                 }
 
+                if (ownsRequest || !ReferenceEquals(requestForNext, request))
+                    requestForNext.HandOffTo(next);
+
                 // Copy on the context while it is dispatched, caller's request restored after, copy
                 // disposed when next() fails (#758).
                 await context.DispatchDerivedAsync(next, request, requestForNext, handler, cancellationToken)
                     .ConfigureAwait(false);
             };
-        }
-
-        /// <summary>
-        /// Headers that carry credentials and must stay with the origin they were configured for
-        /// (the same set <see cref="RedirectInterceptor"/> strips on a cross-origin hop).
-        /// </summary>
-        private static bool IsCredentialHeader(string name)
-        {
-            return string.Equals(name, "Authorization", StringComparison.OrdinalIgnoreCase) ||
-                   string.Equals(name, "Proxy-Authorization", StringComparison.OrdinalIgnoreCase) ||
-                   string.Equals(name, "Cookie", StringComparison.OrdinalIgnoreCase);
+            return self;
         }
 
         /// <summary>

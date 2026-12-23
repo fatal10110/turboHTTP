@@ -5,8 +5,9 @@
 // WINDOW_UPDATE frames the read loop sends through the provider's TLS stream) on the player's runtime.
 //
 // This folder is its own assembly (TurboHTTP.PlayerSmoke.H2; the rest of the smoke stays in Assembly-CSharp and
-// calls it): the rows use two test-only Transport internals, which Runtime/Transport/AssemblyInfo.cs makes visible
-// to this assembly only. ServerCertificateVerifier.AddTestTrustAnchor makes the throwaway root of
+// calls it): the rows use two test-only Transport internals, which Transport compiles and makes visible to this
+// assembly under TURBOHTTP_DEV_HARNESS, set by build-player.sh (#869).
+// ServerCertificateVerifier.AddTestTrustAnchor makes the throwaway root of
 // Tools~/h2-interop/run.sh --serve one more trust anchor for TurboHTTP's verifier (BouncyCastle), for the duration
 // of one row: the chain, validity and host-name checks still run, and nothing else is trusted. SslStream validates
 // against the platform store only, so with a root its rows are not run here (the caller reports them SKIP).

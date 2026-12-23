@@ -6,6 +6,10 @@
 #   Tools~/unit-tests/run.sh --filter <expr>         only tests matching a dotnet test filter, e.g. 'FullyQualifiedName~CookieJar'
 #   Tools~/unit-tests/run.sh --no-shadow-build       reuse the existing .build/shadow DLLs
 #
+# Two projects run. TurboHTTP.UnitTests.csproj: the selected tests, against the package as a test build compiles it
+# (UNITY_INCLUDE_TESTS). Shipped/TurboHTTP.ShippedBuildTests.csproj: the few tests that hold only for the package as
+# a release player compiles it (no test or harness define, #869, #924), against the android-release shadow variant.
+#
 # Selection: TurboHTTP.UnitTests.csproj (files: automatic, plus the commented UnitExclude/UnitHelper lists) and
 # excluded-tests.txt (single tests, applied here as filter clauses). ExternalNetwork tests never run here. A green run proves logic on .NET 8 only;
 # the Unity host-editor runs stay the authority (Development~/docs/agents/testing.md). Needs dotnet (SDK 8) and
@@ -36,10 +40,13 @@ if [ -z "${UNITY_DLLS:-}${UNITY_PATH:-}" ] && [ ! -f ".tools/unity-managed/$(cat
   "Tools~/ci/fetch-unity-dlls.sh" >/dev/null
 fi
 if [ "$shadow" = 1 ] || [ ! -f .build/shadow/editor/bin/Debug/netstandard2.1/TurboHTTP.Transport.dll ]; then
-  python3 "Tools~/ci/shadow_build.py" --variant editor --no-tests
+  python3 "Tools~/ci/shadow_build.py" --variant editor --no-tests --test-define
+fi
+if [ "$shadow" = 1 ] || [ ! -f .build/shadow/android-release/bin/Debug/netstandard2.1/TurboHTTP.Transport.dll ]; then
+  python3 "Tools~/ci/shadow_build.py" --variant android-release --no-tests
 fi
 
-csproj="Tools~/unit-tests/TurboHTTP.UnitTests.csproj"
+projects=("Tools~/unit-tests/TurboHTTP.UnitTests.csproj" "Tools~/unit-tests/Shipped/TurboHTTP.ShippedBuildTests.csproj")
 results="$PWD/.build/unit/results"
 rm -rf "$results"
 # The harness finds UnityEngine.dll where the shadow build does (#1425): UNITY_DLLS, else the Managed folder next to
@@ -50,8 +57,14 @@ if [ -n "${UNITY_DLLS:-}${UNITY_PATH:-}" ]; then
   unity_managed=("-p:UnityManaged=${dlls%/}/")
 fi
 # ${a[@]+...}: an empty array under set -u is an error in bash 3.2 (macOS).
-dotnet build "$csproj" -c Release -nologo -v m -clp:NoSummary ${unity_managed[@]+"${unity_managed[@]}"}
-# --blame-hang-timeout turns a hung test into a failure with a dump instead of a job timeout.
-dotnet test "$csproj" -c Release --no-build -nologo --filter "$filter" \
-  --blame-hang-timeout 5m --logger "trx;LogFileName=unit.trx" --logger "console;verbosity=minimal" \
-  --results-directory "$results"
+status=0
+for csproj in "${projects[@]}"; do
+  dotnet build "$csproj" -c Release -nologo -v m -clp:NoSummary ${unity_managed[@]+"${unity_managed[@]}"}
+  trx=unit.trx
+  case "$csproj" in */Shipped/*) trx=unit-shipped.trx ;; esac
+  # --blame-hang-timeout turns a hung test into a failure with a dump instead of a job timeout.
+  dotnet test "$csproj" -c Release --no-build -nologo --filter "$filter" \
+    --blame-hang-timeout 5m --logger "trx;LogFileName=$trx" --logger "console;verbosity=minimal" \
+    --results-directory "$results" || status=1
+done
+exit "$status"
