@@ -108,7 +108,7 @@ Every peer-controlled size (header bytes and lines, frames, CONTINUATION blocks,
 
 ### HTTP/1.1 response limits
 
-*   The limits below are properties of `UHttpClientOptions.Streaming`. A limit can be raised (up to 4 MiB, or 100 interim responses) but not switched off. A response over a limit fails with a non-retryable `UHttpException` (`LimitExceeded`; it was a retryable `NetworkError` before).
+*   A limit below that names a property in parentheses is a property of `UHttpClientOptions.Streaming`: it can be raised (up to 4 MiB, or 100 interim responses) but not switched off. The caps of 512 field lines and 256 bytes per chunk-size line are fixed. A response over any of these limits fails with a non-retryable `UHttpException` (`LimitExceeded`; it was a retryable `NetworkError` before).
 *   A response head (status line and field lines) is capped at 100 KiB of wire bytes (`MaxHttp11HeaderBytes`), counting the CRLF of every line, and at 512 field lines. The budget is per head: every `1xx` interim response has its own budget, and the final head starts a new one. An over-limit head fails the response with a `UHttpException` and a fixed message that never echoes peer bytes.
 *   One line of a head or trailer section (the status line, or a field line) is capped at 64 KiB (`MaxHttp11FieldLineBytes`).
 *   At most 10 interim 1xx responses are read before the final one (`MaxHttp11InterimResponses`).

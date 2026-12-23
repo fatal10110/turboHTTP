@@ -71,6 +71,7 @@ using TurboHTTP.Core;
 
 using var response = await client.Post("https://auth.example.com/token")
     .WithMetadata(RequestMetadataKeys.SkipAuth, true)
+    .WithHeader("Content-Type", "application/x-www-form-urlencoded")
     .WithBody("grant_type=client_credentials")
     .SendBufferedAsync(ct);
 ```
