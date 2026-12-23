@@ -67,6 +67,12 @@ namespace TurboHTTP.Unity.WebSocket
         /// queue already holds those messages (with <c>DeliverPooledMessages</c> it does not: they are dropped with
         /// <see cref="OnMessageDropped"/>), or at <see cref="Dispose"/>, which disposes what is held.
         /// </summary>
+        /// <remarks>
+        /// The bridge itself is a subscribed handler of the wrapped client, so with <c>DeliverPooledMessages</c> a
+        /// message received before the first pull receive never reaches the pull queue. Without a subscriber here it
+        /// is lost, and outside the hold described above <see cref="OnMessageDropped"/> does not report it. A pull
+        /// consumer leaves that setting off.
+        /// </remarks>
         public event Action<WebSocketMessage> OnMessage
         {
             add

@@ -41,9 +41,11 @@ namespace TurboHTTP.WebSocket
         /// With <see cref="WebSocketConnectionOptions.DeliverPooledMessages"/> set there is no copy: the handlers
         /// receive the pooled message itself, and its <see cref="WebSocketMessage.Data"/> is valid only until they
         /// return. A handler that needs the payload longer, or after an <c>await</c>, must copy it
-        /// (<see cref="WebSocketMessage.CreateDetachedCopy"/>). In this mode the pull queue described below stays empty
-        /// until the first <see cref="ReceiveAsync"/> or <see cref="ReceiveAllAsync"/> read, which therefore returns no
-        /// message received before it.
+        /// (<see cref="WebSocketMessage.CreateDetachedCopy"/>). In this mode a message received while a handler is
+        /// subscribed does not enter the pull queue described below before the first <see cref="ReceiveAsync"/> or
+        /// <see cref="ReceiveAllAsync"/> read, so no receive returns it. Messages received before the first
+        /// subscription are queued and stay there until a receive takes them: subscribe before <c>ConnectAsync</c> so
+        /// that none are.
         /// </para>
         /// <para>
         /// While at least one handler is subscribed, receiving never waits for <see cref="ReceiveAsync"/>:

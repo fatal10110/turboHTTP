@@ -65,8 +65,8 @@ namespace TurboHTTP.WebSocket
         /// the socket until the application consumes messages (pull consumers); with <c>OnMessage</c> subscribers
         /// the oldest queued messages are dropped instead. An empty queue always admits one message, so a message
         /// up to <see cref="MaxMessageSize"/> is delivered even when it exceeds this budget.
-        /// With <see cref="DeliverPooledMessages"/> and <c>OnMessage</c> subscribers the queue holds nothing until
-        /// the first receive call.
+        /// With <see cref="DeliverPooledMessages"/>, messages received while <c>OnMessage</c> has a subscriber do not
+        /// enter the queue before the first receive call; those received before the first subscription do.
         /// </summary>
         public int ReceiveQueueMaxBytes { get; set; } = WebSocketConstants.DefaultReceiveQueueMaxBytes;
 
@@ -88,7 +88,14 @@ namespace TurboHTTP.WebSocket
         /// <c>ReceiveAllAsync</c> read of the connection (of the session, for a
         /// <see cref="ResilientWebSocketClient"/>): messages before it are raised through <c>OnMessage</c> only. From
         /// then on the queue gets a copy of each message, with the limits and drop-oldest of the default mode.
-        /// Without a handler this setting changes nothing.
+        /// Messages received while no handler is subscribed are queued as in the default mode. They stay queued, with
+        /// their pooled buffers, until a receive call takes them or the connection (or session) ends, so an event-only
+        /// consumer subscribes before <c>ConnectAsync</c>.
+        /// </para>
+        /// <para>
+        /// The Unity bridge (<c>UnityWebSocketBridge</c>) always counts as a subscribed handler, also while nobody
+        /// subscribed to the bridge's own <c>OnMessage</c>: a pull consumer behind it does not get the messages
+        /// received before its first receive call, and should leave this setting off.
         /// </para>
         /// </remarks>
         public bool DeliverPooledMessages { get; set; }
