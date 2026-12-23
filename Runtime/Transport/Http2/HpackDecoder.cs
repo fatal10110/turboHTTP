@@ -211,16 +211,9 @@ namespace TurboHTTP.Transport.Http2
             if (offset + stringLength > headerBlockEnd)
                 throw new HpackDecodingException("String length exceeds header block boundary");
 
-            string result;
-            if (isHuffman)
-            {
-                byte[] decoded = HpackHuffman.Decode(data, offset, stringLength);
-                result = EncodingHelper.Latin1.GetString(decoded);
-            }
-            else
-            {
-                result = EncodingHelper.Latin1.GetString(data, offset, stringLength);
-            }
+            string result = isHuffman
+                ? HpackHuffman.DecodeString(new ReadOnlySpan<byte>(data, offset, stringLength))
+                : EncodingHelper.Latin1.GetString(data, offset, stringLength);
 
             offset += stringLength;
             return result;

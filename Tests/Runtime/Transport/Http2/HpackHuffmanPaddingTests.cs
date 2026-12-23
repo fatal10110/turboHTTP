@@ -16,12 +16,12 @@ namespace TurboHTTP.Tests.Transport.Http2
         public void Decode_PaddingOfOneBitsShorterThanEight_IsAccepted()
         {
             // 'a' = 00011 (5 bits) + 111 padding.
-            CollectionAssert.AreEqual(Encoding.ASCII.GetBytes("a"), HpackHuffman.Decode(new byte[] { 0x1F }, 0, 1));
+            CollectionAssert.AreEqual(Encoding.ASCII.GetBytes("a"), Http2TestConveniences.HuffmanDecode(new byte[] { 0x1F }));
 
             // RFC 7541 Appendix C.4.1: "www.example.com".
             var vector = new byte[] { 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff };
             CollectionAssert.AreEqual(Encoding.ASCII.GetBytes("www.example.com"),
-                HpackHuffman.Decode(vector, 0, vector.Length));
+                Http2TestConveniences.HuffmanDecode(vector));
         }
 
         [TestCase(new byte[] { 0x00 }, TestName = "Decode_PaddingAllZeroBits_Throws")]          // '0' + 000
@@ -29,14 +29,14 @@ namespace TurboHTTP.Tests.Transport.Http2
         [TestCase(new byte[] { 0x1E }, TestName = "Decode_PaddingEndingInZero_Throws")]         // 'a' + 110
         public void Decode_PaddingThatIsNotAnEosPrefix_Throws(byte[] encoded)
         {
-            Assert.Throws<HpackDecodingException>(() => HpackHuffman.Decode(encoded, 0, encoded.Length));
+            Assert.Throws<HpackDecodingException>(() => Http2TestConveniences.HuffmanDecode(encoded));
         }
 
         [Test]
         public void Decode_PaddingOfEightOrMoreBits_Throws()
         {
             // '&' = 11111000 (8 bits), then a whole byte of 1-bits as padding.
-            Assert.Throws<HpackDecodingException>(() => HpackHuffman.Decode(new byte[] { 0xF8, 0xFF }, 0, 2));
+            Assert.Throws<HpackDecodingException>(() => Http2TestConveniences.HuffmanDecode(new byte[] { 0xF8, 0xFF }));
         }
 
         [Test]
@@ -44,7 +44,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         {
             // EOS (30 one-bits) followed by 2 one-bits.
             Assert.Throws<HpackDecodingException>(
-                () => HpackHuffman.Decode(new byte[] { 0xFF, 0xFF, 0xFF, 0xFF }, 0, 4));
+                () => Http2TestConveniences.HuffmanDecode(new byte[] { 0xFF, 0xFF, 0xFF, 0xFF }));
         }
 
         [Test]

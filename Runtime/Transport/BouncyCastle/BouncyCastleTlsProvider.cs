@@ -138,6 +138,7 @@ namespace TurboHTTP.Transport.BouncyCastle
             // Fires on either; the catch below tells them apart (caller cancel first).
             using var abandon = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
 
+            var secureStream = new BouncyCastleTlsStream(innerStream);
             TlsResult result;
             try
             {
@@ -146,7 +147,7 @@ namespace TurboHTTP.Transport.BouncyCastle
                 // Start on a pool thread: Connect() generates key shares (CPU work) before the
                 // first await, and the caller may be a thread that must not run it.
                 Task<TlsResult> handshake = Task.Run(
-                    () => HandshakeAsync(innerStream, host, alpnProtocols),
+                    () => HandshakeAsync(secureStream, host, alpnProtocols),
                     CancellationToken.None);
 
                 // The dispose in the catch may never end the pending read on Mono and IL2CPP (#344):
@@ -162,8 +163,9 @@ namespace TurboHTTP.Transport.BouncyCastle
                 // caught by a later one, which turned a caller cancel into a timeout (#320).
                 // The first dispose on the cancel and deadline paths: it fails the abandoned
                 // handshake's pending I/O (WrapAsync's catch and the abandoned handshake's observer
-                // repeat it; Dispose is idempotent).
-                DisposeStream(innerStream);
+                // repeat it; Dispose is idempotent). Through the TLS stream, so its pooled buffers are
+                // released even when the abandoned handshake never ends (#909).
+                secureStream.Abort();
                 if (ct.IsCancellationRequested)
                     throw new OperationCanceledException("TLS handshake was canceled.", ct);
 
@@ -200,13 +202,12 @@ namespace TurboHTTP.Transport.BouncyCastle
         }
 
         private async Task<TlsResult> HandshakeAsync(
-            Stream innerStream,
+            BouncyCastleTlsStream secureStream,
             string host,
             string[] alpnProtocols)
         {
-            var crypto = new BcTlsCrypto(new SecureRandom());
+            var crypto = new BcTlsCrypto(HandshakeRandom.GetReseeded());
             var client = new TurboTlsClient(crypto, host, alpnProtocols ?? Array.Empty<string>());
-            var secureStream = new BouncyCastleTlsStream(innerStream);
 
             try
             {
@@ -230,6 +231,30 @@ namespace TurboHTTP.Transport.BouncyCastle
                 tlsVersion: client.NegotiatedVersion ?? "Unknown",
                 cipherSuite: client.NegotiatedCipherSuite,
                 providerName: ProviderName);
+        }
+
+        /// <summary>
+        /// The one generator every handshake shares (#909). Safe to share: a <see cref="SecureRandom"/> created
+        /// this way is a DigestRandomGenerator, which locks every seed and output call. A nested type, so it is
+        /// created by the first handshake and not when the provider is registered at startup.
+        /// </summary>
+        private static class HandshakeRandom
+        {
+            // 256 bits.
+            private const int SeedBytes = 32;
+
+            private static readonly SecureRandom Shared = new SecureRandom();
+
+            /// <summary>
+            /// The generator with fresh operating-system entropy mixed in, which only adds to its state. Each
+            /// handshake used to seed its own generator; this keeps a disclosed state from predicting the keys
+            /// of later handshakes.
+            /// </summary>
+            internal static SecureRandom GetReseeded()
+            {
+                Shared.SetSeed(Shared.GenerateSeed(SeedBytes));
+                return Shared;
+            }
         }
 
         /// <summary>

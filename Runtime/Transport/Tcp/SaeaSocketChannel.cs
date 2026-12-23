@@ -46,8 +46,14 @@ namespace TurboHTTP.Transport.Tcp
     /// </remarks>
     internal sealed class SaeaSocketChannel : IDisposable
     {
-        /// <summary>Size of each pinned SAEA buffer.</summary>
-        private const int BufferSize = 16 * 1024;
+        /// <summary>Minimum size of the pinned receive buffer.</summary>
+        private const int ReceiveBufferSize = 16 * 1024;
+
+        /// <summary>
+        /// Minimum size of the pinned send buffer: one maximum TLS record (RFC 5246 section 6.2.3: 2^14 + 2048
+        /// bytes and a 5-byte header), so a full record is one send operation, not two (#908).
+        /// </summary>
+        private const int SendBufferSize = 16 * 1024 + 2048 + 5;
 
         /// <summary>
         /// Close-first platforms (Windows): how long after <see cref="Dispose"/> closed the socket an in-flight
@@ -97,8 +103,8 @@ namespace TurboHTTP.Transport.Tcp
         {
             _socket = socket ?? throw new ArgumentNullException(nameof(socket));
 
-            _recvBuffer = ByteArrayPool.Rent(BufferSize);
-            _sendBuffer = ByteArrayPool.Rent(BufferSize);
+            _recvBuffer = ByteArrayPool.Rent(ReceiveBufferSize);
+            _sendBuffer = ByteArrayPool.Rent(SendBufferSize);
 
             _recvSource = new SaeaCompletionSource();
             _sendSource = new SaeaCompletionSource();

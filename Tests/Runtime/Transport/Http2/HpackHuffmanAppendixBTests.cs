@@ -128,7 +128,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var expected = EncodeWithAppendixB(data);
 
                 CollectionAssert.AreEqual(expected, Http2TestConveniences.HuffmanEncode(data), "encoding of symbol {0}", symbol);
-                CollectionAssert.AreEqual(data, HpackHuffman.Decode(expected, 0, expected.Length),
+                CollectionAssert.AreEqual(data, Http2TestConveniences.HuffmanDecode(expected),
                     "decoding of symbol {0}", symbol);
             }
         }
@@ -146,7 +146,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             var expected = EncodeWithAppendixB(data);
 
             CollectionAssert.AreEqual(expected, Http2TestConveniences.HuffmanEncode(data));
-            CollectionAssert.AreEqual(data, HpackHuffman.Decode(expected, 0, expected.Length));
+            CollectionAssert.AreEqual(data, Http2TestConveniences.HuffmanDecode(expected));
         }
 
         [Test]
