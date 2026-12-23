@@ -11,6 +11,7 @@ using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Transport;
 using TurboHTTP.Transport.Http1;
+using TurboHTTP.Transport.Internal;
 using TurboHTTP.Transport.Tls;
 
 namespace TurboHTTP.Tests.Transport.Http1
@@ -138,7 +139,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             AssertAsync.Run(async () =>
             {
                 using var stream = new MemoryStream(Encoding.ASCII.GetBytes(head), writable: false);
-                var reply = await ConnectReplyReader.ReadAsync(stream, CancellationToken.None);
+                var reply = await ConnectReplyReader.ReadAsync(new ReadAheadStream(stream), CancellationToken.None);
                 Assert.AreEqual(expected, reply.CanRetryOnSameConnection);
             });
         }

@@ -766,15 +766,15 @@ namespace TurboHTTP.Tools.Fuzz
         /// interim 1xx heads, the per-head limits, and the reply's framing and reuse answers
         /// (Content-Length list rules, Transfer-Encoding, Connection close / keep-alive). Input: the raw
         /// reply bytes. Only UHttpException escapes by contract; an interim status as the final reply,
-        /// a negative length or a read past the input is a finding.
+        /// a negative length or a lost or altered byte after the reply is a finding.
         /// </summary>
         private static async Task ConnectReplyAsync(byte[] data)
         {
-            using var stream = new MemoryStream(data, writable: false);
+            using var connection = new ReadAheadStream(new MemoryStream(data, writable: false));
             ConnectReply reply;
             try
             {
-                reply = await ConnectReplyReader.ReadAsync(stream, CancellationToken.None).ConfigureAwait(false);
+                reply = await ConnectReplyReader.ReadAsync(connection, CancellationToken.None).ConfigureAwait(false);
             }
             catch (UHttpException ex)
             {
@@ -784,8 +784,10 @@ namespace TurboHTTP.Tools.Fuzz
 
             if (reply.StatusCode < 100 || reply.StatusCode > 999 || (reply.StatusCode < 200 && reply.StatusCode != 101))
                 throw new FuzzFindingException($"final CONNECT reply has status {reply.StatusCode}");
-            if (stream.Position > data.Length)
-                throw new FuzzFindingException("read past the input");
+            using var rest = new MemoryStream();
+            connection.CopyTo(rest);
+            if (rest.Length >= data.Length || !data.AsSpan(data.Length - (int)rest.Length).SequenceEqual(rest.ToArray()))
+                throw new FuzzFindingException("the bytes after the reply are not the rest of the input");
             if (reply.TryGetContentLength(out long length) && length < 0)
                 throw new FuzzFindingException($"Content-Length parsed as {length}");
             _ = reply.IsTunnelEstablished;

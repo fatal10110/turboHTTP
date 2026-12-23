@@ -3,6 +3,7 @@ using System.Threading;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Transport.Http1;
+using TurboHTTP.Transport.Internal;
 
 namespace TurboHTTP.Tests.Transport
 {
@@ -42,7 +43,7 @@ namespace TurboHTTP.Tests.Transport
                     ConnectReply reply;
                     try
                     {
-                        reply = await ConnectReplyReader.ReadAsync(stream, CancellationToken.None);
+                        reply = await ConnectReplyReader.ReadAsync(new ReadAheadStream(stream), CancellationToken.None);
                     }
                     catch (UHttpException ex)
                     {

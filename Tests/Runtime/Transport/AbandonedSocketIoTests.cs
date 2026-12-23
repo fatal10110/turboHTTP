@@ -12,6 +12,7 @@ using TurboHTTP.Tests.Transport.Tls;
 using TurboHTTP.Transport;
 using TurboHTTP.Transport.Connection;
 using TurboHTTP.Transport.Http1;
+using TurboHTTP.Transport.Internal;
 using TurboHTTP.WebSocket;
 
 namespace TurboHTTP.Tests.Transport
@@ -219,7 +220,7 @@ namespace TurboHTTP.Tests.Transport
             RunOrderingTest(stream, async () =>
             {
                 using var cts = new CancellationTokenSource();
-                var read = ConnectReplyReader.ReadAsync(stream, cts.Token);
+                var read = ConnectReplyReader.ReadAsync(new ReadAheadStream(stream), cts.Token);
                 await AssertCompletesAsync(stream.ReadPending, "the CONNECT reply read never started");
                 cts.Cancel();
                 Assert.IsInstanceOf<OperationCanceledException>(await CaptureAsync(read));

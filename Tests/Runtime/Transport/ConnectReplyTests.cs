@@ -10,6 +10,7 @@ using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Transport;
 using TurboHTTP.Transport.Http1;
+using TurboHTTP.Transport.Internal;
 
 namespace TurboHTTP.Tests.Transport
 {
@@ -31,12 +32,12 @@ namespace TurboHTTP.Tests.Transport
                 "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n" +
                 "HTTP/1.1 200 Connection Established\r\n\r\nTUNNEL");
 
-            var reply = Read(stream);
+            var reply = Read(stream, out var rest);
 
             Assert.AreEqual(200, reply.StatusCode);
             Assert.IsTrue(reply.IsTunnelEstablished);
             Assert.IsFalse(reply.Headers.Contains("Link"), "interim fields are not merged into the final head");
-            Assert.AreEqual("TUNNEL", Rest(stream));
+            Assert.AreEqual("TUNNEL", rest);
         }
 
         [TestCase(100, 407)]
@@ -73,6 +74,8 @@ namespace TurboHTTP.Tests.Transport
             for (var i = 0; i <= Http11ResponseParser.Max1xxResponses; i++)
                 sb.Append("HTTP/1.1 103 Early Hints\r\n\r\n");
             var consumedAtBound = sb.Length;
+            while (sb.Length < consumedAtBound + 4 * ConnectReplyReader.ReadBlockBytes)
+                sb.Append("HTTP/1.1 103 Early Hints\r\n\r\n");
             sb.Append("HTTP/1.1 200 OK\r\n\r\n");
             using var stream = Stream(sb.ToString());
 
@@ -81,7 +84,8 @@ namespace TurboHTTP.Tests.Transport
             Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type);
             Assert.IsFalse(ex.HttpError.IsRetryable());
             StringAssert.Contains("interim 1xx", ex.HttpError.Message);
-            Assert.AreEqual(consumedAtBound, stream.Position);
+            Assert.Less(stream.Position, consumedAtBound + ConnectReplyReader.ReadBlockBytes,
+                "no read follows the block that holds the head over the limit");
         }
 
         [Test]
@@ -89,11 +93,11 @@ namespace TurboHTTP.Tests.Transport
         {
             using var stream = Stream("HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\nrest");
 
-            var reply = Read(stream);
+            var reply = Read(stream, out var rest);
 
             Assert.AreEqual(101, reply.StatusCode);
             Assert.IsFalse(reply.IsTunnelEstablished);
-            Assert.AreEqual("rest", Rest(stream));
+            Assert.AreEqual("rest", rest);
         }
 
         [Test]
@@ -153,13 +157,13 @@ namespace TurboHTTP.Tests.Transport
             using var stream = Stream(
                 "HTTP/1.1 407 Auth\r\nX-A: first\r\n  folded\r\n\tmore \r\n \r\nX-B: b\r\n\r\ntunnel");
 
-            var reply = Read(stream);
+            var reply = Read(stream, out var rest);
 
             Assert.AreEqual(407, reply.StatusCode);
             Assert.AreEqual("first folded more", reply.Headers.Get("X-A"));
             Assert.AreEqual("b", reply.Headers.Get("X-B"));
             Assert.AreEqual(2, reply.Headers.Count);
-            Assert.AreEqual("tunnel", Rest(stream));
+            Assert.AreEqual("tunnel", rest);
         }
 
         [Test]
@@ -313,10 +317,11 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var stream = Stream("HTTP/1.1 407 Auth\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!");
-                var reply = await ConnectReplyReader.ReadAsync(stream, CancellationToken.None);
+                var connection = new ReadAheadStream(stream);
+                var reply = await ConnectReplyReader.ReadAsync(connection, CancellationToken.None);
 
                 var ex = AssertAsync.ThrowsAsync<UHttpException>(
-                    () => ConnectReplyReader.DrainBodyAsync(stream, reply, CancellationToken.None));
+                    () => ConnectReplyReader.DrainBodyAsync(connection, reply, CancellationToken.None));
 
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 StringAssert.Contains("Content-Length", ex.HttpError.Message);
@@ -425,31 +430,30 @@ namespace TurboHTTP.Tests.Transport
             });
         }
 
-        private static ConnectReply Read(Stream stream)
+        private static ConnectReply Read(Stream stream) => Read(stream, out _);
+
+        /// <summary>Reads the reply; <paramref name="rest"/> is what the connection serves after it.</summary>
+        private static ConnectReply Read(Stream stream, out string rest)
         {
+            var connection = new ReadAheadStream(stream);
             ConnectReply reply = null;
             AssertAsync.Run(async () =>
             {
-                reply = await ConnectReplyReader.ReadAsync(stream, CancellationToken.None);
+                reply = await ConnectReplyReader.ReadAsync(connection, CancellationToken.None);
             });
+            using var reader = new StreamReader(connection, Encoding.ASCII);
+            rest = reader.ReadToEnd();
             return reply;
         }
 
         private static UHttpException ReadFails(Stream stream)
         {
             return AssertAsync.ThrowsAsync<UHttpException>(
-                () => ConnectReplyReader.ReadAsync(stream, CancellationToken.None));
+                () => ConnectReplyReader.ReadAsync(new ReadAheadStream(stream), CancellationToken.None));
         }
 
         private static MemoryStream Stream(string text) =>
             new MemoryStream(Encoding.ASCII.GetBytes(text), writable: false);
-
-        private static string Rest(MemoryStream stream)
-        {
-            var bytes = stream.ToArray();
-            var position = (int)stream.Position;
-            return Encoding.ASCII.GetString(bytes, position, bytes.Length - position);
-        }
 
         /// <summary>
         /// Loopback proxy: reads each CONNECT head and answers it with a fixed reply, then closes.
