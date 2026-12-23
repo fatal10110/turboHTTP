@@ -2,52 +2,128 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using TurboHTTP.Core;
 
 namespace TurboHTTP.Testing
 {
     public sealed partial class RecordReplayTransport
     {
-        private static Dictionary<string, object> ToSerializableDictionary(RecordingFileDto file)
+        // Body bytes encoded at a time: a multiple of 3, so only the last block of a body is padded.
+        private const int Base64BlockBytes = 12 * 1024;
+        private const int FileBufferChars = 16 * 1024;
+
+        // Writes next to the recording and then takes its place, so no failure (a full disk, an entry that cannot be
+        // serialized) leaves a partial recording or loses the previous one.
+        private void ReplaceRecordingFile(RecordingFileDto file)
         {
-            var entries = new List<object>(file.Entries.Count);
-            for (int i = 0; i < file.Entries.Count; i++)
+            var tempPath = _recordingPath + ".tmp-" + Guid.NewGuid().ToString("N");
+            try
             {
-                entries.Add(ToSerializableDictionary(file.Entries[i]));
+                using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (var writer = new StreamWriter(stream, Utf8, FileBufferChars))
+                {
+                    WriteRecording(writer, file);
+                    writer.Flush();
+                    stream.Flush(flushToDisk: true);
+                }
+
+                if (File.Exists(_recordingPath))
+                    File.Replace(tempPath, _recordingPath, null);
+                else
+                    File.Move(tempPath, _recordingPath);
             }
-
-            var result = new Dictionary<string, object>
+            catch
             {
-                ["Version"] = file.Version,
-                ["CreatedUtcTicks"] = file.CreatedUtcTicks,
-                ["UpdatedUtcTicks"] = file.UpdatedUtcTicks,
-                ["Entries"] = entries
-            };
-
-            if (!string.IsNullOrEmpty(file.KeySalt))
-                result["KeySalt"] = file.KeySalt;
-
-            return result;
+                TryDeleteTempFile(tempPath);
+                throw;
+            }
         }
 
-        private static Dictionary<string, object> ToSerializableDictionary(RecordingEntryDto entry)
+        private void TryDeleteTempFile(string tempPath)
         {
-            return new Dictionary<string, object>
+            try
             {
-                ["Sequence"] = entry.Sequence,
-                ["RequestKey"] = entry.RequestKey,
-                ["Method"] = entry.Method,
-                ["Url"] = entry.Url,
-                ["RequestHeaders"] = ToSerializableDictionary(entry.RequestHeaders),
-                ["RequestBodyHash"] = entry.RequestBodyHash,
-                ["RequestBodyBase64"] = entry.RequestBodyBase64,
-                ["StatusCode"] = entry.StatusCode,
-                ["ResponseHeaders"] = ToSerializableDictionary(entry.ResponseHeaders),
-                ["ResponseBodyBase64"] = entry.ResponseBodyBase64,
-                ["Error"] = ToSerializableDictionary(entry.Error),
-                ["ThrowsException"] = entry.ThrowsException,
-                ["TimestampUtcTicks"] = entry.TimestampUtcTicks
-            };
+                File.Delete(tempPath);
+            }
+            catch (Exception ex)
+            {
+                // The save's own exception is the one to report.
+                Log("RecordReplay: the temporary file '" + tempPath + "' could not be deleted: " + ex.Message);
+            }
+        }
+
+        // The text one serialization of the whole document would give, without holding it: every value but the bodies
+        // goes through the JSON bridge, a body is encoded block by block.
+        private static void WriteRecording(TextWriter writer, RecordingFileDto file)
+        {
+            writer.Write('{');
+            WriteMember(writer, "Version", file.Version, first: true);
+            WriteMember(writer, "CreatedUtcTicks", file.CreatedUtcTicks);
+            WriteMember(writer, "UpdatedUtcTicks", file.UpdatedUtcTicks);
+            writer.Write(",\"Entries\":[");
+            var base64Block = new char[Base64BlockBytes / 3 * 4];
+            for (int i = 0; i < file.Entries.Count; i++)
+            {
+                if (i > 0)
+                    writer.Write(',');
+                WriteEntry(writer, file.Entries[i], base64Block);
+            }
+
+            writer.Write(']');
+            if (!string.IsNullOrEmpty(file.KeySalt))
+                WriteMember(writer, "KeySalt", file.KeySalt);
+            writer.Write('}');
+        }
+
+        private static void WriteEntry(TextWriter writer, RecordingEntryDto entry, char[] base64Block)
+        {
+            writer.Write('{');
+            WriteMember(writer, "Sequence", entry.Sequence, first: true);
+            WriteMember(writer, "RequestKey", entry.RequestKey);
+            WriteMember(writer, "Method", entry.Method);
+            WriteMember(writer, "Url", entry.Url);
+            WriteMember(writer, "RequestHeaders", ToSerializableDictionary(entry.RequestHeaders));
+            WriteMember(writer, "RequestBodyHash", entry.RequestBodyHash);
+            WriteBodyMember(writer, "RequestBodyBase64", entry.RequestBody, base64Block);
+            WriteMember(writer, "StatusCode", entry.StatusCode);
+            WriteMember(writer, "ResponseHeaders", ToSerializableDictionary(entry.ResponseHeaders));
+            WriteBodyMember(writer, "ResponseBodyBase64", entry.ResponseBody, base64Block);
+            WriteMember(writer, "Error", ToSerializableDictionary(entry.Error));
+            WriteMember(writer, "ThrowsException", entry.ThrowsException);
+            WriteMember(writer, "TimestampUtcTicks", entry.TimestampUtcTicks);
+            writer.Write('}');
+        }
+
+        // Names are the constants above: none needs escaping.
+        private static void WriteMember(TextWriter writer, string name, object value, bool first = false)
+        {
+            writer.Write(first ? "\"" : ",\"");
+            writer.Write(name);
+            writer.Write("\":");
+            writer.Write(SerializeJson(value));
+        }
+
+        // An absent or empty body is null in the file. The base64 alphabet needs no JSON escaping.
+        private static void WriteBodyMember(TextWriter writer, string name, byte[] body, char[] base64Block)
+        {
+            if (body == null || body.Length == 0)
+            {
+                WriteMember(writer, name, null);
+                return;
+            }
+
+            writer.Write(",\"");
+            writer.Write(name);
+            writer.Write("\":\"");
+            for (int offset = 0; offset < body.Length; offset += Base64BlockBytes)
+            {
+                var count = Math.Min(Base64BlockBytes, body.Length - offset);
+                var chars = Convert.ToBase64CharArray(body, offset, count, base64Block, 0);
+                writer.Write(base64Block, 0, chars);
+            }
+
+            writer.Write('"');
         }
 
         private static Dictionary<string, object> ToSerializableDictionary(Dictionary<string, List<string>> headers)
@@ -137,7 +213,6 @@ namespace TurboHTTP.Testing
                 Url = ReadString(dict, "Url"),
                 RequestHeaders = ParseHeaders(ReadValue(dict, "RequestHeaders")),
                 RequestBodyHash = ReadString(dict, "RequestBodyHash"),
-                RequestBodyBase64 = ReadString(dict, "RequestBodyBase64"),
                 StatusCode = ReadInt(dict, "StatusCode"),
                 ResponseHeaders = ParseHeaders(ReadValue(dict, "ResponseHeaders")),
                 ResponseBodyBase64 = ReadString(dict, "ResponseBodyBase64"),

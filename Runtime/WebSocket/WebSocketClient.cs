@@ -315,7 +315,7 @@ namespace TurboHTTP.WebSocket
             {
                 connectedRaised = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 var listenerTask = RunReceiveListenerAsync(
-                    connection, queue, closedEventGate, connectedRaised, listenerToken);
+                    connection, queue, options.DeliverPooledMessages, closedEventGate, connectedRaised, listenerToken);
                 lock (_sync)
                 {
                     if (ReferenceEquals(_listenerCts, listenerCts))
@@ -566,6 +566,7 @@ namespace TurboHTTP.WebSocket
         private async Task RunReceiveListenerAsync(
             WebSocketConnection connection,
             BoundedAsyncQueue<WebSocketMessage> queue,
+            bool deliverPooledMessages,
             ClosedEventGate closedEventGate,
             TaskCompletionSource<bool> connectedRaised,
             CancellationToken ct)
@@ -592,6 +593,7 @@ namespace TurboHTTP.WebSocket
                 completionError = await _receiver.PumpAsync(
                         connection.ReceiveAsync,
                         queue,
+                        deliverPooledMessages,
                         null,
                         ct,
                         waiting =>

@@ -22,6 +22,9 @@ namespace TurboHTTP.WebSocket
         private int _length;
         private readonly bool _returnToPool;
 
+        // Counts the messages that share _buffer (ShareBuffer); null while this message is its only holder.
+        private BufferHolders _holders;
+
         internal WebSocketMessage(
             WebSocketMessageType type,
             byte[] buffer,
@@ -67,6 +70,13 @@ namespace TurboHTTP.WebSocket
             }
         }
 
+        /// <summary>
+        /// True when whoever raises <c>OnMessage</c> disposes this message once the handlers returned
+        /// (<see cref="WebSocketConnectionOptions.DeliverPooledMessages"/>, #1112): code that needs the payload later
+        /// takes its own hold with <see cref="ShareBuffer"/>. Set before the handlers run.
+        /// </summary>
+        internal bool IsReleasedAfterHandlers { get; set; }
+
         /// <summary>Payload length in bytes.</summary>
         public int Length => Volatile.Read(ref _length);
 
@@ -82,14 +92,62 @@ namespace TurboHTTP.WebSocket
 
             Volatile.Write(ref _length, 0);
 
-            if (_returnToPool)
+            if (ReleaseHold() && _returnToPool)
                 ByteArrayPool.Return(buffer);
         }
 
         /// <summary>
+        /// A second message over the same buffer, with its own once-only disposal: a pooled buffer goes back when the
+        /// last of the messages sharing it is disposed (#1112). Called by an <c>OnMessage</c> handler while it runs. The
+        /// buffer is claimed meanwhile, so a dispose racing this call cannot return it. The result is empty when this
+        /// message is empty or already disposed.
+        /// </summary>
+        internal WebSocketMessage ShareBuffer()
+        {
+            int length = Volatile.Read(ref _length);
+            var buffer = Interlocked.Exchange(ref _buffer, null);
+            if (buffer == null)
+            {
+                return new WebSocketMessage(Type, buffer: null, length: 0, Text, returnToPool: false)
+                {
+                    IsReleasedAfterHandlers = IsReleasedAfterHandlers
+                };
+            }
+
+            try
+            {
+                var holders = _holders ??= new BufferHolders();
+                var shared = new WebSocketMessage(Type, buffer, length, Text, _returnToPool)
+                {
+                    IsReleasedAfterHandlers = IsReleasedAfterHandlers,
+                    _holders = holders
+                };
+                Interlocked.Increment(ref holders.Count);
+                return shared;
+            }
+            finally
+            {
+                Volatile.Write(ref _buffer, buffer);
+            }
+        }
+
+        /// <summary>Gives up this message's hold on the buffer it claimed; true when no other message holds it.</summary>
+        private bool ReleaseHold()
+        {
+            var holders = _holders;
+            return holders == null || Interlocked.Decrement(ref holders.Count) == 0;
+        }
+
+        private sealed class BufferHolders
+        {
+            public int Count = 1;
+        }
+
+        /// <summary>
         /// Hands the payload over as an array the caller owns and disposes the message. An unpooled buffer of exactly the
-        /// payload's size, as a detached copy has, is handed over itself; a pooled or larger one is copied (#948). An
-        /// empty array for an empty or disposed message; of racing calls and disposals one claims the buffer.
+        /// payload's size, as a detached copy has, is handed over itself; a pooled or larger one, or one another message
+        /// still shares, is copied (#948). An empty array for an empty or disposed message; of racing calls and
+        /// disposals one claims the buffer.
         /// </summary>
         internal byte[] TakeArray()
         {
@@ -100,12 +158,13 @@ namespace TurboHTTP.WebSocket
 
             Volatile.Write(ref _length, 0);
 
-            if (!_returnToPool && buffer.Length == length)
+            // A pooled buffer is released only after the copy below read it.
+            if (!_returnToPool && ReleaseHold() && buffer.Length == length)
                 return buffer;
 
             byte[] payload = length == 0 ? Array.Empty<byte>() : new byte[length];
             Buffer.BlockCopy(buffer, 0, payload, 0, length);
-            if (_returnToPool)
+            if (_returnToPool && ReleaseHold())
                 ByteArrayPool.Return(buffer);
 
             return payload;
