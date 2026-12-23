@@ -46,10 +46,9 @@ namespace TurboHTTP.Transport.Http2
         // CoalescedChunkBytes - SmallDataFrameBytes bytes or followed by such a payload, or one of at most
         // two small chunks published while the queue was empty: at most 2 pooled arrays and queue slots
         // per SmallDataFrameBytes of buffered payload, plus 3. A payload that is its own chunk keeps the frame's
-        // buffer (#724) only when at least half of the frame is data and the pool did not return an array larger
-        // than its own rounding of the frame and the header read ahead of the next one; else it is copied to a
-        // buffer of its size. So neither padding nor a scarce pool bucket pins memory out of proportion to
-        // _bufferedBytes.
+        // buffer (#724) only when that is at most twice the payload plus a frame header, the most ArrayPool's
+        // rounding made of a copy; else it is copied to a buffer of its size. So neither padding nor a scarce
+        // pool bucket pins more memory per buffered byte than the copy did.
         internal const int SmallDataFrameBytes = 1024;
         internal const int CoalescedChunkBytes = 4096;
         // A DATA payload shorter than this (the smallest ArrayPool bucket) is a tiny frame; an empty DATA
@@ -512,8 +511,7 @@ namespace TurboHTTP.Transport.Http2
 
                         var chunkOffset = 0;
                         if (!stage && sourceLease != null &&
-                            length >= flowControlledLength / 2 &&
-                            source.Length <= 2 * (flowControlledLength + Http2Constants.FrameHeaderSize))
+                            source.Length <= 2 * (length + Http2Constants.FrameHeaderSize))
                         {
                             buffer = sourceLease.TakePayload();
                             chunkOffset = offset;

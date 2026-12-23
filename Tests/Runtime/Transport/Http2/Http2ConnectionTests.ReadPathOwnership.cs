@@ -21,7 +21,7 @@ namespace TurboHTTP.Tests.Transport.Http2
     public partial class Http2ConnectionTests
     {
         [TestCase(16384, 0)]
-        [TestCase(16384, 200)]
+        [TestCase(12000, 200)]
         [TestCase(2000, 0)]
         [TestCase(300, 0)]
         public void ReadPath_DataPayload_IsHandedOverWithoutCopy(int frameLength, int padLength)
@@ -117,30 +117,35 @@ namespace TurboHTTP.Tests.Transport.Http2
             });
         }
 
-        [Test]
-        public void ReadPath_PayloadMuchSmallerThanItsBuffer_IsCopiedSoPaddingPinsNoMemory()
+        // The 257-byte frame's buffer is 512 bytes, the full-size one's 32768 (it has room for the next header).
+        [TestCase(257, 255, 16)]
+        [TestCase(16384, 200, 16384)]
+        public void ReadPath_PayloadMuchSmallerThanItsBuffer_IsCopiedSoPaddingPinsNoMemory(
+            int frameLength, int padLength, int largestArray)
         {
             AssertAsync.Run(async () =>
             {
                 long activeBefore = ByteArrayPool.GetDiagnostics().ActiveCount;
-                var (request, connection, source) = CreateFloodSource(1);
+                int dataLength = frameLength - 1 - padLength;
+                var (request, connection, source) = CreateFloodSource(dataLength);
                 try
                 {
-                    // 1 byte of data in a 257-byte frame, whose buffer is 512 bytes.
-                    var codec = new Http2FrameCodec(new MemoryStream(DataFrameBytes(257, padLength: 255)));
+                    var codec = new Http2FrameCodec(
+                        new MemoryStream(DataFrameBytes(frameLength, padLength)), Http2FrameCodec.ConnectionReadBufferBytes);
                     using (var lease = await codec.ReadFrameLeaseAsync(16384, CancellationToken.None))
                     {
                         var payload = lease.Frame.Payload;
                         Assert.AreEqual(
                             Http2ResponseBodyEnqueueResult.Accepted,
-                            source.TryEnqueueData(payload, 1, 1, 257, lease));
+                            source.TryEnqueueData(payload, 1, dataLength, frameLength, lease));
                         Assert.AreSame(payload, lease.Frame.Payload, "the lease keeps the large buffer and returns it");
                     }
 
                     source.Complete();
                     Assert.IsTrue(source.TryDetachBufferedBody(out var body));
                     Assert.IsTrue(MemoryMarshal.TryGetArray(body.Sequence.First, out var segment));
-                    Assert.LessOrEqual(segment.Array.Length, 16);
+                    Assert.LessOrEqual(segment.Array.Length, largestArray);
+                    AssertPattern(body.Sequence.ToArray(), payloadOffset: 1);
                     body.Dispose();
                 }
                 finally
