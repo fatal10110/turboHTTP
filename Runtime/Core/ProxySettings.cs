@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
+using System.Net.Sockets;
+using System.Threading;
 using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Core
@@ -95,6 +97,32 @@ namespace TurboHTTP.Core
         /// </summary>
         public bool AllowPlaintextProxyAuth { get; set; }
 
+        // BypassList, parsed. Immutable once published; written and read with Volatile, so concurrent readers
+        // at worst parse twice. The list can belong to the caller, who may change it in place, so a reader
+        // checks that it still holds the parsed strings before using this.
+        private ProxyBypassRuleSet _bypassRules;
+
+        /// <summary>
+        /// Whether <see cref="BypassList"/> bypasses this proxy for <paramref name="target"/>, as
+        /// <see cref="ProxyBypassMatcher.IsBypassed"/> decides, with the rules parsed once.
+        /// </summary>
+        internal bool IsBypassed(Uri target)
+        {
+            return CurrentBypassRules().Matches(target);
+        }
+
+        private ProxyBypassRuleSet CurrentBypassRules()
+        {
+            var list = BypassList;
+            var rules = Volatile.Read(ref _bypassRules);
+            if (rules != null && rules.IsParsedFrom(list))
+                return rules;
+
+            rules = ProxyBypassRuleSet.Parse(list);
+            Volatile.Write(ref _bypassRules, rules);
+            return rules;
+        }
+
         /// <summary>
         /// Returns a deep copy: the credentials object and the bypass list are copied, so changing the
         /// copy never changes this instance.
@@ -108,7 +136,9 @@ namespace TurboHTTP.Core
                 BypassList = BypassList != null ? BypassList.ToArray() : Array.Empty<string>(),
                 UseEnvironmentVariables = UseEnvironmentVariables,
                 AllowHttpProxyFallbackForHttps = AllowHttpProxyFallbackForHttps,
-                AllowPlaintextProxyAuth = AllowPlaintextProxyAuth
+                AllowPlaintextProxyAuth = AllowPlaintextProxyAuth,
+                // The copy holds the same strings, so settings used for many requests (WithProxy) are parsed once.
+                _bypassRules = CurrentBypassRules()
             };
         }
 
@@ -194,6 +224,7 @@ namespace TurboHTTP.Core
                 return false;
 
             host = WireHost.ToALabel(WireHost.StripBrackets(host));
+            IPAddress hostIp = null;
 
             for (int i = 0; i < bypassRules.Count; i++)
             {
@@ -201,15 +232,136 @@ namespace TurboHTTP.Core
                 if (string.IsNullOrWhiteSpace(rule))
                     continue;
 
-                if (MatchesRule(host, port, rule.Trim()))
+                if (ProxyBypassRule.Parse(rule).Matches(host, port, ref hostIp))
                     return true;
             }
 
             return false;
         }
+    }
 
-        private static bool MatchesRule(string host, int port, string rule)
+    /// <summary>
+    /// The non-blank rules of one bypass list, parsed once (#565). Immutable and thread-safe.
+    /// </summary>
+    internal sealed class ProxyBypassRuleSet
+    {
+        private static readonly ProxyBypassRuleSet Empty =
+            new ProxyBypassRuleSet(Array.Empty<string>(), Array.Empty<ProxyBypassRule>());
+
+        // The list's entries as they were parsed, blank ones included.
+        private readonly string[] _source;
+        private readonly ProxyBypassRule[] _rules;
+
+        private ProxyBypassRuleSet(string[] source, ProxyBypassRule[] rules)
         {
+            _source = source;
+            _rules = rules;
+        }
+
+        internal static ProxyBypassRuleSet Parse(IReadOnlyList<string> list)
+        {
+            if (list == null || list.Count == 0)
+                return Empty;
+
+            var source = list.ToArray();
+            var rules = new List<ProxyBypassRule>(source.Length);
+            foreach (var rule in source)
+            {
+                if (!string.IsNullOrWhiteSpace(rule))
+                    rules.Add(ProxyBypassRule.Parse(rule));
+            }
+
+            return new ProxyBypassRuleSet(source, rules.ToArray());
+        }
+
+        /// <summary>Whether <paramref name="list"/> holds exactly the strings this set was parsed from.</summary>
+        internal bool IsParsedFrom(IReadOnlyList<string> list)
+        {
+            var count = list?.Count ?? 0;
+            if (count != _source.Length)
+                return false;
+
+            for (int i = 0; i < count; i++)
+            {
+                if (!ReferenceEquals(list[i], _source[i]))
+                    return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>Whether one of the rules matches the host and port of <paramref name="target"/>.</summary>
+        internal bool Matches(Uri target)
+        {
+            if (_rules.Length == 0)
+                return false;
+
+            // The same host form ProxyBypassMatcher.IsBypassed compares.
+            var host = WireHost.LookupHost(target);
+            if (string.IsNullOrWhiteSpace(host))
+                return false;
+
+            host = WireHost.ToALabel(WireHost.StripBrackets(host));
+            var port = target.Port;
+            IPAddress hostIp = null;
+            for (int i = 0; i < _rules.Length; i++)
+            {
+                if (_rules[i].Matches(host, port, ref hostIp))
+                    return true;
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>One parsed bypass rule (syntax: <see cref="ProxySettings.BypassList"/>). Immutable.</summary>
+    internal readonly struct ProxyBypassRule
+    {
+        private enum RuleKind
+        {
+            Exact,
+            Subdomains,
+            DomainAndSubdomains,
+            Cidr,
+            // A malformed CIDR: matches no host.
+            Never
+        }
+
+        private readonly RuleKind _kind;
+        // Null: the rule applies to every port.
+        private readonly int? _port;
+        // The host (Exact, DomainAndSubdomains), or null.
+        private readonly string _name;
+        // The host's required ending, with its leading '.' (Subdomains, DomainAndSubdomains), or null.
+        private readonly string _suffix;
+        // Cidr only: the network address, its IPv4 form when it is IPv4-mapped IPv6 (else null), and the prefix length.
+        private readonly byte[] _network;
+        private readonly byte[] _mappedNetwork;
+        private readonly int _prefixBits;
+
+        private ProxyBypassRule(
+            RuleKind kind,
+            int? port,
+            string name = null,
+            string suffix = null,
+            byte[] network = null,
+            byte[] mappedNetwork = null,
+            int prefixBits = 0)
+        {
+            _kind = kind;
+            _port = port;
+            _name = name;
+            _suffix = suffix;
+            _network = network;
+            _mappedNetwork = mappedNetwork;
+            _prefixBits = prefixBits;
+        }
+
+        /// <summary>Parses a rule that is not blank. Never throws: a malformed rule matches no host, or only
+        /// its own text.</summary>
+        internal static ProxyBypassRule Parse(string rule)
+        {
+            rule = rule.Trim();
             string hostPart = rule;
             int? rulePort = null;
 
@@ -234,33 +386,54 @@ namespace TurboHTTP.Core
                 rulePort = parsedPort;
             }
 
-            if (rulePort.HasValue && rulePort.Value != port)
-                return false;
-
             hostPart = NormalizeRuleHost(WireHost.StripBrackets(hostPart));
 
             if (hostPart.StartsWith("*.", StringComparison.Ordinal))
             {
                 // Wildcard: subdomains only. "*" stands for at least one label, so the apex
                 // ("example.com" for "*.example.com") does not match (#173).
-                var suffix = hostPart.Substring(1);
-                return host.Length > suffix.Length
-                    && host.EndsWith(suffix, StringComparison.OrdinalIgnoreCase);
+                return new ProxyBypassRule(RuleKind.Subdomains, rulePort, suffix: hostPart.Substring(1));
             }
 
             if (hostPart.StartsWith(".", StringComparison.Ordinal))
             {
-                return host.EndsWith(hostPart, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(host, hostPart.Substring(1), StringComparison.OrdinalIgnoreCase);
+                return new ProxyBypassRule(
+                    RuleKind.DomainAndSubdomains, rulePort, name: hostPart.Substring(1), suffix: hostPart);
             }
 
             if (hostPart.Contains("/"))
-            {
-                // CIDR rules apply to IP-literal hosts only; host names are not resolved here.
-                return MatchesCidr(host, hostPart);
-            }
+                return ParseCidr(hostPart, rulePort);
 
-            return string.Equals(host, hostPart, StringComparison.OrdinalIgnoreCase);
+            return new ProxyBypassRule(RuleKind.Exact, rulePort, name: hostPart);
+        }
+
+        /// <summary>
+        /// Whether the rule matches. <paramref name="host"/> is in A-label form without brackets;
+        /// <paramref name="hostIp"/> carries its parsed address from one CIDR rule to the next (null: not parsed yet).
+        /// </summary>
+        internal bool Matches(string host, int port, ref IPAddress hostIp)
+        {
+            if (_port.HasValue && _port.Value != port)
+                return false;
+
+            switch (_kind)
+            {
+                case RuleKind.Exact:
+                    return string.Equals(host, _name, StringComparison.OrdinalIgnoreCase);
+                case RuleKind.Subdomains:
+                    return host.Length > _suffix.Length
+                        && host.EndsWith(_suffix, StringComparison.OrdinalIgnoreCase);
+                case RuleKind.DomainAndSubdomains:
+                    return host.EndsWith(_suffix, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(host, _name, StringComparison.OrdinalIgnoreCase);
+                case RuleKind.Cidr:
+                    // CIDR rules apply to IP-literal hosts only; host names are not resolved here.
+                    if (hostIp == null && !IPAddress.TryParse(host, out hostIp))
+                        return false;
+                    return MatchesNetwork(hostIp);
+                default:
+                    return false;
+            }
         }
 
         // A Unicode rule name (also after "*." or ".") in A-label form, like the host (#378).
@@ -276,105 +449,198 @@ namespace TurboHTTP.Core
             return WireHost.ToALabel(hostPart);
         }
 
-        private static bool MatchesCidr(string host, string cidr)
+        private static ProxyBypassRule ParseCidr(string cidr, int? port)
         {
-            if (!IPAddress.TryParse(host, out var hostIp))
-                return false;
-
             var slash = cidr.IndexOf('/');
-            if (slash <= 0 || slash >= cidr.Length - 1)
-                return false;
-
-            if (!IPAddress.TryParse(cidr.Substring(0, slash), out var network))
-                return false;
-            if (!int.TryParse(cidr.Substring(slash + 1), out var bits))
-                return false;
-
-            if (hostIp.AddressFamily != network.AddressFamily)
+            if (slash <= 0 || slash >= cidr.Length - 1 ||
+                !IPAddress.TryParse(cidr.Substring(0, slash), out var network) ||
+                !int.TryParse(cidr.Substring(slash + 1), out var bits) ||
+                bits < 0)
             {
-                if (hostIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 &&
-                    hostIp.IsIPv4MappedToIPv6)
+                return new ProxyBypassRule(RuleKind.Never, port);
+            }
+
+            var mapped = network.AddressFamily == AddressFamily.InterNetworkV6 && network.IsIPv4MappedToIPv6
+                ? network.MapToIPv4().GetAddressBytes()
+                : null;
+            return new ProxyBypassRule(
+                RuleKind.Cidr, port, network: network.GetAddressBytes(), mappedNetwork: mapped, prefixBits: bits);
+        }
+
+        // Addresses of different families compare as IPv4 when the IPv6 one is IPv4-mapped.
+        private bool MatchesNetwork(IPAddress address)
+        {
+            Span<byte> buffer = stackalloc byte[16];
+            if (!address.TryWriteBytes(buffer, out var length))
+                return false;
+
+            ReadOnlySpan<byte> host = buffer.Slice(0, length);
+            ReadOnlySpan<byte> network = _network;
+            if (host.Length != network.Length)
+            {
+                if (address.AddressFamily == AddressFamily.InterNetworkV6)
                 {
-                    hostIp = hostIp.MapToIPv4();
+                    if (!address.IsIPv4MappedToIPv6)
+                        return false;
+                    host = host.Slice(12); // ::ffff:a.b.c.d (RFC 4291 Section 2.5.5.2)
                 }
-
-                if (network.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 &&
-                    network.IsIPv4MappedToIPv6)
+                else
                 {
-                    network = network.MapToIPv4();
+                    if (_mappedNetwork == null)
+                        return false;
+                    network = _mappedNetwork;
                 }
             }
 
-            var hostBytes = hostIp.GetAddressBytes();
-            var netBytes = network.GetAddressBytes();
-            if (hostBytes.Length != netBytes.Length)
-                return false;
-            var maxBits = hostBytes.Length * 8;
-            if (bits < 0 || bits > maxBits)
+            if (_prefixBits > host.Length * 8)
                 return false;
 
-            var fullBytes = bits / 8;
-            var remBits = bits % 8;
+            var fullBytes = _prefixBits / 8;
+            if (!host.Slice(0, fullBytes).SequenceEqual(network.Slice(0, fullBytes)))
+                return false;
 
-            for (int i = 0; i < fullBytes; i++)
-            {
-                if (hostBytes[i] != netBytes[i])
-                    return false;
-            }
+            var remBits = _prefixBits % 8;
+            if (remBits == 0)
+                return true;
 
-            if (remBits > 0)
-            {
-                int mask = 0xFF << (8 - remBits);
-                if ((hostBytes[fullBytes] & mask) != (netBytes[fullBytes] & mask))
-                    return false;
-            }
-
-            return true;
+            int mask = 0xFF << (8 - remBits);
+            return (host[fullBytes] & mask) == (network[fullBytes] & mask);
         }
     }
 
     /// <summary>
-    /// The client's proxy decision for <see cref="ResolvedFor"/> and the configuration behind it (#832),
-    /// stored under the internal <see cref="RequestMetadataKeys.ClientProxyPolicy"/> key. It is the only
-    /// carrier of the client's proxy: <see cref="UHttpClient"/> no longer writes the resolved
+    /// A client's proxy configuration with everything that does not depend on the target decided once: the
+    /// environment is read and its proxies are resolved when it is created (#551, #565). <see cref="UHttpClient"/>
+    /// stores its one instance in every request under the internal
+    /// <see cref="RequestMetadataKeys.ClientProxyPolicy"/> key, and the dispatch resolves it for the URI it sends
+    /// (#832). It is the only carrier of the client's proxy: <see cref="UHttpClient"/> never writes a resolved
     /// <see cref="ProxySettings"/> under the public <see cref="RequestMetadataKeys.ProxySettings"/> key, so
     /// interceptors can neither read its credentials nor change the instance later requests use (#550).
-    /// Its members are internal and never change, so redirect follow-ups share it through cloned metadata.
+    /// Its members are never reassigned, so threads and requests share it.
     /// </summary>
     internal sealed class ClientProxyPolicy
     {
-        internal ClientProxyPolicy(
-            ProxySettings configured,
-            ProxyEnvironmentSnapshot environment,
-            Uri resolvedFor,
-            ProxySettings resolved,
-            string error)
+        private readonly ProxySettings _configured;
+        // Null when the configuration does not use the environment, which is then never read.
+        private readonly ProxyEnvironmentSnapshot _environment;
+        private readonly EnvironmentProxyResolution _https;
+        private readonly EnvironmentProxyResolution _http;
+
+        /// <summary>
+        /// Reads the process environment when <paramref name="configured"/> (null: the defaults) uses it.
+        /// <paramref name="configured"/> must already be valid.
+        /// </summary>
+        internal ClientProxyPolicy(ProxySettings configured)
         {
-            Configured = configured;
-            Environment = environment;
-            ResolvedFor = resolvedFor;
-            Resolved = resolved;
+            _configured = configured;
+            if (configured != null && (configured.Address != null || !configured.UseEnvironmentVariables))
+                return;
+
+            _environment = ProxyEnvironmentSnapshot.Capture();
+            _https = EnvironmentProxyResolution.Create(_environment.Https, _environment, configured);
+            _http = EnvironmentProxyResolution.Create(_environment.Http, _environment, configured);
+        }
+
+        /// <summary>
+        /// The proxy for <paramref name="targetUri"/>, or null for a direct connection. Null with
+        /// <paramref name="error"/> set when the environment names a proxy that cannot be used for it (an
+        /// <see cref="UHttpErrorType.InvalidRequest"/> message that never contains the value), so the caller
+        /// chooses where that fails (#551).
+        /// </summary>
+        internal ProxySettings Resolve(Uri targetUri, out string error)
+        {
+            error = null;
+
+            if (_environment == null)
+            {
+                return _configured.Address == null || _configured.IsBypassed(targetUri) ? null : _configured;
+            }
+
+            var entry = _environment.Select(targetUri.Scheme, _configured?.AllowHttpProxyFallbackForHttps ?? false);
+            if (entry == null || entry.Address == null)
+                return null;
+
+            if (_environment.BypassAll || _environment.ParsedBypassRules.Matches(targetUri))
+                return null;
+
+            var resolution = ReferenceEquals(entry, _environment.Https) ? _https : _http;
+            error = resolution.Error;
+            return resolution.Proxy;
+        }
+    }
+
+    /// <summary>
+    /// The settings one environment variable gives a client (<see cref="Proxy"/>), or why it cannot use them
+    /// (<see cref="Error"/>). Both are null for a variable that is unset or not an absolute URI.
+    /// </summary>
+    internal readonly struct EnvironmentProxyResolution
+    {
+        private EnvironmentProxyResolution(ProxySettings proxy, string error)
+        {
+            Proxy = proxy;
             Error = error;
         }
 
-        /// <summary>The client's <see cref="UHttpClientOptions.Proxy"/> (null: environment defaults).</summary>
-        internal ProxySettings Configured { get; }
+        internal ProxySettings Proxy { get; }
 
-        /// <summary>The client's proxy environment, read once per client (#551); a redirect hop re-resolves
-        /// against it, not against the live environment.</summary>
-        internal ProxyEnvironmentSnapshot Environment { get; }
-
-        internal Uri ResolvedFor { get; }
-
-        /// <summary>The proxy resolved for <see cref="ResolvedFor"/>, or null for a direct connection.</summary>
-        internal ProxySettings Resolved { get; }
-
-        /// <summary>
-        /// Why the environment proxy for <see cref="ResolvedFor"/> is unusable (an <see cref="UHttpErrorType.InvalidRequest"/>
-        /// message that never contains the value), or null. The client stores it instead of throwing from the
-        /// request builder; the dispatch throws it (#551).
-        /// </summary>
         internal string Error { get; }
+
+        internal static EnvironmentProxyResolution Create(
+            EnvironmentProxy entry,
+            ProxyEnvironmentSnapshot environment,
+            ProxySettings configured)
+        {
+            if (entry == null || entry.Address == null)
+                return default;
+
+            if (!entry.IsHttp)
+            {
+                // Typed failure instead of the raw ArgumentException of Validate() (#173). The
+                // value is not echoed: proxy URLs can carry user:password.
+                return Unusable("The " + entry.Name + " environment variable names a proxy that is not http://; only http:// proxies are supported. " +
+                    "Configure UHttpClientOptions.Proxy, or set ProxySettings.UseEnvironmentVariables = false to ignore the environment.");
+            }
+
+            // #552: user:password@ in the variable is the proxy's Basic credentials (RFC 7617 section 4),
+            // sent in cleartext on the proxy leg. Use them only with the same consent as configured
+            // credentials, otherwise fail with a typed error instead of a later unanswered 407; never
+            // keep them in the address.
+            var allowPlaintextProxyAuth = configured?.AllowPlaintextProxyAuth ?? false;
+            NetworkCredential credentials = null;
+            if (entry.HasUserInfo)
+            {
+                if (!allowPlaintextProxyAuth)
+                {
+                    return Unusable("The " + entry.Name + " environment variable carries proxy credentials (user:password@), which are sent to the proxy in cleartext. " +
+                        "Set ProxySettings.AllowPlaintextProxyAuth = true in UHttpClientOptions.Proxy to use them, or remove them from the variable.");
+                }
+
+                if (!entry.CredentialsSendable)
+                {
+                    return Unusable("The " + entry.Name + " environment variable carries proxy credentials that Basic authentication cannot send " +
+                        "(RFC 7617: the user name must not contain ':' and neither part may contain control characters). " +
+                        "Fix the variable, or configure UHttpClientOptions.Proxy.Credentials instead.");
+                }
+
+                credentials = new NetworkCredential(entry.UserName, entry.Password);
+            }
+
+            var proxy = new ProxySettings
+            {
+                Address = entry.Address,
+                Credentials = credentials,
+                BypassList = environment.BypassRules,
+                UseEnvironmentVariables = true,
+                AllowHttpProxyFallbackForHttps = configured?.AllowHttpProxyFallbackForHttps ?? false,
+                AllowPlaintextProxyAuth = allowPlaintextProxyAuth
+            };
+            return new EnvironmentProxyResolution(proxy, null);
+        }
+
+        private static EnvironmentProxyResolution Unusable(string error)
+        {
+            return new EnvironmentProxyResolution(null, error);
+        }
     }
 
     /// <summary>
@@ -409,8 +675,7 @@ namespace TurboHTTP.Core
         /// non-<c>http://</c> address is rejected, and the <see cref="ProxySettings.BypassList"/> is
         /// checked against the request URI.</item>
         /// <item>Otherwise the <see cref="ClientProxyPolicy"/> <see cref="UHttpClient"/> stored applies;
-        /// it is re-resolved from the client configuration when the request now targets another scheme,
-        /// host or port (a redirect hop), so <c>NO_PROXY</c>/<see cref="ProxySettings.BypassList"/> and
+        /// it is resolved for the URI of this dispatch (which a redirect hop changes), so <c>NO_PROXY</c>/<see cref="ProxySettings.BypassList"/> and
         /// the <c>HTTPS_PROXY</c>/<see cref="ProxySettings.AllowHttpProxyFallbackForHttps"/> rule apply
         /// to that URI.</item>
         /// </list>
@@ -445,15 +710,7 @@ namespace TurboHTTP.Core
             if (metadata.TryGetValue(RequestMetadataKeys.ClientProxyPolicy, out var policyObj) &&
                 policyObj is ClientProxyPolicy policy)
             {
-                if (SameProxyTarget(policy.ResolvedFor, request.Uri))
-                {
-                    if (policy.Error != null)
-                        throw ProxyEnvironmentResolver.InvalidProxy(policy.Error);
-                    return policy.Resolved;
-                }
-
-                var resolved = ProxyEnvironmentResolver.ResolveCore(
-                    request.Uri, policy.Configured, policy.Environment, out var error);
+                var resolved = policy.Resolve(request.Uri, out var error);
                 if (error != null)
                     throw ProxyEnvironmentResolver.InvalidProxy(error);
                 return resolved;
@@ -495,22 +752,7 @@ namespace TurboHTTP.Core
                     "the user name must not contain ':' and neither part may contain control characters)."));
             }
 
-            if (ProxyBypassMatcher.IsBypassed(WireHost.LookupHost(target), target.Port, settings.BypassList))
-                return null;
-
-            return settings;
-        }
-
-        // Proxy selection depends only on the scheme (HTTPS_PROXY), host and port (bypass rules).
-        private static bool SameProxyTarget(Uri resolvedFor, Uri target)
-        {
-            if (ReferenceEquals(resolvedFor, target))
-                return true;
-
-            return resolvedFor != null && target != null &&
-                resolvedFor.Port == target.Port &&
-                string.Equals(resolvedFor.Scheme, target.Scheme, StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(resolvedFor.Host, target.Host, StringComparison.OrdinalIgnoreCase);
+            return settings.IsBypassed(target) ? null : settings;
         }
     }
 
@@ -557,91 +799,10 @@ namespace TurboHTTP.Core
 
             configured?.Validate();
 
-            var resolved = ResolveCore(targetUri, configured, null, out var error);
+            var resolved = new ClientProxyPolicy(configured).Resolve(targetUri, out var error);
             if (error != null)
                 throw InvalidProxy(error);
             return resolved;
-        }
-
-        /// <summary>
-        /// <see cref="Resolve"/> against <paramref name="environment"/> (null: read the process environment
-        /// now, only when it is needed). <paramref name="configured"/> must already be valid. An unusable
-        /// environment proxy returns null with <paramref name="error"/> set to a message that never
-        /// contains the value, so a caller can defer the failure (#551).
-        /// </summary>
-        internal static ProxySettings ResolveCore(
-            Uri targetUri,
-            ProxySettings configured,
-            ProxyEnvironmentSnapshot environment,
-            out string error)
-        {
-            error = null;
-
-            if (configured != null && configured.Address != null)
-            {
-                if (ProxyBypassMatcher.IsBypassed(WireHost.LookupHost(targetUri), targetUri.Port, configured.BypassList))
-                    return null;
-                return configured;
-            }
-
-            if (configured != null && !configured.UseEnvironmentVariables)
-                return null;
-
-            environment ??= ProxyEnvironmentSnapshot.Capture();
-            var entry = environment.Select(targetUri.Scheme, configured?.AllowHttpProxyFallbackForHttps ?? false);
-            if (entry == null || entry.Address == null)
-                return null;
-
-            if (environment.BypassAll ||
-                ProxyBypassMatcher.IsBypassed(WireHost.LookupHost(targetUri), targetUri.Port, environment.BypassRules))
-            {
-                return null;
-            }
-
-            if (!entry.IsHttp)
-            {
-                // Typed failure instead of the raw ArgumentException of Validate() (#173). The
-                // value is not echoed: proxy URLs can carry user:password.
-                error = "The " + entry.Name + " environment variable names a proxy that is not http://; only http:// proxies are supported. " +
-                    "Configure UHttpClientOptions.Proxy, or set ProxySettings.UseEnvironmentVariables = false to ignore the environment.";
-                return null;
-            }
-
-            // #552: user:password@ in the variable is the proxy's Basic credentials (RFC 7617 section 4),
-            // sent in cleartext on the proxy leg. Use them only with the same consent as configured
-            // credentials, otherwise fail with a typed error instead of a later unanswered 407; never
-            // keep them in the address.
-            var allowPlaintextProxyAuth = configured?.AllowPlaintextProxyAuth ?? false;
-            NetworkCredential credentials = null;
-            if (entry.HasUserInfo)
-            {
-                if (!allowPlaintextProxyAuth)
-                {
-                    error = "The " + entry.Name + " environment variable carries proxy credentials (user:password@), which are sent to the proxy in cleartext. " +
-                        "Set ProxySettings.AllowPlaintextProxyAuth = true in UHttpClientOptions.Proxy to use them, or remove them from the variable.";
-                    return null;
-                }
-
-                if (!entry.CredentialsSendable)
-                {
-                    error = "The " + entry.Name + " environment variable carries proxy credentials that Basic authentication cannot send " +
-                        "(RFC 7617: the user name must not contain ':' and neither part may contain control characters). " +
-                        "Fix the variable, or configure UHttpClientOptions.Proxy.Credentials instead.";
-                    return null;
-                }
-
-                credentials = new NetworkCredential(entry.UserName, entry.Password);
-            }
-
-            return new ProxySettings
-            {
-                Address = entry.Address,
-                Credentials = credentials,
-                BypassList = environment.BypassRules,
-                UseEnvironmentVariables = true,
-                AllowHttpProxyFallbackForHttps = configured?.AllowHttpProxyFallbackForHttps ?? false,
-                AllowPlaintextProxyAuth = allowPlaintextProxyAuth
-            };
         }
 
         internal static UHttpException InvalidProxy(string message)
@@ -665,6 +826,7 @@ namespace TurboHTTP.Core
             Https = https;
             Http = http;
             BypassRules = bypassRules;
+            ParsedBypassRules = ProxyBypassRuleSet.Parse(bypassRules);
             BypassAll = bypassAll;
         }
 
@@ -677,6 +839,9 @@ namespace TurboHTTP.Core
         /// <summary><c>NO_PROXY</c> in <see cref="ProxySettings.BypassList"/> syntax (bare domains became
         /// <c>.domain</c> rules, #549).</summary>
         internal IReadOnlyList<string> BypassRules { get; }
+
+        /// <summary><see cref="BypassRules"/>, parsed once.</summary>
+        internal ProxyBypassRuleSet ParsedBypassRules { get; }
 
         /// <summary><c>NO_PROXY</c> has a lone <c>*</c> entry: no host uses the proxy (#549).</summary>
         internal bool BypassAll { get; }
