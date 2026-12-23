@@ -31,6 +31,10 @@ namespace TurboHTTP.Tests.Transport.Http1
     {
         private const int ProxyPort = 3128;
         private const int Extras = 10;
+        private const string Origin = "example.com";
+        // One valid label longer than Origin's: a key built for it is over a hundred bytes larger.
+        private static readonly string LongOrigin = new string('a', 60) + "." + Origin;
+        private static readonly string LongUser = new string('u', 200);
 
         [TestCase("http://example.com/path", false, TestName = "Forwarded_HeadersAndMetadata_AddNoAllocation")]
         [TestCase("http://example.com/path", true, TestName = "ForwardedWithCredentials_HeadersAndMetadata_AddNoAllocation")]
@@ -42,7 +46,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             using var pair = SocketPair.Create();
             using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1, tlsBackend: TlsBackend.SslStream);
             using var transport = new RawSocketTransport(pool, TlsBackend.SslStream);
-            Seed(pool, pair, new RepeatingResponseStream(), proxy, url.StartsWith("https", StringComparison.Ordinal), "http/1.1");
+            Seed(pool, pair, new RepeatingResponseStream(), proxy, new Uri(url), "http/1.1");
 
             using var bare = Get(url, proxy, headers: 0, metadata: 0);
             using var withHeaders = Get(url, proxy, headers: Extras, metadata: 0);
@@ -57,56 +61,121 @@ namespace TurboHTTP.Tests.Transport.Http1
             Assert.AreEqual(0, metadataBytes - bareBytes, "bytes ten metadata entries add");
         }
 
-        // The HTTP/2 reuse path: the bytes the calling thread allocates until the dispatch waits for the
-        // response (the head is encoded and written by then).
+        // The tunnel keys come from the caches (#834). A key built per request would make a longer origin name
+        // (the tunnel pool key) or a longer proxy user name (the HMAC input) cost more; the cached lookup does not.
+        [Test]
+        public void Http11TunnelReuse_LongerOriginOrProxyUser_AddsNoAllocation()
+        {
+            long baseline = Http11TunnelBytes(Origin, "alice");
+            long longOrigin = Http11TunnelBytes(LongOrigin, "alice");
+            long longUser = Http11TunnelBytes(Origin, LongUser);
+
+            TestContext.WriteLine("[#834][Allocation] h1 tunnel reuse request=" + baseline +
+                " longer origin=" + longOrigin + " longer proxy user=" + longUser);
+            Assert.AreEqual(0, longOrigin - baseline, "bytes a longer origin name adds: the tunnel pool key is built per request");
+            Assert.AreEqual(0, longUser - baseline, "bytes a longer proxy user name adds: the credential key is built per request");
+        }
+
+        // The same for the HTTP/2 tunnel key of the connection manager.
+        [Test]
+        public void Http2TunnelReuse_LongerOriginOrProxyUser_AddsNoAllocation()
+        {
+            AssertAsync.Run(async () =>
+            {
+                long baseline = (await Http2TunnelBytesAsync(Origin, "alice", 0))[0];
+                long longOrigin = (await Http2TunnelBytesAsync(LongOrigin, "alice", 0))[0];
+                long longUser = (await Http2TunnelBytesAsync(Origin, LongUser, 0))[0];
+
+                TestContext.WriteLine("[#834][Allocation] h2 tunnel reuse request=" + baseline +
+                    " longer origin=" + longOrigin + " longer proxy user=" + longUser);
+                Assert.AreEqual(0, longOrigin - baseline, "bytes a longer origin name adds: the tunnel key is built per request");
+                Assert.AreEqual(0, longUser - baseline, "bytes a longer proxy user name adds: the credential key is built per request");
+            });
+        }
+
         [Test]
         public void Http2TunnelReuse_Metadata_AddsNoAllocation()
         {
             AssertAsync.Run(async () =>
             {
-                const string url = "https://example.com/path";
-                var proxy = Proxy(credentials: true);
-                using var cts = new CancellationTokenSource(30000);
-                using var pair = SocketPair.Create();
-                var duplex = new TestDuplexStream();
-                using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1, tlsBackend: TlsBackend.SslStream);
-                using var transport = new RawSocketTransport(
-                    pool, TlsBackend.SslStream, new Http2Options { EnableHttp2ThroughConnectTunnels = true });
-                Seed(pool, pair, duplex.ClientStream, proxy, tunnel: true, "h2");
-                var origin = ServeHttp2Async(duplex.ServerStream, cts.Token);
+                var bytes = await Http2TunnelBytesAsync(Origin, "alice", 0, Extras);
 
-                using var bare = Get(url, proxy, headers: 0, metadata: 0);
-                using var withMetadata = Get(url, proxy, headers: 0, metadata: Extras);
-                long bareBytes = await SmallestStartAsync(transport, bare, cts.Token);
-                long metadataBytes = await SmallestStartAsync(transport, withMetadata, cts.Token);
-
-                TestContext.WriteLine("[#834][Allocation] h2 tunnel reuse request=" + bareBytes +
-                    " +10 metadata=" + metadataBytes);
-                Assert.AreEqual(0, metadataBytes - bareBytes, "bytes ten metadata entries add");
-
-                cts.Cancel();
-                try { await origin; } catch (Exception) { /* cancelled or closed */ }
+                TestContext.WriteLine("[#834][Allocation] h2 tunnel reuse request=" + bytes[0] +
+                    " +10 metadata=" + bytes[1]);
+                Assert.AreEqual(0, bytes[1] - bytes[0], "bytes ten metadata entries add");
             });
         }
 
-        private static async Task<long> SmallestStartAsync(
+        private static long Http11TunnelBytes(string originHost, string proxyUser)
+        {
+            var url = "https://" + originHost + "/path";
+            var proxy = Proxy(credentials: true, proxyUser);
+            using var pair = SocketPair.Create();
+            using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1, tlsBackend: TlsBackend.SslStream);
+            using var transport = new RawSocketTransport(pool, TlsBackend.SslStream);
+            Seed(pool, pair, new RepeatingResponseStream(), proxy, new Uri(url), "http/1.1");
+            using var request = Get(url, proxy, headers: 0, metadata: 0);
+            return ThreadAllocations.PerRun(() => Send(transport, request));
+        }
+
+        /// <summary>
+        /// The HTTP/2 reuse path: the bytes the calling thread allocates until the dispatch waits for the
+        /// response (the head is encoded and written by then), for one request per metadata count.
+        /// </summary>
+        private static async Task<long[]> Http2TunnelBytesAsync(string originHost, string proxyUser, params int[] metadataCounts)
+        {
+            var url = "https://" + originHost + "/path";
+            var proxy = Proxy(credentials: true, proxyUser);
+            using var cts = new CancellationTokenSource(30000);
+            using var pair = SocketPair.Create();
+            using var reply = new SemaphoreSlim(0);
+            var duplex = new TestDuplexStream();
+            using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1, tlsBackend: TlsBackend.SslStream);
+            using var transport = new RawSocketTransport(
+                pool, TlsBackend.SslStream, new Http2Options { EnableHttp2ThroughConnectTunnels = true });
+            Seed(pool, pair, duplex.ClientStream, proxy, new Uri(url), "h2");
+            var origin = ServeHttp2Async(duplex.ServerStream, reply, cts.Token);
+
+            var bytes = new long[metadataCounts.Length];
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                using var request = Get(url, proxy, headers: 0, metadata: metadataCounts[i]);
+                bytes[i] = await TypicalStartAsync(transport, request, reply, cts.Token);
+            }
+
+            cts.Cancel();
+            try { await origin; } catch (Exception) { /* cancelled or closed */ }
+            return bytes;
+        }
+
+        // The origin holds each reply until the sample is taken, so every sample covers the same work. The
+        // median, not the minimum: a single sample that raced the read loop decides nothing.
+        private static async Task<long> TypicalStartAsync(
             RawSocketTransport transport,
             UHttpRequest request,
+            SemaphoreSlim reply,
             CancellationToken ct)
         {
-            long smallest = long.MaxValue;
-            for (int i = 0; i < 200; i++)
+            const int warmupRuns = 20;
+            var samples = new long[101];
+            for (int i = -warmupRuns; i < samples.Length; i++)
             {
                 var context = new RequestContext(request);
                 long start = GC.GetAllocatedBytesForCurrentThread();
                 var dispatch = TransportDispatchHelper.CollectResponseAsync(transport.DispatchAsync, request, context, ct);
-                smallest = Math.Min(smallest, GC.GetAllocatedBytesForCurrentThread() - start);
+                long allocated = GC.GetAllocatedBytesForCurrentThread() - start;
+                if (dispatch.IsCompleted)
+                    throw new InvalidOperationException("The dispatch ended before the origin replied.", dispatch.Exception);
+                reply.Release();
                 using var response = await dispatch;
                 if (response.StatusCode != HttpStatusCode.OK)
                     throw new InvalidOperationException("The request did not reach the origin.");
+                if (i >= 0)
+                    samples[i] = allocated;
             }
 
-            return smallest;
+            Array.Sort(samples);
+            return samples[samples.Length / 2];
         }
 
         private static void Send(RawSocketTransport transport, UHttpRequest request)
@@ -119,12 +188,12 @@ namespace TurboHTTP.Tests.Transport.Http1
             dispatch.Result.Dispose();
         }
 
-        private static ProxySettings Proxy(bool credentials)
+        private static ProxySettings Proxy(bool credentials, string user = "alice")
         {
             var proxy = new ProxySettings { Address = new Uri("http://127.0.0.1:" + ProxyPort) };
             if (credentials)
             {
-                proxy.Credentials = new NetworkCredential("alice", "secret-a");
+                proxy.Credentials = new NetworkCredential(user, "secret-a");
                 proxy.AllowPlaintextProxyAuth = true;
             }
 
@@ -148,17 +217,18 @@ namespace TurboHTTP.Tests.Transport.Http1
             SocketPair pair,
             Stream stream,
             ProxySettings proxy,
-            bool tunnel,
+            Uri origin,
             string alpn)
         {
+            bool tunnel = origin.Scheme == "https";
             var key = tunnel
                 ? ProxyConnector.BuildConnectTunnelPoolKey(
-                    ProxyConnector.BuildTunnelProxyKeyHost("127.0.0.1", proxy), ProxyPort, "example.com", 443)
+                    ProxyConnector.BuildTunnelProxyKeyHost("127.0.0.1", proxy), ProxyPort, origin.Host, 443)
                 : ProxyConnector.BuildForwardProxyPoolKey("127.0.0.1", ProxyPort);
             var connection = new PooledConnection(pair.Client, stream, "127.0.0.1", ProxyPort, false);
             connection.UpdateTransportBinding(
                 stream,
-                tunnel ? "example.com" : "127.0.0.1",
+                tunnel ? origin.Host : "127.0.0.1",
                 tunnel ? 443 : ProxyPort,
                 isSecure: tunnel,
                 poolKey: key,
@@ -172,7 +242,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             idle.GetOrAdd(key, _ => new IdleConnectionStack()).Push(connection);
         }
 
-        private static async Task ServeHttp2Async(Stream stream, CancellationToken ct)
+        private static async Task ServeHttp2Async(Stream stream, SemaphoreSlim reply, CancellationToken ct)
         {
             var preface = new byte[Http2Constants.ConnectionPreface.Length];
             for (int read = 0; read < preface.Length;)
@@ -186,6 +256,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 var frame = await codec.ReadFrameAsync(16384, ct);
                 if (frame.Type == Http2FrameType.Headers)
                 {
+                    await reply.WaitAsync(ct);
                     await codec.WriteFrameAsync(
                         Frame(Http2FrameType.Headers, Http2FrameFlags.EndHeaders | Http2FrameFlags.EndStream, frame.StreamId, ok), ct);
                 }
