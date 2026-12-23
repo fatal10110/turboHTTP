@@ -23,6 +23,7 @@ namespace TurboHTTP.Tests.Cache
         private const string BaseKey = "GET https://example.test/allocations";
         private const int FewFields = 3;
         private const int ManyFields = 15;
+        private static readonly TimeSpan HoldBound = TimeSpan.FromSeconds(10);
         private static readonly Uri Resource = new Uri("https://example.test/allocations");
         private static readonly DateTime Now = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc);
 
@@ -92,7 +93,10 @@ namespace TurboHTTP.Tests.Cache
             var smallest = long.MaxValue;
             AssertAsync.Run(async () =>
             {
-                using var cache = CreateCache();
+                // #1733: a store that finished before the interceptor checked it takes a cheaper path (no
+                // background-work tracking), so every run holds its store until the response callback has returned.
+                using var storage = new HeldSetStorage();
+                using var cache = CreateCache(storage);
                 for (var run = 0; run < 40; run++)
                 {
                     var headers = Fields(vary: null, fields);
@@ -104,14 +108,18 @@ namespace TurboHTTP.Tests.Cache
                         HttpHeaders.Empty,
                         exposeBufferedData: buffered);
                     var consumer = new CacheStorePathConsumer { Record = false };
+                    storage.Hold();
 
                     var start = GC.GetTotalAllocatedBytes(precise: true);
                     var handler = new CacheStoringHandler(consumer, cache, request, BaseKey);
                     handler.OnRequestStart(request, context);
                     await handler.OnResponseStartAsync(200, headers, body, context);
+                    var inFlight = cache.PendingMutationCount;
+                    storage.Release();
                     CacheStorePathConsumer.WaitForStores(cache);
                     var allocated = GC.GetTotalAllocatedBytes(precise: true) - start;
 
+                    Assert.AreEqual(1, inFlight, "The store was not held until the response callback returned.");
                     if (run >= 10)
                         smallest = Math.Min(smallest, allocated);
                 }
@@ -131,9 +139,10 @@ namespace TurboHTTP.Tests.Cache
             return ThreadAllocations.PerRun(() => source.Clone());
         }
 
-        private static CacheInterceptor CreateCache()
+        private static CacheInterceptor CreateCache(ICacheStorage storage = null)
         {
-            return new CacheInterceptor(new CachePolicy { Storage = new MemoryCacheStorage(), AddXCacheHeader = false })
+            var policy = new CachePolicy { Storage = storage ?? new MemoryCacheStorage(), AddXCacheHeader = false };
+            return new CacheInterceptor(policy)
             {
                 UtcNowProvider = static () => Now
             };
@@ -165,6 +174,67 @@ namespace TurboHTTP.Tests.Cache
             for (var i = headers.Count; i < count; i++)
                 headers.Set("X-Field-" + i, "value-" + i);
             return headers;
+        }
+
+        /// <summary>
+        /// A <see cref="MemoryCacheStorage"/> whose store cannot finish between <see cref="Hold"/> and
+        /// <see cref="Release"/>. It blocks the store's thread-pool thread rather than returning a pending task: a
+        /// pending task would allocate differently when the release came before the store awaited it.
+        /// </summary>
+        private sealed class HeldSetStorage : ICacheStorage, IDisposable
+        {
+            private readonly MemoryCacheStorage _inner = new MemoryCacheStorage();
+            private readonly ManualResetEventSlim _released = new ManualResetEventSlim(initialState: true);
+
+            internal void Hold()
+            {
+                _released.Reset();
+            }
+
+            internal void Release()
+            {
+                _released.Set();
+            }
+
+            public Task SetAsync(string key, CacheEntry entry, CancellationToken cancellationToken = default)
+            {
+                return _released.Wait(HoldBound)
+                    ? _inner.SetAsync(key, entry, cancellationToken)
+                    : Task.FromException(new TimeoutException("The held store was not released."));
+            }
+
+            public Task<CacheEntry> GetAsync(string key, CancellationToken cancellationToken = default)
+            {
+                return _inner.GetAsync(key, cancellationToken);
+            }
+
+            public Task RemoveAsync(string key, CancellationToken cancellationToken = default)
+            {
+                return _inner.RemoveAsync(key, cancellationToken);
+            }
+
+            public Task ClearAsync(CancellationToken cancellationToken = default)
+            {
+                return _inner.ClearAsync(cancellationToken);
+            }
+
+            public Task<int> GetCountAsync(CancellationToken cancellationToken = default)
+            {
+                return _inner.GetCountAsync(cancellationToken);
+            }
+
+            public Task<long> GetSizeAsync(CancellationToken cancellationToken = default)
+            {
+                return _inner.GetSizeAsync(cancellationToken);
+            }
+
+            public void Dispose()
+            {
+                // A run that failed before its release must not leave the store's thread blocked.
+                _released.Set();
+                _released.Dispose();
+                _inner.Dispose();
+            }
         }
 
         private sealed class HeadersOnlyConsumer : IHttpHandler
