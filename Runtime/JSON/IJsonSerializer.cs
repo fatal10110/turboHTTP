@@ -14,8 +14,10 @@ namespace TurboHTTP.JSON
     /// without intermediate byte-array allocations wherever possible.
     /// </para>
     /// <para>
-    /// The buffer-writer and sequence overloads are the primary zero-alloc paths introduced
-    /// in Phase 19a.2. The string-based overloads remain for convenience and for code
+    /// The request and response helpers call the buffer-writer and sequence overloads, which let an
+    /// implementation work on UTF-8 bytes without an intermediate copy. The built-in serializers
+    /// (LiteJson and the <c>JsonUtility</c>-backed one) work on text, so they still allocate the JSON
+    /// string in both directions. The string-based overloads remain for convenience and for code
     /// that already has a JSON string in hand.
     /// </para>
     /// </remarks>
@@ -49,16 +51,15 @@ namespace TurboHTTP.JSON
         /// </summary>
         object Deserialize(string json, Type type);
 
-        // ── Zero-alloc buffer-writer API (primary production path) ───────────────
+        // ── UTF-8 buffer API (used by the request and response helpers) ──────────
 
         /// <summary>
-        /// Serialize <paramref name="value"/> as UTF-8 JSON bytes directly into
-        /// <paramref name="output"/> without allocating an intermediate string or byte array.
+        /// Serialize <paramref name="value"/> as UTF-8 JSON bytes into <paramref name="output"/>.
         /// </summary>
         /// <remarks>
         /// Implementations that do not natively support <see cref="IBufferWriter{T}"/>
-        /// may bridge via the string path and encode the resulting string into the writer,
-        /// but direct-write implementations are strongly preferred for zero-alloc paths.
+        /// may build the JSON string and encode it into the span the writer returns, as the
+        /// built-in serializers do; writing UTF-8 directly also avoids allocating that string.
         /// </remarks>
         /// <exception cref="JsonSerializationException">
         /// Serialization failed due to unsupported type or circular reference.
