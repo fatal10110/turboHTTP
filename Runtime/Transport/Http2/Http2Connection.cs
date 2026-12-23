@@ -241,6 +241,12 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         internal UHttpError HandshakeFailure => Volatile.Read(ref _handshakeFailure);
 
+        /// <summary>
+        /// True for the request that dialed <paramref name="stream"/>, false when the manager gave it a
+        /// connection another request dialed.
+        /// </summary>
+        internal bool RunsOver(Stream stream) => ReferenceEquals(_stream, stream);
+
         /// <summary>The <see cref="Http2ConnectionManager"/> key this connection was published under.</summary>
         internal string ManagerKey { get; set; }
 

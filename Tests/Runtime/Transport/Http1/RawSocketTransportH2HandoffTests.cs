@@ -56,7 +56,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 var lease = CreateFailingLease(permit);
                 var context = new RequestContext(new UHttpRequest(HttpMethod.GET, new Uri($"https://{Host}/")));
                 var connection = await new Http2HandOff(manager).PublishAsync(
-                    lease, true, Host, Port, null, 0, extraDial, null, context, cts.Token);
+                    lease, true, Host, Port, null, 0, extraDial, null, context.Request, context, cts.Token);
 
                 Assert.AreSame(saturated.Connection, connection);
                 Assert.AreEqual(1, permit.CurrentCount, "the permit is released on the fallback path");
@@ -82,7 +82,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 try
                 {
                     await new Http2HandOff(manager).PublishAsync(
-                        lease, true, Host, Port, null, 0, null, null, context, cts.Token);
+                        lease, true, Host, Port, null, 0, null, null, context.Request, context, cts.Token);
                 }
                 catch (Exception ex)
                 {
@@ -111,7 +111,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 var context = new RequestContext(new UHttpRequest(HttpMethod.GET, new Uri($"https://{Host}/")));
 
                 var publish = new Http2HandOff(manager).PublishAsync(
-                    lease, holdPermitUntilPublished, Host, Port, null, 0, null, null, context, cts.Token);
+                    lease, holdPermitUntilPublished, Host, Port, null, 0, null, null, context.Request, context, cts.Token);
 
                 // The client preface is not written yet: the connection is not published.
                 Assert.AreSame(prefaceHeld, await Task.WhenAny(prefaceHeld, Task.Delay(Timeout.Infinite, cts.Token)));
@@ -154,6 +154,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                     proxyPort,
                     extraDial: null,
                     coldDial: null,
+                    context.Request,
                     context,
                     cts.Token);
 

@@ -718,7 +718,7 @@ namespace TurboHTTP.Transport
                             var h2Conn = _h2Manager.GetIfExists(host, port, out extraDial);
                             if (h2Conn != null)
                             {
-                                if (!await WaitToJoinHttp2Async(h2Conn, request, ct).ConfigureAwait(false))
+                                if (!await Http2HandOff.WaitToJoinAsync(h2Conn, request, context, ct).ConfigureAwait(false))
                                 {
                                     dialOwn = true; // as after a failed cold dial it had awaited
                                     continue;
@@ -757,6 +757,8 @@ namespace TurboHTTP.Transport
                         catch
                         {
                             dialFallback = _h2HandOff.FallBackAfterFailedDial(ref extraDial, ref coldDial, host, port, secure, context, ct);
+                            dialFallback = await _h2HandOff.JoinFallbackAsync(dialFallback, host, port, request, context, ct)
+                                .ConfigureAwait(false);
                             if (dialFallback == null)
                                 throw;
                         }
@@ -1078,7 +1080,7 @@ namespace TurboHTTP.Transport
                     var existingH2 = _h2Manager.GetIfExists(host, port, tunnelKeyHost, proxyPort, out extraDial);
                     if (existingH2 != null)
                     {
-                        if (!await WaitToJoinHttp2Async(existingH2, request, ct).ConfigureAwait(false))
+                        if (!await Http2HandOff.WaitToJoinAsync(existingH2, request, context, ct).ConfigureAwait(false))
                         {
                             dialOwn = true; // as after a failed cold tunnel it had awaited
                             continue;
@@ -1131,6 +1133,9 @@ namespace TurboHTTP.Transport
                 {
                     dialFallback = _h2HandOff.FallBackAfterFailedDial(
                         ref extraDial, ref coldDial, host, port, secure: true, context, ct, tunnelKeyHost, proxyPort);
+                    dialFallback = await _h2HandOff.JoinFallbackAsync(
+                            dialFallback, host, port, request, context, ct, tunnelKeyHost, proxyPort)
+                        .ConfigureAwait(false);
                     if (dialFallback == null)
                         throw;
                 }
@@ -1225,6 +1230,7 @@ namespace TurboHTTP.Transport
             CancellationToken callerToken)
         {
             bool hasFallback = extraDial != null;
+            var dialedStream = lease.Connection.Stream;
             var connection = await _h2HandOff.PublishAsync(
                     lease,
                     holdPermitUntilPublished,
@@ -1234,6 +1240,7 @@ namespace TurboHTTP.Transport
                     proxyPort,
                     extraDial,
                     coldDial,
+                    request,
                     context,
                     ct)
                 .ConfigureAwait(false);
@@ -1243,14 +1250,17 @@ namespace TurboHTTP.Transport
                 // The saturated connection can still take this request, so it is not risked on the new one. When
                 // the new one failed, the dispatch below reports the request as not sent.
                 if (hasFallback)
-                    await WaitToJoinHttp2Async(connection, request, ct).ConfigureAwait(false);
+                    await Http2HandOff.WaitToJoinAsync(connection, request, context, ct).ConfigureAwait(false);
 
                 await DispatchOnH2ConnectionAsync(connection, request, handler, context, ct, callerToken)
                     .ConfigureAwait(false);
                 return;
             }
+            // Only for the connection this request dialed: on another request's connection a failure follows the
+            // normal retry rules (DispatchCoreAsync).
             catch (Exception ex) when (
                 connection.HandshakeFailure != null &&
+                connection.RunsOver(dialedStream) &&
                 (failure = FindH2Retryable(ex)) != null)
             {
                 // Handled below, outside the clause.
@@ -1260,9 +1270,16 @@ namespace TurboHTTP.Transport
             // even a one-shot body was not opened.
             if (failure.RequestNotProcessed || ShouldRetryH2Request(failure, request, attempt: 0, ct))
             {
-                var fallback = proxyKeyHost == null
-                    ? _h2Manager.GetAcceptingConnection(host, port)
-                    : _h2Manager.GetAcceptingConnection(host, port, proxyKeyHost, proxyPort);
+                var fallback = await _h2HandOff.JoinFallbackAsync(
+                        _h2HandOff.GetAcceptingConnection(host, port, proxyKeyHost, proxyPort),
+                        host,
+                        port,
+                        request,
+                        context,
+                        ct,
+                        proxyKeyHost,
+                        proxyPort)
+                    .ConfigureAwait(false);
                 if (fallback != null)
                 {
                     context.RecordEvent(hasFallback ? "TransportH2ExtraDialFallback" : "TransportH2DialFallback");
@@ -1274,33 +1291,6 @@ namespace TurboHTTP.Transport
 
             throw new UHttpException(connection.HandshakeFailure);
         }
-
-        /// <summary>
-        /// Before <paramref name="request"/> joins a connection another request dialed: a request that could
-        /// not be sent again after a connection failure (<see cref="ShouldRetryH2Request"/>) waits until the
-        /// peer acknowledged our SETTINGS, so a peer that turns out not to speak HTTP/2 costs only the request
-        /// that dialed it (#714). Returns false when the connection failed first: nothing was sent, and the
-        /// caller looks for another one. Every other request returns true at once.
-        /// </summary>
-        private static Task<bool> WaitToJoinHttp2Async(
-            Http2Connection connection,
-            UHttpRequest request,
-            CancellationToken ct)
-        {
-            var acknowledged = connection.SettingsAcknowledged;
-            if (acknowledged.IsCompleted)
-                return acknowledged;
-
-            if (request.Method.IsIdempotent() &&
-                request.Content.Replayability != RequestBodyReplayability.NonReplayable)
-            {
-                return s_joinHttp2Now;
-            }
-
-            return Http2ConnectionManager.WaitForColdDialAsync(acknowledged, ct);
-        }
-
-        private static readonly Task<bool> s_joinHttp2Now = Task.FromResult(true);
 
         /// <summary>Moves an owned reference out of a local: the callee owns it from here.</summary>
         private static T Take<T>(ref T owned) where T : class

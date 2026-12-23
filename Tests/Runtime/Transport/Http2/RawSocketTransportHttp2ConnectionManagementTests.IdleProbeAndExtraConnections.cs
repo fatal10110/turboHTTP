@@ -242,11 +242,13 @@ namespace TurboHTTP.Tests.Transport.Http2
             return idle.TryGetValue(TcpConnectionPool.BuildConnectionKey(Host, Port, true), out var queue) ? queue.Count : 0;
         }
 
-        private static Http2ConnectionManager GetManager(Harness harness)
+        private static Http2ConnectionManager GetManager(Harness harness) => GetManager(harness.Transport);
+
+        private static Http2ConnectionManager GetManager(RawSocketTransport transport)
         {
             var field = typeof(RawSocketTransport).GetField("_h2Manager", BindingFlags.NonPublic | BindingFlags.Instance);
             Assert.IsNotNull(field);
-            return (Http2ConnectionManager)field.GetValue(harness.Transport);
+            return (Http2ConnectionManager)field.GetValue(transport);
         }
 
         private static Http2Connection[] GetConnections(Harness harness)
