@@ -6,9 +6,34 @@ using System.Threading.Tasks.Sources;
 
 namespace TurboHTTP.Transport.Http2
 {
+    /// <summary>
+    /// Queue between one or more writers and one reader. A completed channel still delivers what is queued;
+    /// after that a read ends with the completion error, or without one with a <see cref="ReadResult"/>
+    /// that holds no item. The end of the channel is not an exception (#722).
+    /// </summary>
     internal sealed class SingleReaderChannel<T>
     {
         private const int SegmentSize = 32;
+
+        /// <summary>Outcome of <see cref="ReadAsync"/>: one item, or the end of a completed channel.</summary>
+        internal readonly struct ReadResult
+        {
+            private readonly T _item;
+            private readonly bool _hasItem;
+
+            internal ReadResult(T item)
+            {
+                _item = item;
+                _hasItem = true;
+            }
+
+            /// <summary>False when the channel completed without an error and every item was read.</summary>
+            internal bool TryGetItem(out T item)
+            {
+                item = _item;
+                return _hasItem;
+            }
+        }
 
         private sealed class Segment
         {
@@ -26,6 +51,7 @@ namespace TurboHTTP.Transport.Http2
         private readonly object _gate = new object();
         private readonly PendingReadSource _pendingRead = new PendingReadSource();
         private readonly int _capacity;
+        private readonly ArrayPool<T> _segmentPool;
 
         private CancellationTokenRegistration _pendingCancellation;
         private CancellationToken _pendingCancellationToken;
@@ -33,15 +59,20 @@ namespace TurboHTTP.Transport.Http2
         private int _count;
         private bool _completed;
         private bool _readPending;
+        // Rented on the first queued item. An open channel keeps its last segment for the next item; a
+        // completed one returns it once drained (#735), and no write can rent another after that.
         private Segment _headSegment;
         private Segment _tailSegment;
 
-        public SingleReaderChannel(int capacity)
+        /// <param name="capacity">Most items the channel queues.</param>
+        /// <param name="segmentPool">Pool of the segment arrays; <see cref="ArrayPool{T}.Shared"/> when null.</param>
+        public SingleReaderChannel(int capacity, ArrayPool<T> segmentPool = null)
         {
             if (capacity <= 0)
                 throw new ArgumentOutOfRangeException(nameof(capacity), "Must be greater than 0.");
 
             _capacity = capacity;
+            _segmentPool = segmentPool ?? ArrayPool<T>.Shared;
         }
 
         public int Capacity => _capacity;
@@ -84,7 +115,7 @@ namespace TurboHTTP.Transport.Http2
 
             // Disposed outside _gate: Dispose waits for a running CancelPendingRead, which needs _gate.
             cancellation.Dispose();
-            pendingRead.SetResult(item);
+            pendingRead.SetResult(new ReadResult(item));
             return true;
         }
 
@@ -103,27 +134,28 @@ namespace TurboHTTP.Transport.Http2
             }
         }
 
-        public ValueTask<T> ReadAsync(CancellationToken ct = default)
+        /// <summary>
+        /// Reads the next item, waiting for one while the channel is open. A completed and drained channel
+        /// gives a result without an item, or throws the error it was completed with.
+        /// </summary>
+        public ValueTask<ReadResult> ReadAsync(CancellationToken ct = default)
         {
             lock (_gate)
             {
                 if (_count > 0)
-                    return new ValueTask<T>(Dequeue());
+                    return new ValueTask<ReadResult>(new ReadResult(Dequeue()));
 
                 if (_error != null)
-                    return new ValueTask<T>(Task.FromException<T>(_error));
+                    return new ValueTask<ReadResult>(Task.FromException<ReadResult>(_error));
 
                 if (_completed)
-                {
-                    return new ValueTask<T>(Task.FromException<T>(
-                        new InvalidOperationException("Channel completed.")));
-                }
+                    return new ValueTask<ReadResult>(default(ReadResult));
 
                 if (_readPending)
                     throw new InvalidOperationException("Only one pending reader is allowed.");
 
                 if (ct.IsCancellationRequested)
-                    return new ValueTask<T>(Task.FromCanceled<T>(ct));
+                    return new ValueTask<ReadResult>(Task.FromCanceled<ReadResult>(ct));
 
                 _readPending = true;
                 _pendingRead.Reset();
@@ -139,10 +171,13 @@ namespace TurboHTTP.Transport.Http2
             }
         }
 
+        /// <summary>
+        /// Ends the channel; the first call wins. Queued items stay readable, and a waiting reader gets
+        /// <paramref name="error"/> or, without one, a result that holds no item.
+        /// </summary>
         public void Complete(Exception error = null)
         {
             PendingReadSource pendingRead = null;
-            Exception pendingError = error;
             CancellationTokenRegistration cancellation = default;
 
             lock (_gate)
@@ -154,19 +189,25 @@ namespace TurboHTTP.Transport.Http2
                 if (error != null)
                     _error = error;
 
+                if (_count == 0)
+                    ReturnLastSegment_NoLock();
+
                 if (_readPending)
                 {
                     pendingRead = _pendingRead;
                     _readPending = false;
                     cancellation = TakePendingCancellation_NoLock();
-                    if (pendingError == null)
-                        pendingError = new InvalidOperationException("Channel completed.");
                 }
             }
 
             cancellation.Dispose();
-            if (pendingRead != null)
-                pendingRead.SetException(pendingError);
+            if (pendingRead == null)
+                return;
+
+            if (error != null)
+                pendingRead.SetException(error);
+            else
+                pendingRead.SetResult(default);
         }
 
         /// <summary>
@@ -237,6 +278,10 @@ namespace TurboHTTP.Transport.Http2
                     ReturnSegment(segment);
                     _headSegment = next;
                 }
+                else if (_completed)
+                {
+                    ReturnLastSegment_NoLock();
+                }
                 else
                 {
                     segment.Head = 0;
@@ -248,14 +293,23 @@ namespace TurboHTTP.Transport.Http2
             return item;
         }
 
-        private static Segment RentSegment()
+        // Only for a completed and drained channel: nothing reads or writes a segment afterwards.
+        private void ReturnLastSegment_NoLock()
         {
-            var items = ArrayPool<T>.Shared.Rent(SegmentSize);
+            var segment = _headSegment;
+            _headSegment = null;
+            _tailSegment = null;
+            ReturnSegment(segment);
+        }
+
+        private Segment RentSegment()
+        {
+            var items = _segmentPool.Rent(SegmentSize);
             Array.Clear(items, 0, Math.Min(items.Length, SegmentSize));
             return new Segment(items);
         }
 
-        private static void ReturnSegment(Segment segment)
+        private void ReturnSegment(Segment segment)
         {
             if (segment == null)
                 return;
@@ -265,7 +319,7 @@ namespace TurboHTTP.Transport.Http2
             segment.Head = 0;
             segment.Tail = 0;
             segment.Next = null;
-            ArrayPool<T>.Shared.Return(items);
+            _segmentPool.Return(items);
         }
 
         private void ThrowIfCompletedOrFaulted()
@@ -276,10 +330,10 @@ namespace TurboHTTP.Transport.Http2
                 throw new InvalidOperationException("Channel completed.");
         }
 
-        private sealed class PendingReadSource : IValueTaskSource<T>
+        private sealed class PendingReadSource : IValueTaskSource<ReadResult>
         {
             private ManualResetValueTaskSourceCore<int> _core;
-            private T _result;
+            private ReadResult _result;
 
             public PendingReadSource()
             {
@@ -295,12 +349,12 @@ namespace TurboHTTP.Transport.Http2
                 _core.Reset();
             }
 
-            public ValueTask<T> AsValueTask()
+            public ValueTask<ReadResult> AsValueTask()
             {
-                return new ValueTask<T>(this, _core.Version);
+                return new ValueTask<ReadResult>(this, _core.Version);
             }
 
-            public void SetResult(T result)
+            public void SetResult(ReadResult result)
             {
                 _result = result;
                 _core.SetResult(1);
@@ -314,18 +368,18 @@ namespace TurboHTTP.Transport.Http2
                 _core.SetException(error);
             }
 
-            T IValueTaskSource<T>.GetResult(short token)
+            ReadResult IValueTaskSource<ReadResult>.GetResult(short token)
             {
                 _core.GetResult(token);
                 return _result;
             }
 
-            ValueTaskSourceStatus IValueTaskSource<T>.GetStatus(short token)
+            ValueTaskSourceStatus IValueTaskSource<ReadResult>.GetStatus(short token)
             {
                 return _core.GetStatus(token);
             }
 
-            void IValueTaskSource<T>.OnCompleted(
+            void IValueTaskSource<ReadResult>.OnCompleted(
                 Action<object> continuation,
                 object state,
                 short token,
