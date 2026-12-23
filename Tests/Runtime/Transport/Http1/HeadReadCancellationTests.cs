@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Transport.Http1;
+using TurboHTTP.Transport.Internal;
 
 namespace TurboHTTP.Tests.Transport.Http1
 {
@@ -103,7 +104,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             {
                 var stream = new StuckReadStream();
                 using var cts = new CancellationTokenSource();
-                var read = ConnectReplyReader.ReadAsync(stream, cts.Token);
+                var read = ConnectReplyReader.ReadAsync(new ReadAheadStream(stream), cts.Token);
 
                 await stream.ReadPending.ConfigureAwait(false);
                 cts.Cancel();

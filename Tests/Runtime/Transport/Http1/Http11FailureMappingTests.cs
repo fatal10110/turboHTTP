@@ -359,7 +359,7 @@ namespace TurboHTTP.Tests.Transport.Http1
         public void ConnectPath_EofBeforeReply_IsClosedBeforeStatusLine()
         {
             var ex = AssertAsync.ThrowsAsync<UHttpException>(
-                async () => await ConnectReplyReader.ReadAsync(new MemoryStream(Array.Empty<byte>()), CancellationToken.None));
+                async () => await ConnectReplyReader.ReadAsync(new ReadAheadStream(new MemoryStream(Array.Empty<byte>())), CancellationToken.None));
 
             AssertResponseFailure(ex, Http11FailureKind.ClosedBeforeStatusLine);
         }
@@ -370,7 +370,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             var bytes = Encoding.ASCII.GetBytes("garbage\r\n\r\n");
 
             var ex = AssertAsync.ThrowsAsync<UHttpException>(
-                async () => await ConnectReplyReader.ReadAsync(new MemoryStream(bytes), CancellationToken.None));
+                async () => await ConnectReplyReader.ReadAsync(new ReadAheadStream(new MemoryStream(bytes)), CancellationToken.None));
 
             AssertResponseFailure(ex, Http11FailureKind.MalformedResponse);
         }
@@ -384,7 +384,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             var reply = new ConnectReply(407, headers);
 
             var ex = AssertAsync.ThrowsAsync<UHttpException>(
-                async () => await ConnectReplyReader.DrainBodyAsync(new MemoryStream(Array.Empty<byte>()), reply, CancellationToken.None));
+                async () => await ConnectReplyReader.DrainBodyAsync(new ReadAheadStream(new MemoryStream(Array.Empty<byte>())), reply, CancellationToken.None));
 
             AssertResponseFailure(ex, Http11FailureKind.UnsupportedFraming);
         }

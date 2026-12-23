@@ -513,7 +513,7 @@ namespace TurboHTTP.Transport.Proxy
                 // HTTP/2 is offered inside the tunnel only when enabled (#103); RFC 9113 section 3.2
                 // selects h2 over TLS only through ALPN.
                 var tlsResult = await tlsProvider.WrapAsync(
-                    proxyStream,
+                    negotiation.Tunnel,
                     targetHost,
                     ConnectTunnelAlpnProtocols,
                     ct).ConfigureAwait(false);
@@ -564,11 +564,12 @@ namespace TurboHTTP.Transport.Proxy
         /// </summary>
         internal readonly struct ConnectNegotiation
         {
-            internal ConnectNegotiation(ConnectReply reply, bool attemptedAuth, bool needsReconnect)
+            internal ConnectNegotiation(ConnectReply reply, bool attemptedAuth, bool needsReconnect, Stream tunnel = null)
             {
                 Reply = reply;
                 AttemptedAuth = attemptedAuth;
                 NeedsReconnect = needsReconnect;
+                Tunnel = tunnel;
             }
 
             /// <summary>The final CONNECT reply: a 2xx opened the tunnel, anything else is the caller's to map.</summary>
@@ -583,16 +584,23 @@ namespace TurboHTTP.Transport.Proxy
             /// <c>includeAuth</c>.
             /// </summary>
             public bool NeedsReconnect { get; }
+
+            /// <summary>
+            /// The stream of the opened tunnel, null unless <see cref="Reply"/> is a 2xx. The caller must
+            /// use it instead of the proxy stream: it first serves the tunnel bytes that arrived with the
+            /// reply (#625). Without such bytes it is the proxy stream itself; disposing it disposes that one.
+            /// </summary>
+            public Stream Tunnel { get; }
         }
 
         /// <summary>
         /// The one CONNECT exchange of both HTTP/1.1 stacks, the HTTP transport's HTTPS tunnel and the
         /// WebSocket proxy tunnel (#1088). Sends CONNECT <paramref name="authority"/> on
         /// <paramref name="proxyStream"/> (RFC 9110 section 9.3.6) and reads the final reply with
-        /// <see cref="ConnectReplyReader"/>, which stops at the end of the header block, so a 2xx leaves
-        /// the tunnel's first bytes on the stream. A Basic 407 (RFC 9110 section 11.7.1, RFC 7617; only
-        /// when the proxy offers Basic, #85) is answered once with <paramref name="proxyAuthorization"/>:
-        /// on the same connection when the reply is safely framed
+        /// <see cref="ConnectReplyReader"/>. It reads in blocks, so the tunnel's first bytes may already be
+        /// read when a 2xx is parsed: <see cref="ConnectNegotiation.Tunnel"/> serves them first. A Basic
+        /// 407 (RFC 9110 section 11.7.1, RFC 7617; only when the proxy offers Basic, #85) is answered once
+        /// with <paramref name="proxyAuthorization"/>: on the same connection when the reply is safely framed
         /// (<see cref="ConnectReply.CanRetryOnSameConnection"/>, body drained), otherwise the result asks
         /// for a reconnect. Every other reply is returned for the caller to map to its error model.
         /// </summary>
@@ -618,6 +626,8 @@ namespace TurboHTTP.Transport.Proxy
             if (proxyStream == null)
                 throw new ArgumentNullException(nameof(proxyStream));
 
+            // Bytes read past one reply stay in front of the next read (a 407 body, the second reply).
+            var replies = new ReadAheadStream(proxyStream);
             var attemptedAuth = includeAuth;
             while (true)
             {
@@ -626,9 +636,9 @@ namespace TurboHTTP.Transport.Proxy
                 await proxyStream.WriteAsync(buffer, 0, buffer.Length, ct).ConfigureAwait(false);
                 await proxyStream.FlushAsync(ct).ConfigureAwait(false);
 
-                var response = await ConnectReplyReader.ReadAsync(proxyStream, ct).ConfigureAwait(false);
+                var response = await ConnectReplyReader.ReadAsync(replies, ct).ConfigureAwait(false);
                 if (response.IsTunnelEstablished)
-                    return new ConnectNegotiation(response, attemptedAuth, needsReconnect: false);
+                    return new ConnectNegotiation(response, attemptedAuth, needsReconnect: false, replies.Remaining);
 
                 if (response.StatusCode == 407 &&
                     !attemptedAuth &&
@@ -642,7 +652,7 @@ namespace TurboHTTP.Transport.Proxy
                         return new ConnectNegotiation(response, attemptedAuth, needsReconnect: true);
 
                     // Consume the 407 body so the retried CONNECT reads its own reply.
-                    await ConnectReplyReader.DrainBodyAsync(proxyStream, response, ct).ConfigureAwait(false);
+                    await ConnectReplyReader.DrainBodyAsync(replies, response, ct).ConfigureAwait(false);
                     attemptedAuth = true;
                     continue;
                 }

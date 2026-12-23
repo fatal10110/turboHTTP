@@ -15,7 +15,7 @@ namespace TurboHTTP.WebSocket.Transport
     {
         /// <summary>
         /// Sends CONNECT over <paramref name="stream"/> (the cleartext leg to an http:// proxy) and
-        /// returns the stream once the proxy reports a 2xx. On a 407 the request is retried once
+        /// returns the tunnel's stream once the proxy reports a 2xx. On a 407 the request is retried once
         /// with Basic credentials, and only when the proxy offers the Basic scheme
         /// (RFC 9110 section 11.7.1) and both <paramref name="allowCleartextCredentials"/> and
         /// <see cref="WebSocketProxySettings.AllowPlaintextProxyAuth"/> permit sending them unencrypted
@@ -24,8 +24,10 @@ namespace TurboHTTP.WebSocket.Transport
         /// <see cref="WebSocketException"/>.
         /// </summary>
         /// <returns>
-        /// The tunnel stream, or <c>null</c> when the Basic 407 cannot be answered on this connection
-        /// (#229, <see cref="ConnectReply.CanRetryOnSameConnection"/>): the caller disposes
+        /// The tunnel stream (<see cref="ProxyConnector.ConnectNegotiation.Tunnel"/>: used instead of
+        /// <paramref name="stream"/>, and disposing it disposes that one), or <c>null</c> when the Basic
+        /// 407 cannot be answered on this connection (#229,
+        /// <see cref="ConnectReply.CanRetryOnSameConnection"/>): the caller disposes
         /// <paramref name="stream"/> and calls again on a new proxy connection with
         /// <paramref name="includeAuth"/>. <paramref name="stream"/> is never disposed here.
         /// </returns>
@@ -93,10 +95,10 @@ namespace TurboHTTP.WebSocket.Transport
             int status = response.StatusCode;
 
             // RFC 9110 section 9.3.6: any 2xx switches to tunnel mode right after the header
-            // block. The shared reader stops there, so every following byte (including any the
-            // proxy announced with Content-Length) stays on the stream for the tunnel (#166).
+            // block, so every following byte (including any the proxy announced with Content-Length)
+            // is served by the tunnel stream, those that arrived with the reply first (#166, #625).
             if (response.IsTunnelEstablished)
-                return stream;
+                return negotiation.Tunnel;
 
             if (status == 407)
             {

@@ -1,6 +1,5 @@
 using System;
 using System.IO;
-using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -8,6 +7,8 @@ using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Transport;
 using TurboHTTP.Transport.Http1;
+using TurboHTTP.Transport.Internal;
+using TurboHTTP.Transport.Tcp;
 using TurboHTTP.Transport.Tls;
 
 namespace TurboHTTP.Tests.Transport.Http1
@@ -29,7 +30,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             using var stream = new MemoryStream(Concat(Ascii("HTTP/1.1 200 "), flood), writable: false);
 
             var ex = AssertAsync.ThrowsAsync<UHttpException>(
-                () => ConnectReplyReader.ReadAsync(stream, CancellationToken.None));
+                () => ConnectReplyReader.ReadAsync(new ReadAheadStream(stream), CancellationToken.None));
 
             Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type);
             Assert.IsFalse(ex.HttpError.IsRetryable());
@@ -46,7 +47,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 writable: false);
 
             var ex = AssertAsync.ThrowsAsync<UHttpException>(
-                () => ConnectReplyReader.ReadAsync(stream, CancellationToken.None));
+                () => ConnectReplyReader.ReadAsync(new ReadAheadStream(stream), CancellationToken.None));
 
             Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type);
             Assert.IsFalse(ex.HttpError.IsRetryable());
@@ -65,7 +66,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 writable: false);
 
             var ex = AssertAsync.ThrowsAsync<UHttpException>(
-                () => ConnectReplyReader.ReadAsync(stream, CancellationToken.None));
+                () => ConnectReplyReader.ReadAsync(new ReadAheadStream(stream), CancellationToken.None));
 
             Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
             Assert.Less(stream.Position, 2 * ConnectReplyReader.MaxLineBytes);
@@ -82,7 +83,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             using var stream = new MemoryStream(Ascii(sb.ToString()), writable: false);
 
             var ex = AssertAsync.ThrowsAsync<UHttpException>(
-                () => ConnectReplyReader.ReadAsync(stream, CancellationToken.None));
+                () => ConnectReplyReader.ReadAsync(new ReadAheadStream(stream), CancellationToken.None));
 
             Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type);
             Assert.IsFalse(ex.HttpError.IsRetryable());
@@ -102,7 +103,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 writable: false);
 
             var ex = AssertAsync.ThrowsAsync<UHttpException>(
-                () => ConnectReplyReader.ReadAsync(stream, CancellationToken.None));
+                () => ConnectReplyReader.ReadAsync(new ReadAheadStream(stream), CancellationToken.None));
 
             Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type);
             StringAssert.Contains("header block exceeded", ex.HttpError.Message);
@@ -116,7 +117,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 writable: false);
 
             var ex = AssertAsync.ThrowsAsync<UHttpException>(
-                () => ConnectReplyReader.ReadAsync(stream, CancellationToken.None));
+                () => ConnectReplyReader.ReadAsync(new ReadAheadStream(stream), CancellationToken.None));
 
             Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
         }
@@ -130,7 +131,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             using var stream = new MemoryStream(Ascii(statusLine + "\r\n\r\n"), writable: false);
 
             var ex = AssertAsync.ThrowsAsync<UHttpException>(
-                () => ConnectReplyReader.ReadAsync(stream, CancellationToken.None));
+                () => ConnectReplyReader.ReadAsync(new ReadAheadStream(stream), CancellationToken.None));
 
             Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
         }
@@ -145,7 +146,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             AssertAsync.Run(async () =>
             {
                 using var stream = new MemoryStream(Ascii("HTTP/1.1 " + status + "\r\n\r\n"), writable: false);
-                var reply = await ConnectReplyReader.ReadAsync(stream, CancellationToken.None);
+                var reply = await ConnectReplyReader.ReadAsync(new ReadAheadStream(stream), CancellationToken.None);
                 Assert.AreEqual(status, reply.StatusCode);
                 Assert.AreEqual(tunnel, reply.IsTunnelEstablished);
             });
@@ -159,14 +160,13 @@ namespace TurboHTTP.Tests.Transport.Http1
                 var head = "HTTP/1.1 200 Connection Established\r\n" +
                            "Content-Length: 5\r\n" +
                            "Transfer-Encoding: chunked\r\n\r\n";
-                using var stream = new MemoryStream(Concat(Ascii(head), Ascii("TUNNL")), writable: false);
+                var stream = Connection(Concat(Ascii(head), Ascii("TUNNL")));
 
                 var reply = await ConnectReplyReader.ReadAsync(stream, CancellationToken.None);
                 Assert.IsTrue(reply.IsTunnelEstablished);
-                Assert.AreEqual(head.Length, stream.Position);
 
                 await ConnectReplyReader.DrainBodyAsync(stream, reply, CancellationToken.None);
-                Assert.AreEqual(head.Length, stream.Position, "a 2xx CONNECT reply has no body to drain");
+                Assert.AreEqual("TUNNL", ReadRest(stream), "a 2xx CONNECT reply has no body to drain");
             });
         }
 
@@ -175,11 +175,10 @@ namespace TurboHTTP.Tests.Transport.Http1
         {
             AssertAsync.Run(async () =>
             {
-                using var stream = new MemoryStream(
+                var stream = Connection(
                     Ascii("HTTP/1.1 407 Proxy Authentication Required\r\n" +
                           "Content-Length: 3\r\n\r\nabc" +
-                          "HTTP/1.1 200 Connection Established\r\n\r\nTUN"),
-                    writable: false);
+                          "HTTP/1.1 200 Connection Established\r\n\r\nTUN"));
 
                 var first = await ConnectReplyReader.ReadAsync(stream, CancellationToken.None);
                 Assert.AreEqual(407, first.StatusCode);
@@ -187,7 +186,7 @@ namespace TurboHTTP.Tests.Transport.Http1
 
                 var second = await ConnectReplyReader.ReadAsync(stream, CancellationToken.None);
                 Assert.AreEqual(200, second.StatusCode);
-                Assert.AreEqual(stream.Length - 3, stream.Position);
+                Assert.AreEqual("TUN", ReadRest(stream));
             });
         }
 
@@ -202,31 +201,32 @@ namespace TurboHTTP.Tests.Transport.Http1
             {
                 var head = "HTTP/1.1 407 Proxy Authentication Required\r\n" +
                            "Transfer-Encoding: " + coding + "\r\nContent-Length: 3\r\n\r\n";
-                using var stream = new MemoryStream(Ascii(head + "3\r\nabc\r\n0\r\n\r\n"), writable: false);
+                const string body = "3\r\nabc\r\n0\r\n\r\n";
+                var stream = Connection(Ascii(head + body));
 
                 var reply = await ConnectReplyReader.ReadAsync(stream, CancellationToken.None);
                 Assert.IsFalse(reply.CanRetryOnSameConnection);
                 var ex = AssertAsync.ThrowsAsync<UHttpException>(
                     () => ConnectReplyReader.DrainBodyAsync(stream, reply, CancellationToken.None));
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
-                Assert.AreEqual(head.Length, stream.Position, "no body byte is read");
+                Assert.AreEqual(body, ReadRest(stream), "no body byte is consumed");
             });
         }
 
         [Test]
-        public void ProxyAuthBodyOverDrainCap_FailsWithoutReading()
+        public void ProxyAuthBodyOverDrainCap_FailsWithoutConsuming()
         {
             AssertAsync.Run(async () =>
             {
                 var head = "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: " +
                            (ConnectReplyReader.MaxDrainBytes + 1) + "\r\n\r\n";
-                using var stream = new MemoryStream(Concat(Ascii(head), new byte[64]), writable: false);
+                var stream = Connection(Concat(Ascii(head), new byte[64]));
 
                 var reply = await ConnectReplyReader.ReadAsync(stream, CancellationToken.None);
                 var ex = AssertAsync.ThrowsAsync<UHttpException>(
                     () => ConnectReplyReader.DrainBodyAsync(stream, reply, CancellationToken.None));
                 Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type);
-                Assert.AreEqual(head.Length, stream.Position);
+                Assert.AreEqual(64, ReadRest(stream).Length, "no body byte is consumed");
             });
         }
 
@@ -239,32 +239,31 @@ namespace TurboHTTP.Tests.Transport.Http1
         {
             AssertAsync.Run(async () =>
             {
-                var head = "HTTP/1.1 200 Connection Established\r\nContent-Length: 5\r\n\r\n";
-                var stream = new TunnelScriptStream(Concat(Ascii(head), Ascii("\x16\x03\x03\x00\x02")));
-                using var transport = new RawSocketTransport(tlsBackend: TlsBackend.SslStream);
+                const string serverHello = "\x16\x03\x03\x00\x02";
+                using var stream = new TunnelScriptStream(
+                    Ascii("HTTP/1.1 200 Connection Established\r\nContent-Length: 5\r\n\r\n" + serverHello));
+                using var transport = new RawSocketTransport(
+                    new TcpConnectionPool(_ => new PassThroughTlsProvider(), TlsBackend.SslStream),
+                    TlsBackend.SslStream);
 
-                var method = typeof(RawSocketTransport).GetMethod(
-                    "EstablishConnectTunnelAsync",
-                    BindingFlags.NonPublic | BindingFlags.Instance);
-                Assert.IsNotNull(method);
-
-                try
-                {
-                    await (Task<TlsResult>)method.Invoke(
-                        transport,
-                        new object[] { stream, "api.example.com", 443, null, false, CancellationToken.None });
-                    Assert.Fail("The scripted stream fails the TLS handshake.");
-                }
-                catch (Exception ex) when (!(ex is AssertionException))
-                {
-                    // The TLS provider failed on the scripted stream; only the read position matters.
-                }
+                var result = await transport.EstablishConnectTunnelAsync(
+                    stream, "api.example.com", 443, proxy: null, includeAuth: false, CancellationToken.None);
 
                 Assert.AreEqual(
-                    head.Length,
-                    stream.ReadOffset,
+                    serverHello,
+                    ReadRest(result.SecureStream),
                     "bytes after a 2xx CONNECT header block belong to the tunnel and must not be drained");
             });
+        }
+
+        private static ReadAheadStream Connection(byte[] script) =>
+            new ReadAheadStream(new MemoryStream(script, writable: false));
+
+        private static string ReadRest(Stream stream)
+        {
+            using var rest = new MemoryStream();
+            stream.CopyTo(rest);
+            return Encoding.ASCII.GetString(rest.ToArray());
         }
 
         private static byte[] Ascii(string s) => Encoding.ASCII.GetBytes(s);
@@ -277,21 +276,27 @@ namespace TurboHTTP.Tests.Transport.Http1
             return result;
         }
 
-        /// <summary>
-        /// Serves a scripted proxy reply; the first write (CONNECT) succeeds and any later write
-        /// (the TLS ClientHello) fails, so nothing reads past what the CONNECT path consumed.
-        /// </summary>
+        /// <summary>Hands the test the stream the TLS handshake would read.</summary>
+        private sealed class PassThroughTlsProvider : ITlsProvider
+        {
+            public string ProviderName => "PassThrough";
+
+            public bool IsAlpnSupported() => true;
+
+            public Task<TlsResult> WrapAsync(Stream innerStream, string host, string[] alpnProtocols, CancellationToken ct) =>
+                Task.FromResult(new TlsResult(innerStream, null, "1.3", providerName: ProviderName));
+        }
+
+        /// <summary>Serves a scripted proxy reply, all of it in one read, and discards writes.</summary>
         private sealed class TunnelScriptStream : Stream
         {
             private readonly byte[] _script;
-            private int _writes;
+            private int _readOffset;
 
             public TunnelScriptStream(byte[] script)
             {
                 _script = script;
             }
-
-            public int ReadOffset { get; private set; }
 
             public override bool CanRead => true;
             public override bool CanSeek => false;
@@ -306,11 +311,11 @@ namespace TurboHTTP.Tests.Transport.Http1
 
             public override int Read(byte[] buffer, int offset, int count)
             {
-                var toCopy = Math.Min(count, _script.Length - ReadOffset);
+                var toCopy = Math.Min(count, _script.Length - _readOffset);
                 if (toCopy <= 0)
                     return 0;
-                Buffer.BlockCopy(_script, ReadOffset, buffer, offset, toCopy);
-                ReadOffset += toCopy;
+                Buffer.BlockCopy(_script, _readOffset, buffer, offset, toCopy);
+                _readOffset += toCopy;
                 return toCopy;
             }
 
@@ -321,8 +326,6 @@ namespace TurboHTTP.Tests.Transport.Http1
 
             public override void Write(byte[] buffer, int offset, int count)
             {
-                if (++_writes > 1)
-                    throw new IOException("Injected TLS write failure.");
             }
 
             public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
