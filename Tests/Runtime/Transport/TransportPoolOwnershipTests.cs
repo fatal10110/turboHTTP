@@ -103,6 +103,27 @@ namespace TurboHTTP.Tests.Transport
             });
         }
 
+        [TestCase(false)]
+        [TestCase(true)]
+        public void Dispose_FailsAStreamedBodyReadThatStartsLater_WithNetworkError(bool ownsPool)
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var server = new PathServer();
+                using var pool = new TcpConnectionPool();
+                using var transport = new RawSocketTransport(
+                    pool, new Http2Options(), new StreamingOptions(), ownsPool);
+                using var client = CreateClient(transport);
+                await using var response = await StreamAsync(client, server);
+                var buffer = new byte[16];
+                Assert.AreEqual(1, await response.Body.ReadAsync(buffer, 0, buffer.Length));
+
+                transport.Dispose();
+
+                AssertNetworkError(await AwaitFailureAsync(response.Body.ReadAsync(buffer, 0, buffer.Length)));
+            });
+        }
+
         [Test]
         public void NonOwningDispose_ClosesAStreamedBodyNobodyReads_AndGivesThePermitBack()
         {
