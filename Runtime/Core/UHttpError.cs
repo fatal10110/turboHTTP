@@ -10,8 +10,8 @@ namespace TurboHTTP.Core
     {
         /// <summary>
         /// Network connectivity issue (no internet, DNS failure, connection refused, reset). A response over
-        /// a client size limit is <see cref="LimitExceeded"/> instead, except an HTTP/2 header block so large
-        /// that it ends the whole connection, which is this type.
+        /// a client size limit is <see cref="LimitExceeded"/> instead; when it is an HTTP/2 header block so
+        /// large that it ends the whole connection, the other requests on that connection fail with this type.
         /// Also malformed response content: a compressed body that is truncated or corrupt fails with this
         /// type, like a truncated uncompressed one. Retryable.
         /// </summary>
@@ -55,7 +55,8 @@ namespace TurboHTTP.Core
         /// response body larger than <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/> or a
         /// compressed body over a size limit of the Middleware module's decompression interceptor, or an
         /// HTTP/1.1 response head or trailer section over a limit of <see cref="StreamingOptions"/>, an HTTP/2
-        /// one over <see cref="Http2Options.MaxHeaderListSize"/>, too many interim (1xx) responses, or a
+        /// one over <see cref="Http2Options.MaxHeaderListSize"/> or
+        /// <see cref="Http2Options.MaxDecodedHeaderBytes"/>, too many interim (1xx) responses, or a
         /// proxy's CONNECT reply over the transport's fixed limits. The
         /// same request would exceed it again, so retrying only repeats the download; raise the limit or
         /// use a streaming API instead.

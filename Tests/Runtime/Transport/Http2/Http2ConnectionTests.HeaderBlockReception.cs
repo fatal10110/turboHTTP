@@ -221,8 +221,9 @@ namespace TurboHTTP.Tests.Transport.Http2
                     | goaway.Payload[7];
                 Assert.AreEqual((uint)Http2ErrorCode.EnhanceYourCalm, errorCode);
 
+                // #1754: the flooded response is over a client limit, so its request is not retried.
                 var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await task);
-                Assert.IsInstanceOf<Http2ProtocolException>(ex.HttpError.InnerException);
+                Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type);
 
                 conn.Dispose();
             });

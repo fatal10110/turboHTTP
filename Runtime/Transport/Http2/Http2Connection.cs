@@ -489,6 +489,20 @@ namespace TurboHTTP.Transport.Http2
                 await AcquireStreamSlotAsync(ct).ConfigureAwait(false);
                 slotReserved = true;
 
+                // Before HEADERS and outside _writeLock (it opens a file), and after the wait for a slot, in
+                // which the file may grow. A failure leaves no stream behind; the slot is released below.
+                if (RequestBodyFraming.NeedsEmptySourceCheck(content, bodyWriteMode))
+                {
+                    try
+                    {
+                        await RequestBodyFraming.CheckEmptySourceAsync(content, ct).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (IsBodySourceFault(ex, ct))
+                    {
+                        throw Http11RequestException.FromBodySource(ex);
+                    }
+                }
+
                 // A buffered body's first DATA frame goes out in the _writeLock hold of HEADERS (#720). Not with
                 // Expect: 100-continue (the body waits for the response), nor where caller code runs before the
                 // frame is known, which it never does under the lock: a streamed body (its source is read first)
@@ -800,9 +814,17 @@ namespace TurboHTTP.Transport.Http2
         /// Nothing is marked once the response started (RFC 9113 Section 8.7 covers unprocessed requests
         /// only, and a replay would deliver a second OnResponseStart). A stream-scoped failure on a working
         /// connection (RST_STREAM other than REFUSED_STREAM, a request-body source error) is not marked.
+        /// An upload can see the closed connection before <see cref="FailAllStreams"/> reaches its stream: when
+        /// that stream's own response went over the hard header block limit, that is still the cause (#1754).
         /// </summary>
-        private Exception ClassifyDispatchFailure(Exception ex, Http2Stream stream) =>
-            ClassifyDispatchFailure(ex, stream != null && stream.ResponseStarted, _cts.IsCancellationRequested);
+        private Exception ClassifyDispatchFailure(Exception ex, Http2Stream stream)
+        {
+            var failure = ClassifyDispatchFailure(ex, stream != null && stream.ResponseStarted, _cts.IsCancellationRequested);
+            if (stream != null && failure is UHttpException mapped && mapped.HttpError.Type == UHttpErrorType.NetworkError)
+                return GetOverLimitError(stream.StreamId) ?? failure;
+
+            return failure;
+        }
 
         /// <summary>
         /// The classification itself, separated from the connection state so each branch is unit-tested
