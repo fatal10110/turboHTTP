@@ -154,7 +154,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 "_idleConnections",
                 BindingFlags.NonPublic | BindingFlags.Instance);
             Assert.IsNotNull(idleField, "TcpConnectionPool._idleConnections not found.");
-            var idle = (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)idleField.GetValue(pool);
+            var idle = (ConcurrentDictionary<string, IdleConnectionStack>)idleField.GetValue(pool);
             int count = 0;
             foreach (var queue in idle.Values)
                 count += queue.Count;

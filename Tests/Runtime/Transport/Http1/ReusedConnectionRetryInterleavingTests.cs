@@ -58,8 +58,9 @@ namespace TurboHTTP.Tests.Transport.Http1
                 using var server = new OkServer();
                 var pool = new TcpConnectionPool(maxConnectionsPerHost: 2, reusedConnectionFirstByteTimeout: ShortFirstByte);
                 using var client = CreateClient(new RawSocketTransport(pool));
-                var first = await InjectIdleConnectionAsync(pool, sink, server.Port, endReadOnDispose: false);
+                // The pool hands out the most recently pooled connection first (#852).
                 var second = await InjectIdleConnectionAsync(pool, sink, server.Port, endReadOnDispose: false);
+                var first = await InjectIdleConnectionAsync(pool, sink, server.Port, endReadOnDispose: false);
 
                 // Neither abandoned read ever ends: the retry still completes, after the default
                 // settle bound, far inside the request timeout.
@@ -163,9 +164,9 @@ namespace TurboHTTP.Tests.Transport.Http1
             var idleField = typeof(TcpConnectionPool).GetField(
                 "_idleConnections",
                 BindingFlags.NonPublic | BindingFlags.Instance);
-            var idle = (ConcurrentDictionary<string, ConcurrentQueue<PooledConnection>>)idleField.GetValue(pool);
-            idle.GetOrAdd($"127.0.0.1:{serverPort}:", _ => new ConcurrentQueue<PooledConnection>())
-                .Enqueue(connection);
+            var idle = (ConcurrentDictionary<string, IdleConnectionStack>)idleField.GetValue(pool);
+            idle.GetOrAdd($"127.0.0.1:{serverPort}:", _ => new IdleConnectionStack())
+                .Push(connection);
             return stream;
         }
 
