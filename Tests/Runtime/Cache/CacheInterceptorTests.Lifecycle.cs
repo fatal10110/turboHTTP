@@ -251,7 +251,7 @@ namespace TurboHTTP.Tests.Cache
                 var second = new SegmentedBuffer();
                 second.Write(Encoding.UTF8.GetBytes("second"));
 
-                middleware.QueueStoreResponse(HttpMethod.GET, uri, new HttpHeaders(), baseKey, 200, responseHeaders, first);
+                middleware.QueueStoreResponse(HttpMethod.GET, uri, new HttpHeaders(), baseKey, 200, responseHeaders.Clone(), first);
                 await WaitUntilAsync(
                     () => Task.FromResult(storage.SetStarted.IsSet),
                     TimeSpan.FromSeconds(10),

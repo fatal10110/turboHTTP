@@ -11,8 +11,9 @@ namespace TurboHTTP.Cache
     /// implementations must be thread-safe.</para>
     /// <para><b>Ownership:</b> a <see cref="CacheEntry"/> passed to <see cref="SetAsync"/> or returned from
     /// <see cref="GetAsync"/> must not be shared mutably with the other side. Clone with
-    /// <see cref="CacheEntry.Clone"/> on the way in and out (<see cref="MemoryCacheStorage"/> does both), or
-    /// store immutable data. A storage the caller assigns to <see cref="CachePolicy.Storage"/> is owned by the
+    /// <see cref="CacheEntry.Clone"/> on the way in and out, or store immutable data
+    /// (<see cref="MemoryCacheStorage"/> keeps a read-only copy and returns it as it is). The interceptor never changes
+    /// an entry a storage returned. A storage the caller assigns to <see cref="CachePolicy.Storage"/> is owned by the
     /// caller; an interceptor disposes only the default storage its policy created.</para>
     /// <para><b>Expiry:</b> the storage does not evict by freshness. A stale entry that has a validator is kept for
     /// conditional revalidation (RFC 9111 section 4.3); the interceptor decides freshness and removes entries it can

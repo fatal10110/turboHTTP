@@ -14,7 +14,10 @@ namespace TurboHTTP.Cache
         public string Key { get; }
         /// <summary> Gets the response status code. </summary>
         public HttpStatusCode StatusCode { get; }
-        /// <summary> Gets the response headers. </summary>
+        /// <summary>
+        /// Gets the response headers. Read-only on an entry <see cref="MemoryCacheStorage"/> returned: changing them
+        /// throws <see cref="InvalidOperationException"/>; change those of a <see cref="Clone"/> instead.
+        /// </summary>
         public HttpHeaders Headers { get; }
         /// <summary> Gets the response body. </summary>
         public ReadOnlyMemory<byte> Body { get; }
@@ -69,7 +72,7 @@ namespace TurboHTTP.Cache
 
         // RFC 9111 section 4.2.3 (#471): the wall-clock time and the monotonic (Stopwatch) timestamp read together when
         // this process built the entry, so its resident time can be measured on a clock the user cannot move back.
-        // Set only before the entry is shared (written by the builder, copied by Clone and by MemoryCacheStorage);
+        // Set only before the entry is shared (written by the builder, copied by Clone and ToReadOnly);
         // absent on an entry a custom or persistent storage rebuilt through a public constructor, which then ages
         // by the wall clock alone.
         internal bool HasMonotonicAnchor { get; private set; }
@@ -83,14 +86,6 @@ namespace TurboHTTP.Cache
             MonotonicAnchorUtc = EnsureUtc(anchorUtc);
             MonotonicAnchorTimestamp = anchorTimestamp;
             return this;
-        }
-
-        // Copies source's anchor, if any, onto a newly built copy of it, before it is shared. Returns this entry.
-        internal CacheEntry WithMonotonicAnchorOf(CacheEntry source)
-        {
-            return source != null && source.HasMonotonicAnchor
-                ? WithMonotonicAnchor(source.MonotonicAnchorUtc, source.MonotonicAnchorTimestamp)
-                : this;
         }
 
         /// <summary> Initializes a new instance of the <see cref="CacheEntry"/> class without trailer fields. </summary>
@@ -195,10 +190,49 @@ namespace TurboHTTP.Cache
             bool alwaysValidate,
             bool noStaleReuse,
             HttpHeaders trailers)
+            : this(
+                key,
+                statusCode,
+                body,
+                cachedAtUtc,
+                expiresAtUtc,
+                eTag,
+                lastModified,
+                responseUrl,
+                varyHeaders,
+                varyKey,
+                staleWhileRevalidate,
+                alwaysValidate,
+                noStaleReuse,
+                trailers,
+                ownedHeaders: headers?.Clone() ?? new HttpHeaders())
+        {
+        }
+
+        /// <summary>
+        /// As the public constructor, but the entry takes <paramref name="ownedHeaders"/> over instead of copying them:
+        /// the caller must not use them again.
+        /// </summary>
+        internal CacheEntry(
+            string key,
+            HttpStatusCode statusCode,
+            ReadOnlyMemory<byte> body,
+            DateTime cachedAtUtc,
+            DateTime? expiresAtUtc,
+            string eTag,
+            string lastModified,
+            Uri responseUrl,
+            IReadOnlyList<string> varyHeaders,
+            string varyKey,
+            TimeSpan? staleWhileRevalidate,
+            bool alwaysValidate,
+            bool noStaleReuse,
+            HttpHeaders trailers,
+            HttpHeaders ownedHeaders)
         {
             Key = key ?? throw new ArgumentNullException(nameof(key));
             StatusCode = statusCode;
-            Headers = headers?.Clone() ?? new HttpHeaders();
+            Headers = ownedHeaders;
             Body = body;
             CachedAtUtc = EnsureUtc(cachedAtUtc);
             ExpiresAtUtc = expiresAtUtc.HasValue ? EnsureUtc(expiresAtUtc.Value) : (DateTime?)null;
@@ -211,6 +245,30 @@ namespace TurboHTTP.Cache
             AlwaysValidate = alwaysValidate;
             NoStaleReuse = noStaleReuse;
             Trailers = trailers == null || trailers.Count == 0 ? HttpHeaders.Empty : trailers.Clone();
+        }
+
+        // A copy of source under key, with its own header collections; the other fields are immutable and already
+        // normalized.
+        private CacheEntry(CacheEntry source, string key, HttpHeaders headers, HttpHeaders trailers)
+        {
+            Key = key;
+            StatusCode = source.StatusCode;
+            Headers = headers;
+            Body = source.Body;
+            CachedAtUtc = source.CachedAtUtc;
+            ExpiresAtUtc = source.ExpiresAtUtc;
+            ETag = source.ETag;
+            LastModified = source.LastModified;
+            ResponseUrl = source.ResponseUrl;
+            VaryHeaders = source.VaryHeaders;
+            VaryKey = source.VaryKey;
+            StaleWhileRevalidate = source.StaleWhileRevalidate;
+            AlwaysValidate = source.AlwaysValidate;
+            NoStaleReuse = source.NoStaleReuse;
+            Trailers = trailers;
+            HasMonotonicAnchor = source.HasMonotonicAnchor;
+            MonotonicAnchorUtc = source.MonotonicAnchorUtc;
+            MonotonicAnchorTimestamp = source.MonotonicAnchorTimestamp;
         }
 
         /// <summary>
@@ -278,27 +336,22 @@ namespace TurboHTTP.Cache
         }
 
         /// <summary>
-        /// Creates a copy that shares no mutable state with this entry (headers, trailers and the body bytes are copied).
+        /// Creates a copy with its own headers and trailers, which may be changed. The body memory is shared, not copied:
+        /// treat it as read-only.
         /// <see cref="ICacheStorage"/> implementations use it to hand out and keep independent snapshots.
         /// </summary>
         public CacheEntry Clone()
         {
-            return new CacheEntry(
-                key: Key,
-                statusCode: StatusCode,
-                headers: Headers,
-                body: Body,
-                cachedAtUtc: CachedAtUtc,
-                expiresAtUtc: ExpiresAtUtc,
-                eTag: ETag,
-                lastModified: LastModified,
-                responseUrl: ResponseUrl,
-                varyHeaders: VaryHeaders,
-                varyKey: VaryKey,
-                staleWhileRevalidate: StaleWhileRevalidate,
-                alwaysValidate: AlwaysValidate,
-                noStaleReuse: NoStaleReuse,
-                trailers: Trailers).WithMonotonicAnchorOf(this);
+            return new CacheEntry(this, Key, Headers.Clone(), Trailers.Count == 0 ? HttpHeaders.Empty : Trailers.Clone());
+        }
+
+        /// <summary>
+        /// A copy under <paramref name="key"/> that nothing can change: its headers and trailers are frozen, so a storage
+        /// can hand the same instance to every reader (#488).
+        /// </summary>
+        internal CacheEntry ToReadOnly(string key)
+        {
+            return new CacheEntry(this, key, Headers.ToFrozen(), Trailers.ToFrozen());
         }
 
         private static DateTime EnsureUtc(DateTime value)
@@ -337,7 +390,8 @@ namespace TurboHTTP.Cache
             var normalized = new string[set.Count];
             set.CopyTo(normalized);
             Array.Sort(normalized, StringComparer.OrdinalIgnoreCase);
-            return normalized;
+            // Not the array itself: a storage may share the entry, and a caller could cast the list back.
+            return Array.AsReadOnly(normalized);
         }
     }
 }
