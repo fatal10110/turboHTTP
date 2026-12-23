@@ -146,7 +146,8 @@ namespace TurboHTTP.Core
         /// Section 6.5.2): the largest response field section, counted as name + value + 32 bytes per
         /// field, the client accepts. A larger list that still fits the hard limit
         /// (<see cref="MaxDecodedHeaderBytes"/>, raised to this value when lower) fails only its own
-        /// request (stream error); the connection stays usable. Values above 4 MiB are advertised and
+        /// request (stream error) with a non-retryable <see cref="UHttpErrorType.LimitExceeded"/>; the
+        /// connection stays usable. Values above 4 MiB are advertised and
         /// enforced as 4 MiB, the transport's absolute header block ceiling. Defaults to 65536 (64 KB).
         /// </summary>
         public int MaxHeaderListSize

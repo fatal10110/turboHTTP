@@ -13,18 +13,19 @@ namespace TurboHTTP.Auth
     /// </summary>
     public sealed class StaticTokenProvider : IAuthTokenProvider
     {
-        private readonly string _token;
+        // Completed once, returned by every call.
+        private readonly Task<string> _token;
 
         /// <summary>Creates a provider that always returns <paramref name="token"/>.</summary>
         public StaticTokenProvider(string token)
         {
-            _token = token;
+            _token = Task.FromResult(token);
         }
 
         /// <summary>Returns the fixed token; completes synchronously. Thread-safe.</summary>
         public Task<string> GetTokenAsync(CancellationToken cancellationToken = default)
         {
-            return Task.FromResult(_token);
+            return _token;
         }
     }
 }

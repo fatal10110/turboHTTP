@@ -67,7 +67,7 @@ namespace TurboHTTP.Tests.Transport
         }
 
         [Test]
-        public void TooManyInterimResponses_FailsWithNetworkError_AndStopsReading()
+        public void TooManyInterimResponses_FailsWithLimitExceeded_AndStopsReading()
         {
             var sb = new StringBuilder();
             for (var i = 0; i <= Http11ResponseParser.Max1xxResponses; i++)
@@ -78,7 +78,8 @@ namespace TurboHTTP.Tests.Transport
 
             var ex = ReadFails(stream);
 
-            Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+            Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type);
+            Assert.IsFalse(ex.HttpError.IsRetryable());
             StringAssert.Contains("interim 1xx", ex.HttpError.Message);
             Assert.AreEqual(consumedAtBound, stream.Position);
         }
@@ -211,7 +212,8 @@ namespace TurboHTTP.Tests.Transport
 
             var ex = ReadFails(stream);
 
-            Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+            Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type);
+            Assert.IsFalse(ex.HttpError.IsRetryable());
             StringAssert.Contains("header block exceeded", ex.HttpError.Message);
             Assert.LessOrEqual(stream.Position, ConnectReplyReader.MaxHeaderBytes + 1);
         }
@@ -224,7 +226,8 @@ namespace TurboHTTP.Tests.Transport
 
             var ex = ReadFails(stream);
 
-            Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
+            Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type);
+            Assert.IsFalse(ex.HttpError.IsRetryable());
             StringAssert.Contains("line exceeded", ex.HttpError.Message);
             Assert.LessOrEqual(stream.Position, "HTTP/1.1 407 Auth\r\nX-A: a\r\n".Length + ConnectReplyReader.MaxLineBytes + 1);
         }

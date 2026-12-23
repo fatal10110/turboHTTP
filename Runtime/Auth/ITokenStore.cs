@@ -21,15 +21,17 @@ namespace TurboHTTP.Auth
     /// </summary>
     public sealed class InMemoryTokenStore : ITokenStore, System.IDisposable
     {
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, OAuthToken> _tokens
-            = new System.Collections.Concurrent.ConcurrentDictionary<string, OAuthToken>(System.StringComparer.Ordinal);
+        private static readonly Task<OAuthToken> NoToken = Task.FromResult<OAuthToken>(null);
+
+        // Each token is kept as the completed task GetAsync returns, so a read allocates nothing (#756).
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<OAuthToken>> _tokens
+            = new System.Collections.Concurrent.ConcurrentDictionary<string, Task<OAuthToken>>(System.StringComparer.Ordinal);
 
         /// <summary>Returns the token under <paramref name="key"/>, or <c>null</c>.</summary>
         public Task<OAuthToken> GetAsync(string key, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
-            _tokens.TryGetValue(key ?? string.Empty, out var token);
-            return Task.FromResult(token);
+            return _tokens.TryGetValue(key ?? string.Empty, out var token) ? token : NoToken;
         }
 
         /// <summary>Stores or replaces the token; a <c>null</c> token removes it.</summary>
@@ -43,7 +45,7 @@ namespace TurboHTTP.Auth
             }
             else
             {
-                _tokens[key] = token;
+                _tokens[key] = Task.FromResult(token);
             }
 
             return Task.CompletedTask;

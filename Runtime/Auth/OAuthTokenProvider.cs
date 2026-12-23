@@ -13,6 +13,8 @@ namespace TurboHTTP.Auth
     /// </remarks>
     public sealed class OAuthTokenProvider : IAuthTokenProvider, IAuthTokenInvalidator
     {
+        private static readonly Task<string> NoToken = Task.FromResult<string>(null);
+
         private readonly OAuthClient _oauthClient;
         private readonly string _tokenStoreKey;
         private readonly OAuthRefreshRequest _refreshTemplate;
@@ -20,7 +22,7 @@ namespace TurboHTTP.Auth
         /// <summary>Creates a provider for one stored token.</summary>
         /// <param name="oauthClient">The client that reads and refreshes the token; it stays owned by the caller.</param>
         /// <param name="tokenStoreKey">The token-store key of the token.</param>
-        /// <param name="refreshTemplate">Used to refresh an expired token; <c>null</c> never refreshes. It is copied on each use.</param>
+        /// <param name="refreshTemplate">Used to refresh an expired token; <c>null</c> never refreshes. It is not modified; its values are read each time a refresh is needed.</param>
         /// <exception cref="ArgumentNullException"><paramref name="oauthClient"/> or <paramref name="tokenStoreKey"/> is null.</exception>
         public OAuthTokenProvider(
             OAuthClient oauthClient,
@@ -33,10 +35,19 @@ namespace TurboHTTP.Auth
         }
 
         /// <summary>Returns the access token, refreshing it first when it is expired and a refresh template is set. Returns <c>null</c> when no token is stored, or when the stored token has expired and cannot be refreshed, so a stored expired access token is never sent (see <see cref="OAuthClient.GetValidTokenAsync"/>). Thread-safe.</summary>
-        public async Task<string> GetTokenAsync(CancellationToken cancellationToken = default)
+        public Task<string> GetTokenAsync(CancellationToken cancellationToken = default)
         {
-            var token = await _oauthClient.GetValidTokenAsync(_tokenStoreKey, CopyTemplate(), cancellationToken)
-                .ConfigureAwait(false);
+            // The client reads the template only after it found the stored token expired. A stored token that is
+            // still valid, read from a store that answers synchronously, allocates nothing here (#756).
+            var lookup = _oauthClient.GetValidTokenCoreAsync(_tokenStoreKey, _refreshTemplate, cancellationToken);
+            return lookup.IsCompletedSuccessfully
+                ? lookup.Result?.AccessTokenTask ?? NoToken
+                : AwaitAccessTokenAsync(lookup);
+        }
+
+        private static async Task<string> AwaitAccessTokenAsync(ValueTask<OAuthToken> lookup)
+        {
+            var token = await lookup.ConfigureAwait(false);
             return token?.AccessToken;
         }
 
@@ -68,15 +79,13 @@ namespace TurboHTTP.Auth
 
         private OAuthRefreshRequest CopyTemplate()
         {
-            return _refreshTemplate == null
-                ? null
-                : new OAuthRefreshRequest
-                {
-                    Config = _refreshTemplate.Config,
-                    RefreshToken = _refreshTemplate.RefreshToken,
-                    Scope = _refreshTemplate.Scope,
-                    TokenStoreKey = _refreshTemplate.TokenStoreKey
-                };
+            return new OAuthRefreshRequest
+            {
+                Config = _refreshTemplate.Config,
+                RefreshToken = _refreshTemplate.RefreshToken,
+                Scope = _refreshTemplate.Scope,
+                TokenStoreKey = _refreshTemplate.TokenStoreKey
+            };
         }
     }
 }

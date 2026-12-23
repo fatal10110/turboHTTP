@@ -1,4 +1,5 @@
 using System;
+using System.Threading.Tasks;
 
 namespace TurboHTTP.Auth
 {
@@ -26,10 +27,16 @@ namespace TurboHTTP.Auth
             TokenType = string.IsNullOrWhiteSpace(tokenType) ? "Bearer" : tokenType;
             IdToken = idToken;
             Scope = scope;
+            AccessTokenTask = Task.FromResult(accessToken);
         }
 
         /// <summary>The access token; never blank.</summary>
         public string AccessToken { get; }
+        /// <summary>
+        /// <see cref="AccessToken"/> as a completed task, for <see cref="OAuthTokenProvider"/>. Kept here so that it
+        /// lives and dies with its token (#756).
+        /// </summary>
+        internal Task<string> AccessTokenTask { get; }
         /// <summary>The refresh token, or <c>null</c> when none was issued.</summary>
         public string RefreshToken { get; }
         /// <summary>The token type, <c>Bearer</c> unless given.</summary>

@@ -79,7 +79,7 @@ namespace TurboHTTP.WebSocket
             int? proxyStatusCode,
             HttpHeaders proxyResponseHeaders)
             : base(new UHttpError(
-                MapErrorType(error, handshakeStatusCode, proxyStatusCode),
+                MapErrorType(error, innerException, handshakeStatusCode, proxyStatusCode),
                 message,
                 innerException,
                 ToStatusCode(handshakeStatusCode ?? proxyStatusCode),
@@ -151,7 +151,8 @@ namespace TurboHTTP.WebSocket
         /// 504, the default retryable status set of <see cref="UHttpError.IsRetryable"/> for
         /// <see cref="UHttpErrorType.HttpError"/> (RFC 9110 section 15.6: 501 and 505 do not change on a
         /// retry; RFC 6585 section 6: 511), and so is a proxy tunnel that failed on the proxy's non-2xx
-        /// CONNECT reply (<see cref="UHttpError.StatusCode"/> set). A 408, 429, 501, 505, 511 or other
+        /// CONNECT reply (<see cref="UHttpError.StatusCode"/> set). A CONNECT reply over a client limit
+        /// (<see cref="UHttpErrorType.LimitExceeded"/>) is not retryable. A 408, 429, 501, 505, 511 or other
         /// 5xx rejection is not retryable here but is not permanent either (see
         /// <see cref="IsPermanentConnectFailure"/>), so the resilient client still reconnects after one,
         /// with its backoff and attempt limit.
@@ -172,9 +173,11 @@ namespace TurboHTTP.WebSocket
                 case WebSocketError.ProxyTunnelFailed:
                     // The proxy's CONNECT status, when it sent one, decides as for the HTTP transport
                     // (UHttpError.IsRetryable for HttpError): only the default retryable set may pass
-                    // (#622, #512, #1610).
-                    return !ProxyStatusCode.HasValue ||
-                        UHttpError.IsDefaultRetryableStatus(ProxyStatusCode.Value);
+                    // (#622, #512, #1610). Without a status, only a reply over a client limit is not
+                    // retryable: the next one meets the same limit (#1729).
+                    return ProxyStatusCode.HasValue
+                        ? UHttpError.IsDefaultRetryableStatus(ProxyStatusCode.Value)
+                        : HttpError.Type != UHttpErrorType.LimitExceeded;
 
                 case WebSocketError.HandshakeFailed:
                     return HandshakeStatusCode.HasValue &&
@@ -254,13 +257,18 @@ namespace TurboHTTP.WebSocket
         private static bool IsTransientHandshakeStatus(int status) =>
             status == 408 || status == 429 || (status >= 500 && status < 600);
 
-        private static UHttpErrorType MapErrorType(WebSocketError error, int? handshakeStatusCode, int? proxyStatusCode)
+        private static UHttpErrorType MapErrorType(WebSocketError error, Exception innerException, int? handshakeStatusCode, int? proxyStatusCode)
         {
             switch (error)
             {
                 case WebSocketError.ProxyTunnelFailed when proxyStatusCode.HasValue:
                     // The HTTP transport's mapping of a failed CONNECT reply (ProxyConnector, #670).
                     return UHttpErrorType.HttpError;
+
+                case WebSocketError.ProxyTunnelFailed
+                    when innerException is UHttpException http && http.HttpError?.Type == UHttpErrorType.LimitExceeded:
+                    // A CONNECT reply over a client limit, as the HTTP transport reports it (#1729).
+                    return UHttpErrorType.LimitExceeded;
 
                 case WebSocketError.HandshakeFailed:
                     return handshakeStatusCode >= 400 && handshakeStatusCode < 600
