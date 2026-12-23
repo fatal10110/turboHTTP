@@ -410,12 +410,11 @@ namespace TurboHTTP.Tools.Fuzz
                 rejectMaskedServerFrames: true, maxMessageSize: WsMaxMessageSize);
             var assembler = new MessageAssembler(WsMaxMessageSize, WsMaxFragments);
             using var deflate = NegotiatedDeflate();
-            bool fragmented = false;
             try
             {
                 while (true)
                 {
-                    var lease = await reader.ReadAsync(stream, fragmented, CancellationToken.None).ConfigureAwait(false);
+                    var lease = await reader.ReadAsync(stream, assembler, CancellationToken.None).ConfigureAwait(false);
                     if (lease == null)
                         return;
 
@@ -424,8 +423,6 @@ namespace TurboHTTP.Tools.Fuzz
                         throw new FuzzFindingException($"frame of {frame.PayloadLength} bytes passed the size check");
                     if (frame.IsControlFrame && (frame.PayloadLength > 125 || !frame.IsFinal))
                         throw new FuzzFindingException("oversized or fragmented control frame accepted");
-                    if (!frame.IsControlFrame)
-                        fragmented = !frame.IsFinal;
 
                     if (!assembler.TryAssemble(lease, out var message))
                         continue;

@@ -91,7 +91,7 @@ namespace TurboHTTP.Tests.WebSocket
             var stream = new FrameIoRecordingStream(Slice(Frame(Pattern(200, 1)), 0, length));
             using var reader = new WebSocketFrameReader();
 
-            AssertAsync.ThrowsAsync<IOException>(() => reader.ReadAsync(stream, false, CancellationToken.None));
+            AssertAsync.ThrowsAsync<IOException>(() => reader.ReadAsync(stream, false, CancellationToken.None).AsTask());
         }
 
         // #1131: each frame had its own reads before the buffer. A consumer that drains buffered frames slowly must not
@@ -159,7 +159,7 @@ namespace TurboHTTP.Tests.WebSocket
                 Assert.AreEqual(2, after.RentCount - before.RentCount, "one receive buffer and one payload");
                 Assert.AreEqual(2, after.ReturnCount - before.ReturnCount);
                 AssertAsync.ThrowsAsync<ObjectDisposedException>(
-                    () => reader.ReadAsync(stream, false, CancellationToken.None));
+                    () => reader.ReadAsync(stream, false, CancellationToken.None).AsTask());
             });
         }
 
