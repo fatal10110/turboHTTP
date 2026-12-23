@@ -38,21 +38,24 @@ namespace TurboHTTP.Tests.Transport.Http1
         }
 
         [Test]
-        public void ReplyOf300Bytes_TakesAtMostTwoStreamReads([Values] Stack stack)
+        public void ReplyOf300BytesAndTunnelBytesInOneSegment_TakesAtMostTwoStreamReadsAndLosesNoByte(
+            [Values] Stack stack)
         {
             const string start = "HTTP/1.1 200 Connection Established\r\nX-Fill: ";
             var reply = start + new string('f', 300 - start.Length - 4) + "\r\n\r\n";
             Assert.AreEqual(300, reply.Length);
-            using var proxy = new SegmentedStream(reply);
+            using var proxy = new SegmentedStream(reply + TunnelBytes);
             var readsAtHandOff = 0;
+            string tunnel = null;
 
             AssertAsync.Run(async () =>
             {
-                await ReadTunnelAsync(stack, proxy, null, () => readsAtHandOff = proxy.Reads);
+                tunnel = await ReadTunnelAsync(stack, proxy, null, () => readsAtHandOff = proxy.Reads);
             });
 
             TestContext.WriteLine(stack + ": stream reads for a 300-byte CONNECT reply: " + readsAtHandOff);
             Assert.LessOrEqual(readsAtHandOff, 2);
+            Assert.AreEqual(TunnelBytes, tunnel);
         }
 
         [Test]
