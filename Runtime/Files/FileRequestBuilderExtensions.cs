@@ -36,7 +36,8 @@ namespace TurboHTTP.Files
         /// <summary>
         /// Sets the request body to the multipart/form-data content of <paramref name="builder"/>
         /// and its <c>Content-Type</c> (with the boundary), exactly like
-        /// <see cref="MultipartFormDataBuilder.ApplyTo"/>. The body is built into a pooled buffer
+        /// <see cref="MultipartFormDataBuilder.ApplyTo"/>: a body with a file from disk, or larger than
+        /// 1 MiB, is streamed with a known <c>Content-Length</c>; any other body is built into a pooled buffer
         /// that the request owns and returns when it is disposed. Note: mutates the request in place.
         /// </summary>
         /// <param name="request">The request to modify.</param>
@@ -48,6 +49,8 @@ namespace TurboHTTP.Files
         /// is built.</exception>
         /// <exception cref="InvalidOperationException">The boundary was supplied by the caller and
         /// occurs as a delimiter in a part's content; the request is left unchanged.</exception>
+        /// <exception cref="System.IO.IOException">A file from disk cannot be opened; the request is left
+        /// unchanged.</exception>
         public static UHttpRequest WithMultipartBody(
             this UHttpRequest request,
             MultipartFormDataBuilder builder)
