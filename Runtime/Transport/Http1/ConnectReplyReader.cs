@@ -85,9 +85,10 @@ namespace TurboHTTP.Transport.Http1
 
     /// <summary>
     /// Bounded reader for CONNECT replies, shared by the HTTP transport and the WebSocket proxy
-    /// tunnel. It reads one byte at a time, so it never consumes a byte past the header block (the
-    /// tunnel's first bytes, or the next reply after a drained 407), and it fails fast on oversized
-    /// input: every byte counts against a per-line cap and a header-block cap.
+    /// tunnel. It reads in blocks (#625) and gives what it read past the header block (the tunnel's first
+    /// bytes, a 407 body, the next reply after a drained 407) back to the <see cref="ReadAheadStream"/>,
+    /// which serves it before the connection. It fails fast on oversized input: every byte parsed counts
+    /// against a per-line cap and a header-block cap, and no read asks for more than one byte past them.
     /// </summary>
     internal static class ConnectReplyReader
     {
@@ -106,9 +107,15 @@ namespace TurboHTTP.Transport.Http1
         internal const int MaxDrainBytes = Proxy.ProxyConnector.MaxProxyChallengeDrainBytes;
 
         /// <summary>
+        /// Largest single read of a reply head, so also the most bytes one reply can leave unread in the
+        /// <see cref="ReadAheadStream"/>. A usual reply (a few hundred bytes) fits one read.
+        /// </summary>
+        internal const int ReadBlockBytes = 4 * 1024;
+
+        /// <summary>
         /// Reads the status line and header block of the final CONNECT reply, skipping interim 1xx
-        /// heads other than 101 (RFC 9110 section 15.2), and leaves the stream positioned right after
-        /// the blank line that ends the final header block.
+        /// heads other than 101 (RFC 9110 section 15.2). The next byte <paramref name="stream"/> serves
+        /// is the one right after the blank line that ends the final header block.
         /// </summary>
         /// <exception cref="UHttpException">
         /// <see cref="UHttpErrorType.NetworkError"/> on EOF before the header block ends or a malformed
@@ -122,7 +129,7 @@ namespace TurboHTTP.Transport.Http1
         /// disposal of its socket (#293): the pending read is abandoned with its pooled buffers (they
         /// are returned only after it ends) and its end disposes <paramref name="stream"/>.
         /// </remarks>
-        public static Task<ConnectReply> ReadAsync(Stream stream, CancellationToken ct)
+        public static Task<ConnectReply> ReadAsync(ReadAheadStream stream, CancellationToken ct)
         {
             if (stream == null)
                 throw new ArgumentNullException(nameof(stream));
@@ -130,7 +137,7 @@ namespace TurboHTTP.Transport.Http1
             return AbandonableTask.WaitAsync(ReadCoreAsync(stream, ct), ct, stream);
         }
 
-        private static async Task<ConnectReply> ReadCoreAsync(Stream stream, CancellationToken ct)
+        private static async Task<ConnectReply> ReadCoreAsync(ReadAheadStream stream, CancellationToken ct)
         {
             // One reader (one pair of pooled buffers, one Dispose) for every head of the reply.
             using var reader = new LineReader(stream, MaxHeaderBytes, HeaderBudgetMessage);
@@ -145,7 +152,10 @@ namespace TurboHTTP.Transport.Http1
                 var reply = await ReadHeadAsync(reader, interimCount == 0, ct).ConfigureAwait(false);
                 var statusCode = reply.StatusCode;
                 if (statusCode == 101 || statusCode >= 200)
+                {
+                    reader.UnreadRest();
                     return reply;
+                }
 
                 interimCount++;
                 if (interimCount > Http11ResponseParser.Max1xxResponses)
@@ -281,7 +291,7 @@ namespace TurboHTTP.Transport.Http1
         /// <see cref="MaxDrainBytes"/>.
         /// </exception>
         /// <remarks>Cancellation abandons a pending read as <see cref="ReadAsync"/> does (#293).</remarks>
-        public static Task DrainBodyAsync(Stream stream, ConnectReply reply, CancellationToken ct)
+        public static Task DrainBodyAsync(ReadAheadStream stream, ConnectReply reply, CancellationToken ct)
         {
             if (stream == null)
                 throw new ArgumentNullException(nameof(stream));
@@ -293,7 +303,7 @@ namespace TurboHTTP.Transport.Http1
             return AbandonableTask.WaitAsync(DrainBodyCoreAsync(stream, reply, ct), ct, stream);
         }
 
-        private static async Task DrainBodyCoreAsync(Stream stream, ConnectReply reply, CancellationToken ct)
+        private static async Task DrainBodyCoreAsync(ReadAheadStream stream, ConnectReply reply, CancellationToken ct)
         {
             // RFC 9112 section 6.3: Transfer-Encoding overrides Content-Length, so that length does not
             // delimit the body. CanRetryOnSameConnection refuses such a reply; the retry uses a new connection.
@@ -338,24 +348,26 @@ namespace TurboHTTP.Transport.Http1
             Http11Failure.ResponseFailure(kind, message);
 
         /// <summary>
-        /// Byte-at-a-time line reader over one reply. Owns one pooled line buffer, returned on
-        /// <see cref="Dispose"/>; every byte read is charged against <c>budget</c>.
+        /// Block-buffered line reader over one reply. Owns a pooled line buffer and a pooled read block,
+        /// returned on <see cref="Dispose"/>; every byte consumed is charged against <c>budget</c>, a byte
+        /// that is only buffered is not. <see cref="UnreadRest"/> gives the buffered rest back.
         /// </summary>
         private sealed class LineReader : IDisposable
         {
-            private readonly Stream _stream;
+            private readonly ReadAheadStream _stream;
             private readonly string _budgetMessage;
             private byte[] _line;
-            private byte[] _single;
+            private byte[] _block;
+            private int _blockOffset;
+            private int _blockCount;
             private int _budget;
 
-            public LineReader(Stream stream, int budget, string budgetMessage)
+            public LineReader(ReadAheadStream stream, int budget, string budgetMessage)
             {
                 _stream = stream;
                 _budget = budget;
                 _budgetMessage = budgetMessage;
                 _line = ByteArrayPool.Rent(MaxLineBytes);
-                _single = ByteArrayPool.Rent(1);
             }
 
             /// <summary>
@@ -371,16 +383,26 @@ namespace TurboHTTP.Transport.Http1
 
                 while (true)
                 {
-                    var read = await _stream.ReadAsync(_single, 0, 1, ct).ConfigureAwait(false);
-                    if (read <= 0)
+                    if (_blockOffset == _blockCount)
                     {
-                        if (count == 0 && !pendingCr)
-                            return null;
-                        throw Fail("Proxy closed the connection in the middle of a CONNECT response line.");
+                        // Never past the byte that breaks the nearer cap: an endless line or header
+                        // block is not read further than a byte-wise reader would.
+                        _block ??= ByteArrayPool.Rent(ReadBlockBytes);
+                        var wanted = Math.Min(ReadBlockBytes, Math.Min(_budget, MaxLineBytes - count) + 1);
+                        var read = await _stream.ReadAsync(_block, 0, wanted, ct).ConfigureAwait(false);
+                        if (read <= 0)
+                        {
+                            if (count == 0 && !pendingCr)
+                                return null;
+                            throw Fail("Proxy closed the connection in the middle of a CONNECT response line.");
+                        }
+
+                        _blockOffset = 0;
+                        _blockCount = read;
                     }
 
                     Charge(1);
-                    var b = _single[0];
+                    var b = _block[_blockOffset++];
                     if (b == (byte)'\n')
                         return count == 0 ? string.Empty : EncodingHelper.Latin1.GetString(_line, 0, count);
 
@@ -397,7 +419,20 @@ namespace TurboHTTP.Transport.Http1
                 }
             }
 
-            /// <summary>Reads and discards exactly <paramref name="length"/> bytes.</summary>
+            /// <summary>
+            /// Gives the bytes read past the last line back to the stream: they belong to whoever reads
+            /// next (the 407 drain, the next reply, the tunnel).
+            /// </summary>
+            public void UnreadRest()
+            {
+                _stream.Unread(new ReadOnlySpan<byte>(_block, _blockOffset, _blockCount - _blockOffset));
+                _blockOffset = _blockCount;
+            }
+
+            /// <summary>
+            /// Reads and discards exactly <paramref name="length"/> bytes, straight from the stream: not to
+            /// be mixed with <see cref="ReadLineAsync"/> on one reader.
+            /// </summary>
             public async Task SkipAsync(int length, CancellationToken ct)
             {
                 var remaining = length;
@@ -419,13 +454,13 @@ namespace TurboHTTP.Transport.Http1
             public void Dispose()
             {
                 var line = _line;
-                var single = _single;
+                var block = _block;
                 _line = null;
-                _single = null;
+                _block = null;
                 if (line != null)
                     ByteArrayPool.Return(line);
-                if (single != null)
-                    ByteArrayPool.Return(single);
+                if (block != null)
+                    ByteArrayPool.Return(block);
             }
 
             private void Charge(int bytes)
