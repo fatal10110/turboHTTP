@@ -114,7 +114,8 @@ namespace TurboHTTP.Transport.Http2
             Http2Connection connection,
             Http2Stream stream,
             long? length,
-            bool completed)
+            bool completed,
+            ArrayPool<Http2ResponseBodyChunk> queueSegmentPool = null)
         {
             _connection = connection ?? throw new ArgumentNullException(nameof(connection));
             _stream = stream ?? throw new ArgumentNullException(nameof(stream));
@@ -122,7 +123,7 @@ namespace TurboHTTP.Transport.Http2
             _length = length;
             _bufferCapacity = connection.PerStreamReceiveBufferBytes;
             _idleReadTimeoutMs = stream.IsStreamingResponseRequested ? connection.StreamingResponseIdleTimeoutMs : 0;
-            _queue = new SingleReaderChannel<Http2ResponseBodyChunk>(int.MaxValue);
+            _queue = new SingleReaderChannel<Http2ResponseBodyChunk>(int.MaxValue, queueSegmentPool);
             Interlocked.Exchange(ref _lastConsumptionTick, Http2MonotonicClock.GetTimestamp());
 
             if (completed)
@@ -267,10 +268,12 @@ namespace TurboHTTP.Transport.Http2
 
             while (true)
             {
-                if (TryReadCurrentChunk(destination, out var bytesRead, out var completedChunk))
+                // One chunk local for both the finished and the next chunk: unoptimized builds keep every local
+                // in the state machine they allocate per read (#1518).
+                if (TryReadCurrentChunk(destination, out var bytesRead, out var chunk))
                 {
-                    if (completedChunk.Buffer != null)
-                        CompleteDetachedChunk(completedChunk);
+                    if (chunk.Buffer != null)
+                        CompleteDetachedChunk(chunk);
 
                     if (bytesRead > 0)
                         return bytesRead;
@@ -278,33 +281,34 @@ namespace TurboHTTP.Transport.Http2
                     continue;
                 }
 
-                Http2ResponseBodyChunk nextChunk;
-                try
+                // The staged chunk is checked under _stagedChunkGate before waiting: once this finds
+                // nothing, the producer publishes the next payload instead of staging it.
+                if (!TryTakeNextChunk(out chunk))
                 {
-                    // The staged chunk is checked under _stagedChunkGate before waiting: once this finds
-                    // nothing, the producer publishes the next payload instead of staging it.
-                    if (!TryTakeNextChunk(out nextChunk))
+                    if (!(await ReadNextChunkAsync(ct).ConfigureAwait(false)).TryGetItem(out chunk))
                     {
-                        nextChunk = await ReadNextChunkAsync(ct).ConfigureAwait(false);
-                        OnQueuedChunkTaken();
+                        if (Volatile.Read(ref _terminalState) == TerminalStateCompleted)
+                            return 0;
+
+                        // The queue completed normally, but a detach or an abort racing that completion took the
+                        // body, so this reader may not have seen all of it.
+                        throw new ObjectDisposedException(nameof(Http2ResponseBodySource));
                     }
-                }
-                catch (InvalidOperationException) when (Volatile.Read(ref _terminalState) == TerminalStateCompleted)
-                {
-                    return 0;
+
+                    OnQueuedChunkTaken();
                 }
 
-                if (TrySetCurrentChunk(nextChunk))
+                if (TrySetCurrentChunk(chunk))
                     continue;
 
-                ReleaseDetachedChunk(nextChunk);
+                ReleaseDetachedChunk(chunk);
                 ThrowIfDisposed();
             }
         }
 
         // Not async, and awaited once in ReadAsync: a second await expression there adds 32 bytes to a state
         // machine that unoptimized (development) builds allocate on every read (#1518).
-        private ValueTask<Http2ResponseBodyChunk> ReadNextChunkAsync(CancellationToken ct) =>
+        private ValueTask<SingleReaderChannel<Http2ResponseBodyChunk>.ReadResult> ReadNextChunkAsync(CancellationToken ct) =>
             _idleReadTimeoutMs > 0 ? ReadNextChunkWithIdleTimeoutAsync(ct) : _queue.ReadAsync(ct);
 
         /// <summary>
@@ -313,16 +317,17 @@ namespace TurboHTTP.Transport.Http2
         /// with a <see cref="UHttpErrorType.Timeout"/> and aborted, which resets the stream with CANCEL
         /// and releases its buffers, and the reader gets that fault.
         /// </summary>
-        private async ValueTask<Http2ResponseBodyChunk> ReadNextChunkWithIdleTimeoutAsync(CancellationToken ct)
+        private async ValueTask<SingleReaderChannel<Http2ResponseBodyChunk>.ReadResult> ReadNextChunkWithIdleTimeoutAsync(
+            CancellationToken ct)
         {
             var idleSource = ArmIdleReadTimer(ct);
             if (idleSource == null)
                 return await _queue.ReadAsync(ct).ConfigureAwait(false);
 
-            Http2ResponseBodyChunk chunk;
+            SingleReaderChannel<Http2ResponseBodyChunk>.ReadResult next;
             try
             {
-                chunk = await _queue.ReadAsync(idleSource.Token).ConfigureAwait(false);
+                next = await _queue.ReadAsync(idleSource.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested && idleSource.IsCancellationRequested)
             {
@@ -334,7 +339,7 @@ namespace TurboHTTP.Transport.Http2
             }
 
             DisarmIdleReadTimer(idleSource);
-            return chunk;
+            return next;
         }
 
         internal static UHttpException CreateIdleReadTimeoutError(int idleReadTimeoutMs)
