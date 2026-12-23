@@ -21,10 +21,28 @@ namespace TurboHTTP.Files
     /// <para><b>Boundary:</b> a boundary containing RFC 2046 bchars outside the RFC 9110 token
     /// set (<c>( ) , / : = ?</c>) is sent as a quoted-string in the <c>Content-Type</c>
     /// <c>boundary</c> parameter (RFC 2046 section 5.1.1, RFC 2045 section 5.1).</para>
+    /// <para><b>Size:</b> the builder has no size limit of its own; only what holds the body limits it.
+    /// <see cref="ApplyTo"/> streams a large body, so it sends every body the other methods can build
+    /// and larger ones. <see cref="Build"/> and <see cref="BuildAsOwner"/> return one array and
+    /// throw <see cref="InvalidOperationException"/> above 2,147,483,591 bytes (the largest byte array),
+    /// before any memory is allocated for the body. <see cref="WriteTo"/> is limited by the writer it is given.</para>
+    /// <para><b>Files from disk:</b> <see cref="AddFileFromDisk"/> only remembers the path. The file length
+    /// is read when the body is built or applied and the content when it is written or sent, so the file must
+    /// exist, unchanged, until then. A file whose size changed in between fails with an
+    /// <see cref="IOException"/>, never with a wrong length.</para>
     /// </summary>
     public class MultipartFormDataBuilder
     {
-        private readonly List<IPart> _parts = new List<IPart>();
+        // The largest byte array .NET allocates (Array.MaxLength, not in .NET Standard 2.1).
+        private const int MaxArrayLength = 0x7FFFFFC7;
+
+        // Up to this size a body without files is copied into a pooled buffer. ArrayPool.Shared keeps no
+        // larger array, so a larger copy would be a fresh large-object allocation; it is streamed instead.
+        private const int MaxPooledBodyLength = 1024 * 1024;
+
+        private const int WriteChunkSize = 65536;
+
+        private readonly List<Part> _parts = new List<Part>();
         private readonly string _boundary;
 
         // True when the caller chose the boundary. A random 128-bit GUID boundary cannot be
@@ -86,7 +104,9 @@ namespace TurboHTTP.Files
         {
             if (name == null) throw new ArgumentNullException(nameof(name));
             ValidateNoControlChars(name, nameof(name));
-            _parts.Add(new TextPart(name, value ?? string.Empty));
+            _parts.Add(new Part(
+                $"Content-Disposition: form-data; name=\"{EncodeQuotedParameterValue(name)}\"\r\n\r\n",
+                text: value ?? string.Empty));
             return this;
         }
 
@@ -95,7 +115,8 @@ namespace TurboHTTP.Files
         /// </summary>
         /// <param name="name">Form field name.</param>
         /// <param name="filename">File name sent in the <c>filename</c> parameter.</param>
-        /// <param name="data">File content.</param>
+        /// <param name="data">File content. The array is not copied: do not change it until the body is
+        /// built, or until the request it is applied to has completed.</param>
         /// <param name="contentType">Part media type, for example <c>image/png</c> or
         /// <c>text/plain; charset=utf-8</c>. <c>null</c> means <c>application/octet-stream</c>.</param>
         /// <exception cref="ArgumentException">Name or filename contains a control character
@@ -109,19 +130,26 @@ namespace TurboHTTP.Files
             if (name == null) throw new ArgumentNullException(nameof(name));
             if (filename == null) throw new ArgumentNullException(nameof(filename));
             if (data == null) throw new ArgumentNullException(nameof(data));
+            _parts.Add(new Part(BuildFileHeader(name, filename, contentType), data: data));
+            return this;
+        }
+
+        private static string BuildFileHeader(string name, string filename, string contentType)
+        {
             ValidateNoControlChars(name, nameof(name));
             ValidateNoControlChars(filename, nameof(filename));
             contentType ??= ContentTypes.OctetStream;
             ValidateMediaType(contentType, nameof(contentType));
-            _parts.Add(new FilePart(name, filename, data, contentType));
-            return this;
+            return $"Content-Disposition: form-data; name=\"{EncodeQuotedParameterValue(name)}\"; filename=\"{EncodeQuotedParameterValue(filename)}\"\r\n" +
+                   $"Content-Type: {contentType}\r\n\r\n";
         }
 
         /// <summary>
-        /// Add a file read from disk.
-        /// <para><b>Memory Note:</b> Reads the entire file into memory via File.ReadAllBytes().
-        /// For very large files on mobile, consider using AddFile() with a pre-loaded byte array
-        /// and monitoring available memory.</para>
+        /// Add a file from disk by its path. The content is not read here: <see cref="ApplyTo"/> streams it
+        /// from the file each time the request is sent (retries and redirects open the file again), and
+        /// <see cref="Build"/>, <see cref="WriteTo"/> and <see cref="BuildAsOwner"/> read it when called. The
+        /// file must stay in place and unchanged until then; if its size changes after the body length was
+        /// computed, reading or sending the body fails.
         /// </summary>
         /// <param name="name">Form field name.</param>
         /// <param name="filePath">Path of the file to read; its file name is sent as <c>filename</c>.</param>
@@ -131,38 +159,36 @@ namespace TurboHTTP.Files
         /// (U+0000 to U+001F, including CR and LF, or U+007F), or
         /// <paramref name="contentType"/> is not an RFC 9110 media-type (for example it contains CR,
         /// LF or another control character).</exception>
+        /// <exception cref="FileNotFoundException">The file does not exist.</exception>
         public MultipartFormDataBuilder AddFileFromDisk(
             string name, string filePath,
             string contentType = ContentTypes.OctetStream)
         {
             if (name == null) throw new ArgumentNullException(nameof(name));
             if (filePath == null) throw new ArgumentNullException(nameof(filePath));
-            // Validate before reading the file so a bad content type costs no I/O.
-            if (contentType != null) ValidateMediaType(contentType, nameof(contentType));
-            var data = File.ReadAllBytes(filePath);
-            var filename = Path.GetFileName(filePath);
-            return AddFile(name, filename, data, contentType);
+            var header = BuildFileHeader(name, Path.GetFileName(filePath), contentType);
+
+            // The full path, so a later change of the current directory does not select another file.
+            var file = new FileInfo(filePath);
+            if (!file.Exists)
+                throw new FileNotFoundException("The file to upload does not exist.", filePath);
+
+            _parts.Add(new Part(header, filePath: file.FullName));
+            return this;
         }
 
         /// <summary>
         /// Build the multipart/form-data body as a byte array.
         /// </summary>
         /// <exception cref="InvalidOperationException">The boundary was supplied by the caller and
-        /// occurs as a delimiter in a part's content.</exception>
+        /// occurs as a delimiter in a part's content, or the body is larger than 2,147,483,591 bytes.</exception>
+        /// <exception cref="IOException">A file from disk cannot be read, or changed size while it was read.</exception>
         public byte[] Build()
         {
-            EnsureBoundaryNotInPayloads();
-            using (var stream = new MemoryStream())
-            {
-                foreach (var part in _parts)
-                {
-                    WriteBytes(stream, $"--{_boundary}\r\n");
-                    part.WriteTo(stream);
-                }
-
-                WriteBytes(stream, $"--{_boundary}--\r\n");
-                return stream.ToArray();
-            }
+            var content = CreateContent();
+            var body = new byte[GetArrayLength(content)];
+            Fill(content, body);
+            return body;
         }
 
         /// <summary>
@@ -172,20 +198,21 @@ namespace TurboHTTP.Files
         /// <exception cref="InvalidOperationException">The boundary was supplied by the caller and
         /// occurs as a delimiter in a part's content. Nothing is written to
         /// <paramref name="output"/> in that case.</exception>
+        /// <exception cref="IOException">A file from disk cannot be read, or changed size while it was read;
+        /// the parts before it may have been written to <paramref name="output"/>.</exception>
         public void WriteTo(IBufferWriter<byte> output)
         {
             if (output == null) throw new ArgumentNullException(nameof(output));
-            EnsureBoundaryNotInPayloads();
+            var content = CreateContent();
 
-            // Wrap the IBufferWriter<byte> in a thin stream adapter so IPart.WriteTo(Stream)
-            // can write to it without changes to the IPart interface.
-            using var adapter = new BufferWriterStream(output);
-            foreach (var part in _parts)
+            using var source = content.OpenRead(asynchronous: false);
+            var remaining = content.Length;
+            while (remaining > 0)
             {
-                WriteBytes(adapter, $"--{_boundary}\r\n");
-                part.WriteTo(adapter);
+                var read = source.Read(output.GetSpan((int)Math.Min(remaining, WriteChunkSize)));
+                output.Advance(read);
+                remaining -= read;
             }
-            WriteBytes(adapter, $"--{_boundary}--\r\n");
         }
 
         /// <summary>
@@ -193,20 +220,44 @@ namespace TurboHTTP.Files
         /// The caller is responsible for disposing the returned owner.
         /// </summary>
         /// <exception cref="InvalidOperationException">The boundary was supplied by the caller and
-        /// occurs as a delimiter in a part's content.</exception>
+        /// occurs as a delimiter in a part's content, or the body is larger than 2,147,483,591 bytes.</exception>
+        /// <exception cref="IOException">A file from disk cannot be read, or changed size while it was read.</exception>
         public IMemoryOwner<byte> BuildAsOwner()
         {
-            var writer = new PooledArrayBufferWriter();
+            return BuildAsOwner(CreateContent());
+        }
+
+        private static IMemoryOwner<byte> BuildAsOwner(MultipartContent content)
+        {
+            var owner = ArrayPoolMemoryOwner<byte>.Rent(GetArrayLength(content));
             try
             {
-                WriteTo(writer);
-                return writer.DetachAsOwner();
+                Fill(content, owner.Memory.Span);
+                return owner;
             }
             catch
             {
-                writer.Dispose();
+                owner.Dispose();
                 throw;
             }
+        }
+
+        private static int GetArrayLength(MultipartContent content)
+        {
+            if (content.Length > MaxArrayLength)
+                throw new InvalidOperationException(
+                    $"The multipart body has {content.Length} bytes and does not fit in one array " +
+                    $"(at most {MaxArrayLength} bytes). Use ApplyTo or WithMultipartBody, which stream it.");
+
+            return (int)content.Length;
+        }
+
+        // The destination has exactly the length of the content, and the source fails rather than end early.
+        private static void Fill(MultipartContent content, Span<byte> destination)
+        {
+            using var source = content.OpenRead(asynchronous: false);
+            while (!destination.IsEmpty)
+                destination = destination.Slice(source.Read(destination));
         }
 
         /// <summary>
@@ -228,13 +279,19 @@ namespace TurboHTTP.Files
 
         /// <summary>
         /// Apply this multipart data to a request (sets body + Content-Type).
-        /// Uses a pooled buffer to avoid intermediate byte[] allocations.
+        /// <para>A body with a file from disk, or larger than 1 MiB, is streamed part by part with a known
+        /// <c>Content-Length</c>: memory use does not grow with the size of the files, and each send opens
+        /// them again. The request then has no buffered content (<c>TryGetBufferedContent</c> returns
+        /// <c>false</c>). Any other body is copied into a pooled buffer that the request owns.</para>
+        /// <para>With a caller-supplied boundary, files from disk are read once here to check
+        /// their content for the boundary.</para>
         /// <para>Prefer the fluent
         /// <see cref="FileRequestBuilderExtensions.WithMultipartBody"/>, which does the same and
         /// returns the request.</para>
         /// </summary>
         /// <exception cref="InvalidOperationException">The boundary was supplied by the caller and
         /// occurs as a delimiter in a part's content; the request is left unchanged.</exception>
+        /// <exception cref="IOException">A file from disk no longer exists; the request is left unchanged.</exception>
         /// <exception cref="ArgumentNullException"><paramref name="request"/> is null.</exception>
         /// <exception cref="ObjectDisposedException"><paramref name="request"/> is disposed; no body is built.</exception>
         public void ApplyTo(UHttpRequest request)
@@ -248,7 +305,19 @@ namespace TurboHTTP.Files
             if (request == null) throw new ArgumentNullException(nameof(request));
             // Rejected before the body is built, so a disposed request costs no pooled buffer (#1035).
             request.ThrowIfDisposed();
-            var owner = BuildAsOwner();
+            var content = CreateContent();
+            if (content.HasFiles || content.Length > MaxPooledBodyLength)
+                request.WithContentInternal(new MultipartRequestBody(content));
+            else
+                ApplyPooled(request, content);
+
+            request.WithHeader("Content-Type", GetContentType());
+            return request;
+        }
+
+        private static void ApplyPooled(UHttpRequest request, MultipartContent content)
+        {
+            var owner = BuildAsOwner(content);
             try
             {
                 request.WithLeasedBody(owner, owner.Memory.Length);
@@ -260,10 +329,6 @@ namespace TurboHTTP.Files
                 owner.Dispose();
                 throw;
             }
-
-            // The request owns the body from here and disposes it; a failure below must not dispose it again.
-            request.WithHeader("Content-Type", GetContentType());
-            return request;
         }
 
         /// <summary>
@@ -397,42 +462,76 @@ namespace TurboHTTP.Files
         }
 
         /// <summary>
-        /// RFC 2046 section 5.1.1: the delimiter line (CRLF "--" boundary) must not occur inside an
+        /// Takes a snapshot of the parts and reads the current length of every file, which fixes the body
+        /// length.
+        /// <para>RFC 2046 section 5.1.1: the delimiter line (CRLF "--" boundary) must not occur inside an
         /// encapsulated part. With a caller-supplied boundary, throw before anything is written
         /// when a payload holds "--" + boundary at its start (it follows the part's blank header
         /// line, so it is CRLF "--" boundary on the wire) or right after a LF (CRLF, and the bare
-        /// LF some lenient parsers also accept as a line break).
+        /// LF some lenient parsers also accept as a line break).</para>
         /// </summary>
-        private void EnsureBoundaryNotInPayloads()
+        private MultipartContent CreateContent()
         {
-            if (!_boundaryIsCallerSupplied) return;
-
             var dashBoundary = "--" + _boundary;
-            byte[] dashBoundaryBytes = null;
+            var delimiter = _boundaryIsCallerSupplied ? Encoding.ASCII.GetBytes(dashBoundary) : null;
+            var crlf = MultipartSegment.FromBytes(new[] { (byte)'\r', (byte)'\n' });
+            var segments = new List<MultipartSegment>(_parts.Count * 3 + 1);
             for (var p = 0; p < _parts.Count; p++)
             {
-                bool found;
-                switch (_parts[p])
-                {
-                    case TextPart text:
-                        // The boundary is ASCII and UTF-8 maps ASCII one to one (every byte of a
-                        // non-ASCII character is >= 0x80), so a char search equals a byte search.
-                        found = ContainsDelimiter(text.Value, dashBoundary);
-                        break;
-                    case FilePart file:
-                        dashBoundaryBytes ??= Encoding.ASCII.GetBytes(dashBoundary);
-                        found = ContainsDelimiter(file.Data, dashBoundaryBytes);
-                        break;
-                    default:
-                        found = false;
-                        break;
-                }
-
-                if (found)
+                var part = _parts[p];
+                if (delimiter != null && ContainsDelimiter(part, dashBoundary, delimiter))
                     throw new InvalidOperationException(
                         "The multipart boundary occurs as a delimiter in the content of part " + p +
                         " (RFC 2046 section 5.1.1). Use the parameterless constructor for a random boundary, " +
                         "or choose a boundary that does not occur in the content.");
+
+                var head = dashBoundary + "\r\n" + part.Header;
+                if (part.Text != null)
+                {
+                    segments.Add(MultipartSegment.FromBytes(Encoding.UTF8.GetBytes(head + part.Text + "\r\n")));
+                    continue;
+                }
+
+                segments.Add(MultipartSegment.FromBytes(Encoding.UTF8.GetBytes(head)));
+                if (part.FilePath != null)
+                    segments.Add(MultipartSegment.FromFile(part.FilePath));
+                else if (part.Data.Length > 0)
+                    segments.Add(MultipartSegment.FromBytes(part.Data));
+                segments.Add(crlf);
+            }
+
+            segments.Add(MultipartSegment.FromBytes(Encoding.UTF8.GetBytes(dashBoundary + "--\r\n")));
+            return new MultipartContent(segments, delimiter);
+        }
+
+        private static bool ContainsDelimiter(Part part, string dashBoundary, byte[] delimiter)
+        {
+            // The boundary is ASCII and UTF-8 maps ASCII one to one (every byte of a non-ASCII
+            // character is >= 0x80), so a char search equals a byte search.
+            if (part.Text != null)
+                return ContainsDelimiter(part.Text, dashBoundary);
+
+            var scanner = new MultipartDelimiterScanner(delimiter);
+            if (part.Data != null)
+                return scanner.Feed(part.Data);
+
+            using var file = new FileStream(
+                part.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.SequentialScan);
+            var buffer = ByteArrayPool.Rent(WriteChunkSize);
+            try
+            {
+                int read;
+                while ((read = file.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    if (scanner.Feed(new ReadOnlySpan<byte>(buffer, 0, read)))
+                        return true;
+                }
+
+                return false;
+            }
+            finally
+            {
+                ByteArrayPool.Return(buffer);
             }
         }
 
@@ -445,23 +544,6 @@ namespace TurboHTTP.Files
                 if (idx < 0) return false;
                 if (idx == 0 || payload[idx - 1] == '\n') return true;
                 from = idx + 1;
-            }
-
-            return false;
-        }
-
-        private static bool ContainsDelimiter(byte[] payload, byte[] dashBoundary)
-        {
-            var span = new ReadOnlySpan<byte>(payload);
-            var needle = new ReadOnlySpan<byte>(dashBoundary);
-            var offset = 0;
-            while (offset < span.Length)
-            {
-                var idx = span.Slice(offset).IndexOf(needle);
-                if (idx < 0) return false;
-                var abs = offset + idx;
-                if (abs == 0 || span[abs - 1] == (byte)'\n') return true;
-                offset = abs + 1;
             }
 
             return false;
@@ -481,124 +563,24 @@ namespace TurboHTTP.Files
                    c == '=' || c == '?';
         }
 
-        // WriteBytes and IPart.WriteTo accept Stream instead of MemoryStream so that
-        // Phase 19a.2 can substitute an IBufferWriter<byte>-backed stream without
-        // changing the IPart implementations. Public behavior is byte-identical.
-        private static void WriteBytes(Stream stream, string text)
+        // One part: its header block and exactly one of text, data and file path.
+        private sealed class Part
         {
-            var bytes = Encoding.UTF8.GetBytes(text);
-            stream.Write(bytes, 0, bytes.Length);
-        }
-
-        private interface IPart
-        {
-            void WriteTo(Stream stream);
-        }
-
-        private sealed class TextPart : IPart
-        {
-            private readonly string _name;
-            private readonly string _value;
-
-            public TextPart(string name, string value)
+            public Part(string header, string text = null, byte[] data = null, string filePath = null)
             {
-                _name = name;
-                _value = value;
+                Header = header;
+                Text = text;
+                Data = data;
+                FilePath = filePath;
             }
 
-            public string Value => _value;
+            public string Header { get; }
 
-            public void WriteTo(Stream stream)
-            {
-                var header = Encoding.UTF8.GetBytes(
-                    $"Content-Disposition: form-data; name=\"{EncodeQuotedParameterValue(_name)}\"\r\n\r\n");
-                stream.Write(header, 0, header.Length);
+            public string Text { get; }
 
-                var value = Encoding.UTF8.GetBytes(_value + "\r\n");
-                stream.Write(value, 0, value.Length);
-            }
-        }
+            public byte[] Data { get; }
 
-        private sealed class FilePart : IPart
-        {
-            private readonly string _name;
-            private readonly string _filename;
-            private readonly byte[] _data;
-            private readonly string _contentType;
-
-            public FilePart(string name, string filename, byte[] data, string contentType)
-            {
-                _name = name;
-                _filename = filename;
-                _data = data;
-                _contentType = contentType;
-            }
-
-            public byte[] Data => _data;
-
-            public void WriteTo(Stream stream)
-            {
-                var header = Encoding.UTF8.GetBytes(
-                    $"Content-Disposition: form-data; name=\"{EncodeQuotedParameterValue(_name)}\"; filename=\"{EncodeQuotedParameterValue(_filename)}\"\r\n" +
-                    $"Content-Type: {_contentType}\r\n\r\n");
-                stream.Write(header, 0, header.Length);
-                stream.Write(_data, 0, _data.Length);
-
-                var crlf = Encoding.UTF8.GetBytes("\r\n");
-                stream.Write(crlf, 0, crlf.Length);
-            }
-        }
-
-        /// <summary>
-        /// Minimal write-only <see cref="Stream"/> adapter over <see cref="IBufferWriter{byte}"/>.
-        /// Allows IPart.WriteTo(Stream) implementations to target an IBufferWriter without changes.
-        /// Only Write(byte[], int, int) is supported; all read/seek operations throw.
-        /// </summary>
-        private sealed class BufferWriterStream : Stream
-        {
-            private readonly IBufferWriter<byte> _writer;
-            private bool _disposed;
-
-            public BufferWriterStream(IBufferWriter<byte> writer)
-            {
-                _writer = writer ?? throw new ArgumentNullException(nameof(writer));
-            }
-
-            public override bool CanWrite => !_disposed;
-            public override bool CanRead => false;
-            public override bool CanSeek => false;
-            public override long Length => throw new NotSupportedException();
-            public override long Position
-            {
-                get => throw new NotSupportedException();
-                set => throw new NotSupportedException();
-            }
-
-            public override void Write(byte[] buffer, int offset, int count)
-            {
-                if (_disposed) throw new ObjectDisposedException(nameof(BufferWriterStream));
-                if (count <= 0) return;
-                var span = _writer.GetSpan(count);
-                buffer.AsSpan(offset, count).CopyTo(span);
-                _writer.Advance(count);
-            }
-
-            public override void Flush() { }
-
-            public override int Read(byte[] buffer, int offset, int count) =>
-                throw new NotSupportedException("BufferWriterStream is write-only.");
-
-            public override long Seek(long offset, SeekOrigin origin) =>
-                throw new NotSupportedException("BufferWriterStream does not support seeking.");
-
-            public override void SetLength(long value) =>
-                throw new NotSupportedException("BufferWriterStream does not support SetLength.");
-
-            protected override void Dispose(bool disposing)
-            {
-                _disposed = true;
-                base.Dispose(disposing);
-            }
+            public string FilePath { get; }
         }
     }
 }
