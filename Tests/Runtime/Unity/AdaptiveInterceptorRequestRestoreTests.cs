@@ -9,10 +9,9 @@ using TurboHTTP.Unity.Mobile;
 namespace TurboHTTP.Tests.UnityModule
 {
     /// <summary>
-    /// <see cref="AdaptiveInterceptor"/> sends a copy with the adapted timeout. The copy is on
-    /// <see cref="RequestContext.Request"/> only while it is dispatched: the caller's request is put
-    /// back once next() has finished on every path, and the copy is disposed when next() faults or is
-    /// cancelled, also asynchronously (architecture.md "Request mutation", #980).
+    /// <see cref="AdaptiveInterceptor"/> sends the caller's request itself (#979). The adapted timeout is on the
+    /// context only while the request is dispatched: it is gone once next() has finished on every path, also
+    /// asynchronously, and the caller's request is neither changed nor disposed (#980).
     /// </summary>
     [TestFixture]
     public class AdaptiveInterceptorRequestRestoreTests
@@ -20,7 +19,7 @@ namespace TurboHTTP.Tests.UnityModule
         private static readonly TimeSpan BaseTimeout = TimeSpan.FromSeconds(10);
 
         [Test]
-        public void AsynchronousFault_RestoresOriginal_AndDisposesCopy()
+        public void AsynchronousFault_RestoresTimeout_AndKeepsRequest()
         {
             AssertAsync.Run(async () =>
             {
@@ -31,13 +30,13 @@ namespace TurboHTTP.Tests.UnityModule
 
                     await TestHelpers.AssertThrowsAsync<IOException>(async () => await run.Dispatch);
 
-                    AssertRestoredAndCopyDisposed(request, context, run);
+                    AssertRestored(request, context);
                 }
             });
         }
 
         [Test]
-        public void AsynchronousCancellation_RestoresOriginal_AndDisposesCopy()
+        public void AsynchronousCancellation_RestoresTimeout_AndKeepsRequest()
         {
             AssertAsync.Run(async () =>
             {
@@ -48,13 +47,13 @@ namespace TurboHTTP.Tests.UnityModule
 
                     await TestHelpers.AssertThrowsInstanceOfAsync<OperationCanceledException>(async () => await run.Dispatch);
 
-                    AssertRestoredAndCopyDisposed(request, context, run);
+                    AssertRestored(request, context);
                 }
             });
         }
 
         [Test]
-        public void Success_RestoresOriginal()
+        public void Success_RestoresTimeout_AndKeepsRequest()
         {
             AssertAsync.Run(async () =>
             {
@@ -65,17 +64,13 @@ namespace TurboHTTP.Tests.UnityModule
 
                     await run.Dispatch;
 
-                    Assert.AreSame(request, context.Request, "the caller's request is back on the context");
-                    Assert.DoesNotThrow(() => request.ThrowIfDisposed());
-                    // A response may reference the copy it was sent with, so success leaves it to that
-                    // response; it shares the caller's body and owns none.
-                    Assert.DoesNotThrow(() => run.Sent.ThrowIfDisposed());
+                    AssertRestored(request, context);
                 }
             });
         }
 
-        // Dispatches a request on a poor network (the timeout is lengthened, so a copy is sent) to a
-        // next() that stays pending until the test completes the gate.
+        // Dispatches a request on a poor network (the timeout is lengthened) to a next() that stays pending until
+        // the test completes the gate.
         private static Run Start(out UHttpRequest request, out RequestContext context, out TaskCompletionSource<bool> gate)
         {
             var detector = new NetworkQualityDetector();
@@ -104,21 +99,23 @@ namespace TurboHTTP.Tests.UnityModule
             {
                 run.Sent = req;
                 run.OnContextDuringDispatch = ctx.Request;
+                run.SentTimeout = ctx.GetEffectiveTimeout(req);
                 return pending.Task;
             })(request, new NullHandler(), context, CancellationToken.None);
 
             Assert.IsFalse(dispatch.IsCompleted, "next() must still be pending: the failure under test is asynchronous");
-            Assert.AreNotSame(request, run.Sent, "a lengthened timeout is sent on a copy");
-            Assert.Greater(run.Sent.Timeout, BaseTimeout);
-            Assert.AreSame(run.Sent, run.OnContextDuringDispatch, "the copy is on the context while it is dispatched");
+            Assert.AreSame(request, run.Sent, "a lengthened timeout needs no copy");
+            Assert.AreSame(request, run.OnContextDuringDispatch);
+            Assert.AreEqual(TimeSpan.FromSeconds(20), run.SentTimeout);
             run.Dispatch = dispatch;
             return run;
         }
 
-        private static void AssertRestoredAndCopyDisposed(UHttpRequest request, RequestContext context, Run run)
+        private static void AssertRestored(UHttpRequest request, RequestContext context)
         {
-            Assert.AreSame(request, context.Request, "the caller's request is back on the context");
-            Assert.Throws<ObjectDisposedException>(() => run.Sent.ThrowIfDisposed(), "the copy is disposed");
+            Assert.AreSame(request, context.Request, "the caller's request is on the context");
+            Assert.AreEqual(BaseTimeout, request.Timeout, "the caller's request is not changed");
+            Assert.AreEqual(BaseTimeout, context.GetEffectiveTimeout(request), "the adapted timeout is gone");
             Assert.DoesNotThrow(() => request.ThrowIfDisposed(), "the caller's request stays the caller's");
         }
 
@@ -126,6 +123,7 @@ namespace TurboHTTP.Tests.UnityModule
         {
             public UHttpRequest Sent;
             public UHttpRequest OnContextDuringDispatch;
+            public TimeSpan SentTimeout;
             public Task Dispatch;
         }
 
