@@ -62,6 +62,13 @@ namespace TurboHTTP.Core
         /// <summary>Returns the whole body as one contiguous buffer when it is held in memory; <c>false</c> for stream-backed bodies. The memory belongs to the body and is valid until it is disposed.</summary>
         public abstract bool TryGetBufferedData(out ReadOnlyMemory<byte> data);
 
+        /// <summary>
+        /// Whether a transport must open (and close) a read session before it sends this body as an empty one:
+        /// the source may hold content by now, and opening it fails then (#1769). False for a body that is
+        /// empty by construction.
+        /// </summary>
+        internal virtual bool ChecksSourceWhenEmpty => false;
+
         internal Func<HttpHeaders> TrailerProvider => Volatile.Read(ref _trailerProvider);
 
         internal IReadOnlyList<string> DeclaredTrailerNames => Volatile.Read(ref _declaredTrailerNames);
