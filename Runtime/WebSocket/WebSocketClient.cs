@@ -329,22 +329,37 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <inheritdoc />
-        public async Task SendAsync(string message, CancellationToken ct = default)
+        public Task SendAsync(string message, CancellationToken ct = default)
         {
-            ThrowIfDisposed();
+            try
+            {
+                ThrowIfDisposed();
 
-            if (message == null)
-                throw new ArgumentNullException(nameof(message));
+                if (message == null)
+                    throw new ArgumentNullException(nameof(message));
 
-            await RequireSendableConnection().SendTextAsync(message, ct).ConfigureAwait(false);
+                return RequireSendableConnection().SendTextAsync(message, ct);
+            }
+            catch (Exception ex)
+            {
+                // Not async, so a pending send boxes no state machine here (#1120); the task still reports the failure.
+                return Task.FromException(ex);
+            }
         }
 
         /// <inheritdoc />
-        public async Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct = default)
+        public Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct = default)
         {
-            ThrowIfDisposed();
+            try
+            {
+                ThrowIfDisposed();
 
-            await RequireSendableConnection().SendBinaryAsync(data, ct).ConfigureAwait(false);
+                return RequireSendableConnection().SendBinaryAsync(data, ct);
+            }
+            catch (Exception ex)
+            {
+                return Task.FromException(ex);
+            }
         }
 
         /// <inheritdoc />

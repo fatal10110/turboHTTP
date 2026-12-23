@@ -11,56 +11,59 @@ namespace TurboHTTP.WebSocket
 {
     internal sealed partial class WebSocketConnection
     {
-        public async Task SendTextAsync(string message, CancellationToken ct)
+        public Task SendTextAsync(string message, CancellationToken ct)
+        {
+            byte[] pooledPayload;
+            int length;
+            try
+            {
+                pooledPayload = EncodeText(message, out length);
+            }
+            catch (Exception ex)
+            {
+                // Reported by the task, as every other send failure is.
+                return Task.FromException(ex);
+            }
+
+            return SendMessageAsync(
+                WebSocketOpcode.Text,
+                new ReadOnlyMemory<byte>(pooledPayload, 0, length),
+                ct,
+                pooledPayload);
+        }
+
+        /// <summary>The UTF-8 bytes of a message in a pooled buffer the caller returns; null for an empty message.</summary>
+        private static byte[] EncodeText(string message, out int length)
         {
             if (message == null)
                 throw new ArgumentNullException(nameof(message));
 
-            int byteCount;
             try
             {
-                byteCount = WebSocketConstants.StrictUtf8.GetByteCount(message);
+                length = WebSocketConstants.StrictUtf8.GetByteCount(message);
             }
             catch (Exception ex)
             {
                 throw new ArgumentException("Message is not valid UTF-8 encodable text.", nameof(message), ex);
             }
 
-            if (byteCount == 0)
-            {
-                await SendMessageAsync(WebSocketOpcode.Text, ReadOnlyMemory<byte>.Empty, ct).ConfigureAwait(false);
-                return;
-            }
+            if (length == 0)
+                return null;
 
-            byte[] payloadBuffer = ByteArrayPool.Rent(byteCount);
-            try
-            {
-                int written = WebSocketConstants.StrictUtf8.GetBytes(
-                    message,
-                    0,
-                    message.Length,
-                    payloadBuffer,
-                    0);
-
-                await SendMessageAsync(
-                    WebSocketOpcode.Text,
-                    new ReadOnlyMemory<byte>(payloadBuffer, 0, written),
-                    ct).ConfigureAwait(false);
-            }
-            finally
-            {
-                ByteArrayPool.Return(payloadBuffer);
-            }
+            // Cannot fail and lose the buffer: the same string was just validated and measured.
+            byte[] buffer = ByteArrayPool.Rent(length);
+            length = WebSocketConstants.StrictUtf8.GetBytes(message, 0, message.Length, buffer, 0);
+            return buffer;
         }
 
-        public async Task SendTextAsync(ReadOnlyMemory<byte> utf8Payload, CancellationToken ct)
+        public Task SendTextAsync(ReadOnlyMemory<byte> utf8Payload, CancellationToken ct)
         {
-            await SendMessageAsync(WebSocketOpcode.Text, utf8Payload, ct).ConfigureAwait(false);
+            return SendMessageAsync(WebSocketOpcode.Text, utf8Payload, ct);
         }
 
-        public async Task SendBinaryAsync(ReadOnlyMemory<byte> payload, CancellationToken ct)
+        public Task SendBinaryAsync(ReadOnlyMemory<byte> payload, CancellationToken ct)
         {
-            await SendMessageAsync(WebSocketOpcode.Binary, payload, ct).ConfigureAwait(false);
+            return SendMessageAsync(WebSocketOpcode.Binary, payload, ct);
         }
 
         public async ValueTask<WebSocketMessage> ReceiveAsync(CancellationToken ct)
@@ -284,7 +287,7 @@ namespace TurboHTTP.WebSocket
                         break;
 
                     var frameLease = await _frameReader.ReadAsync(
-                        stream,
+                        UnwrapDrainedStream(stream),
                         _messageAssembler,
                         ct).ConfigureAwait(false);
 
@@ -743,60 +746,76 @@ namespace TurboHTTP.WebSocket
             TryPublishMetricsUpdate();
         }
 
-        private async Task SendMessageAsync(WebSocketOpcode opcode, ReadOnlyMemory<byte> payload, CancellationToken ct)
+        /// <summary>
+        /// Sends one message. <paramref name="pooledPayload"/>, when given, is the pooled buffer behind
+        /// <paramref name="payload"/>: it is owned from here on and returned once, when the send is over.
+        /// </summary>
+        private async Task SendMessageAsync(
+            WebSocketOpcode opcode,
+            ReadOnlyMemory<byte> payload,
+            CancellationToken ct,
+            byte[] pooledPayload = null)
         {
-            ThrowIfDisposed();
-            ThrowIfCannotSend(allowClosingState: false);
-
-            // The caller token may cancel the wait for the message lock and anything before the first byte.
-            await _messageLock.WaitAsync(ct).ConfigureAwait(false);
-            bool resourcesHeld = false;
             try
             {
+                ThrowIfDisposed();
                 ThrowIfCannotSend(allowClosingState: false);
 
-                if (!TryAcquireResources())
-                    throw CreateClosedException();
-                resourcesHeld = true;
-
-                await WriteMessageWithExtensionsAsync(opcode, payload, ct).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (
-                (ex is WebSocketException failed &&
-                 (failed.Error == WebSocketError.CompressionFailed ||
-                  failed.Error == WebSocketError.ProtocolViolation)) ||
-                (resourcesHeld &&
-                 !(ex is WebSocketException) &&
-                 !(ex is ArgumentException) &&
-                 !(ex is OperationCanceledException)))
-            {
-                // One clause: under IL2CPP an exception thrown by an earlier clause of a filtered try is
-                // caught by a later one (#320).
-                if (ex is WebSocketException extensionFailure)
+                // The caller token may cancel the wait for the message lock and anything before the first byte.
+                await _messageLock.WaitAsync(ct).ConfigureAwait(false);
+                bool resourcesHeld = false;
+                try
                 {
-                    // The outbound extension state can no longer be trusted.
-                    FinalizeClose(new WebSocketCloseStatus(WebSocketCloseCode.AbnormalClosure), extensionFailure);
-                    throw;
+                    ThrowIfCannotSend(allowClosingState: false);
+
+                    if (!TryAcquireResources())
+                        throw CreateClosedException();
+                    resourcesHeld = true;
+
+                    await WriteMessageWithExtensionsAsync(opcode, payload, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (
+                    (ex is WebSocketException failed &&
+                     (failed.Error == WebSocketError.CompressionFailed ||
+                      failed.Error == WebSocketError.ProtocolViolation)) ||
+                    (resourcesHeld &&
+                     !(ex is WebSocketException) &&
+                     !(ex is ArgumentException) &&
+                     !(ex is OperationCanceledException)))
+                {
+                    // One clause: under IL2CPP an exception thrown by an earlier clause of a filtered try is
+                    // caught by a later one (#320).
+                    if (ex is WebSocketException extensionFailure)
+                    {
+                        // The outbound extension state can no longer be trusted.
+                        FinalizeClose(new WebSocketCloseStatus(WebSocketCloseCode.AbnormalClosure), extensionFailure);
+                        throw;
+                    }
+
+                    var wsEx = new WebSocketException(
+                        WebSocketError.SendFailed,
+                        "Unexpected error while sending message; the connection was aborted.",
+                        ex);
+                    FinalizeClose(new WebSocketCloseStatus(WebSocketCloseCode.AbnormalClosure), wsEx);
+                    throw wsEx;
+                }
+                finally
+                {
+                    if (resourcesHeld)
+                        ReleaseResources();
+
+                    _messageLock.Release();
                 }
 
-                var wsEx = new WebSocketException(
-                    WebSocketError.SendFailed,
-                    "Unexpected error while sending message; the connection was aborted.",
-                    ex);
-                FinalizeClose(new WebSocketCloseStatus(WebSocketCloseCode.AbnormalClosure), wsEx);
-                throw wsEx;
+                // #1118: raised after the message lock is released and outside the send's failure handling, so a slow
+                // handler holds no other sender and a handler cannot turn a sent message into a failed send.
+                TryPublishMetricsUpdate();
             }
             finally
             {
-                if (resourcesHeld)
-                    ReleaseResources();
-
-                _messageLock.Release();
+                if (pooledPayload != null)
+                    ByteArrayPool.Return(pooledPayload);
             }
-
-            // #1118: raised after the message lock is released and outside the send's failure handling, so a slow
-            // handler holds no other sender and a handler cannot turn a sent message into a failed send.
-            TryPublishMetricsUpdate();
         }
 
         /// <summary>
@@ -804,7 +823,7 @@ namespace TurboHTTP.WebSocket
         /// frame lock, so control frames can be injected between fragments (RFC 6455 section 5.4, #86). The
         /// caller holds the message lock, so no other data frame can interleave.
         /// </summary>
-        private async Task WriteMessageFramesAsync(
+        private Task WriteMessageFramesAsync(
             WebSocketOpcode opcode,
             ReadOnlyMemory<byte> payload,
             byte rsvBits,
@@ -818,15 +837,25 @@ namespace TurboHTTP.WebSocket
             int threshold = _options.FragmentationThreshold;
             if (payload.Length <= threshold)
             {
-                await WriteFrameLockedAsync(
+                return WriteFrameLockedAsync(
                     OutboundFrame.Data(opcode, isFinal: true, payload, rsvBits),
                     allowClosingState: true,
                     applicationMessage: true,
                     messageStarted: committed,
-                    ct).ConfigureAwait(false);
-                return;
+                    ct);
             }
 
+            return WriteFragmentsAsync(opcode, payload, rsvBits, threshold, committed, ct);
+        }
+
+        private async Task WriteFragmentsAsync(
+            WebSocketOpcode opcode,
+            ReadOnlyMemory<byte> payload,
+            byte rsvBits,
+            int threshold,
+            bool committed,
+            CancellationToken ct)
+        {
             int offset = 0;
             while (offset < payload.Length)
             {
