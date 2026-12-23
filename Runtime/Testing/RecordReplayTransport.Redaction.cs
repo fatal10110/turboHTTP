@@ -1,5 +1,4 @@
 using System;
-using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
@@ -164,14 +163,6 @@ namespace TurboHTTP.Testing
             MultipartFormData
         }
 
-        private byte[] RedactBodyIfNeeded(ReadOnlySequence<byte> body, HttpHeaders headers)
-        {
-            if (body.IsEmpty)
-                return null;
-
-            return RedactBodyIfNeeded(new ReadOnlyMemory<byte>(ToExactByteArray(body)), headers);
-        }
-
         // Fails closed: a JSON, form or multipart body that cannot be parsed, or whose redacted form cannot
         // be serialized, is replaced by the placeholder instead of being stored raw (#93, #1368).
         private byte[] RedactBodyIfNeeded(ReadOnlyMemory<byte> body, HttpHeaders headers)
@@ -198,16 +189,15 @@ namespace TurboHTTP.Testing
         // with a content coding is decoded first (gzip, x-gzip, deflate; bounded by MaxRecordBytes) and
         // stored as identity, without Content-Encoding. A coding it cannot decode fails the recording rather
         // than storing a placeholder under the old coding (#1078). Content-Length is rewritten whenever the
-        // stored body differs from the received one.
+        // stored body differs from the received one. A body redaction leaves alone is stored as the received array.
         private bool TryPrepareResponseBody(
-            ReadOnlySequence<byte> body,
+            byte[] received,
             HttpHeaders headers,
             Dictionary<string, List<string>> storedHeaders,
             out byte[] storedBody,
             out string failure)
         {
             failure = null;
-            var received = ToExactByteArray(body);
             var bodyForRedaction = received;
 
             var codings = GetContentCodings(headers);
@@ -486,26 +476,6 @@ namespace TurboHTTP.Testing
                 return null;
 
             if (MemoryMarshal.TryGetArray(body, out var segment) && segment.Array != null)
-            {
-                if (segment.Offset == 0 && segment.Count == segment.Array.Length)
-                    return segment.Array;
-
-                var copy = new byte[segment.Count];
-                Buffer.BlockCopy(segment.Array, segment.Offset, copy, 0, segment.Count);
-                return copy;
-            }
-
-            return body.ToArray();
-        }
-
-        private static byte[] ToExactByteArray(ReadOnlySequence<byte> body)
-        {
-            if (body.IsEmpty)
-                return null;
-
-            if (body.IsSingleSegment &&
-                MemoryMarshal.TryGetArray(body.First, out var segment) &&
-                segment.Array != null)
             {
                 if (segment.Offset == 0 && segment.Count == segment.Array.Length)
                     return segment.Array;
