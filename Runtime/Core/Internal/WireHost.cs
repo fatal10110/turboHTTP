@@ -27,10 +27,12 @@ namespace TurboHTTP.Core.Internal
         private const int MaxDnsNameLength = 253;
         private const int MaxDnsLabelLength = 63;
 
+        private static readonly Func<Uri, string> ReadIdnHost = uri => uri.IdnHost;
+
         /// <summary>
         /// The wire form of <paramref name="uri"/>'s host (no port). Returns <see langword="false"/>
         /// with <paramref name="error"/> set when the host cannot be sent (see <see cref="TryFormat"/>,
-        /// and <see cref="Uri.IdnHost"/> throwing for a name IDNA disallows).
+        /// and <see cref="TryGetIdnHost(Uri, out string)"/> for a name without an A-label form).
         /// </summary>
         internal static bool TryFromUri(Uri uri, out string wireHost, out string error)
         {
@@ -42,22 +44,51 @@ namespace TurboHTTP.Core.Internal
             if (uri.HostNameType == UriHostNameType.IPv6)
                 return TryFormat(uri.Host, out wireHost, out error);
 
-            string idnHost;
-            try
+            if (!TryGetIdnHost(uri, out var idnHost))
             {
-                idnHost = uri.IdnHost;
-            }
-            catch (UriFormatException)
-            {
-                // .NET and Unity Mono throw here for a name IDNA disallows (for example a Unicode
-                // noncharacter, #319) instead of returning it Unicode: the same "no A-label form"
-                // case TryFormat reports.
                 wireHost = null;
                 error = NoALabelMessage;
                 return false;
             }
 
             return TryFormat(idnHost, out wireHost, out error);
+        }
+
+        /// <summary>
+        /// <see cref="Uri.IdnHost"/> of a DNS name; <see langword="false"/> when the runtime throws
+        /// because the name has no A-label form.
+        /// </summary>
+        internal static bool TryGetIdnHost(Uri uri, out string idnHost)
+        {
+            return TryGetIdnHost(uri, ReadIdnHost, out idnHost);
+        }
+
+        /// <summary>
+        /// <see cref="TryGetIdnHost(Uri, out string)"/> with the property read passed in, so a test
+        /// can throw what another runtime throws.
+        /// </summary>
+        internal static bool TryGetIdnHost(Uri uri, Func<Uri, string> readIdnHost, out string idnHost)
+        {
+            try
+            {
+                idnHost = readIdnHost(uri);
+                return true;
+            }
+            catch (UriFormatException)
+            {
+                // .NET and Unity Mono throw here for a name IDNA disallows (for example a Unicode
+                // noncharacter, #319) instead of returning it Unicode: the same "no A-label form"
+                // case TryFormat reports.
+            }
+            catch (IndexOutOfRangeException)
+            {
+                // Mono decodes an "xn--" label inside IdnHost and indexes out of range when the
+                // punycode is malformed ("xn--1.com", #1709): no U-label maps to it, so it is not an
+                // A-label (RFC 5890 Section 2.3.2.1). .NET returns such a name unchanged.
+            }
+
+            idnHost = null;
+            return false;
         }
 
         /// <summary>

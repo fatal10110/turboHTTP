@@ -71,6 +71,17 @@ namespace TurboHTTP.Core.Internal
                 : ReadOnlySpan<char>.Empty;
         }
 
+        /// <summary><see cref="TrimOws"/> for the received octets.</summary>
+        internal static ReadOnlySpan<byte> TrimOwsOctets(ReadOnlySpan<byte> value)
+        {
+            int start = SkipOws(value, 0);
+            int end = value.Length;
+            while (end > start && IsOws((char)value[end - 1]))
+                end--;
+
+            return value.Slice(start, end - start);
+        }
+
         /// <summary>
         /// Longest chunk-size line, CRLF excluded, that the HTTP/1.1 body readers accept; a caller of
         /// <see cref="TryParseChunkSizeLine"/> applies it to the line it reads.
@@ -228,16 +239,58 @@ namespace TurboHTTP.Core.Internal
             out string value,
             out string error)
         {
-            name = null;
-            value = null;
+            if (!TrySplitFieldLineCore(line, ':', ' ', '\t', trailer,
+                    out int nameLength, out int valueStart, out int valueLength, out error))
+            {
+                name = null;
+                value = null;
+                return false;
+            }
+
+            name = line.Slice(0, nameLength).ToString();
+            value = line.Slice(valueStart, valueLength).ToString();
+            return true;
+        }
+
+        /// <summary>
+        /// <see cref="TrySplitFieldLine"/> for the received octets: the name is the first <paramref name="nameLength"/> of them
+        /// and the value, its OWS removed, the <paramref name="valueLength"/> from <paramref name="valueStart"/>.
+        /// Allocation-free unless it fails.
+        /// </summary>
+        internal static bool TrySplitFieldLineOctets(
+            ReadOnlySpan<byte> line,
+            bool trailer,
+            out int nameLength,
+            out int valueStart,
+            out int valueLength,
+            out string error) =>
+            TrySplitFieldLineCore(line, (byte)':', (byte)' ', (byte)'\t', trailer,
+                out nameLength, out valueStart, out valueLength, out error);
+
+        // One grammar for decoded text and octets. T is byte or char.
+        private static bool TrySplitFieldLineCore<T>(
+            ReadOnlySpan<T> line,
+            T colon,
+            T sp,
+            T htab,
+            bool trailer,
+            out int nameLength,
+            out int valueStart,
+            out int valueLength,
+            out string error)
+            where T : struct, IEquatable<T>
+        {
+            nameLength = 0;
+            valueStart = 0;
+            valueLength = 0;
             string kind = trailer ? "trailer" : "header";
-            if (line.Length > 0 && IsOws(line[0]))
+            if (line.Length > 0 && (line[0].Equals(sp) || line[0].Equals(htab)))
             {
                 error = $"Obsolete line folding (obs-fold) in response {kind}s is not supported";
                 return false;
             }
 
-            int colonIndex = line.IndexOf(':');
+            int colonIndex = line.IndexOf(colon);
             if (colonIndex < 0)
             {
                 error = $"Response {kind} line has no ':' separator";
@@ -250,15 +303,23 @@ namespace TurboHTTP.Core.Internal
                 return false;
             }
 
-            var nameSpan = line.Slice(0, colonIndex);
-            if (IsOws(nameSpan[nameSpan.Length - 1]))
+            if (line[colonIndex - 1].Equals(sp) || line[colonIndex - 1].Equals(htab))
             {
                 error = $"Whitespace between response {kind} field name and colon";
                 return false;
             }
 
-            name = nameSpan.ToString();
-            value = TrimOws(line.Slice(colonIndex + 1)).ToString();
+            int start = colonIndex + 1;
+            while (start < line.Length && (line[start].Equals(sp) || line[start].Equals(htab)))
+                start++;
+
+            int end = line.Length;
+            while (end > start && (line[end - 1].Equals(sp) || line[end - 1].Equals(htab)))
+                end--;
+
+            nameLength = colonIndex;
+            valueStart = start;
+            valueLength = end - start;
             error = null;
             return true;
         }

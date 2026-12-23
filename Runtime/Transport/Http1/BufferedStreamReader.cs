@@ -12,13 +12,21 @@ namespace TurboHTTP.Transport.Http1
 {
     /// <summary>
     /// Buffered reader over the connection stream for one HTTP/1.1 response. It starts in the head
-    /// phase (<see cref="ReadLineAsync"/>, <see cref="EnsureBufferedAsync"/>); once the final head is
+    /// phase (<see cref="ReadLinesAsync{T}"/>, <see cref="EnsureBufferedAsync"/>); once the final head is
     /// parsed the owner calls <see cref="BeginBody"/>, and only then may the body be read. A stream that
     /// ends inside the message is always the one fault of <see cref="CreateTruncatedMessageException"/>,
     /// wherever the cut falls (RFC 9112 Section 8).
     /// </summary>
     internal sealed class BufferedStreamReader : IDisposable, IValueTaskSource<int>
     {
+        /// <summary>
+        /// Parses one line of <paramref name="length"/> bytes, its LF included, into
+        /// <paramref name="state"/>; returns true when it is the last line to read. The bytes are the
+        /// reader's own and valid only during the call. An array range, not a span: the Latin-1 fallback of
+        /// <see cref="EncodingHelper"/> copies a span.
+        /// </summary>
+        internal delegate bool LineParser<T>(ref T state, byte[] source, int offset, int length, int maxLength);
+
         private const int DefaultBufferSize = 4096;
         private const int MaxBodyReadBufferBytes = 64 * 1024;
 
@@ -37,12 +45,7 @@ namespace TurboHTTP.Transport.Http1
             static state => ((BufferedStreamReader)state).FailAbandonedBodyRead();
 
         // Cached: a method group conversion allocates a delegate per call in C# 9.
-        private static readonly LineDecoder<string> s_decodeTextLine = DecodeTextLine;
-        private static readonly LineDecoder<long> s_decodeChunkSizeLine = DecodeChunkSizeLine;
-
-        // Decodes one line of `length` bytes, its LF included. The bytes are valid only during the call.
-        // An array range, not a span: the Latin-1 fallback of EncodingHelper copies a span.
-        private delegate T LineDecoder<T>(byte[] source, int offset, int length, int maxLength);
+        private static readonly LineParser<long> s_parseChunkSizeLine = ParseChunkSizeLine;
 
         private readonly Stream _stream;
         private readonly byte[] _buffer;
@@ -254,28 +257,23 @@ namespace TurboHTTP.Transport.Http1
             }
         }
 
-        /// <summary>
-        /// Reads one CRLF- (or bare LF-) terminated head or trailer line without the terminator;
-        /// <c>""</c> for an empty line. Never null: a caller for which the end of the stream before the
-        /// line is not a truncation asks <see cref="EnsureBufferedAsync"/> first.
-        /// </summary>
-        public ValueTask<string> ReadLineAsync(CancellationToken ct, int maxLength) =>
-            ReadLineAsync(s_decodeTextLine, ct, maxLength);
-
         /// <summary>Reads one chunk-size line (RFC 9112 Section 7.1) and returns the chunk size.</summary>
         public ValueTask<long> ReadChunkSizeAsync(CancellationToken ct, int maxLength)
         {
             ThrowIfInHead();
-            return ReadLineAsync(s_decodeChunkSizeLine, ct, maxLength);
+            return ReadLinesAsync(0L, s_parseChunkSizeLine, ct, maxLength);
         }
 
         /// <summary>
-        /// The one line reader: finds the LF, accumulates a line that spans reads (at most
-        /// <paramref name="maxLength"/> plus CRLF) in a pooled buffer, and passes the bytes up to and
-        /// including the LF to <paramref name="decode"/>. A stream that ends before the LF, even before
-        /// the first byte, is a truncated message: a partial line is never decoded (#661).
+        /// The one line reader: passes each line, up to and including its LF, to <paramref name="parse"/>
+        /// until that returns true, then returns the state the calls built from <paramref name="state"/>.
+        /// Buffered lines are parsed in place, without an await or an allocation per line (#648, #657); a
+        /// line that spans reads (at most <paramref name="maxLength"/> plus CRLF) is accumulated in a pooled
+        /// buffer. A stream that ends before the LF, even before the first byte of a line, is a truncated
+        /// message: a partial line is never parsed (#661). A caller for which the end of the stream before
+        /// the line is not a truncation asks <see cref="EnsureBufferedAsync"/> first.
         /// </summary>
-        private async ValueTask<T> ReadLineAsync<T>(LineDecoder<T> decode, CancellationToken ct, int maxLength)
+        internal async ValueTask<T> ReadLinesAsync<T>(T state, LineParser<T> parse, CancellationToken ct, int maxLength)
         {
             if (maxLength <= 0)
                 throw new ArgumentOutOfRangeException(nameof(maxLength), maxLength, "Must be > 0.");
@@ -290,11 +288,14 @@ namespace TurboHTTP.Transport.Http1
                 {
                     int lfIndex = IndexOfLf();
                     int segmentLength = (lfIndex >= 0 ? lfIndex + 1 : _end) - _start;
-                    if (lfIndex >= 0 && accumulator == null)
+                    if (lfIndex >= 0 && accumulatorCount == 0)
                     {
-                        var result = decode(_buffer, _start, segmentLength, maxLength);
+                        bool isLast = parse(ref state, _buffer, _start, segmentLength, maxLength);
                         _start = lfIndex + 1;
-                        return result;
+                        if (isLast)
+                            return state;
+
+                        continue;
                     }
 
                     if (segmentLength > 0)
@@ -309,7 +310,13 @@ namespace TurboHTTP.Transport.Http1
                     }
 
                     if (lfIndex >= 0)
-                        return decode(accumulator, 0, accumulatorCount, maxLength);
+                    {
+                        if (parse(ref state, accumulator, 0, accumulatorCount, maxLength))
+                            return state;
+
+                        accumulatorCount = 0;
+                        continue;
+                    }
 
                     _end = await FillBufferAsync(ct).ConfigureAwait(false);
                     if (_end == 0)
@@ -642,8 +649,11 @@ namespace TurboHTTP.Transport.Http1
             ValueTaskSourceOnCompletedFlags flags) =>
             _bodyReadCore.OnCompleted(continuation, state, token, flags);
 
-        // RFC 9112 Section 2.2: a bare LF also ends the start-line and field lines.
-        private static string DecodeTextLine(byte[] source, int offset, int length, int maxLength)
+        /// <summary>
+        /// Length of a start-line or field line of <paramref name="length"/> bytes without its CRLF or bare
+        /// LF, which also ends these lines (RFC 9112 Section 2.2); fails a line over <paramref name="maxLength"/>.
+        /// </summary>
+        internal static int GetTextLineLength(byte[] source, int offset, int length, int maxLength)
         {
             int payloadLength = length - 1;
             if (payloadLength > 0 && source[offset + payloadLength - 1] == (byte)'\r')
@@ -651,10 +661,45 @@ namespace TurboHTTP.Transport.Http1
 
             if (payloadLength > maxLength)
                 throw Http11ResponseException.LimitExceeded(LineTooLongMessage);
-            if (payloadLength == 0)
-                return string.Empty;
 
-            return EncodingHelper.Latin1.GetString(source, offset, payloadLength);
+            return payloadLength;
+        }
+
+        /// <summary>
+        /// Counts the buffered lines before the first empty one, at most <paramref name="maxCount"/>: how many
+        /// field lines the head holds. Consumes nothing. <paramref name="isWholeHead"/> is false when the
+        /// buffer ends first, so more may follow.
+        /// </summary>
+        internal int CountBufferedFieldLines(int maxCount, out bool isWholeHead)
+        {
+            EnterOperation();
+            try
+            {
+                var rest = new ReadOnlySpan<byte>(_buffer, _start, _end - _start);
+                int count = 0;
+                isWholeHead = false;
+                while (count < maxCount)
+                {
+                    int lfIndex = rest.IndexOf((byte)'\n');
+                    if (lfIndex < 0)
+                        break;
+
+                    if (lfIndex == 0 || (lfIndex == 1 && rest[0] == (byte)'\r'))
+                    {
+                        isWholeHead = true;
+                        break;
+                    }
+
+                    count++;
+                    rest = rest.Slice(lfIndex + 1);
+                }
+
+                return count;
+            }
+            finally
+            {
+                ExitOperation();
+            }
         }
 
         /// <summary>
@@ -663,7 +708,7 @@ namespace TurboHTTP.Transport.Http1
         /// start-line and fields only, so a bare LF fails, and a CR anywhere but before the LF
         /// fails the grammar (#661). Messages never echo the line (#650).
         /// </summary>
-        private static long DecodeChunkSizeLine(byte[] source, int offset, int length, int maxLength)
+        private static bool ParseChunkSizeLine(ref long chunkSize, byte[] source, int offset, int length, int maxLength)
         {
             if (length < 2 || source[offset + length - 2] != (byte)'\r')
                 throw Http11ResponseException.Malformed("Chunk-size line is not terminated by CRLF");
@@ -672,10 +717,10 @@ namespace TurboHTTP.Transport.Http1
             if (payloadLength > maxLength)
                 throw Http11ResponseException.LimitExceeded(LineTooLongMessage);
 
-            if (!HttpFieldSyntax.TryParseChunkSizeLine(new ReadOnlySpan<byte>(source, offset, payloadLength), out var chunkSize))
+            if (!HttpFieldSyntax.TryParseChunkSizeLine(new ReadOnlySpan<byte>(source, offset, payloadLength), out chunkSize))
                 throw Http11ResponseException.Malformed(Http11ResponseParser.InvalidChunkSizeMessage);
 
-            return chunkSize;
+            return true;
         }
 
         private static void EnsureCapacity(ref byte[] buffer, int required, int bytesToCopy)

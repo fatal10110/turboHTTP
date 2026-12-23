@@ -6,12 +6,13 @@ using System.Threading.Tasks;
 namespace TurboHTTP.Files
 {
     /// <summary>
-    /// Read-only, forward-only stream over the segments of a <see cref="MultipartContent"/>. One file is
-    /// open at a time, from the first read of its content until its last byte is checked.
+    /// Read-only, forward-only stream over the segments of a <see cref="MultipartContent"/>, or over the one
+    /// file of a <see cref="FileRequestBody"/>. One file is open at a time, from the first read of its content
+    /// (or <see cref="OpenCurrentFile"/>) until its last byte is checked.
     /// <para>It never yields a body of another length than the one declared: a file that is longer or
     /// shorter than when the length was computed fails the read. The check at the end of a file runs before
-    /// the CRLF that follows it is returned. A transport stops reading at the declared length, so a
-    /// check after the last byte would never run.</para>
+    /// its last bytes are returned. A transport stops reading at the declared length, so a check after the
+    /// last byte would never run.</para>
     /// </summary>
     internal sealed class MultipartReadStream : Stream
     {
@@ -20,6 +21,7 @@ namespace TurboHTTP.Files
         private readonly MultipartSegment[] _segments;
         private readonly byte[] _delimiter;
         private readonly bool _asynchronous;
+        private readonly int _fileBufferSize;
         private readonly byte[] _probe = new byte[1];
 
         // Owned by the single reader. Only _file and _disposed are shared with a Dispose on another thread.
@@ -31,11 +33,16 @@ namespace TurboHTTP.Files
         private FileStream _file;
         private int _disposed;
 
-        internal MultipartReadStream(MultipartSegment[] segments, byte[] delimiter, bool asynchronous)
+        internal MultipartReadStream(
+            MultipartSegment[] segments,
+            byte[] delimiter,
+            bool asynchronous,
+            int fileBufferSize = FileBufferSize)
         {
             _segments = segments;
             _delimiter = delimiter;
             _asynchronous = asynchronous;
+            _fileBufferSize = fileBufferSize;
         }
 
         public override bool CanRead => Volatile.Read(ref _disposed) == 0;
@@ -57,17 +64,18 @@ namespace TurboHTTP.Files
             var read = destination.IsEmpty ? 0 : ReadMemorySegments(destination);
             while (read == 0 && !destination.IsEmpty && _index < _segments.Length)
             {
-                var file = GetCurrentFile();
+                var file = OpenCurrentFile();
                 var remaining = _segments[_index].Length - _offset;
                 if (remaining > 0)
                 {
                     read = file.Read(destination.Slice(0, (int)Math.Min(remaining, destination.Length)));
                     AcceptFileBytes(destination.Slice(0, read));
                 }
-                else
+
+                if (read == remaining)
                 {
                     EndFile(file.Read(_probe, 0, 1));
-                    read = ReadMemorySegments(destination);
+                    read += ReadMemorySegments(destination.Slice(read));
                 }
             }
 
@@ -87,7 +95,7 @@ namespace TurboHTTP.Files
             var read = destination.IsEmpty ? 0 : ReadMemorySegments(destination.Span);
             while (read == 0 && !destination.IsEmpty && _index < _segments.Length)
             {
-                var file = GetCurrentFile();
+                var file = OpenCurrentFile();
                 var remaining = _segments[_index].Length - _offset;
                 if (remaining > 0)
                 {
@@ -97,10 +105,11 @@ namespace TurboHTTP.Files
                         .ConfigureAwait(false);
                     AcceptFileBytes(destination.Span.Slice(0, read));
                 }
-                else
+
+                if (read == remaining)
                 {
                     EndFile(await file.ReadAsync(new Memory<byte>(_probe), cancellationToken).ConfigureAwait(false));
-                    read = ReadMemorySegments(destination.Span);
+                    read += ReadMemorySegments(destination.Span.Slice(read));
                 }
             }
 
@@ -115,7 +124,7 @@ namespace TurboHTTP.Files
             if (Volatile.Read(ref _disposed) != 0)
                 throw new ObjectDisposedException(nameof(MultipartReadStream));
             if (_incompleteRead)
-                throw new InvalidOperationException("A previous read of the multipart body did not complete.");
+                throw new InvalidOperationException("A previous read of the body did not complete.");
 
             _incompleteRead = true;
         }
@@ -138,7 +147,11 @@ namespace TurboHTTP.Files
             return copied;
         }
 
-        private FileStream GetCurrentFile()
+        /// <summary>
+        /// Opens the file at the current position and checks its length, unless it is open already. Only valid
+        /// while the current segment is a file, and only from the single reader.
+        /// </summary>
+        internal FileStream OpenCurrentFile()
         {
             var file = Volatile.Read(ref _file);
             if (file != null)
@@ -150,7 +163,7 @@ namespace TurboHTTP.Files
                 FileMode.Open,
                 FileAccess.Read,
                 FileShare.Read,
-                FileBufferSize,
+                _fileBufferSize,
                 FileOptions.SequentialScan | (_asynchronous ? FileOptions.Asynchronous : FileOptions.None));
 
             // Published with a full fence before _disposed is read, and Dispose writes _disposed before it
@@ -205,7 +218,7 @@ namespace TurboHTTP.Files
         {
             return new IOException(
                 "The size of '" + CurrentFileName + "' is no longer the " + _segments[_index].Length +
-                " bytes it was when the multipart body length was computed.");
+                " bytes it was when the body length was computed.");
         }
 
         private void CloseFile() => Interlocked.Exchange(ref _file, null)?.Dispose();

@@ -19,8 +19,7 @@ namespace TurboHTTP.Tests.Performance
     /// <summary>
     /// Deterministic short variant of the soak harness (#114, Tools~/soak) for HTTP/1.1 over real
     /// loopback sockets: a fixed-seed mix of buffered, uploaded, streamed and abandoned requests from
-    /// concurrent workers, with and without in-flight cancellation (#293). Afterwards the parser pools hold no outstanding item and,
-    /// once the transport is disposed, the server sees every connection closed (no leaked socket).
+    /// concurrent workers, with and without in-flight cancellation (#293). Once the transport is disposed, the server sees every connection closed (no leaked socket).
     /// The hour-long run with memory and fault profiles is Tools~/soak/run.sh.
     /// </summary>
     [TestFixture]
@@ -35,7 +34,6 @@ namespace TurboHTTP.Tests.Performance
             AssertAsync.Run(async () =>
             {
                 using var watchdog = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-                long scratchBaseline = HeaderParseScratchPool.GetDiagnostics().ActiveCount;
 
                 using var server = new SoakLoopbackServer();
                 var transport = new RawSocketTransport();
@@ -61,8 +59,6 @@ namespace TurboHTTP.Tests.Performance
 
                 Assert.AreEqual(Workers * OperationsPerWorker, Sum(counts), "every operation finished as expected");
                 Assert.Greater(Get(counts, "abandoned"), 0, "the fixed seed exercises abandoned bodies");
-                Assert.LessOrEqual(HeaderParseScratchPool.GetDiagnostics().ActiveCount - scratchBaseline, 0,
-                    "HeaderParseScratch instances not returned");
                 Assert.Less(server.AcceptCount, Workers * OperationsPerWorker,
                     "keep-alive connections are reused");
 
