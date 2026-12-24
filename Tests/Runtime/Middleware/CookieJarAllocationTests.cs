@@ -51,7 +51,7 @@ namespace TurboHTTP.Tests.Middleware
             var uri = new Uri("https://site0.example/");
             var lines = SiteCookies(0, 30);
             int count = jar.Count;
-            long bytes = ThreadAllocations.PerRun(() => jar.StoreFromSetCookieHeaders(uri, lines, T0));
+            long bytes = ThreadAllocations.PerRun(() => jar.StoreFromSetCookieHeaders(uri, lines));
             Assert.AreEqual(count, jar.Count);
             return bytes;
         }
