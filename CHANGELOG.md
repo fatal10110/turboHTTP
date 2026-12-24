@@ -289,6 +289,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `AudioClipHandler.GetOptions()` reports the temp-file values in use, also after a direct
   `UnityTempFileManager.Shared.Configure`.
 - A failed `SaveRecordings` keeps the previous recording file.
+- A recording no longer keeps a sensitive JSON field of a member that a later member of the same name replaces
+  (`{"data":{"token":"..."},"data":1}`) when nothing else in the body is redacted. Such a body is now stored without
+  the replaced member. A recording made before holds the secret, and one with such a request body no longer matches it
+  strictly: record it again.
 
 ## [1.1.1] - 2026-12-14
 

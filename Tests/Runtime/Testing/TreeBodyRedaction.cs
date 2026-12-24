@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using TurboHTTP.Core;
 using TurboHTTP.Testing;
 
@@ -10,20 +11,24 @@ namespace TurboHTTP.Tests.Testing
     /// <summary>
     /// Body redaction as RecordReplayTransport did it up to #1791: a JSON body through a string, the LiteJson tree and
     /// a second string, a form body through a string and its split pairs. Recordings made that way hold match keys
-    /// computed from its bytes, so it is the oracle for the byte-level redaction. Never optimize it.
+    /// computed from its bytes, so it is the oracle for the byte-level redaction. Never optimize it. One rule is
+    /// newer: a body whose only sensitive fields are in members that a repeated name replaces is written too (#1845).
     /// </summary>
     internal static class TreeBodyRedaction
     {
         private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false);
         private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
 
+        private static readonly Regex AnyString = new Regex("(\"(?:[^\"\\\\]|\\\\.)*\")(\\s*:)?", RegexOptions.CultureInvariant);
+
         internal static byte[] Json(byte[] body, RecordReplayRedactionPolicy policy)
         {
             var bridge = ProjectJsonBridge.GetRequiredDom("test");
+            var text = Utf8.GetString(body);
             object tree;
             try
             {
-                tree = bridge.ParseDom(Utf8.GetString(body), body.Length);
+                tree = bridge.ParseDom(text, body.Length);
             }
             catch (Exception)
             {
@@ -32,6 +37,13 @@ namespace TurboHTTP.Tests.Testing
 
             var changed = false;
             Redact(tree, policy, ref changed);
+            // The tree has lost the replaced members: every name of the text, a string before a colon, is looked at.
+            foreach (Match match in AnyString.Matches(text))
+            {
+                changed = changed || (match.Groups[2].Success &&
+                                      policy.ShouldRedactJsonField((string)bridge.ParseDom(match.Groups[1].Value, body.Length)));
+            }
+
             return changed ? Utf8.GetBytes(bridge.WriteDom(tree)) : body;
         }
 
