@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using TurboHTTP.Unity;
 using UnityEngine;
 
 namespace TurboHTTP.Tests
@@ -44,6 +45,35 @@ namespace TurboHTTP.Tests
             var path = Path.Combine(Root, prefix + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(path);
             return path;
+        }
+
+        /// <summary>
+        /// Creates and returns a new, empty, uniquely named directory for tests that create symbolic links:
+        /// in the app-internal cache on Android players, under <see cref="Root"/> everywhere else. On Android
+        /// <see cref="Root"/> is external storage, where symlink(2) is refused (#1519).
+        /// </summary>
+        public static string NewLinkDirectory(string prefix)
+        {
+            var path = Path.Combine(
+                ResolveLinkRoot(UnityTempRootPlatform.Instance), prefix + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(path);
+            return path;
+        }
+
+        /// <summary>
+        /// The parent of <see cref="NewLinkDirectory"/>. A failed Android lookup throws instead of falling
+        /// back to <see cref="Root"/>, where the link tests would fail with an errno that hides the cause.
+        /// </summary>
+        internal static string ResolveLinkRoot(ITempRootPlatform platform)
+        {
+            if (!platform.IsAndroidPlayer)
+                return Root;
+
+            var cache = platform.GetAndroidInternalCacheDirectory();
+            if (string.IsNullOrEmpty(cache))
+                throw new InvalidOperationException("The Android app-internal cache directory (getCacheDir) is unavailable.");
+
+            return Path.GetFullPath(cache);
         }
 
 #if !UNITY_EDITOR

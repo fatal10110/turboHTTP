@@ -70,14 +70,19 @@ namespace TurboHTTP.Tests.UnityModule
         }
 
         [Test]
-        public void ResolveRootPath_DefaultPlatformOutsideAndroidPlayers_IsTemporaryCachePath()
+        public void ResolveRootPath_DefaultPlatform_IsInternalCacheOnAndroidPlayersElseTemporaryCachePath()
         {
-            if (Application.platform == RuntimePlatform.Android)
-                Assert.Ignore("Android players resolve the app-internal cache directory (needs device validation, #1007).");
+            var platform = UnityTempRootPlatform.Instance;
+            var isAndroidPlayer = Application.platform == RuntimePlatform.Android;
+            Assert.AreEqual(isAndroidPlayer, platform.IsAndroidPlayer);
+            var expected = isAndroidPlayer
+                ? platform.GetAndroidInternalCacheDirectory()
+                : Application.temporaryCachePath;
+            Assert.IsFalse(string.IsNullOrEmpty(expected), "the platform returned no cache directory");
 
-            var root = UnityTempFileManager.ResolveRootPath(UnityTempRootPlatform.Instance);
+            var root = UnityTempFileManager.ResolveRootPath(platform);
 
-            Assert.AreEqual(Path.Combine(Application.temporaryCachePath, "TurboHTTP", "audio"), root);
+            Assert.AreEqual(Path.Combine(expected, "TurboHTTP", "audio"), root);
         }
 
         private sealed class FakePlatform : ITempRootPlatform

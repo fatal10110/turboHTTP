@@ -29,7 +29,7 @@ namespace TurboHTTP.Tests.Files
         [SetUp]
         public void SetUp()
         {
-            _tempDir = Path.Combine(TestTempPath.Root, "turbohttp_linkrace_" + Guid.NewGuid().ToString("N"));
+            _tempDir = TestTempPath.NewLinkDirectory("turbohttp_linkrace_");
             _basePath = Path.Combine(_tempDir, "base");
             _outside = Path.Combine(_tempDir, "outside");
             Directory.CreateDirectory(_basePath);

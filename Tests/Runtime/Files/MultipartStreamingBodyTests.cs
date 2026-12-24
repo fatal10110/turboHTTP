@@ -28,7 +28,7 @@ namespace TurboHTTP.Tests.Files
         private string _directory;
 
         [SetUp]
-        public void SetUp() => _directory = TestTempPath.NewDirectory("turbohttp_multipart_stream_");
+        public void SetUp() => _directory = TestTempPath.NewLinkDirectory("turbohttp_multipart_stream_");
 
         [TearDown]
         public void TearDown() => Directory.Delete(_directory, recursive: true);
