@@ -269,7 +269,9 @@ A release candidate adds the certification matrix (item 8): the Win64 standalone
    interop error can drop a call). A cycle counts only when the state reads `T` after the STOP and again after
    `bg`; the run exits 1 when a requested cycle did not count, or when no READY line was seen (the filter selected
    no suspend test). The player is resumed on every way out, Ctrl-C included, and a timer started on the device
-   resumes it 60 s after `bg` when adb is lost while it is stopped (`needs-device-validation`). Keep the phone
+   resumes it 60 s after `bg` when adb is lost while it is stopped (`needs-device-validation`); no STOP is sent
+   before the device confirmed that timer. The driver's adb calls are bounded to 10 s each: with a hung adb the
+   resume is tried for about a minute, then the command that resumes the player is printed. Keep the phone
    unlocked with the screen on and do not touch it during the cycles. The `STALL SUSPECTED` heartbeat lines of
    the frozen cycles are the freezes themselves.
    The device-only test project (`UNITY_DEVICE_TEST_PROJECT`, never `run-tests.sh`'s `UNITY_TEST_PROJECT`)

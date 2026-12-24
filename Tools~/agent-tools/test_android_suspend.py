@@ -5,11 +5,12 @@ state that run-as kill -STOP/-CONT change, and an activity start that logs TURBO
 player that is not stopped). After the last cycle the player logs TURBOHTTP_SUSPEND_RESULT and writes its result
 file. FAKE_STOP_DROPS / FAKE_CONT_DROPS lose that many kill calls without a sign, FAKE_STOP_IGNORED=1 loses every
 STOP, FAKE_THAWS_ITSELF=1 resumes the player behind the script's back, FAKE_LOSE_ADB_ON_STOP=1 fails every adb call
-from the first STOP on, FAKE_LOGCAT_OLD=1 is a logcat without -v epoch, FAKE_NO_READY=1 a test that never asks.
+from the first STOP on, FAKE_HANG_ON_STOP=1 makes every adb call but "devices" hang from that STOP on,
+FAKE_GUARD_DROPS loses that many calls that start the device timer, FAKE_LOGCAT_OLD=1 is a logcat without -v epoch,
+FAKE_NO_READY=1 a test that never asks.
 """
 import os
 import pathlib
-import select
 import signal
 import subprocess
 import time
@@ -32,6 +33,8 @@ dropped() {  # $1: the kill's name, $2: how many calls to lose
   [ "$n" -le "$2" ]
 }
 if [ -f "$FAKE_WSL.lost" ]; then exit 1; fi
+# exec: the process adb's bound kills is the one that hangs, so its output closes with it.
+if [ -f "$FAKE_WSL.hung" ] && [ "$*" != devices ]; then exec sleep 600; fi
 case "$*" in
   'logcat -d -v epoch '*|'logcat -v epoch '*)
     if [ "${FAKE_LOGCAT_OLD:-0}" = 1 ]; then echo "Invalid parameter epoch to -v"; exit 0; fi
@@ -47,6 +50,7 @@ case "$*" in
     if [ "${FAKE_NO_READY:-0}" = 1 ]; then touch "$FAKE_WSL.finished"; fi ;;
   "shell run-as $pkg kill -STOP 26650")
     if [ "${FAKE_LOSE_ADB_ON_STOP:-0}" = 1 ]; then echo T > "$FAKE_WSL.pstate"; touch "$FAKE_WSL.lost"; exit 1; fi
+    if [ "${FAKE_HANG_ON_STOP:-0}" = 1 ]; then touch "$FAKE_WSL.hung"; echo T > "$FAKE_WSL.pstate"; exec sleep 600; fi
     if [ "${FAKE_STOP_IGNORED:-0}" != 1 ] && ! dropped stop "${FAKE_STOP_DROPS:-0}"; then echo T > "$FAKE_WSL.pstate"; fi
     exit 0 ;;
   "shell run-as $pkg kill -CONT 26650")
@@ -56,7 +60,12 @@ case "$*" in
     printf '26650 (.devicetests) %s 1133 1133 0 0\n' "$(cat "$FAKE_WSL.pstate")"
     if [ "${FAKE_THAWS_ITSELF:-0}" = 1 ]; then echo S > "$FAKE_WSL.pstate"; fi
     exit 0 ;;
-  "shell run-as $pkg sh -c "*) echo "$*" >> "$FAKE_WSL.guards"; exit 0 ;;
+  "shell run-as $pkg sh -c "*)
+    if ! dropped guard "${FAKE_GUARD_DROPS:-0}"; then
+      echo "$*" >> "$FAKE_WSL.guards"
+      token="$*"; token="${token#*echo }"; echo "${token%% *}"
+    fi
+    exit 0 ;;
   'shell am start '*)
     if [ "$(cat "$FAKE_WSL.pstate")" != T ]; then
       n=$(($(cat "$FAKE_WSL.resumes" 2>/dev/null || echo 0) + 1))
@@ -165,26 +174,26 @@ class SuspendCycleTests(unittest.TestCase):
 
     # --- the player is never left stopped ---
 
-    def interrupt(self, signum, code):
-        """Sends signum to the script's process group (a terminal's Ctrl-C or hangup) while the player is stopped."""
+    def start_suspend(self, signum, **env):
+        """Starts the script in its own session; returns it, the pipe that closes with its last process and a
+        check for "the player is stopped"."""
         alive, inherited = os.pipe()
         self.addCleanup(os.close, alive)
         try:
             proc = subprocess.Popen(
-                self.command("--suspend-cycles"), env=dict(self.env, FAKE_BG="120"), stdout=subprocess.PIPE,
+                self.command("--suspend-cycles"), env=dict(self.env, **env), stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True, start_new_session=True, pass_fds=(inherited,),
                 preexec_fn=lambda: signal.signal(signum, signal.SIG_DFL))
         finally:
             os.close(inherited)
         self.addCleanup(devlog.NoSerialDeviceLogTests.kill_session, proc)
-        stopped = pathlib.Path(f"{self.state}.pstate")
-        # "stopped pid" is printed just before the 120 s in the background.
-        line = ""
-        while "stopped pid" not in line:
-            self.assertTrue(select.select([proc.stdout], [], [], 60)[0], "the player was never stopped")
-            line = proc.stdout.readline()
-            self.assertTrue(line, "the script ended early")
-        self.assertEqual(stopped.read_text().strip(), "T")
+        state = pathlib.Path(f"{self.state}.pstate")
+        return proc, alive, lambda: state.exists() and state.read_text().strip() == "T"
+
+    def interrupt(self, signum, code):
+        """Sends signum to the script's process group (a terminal's Ctrl-C or hangup) while the player is stopped."""
+        proc, alive, stopped = self.start_suspend(signum, FAKE_BG="120")
+        self.wait_until(proc, "stopped the player", stopped)
         os.killpg(proc.pid, signum)
         out = self.finish(proc, alive)
         self.assertEqual(proc.returncode, code, out)
@@ -210,6 +219,44 @@ class SuspendCycleTests(unittest.TestCase):
                         "the timer is armed before the STOP")
         self.assertIn(CONT, adb, "the resume is still tried")
 
+    def test_a_dropped_timer_start_is_sent_again(self):
+        result, out = self.run_suspend(FAKE_GUARD_DROPS="1")
+        self.assertEqual(result.returncode, 0, out)
+        self.assertIn("2 of 2 cycles froze", out)
+        steps = ["guard" if " sh -c " in c else c for c in self.driven()]
+        self.assertEqual(steps, [HOME, "guard", "guard", STOP, CONT, START, HOME, "guard", STOP, CONT, START])
+
+    def test_no_stop_is_sent_without_the_device_timer(self):
+        result, out = self.run_suspend(FAKE_GUARD_DROPS="1000", suspend_tries="3")
+        self.assertEqual(result.returncode, 1, out)
+        self.assertIn("suspend 1/2: did not freeze: the device did not confirm the resume timer", out)
+        self.assertIn("0 of 2 cycles froze", out)
+        self.assertNotIn(STOP, self.calls("adb"))
+        self.assertEqual(self.driven().count(START), 2, "the player is brought back from HOME")
+
+    # --- a hung adb: every call of the driver is bounded ---
+
+    HUNG = dict(FAKE_HANG_ON_STOP="1", TURBOHTTP_DEVICE_SHELL_TIMEOUT_S="1", suspend_stop_s="2", suspend_cont_s="2")
+
+    def assert_names_the_resume_command(self, out):
+        self.assertIn(f"resume it with adb -s {dev.SERIAL} shell run-as {dev.PKG} kill -CONT 26650", out)
+
+    def test_an_adb_that_hangs_after_the_stop_ends_the_run(self):
+        # run_suspend's own timeout is the bound: with adbr's retries the first kill alone held the run far longer.
+        result, out = self.run_suspend(TURBOHTTP_DEVICE_SHELL_CHECKS="2", **self.HUNG)
+        self.assertEqual(result.returncode, 6, out)
+        self.assert_names_the_resume_command(result.stderr)
+        self.assertEqual(self.calls("adb").count(STOP), 1, "no STOP starts after the deadline")
+        self.assertIn(CONT, self.calls("adb"))
+
+    def test_ctrl_c_with_a_hung_adb_gives_up_and_names_the_command(self):
+        proc, alive, stopped = self.start_suspend(signal.SIGINT, **self.HUNG)
+        self.wait_until(proc, "stopped the player", stopped)
+        os.killpg(proc.pid, signal.SIGINT)
+        out = self.finish(proc, alive)
+        self.assertEqual(proc.returncode, 130, out)
+        self.assert_names_the_resume_command(out)
+
     def test_the_device_timer_resumes_only_its_own_cycle(self):
         result, out = self.run_suspend()
         self.assertEqual(result.returncode, 0, out)
@@ -221,12 +268,14 @@ class SuspendCycleTests(unittest.TestCase):
         stubs = 'sleep() { :; }; kill() { echo "$@" >> killed; }; '
         data = self.root / "appdata"
         data.mkdir()
-        subprocess.run(["sh", "-c", stubs + first + " wait"], cwd=data, check=True, timeout=60)
+        started = subprocess.run(["sh", "-c", stubs + first + "; wait"], cwd=data, check=True, timeout=60,
+                                 capture_output=True, text=True)
+        self.assertEqual(started.stdout, (data / "turbohttp-suspend-guard").read_text(), "the token confirms it")
         self.assertEqual((data / "killed").read_text(), "-CONT 26650\n")
         (data / "killed").unlink()
         # A later cycle armed its own timer while the first one still slept: the first one does nothing.
         later = first.replace("sleep 60;", "sh -c \"echo later > turbohttp-suspend-guard\";")
-        subprocess.run(["sh", "-c", stubs + later + " wait"], cwd=data, check=True, timeout=60)
+        subprocess.run(["sh", "-c", stubs + later + "; wait"], cwd=data, check=True, timeout=60, capture_output=True)
         self.assertFalse((data / "killed").exists())
         self.assertNotEqual(first, second)
 

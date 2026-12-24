@@ -33,7 +33,8 @@
 # kill -CONT; start the activity; wait for TURBOHTTP_SUSPEND_RESUMED. A cycle counts only when /proc/<pid>/stat reads
 # T both after the STOP and after bg; the run fails (exit 1) when a READY asked for a cycle that did not count, or
 # when no READY was seen. The player is resumed on every way out (Ctrl-C included), and a timer on the device resumes
-# it 60 s after bg should adb be lost.
+# it 60 s after bg should adb be lost: no STOP is sent before the device confirmed that timer. With a hung adb the
+# resume is tried for about a minute, then the command that resumes the player is printed.
 # A player of an earlier run still running its tests on the device is never replaced: the script exits 2 before
 # it touches the device (stop it with adb shell am force-stop com.turbohttp.devicetests). With --serial, a launch
 # that starts no process (a parental-control or other lock screen holding the focus) exits 2 naming the
@@ -730,10 +731,25 @@ stop_devlog_loop() {
 
 # The suspend driver (--suspend-cycles, #1312; header). A cycle that is interrupted or loses adb still resumes the
 # player: suspend_pid holds its pid from before the kill -STOP until a kill -CONT is confirmed, and the EXIT trap
-# sends that. suspend_settle_s, suspend_tries and suspend_resume_wait_s are the tool tests' knobs.
+# sends that. suspend_settle_s, suspend_tries, suspend_stop_s, suspend_cont_s and suspend_resume_wait_s are the tool
+# tests' knobs.
 suspend_pid=""; suspend_seen=""; suspend_dump=""; suspend_asked=0; suspend_frozen=0; suspend_guards=0
 suspend_settle_s="${suspend_settle_s:-1}"; suspend_tries="${suspend_tries:-10}"
 suspend_resume_wait_s="${suspend_resume_wait_s:-300}"
+# The driver's own adb calls are tried once, as shell_answers, and bounded by 10 s or a shorter
+# TURBOHTTP_DEVICE_SHELL_TIMEOUT_S: adbr tries a hung call 5 times 120 s, which would leave a player stopped for
+# hours. The driver counts its tries and also ends them by the clock: after suspend_stop_s no further try to arm the
+# timer or to stop starts (well inside the timer's 60 s grace, so no STOP lands after it fired), and the kill -CONT
+# tries end after suspend_cont_s.
+suspend_stop_s="${suspend_stop_s:-20}"; suspend_cont_s="${suspend_cont_s:-60}"
+suspend_call=()
+if [ "${#probe_timeout[@]}" != 0 ]; then
+  suspend_call=("${probe_timeout[@]}")
+  [ "$shell_timeout_s" -lt 10 ] || suspend_call[${#suspend_call[@]} - 1]=10
+fi
+suspend_adb() {
+  ${suspend_call[@]+"${suspend_call[@]}"} "$adb_exe" ${adb_target[@]+"${adb_target[@]}"} "$@" 2>/dev/null | tr -d '\r'
+}
 # The run's TURBOHTTP_ log lines: from the polled device log, from a Unity log dump where no poll gets an answer
 # (before Android 7). suspend_refresh runs in this shell (poll_devlog keeps its position in it).
 suspend_refresh() {
@@ -752,9 +768,9 @@ suspend_over() {
 }
 # The player's pid, empty when no listing shows it.
 player_pid() {
-  local try out line pid
-  for ((try = 0; try < suspend_tries; try++)); do
-    out="$(adbr shell "ps -A 2>/dev/null; ps 2>/dev/null; true")" || out=""
+  local try out line pid end=$((SECONDS + suspend_stop_s))
+  for ((try = 0; try < suspend_tries && SECONDS < end; try++)); do
+    out="$(suspend_adb shell "ps -A 2>/dev/null; ps 2>/dev/null; true")" || out=""
     while IFS= read -r line; do
       case "$line" in *[[:space:]]"$pkg_id") read -r _ pid _ <<<"$line"; echo "$pid"; return 0 ;; esac
     done <<<"$out"
@@ -764,7 +780,7 @@ player_pid() {
 # One look at process $1: its /proc state letter (T: stopped), "gone" without the process, nothing when unknown.
 suspend_state() {
   local out
-  out="$(adbr shell "run-as $pkg_id cat /proc/$1/stat 2>&1; true")" || return 0
+  out="$(suspend_adb shell "run-as $pkg_id cat /proc/$1/stat 2>&1; true")" || return 0
   case "$out" in
     "$1 ("*") "*) out="${out##*) }"; echo "${out%% *}" ;;
     *"/proc/$1/stat: No such file"*) echo gone ;;
@@ -773,9 +789,11 @@ suspend_state() {
 # Sends signal $1 (STOP or CONT) to process $2 until its state shows it arrived: an adb or WSL interop error can
 # drop a call without a sign (#1312).
 suspend_signal() {
-  local try
-  for ((try = 0; try < suspend_tries; try++)); do
-    adbr shell "run-as $pkg_id kill -$1 $2" >/dev/null || true
+  local try limit="$suspend_cont_s" end
+  [ "$1" = CONT ] || limit="$suspend_stop_s"
+  end=$((SECONDS + limit))
+  for ((try = 0; try < suspend_tries && SECONDS < end; try++)); do
+    suspend_adb shell "run-as $pkg_id kill -$1 $2" >/dev/null || true
     case "$1:$(suspend_state "$2")" in
       STOP:T) return 0 ;;
       STOP:gone) return 1 ;;
@@ -787,12 +805,19 @@ suspend_signal() {
   return 1
 }
 # For an adb that is lost while the player is stopped (cable, adb server): a timer on the device resumes process $1
-# 60 s after its $2 s in the background. The token keeps an earlier cycle's timer from resuming a later cycle.
+# 60 s after its $2 s in the background. The token keeps an earlier cycle's timer from resuming a later cycle, and
+# the device prints it once the timer is started: fails when no try brought it back.
 suspend_guard() {
-  suspend_guards=$((suspend_guards + 1))
-  local token="$ts-$$-$suspend_guards" guard=turbohttp-suspend-guard
-  adbr shell "run-as $pkg_id sh -c 'echo $token > $guard; trap \"\" HUP; (sleep $(($2 + 60)); read t < $guard;\
- [ x\$t = x$token ] && kill -CONT $1) </dev/null >/dev/null 2>&1 &'" >/dev/null || true
+  local try token out guard=turbohttp-suspend-guard end=$((SECONDS + suspend_stop_s))
+  for ((try = 0; try < suspend_tries && SECONDS < end; try++)); do
+    suspend_guards=$((suspend_guards + 1))
+    token="$ts-$$-$suspend_guards"
+    out="$(suspend_adb shell "run-as $pkg_id sh -c 'echo $token > $guard || exit; trap \"\" HUP; (sleep $(($2 + 60));\
+ read t < $guard; [ x\$t = x$token ] && kill -CONT $1) </dev/null >/dev/null 2>&1 & echo $token'")" || out=""
+    [[ $out != *"$token"* ]] || return 0
+    sleep "$launch_poll_s"
+  done
+  return 1
 }
 suspend_thaw() {
   [ -n "$suspend_pid" ] || return 0
@@ -810,34 +835,40 @@ suspend_abort() {
 # One cycle ($1: "c/n", $2: seconds in the background). Fails when the driver must not go on: no player to stop, one
 # it could not resume, or one whose test is over.
 suspend_cycle() {
-  local pid state="" try
-  adbr shell input keyevent KEYCODE_HOME >/dev/null || true
+  local pid state="" try end
+  suspend_adb shell input keyevent KEYCODE_HOME >/dev/null || true
   sleep "$suspend_settle_s"  # Unity's main thread sees the pause first
   pid="$(player_pid)"
   if [ -z "$pid" ]; then echo "run-device-tests: suspend $1: no $pkg_id process to stop"; return 1; fi
-  suspend_guard "$pid" "$2"
-  suspend_pid="$pid"
-  if suspend_signal STOP "$pid"; then
-    echo "run-device-tests: suspend $1: stopped pid $pid for $2 s"
-    sleep "$2"
-    for ((try = 0; try < suspend_tries; try++)); do
-      state="$(suspend_state "$pid")"
-      [ -z "$state" ] || break
-      sleep "$launch_poll_s"
-    done
-    if [ "$state" = T ]; then
-      suspend_frozen=$((suspend_frozen + 1))
-    else
-      echo "run-device-tests: suspend $1: did not freeze: pid $pid was not stopped after $2 s (state ${state:-unknown})"
-    fi
+  if ! suspend_guard "$pid" "$2"; then
+    echo "run-device-tests: suspend $1: did not freeze: the device did not confirm the resume timer, so no" \
+      "kill -STOP was sent"
   else
-    echo "run-device-tests: suspend $1: did not freeze: kill -STOP did not stop pid $pid"
+    suspend_pid="$pid"
+    if suspend_signal STOP "$pid"; then
+      echo "run-device-tests: suspend $1: stopped pid $pid for $2 s"
+      sleep "$2"
+      end=$((SECONDS + suspend_stop_s))
+      for ((try = 0; try < suspend_tries && SECONDS < end; try++)); do
+        state="$(suspend_state "$pid")"
+        [ -z "$state" ] || break
+        sleep "$launch_poll_s"
+      done
+      if [ "$state" = T ]; then
+        suspend_frozen=$((suspend_frozen + 1))
+      else
+        echo "run-device-tests: suspend $1: did not freeze: pid $pid was not stopped after $2 s" \
+          "(state ${state:-unknown})"
+      fi
+    else
+      echo "run-device-tests: suspend $1: did not freeze: kill -STOP did not stop pid $pid"
+    fi
   fi
   suspend_thaw || return 1
   # Starting a player that ended or died would run its tests again, over this run's results.
   suspend_refresh
   if suspend_over || [ "$(suspend_state "$pid")" = gone ]; then return 1; fi
-  adbr shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER \
+  suspend_adb shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER \
     -n "$pkg_id/com.unity3d.player.UnityPlayerActivity" >/dev/null || true
 }
 # Runs the cycles of the newest TURBOHTTP_SUSPEND_READY line not driven yet; fails when there is none.
