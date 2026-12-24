@@ -378,8 +378,8 @@ namespace TurboHTTP.Middleware
         /// <summary>
         /// Test seam: <paramref name="useRegisteredPublicSuffixList"/> <c>false</c> makes a jar
         /// without a predicate use the built-in fallback list even when the Public Suffix List is
-        /// registered (#772); <paramref name="utcNow"/> is the clock used when a call passes no
-        /// <c>utcNowOverride</c> (null: <see cref="DateTime.UtcNow"/>, #768).
+        /// registered (#772); <paramref name="utcNow"/> is the jar's clock (null:
+        /// <see cref="DateTime.UtcNow"/>, #768).
         /// </summary>
         internal CookieJar(
             int maxCookiesPerDomain,
@@ -723,13 +723,29 @@ namespace TurboHTTP.Middleware
         /// <summary>Stores the cookies of <c>Set-Cookie</c> header values received from <paramref name="requestUri"/> (RFC 6265 section 5.3). A header that is malformed, over the size limits, names a public suffix or a domain that does not match the request host, or would shadow a Secure cookie from an insecure origin is silently ignored; an already expired cookie deletes the stored one. Oldest cookies are evicted at the per-domain and total limits. Thread-safe.</summary>
         /// <param name="requestUri">The URI of the request the response answered; supplies the default domain, path and secure flag.</param>
         /// <param name="setCookieHeaders">Raw header values, one per <c>Set-Cookie</c> line; null or empty is a no-op.</param>
-        /// <param name="utcNowOverride">Clock for tests; null uses the current UTC time.</param>
         /// <exception cref="ArgumentNullException"><paramref name="requestUri"/> is null.</exception>
         /// <exception cref="ObjectDisposedException">The jar is disposed.</exception>
+        public void StoreFromSetCookieHeaders(Uri requestUri, IReadOnlyList<string> setCookieHeaders)
+        {
+            StoreCore(requestUri, setCookieHeaders, utcNowOverride: null);
+        }
+
+        /// <summary>Obsolete: like <see cref="StoreFromSetCookieHeaders(Uri, IReadOnlyList{string})"/>, with a caller-supplied time that was meant for tests only.</summary>
+        /// <param name="requestUri">The URI of the request the response answered; supplies the default domain, path and secure flag.</param>
+        /// <param name="setCookieHeaders">Raw header values, one per <c>Set-Cookie</c> line; null or empty is a no-op.</param>
+        /// <param name="utcNowOverride">The time to store the cookies at; null uses the current UTC time.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="requestUri"/> is null.</exception>
+        /// <exception cref="ObjectDisposedException">The jar is disposed.</exception>
+        [Obsolete("Call StoreFromSetCookieHeaders(requestUri, setCookieHeaders): utcNowOverride was meant for tests only. Will be removed in v1.2.")]
         public void StoreFromSetCookieHeaders(
             Uri requestUri,
             IReadOnlyList<string> setCookieHeaders,
-            DateTime? utcNowOverride = null)
+            DateTime? utcNowOverride)
+        {
+            StoreCore(requestUri, setCookieHeaders, utcNowOverride);
+        }
+
+        private void StoreCore(Uri requestUri, IReadOnlyList<string> setCookieHeaders, DateTime? utcNowOverride)
         {
             ThrowIfDisposed();
 
@@ -792,15 +808,37 @@ namespace TurboHTTP.Middleware
         /// <param name="requestUri">The request URI.</param>
         /// <param name="method">The request method, for <c>SameSite</c> decisions.</param>
         /// <param name="isCrossSiteRequest">Whether the request is cross-site (<see cref="RequestMetadataKeys.IsCrossSiteRequest"/>).</param>
-        /// <param name="utcNowOverride">Clock for tests; null uses the current UTC time.</param>
         /// <returns>The header value, or <c>null</c> when no cookie applies.</returns>
         /// <exception cref="ArgumentNullException"><paramref name="requestUri"/> is null.</exception>
         /// <exception cref="ObjectDisposedException">The jar is disposed.</exception>
+        public string GetCookieHeader(Uri requestUri, HttpMethod method, bool isCrossSiteRequest)
+        {
+            return GetCookieHeaderCore(requestUri, method, isCrossSiteRequest, utcNowOverride: null);
+        }
+
+        /// <summary>Obsolete: like <see cref="GetCookieHeader(Uri, HttpMethod, bool)"/>, with a caller-supplied time that was meant for tests only.</summary>
+        /// <param name="requestUri">The request URI.</param>
+        /// <param name="method">The request method, for <c>SameSite</c> decisions.</param>
+        /// <param name="isCrossSiteRequest">Whether the request is cross-site (<see cref="RequestMetadataKeys.IsCrossSiteRequest"/>).</param>
+        /// <param name="utcNowOverride">The time to look the cookies up at; null uses the current UTC time.</param>
+        /// <returns>The header value, or <c>null</c> when no cookie applies.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="requestUri"/> is null.</exception>
+        /// <exception cref="ObjectDisposedException">The jar is disposed.</exception>
+        [Obsolete("Call GetCookieHeader(requestUri, method, isCrossSiteRequest): utcNowOverride was meant for tests only. Will be removed in v1.2.")]
         public string GetCookieHeader(
             Uri requestUri,
             HttpMethod method,
             bool isCrossSiteRequest,
-            DateTime? utcNowOverride = null)
+            DateTime? utcNowOverride)
+        {
+            return GetCookieHeaderCore(requestUri, method, isCrossSiteRequest, utcNowOverride);
+        }
+
+        private string GetCookieHeaderCore(
+            Uri requestUri,
+            HttpMethod method,
+            bool isCrossSiteRequest,
+            DateTime? utcNowOverride)
         {
             ThrowIfDisposed();
 
@@ -1589,8 +1627,8 @@ namespace TurboHTTP.Middleware
             }
         }
 
-        // The caller's override, else the jar's clock (the internal constructor's test seam, #768),
-        // else the current time; one value per public call.
+        // The override an obsolete overload passed (#1457), else the jar's clock (the internal
+        // constructor's test seam, #768), else the current time; one value per public call.
         private DateTime ResolveUtcNow(DateTime? utcNowOverride)
         {
             if (!utcNowOverride.HasValue && _utcNow == null)

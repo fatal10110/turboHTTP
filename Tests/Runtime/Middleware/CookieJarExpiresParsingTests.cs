@@ -16,6 +16,9 @@ namespace TurboHTTP.Tests.Middleware
     {
         private static readonly Uri Origin = new Uri("https://example.com/");
 
+        // The clock of the jars below; Store and Header set it to the time of the call (#1457).
+        private readonly CookieTestClock _clock = new CookieTestClock(DateTime.UtcNow);
+
         [TestCase("Thu, 01 Jan 1970 00:00:00 GMT", "1970-01-01T00:00:00")]
         [TestCase("Thu, 01 Jan 1970 00:00:00 UTC", "1970-01-01T00:00:00")]
         [TestCase("Thursday, 01-Jan-1970 00:00:00 UTC", "1970-01-01T00:00:00")]
@@ -36,8 +39,8 @@ namespace TurboHTTP.Tests.Middleware
             Assert.AreEqual(expected, parsed);
             Assert.AreEqual(DateTimeKind.Utc, parsed.Kind);
 
-            var jar = new CookieJar();
-            jar.StoreFromSetCookieHeaders(Origin, new[] { "sid=1; Path=/; Expires=" + expires }, expected.AddDays(-1));
+            var jar = _clock.NewJar();
+            Store(jar, "sid=1; Path=/; Expires=" + expires, expected.AddDays(-1));
 
             Assert.AreEqual("sid=1", Header(jar, expected.AddSeconds(-1)));
             Assert.IsNull(Header(jar, expected));
@@ -64,8 +67,8 @@ namespace TurboHTTP.Tests.Middleware
         {
             Assert.IsFalse(CookieJar.TryParseCookieDate(expires, out _), expires);
 
-            var jar = new CookieJar();
-            jar.StoreFromSetCookieHeaders(Origin, new[] { "sid=1; Path=/; Expires=" + expires }, ParseUtc("2000-01-01T00:00:00"));
+            var jar = _clock.NewJar();
+            Store(jar, "sid=1; Path=/; Expires=" + expires, ParseUtc("2000-01-01T00:00:00"));
 
             Assert.AreEqual(1, jar.Count);
             Assert.AreEqual("sid=1", Header(jar, ParseUtc("2100-01-01T00:00:00")));
@@ -77,11 +80,11 @@ namespace TurboHTTP.Tests.Middleware
         public void PastExpires_DeletesExistingCookie(string expires)
         {
             var now = ParseUtc("2026-11-15T00:00:00");
-            var jar = new CookieJar();
-            jar.StoreFromSetCookieHeaders(Origin, new[] { "sid=1; Path=/" }, now);
+            var jar = _clock.NewJar();
+            Store(jar, "sid=1; Path=/", now);
             Assert.AreEqual(1, jar.Count);
 
-            jar.StoreFromSetCookieHeaders(Origin, new[] { "sid=1; Path=/; Expires=" + expires }, now);
+            Store(jar, "sid=1; Path=/; Expires=" + expires, now);
 
             Assert.AreEqual(0, jar.Count);
         }
@@ -90,11 +93,8 @@ namespace TurboHTTP.Tests.Middleware
         public void MaxAge_StillOverridesPastExpires()
         {
             var now = ParseUtc("2026-11-15T00:00:00");
-            var jar = new CookieJar();
-            jar.StoreFromSetCookieHeaders(
-                Origin,
-                new[] { "sid=1; Path=/; Max-Age=60; Expires=Thu, 01 Jan 1970 00:00:00 UTC" },
-                now);
+            var jar = _clock.NewJar();
+            Store(jar, "sid=1; Path=/; Max-Age=60; Expires=Thu, 01 Jan 1970 00:00:00 UTC", now);
 
             Assert.AreEqual("sid=1", Header(jar, now.AddSeconds(59)));
             Assert.IsNull(Header(jar, now.AddSeconds(60)));
@@ -107,9 +107,16 @@ namespace TurboHTTP.Tests.Middleware
                 DateTimeKind.Utc);
         }
 
-        private static string Header(CookieJar jar, DateTime nowUtc)
+        private void Store(CookieJar jar, string setCookie, DateTime nowUtc)
         {
-            return jar.GetCookieHeader(Origin, HttpMethod.GET, isCrossSiteRequest: false, utcNowOverride: nowUtc);
+            _clock.UtcNow = nowUtc;
+            jar.StoreFromSetCookieHeaders(Origin, new[] { setCookie });
+        }
+
+        private string Header(CookieJar jar, DateTime nowUtc)
+        {
+            _clock.UtcNow = nowUtc;
+            return jar.GetCookieHeader(Origin, HttpMethod.GET, isCrossSiteRequest: false);
         }
     }
 }

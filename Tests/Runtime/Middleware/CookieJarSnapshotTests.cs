@@ -40,13 +40,16 @@ namespace TurboHTTP.Tests.Middleware
             Assert.AreEqual(CookieSameSite.Strict, entry.SameSite);
             Assert.AreEqual(T0, entry.CreatedAtUtc);
 
-            var restored = Jar(T0.AddSeconds(30));
+            var clock = new CookieTestClock(T0.AddSeconds(30));
+            var restored = clock.NewJar();
             restored.RestoreSnapshot(new[] { entry });
 
-            Assert.AreEqual("sid=abc", Header(restored, "https://api.example.com/app/x", T0.AddSeconds(59)));
-            Assert.IsNull(Header(restored, "http://api.example.com/app/x", T0.AddSeconds(59)));
-            Assert.IsNull(restored.GetCookieHeader(new Uri("https://api.example.com/app/x"), HttpMethod.GET, true, T0.AddSeconds(59)));
-            Assert.IsNull(Header(restored, "https://api.example.com/app/x", T0.AddSeconds(60)));
+            clock.UtcNow = T0.AddSeconds(59);
+            Assert.AreEqual("sid=abc", Header(restored, "https://api.example.com/app/x"));
+            Assert.IsNull(Header(restored, "http://api.example.com/app/x"));
+            Assert.IsNull(restored.GetCookieHeader(new Uri("https://api.example.com/app/x"), HttpMethod.GET, true));
+            clock.UtcNow = T0.AddSeconds(60);
+            Assert.IsNull(Header(restored, "https://api.example.com/app/x"));
         }
 
         [TestCase("https://example.com/a/b", "sid=1")]
@@ -90,14 +93,16 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void HeaderOrder_FollowsTheOriginalCreationTime()
         {
-            var jar = Jar(T0);
-            jar.StoreFromSetCookieHeaders(new Uri("https://example.com/"), new[] { "z=1; Path=/; Max-Age=600" }, T0);
-            jar.StoreFromSetCookieHeaders(new Uri("https://example.com/"), new[] { "a=1; Path=/; Max-Age=600" }, T0.AddSeconds(1));
+            var clock = new CookieTestClock(T0);
+            var jar = clock.NewJar();
+            Store(jar, "https://example.com/", "z=1; Path=/; Max-Age=600");
+            clock.UtcNow = T0.AddSeconds(1);
+            Store(jar, "https://example.com/", "a=1; Path=/; Max-Age=600");
 
             var restored = Jar(T0.AddSeconds(5));
             restored.RestoreSnapshot(jar.CreateSnapshot().Reverse().ToArray());
 
-            Assert.AreEqual("z=1; a=1", Header(restored, "https://example.com/", T0.AddSeconds(5)));
+            Assert.AreEqual("z=1; a=1", Header(restored, "https://example.com/"));
         }
 
         [Test]
@@ -109,7 +114,7 @@ namespace TurboHTTP.Tests.Middleware
             var restored = Jar(T0);
             restored.RestoreSnapshot(jar.CreateSnapshot(includeSessionCookies: true));
 
-            Assert.AreEqual("sid=deep; sid=root", Header(restored, "https://example.com/a", T0));
+            Assert.AreEqual("sid=deep; sid=root", Header(restored, "https://example.com/a"));
         }
 
         // ---- Expiry and session cookies ----
@@ -143,7 +148,7 @@ namespace TurboHTTP.Tests.Middleware
 
             jar.RestoreSnapshot(new[] { Entry(value: "old", expiresAtUtc: T0) });
 
-            Assert.AreEqual("sid=live", Header(jar, "https://example.com/", T0));
+            Assert.AreEqual("sid=live", Header(jar, "https://example.com/"));
         }
 
         [Test]
@@ -252,12 +257,12 @@ namespace TurboHTTP.Tests.Middleware
                 Entry(name: "after")
             }));
 
-            var header = Header(jar, "https://example.com/", T0);
+            var header = Header(jar, "https://example.com/");
             StringAssert.Contains("before=1", header);
             StringAssert.Contains("after=1", header);
 
             Assert.DoesNotThrow(() => Store(jar, "https://" + host + "/", "sid=1; Path=/"));
-            Assert.DoesNotThrow(() => Header(jar, "https://" + host + "/", T0));
+            Assert.DoesNotThrow(() => Header(jar, "https://" + host + "/"));
         }
 
         [Test]
@@ -281,10 +286,10 @@ namespace TurboHTTP.Tests.Middleware
             Store(jar, "https://example.com/", "sid=real; Path=/; Secure");
 
             jar.RestoreSnapshot(new[] { Entry(value: "planted"), Entry(value: "planted", path: "/a") });
-            Assert.AreEqual("sid=real", Header(jar, "https://example.com/a", T0));
+            Assert.AreEqual("sid=real", Header(jar, "https://example.com/a"));
 
             jar.RestoreSnapshot(new[] { Entry(value: "newer", secure: true) });
-            Assert.AreEqual("sid=newer", Header(jar, "https://example.com/a", T0));
+            Assert.AreEqual("sid=newer", Header(jar, "https://example.com/a"));
         }
 
         [Test]
@@ -317,7 +322,7 @@ namespace TurboHTTP.Tests.Middleware
             jar.RestoreSnapshot(new[] { Entry(value: "restored") });
 
             Assert.AreEqual(2, jar.Count);
-            StringAssert.Contains("sid=restored", Header(jar, "https://example.com/", T0));
+            StringAssert.Contains("sid=restored", Header(jar, "https://example.com/"));
         }
 
         [Test]
@@ -418,9 +423,9 @@ namespace TurboHTTP.Tests.Middleware
             jar.StoreFromSetCookieHeaders(new Uri(uri), setCookies);
         }
 
-        private static string Header(CookieJar jar, string uri, DateTime now)
+        private static string Header(CookieJar jar, string uri)
         {
-            return jar.GetCookieHeader(new Uri(uri), HttpMethod.GET, isCrossSiteRequest: false, utcNowOverride: now);
+            return jar.GetCookieHeader(new Uri(uri), HttpMethod.GET, isCrossSiteRequest: false);
         }
     }
 }
