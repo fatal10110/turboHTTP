@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Unity
 {
@@ -200,6 +201,140 @@ namespace TurboHTTP.Unity
         void Fail(Exception exception);
     }
 
+    /// <summary>
+    /// The callback of a <see cref="PostedWorkItem"/>. Pass a cached delegate and hand the per-call values over in
+    /// the three arguments, so posting allocates nothing. An exception it lets escape reaches whoever drains the queue.
+    /// </summary>
+    internal delegate void PostedWork(object owner, object callback, object state);
+
+    /// <summary>Told why a <see cref="PostedWorkItem"/>'s callback will never run.</summary>
+    internal delegate void PostedWorkFailed(object owner, object state, Exception exception);
+
+    /// <summary>
+    /// Reusable work item for fire-and-forget callbacks (#969): no completion source, closure or task per dispatch.
+    /// Whoever rents one hands it to exactly one of <see cref="MainThreadWorkQueue.Post"/>, <see cref="Execute"/> and
+    /// <see cref="Refuse"/> and does not touch it afterwards.
+    /// </summary>
+    /// <remarks>
+    /// Exactly one of the two callbacks is called. The item goes back to the pool just before that call, once its
+    /// values are read out, so a callback that posts again can reuse it, and nobody holds a result that a reuse
+    /// could overwrite.
+    /// </remarks>
+    internal sealed class PostedWorkItem : IMainThreadDispatchWorkItem
+    {
+        // Bounds what is kept, not what can be queued: past it an item is allocated and later dropped. ObjectPool
+        // scans the stored items on every return, so it stays small.
+        private const int PoolCapacity = 128;
+
+        internal static readonly ObjectPool<PostedWorkItem> Pool =
+            new ObjectPool<PostedWorkItem>(() => new PostedWorkItem(), PoolCapacity);
+
+        private static readonly WaitCallback RaiseQueuedFailure = item => ((PostedWorkItem)item).RaiseFailure();
+
+        // Written by the renting thread before the item is queued and read by the one thread that claimed it; the
+        // queue's lock and the thread pool order the two.
+        private PostedWork _run;
+        private PostedWorkFailed _fail;
+        private object _owner;
+        private object _callback;
+        private object _state;
+        private Exception _failure;
+
+        // 1 from the rent until the item runs, fails or is refused: a second completion does nothing.
+        private int _pending;
+
+        private PostedWorkItem()
+        {
+        }
+
+        public static PostedWorkItem Rent(
+            PostedWork run,
+            PostedWorkFailed fail,
+            object owner,
+            object callback,
+            object state)
+        {
+            if (run == null) throw new ArgumentNullException(nameof(run));
+            if (fail == null) throw new ArgumentNullException(nameof(fail));
+
+            var item = Pool.Rent();
+            item._run = run;
+            item._fail = fail;
+            item._owner = owner;
+            item._callback = callback;
+            item._state = state;
+            Volatile.Write(ref item._pending, 1);
+            return item;
+        }
+
+        public void Execute()
+        {
+            if (Interlocked.Exchange(ref _pending, 0) == 0)
+                return;
+
+            var run = _run;
+            var owner = _owner;
+            var callback = _callback;
+            var state = _state;
+            Release();
+
+            run(owner, callback, state);
+        }
+
+        /// <summary>
+        /// The queue gives up an item it had accepted (evicted, shed or shut down). The callback runs on the thread
+        /// pool: the caller may hold the dispatcher's lifecycle lock, and a callback that queues more work into a
+        /// full DropOldest queue would otherwise evict the next item inside this call, one stack level per item.
+        /// </summary>
+        public void Fail(Exception exception)
+        {
+            if (Interlocked.Exchange(ref _pending, 0) == 0)
+                return;
+
+            _failure = exception;
+            ThreadPool.UnsafeQueueUserWorkItem(RaiseQueuedFailure, this);
+        }
+
+        /// <summary>The item was never queued: the callback runs before this returns.</summary>
+        internal void Refuse(Exception exception)
+        {
+            if (Interlocked.Exchange(ref _pending, 0) == 0)
+                return;
+
+            _failure = exception;
+            RaiseFailure();
+        }
+
+        private void RaiseFailure()
+        {
+            var fail = _fail;
+            var owner = _owner;
+            var state = _state;
+            var failure = _failure;
+            Release();
+
+            try
+            {
+                fail(owner, state, failure);
+            }
+            catch
+            {
+                // Intentionally ignored, as in TryFailWorkItem: escaping a thread-pool callback ends the process.
+            }
+        }
+
+        private void Release()
+        {
+            _run = null;
+            _fail = null;
+            _owner = null;
+            _callback = null;
+            _state = null;
+            _failure = null;
+            Pool.Return(this);
+        }
+    }
+
     internal readonly struct MainThreadDequeuedWorkItem
     {
         public MainThreadDequeuedWorkItem(
@@ -360,94 +495,8 @@ namespace TurboHTTP.Unity
             }
 
             var waitTimedOut = false;
-            while (true)
+            while (!TryEnqueueUser(workItem, lifecycle, waitTimedOut, out var waiter, out var waitTimeout))
             {
-                LinkedListNode<TaskCompletionSource<bool>> waiter = null;
-                var waitTimeout = TimeSpan.Zero;
-                IMainThreadDispatchWorkItem droppedWorkItem = null;
-
-                lock (_gate)
-                {
-                    EnsureAcceptingWork_NoLock();
-
-                    if (_userQueue.Count < _userQueueCapacity)
-                    {
-                        EnqueueUser_NoLock(workItem, lifecycle);
-                        return;
-                    }
-
-                    switch (_backpressurePolicy)
-                    {
-                        case MainThreadBackpressurePolicy.Reject:
-                            if (lifecycle)
-                            {
-                                EnqueueLifecycleBehindUserWork_NoLock(workItem);
-                                return;
-                            }
-
-                            _rejectedItems++;
-                            throw new MainThreadDispatchRejectedException(
-                                MainThreadDispatchRejectionReason.QueueFull,
-                                "MainThreadDispatcher queue is full and rejected new user work.");
-
-                        case MainThreadBackpressurePolicy.DropOldest:
-                            {
-                                if (_userQueue.Count > 0)
-                                {
-                                    var dropped = DequeueUser_NoLock();
-                                    if (dropped.IsLifecycle)
-                                    {
-                                        MoveToLifecycleLane_NoLock(dropped);
-                                    }
-                                    else
-                                    {
-                                        droppedWorkItem = dropped.WorkItem;
-                                        _droppedItems++;
-                                    }
-                                }
-
-                                EnqueueUser_NoLock(workItem, lifecycle);
-                                SignalSpaceWaiter_NoLock();
-                                break;
-                            }
-
-                        case MainThreadBackpressurePolicy.Wait:
-                        default:
-                            if (lifecycle && (waitTimedOut || _spaceWaiters.Count >= _maxPendingWaiters))
-                            {
-                                EnqueueLifecycleBehindUserWork_NoLock(workItem);
-                                return;
-                            }
-
-                            if (_spaceWaiters.Count >= _maxPendingWaiters)
-                            {
-                                _rejectedItems++;
-                                throw new MainThreadDispatchRejectedException(
-                                    MainThreadDispatchRejectionReason.WaiterLimitReached,
-                                    "MainThreadDispatcher queue is full and waiter limit was reached.");
-                            }
-
-                            _waitedItems++;
-                            waiter = _spaceWaiters.AddLast(new TaskCompletionSource<bool>(
-                                TaskCreationOptions.RunContinuationsAsynchronously));
-                            waitTimeout = _waitTimeout;
-                            break;
-                    }
-                }
-
-                if (droppedWorkItem != null)
-                {
-                    TryFailWorkItem(
-                        droppedWorkItem,
-                        new MainThreadDispatchRejectedException(
-                            MainThreadDispatchRejectionReason.DroppedOldest,
-                            "MainThreadDispatcher dropped oldest queued user work due to backpressure."));
-                    return;
-                }
-
-                if (waiter == null)
-                    return;
-
                 try
                 {
                     await WaitForQueueSpaceAsync(waiter, waitTimeout, cancellationToken).ConfigureAwait(false);
@@ -458,6 +507,146 @@ namespace TurboHTTP.Unity
                     waitTimedOut = true;
                 }
             }
+        }
+
+        /// <summary>
+        /// Queues fire-and-forget user work without a task (#969). The queue owns <paramref name="workItem"/> from
+        /// here on: it runs in queue order, or its failure callback gets the exception that
+        /// <see cref="EnqueueAsync"/> would have thrown or handed to <see cref="IMainThreadDispatchWorkItem.Fail"/>.
+        /// Allocates nothing, except where the policy refuses, evicts or, under Wait, makes the item wait for space.
+        /// </summary>
+        public void Post(PostedWorkItem workItem)
+        {
+            if (workItem == null) throw new ArgumentNullException(nameof(workItem));
+
+            LinkedListNode<TaskCompletionSource<bool>> waiter;
+            TimeSpan waitTimeout;
+            try
+            {
+                if (TryEnqueueUser(workItem, lifecycle: false, waitTimedOut: false, out waiter, out waitTimeout))
+                    return;
+            }
+            catch (Exception ex)
+            {
+                workItem.Refuse(ex);
+                return;
+            }
+
+            // Owned by the waiter list, which MaxPendingWaiters bounds: a free slot, the wait timeout or FailAll
+            // ends the wait, and every outcome reaches the item, so the task never faults.
+            _ = PostWhenSpaceAsync(workItem, waiter, waitTimeout);
+        }
+
+        private async Task PostWhenSpaceAsync(
+            PostedWorkItem workItem,
+            LinkedListNode<TaskCompletionSource<bool>> waiter,
+            TimeSpan waitTimeout)
+        {
+            try
+            {
+                await WaitForQueueSpaceAsync(waiter, waitTimeout, CancellationToken.None).ConfigureAwait(false);
+                await EnqueueAsync(workItem, MainThreadDispatcherWorkKind.User, CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // Both calls throw only while the item is not queued.
+                workItem.Refuse(ex);
+            }
+        }
+
+        // One attempt to queue user work: true when the queue took the item, false when the caller has to wait on
+        // waiter and try again. Throws when the item is turned away.
+        private bool TryEnqueueUser(
+            IMainThreadDispatchWorkItem workItem,
+            bool lifecycle,
+            bool waitTimedOut,
+            out LinkedListNode<TaskCompletionSource<bool>> waiter,
+            out TimeSpan waitTimeout)
+        {
+            waiter = null;
+            waitTimeout = TimeSpan.Zero;
+            IMainThreadDispatchWorkItem droppedWorkItem = null;
+
+            lock (_gate)
+            {
+                EnsureAcceptingWork_NoLock();
+
+                if (_userQueue.Count < _userQueueCapacity)
+                {
+                    EnqueueUser_NoLock(workItem, lifecycle);
+                    return true;
+                }
+
+                switch (_backpressurePolicy)
+                {
+                    case MainThreadBackpressurePolicy.Reject:
+                        if (lifecycle)
+                        {
+                            EnqueueLifecycleBehindUserWork_NoLock(workItem);
+                            return true;
+                        }
+
+                        _rejectedItems++;
+                        throw new MainThreadDispatchRejectedException(
+                            MainThreadDispatchRejectionReason.QueueFull,
+                            "MainThreadDispatcher queue is full and rejected new user work.");
+
+                    case MainThreadBackpressurePolicy.DropOldest:
+                        {
+                            if (_userQueue.Count > 0)
+                            {
+                                var dropped = DequeueUser_NoLock();
+                                if (dropped.IsLifecycle)
+                                {
+                                    MoveToLifecycleLane_NoLock(dropped);
+                                }
+                                else
+                                {
+                                    droppedWorkItem = dropped.WorkItem;
+                                    _droppedItems++;
+                                }
+                            }
+
+                            EnqueueUser_NoLock(workItem, lifecycle);
+                            SignalSpaceWaiter_NoLock();
+                            break;
+                        }
+
+                    case MainThreadBackpressurePolicy.Wait:
+                    default:
+                        if (lifecycle && (waitTimedOut || _spaceWaiters.Count >= _maxPendingWaiters))
+                        {
+                            EnqueueLifecycleBehindUserWork_NoLock(workItem);
+                            return true;
+                        }
+
+                        if (_spaceWaiters.Count >= _maxPendingWaiters)
+                        {
+                            _rejectedItems++;
+                            throw new MainThreadDispatchRejectedException(
+                                MainThreadDispatchRejectionReason.WaiterLimitReached,
+                                "MainThreadDispatcher queue is full and waiter limit was reached.");
+                        }
+
+                        _waitedItems++;
+                        waiter = _spaceWaiters.AddLast(new TaskCompletionSource<bool>(
+                            TaskCreationOptions.RunContinuationsAsynchronously));
+                        waitTimeout = _waitTimeout;
+                        return false;
+                }
+            }
+
+            if (droppedWorkItem != null)
+            {
+                TryFailWorkItem(
+                    droppedWorkItem,
+                    new MainThreadDispatchRejectedException(
+                        MainThreadDispatchRejectionReason.DroppedOldest,
+                        "MainThreadDispatcher dropped oldest queued user work due to backpressure."));
+            }
+
+            return true;
         }
 
         public bool TryDequeue(out MainThreadDequeuedWorkItem dequeuedItem)

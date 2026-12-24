@@ -834,7 +834,7 @@ namespace TurboHTTP.Unity
 
     /// <summary>
     /// The real <see cref="ITempRootPlatform"/>: Unity's paths, and on Android players the
-    /// activity's <c>getCacheDir()</c> queried through <see cref="Mobile.Android.AndroidJniThread"/>
+    /// activity's <c>getCacheDir()</c> queried through <c>AndroidJniThread</c>
     /// (inline on the main thread, which Unity keeps attached to the Java VM).
     /// </summary>
     internal sealed class UnityTempRootPlatform : ITempRootPlatform

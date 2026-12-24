@@ -7,7 +7,9 @@ using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Testing;
 using TurboHTTP.Unity.Mobile;
+#if UNITY_ANDROID || UNITY_EDITOR
 using TurboHTTP.Unity.Mobile.Android;
+#endif
 
 namespace TurboHTTP.Tests.Core
 {
@@ -184,6 +186,7 @@ namespace TurboHTTP.Tests.Core
             });
         }
 
+#if UNITY_ANDROID || UNITY_EDITOR
         [Test]
         public void AndroidQueue_DeduplicatesWorkId()
         {
@@ -198,6 +201,7 @@ namespace TurboHTTP.Tests.Core
             Assert.IsTrue(bridge.TryMarkReplayComplete("same-key"));
             Assert.IsTrue(bridge.TryEnqueueDeferredWork("same-key"));
         }
+#endif
 
         [Test]
         public void ClientSendAsync_PreservesQueuedBackgroundException()

@@ -5,7 +5,9 @@ using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.JSON;
 using TurboHTTP.Transport;
+#if UNITY_ANDROID || UNITY_EDITOR
 using TurboHTTP.Unity.Mobile.Android;
+#endif
 using TurboHTTP.WebSocket;
 using TurboHTTP.WebSocket.Transport;
 
@@ -27,7 +29,9 @@ namespace TurboHTTP.Tests.NoBootstrap
             RawSocketTransport.EnsureRegistered();
             RawSocketWebSocketTransport.EnsureRegistered();
             JsonModuleRegistration.EnsureRegistered();
+#if UNITY_ANDROID || UNITY_EDITOR
             AndroidCleartextTrafficPolicy.EnsureRegistered();
+#endif
         }
 
         [Test]
