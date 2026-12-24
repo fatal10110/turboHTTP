@@ -125,7 +125,10 @@ fails with `UHttpException` (`UHttpErrorType.InvalidRequest`).
 host (RFC 6265 section 5.4). Other headers, such as an `X-Api-Key` set by the caller or as a default,
 are forwarded to every hop unless you name them as origin-bound. A named header is removed from a hop
 to another origin, and `DefaultHeadersInterceptor` does not add it back as a default there, in either
-interceptor order. Name the headers for the whole client in the constructor, or per request with
+interceptor order. A hop to another origin also leaves request trailers (`WithRequestTrailers`) with these
+names, and `Authorization`, `Proxy-Authorization` and `Cookie` trailers, out of the `Trailer` field and the
+trailer section, and so does every later hop, also one back to the first origin. Name the headers for the
+whole client in the constructor, or per request with
 `RequestMetadataKeys.CrossOriginStrippedHeaders` (a `string` or any `IEnumerable<string>`; names match
 case-insensitively):
 
@@ -270,7 +273,7 @@ The `504` answer to `only-if-cached` gets no member. The member never contains t
 
 **Clock.** Freshness and `Age` use the later of the wall clock and a monotonic clock measured from when this process stored the entry, so moving the device clock back neither extends an entry's freshness nor lowers its `Age`.
 
-**Disposal.** `CacheInterceptor` implements `IDisposable` and `IAsyncDisposable`. Stores, stale-while-revalidate revalidations and invalidations continue in the background after the response reaches the caller. `Dispose()` cancels them and disposes a storage the interceptor created itself once they have drained (at most 5 seconds). `await DisposeAsync()` waits for that drain. A storage you pass in through `CachePolicy.Storage` stays yours: dispose it after `DisposeAsync` has completed, so no background store reaches a disposed storage.
+**Disposal.** `CacheInterceptor` implements `IDisposable` and `IAsyncDisposable`. Stores, stale-while-revalidate revalidations and invalidations continue in the background after the response reaches the caller. `Dispose()` cancels them, with one exception: the removals for an unsafe method (POST, PUT, PATCH, DELETE) that got a non-error response are cancelled only in a storage the interceptor created itself. In a storage you pass in through `CachePolicy.Storage` they still run, also when that response arrives after the dispose, because another interceptor may use the storage (RFC 9111 section 4.4). The removals of `InvalidateAsync` and `ClearAsync` are cancelled in any storage. A storage the interceptor created is disposed once the background work has drained (at most 5 seconds), and `await DisposeAsync()` waits for that drain. A storage you pass in stays yours: dispose it after `DisposeAsync` has completed and the unsafe requests in flight have finished, so that no background store or removal reaches a disposed storage.
 
 **Custom storage.** The interceptor never calls an `ICacheStorage` while it holds one of its own locks. Writes and removals of one cache key run one at a time, in order, so a slow or blocking storage call delays only the requests of its own key. An entry returned by `MemoryCacheStorage.GetAsync` is read-only; use `CacheEntry.Clone()` to get one you can change.
 
