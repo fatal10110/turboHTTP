@@ -17,7 +17,6 @@ namespace TurboHTTP.Observability
         private readonly LoggingInterceptor.LogLevel _logLevel;
         private readonly bool _logHeaders;
         private readonly bool _logBody;
-        private readonly bool _redactSensitiveHeaders;
         private readonly RedactionPolicy _redactionPolicy;
         private readonly TimeSpan _started;
 
@@ -37,7 +36,6 @@ namespace TurboHTTP.Observability
             LoggingInterceptor.LogLevel logLevel,
             bool logHeaders,
             bool logBody,
-            bool redactSensitiveHeaders,
             RedactionPolicy redactionPolicy,
             TimeSpan started)
         {
@@ -48,7 +46,6 @@ namespace TurboHTTP.Observability
             _logLevel = logLevel;
             _logHeaders = logHeaders;
             _logBody = logBody;
-            _redactSensitiveHeaders = redactSensitiveHeaders;
             _redactionPolicy = redactionPolicy ?? throw new ArgumentNullException(nameof(redactionPolicy));
             _started = started;
         }
@@ -76,10 +73,7 @@ namespace TurboHTTP.Observability
 
             if (_logLevel >= LoggingInterceptor.LogLevel.Detailed && _logHeaders)
             {
-                builder.Append(LoggingInterceptor.FormatResponseHeaders(
-                    headers,
-                    _redactSensitiveHeaders,
-                    _redactionPolicy));
+                builder.Append(LoggingInterceptor.FormatResponseHeaders(headers, _redactionPolicy));
             }
 
             _log(GetLogPrefix() + builder);
