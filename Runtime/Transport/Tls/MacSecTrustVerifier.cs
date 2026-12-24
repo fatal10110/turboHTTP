@@ -60,6 +60,11 @@ namespace TurboHTTP.Transport.Tls
         internal static CertificateVerificationResult Evaluate(
             byte[][] chainDer, string host, DateTime verificationTimeUtc, byte[][] testAnchors)
         {
+            // The iOS bridge returns kTurboTrustBridgeError for an empty chain or host; here each has its
+            // own detail (#1683). Both report Invalid and return before SecTrust runs, so neither can
+            // accept a chain. ServerCertificateVerifier.Verify and PlatformVerifierRunner.Run reject both
+            // inputs first. The bridge also caps the chain at 16 certificates; here only the limit of
+            // ServerCertificateVerifier.MaxChainLength (10), applied before either verifier, bounds it.
             if (chainDer == null || chainDer.Length == 0)
                 return CertificateVerificationResult.Rejected(CertificateVerificationStatus.Invalid, "empty certificate chain");
             if (string.IsNullOrEmpty(host))
@@ -131,6 +136,11 @@ namespace TurboHTTP.Transport.Tls
             if (osStatus != 0)
                 return AppleTrustVerifier.ResultBridgeError;
 
+            // macOS only (#1683): loopback fixtures run this verifier with their own roots, while the iOS
+            // bridge has no anchor option. With anchors, a chain to a test root is trusted although the
+            // system store rejects it, by design and only in test and harness builds: in a shipped build
+            // SnapshotTestTrustAnchors is always empty (#924), so this block is never entered and the
+            // system trust store decides, as on iOS.
             if (testAnchors != null && testAnchors.Length > 0)
             {
                 IntPtr anchors = CreateCertificateArray(testAnchors, callBacks, owned);
@@ -241,7 +251,10 @@ namespace TurboHTTP.Transport.Tls
             return array;
         }
 
-        // The built chain, leaf first, or null on any inconsistency.
+        // The built chain, leaf first, or null on any inconsistency. The cap is MaxPathLength (11); the iOS
+        // bridge copies up to 16 (kTurboTrustMaxCertificates) and AppleTrustVerifier.ReadPath applies the 11
+        // (#1683). Both reject a longer path, with different details. The cap cannot accept a chain SecTrust
+        // rejects: it runs only after a trusted evaluation, and a longer path is rejected, not truncated.
         private static byte[][] ReadPath(IntPtr trust, List<IntPtr> owned)
         {
             IntPtr chain = IntPtr.Zero;

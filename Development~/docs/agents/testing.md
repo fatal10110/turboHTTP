@@ -142,8 +142,12 @@ The required check `ci` needs the `unit` job, which runs the engine-free part of
   (default transports, the JSON bridge, the BouncyCastle provider); `JsonUtilitySerializer` stays
   unregistered (native engine code).
 - **Run it locally:** `'Tools~/unit-tests/run.sh'` (add `--no-shadow-build` to reuse `.build/shadow`,
-  `--filter 'FullyQualifiedName~CookieJar'` to narrow). Exit 0 pass, 1 failure, 2 usage, 3 dotnet missing;
+  `--filter 'FullyQualifiedName~CookieJar'` to narrow, `--shard http2|rest` for one CI half).
+  Exit 0 pass, 1 failure, 2 usage, 3 dotnet missing;
   TRX results in `.build/unit/results`. About 2 minutes for the tests after the build on a 4-core box.
+- **Two CI jobs:** `unit (http2)` runs the `TurboHTTP.Tests.Transport.Http2` namespace, about half of the test
+  time; `unit (rest)` runs every other test and the shipped-build project. `rest` is the complement of `http2`,
+  so a new test always runs in one of them.
 - **Not covered here:** `[UnityTest]` coroutines, engine objects, Mono- or IL2CPP-specific behavior, the
   `ExternalNetwork` category and the `Tests/Editor` assembly. The asmdef and `link.xml` text invariants in
   `Tests/Editor` (`ModuleAutoReferenceTests`, `TurboHttpLinkerProcessorTests`) stay host-editor only; `check_repo.py`
