@@ -306,6 +306,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Trailer` field.
 - Canceling the token of `DecoderRegistry.WarmupImageDecodersAsync` or `WarmupAudioDecodersAsync` while a decoder
   warms up cancels the returned task. Before, it logged "decoder warmup failed" and could complete successfully.
+- A redirect to another origin no longer sends trailers named `Authorization`, `Proxy-Authorization`, `Cookie` or
+  listed in `CrossOriginStrippedHeaders`, on that hop or a later one. Before, the hop removed these names from the
+  header fields but still announced and sent them as request trailers.
+- Record mode fails a recording when a `gzip` or `deflate`-coded response that it has to decode (JSON, form,
+  multipart or no `Content-Type`) is cut or fails its checksum. Before, what decoded could be stored as a complete,
+  shorter body.
+- Disposing a `CacheInterceptor` no longer cancels the invalidations of an unsafe method in a storage passed in
+  through `CachePolicy.Storage`, so another interceptor over it does not keep serving the invalidated response.
+  Dispose such a storage after `DisposeAsync` has completed and the unsafe requests in flight have finished.
+- A form body with a sensitive field and without a media type is now redacted by recordings, the HTTP Monitor and
+  the error-body copy in `UHttpError.ResponseBody`. A recording made before may hold the secret, and a schema
+  version 2 one with such a request body no longer matches strictly: record it again.
 
 ## [1.1.1] - 2026-12-14
 
