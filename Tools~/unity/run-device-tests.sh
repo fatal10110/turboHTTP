@@ -839,7 +839,10 @@ suspend_thaw() {
 # shellcheck disable=SC2317,SC2329  # called by the EXIT trap
 suspend_abort() {
   set +e
-  trap '' INT TERM HUP PIPE  # a second Ctrl-C must not leave the player stopped
+  # A second Ctrl-C must not leave the player stopped. A handler that does nothing, not '': an ignored signal stays
+  # ignored in the children, and a timeout that leaves it so (seen on the Ubuntu 26.04 CI runner) then cannot end a
+  # hung adb call.
+  trap : INT TERM HUP PIPE
   suspend_thaw
 }
 # One cycle ($1: "c/n", $2: seconds in the background). Fails when the driver must not go on: no player to stop, one

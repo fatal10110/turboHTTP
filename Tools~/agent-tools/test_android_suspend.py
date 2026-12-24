@@ -85,6 +85,18 @@ esac
 assert dev.ADB.count(devlog.MAIN_CASE) == 1
 ADB = dev.ADB.replace(devlog.MAIN_CASE, "\n" + PLAYER + devlog.MAIN_CASE)
 
+# A timeout that, unlike GNU's, does not reset an ignored signal for its command before sending SIGTERM.
+TIMEOUT = """#!/usr/bin/env python3
+import subprocess, sys
+command = subprocess.Popen(sys.argv[2:])
+try:
+    sys.exit(command.wait(float(sys.argv[1])))
+except subprocess.TimeoutExpired:
+    command.terminate()
+    command.wait()
+    sys.exit(124)
+"""
+
 STOP = f"shell run-as {dev.PKG} kill -STOP 26650"
 CONT = f"shell run-as {dev.PKG} kill -CONT 26650"
 HOME = "shell input keyevent KEYCODE_HOME"
@@ -260,6 +272,13 @@ class SuspendCycleTests(unittest.TestCase):
         self.assert_names_the_resume_command(result.stderr)
         self.assertEqual(self.calls("adb").count(STOP), 1, "no STOP starts after the deadline")
         self.assertIn(CONT, self.calls("adb"))
+
+    def test_the_resume_on_exit_stays_bounded_when_timeout_keeps_ignored_signals(self):
+        self.write_exe(self.root / "bin" / "timeout", TIMEOUT)
+        result, out = self.run_suspend(TURBOHTTP_DEVICE_SHELL_CHECKS="2",
+                                       PATH=f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}", **self.HUNG)
+        self.assertEqual(result.returncode, 6, out)
+        self.assert_names_the_resume_command(result.stderr)
 
     def test_ctrl_c_with_a_hung_adb_gives_up_and_names_the_command(self):
         proc, alive, stopped = self.start_suspend(signal.SIGINT, **self.HUNG)
