@@ -337,8 +337,8 @@ namespace TurboHTTP.Testing
             return 0L;
         }
 
-        // Recording files and redacted bodies are walked as the LiteJson tree, so they go through the
-        // bridge's document model, never through the replaceable JsonSerializer.Default (#1034).
+        // Recording files are walked as the LiteJson tree, so they go through the bridge's document model,
+        // never through the replaceable JsonSerializer.Default (#1034).
         private static string SerializeJson(object value)
         {
             var bridge = ProjectJsonBridge.GetRequiredDom("RecordReplayTransport serialization");
@@ -352,8 +352,8 @@ namespace TurboHTTP.Testing
             }
         }
 
-        // maxInputBytes raises the parser's 16 MiB cap to the size of input already held in memory (a
-        // recording file, a body bounded by MaxRecordBytes) so whatever Record wrote, Replay loads (#1084).
+        // maxInputBytes raises the parser's 16 MiB cap to the size of a recording file already held in memory,
+        // so whatever Record wrote, Replay loads (#1084).
         private static object DeserializeJson(string json, int maxInputBytes)
         {
             var bridge = ProjectJsonBridge.GetRequiredDom("RecordReplayTransport deserialization");
