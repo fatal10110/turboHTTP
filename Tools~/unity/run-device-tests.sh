@@ -2,7 +2,9 @@
 # Runs TurboHTTP's PlayMode suite ON A CONNECTED ANDROID DEVICE (#99): the Unity Test Runner builds an
 # IL2CPP player of a throwaway test project that consumes a synced copy of this package, deploys it over
 # adb and collects the results through the player connection, or, when that connection never comes up,
-# from the NUnit XML the player writes on the device (pulled over adb).
+# from the NUnit XML the player writes on the device (pulled over adb). The device log of the run is kept as
+# <cache>/logcat-Android-<tag>-<ts>.txt, polled from the launch to the end; without --serial also while Unity
+# holds the run (#1220).
 #
 #   UNITY_PATH=<Unity 2022.3 editor binary> \
 #     Tools~/unity/run-device-tests.sh [--stripping Low|High] [--arch arm64|armv7|x86_64] [--serial <adb serial>]
@@ -605,11 +607,123 @@ adbr logcat -b events -c >/dev/null || true
 # Emulator logcat buffers hold 256 KB, far less than a full run logs; a larger one keeps a crash readable.
 adbr logcat -G 16M >/dev/null || true
 
+# The device log of the run (#419): a full suite logs far more than the 16M ring buffer holds, so one dump at the
+# end keeps only its last part. Each poll appends what was logged since the newest timestamp already in the file
+# (logcat -t <epoch time>, which implies -d and includes that timestamp, so the lines of that timestamp already
+# written are dropped). The first poll returns everything since the logcat -c before the launch. Every poll is a
+# bounded adb call, never a log stream. The wait below polls in the foreground. Without --serial, Unity holds the
+# run for most of its length, so a background loop polls while Unity runs (#1220): the script stops it when Unity
+# returns and kills it on every other way out.
+devlog="$cache/logcat-Android-$tag-$ts.txt"
+devlog_since=""; devlog_edge=""; devlog_polls=0; devlog_stamped=$'(^|\n) *[0-9]+\\.[0-9]+ '
+poll_devlog() {
+  local chunk rc=0 res
+  if [ -n "$devlog_since" ]; then
+    chunk="$(adbr logcat -v epoch -b main -b system -b crash -b events -t "$devlog_since")" || rc=$?
+  else
+    chunk="$(adbr logcat -d -v epoch -b main -b system -b crash -b events)" || rc=$?
+  fi
+  # A failed poll (adb or interop outage, emulator gone) loses nothing still in the ring: the next one asks again.
+  [ "$rc" = 0 ] || return 0
+  # Only epoch-stamped lines are an answer: a logcat without -v epoch (before Android 7) prints its usage error, on
+  # stdout through adb without the shell protocol, and the end-of-run dump below takes over.
+  [[ "$chunk" =~ $devlog_stamped ]] || return 0
+  devlog_polls=$((devlog_polls + 1))
+  # awk appends the new lines to the devlog and prints the newest timestamp, then the lines written with it.
+  res="$(printf '%s\n' "$chunk" | DEVLOG_EDGE="$devlog_edge" awk -v since="$devlog_since" -v out="$devlog" '
+    BEGIN { last = since; n = 0
+            if (since != "") { k = split(ENVIRON["DEVLOG_EDGE"], e, "\n")
+                               for (i = 1; i <= k; i++) if (e[i] != "") { seen[e[i]] = 1; edge[++n] = e[i] } } }
+    /^--------- / { next }
+    $1 ~ /^[0-9]+\.[0-9]+$/ {
+      if (since != "" && $1 + 0 < since + 0) next
+      if ($1 == since && ($0 in seen)) next
+      if ($1 != last) { n = 0; last = $1 }
+      edge[++n] = $0
+    }
+    { print >> out }
+    END { print last; for (i = 1; i <= n; i++) print edge[i] }')" || return 0
+  devlog_since="${res%%$'\n'*}"
+  devlog_edge=""
+  case "$res" in *$'\n'*) devlog_edge="${res#*$'\n'}" ;; esac
+}
+# The last poll, up to the end of the run. When no poll got an answer, one end-of-run dump is the fallback.
+end_devlog() {
+  poll_devlog
+  if [ "$devlog_polls" = 0 ]; then
+    adbr logcat -d -b main -b system -b crash -b events > "$devlog" || true
+  fi
+}
+# Names the kept log with its heartbeat summary and, without results, its crash lines; an empty log is removed
+# unless $1 is 1.
+report_devlog() {
+  if [ "$1" != 1 ] && [ ! -s "$devlog" ]; then rm -f "$devlog"; return 0; fi
+  echo "run-device-tests: device log $devlog"
+  # Reporting only (#1297): a stalled run keeps its exit code, but its STALL SUSPECTED line says to rerun it.
+  python3 "$repo/Tools~/unity/summarize_heartbeats.py" --prefix "run-device-tests: " "$devlog" || true
+  if [ ! -s "$xml" ]; then
+    grep -E "Fatal signal|FATAL EXCEPTION|DEBUG +: |lowmemorykiller|lmkd|am_proc_died|am_kill|Process $pkg_id .*died" "$devlog" | head -20 || true
+  fi
+}
+
+# The poll loop beside Unity, run in its own process group (set -m), so one signal ends it together with the adb
+# call or the sleep it is in. It hands the poll position back through $devlog.state when $devlog.stop appears.
+devlog_loop=""
+# False once $devlog.stop appears, and when the script is gone without running its trap (SIGKILL; $$ is its pid).
+devlog_loop_wanted() { [ ! -e "$devlog.stop" ] && kill -0 "$$" 2>/dev/null; }
+poll_devlog_loop() {
+  local waited
+  # A failed poll is asked again by the next one: no WSL outage back-off here.
+  win=0
+  # GNU timeout(1) moves to a process group of its own, out of the reach of that signal, unless --foreground.
+  [ "${adb_timeout[0]:-}" != timeout ] || adb_timeout=(timeout --foreground 120)
+  while devlog_loop_wanted; do
+    poll_devlog
+    for ((waited = 0; waited < device_poll_s; waited++)); do
+      devlog_loop_wanted || break
+      sleep 1
+    done
+  done
+  printf '%s\n%s\n%s\n' "$devlog_since" "$devlog_polls" "$devlog_edge" > "$devlog.state"
+}
+# Every way out while the loop runs: exit inside wsl_unity_launch, Ctrl-C, a fatal signal (bash runs EXIT then).
+# shellcheck disable=SC2317,SC2329  # called by the EXIT trap
+abort_devlog_loop() {
+  [ -n "$devlog_loop" ] || return 0
+  kill -KILL -- "-$devlog_loop" 2>/dev/null || true
+  wait "$devlog_loop" 2>/dev/null || true
+  devlog_loop=""
+  rm -f "$devlog.stop" "$devlog.state"
+  [ ! -s "$devlog" ] || echo "run-device-tests: device log $devlog"
+}
+start_devlog_loop() {
+  trap abort_devlog_loop EXIT
+  # Without this trap bash goes on after a Ctrl-C that Unity handled by exiting.
+  trap 'exit 130' INT
+  set -m
+  poll_devlog_loop </dev/null >/dev/null 2>&1 &
+  devlog_loop=$!
+  set +m
+}
+# Unity returned: lets the poll in flight finish, so every line is written once.
+stop_devlog_loop() {
+  : > "$devlog.stop"
+  wait "$devlog_loop" || true
+  devlog_loop=""
+  trap - EXIT INT
+  if [ -s "$devlog.state" ]; then
+    { IFS= read -r devlog_since; IFS= read -r devlog_polls; devlog_edge="$(cat)"; } < "$devlog.state"
+  fi
+  rm -f "$devlog.stop" "$devlog.state"
+}
+
 code=0
 if [ "$skip_build" = 0 ]; then
+  if [ -z "$serial" ]; then start_devlog_loop; fi
   # A Unity.exe that did not start (no log) is retried, then exit 5: never reported as a build error (#355).
   wsl_unity_launch run-device-tests "$log" "$unity" "${args[@]}"
   code="$unity_code"
+  if [ -z "$serial" ]; then stop_devlog_loop; fi
 fi
 
 # --serial: Unity only built the APK; install it on the chosen device and launch it. The test player runs
@@ -668,46 +782,6 @@ if [ -n "$serial" ]; then
   fi
   echo "run-device-tests: installed and launched on $serial"
 fi
-
-# The device log of the run (#419), polled through the wait below: a full suite logs far more than the 16M ring
-# buffer holds, so one dump at the end keeps only its last part. Each poll appends what was logged since the newest
-# timestamp already in the file (logcat -t <epoch time>, which implies -d and includes that timestamp, so the lines
-# of that timestamp already written are dropped). Every poll is a foreground adb call bounded like any other, so no
-# log process runs in the background and none can outlive the script (Ctrl-C, exit 2, emulator gone). The first
-# poll returns everything since the logcat -c before the launch.
-devlog="$cache/logcat-Android-$tag-$ts.txt"
-devlog_since=""; devlog_edge=""; devlog_polls=0; devlog_stamped=$'(^|\n) *[0-9]+\\.[0-9]+ '
-poll_devlog() {
-  local chunk rc=0 res
-  if [ -n "$devlog_since" ]; then
-    chunk="$(adbr logcat -v epoch -b main -b system -b crash -b events -t "$devlog_since")" || rc=$?
-  else
-    chunk="$(adbr logcat -d -v epoch -b main -b system -b crash -b events)" || rc=$?
-  fi
-  # A failed poll (adb or interop outage, emulator gone) loses nothing still in the ring: the next one asks again.
-  [ "$rc" = 0 ] || return 0
-  # Only epoch-stamped lines are an answer: a logcat without -v epoch (before Android 7) prints its usage error, on
-  # stdout through adb without the shell protocol, and the end-of-run dump below takes over.
-  [[ "$chunk" =~ $devlog_stamped ]] || return 0
-  devlog_polls=$((devlog_polls + 1))
-  # awk appends the new lines to the devlog and prints the newest timestamp, then the lines written with it.
-  res="$(printf '%s\n' "$chunk" | DEVLOG_EDGE="$devlog_edge" awk -v since="$devlog_since" -v out="$devlog" '
-    BEGIN { last = since; n = 0
-            if (since != "") { k = split(ENVIRON["DEVLOG_EDGE"], e, "\n")
-                               for (i = 1; i <= k; i++) if (e[i] != "") { seen[e[i]] = 1; edge[++n] = e[i] } } }
-    /^--------- / { next }
-    $1 ~ /^[0-9]+\.[0-9]+$/ {
-      if (since != "" && $1 + 0 < since + 0) next
-      if ($1 == since && ($0 in seen)) next
-      if ($1 != last) { n = 0; last = $1 }
-      edge[++n] = $0
-    }
-    { print >> out }
-    END { print last; for (i = 1; i <= n; i++) print edge[i] }')" || return 0
-  devlog_since="${res%%$'\n'*}"
-  devlog_edge=""
-  case "$res" in *$'\n'*) devlog_edge="${res#*$'\n'}" ;; esac
-}
 
 # Stall evidence (#1297): while the player's newest TURBOHTTP_DEVICE_HEARTBEAT is flagged (summarize_heartbeats.py
 # --live: guest stall, thread-pool starvation, blocked main thread, or heartbeats gone silent), take the host load,
@@ -798,7 +872,7 @@ check_progress() {
 stop_reason=""
 if [ ! -f "$xml" ]; then
   echo "run-device-tests: no results over the player connection; waiting for the device-side result file"
-  : > "$devlog"
+  : >> "$devlog"
   deadline=$(( $(date +%s) + ${TURBOHTTP_DEVICE_TEST_WAIT_MIN:-120} * 60 ))
   left=0; gone=0; unknown=0; found=0; mute=0
   wait_start="$(date +%s)"
@@ -869,29 +943,20 @@ if [ ! -f "$xml" ]; then
   if [ -s "$xml" ]; then adbr shell am force-stop "$pkg_id" >/dev/null || true; fi
   if [ "$reachable" = 1 ]; then
     adbr logcat -d -s Unity:V | grep -E "TURBOHTTP_DEVICE_(RUN|FAIL)" | sed 's/^/  device: /' | head -60 || true
-    # The last poll, up to the end of the run. When no poll got an answer, one end-of-run dump is the fallback.
-    poll_devlog
-    if [ "$devlog_polls" = 0 ]; then
-      adbr logcat -d -b main -b system -b crash -b events > "$devlog" || true
-    fi
+    end_devlog
   fi
   # Keep the device log of every run: the device (an emulator) may be gone afterwards, and a device that left
   # adb still leaves what the polls took before it went.
-  if [ "$reachable" = 1 ] || [ -s "$devlog" ]; then
-    echo "run-device-tests: device log $devlog"
-    # Reporting only (#1297): a stalled run keeps its exit code, but its STALL SUSPECTED line says to rerun it.
-    python3 "$repo/Tools~/unity/summarize_heartbeats.py" --prefix "run-device-tests: " "$devlog" || true
-    if [ ! -s "$xml" ]; then
-      grep -E "Fatal signal|FATAL EXCEPTION|DEBUG +: |lowmemorykiller|lmkd|am_proc_died|am_kill|Process $pkg_id .*died" "$devlog" | head -20 || true
-    fi
-  else
-    rm -f "$devlog"
-  fi
+  report_devlog "$reachable"
   if [ -s "$xml" ]; then
     code="$(python3 -c 'import sys, xml.etree.ElementTree as ET; print(0 if ET.parse(sys.argv[1]).getroot().get("failed") == "0" else 1)' "$xml" 2>/dev/null || echo 2)"
   else
     rm -f "$xml"
   fi
+elif [ -z "$serial" ]; then
+  # Results came over the player connection: the log polled while Unity held the run is closed here.
+  end_devlog
+  report_devlog 0
 fi
 
 # A stopped run is neither a pass nor a test failure. A result file that arrived after all counts as usual.
