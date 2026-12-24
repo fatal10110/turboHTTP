@@ -960,10 +960,11 @@ namespace TurboHTTP.Transport
         }
 
         /// <summary>
-        /// The error type of a classified TLS handshake failure (#906). UHttpErrorType has no TLS
-        /// value: a negotiation or platform failure is <see cref="UHttpErrorType.Unknown"/> (not
-        /// retryable; the same handshake gets the same answer), a backend the build lacks is
-        /// <see cref="UHttpErrorType.InvalidRequest"/> (client configuration).
+        /// The error type of a classified TLS handshake failure (#906, #1351): a certificate verdict is
+        /// <see cref="UHttpErrorType.CertificateError"/>, a negotiation or platform failure
+        /// <see cref="UHttpErrorType.TlsError"/> (RFC 8446 section 6.2: negotiation alerts are not
+        /// certificate alerts), a backend the build lacks <see cref="UHttpErrorType.InvalidRequest"/>
+        /// (client configuration). None is retryable: the same handshake gets the same answer.
         /// </summary>
         internal static UHttpErrorType MapTlsFailure(TlsFailureCategory category)
         {
@@ -973,8 +974,10 @@ namespace TurboHTTP.Transport
                     return UHttpErrorType.CertificateError;
                 case TlsFailureCategory.Configuration:
                     return UHttpErrorType.InvalidRequest;
+                case TlsFailureCategory.Negotiation:
+                case TlsFailureCategory.PlatformCapability:
                 default:
-                    return UHttpErrorType.Unknown;
+                    return UHttpErrorType.TlsError;
             }
         }
 

@@ -91,8 +91,8 @@ namespace TurboHTTP.Tests.Transport.Tls
             StringAssert.Contains("internal_error(80)", failure?.Message);
         }
 
-        [TestCase(HandshakeFailure, UHttpErrorType.Unknown, 1)]
-        [TestCase(ProtocolVersion, UHttpErrorType.Unknown, 1)]
+        [TestCase(HandshakeFailure, UHttpErrorType.TlsError, 1)]
+        [TestCase(ProtocolVersion, UHttpErrorType.TlsError, 1)]
         [TestCase(BadCertificate, UHttpErrorType.CertificateError, 1)]
         [TestCase(InternalError, UHttpErrorType.NetworkError, 3)]
         public void RetryInterceptor_RetriesOnlyTransientAlerts(
