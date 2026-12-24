@@ -285,4 +285,33 @@ namespace TurboHTTP.Core
             return "UHttpException: " + HttpError + Environment.NewLine + base.ToString();
         }
     }
+
+    /// <summary>
+    /// Thrown when downloaded bytes do not match an expected checksum. The Unity download helpers throw this
+    /// type, and the <c>ChecksumMismatchException</c> of the <c>TurboHTTP.Files</c> module derives from it, so
+    /// one catch block handles both. <see cref="UHttpException.HttpError"/> has the type
+    /// <see cref="UHttpErrorType.Unknown"/> (not retryable); the destination file is untouched.
+    /// </summary>
+    public class UHttpChecksumException : UHttpException
+    {
+        /// <summary>The hash algorithm that failed: <c>"MD5"</c> or <c>"SHA256"</c>.</summary>
+        public string Algorithm { get; }
+
+        /// <summary>The expected hex digest from the download's options.</summary>
+        public string Expected { get; }
+
+        /// <summary>The hex digest of the downloaded bytes; compare it ignoring case.</summary>
+        public string Actual { get; }
+
+        // Internal: only the TurboHTTP modules that verify a download create or derive from it.
+        internal UHttpChecksumException(string algorithm, string expected, string actual)
+            : base(new UHttpError(
+                UHttpErrorType.Unknown,
+                $"{algorithm} checksum mismatch. Expected: {expected}, Actual: {actual}"))
+        {
+            Algorithm = algorithm;
+            Expected = expected;
+            Actual = actual;
+        }
+    }
 }

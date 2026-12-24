@@ -42,6 +42,7 @@
 # Unity resolves git packages only with git on the editor host's PATH. --with-unitask=local installs the
 # same pinned commit from the SHA-verified checkout the shadow build uses (unitask_pin.py fetch, git in
 # WSL), copied next to the test project as a file: package; the lock must then name that copy.
+# The player runners take the same flag through the shared step, unitask-project.sh (#1644).
 #
 # Without --filter/--category the whole suite runs; do that only for the periodic host-editor run
 # (testing.md, "Host-editor gates"), never per change.
@@ -59,6 +60,8 @@ set -euo pipefail
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
 # shellcheck source=Tools~/unity/wsl-interop.sh
 . "$repo/Tools~/unity/wsl-interop.sh"
+# shellcheck source=Tools~/unity/unitask-project.sh
+. "$repo/Tools~/unity/unitask-project.sh"
 platform=""; filter=""; category=""; integration=0; unitask=0; backend=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -128,29 +131,17 @@ if [ ! -d "$proj/ProjectSettings" ]; then
     "$unity" -batchmode -nographics -quit -createProject "$(topath "$proj")" -logFile "$(topath "$cache/create.log")"
   [ "$unity_code" = 0 ] || { echo "run-tests: creating $proj failed (Unity exit $unity_code); see $cache/create.log" >&2; exit 2; }
 fi
-# com.cysharp.unitask (#311) only for --with-unitask; removed otherwise, like TURBOHTTP_INTEGRATION_TESTS below.
-unitask_url=""; lock_args=()
-if [ "$unitask" = git ]; then unitask_url="$(python3 "$repo/Tools~/ci/unitask_pin.py" url)"; fi
-if [ "$unitask" = local ]; then
-  unitask_src="$(python3 "$repo/Tools~/ci/unitask_pin.py" fetch)" || { echo "run-tests: UniTask fetch failed" >&2; exit 2; }
-  unitask_copy="$cache/unitask-$(python3 "$repo/Tools~/ci/unitask_pin.py" sha)"
-  rsync -a --delete "$unitask_src/" "$unitask_copy/"
-  unitask_url="file:$(topath "$unitask_copy")"
-  lock_args=("$unitask_url")
-fi
-python3 - "$proj/Packages/manifest.json" "$(topath "$pkg")" "$unitask_url" <<'PY'
+python3 - "$proj/Packages/manifest.json" "$(topath "$pkg")" <<'PY'
 import json, sys
-path, pkg, unitask = sys.argv[1], sys.argv[2], sys.argv[3]
+path, pkg = sys.argv[1], sys.argv[2]
 m = json.load(open(path))
 m.setdefault("dependencies", {})["com.turbohttp.complete"] = "file:" + pkg
 m["dependencies"].setdefault("com.unity.test-framework", "1.1.33")
-if unitask:
-    m["dependencies"]["com.cysharp.unitask"] = unitask
-else:
-    m["dependencies"].pop("com.cysharp.unitask", None)
 m["testables"] = sorted(set(m.get("testables", [])) | {"com.turbohttp.complete"})
 json.dump(m, open(path, "w"), indent=2)
 PY
+# com.cysharp.unitask (#311) only for --with-unitask; removed otherwise, like TURBOHTTP_INTEGRATION_TESTS below.
+unitask_install run-tests "$unitask" "$proj/Packages/manifest.json"
 # BouncyCastle is opt-in (TURBOHTTP_BOUNCYCASTLE, #196); the TLS suites need it compiled, so the
 # test project defines it for the Standalone group (the Editor's group) in its Player settings.
 # TURBOHTTP_INTEGRATION_TESTS (#263) is defined only for --integration / --category ExternalNetwork runs
@@ -234,13 +225,7 @@ wsl_unity_launch run-tests "$log" "$unity" "${args[@]}"
 code="$unity_code"
 
 # Unity wrote the resolved packages before compiling: a moved tag or stale pin voids the run (#311).
-if [ "$unitask" != 0 ] && ! python3 "$repo/Tools~/ci/unitask_pin.py" check-lock "$proj/Packages/packages-lock.json" ${lock_args[@]+"${lock_args[@]}"}; then
-  echo "run-tests: com.cysharp.unitask did not resolve to the pinned commit; see $log" >&2
-  if grep -q "No 'git' executable" "$log" 2>/dev/null; then
-    echo "run-tests: Unity found no git on the editor host; install Git there, or pass --with-unitask=local" >&2
-  fi
-  exit 2
-fi
+unitask_check_lock run-tests "$proj" "$log" || exit 2
 
 if [ ! -f "$xml" ]; then
   echo "run-tests: no results (Unity exit $code); compile errors? see $log"

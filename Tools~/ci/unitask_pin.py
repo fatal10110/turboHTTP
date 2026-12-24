@@ -6,19 +6,21 @@ customer project has com.cysharp.unitask. Two gates provide it, both from the on
 
   * the shadow build (shadow_build.py, so check.sh and CI) fetches the pinned commit's source with
     git, checks the commit id, and compiles UniTask's runtime asmdef as an external assembly;
-  * Tools~/unity/run-tests.sh --with-unitask adds the git URL to the throwaway test project's
-    manifest and fails when Unity's packages-lock.json resolved any other commit;
-    --with-unitask=local installs the same commit from the checkout fetch() verified, for an editor
-    host without git (Unity resolves git packages only with git on the host's PATH).
+  * --with-unitask of Tools~/unity/run-tests.sh and of the player runners (run-device-tests.sh,
+    build-linux-test-player.sh, build-ios-test-player.sh), through their shared step unitask-project.sh,
+    adds the git URL to the throwaway test project's manifest and fails when Unity's packages-lock.json
+    resolved any other commit; --with-unitask=local installs the same commit from the checkout fetch()
+    verified, for an editor host without git (Unity resolves git packages only with git on the host's PATH).
 
 Bump: change TAG and SHA together (the SHA is the commit the tag points at:
 `git ls-remote https://github.com/Cysharp/UniTask.git refs/tags/<tag>`), then run check.sh and the
 host-editor gate (Development~/docs/agents/tooling.md, "UniTask pin"). UniTask source is never
 committed to this repository; it is fetched into .tools/unitask/ (git-ignored).
 
-CLI (used by run-tests.sh):
+CLI (used by the Unity runners):
   unitask_pin.py url                        manifest value for com.cysharp.unitask
   unitask_pin.py sha                        the pinned commit
+  unitask_pin.py set-manifest <manifest.json> <value>   sets com.cysharp.unitask; an empty value removes it
   unitask_pin.py check-lock <packages-lock.json> [<file: manifest value of the local copy>]
   unitask_pin.py check-results <results.xml>
   unitask_pin.py fetch                      fetch/verify the source, print the package directory
@@ -56,6 +58,27 @@ def manifest_url(tag=TAG):
 def _same_file_url(a, b):
     norm = lambda v: str(v).replace("\\", "/").rstrip("/").casefold()
     return norm(a) == norm(b)
+
+
+def set_manifest(path, value):
+    """Sets com.cysharp.unitask in a Unity Packages/manifest.json to value; an empty value removes the entry.
+
+    The file is rewritten only when the entry changes, so a project that never had UniTask is left alone.
+    """
+    try:
+        with open(path, encoding="utf-8-sig") as fh:
+            manifest = json.load(fh)
+        dependencies = manifest.setdefault("dependencies", {})
+        if dependencies.get(PACKAGE) == (value or None):
+            return
+        if value:
+            dependencies[PACKAGE] = value
+        else:
+            del dependencies[PACKAGE]
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(manifest, fh, indent=2)
+    except (OSError, ValueError) as e:
+        raise PinError(f"cannot update {path}: {e}") from e
 
 
 def check_lock(path, sha=SHA, tag=TAG, local=None):
@@ -166,6 +189,9 @@ def main(argv):
         print(manifest_url() if argv[1] == "url" else SHA)
         return 0
     try:
+        if len(argv) == 4 and argv[1] == "set-manifest":
+            set_manifest(argv[2], argv[3])
+            return 0
         if len(argv) in (3, 4) and argv[1] == "check-lock":
             local = argv[3] if len(argv) == 4 else None
             entry = check_lock(argv[2], local=local)
@@ -186,7 +212,7 @@ def main(argv):
     except PinError as e:
         print(f"unitask_pin: {e}", file=sys.stderr)
         return 2
-    print(__doc__.strip().split("CLI (used by run-tests.sh):", 1)[1], file=sys.stderr)
+    print(__doc__.strip().split("CLI (used by the Unity runners):", 1)[1], file=sys.stderr)
     return 2
 
 

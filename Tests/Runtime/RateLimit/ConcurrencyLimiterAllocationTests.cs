@@ -23,17 +23,17 @@ namespace TurboHTTP.Tests.RateLimit
             using var limiter = new ConcurrencyLimiter(maxConnectionsPerHost: 1, maxTotalConnections: 1);
             using var caller = new CancellationTokenSource();
 
+#pragma warning disable CS0618 // The obsolete AcquireAsync/Release(string) pair is measured until it is removed (#1492).
             var acquire = ThreadAllocations.PerRun(() =>
             {
                 var pending = limiter.AcquireAsync(Host, caller.Token);
                 if (!pending.IsCompletedSuccessfully)
                     throw new AssertionException("The acquire waited: " + pending.Exception);
-#pragma warning disable CS0618 // Release(string) is the counterpart of AcquireAsync (#509).
                 limiter.Release(Host);
-#pragma warning restore CS0618
             });
             var stateMachines = StateMachineBytes(nameof(ConcurrencyLimiter.AcquireAsync), typeof(CancellationToken)) +
                 CoreStateMachineBytes();
+#pragma warning restore CS0618
 
             Report("limiter_uncontended_acquire", acquire, stateMachines);
             Assert.AreEqual(stateMachines, acquire);

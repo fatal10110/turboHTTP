@@ -6,10 +6,6 @@ using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.RateLimit;
 
-// These tests cover the obsolete AcquireAsync/Release(string) pair on purpose; the lease API is
-// covered by ConcurrencyPublicLeaseTests (#509).
-#pragma warning disable CS0618
-
 namespace TurboHTTP.Tests.Performance
 {
     /// <summary>
@@ -38,10 +34,9 @@ namespace TurboHTTP.Tests.Performance
                 try
                 {
                     // Body not read yet, but the only per-host and global permit is free again.
-                    var probe = limiter.AcquireAsync("example.test");
+                    var probe = limiter.AcquireLeaseAsync("example.test");
                     Assert.IsTrue(probe.IsCompleted, "permit is still held by the streamed body");
-                    await probe;
-                    limiter.Release("example.test");
+                    (await probe).Dispose();
 
                     // A second streamed request to the same host is admitted as well.
                     var second = await client.SendStreamingAsync(

@@ -5,7 +5,11 @@
 #
 #   UNITY_PATH=<Unity 6 editor binary> UNITY_IOS_TEST_PROJECT=<cache>/ios-testproj-<version> \
 #     Tools~/unity/build-ios-test-player.sh [--out <dir>] [--stripping Low|High] [--filter <regex>] [--category <name>] [--integration]
+#       [--team <Apple team id>] [--with-unitask[=local]]
 #
+# --with-unitask (#1644) builds the UniTask adapters and their tests into the player, from the pinned commit
+# (Tools~/ci/unitask_pin.py; =local for an editor host without git, as run-tests.sh). READY is not created when the
+# project resolved another commit, and run-ios-player.sh then fails (1) a launch in which no UniTask adapter test ran.
 # --out, or UNITY_IOS_HANDOFF_OUT when --out is not given, receives the Xcode project
 # (Unity-iPhone.xcodeproj at its root). It must be the xcode/ folder inside the handoff folder the Mac
 # mounts (<handoff>/xcode, not <handoff>); any other last path component exits 2.
@@ -30,7 +34,7 @@ repo="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$repo/Tools~/unity/wsl-interop.sh"
 # shellcheck source=Tools~/unity/test-player-project.sh
 . "$repo/Tools~/unity/test-player-project.sh"
-out_dir="${UNITY_IOS_HANDOFF_OUT:-}"; stripping=High; filter=""; category=""; integration=0; team="${TURBOHTTP_IOS_TEAM:-}"
+out_dir="${UNITY_IOS_HANDOFF_OUT:-}"; stripping=High; filter=""; category=""; integration=0; unitask=0; team="${TURBOHTTP_IOS_TEAM:-}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --out) out_dir="$2"; shift 2 ;;
@@ -39,7 +43,9 @@ while [ $# -gt 0 ]; do
     --category) category="$2"; shift 2 ;;
     --integration) integration=1; shift ;;
     --team) team="$2"; shift 2 ;;
-    *) echo "usage: $0 [--out dir] [--stripping Low|High] [--filter regex] [--category name] [--integration] [--team <Apple team id>]" >&2; exit 2 ;;
+    --with-unitask) unitask=git; shift ;;
+    --with-unitask=local) unitask=local; shift ;;
+    *) echo "usage: $0 [--out dir] [--stripping Low|High] [--filter regex] [--category name] [--integration] [--team <Apple team id>] [--with-unitask[=local]]" >&2; exit 2 ;;
   esac
 done
 case "$stripping" in Low|High) ;; *) echo "build-ios-test-player: --stripping Low|High" >&2; exit 2 ;; esac
@@ -166,6 +172,8 @@ echo "build-ios-test-player: building -> $stage (log $log)"
 wsl_unity_launch build-ios-test-player "$log" "$unity" "${args[@]}"
 code="$unity_code"
 grep -E "TURBOHTTP_DEVICE_BUILD|error CS[0-9]+|Build Finished, Result|BuildFailedException" "$log" | head -20 || true
+# Before the build check: a resolution failure also fails the build, and this names it.
+unitask_check_lock build-ios-test-player "$proj" "$log" || exit 2
 # The handoff needs all three: the editor hook exits 0 only after the last post-process step, BuildPlayer
 # logs the overall result, and the exported project must exist. A build that fails after the Xcode skeleton
 # is written would otherwise be handed over and only fail later in xcodebuild on the Mac.
@@ -175,6 +183,7 @@ if [ "$code" != 0 ] || ! grep -qF "Build Finished, Result: Success" "$log" || [ 
   exit 2
 fi
 
+unitask_mark_player "$stage"
 # /mnt/c (drvfs) under memory pressure sometimes fails a write with ENOMEM: retry the copy. READY is only
 # created after a complete copy, so a failed copy never hands over a partial project.
 copied=0

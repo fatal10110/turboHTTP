@@ -278,6 +278,9 @@ block the module once P1 to P6 are used.
 `ByteArrayPool`; `GetOptionsSnapshot()` instead of `ClientOptions`; a public `UHttpDiagnostics.Log(string, Exception)`;
 and a JSON slot. The first two can be done in v1.1.
 
+Later (#1363): `StreamingFileWriter` is in `Core.Internal` again and rents from `ByteArrayPool`, because
+`FileDownloader` now uses it too. Removing the `Unity` grant needs another answer for it.
+
 ## 7. What it unblocks
 
 | Issue | Effect |

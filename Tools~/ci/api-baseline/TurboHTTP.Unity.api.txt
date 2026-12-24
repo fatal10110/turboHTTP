@@ -348,6 +348,7 @@ public sealed class TurboHTTP.Unity.TextureOptions
   public int ThreadedDecodeMinPixels { get; set; }
 public sealed class TurboHTTP.Unity.UnityAtomicWriteOptions
   public .ctor()
+  public System.Func<System.IO.Stream, System.Threading.CancellationToken, System.Threading.Tasks.Task<bool>> IntegrityStreamValidator { get; set; }
   public System.Func<System.ReadOnlyMemory<byte>, bool> IntegrityValidator { get; set; }
   public bool RequireAtomicReplace { get; set; }
   public string ExpectedSha256Hex { get; set; }
