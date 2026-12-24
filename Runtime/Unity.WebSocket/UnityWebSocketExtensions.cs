@@ -26,20 +26,14 @@ namespace TurboHTTP.Unity.WebSocket
         /// <param name="client">The HTTP client whose settings the connection inherits.</param>
         /// <param name="url">An absolute <c>ws://</c> or <c>wss://</c> URL.</param>
         /// <param name="ct">Cancels the connect.</param>
-        /// <returns>The connected client (a <see cref="UnityWebSocketBridge"/>).</returns>
+        /// <returns>The connected client (a <see cref="UnityWebSocketBridge"/>; <c>WebSocketBridge(...)</c> returns it typed).</returns>
         /// <exception cref="ArgumentException"><paramref name="url"/> is empty or not an absolute URL.</exception>
         public static Task<IWebSocketClient> WebSocket(
             this UHttpClient client,
             string url,
             CancellationToken ct = default)
         {
-            if (string.IsNullOrWhiteSpace(url))
-                throw new ArgumentException("WebSocket URL cannot be null or empty.", nameof(url));
-
-            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
-                throw new ArgumentException("WebSocket URL is invalid.", nameof(url));
-
-            return WebSocket(client, uri, ct);
+            return AsClientAsync(WebSocketBridge(client, url, ct));
         }
 
         /// <summary>
@@ -52,7 +46,7 @@ namespace TurboHTTP.Unity.WebSocket
         /// <param name="url">An absolute <c>ws://</c> or <c>wss://</c> URL.</param>
         /// <param name="configure">Called once with the inherited options before the connect.</param>
         /// <param name="ct">Cancels the connect.</param>
-        /// <returns>The connected client (a <see cref="UnityWebSocketBridge"/>).</returns>
+        /// <returns>The connected client (a <see cref="UnityWebSocketBridge"/>; <c>WebSocketBridge(...)</c> returns it typed).</returns>
         /// <exception cref="ArgumentException"><paramref name="url"/> is empty or not an absolute URL.</exception>
         /// <exception cref="ArgumentNullException"><paramref name="client"/> or <paramref name="configure"/> is null.</exception>
         public static Task<IWebSocketClient> WebSocket(
@@ -61,13 +55,7 @@ namespace TurboHTTP.Unity.WebSocket
             Action<WebSocketConnectionOptions> configure,
             CancellationToken ct = default)
         {
-            if (string.IsNullOrWhiteSpace(url))
-                throw new ArgumentException("WebSocket URL cannot be null or empty.", nameof(url));
-
-            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
-                throw new ArgumentException("WebSocket URL is invalid.", nameof(url));
-
-            return WebSocket(client, uri, configure, ct);
+            return AsClientAsync(WebSocketBridge(client, url, configure, ct));
         }
 
         /// <summary>
@@ -91,7 +79,7 @@ namespace TurboHTTP.Unity.WebSocket
         /// <param name="client">The HTTP client whose settings the connection inherits.</param>
         /// <param name="uri">An absolute <c>ws://</c> or <c>wss://</c> URI.</param>
         /// <param name="ct">Cancels the connect.</param>
-        /// <returns>The connected client (a <see cref="UnityWebSocketBridge"/>).</returns>
+        /// <returns>The connected client (a <see cref="UnityWebSocketBridge"/>; <c>WebSocketBridge(...)</c> returns it typed).</returns>
         /// <exception cref="ArgumentNullException"><paramref name="client"/> or <paramref name="uri"/> is null.</exception>
         /// <exception cref="ArgumentException"><paramref name="uri"/> is not absolute.</exception>
         /// <exception cref="UHttpException">A proxy environment variable names a proxy that is not
@@ -102,9 +90,7 @@ namespace TurboHTTP.Unity.WebSocket
             Uri uri,
             CancellationToken ct = default)
         {
-            // Not async: invalid arguments throw here, not through the returned task (#949).
-            ValidateArguments(client, uri);
-            return ConnectCoreAsync(client, uri, null, ct);
+            return AsClientAsync(WebSocketBridge(client, uri, ct));
         }
 
         /// <summary>
@@ -124,7 +110,7 @@ namespace TurboHTTP.Unity.WebSocket
         /// <param name="uri">An absolute <c>ws://</c> or <c>wss://</c> URI.</param>
         /// <param name="configure">Called once with the inherited options before the connect.</param>
         /// <param name="ct">Cancels the connect.</param>
-        /// <returns>The connected client (a <see cref="UnityWebSocketBridge"/>).</returns>
+        /// <returns>The connected client (a <see cref="UnityWebSocketBridge"/>; <c>WebSocketBridge(...)</c> returns it typed).</returns>
         /// <exception cref="ArgumentNullException"><paramref name="client"/>, <paramref name="uri"/> or
         /// <paramref name="configure"/> is null.</exception>
         /// <exception cref="ArgumentException"><paramref name="uri"/> is not absolute.</exception>
@@ -137,11 +123,123 @@ namespace TurboHTTP.Unity.WebSocket
             Action<WebSocketConnectionOptions> configure,
             CancellationToken ct = default)
         {
+            return AsClientAsync(WebSocketBridge(client, uri, configure, ct));
+        }
+
+        /// <summary>
+        /// Connects a WebSocket to <paramref name="url"/> with settings inherited from <paramref name="client"/>
+        /// and returns the connected <see cref="UnityWebSocketBridge"/>.
+        /// See <see cref="WebSocketBridge(UHttpClient, Uri, CancellationToken)"/>.
+        /// </summary>
+        /// <param name="client">The HTTP client whose settings the connection inherits.</param>
+        /// <param name="url">An absolute <c>ws://</c> or <c>wss://</c> URL.</param>
+        /// <param name="ct">Cancels the connect.</param>
+        /// <returns>The connected bridge; the caller disposes it.</returns>
+        /// <exception cref="ArgumentException"><paramref name="url"/> is empty or not an absolute URL.</exception>
+        /// <exception cref="ArgumentNullException"><paramref name="client"/> is null.</exception>
+        public static Task<UnityWebSocketBridge> WebSocketBridge(
+            this UHttpClient client,
+            string url,
+            CancellationToken ct = default)
+        {
+            return WebSocketBridge(client, ParseUrl(url), ct);
+        }
+
+        /// <summary>
+        /// Connects a WebSocket to <paramref name="url"/> like
+        /// <see cref="WebSocketBridge(UHttpClient, string, CancellationToken)"/>, after <paramref name="configure"/>
+        /// has adjusted the inherited options.
+        /// See <see cref="WebSocketBridge(UHttpClient, Uri, Action{WebSocketConnectionOptions}, CancellationToken)"/>.
+        /// </summary>
+        /// <param name="client">The HTTP client whose settings the connection inherits.</param>
+        /// <param name="url">An absolute <c>ws://</c> or <c>wss://</c> URL.</param>
+        /// <param name="configure">Called once with the inherited options before the connect.</param>
+        /// <param name="ct">Cancels the connect.</param>
+        /// <returns>The connected bridge; the caller disposes it.</returns>
+        /// <exception cref="ArgumentException"><paramref name="url"/> is empty or not an absolute URL.</exception>
+        /// <exception cref="ArgumentNullException"><paramref name="client"/> or <paramref name="configure"/> is null.</exception>
+        public static Task<UnityWebSocketBridge> WebSocketBridge(
+            this UHttpClient client,
+            string url,
+            Action<WebSocketConnectionOptions> configure,
+            CancellationToken ct = default)
+        {
+            return WebSocketBridge(client, ParseUrl(url), configure, ct);
+        }
+
+        /// <summary>
+        /// Connects a WebSocket to <paramref name="uri"/> with settings inherited from <paramref name="client"/>
+        /// and returns the connected <see cref="UnityWebSocketBridge"/>, so its own members
+        /// (<see cref="UnityWebSocketBridge.ReceiveAsCoroutine"/>, <see cref="UnityWebSocketBridge.OnMessageDropped"/>,
+        /// <see cref="UnityWebSocketBridge.OnReconnecting"/>, <see cref="UnityWebSocketBridge.OnReconnected"/>) need
+        /// no cast.
+        /// </summary>
+        /// <remarks>
+        /// Connects exactly like <see cref="WebSocket(UHttpClient, Uri, CancellationToken)"/>, which returns the same
+        /// bridge as an <see cref="IWebSocketClient"/>; see there for what is inherited and for the messages
+        /// received before the first <c>OnMessage</c> subscription.
+        /// </remarks>
+        /// <param name="client">The HTTP client whose settings the connection inherits.</param>
+        /// <param name="uri">An absolute <c>ws://</c> or <c>wss://</c> URI.</param>
+        /// <param name="ct">Cancels the connect.</param>
+        /// <returns>The connected bridge; the caller disposes it.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="client"/> or <paramref name="uri"/> is null.</exception>
+        /// <exception cref="ArgumentException"><paramref name="uri"/> is not absolute.</exception>
+        /// <exception cref="UHttpException">A proxy environment variable names a proxy that is not
+        /// <c>http://</c>.</exception>
+        /// <exception cref="WebSocketException">The connect failed; the created bridge is disposed.</exception>
+        public static Task<UnityWebSocketBridge> WebSocketBridge(
+            this UHttpClient client,
+            Uri uri,
+            CancellationToken ct = default)
+        {
+            // Not async: invalid arguments throw here, not through the returned task (#949).
+            ValidateArguments(client, uri);
+            return ConnectCoreAsync(client, uri, null, ct);
+        }
+
+        /// <summary>
+        /// Connects a WebSocket to <paramref name="uri"/> like
+        /// <see cref="WebSocketBridge(UHttpClient, Uri, CancellationToken)"/>, after <paramref name="configure"/> has
+        /// adjusted the options inherited from <paramref name="client"/>.
+        /// </summary>
+        /// <remarks>
+        /// <paramref name="configure"/> receives the same options as in
+        /// <see cref="WebSocket(UHttpClient, Uri, Action{WebSocketConnectionOptions}, CancellationToken)"/>.
+        /// </remarks>
+        /// <param name="client">The HTTP client whose settings the connection inherits.</param>
+        /// <param name="uri">An absolute <c>ws://</c> or <c>wss://</c> URI.</param>
+        /// <param name="configure">Called once with the inherited options before the connect.</param>
+        /// <param name="ct">Cancels the connect.</param>
+        /// <returns>The connected bridge; the caller disposes it.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="client"/>, <paramref name="uri"/> or
+        /// <paramref name="configure"/> is null.</exception>
+        /// <exception cref="ArgumentException"><paramref name="uri"/> is not absolute.</exception>
+        /// <exception cref="UHttpException">A proxy environment variable names a proxy that is not
+        /// <c>http://</c>.</exception>
+        /// <exception cref="WebSocketException">The connect failed; the created bridge is disposed.</exception>
+        public static Task<UnityWebSocketBridge> WebSocketBridge(
+            this UHttpClient client,
+            Uri uri,
+            Action<WebSocketConnectionOptions> configure,
+            CancellationToken ct = default)
+        {
             ValidateArguments(client, uri);
             if (configure == null)
                 throw new ArgumentNullException(nameof(configure));
 
             return ConnectCoreAsync(client, uri, configure, ct);
+        }
+
+        private static Uri ParseUrl(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url))
+                throw new ArgumentException("WebSocket URL cannot be null or empty.", nameof(url));
+
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+                throw new ArgumentException("WebSocket URL is invalid.", nameof(url));
+
+            return uri;
         }
 
         private static void ValidateArguments(UHttpClient client, Uri uri)
@@ -154,7 +252,13 @@ namespace TurboHTTP.Unity.WebSocket
                 throw new ArgumentException("WebSocket URI must be absolute.", nameof(uri));
         }
 
-        private static async Task<IWebSocketClient> ConnectCoreAsync(
+        /// <summary><see cref="Task{TResult}"/> is not covariant, so the <c>WebSocket</c> helpers retype the result here (#1378).</summary>
+        private static async Task<IWebSocketClient> AsClientAsync(Task<UnityWebSocketBridge> connect)
+        {
+            return await connect.ConfigureAwait(false);
+        }
+
+        private static async Task<UnityWebSocketBridge> ConnectCoreAsync(
             UHttpClient client,
             Uri uri,
             Action<WebSocketConnectionOptions> configure,

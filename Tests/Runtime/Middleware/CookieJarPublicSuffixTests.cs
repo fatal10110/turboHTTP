@@ -176,14 +176,14 @@ namespace TurboHTTP.Tests.Middleware
         // ---- #768: one clock per store ----
 
         [Test]
-        public void CookieStoredWithPastOverride_IsReturnedAtTheOverriddenTime()
+        public void CookieStoredOnAPastClock_IsReturnedAtThatTime()
         {
-            var jar = new CookieJar(maxCookiesPerDomain: 1, maxTotalCookies: 1);
-            jar.StoreFromSetCookieHeaders(new Uri("https://example.test/"), new[] { "a=b; Max-Age=3600; Path=/" },
-                utcNowOverride: T0);
+            var clock = new CookieTestClock(T0);
+            var jar = clock.NewJar(maxCookiesPerDomain: 1, maxTotalCookies: 1);
+            Store(jar, "https://example.test/", "a=b; Max-Age=3600; Path=/");
 
-            Assert.AreEqual("a=b", jar.GetCookieHeader(new Uri("https://example.test/"), HttpMethod.GET,
-                isCrossSiteRequest: false, utcNowOverride: T0.AddMinutes(1)));
+            clock.UtcNow = T0.AddMinutes(1);
+            Assert.AreEqual("a=b", Header(jar, "https://example.test/"));
         }
 
         [Test]

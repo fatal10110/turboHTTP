@@ -556,16 +556,19 @@ namespace TurboHTTP.Tools.Fuzz
 
             var origin = CookieOrigins[data[0] % CookieOrigins.Length];
             var values = Lines(data, 1);
-            using var jar = new CookieJar(maxCookiesPerDomain: 16, maxTotalCookies: 64);
-            jar.StoreFromSetCookieHeaders(origin, values, CookieNow);
+            var now = CookieNow;
+            using var jar = new CookieJar(16, 64, isPublicSuffix: null, useRegisteredPublicSuffixList: true, utcNow: () => now);
+            jar.StoreFromSetCookieHeaders(origin, values);
 
-            CheckCookieHeader(jar.GetCookieHeader(origin, HttpMethod.GET, isCrossSiteRequest: false, CookieNow), "same origin");
-            CheckCookieHeader(jar.GetCookieHeader(new Uri(origin, "/"), HttpMethod.POST, isCrossSiteRequest: true, CookieNow), "cross-site POST");
-            CheckCookieHeader(jar.GetCookieHeader(new Uri("http://www.example.com/a/b/c/d"), HttpMethod.GET, isCrossSiteRequest: false, CookieNow), "cleartext");
-            CheckCookieHeader(jar.GetCookieHeader(origin, HttpMethod.GET, isCrossSiteRequest: false, CookieNow.AddYears(1)), "a year later");
+            CheckCookieHeader(jar.GetCookieHeader(origin, HttpMethod.GET, isCrossSiteRequest: false), "same origin");
+            CheckCookieHeader(jar.GetCookieHeader(new Uri(origin, "/"), HttpMethod.POST, isCrossSiteRequest: true), "cross-site POST");
+            CheckCookieHeader(jar.GetCookieHeader(new Uri("http://www.example.com/a/b/c/d"), HttpMethod.GET, isCrossSiteRequest: false), "cleartext");
+            now = CookieNow.AddYears(1);
+            CheckCookieHeader(jar.GetCookieHeader(origin, HttpMethod.GET, isCrossSiteRequest: false), "a year later");
 
             // No origin above domain-matches other.test, so nothing the input stored may reach it (RFC 6265 5.3 step 6).
-            var foreign = jar.GetCookieHeader(new Uri("https://other.test/"), HttpMethod.GET, isCrossSiteRequest: false, CookieNow);
+            now = CookieNow;
+            var foreign = jar.GetCookieHeader(new Uri("https://other.test/"), HttpMethod.GET, isCrossSiteRequest: false);
             if (!string.IsNullOrEmpty(foreign))
                 throw new FuzzFindingException($"a cookie stored for {origin.Host} was sent to other.test");
         }

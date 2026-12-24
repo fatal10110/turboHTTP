@@ -6,16 +6,18 @@ public sealed class TurboHTTP.Middleware.CookieInterceptor : System.IDisposable,
   public TurboHTTP.Middleware.CookieJar Jar { get; }
   public void Dispose()
 public sealed class TurboHTTP.Middleware.CookieJar : System.IDisposable
+  [Obsolete] public string GetCookieHeader(System.Uri requestUri, TurboHTTP.Core.HttpMethod method, bool isCrossSiteRequest, System.Nullable<System.DateTime> utcNowOverride)
+  [Obsolete] public void StoreFromSetCookieHeaders(System.Uri requestUri, System.Collections.Generic.IReadOnlyList<string> setCookieHeaders, System.Nullable<System.DateTime> utcNowOverride)
   public .ctor(int maxCookiesPerDomain = 50, int maxTotalCookies = 3000, System.Func<string, bool> isPublicSuffix = default)
   public System.Collections.Generic.IReadOnlyList<TurboHTTP.Middleware.CookieSnapshotEntry> CreateSnapshot(bool includeSessionCookies = false)
   public bool Remove(string name, string domain, string path = "/")
   public int Count { get; }
   public int GetDomainCount(string domain)
-  public string GetCookieHeader(System.Uri requestUri, TurboHTTP.Core.HttpMethod method, bool isCrossSiteRequest, System.Nullable<System.DateTime> utcNowOverride = default)
+  public string GetCookieHeader(System.Uri requestUri, TurboHTTP.Core.HttpMethod method, bool isCrossSiteRequest)
   public void Clear()
   public void Dispose()
   public void RestoreSnapshot(System.Collections.Generic.IReadOnlyList<TurboHTTP.Middleware.CookieSnapshotEntry> snapshot)
-  public void StoreFromSetCookieHeaders(System.Uri requestUri, System.Collections.Generic.IReadOnlyList<string> setCookieHeaders, System.Nullable<System.DateTime> utcNowOverride = default)
+  public void StoreFromSetCookieHeaders(System.Uri requestUri, System.Collections.Generic.IReadOnlyList<string> setCookieHeaders)
 public enum TurboHTTP.Middleware.CookieSameSite : int
   Lax = 1
   None = 3

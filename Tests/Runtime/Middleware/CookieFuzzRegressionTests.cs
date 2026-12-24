@@ -52,17 +52,20 @@ namespace TurboHTTP.Tests.Middleware
                     return Task.CompletedTask;
 
                 var origin = Origins[data[0] % Origins.Length];
-                using (var jar = new CookieJar(maxCookiesPerDomain: 16, maxTotalCookies: 64))
+                var clock = new CookieTestClock(Now);
+                using (var jar = clock.NewJar(maxCookiesPerDomain: 16, maxTotalCookies: 64))
                 {
-                    jar.StoreFromSetCookieHeaders(origin, SeededMutator.Lines(data, 1), Now);
+                    jar.StoreFromSetCookieHeaders(origin, SeededMutator.Lines(data, 1));
 
-                    AssertClean(jar.GetCookieHeader(origin, HttpMethod.GET, isCrossSiteRequest: false, Now));
-                    AssertClean(jar.GetCookieHeader(new Uri(origin, "/"), HttpMethod.POST, isCrossSiteRequest: true, Now));
-                    AssertClean(jar.GetCookieHeader(new Uri("http://www.example.com/a/b/c/d"), HttpMethod.GET, isCrossSiteRequest: false, Now));
-                    AssertClean(jar.GetCookieHeader(origin, HttpMethod.GET, isCrossSiteRequest: false, Now.AddYears(1)));
+                    AssertClean(jar.GetCookieHeader(origin, HttpMethod.GET, isCrossSiteRequest: false));
+                    AssertClean(jar.GetCookieHeader(new Uri(origin, "/"), HttpMethod.POST, isCrossSiteRequest: true));
+                    AssertClean(jar.GetCookieHeader(new Uri("http://www.example.com/a/b/c/d"), HttpMethod.GET, isCrossSiteRequest: false));
+                    clock.UtcNow = Now.AddYears(1);
+                    AssertClean(jar.GetCookieHeader(origin, HttpMethod.GET, isCrossSiteRequest: false));
 
                     // No origin domain-matches other.test (RFC 6265 Section 5.3 step 6).
-                    var foreign = jar.GetCookieHeader(new Uri("https://other.test/"), HttpMethod.GET, isCrossSiteRequest: false, Now);
+                    clock.UtcNow = Now;
+                    var foreign = jar.GetCookieHeader(new Uri("https://other.test/"), HttpMethod.GET, isCrossSiteRequest: false);
                     Assert.IsTrue(string.IsNullOrEmpty(foreign), "a cookie reached other.test");
                 }
 

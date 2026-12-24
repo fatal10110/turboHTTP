@@ -19,6 +19,9 @@ namespace TurboHTTP.Tests.Middleware
     {
         private static readonly DateTime T0 = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
+        // The clock of the jars below; Store and Header set it to the time of the call (#1457).
+        private readonly CookieTestClock _clock = new CookieTestClock(T0);
+
         // ---- #757: Dispose while requests run ----
 
         [Test]
@@ -92,7 +95,7 @@ namespace TurboHTTP.Tests.Middleware
             // stand-in for a Dispose that lands between the store's disposed check and its end.
             CookieJar jar = null;
             int disposeCalls = 0;
-            jar = new CookieJar(isPublicSuffix: domain =>
+            jar = _clock.NewJar(isPublicSuffix: domain =>
             {
                 if (Interlocked.Increment(ref disposeCalls) == 1)
                     Assert.DoesNotThrow(() => jar.Dispose());
@@ -112,7 +115,7 @@ namespace TurboHTTP.Tests.Middleware
             using var entered = new ManualResetEventSlim(false);
             using var release = new ManualResetEventSlim(false);
             int calls = 0;
-            var jar = new CookieJar(isPublicSuffix: domain =>
+            var jar = _clock.NewJar(isPublicSuffix: domain =>
             {
                 if (Interlocked.Increment(ref calls) == 1)
                 {
@@ -146,7 +149,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void ReplacedCookie_KeepsCreationTime_HeaderOrderUnchanged()
         {
-            var jar = new CookieJar();
+            var jar = _clock.NewJar();
             Store(jar, "https://example.com/", "a=1; Path=/", T0);
             Store(jar, "https://example.com/", "b=2; Path=/", T0.AddMinutes(1));
             Store(jar, "https://example.com/", "a=3; Path=/", T0.AddMinutes(2));
@@ -157,7 +160,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void DeletedThenRecreatedCookie_GetsNewCreationTime()
         {
-            var jar = new CookieJar();
+            var jar = _clock.NewJar();
             Store(jar, "https://example.com/", "a=1; Path=/", T0);
             Store(jar, "https://example.com/", "b=2; Path=/", T0.AddMinutes(1));
             Store(jar, "https://example.com/", "a=; Path=/; Max-Age=0", T0.AddMinutes(2));
@@ -174,7 +177,7 @@ namespace TurboHTTP.Tests.Middleware
         [TestCase("sid=1; Domain=; Path=/")]
         public void EmptyDomain_IsIgnored_CookieIsHostOnly(string setCookie)
         {
-            var jar = new CookieJar();
+            var jar = _clock.NewJar();
             Store(jar, "https://www.example.com/", setCookie, T0);
 
             Assert.AreEqual("sid=1", Header(jar, "https://www.example.com/", T0));
@@ -185,7 +188,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void EmptyDomainAfterValidDomain_KeepsTheValidDomain()
         {
-            var jar = new CookieJar();
+            var jar = _clock.NewJar();
             Store(jar, "https://www.example.com/", "sid=1; Path=/; Domain=example.com; Domain=", T0);
 
             Assert.AreEqual("sid=1", Header(jar, "https://api.example.com/", T0));
@@ -196,7 +199,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void LastDomain_Wins_OverAnEarlierNonMatchingDomain()
         {
-            var jar = new CookieJar();
+            var jar = _clock.NewJar();
             Store(jar, "https://www.example.com/", "sid=1; Path=/; Domain=other.test; Domain=example.com", T0);
 
             Assert.AreEqual("sid=1", Header(jar, "https://api.example.com/", T0));
@@ -205,7 +208,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void LastDomain_NonMatching_RejectsTheCookie()
         {
-            var jar = new CookieJar();
+            var jar = _clock.NewJar();
             Store(jar, "https://www.example.com/", "sid=1; Path=/; Domain=example.com; Domain=other.test", T0);
 
             Assert.AreEqual(0, jar.Count);
@@ -214,7 +217,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void LastDomain_Wins_OverAnEarlierWiderDomain()
         {
-            var jar = new CookieJar();
+            var jar = _clock.NewJar();
             Store(jar, "https://www.example.com/", "sid=1; Path=/; Domain=example.com; Domain=www.example.com", T0);
 
             Assert.AreEqual("sid=1", Header(jar, "https://a.www.example.com/", T0));
@@ -224,7 +227,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void LastPublicSuffixDomainEqualToHost_DegradesToHostOnly_AfterAnEarlierRejectedOne()
         {
-            var jar = new CookieJar(isPublicSuffix: d => d == "tenant.example");
+            var jar = _clock.NewJar(isPublicSuffix: d => d == "tenant.example");
             Store(jar, "https://tenant.example/", "sid=1; Path=/; Domain=other.test; Domain=tenant.example", T0);
 
             Assert.AreEqual("sid=1", Header(jar, "https://tenant.example/", T0));
@@ -236,7 +239,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void LaterValidMaxAge_OverridesEarlierDeletingMaxAge()
         {
-            var jar = new CookieJar();
+            var jar = _clock.NewJar();
             Store(jar, "https://example.com/", "sid=1; Path=/", T0);
             Store(jar, "https://example.com/", "sid=2; Path=/; Max-Age=0; Max-Age=60", T0.AddSeconds(1));
 
@@ -247,7 +250,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void LaterNegativeMaxAge_OverridesEarlierValidMaxAge()
         {
-            var jar = new CookieJar();
+            var jar = _clock.NewJar();
             Store(jar, "https://example.com/", "sid=1; Path=/", T0);
             Store(jar, "https://example.com/", "sid=2; Path=/; Max-Age=60; Max-Age=-1", T0);
 
@@ -264,7 +267,7 @@ namespace TurboHTTP.Tests.Middleware
         [TestCase("1 0")]
         public void InvalidMaxAge_IsIgnored_EarlierValidMaxAgeStays(string invalid)
         {
-            var jar = new CookieJar();
+            var jar = _clock.NewJar();
             Store(jar, "https://example.com/", "sid=1; Path=/; Max-Age=60; Max-Age=" + invalid, T0);
 
             Assert.AreEqual("sid=1", Header(jar, "https://example.com/", T0.AddSeconds(30)));
@@ -276,7 +279,7 @@ namespace TurboHTTP.Tests.Middleware
         [TestCase("+0")]
         public void InvalidMaxAge_Alone_LeavesASessionCookie(string invalid)
         {
-            var jar = new CookieJar();
+            var jar = _clock.NewJar();
             Store(jar, "https://example.com/", "sid=1; Path=/; Max-Age=" + invalid, T0);
 
             Assert.AreEqual("sid=1", Header(jar, "https://example.com/", T0.AddDays(365)));
@@ -285,7 +288,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void OverflowingMaxAge_SaturatesToTheFarFuture()
         {
-            var jar = new CookieJar();
+            var jar = _clock.NewJar();
             Store(jar, "https://example.com/", "sid=1; Path=/; Max-Age=60; Max-Age=99999999999999999999999", T0);
 
             Assert.AreEqual("sid=1", Header(jar, "https://example.com/", T0.AddYears(100)));
@@ -294,7 +297,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void NegativeOverflowingMaxAge_DeletesTheCookie()
         {
-            var jar = new CookieJar();
+            var jar = _clock.NewJar();
             Store(jar, "https://example.com/", "sid=1; Path=/", T0);
             Store(jar, "https://example.com/", "sid=2; Path=/; Max-Age=-99999999999999999999999", T0);
 
@@ -328,7 +331,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void LastPath_Wins()
         {
-            var jar = new CookieJar();
+            var jar = _clock.NewJar();
             Store(jar, "https://example.com/", "sid=1; Path=/a; Path=/b", T0);
 
             Assert.AreEqual("sid=1", Header(jar, "https://example.com/b/x", T0));
@@ -338,7 +341,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void LastValidExpires_Wins_AndInvalidExpiresIsIgnored()
         {
-            var jar = new CookieJar();
+            var jar = _clock.NewJar();
             Store(
                 jar,
                 "https://example.com/",
@@ -352,20 +355,22 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void MaxAge_Wins_OverALaterExpires()
         {
-            var jar = new CookieJar();
+            var jar = _clock.NewJar();
             Store(jar, "https://example.com/", "sid=1; Path=/; Max-Age=60; Expires=Fri, 01 Jan 2027 00:00:00 GMT", T0);
 
             Assert.IsNull(Header(jar, "https://example.com/", T0.AddSeconds(61)));
         }
 
-        private static void Store(CookieJar jar, string uri, string setCookie, DateTime now)
+        private void Store(CookieJar jar, string uri, string setCookie, DateTime now)
         {
-            jar.StoreFromSetCookieHeaders(new Uri(uri), new[] { setCookie }, now);
+            _clock.UtcNow = now;
+            jar.StoreFromSetCookieHeaders(new Uri(uri), new[] { setCookie });
         }
 
-        private static string Header(CookieJar jar, string uri, DateTime now)
+        private string Header(CookieJar jar, string uri, DateTime now)
         {
-            return jar.GetCookieHeader(new Uri(uri), HttpMethod.GET, isCrossSiteRequest: false, utcNowOverride: now);
+            _clock.UtcNow = now;
+            return jar.GetCookieHeader(new Uri(uri), HttpMethod.GET, isCrossSiteRequest: false);
         }
 
         private sealed class RecordingHandler : IHttpHandler

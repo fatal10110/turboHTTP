@@ -22,6 +22,9 @@ namespace TurboHTTP.Tests.Middleware
 
         private static readonly DateTime T0 = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
+        // The clock of the jars below; Store and Header set it to the time of the call (#1457).
+        private readonly CookieTestClock _clock = new CookieTestClock(T0);
+
         // ---- Record visits: 3000 cookies, 50 for each of 60 sites ----
 
         [TestCase("https://www.site7.example/", CookiesPerSite)]
@@ -33,7 +36,7 @@ namespace TurboHTTP.Tests.Middleware
             var jar = FullJar();
             long before = jar.RecordVisits;
 
-            var header = jar.GetCookieHeader(new Uri(uri), HttpMethod.GET, false, T0.AddMinutes(1));
+            var header = Header(jar, uri, T0.AddMinutes(1));
 
             Assert.AreEqual(expectedVisits, jar.RecordVisits - before);
             Assert.AreEqual(expectedVisits, header == null ? 0 : header.Split(';').Length);
@@ -45,7 +48,7 @@ namespace TurboHTTP.Tests.Middleware
             var jar = FullJar();
             long before = jar.RecordVisits;
 
-            jar.StoreFromSetCookieHeaders(new Uri("https://site7.example/"), SiteCookies(7, 30, "new"), T0.AddMinutes(1));
+            Store(jar, "https://site7.example/", T0.AddMinutes(1), SiteCookies(7, 30, "new"));
 
             Assert.AreEqual(0, jar.RecordVisits - before);
             Assert.AreEqual(Sites * CookiesPerSite, jar.Count);
@@ -57,7 +60,7 @@ namespace TurboHTTP.Tests.Middleware
             var jar = FullJar();
             long before = jar.RecordVisits;
 
-            jar.StoreFromSetCookieHeaders(new Uri("http://site7.example/"), SiteCookies(7, 30, "new"), T0.AddMinutes(1));
+            Store(jar, "http://site7.example/", T0.AddMinutes(1), SiteCookies(7, 30, "new"));
 
             Assert.AreEqual(30 * CookiesPerSite, jar.RecordVisits - before);
         }
@@ -66,10 +69,10 @@ namespace TurboHTTP.Tests.Middleware
         public void Store_OverTheTotalLimit_ScansOnceAndEvictsTheLeastRecentlyUsed()
         {
             var jar = FullJar();
-            jar.GetCookieHeader(new Uri("https://site0.example/"), HttpMethod.GET, false, T0.AddMinutes(1));
+            Header(jar, "https://site0.example/", T0.AddMinutes(1));
             long before = jar.RecordVisits;
 
-            jar.StoreFromSetCookieHeaders(new Uri("https://extra.example/"), new[] { "a=1; Path=/" }, T0.AddMinutes(2));
+            Store(jar, "https://extra.example/", T0.AddMinutes(2), "a=1; Path=/");
 
             Assert.AreEqual((Sites * CookiesPerSite) + 1, jar.RecordVisits - before);
             Assert.AreEqual(Sites * CookiesPerSite, jar.Count);
@@ -80,7 +83,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void ExpiredCookie_IsSweptByAnyCallOnceAndNotBefore()
         {
-            var jar = new CookieJar();
+            var jar = _clock.NewJar();
             Store(jar, "https://a.example/", T0, "short=1; Path=/; Max-Age=60", "long=1; Path=/; Max-Age=600");
             Store(jar, "https://b.example/", T0, "session=1; Path=/");
 
@@ -102,7 +105,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void ReplacedCookie_FreesNoShareOfItsDomainLimit()
         {
-            var jar = new CookieJar(maxCookiesPerDomain: 2, maxTotalCookies: 10);
+            var jar = _clock.NewJar(maxCookiesPerDomain: 2, maxTotalCookies: 10);
             for (int i = 0; i < 5; i++)
                 Store(jar, "https://a.example/", T0.AddMinutes(i), "a=" + i + "; Path=/", "b=" + i + "; Path=/");
 
@@ -117,11 +120,11 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void SameNamePathAndTimeOnSeveralDomains_KeepTheOrderTheyWereStoredIn()
         {
-            var parentFirst = new CookieJar();
+            var parentFirst = _clock.NewJar();
             Store(parentFirst, "https://a.b.example/", T0, "sid=parent; Path=/; Domain=b.example", "sid=host; Path=/");
             Assert.AreEqual("sid=parent; sid=host", Header(parentFirst, "https://a.b.example/", T0));
 
-            var hostFirst = new CookieJar();
+            var hostFirst = _clock.NewJar();
             Store(hostFirst, "https://a.b.example/", T0, "sid=host; Path=/", "sid=parent; Path=/; Domain=b.example");
             Assert.AreEqual("sid=host; sid=parent", Header(hostFirst, "https://a.b.example/", T0));
         }
@@ -134,7 +137,7 @@ namespace TurboHTTP.Tests.Middleware
         {
             CookieJar jar = null;
             int calls = 0;
-            jar = new CookieJar(isPublicSuffix: domain =>
+            jar = _clock.NewJar(isPublicSuffix: domain =>
             {
                 calls++;
                 AssertLockIsFree(jar);
@@ -150,10 +153,10 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void Store_HeaderLinesAreReadOutsideTheLock()
         {
-            var jar = new CookieJar();
+            var jar = _clock.NewJar();
             var lines = new CallbackList<string>(new[] { "a=1; Path=/", "b=2; Path=/" }, () => AssertLockIsFree(jar));
 
-            jar.StoreFromSetCookieHeaders(new Uri("https://example.com/"), lines, T0);
+            Store(jar, "https://example.com/", T0, lines);
 
             Assert.AreEqual("a=1; b=2", Header(jar, "https://example.com/", T0));
         }
@@ -161,12 +164,12 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void RestoreSnapshot_EntriesAndPredicateRunOutsideTheLock()
         {
-            var source = new CookieJar();
-            Store(source, "https://www.example.com/", DateTime.UtcNow, "a=1; Path=/; Domain=example.com", "b=2; Path=/");
+            var source = _clock.NewJar();
+            Store(source, "https://www.example.com/", T0, "a=1; Path=/; Domain=example.com", "b=2; Path=/");
 
             CookieJar jar = null;
             int calls = 0;
-            jar = new CookieJar(isPublicSuffix: domain =>
+            jar = _clock.NewJar(isPublicSuffix: domain =>
             {
                 calls++;
                 AssertLockIsFree(jar);
@@ -251,11 +254,11 @@ namespace TurboHTTP.Tests.Middleware
             return line;
         }
 
-        private static CookieJar FullJar()
+        private CookieJar FullJar()
         {
-            var jar = new CookieJar();
+            var jar = _clock.NewJar();
             for (int site = 0; site < Sites; site++)
-                jar.StoreFromSetCookieHeaders(new Uri("https://site" + site + ".example/"), SiteCookies(site, CookiesPerSite, "old"), T0);
+                Store(jar, "https://site" + site + ".example/", T0, SiteCookies(site, CookiesPerSite, "old"));
 
             Assert.AreEqual(Sites * CookiesPerSite, jar.Count);
             return jar;
@@ -275,14 +278,21 @@ namespace TurboHTTP.Tests.Middleware
             Assert.IsTrue(Task.Run(() => jar.Count).Wait(TimeSpan.FromSeconds(10)), "caller code ran under the jar's lock");
         }
 
-        private static void Store(CookieJar jar, string uri, DateTime utcNow, params string[] lines)
+        private void Store(CookieJar jar, string uri, DateTime utcNow, params string[] lines)
         {
-            jar.StoreFromSetCookieHeaders(new Uri(uri), lines, utcNow);
+            Store(jar, uri, utcNow, (IReadOnlyList<string>)lines);
         }
 
-        private static string Header(CookieJar jar, string uri, DateTime utcNow)
+        private void Store(CookieJar jar, string uri, DateTime utcNow, IReadOnlyList<string> lines)
         {
-            return jar.GetCookieHeader(new Uri(uri), HttpMethod.GET, isCrossSiteRequest: false, utcNow);
+            _clock.UtcNow = utcNow;
+            jar.StoreFromSetCookieHeaders(new Uri(uri), lines);
+        }
+
+        private string Header(CookieJar jar, string uri, DateTime utcNow)
+        {
+            _clock.UtcNow = utcNow;
+            return jar.GetCookieHeader(new Uri(uri), HttpMethod.GET, isCrossSiteRequest: false);
         }
 
         private sealed class CallbackList<T> : IReadOnlyList<T>
