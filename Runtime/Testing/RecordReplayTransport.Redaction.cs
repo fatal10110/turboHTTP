@@ -220,10 +220,12 @@ namespace TurboHTTP.Testing
         // Finds out how to redact a body, and removes its content codings when it has to be parsed for that
         // (gzip, x-gzip, deflate; bounded by MaxRecordBytes). For None content is the body as received; with a
         // failure (a coding that cannot be decoded) the kind is Unredactable. The failure names no body bytes.
+        // requireComplete: see TryDecodeContentCoding.
         private RedactableBodyKind PrepareForRedaction(
             ReadOnlyMemory<byte> body,
             HttpHeaders headers,
             List<string> codings,
+            bool requireComplete,
             out ReadOnlyMemory<byte> content,
             out string contentType,
             out string failure)
@@ -238,7 +240,8 @@ namespace TurboHTTP.Testing
 
             for (int i = (codings?.Count ?? 0) - 1; i >= 0; i--)
             {
-                if (!TryDecodeContentCoding(content, codings[i], _maxRecordBytes, out var decoded, out failure))
+                if (!TryDecodeContentCoding(
+                        content, codings[i], _maxRecordBytes, requireComplete, out var decoded, out failure))
                     return RedactableBodyKind.Unredactable;
 
                 content = decoded;
@@ -286,7 +289,9 @@ namespace TurboHTTP.Testing
         // agree (#1861). A body that needs no redaction is returned as is, not copied. A body that cannot be redacted
         // is recorded as the placeholder and is not compared: hashing the placeholder would give all such bodies one
         // key without saying so. Only an uncoded body whose one media type is JSON, form or multipart is compared by
-        // the placeholder when it cannot be parsed, because version-2 recordings match on that hash. changed: the result is not the body the request carries, but memory of its own.
+        // the placeholder when it cannot be parsed, because version-2 recordings match on that hash. For the same
+        // reason a cut coding is no failure here (#1868): what it decodes to is the body, if that can be parsed.
+        // changed: the result is not the body the request carries, but memory of its own.
         private ReadOnlyMemory<byte> PrepareRequestBody(
             ReadOnlyMemory<byte> body,
             HttpHeaders headers,
@@ -299,7 +304,8 @@ namespace TurboHTTP.Testing
                 return body;
 
             var codings = GetContentCodings(headers);
-            var kind = PrepareForRedaction(body, headers, codings, out var content, out var contentType, out var failure);
+            var kind = PrepareForRedaction(
+                body, headers, codings, requireComplete: false, out var content, out var contentType, out var failure);
             if (kind == RedactableBodyKind.None)
                 return body;
 
@@ -319,9 +325,11 @@ namespace TurboHTTP.Testing
         // with a content coding is decoded first and stored as identity, without Content-Encoding. A coding it
         // cannot decode fails the recording rather than storing a placeholder under the old coding (#1078).
         // Content-Length is rewritten, and a digest of the body dropped, whenever the stored body differs from the
-        // received one. A body redaction leaves alone is stored as the received array.
+        // received one. A body redaction leaves alone is stored as the received array. exchangeFailed: the transport
+        // reported an error, so a cut body is expected, and Replay delivers the error without the body.
         private bool TryPrepareResponseBody(
             byte[] received,
+            bool exchangeFailed,
             HttpHeaders headers,
             Dictionary<string, List<string>> storedHeaders,
             out byte[] storedBody,
@@ -332,6 +340,7 @@ namespace TurboHTTP.Testing
                 received,
                 headers,
                 codings,
+                requireComplete: !exchangeFailed,
                 out var content,
                 out var contentType,
                 out failure);
@@ -405,10 +414,13 @@ namespace TurboHTTP.Testing
 
         // Decodes into pooled segments and then into one array of the exact size, which the caller owns: two copies of
         // the decoded body at most (#1846). The segments and the chunk go back to the pool on every path.
+        // requireComplete: a coding that is cut or fails its checksum is a failure, and not a shorter body (#1868).
+        // Without it the platform's stream decides, which reports many of these as the end of the body.
         private static bool TryDecodeContentCoding(
             ReadOnlyMemory<byte> input,
             string coding,
             long maxBytes,
+            bool requireComplete,
             out byte[] decoded,
             out string failure)
         {
@@ -428,14 +440,9 @@ namespace TurboHTTP.Testing
             {
                 if (!MemoryMarshal.TryGetArray(input, out var segment) || segment.Array == null)
                     segment = new ArraySegment<byte>(input.ToArray());
-                using var source = new MemoryStream(segment.Array, segment.Offset, segment.Count, writable: false);
-                // RFC 9110 section 8.4.1.2: "deflate" is the zlib format; raw DEFLATE is accepted as well.
-                if (!isGzip && HasZlibHeader(input.Span))
-                    source.Position = 2;
-
-                using Stream inflater = isGzip
-                    ? new GZipStream(source, CompressionMode.Decompress)
-                    : new DeflateStream(source, CompressionMode.Decompress);
+                using var inflater = requireComplete
+                    ? new CheckedInflateStream(segment, isGzip)
+                    : OpenPlatformInflater(segment, isGzip);
                 using var output = new SegmentedBuffer();
                 chunk = ByteArrayPool.Rent(DrainChunkBytes);
                 int read;
@@ -455,6 +462,11 @@ namespace TurboHTTP.Testing
                 decoded = output.ToArray();
                 return true;
             }
+            catch (IncompleteCodingException ex)
+            {
+                failure = "the " + coding + " body could not be decoded for redaction: " + ex.Message;
+                return false;
+            }
             catch (Exception ex)
             {
                 failure = "the " + coding + " body could not be decoded for redaction (" + ex.GetType().Name + ").";
@@ -466,8 +478,20 @@ namespace TurboHTTP.Testing
             }
         }
 
+        private static Stream OpenPlatformInflater(ArraySegment<byte> input, bool isGzip)
+        {
+            var source = new MemoryStream(input.Array, input.Offset, input.Count, writable: false);
+            // RFC 9110 section 8.4.1.2: "deflate" is the zlib format; raw DEFLATE is accepted as well.
+            if (!isGzip && HasZlibHeader(input))
+                source.Position = 2;
+
+            return isGzip
+                ? (Stream)new GZipStream(source, CompressionMode.Decompress)
+                : new DeflateStream(source, CompressionMode.Decompress);
+        }
+
         // RFC 1950: CM 8 (deflate), CINFO <= 7, FCHECK makes CMF*256+FLG a multiple of 31.
-        private static bool HasZlibHeader(ReadOnlySpan<byte> input)
+        internal static bool HasZlibHeader(ReadOnlySpan<byte> input)
         {
             if (input.Length < 2)
                 return false;

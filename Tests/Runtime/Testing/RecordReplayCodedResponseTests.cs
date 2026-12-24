@@ -103,16 +103,16 @@ namespace TurboHTTP.Tests.Testing
         }
 
         [Test]
-        public void CutCoding_NeverStoresTheSecret([Values("gzip", "deflate")] string coding)
+        public void CutCoding_FailsTheRecording([Values("gzip", "deflate")] string coding)
         {
             var encoded = Encode(coding, Json(100 * 1000, withSecret: true));
             Array.Resize(ref encoded, encoded.Length / 2);
 
-            // A runtime's inflater reports the cut or ends early; the JSON text that is left is not valid then.
-            if (Record(coding, encoded) == null)
-                Assert.AreEqual("[REDACTED]", Encoding.UTF8.GetString(ReadEntry().Body));
-            else
-                Assert.IsFalse(File.Exists(_path));
+            var failure = Record(coding, encoded);
+
+            StringAssert.Contains("the " + coding + " body could not be decoded for redaction", failure);
+            StringAssert.DoesNotContain(Secret, failure);
+            Assert.IsFalse(File.Exists(_path));
         }
 
         // Records one exchange and saves; returns why the save was refused, or null. Every pooled buffer must be back.
