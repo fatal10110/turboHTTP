@@ -4,7 +4,7 @@
 # adb and collects the results through the player connection, or, when that connection never comes up,
 # from the NUnit XML the player writes on the device (pulled over adb). The device log of the run is kept as
 # <cache>/logcat-Android-<tag>-<ts>.txt, polled from the launch to the end; without --serial also while Unity
-# holds the run (#1220).
+# holds the run (#1220). Before Android 7, whose logcat has no epoch stamps, it has threadtime stamps (#1817).
 #
 #   UNITY_PATH=<Unity 2022.3 editor binary> \
 #     Tools~/unity/run-device-tests.sh [--stripping Low|High] [--arch arm64|armv7|x86_64] [--serial <adb serial>]
@@ -636,14 +636,18 @@ adbr logcat -G 16M >/dev/null || true
 # The device log of the run (#419): a full suite logs far more than the 16M ring buffer holds, so one dump at the
 # end keeps only its last part. Each poll appends what was logged since the newest timestamp already in the file
 # (logcat -t <epoch time>, which implies -d and includes that timestamp, so the lines of that timestamp already
-# written are dropped). The first poll returns everything since the logcat -c before the launch. Every poll is a
-# bounded adb call, never a log stream. The wait below polls in the foreground. Without --serial, Unity holds the
-# run for most of its length, so a background loop polls while Unity runs (#1220): the script stops it when Unity
-# returns and kills it on every other way out.
+# written are dropped). The first poll returns everything since the logcat -c before the launch. A logcat without
+# -v epoch (before Android 7, #1817) is polled whole (-d -v threadtime) instead, and only the lines the file does
+# not hold yet are appended: stamps without a year are never compared. Every poll is a bounded adb call, never a
+# log stream. The wait below polls in the foreground. Without --serial, Unity holds the run for most of its length, so
+# a background loop polls while Unity runs (#1220): the script stops it when Unity returns and kills it on every other
+# way out.
 devlog="$cache/logcat-Android-$tag-$ts.txt"
 devlog_since=""; devlog_edge=""; devlog_polls=0; devlog_stamped=$'(^|\n) *[0-9]+\\.[0-9]+ '
+devlog_threadtime=0  # 1 once the device's logcat turned out to have no -v epoch
 poll_devlog() {
   local chunk rc=0 res
+  if [ "$devlog_threadtime" = 1 ]; then poll_devlog_threadtime; return 0; fi
   if [ -n "$devlog_since" ]; then
     chunk="$(adbr logcat -v epoch -b main -b system -b crash -b events -t "$devlog_since")" || rc=$?
   else
@@ -652,8 +656,14 @@ poll_devlog() {
   # A failed poll (adb or interop outage, emulator gone) loses nothing still in the ring: the next one asks again.
   [ "$rc" = 0 ] || return 0
   # Only epoch-stamped lines are an answer: a logcat without -v epoch (before Android 7) prints its usage error, on
-  # stdout through adb without the shell protocol, and the end-of-run dump below takes over.
-  [[ "$chunk" =~ $devlog_stamped ]] || return 0
+  # stdout through adb without the shell protocol. Such a reply to a logcat that never answered switches to
+  # threadtime for the rest of the run; an empty reply or buffer markers alone decide nothing.
+  if ! [[ "$chunk" =~ $devlog_stamped ]]; then
+    if [ -z "$devlog_since" ] && grep -qvE '^(--------- .*)?$' <<<"$chunk"; then
+      devlog_threadtime=1; poll_devlog_threadtime
+    fi
+    return 0
+  fi
   devlog_polls=$((devlog_polls + 1))
   # awk appends the new lines to the devlog and prints the newest timestamp, then the lines written with it.
   res="$(printf '%s\n' "$chunk" | DEVLOG_EDGE="$devlog_edge" awk -v since="$devlog_since" -v out="$devlog" '
@@ -672,6 +682,28 @@ poll_devlog() {
   devlog_since="${res%%$'\n'*}"
   devlog_edge=""
   case "$res" in *$'\n'*) devlog_edge="${res#*$'\n'}" ;; esac
+}
+# One poll of a logcat without -v epoch: dumps the whole ring and appends the lines the devlog does not hold, counted,
+# so of two identical lines the second is kept too. No position is kept and no time compared: lines the ring dropped
+# (wrapped, or pruned from the middle) and a new day or year change nothing, and a dump cut short is made up by the
+# next one. Reads the whole devlog each time; only the dump's lines are held in memory.
+poll_devlog_threadtime() {
+  local chunk rc=0
+  chunk="$(adbr logcat -d -v threadtime -b main -b system -b crash -b events)" || rc=$?
+  [ "$rc" = 0 ] || return 0
+  # awk fails, and the poll does not count, when no line is threadtime-stamped (an adb or logcat error message).
+  # LC_ALL=C: lines are compared byte for byte, whatever the app logged.
+  printf '%s\n' "$chunk" | LC_ALL=C awk -v out="$devlog" '
+    /^--------- / { next }
+    { line[++n] = $0; dumped[$0] = 1 }
+    /^[0-9][0-9]-[0-9][0-9] [0-9][0-9]:/ { stamped = 1 }
+    END {
+      if (!stamped) exit 1
+      while ((getline old < out) > 0) if (old in dumped) kept[old]++
+      close(out)
+      for (i = 1; i <= n; i++) if (kept[line[i]] > 0) kept[line[i]]--; else print line[i] >> out
+    }' || return 0
+  devlog_polls=$((devlog_polls + 1))
 }
 # The last poll, up to the end of the run. When no poll got an answer, one end-of-run dump is the fallback.
 end_devlog() {
@@ -710,7 +742,7 @@ poll_devlog_loop() {
       sleep 1
     done
   done
-  printf '%s\n%s\n%s\n' "$devlog_since" "$devlog_polls" "$devlog_edge" > "$devlog.state"
+  printf '%s\n%s\n%s\n%s\n' "$devlog_since" "$devlog_polls" "$devlog_threadtime" "$devlog_edge" > "$devlog.state"
 }
 # Every way out while the loop runs: exit inside wsl_unity_launch, Ctrl-C, a fatal signal (bash runs EXIT then).
 # shellcheck disable=SC2317,SC2329  # called by the EXIT trap
@@ -738,7 +770,8 @@ stop_devlog_loop() {
   devlog_loop=""
   trap - EXIT INT
   if [ -s "$devlog.state" ]; then
-    { IFS= read -r devlog_since; IFS= read -r devlog_polls; devlog_edge="$(cat)"; } < "$devlog.state"
+    { IFS= read -r devlog_since; IFS= read -r devlog_polls; IFS= read -r devlog_threadtime
+      devlog_edge="$(cat)"; } < "$devlog.state"
   fi
   rm -f "$devlog.stop" "$devlog.state"
 }
@@ -774,8 +807,8 @@ suspend_send() {
   done
   return 1
 }
-# The run's TURBOHTTP_ log lines: from the polled device log, from a Unity log dump where no poll gets an answer
-# (before Android 7). suspend_refresh runs in this shell (poll_devlog keeps its position in it).
+# The run's TURBOHTTP_ log lines: from the polled device log, from a Unity log dump where no poll gets an answer.
+# suspend_refresh runs in this shell (poll_devlog keeps its position in it).
 suspend_refresh() {
   poll_devlog
   suspend_dump=""
@@ -1036,8 +1069,8 @@ check_stall() {
 # (every 15 s, also while a test blocks the main thread). Sets stop_reason when
 #   no heartbeat has named a running test within start_wait_s of the wait, or
 #   no new heartbeat came for heartbeat_wait_s, on at least 3 checks in a row (a resumed host needs a moment).
-# A verdict needs a fresh dump of the Unity log to agree: the polled device log has nothing before Android 7 and
-# falls behind a guest clock that stepped back. A dump that failed or came back empty decides nothing.
+# A verdict needs a fresh dump of the Unity log to agree: the polled device log falls behind while polls fail and,
+# with epoch polls, after a guest clock that stepped back. A dump that failed or came back empty decides nothing.
 newest_beat() { grep -aoE 'TURBOHTTP_DEVICE_HEARTBEAT (n|error)=.*' "$@" | tail -n 1 || true; }
 test_named() { [[ $1 =~ \ test=[^[:space:]] ]]; }
 log_beat=""; dump_beat=""; beat_at=0; stale=0; test_started=0
