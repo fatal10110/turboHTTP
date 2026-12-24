@@ -428,25 +428,13 @@ namespace TurboHTTP.Unity
         {
             if (action == null) throw new ArgumentNullException(nameof(action));
 
-            Action logged = () =>
-            {
-                try
-                {
-                    action();
-                }
-                catch (Exception ex)
-                {
-                    Debug.LogException(ex);
-                }
-            };
-
 #if UNITY_EDITOR
             // Edit mode: the queue drains only from the Play Mode PlayerLoop hook and Update, so work queued
             // here would wait unseen until the next reload cancels it. IsMainThread first: isPlaying is a
             // main-thread API.
-            if (IsMainThread() && !Application.isPlaying)
+            if (IsMainThread() && !IsPlaying())
             {
-                DeferToEditorTick(logged);
+                DeferLoggedToEditorTick(action);
                 return;
             }
 #endif
@@ -459,18 +447,37 @@ namespace TurboHTTP.Unity
                 return;
             }
 
-            ObserveBackgroundTask(ExecuteQueuedAsync(
-                logged,
-                CancellationToken.None,
-                MainThreadDispatcherWorkKind.User));
+            WorkQueue.Post(PostedWorkItem.Rent(RunLogged, LogNotRun, owner: null, callback: action, state: null));
+        }
+
+        private static readonly PostedWork RunLogged = (_, action, __) => RunAndLog((Action)action);
+
+        // Work canceled by a shutdown is dropped without a log, like work enqueued after it.
+        private static readonly PostedWorkFailed LogNotRun = (_, __, exception) =>
+        {
+            if (!(exception is OperationCanceledException))
+                Debug.LogException(exception);
+        };
+
+        private static void RunAndLog(Action action)
+        {
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                Debug.LogException(ex);
+            }
         }
 
 #if UNITY_EDITOR
         // Test seam for edit-mode Enqueue: replaces EditorApplication.delayCall when set.
         internal static Action<Action> EditModeDeferOverride;
 
-        private static void DeferToEditorTick(Action work)
+        private static void DeferLoggedToEditorTick(Action action)
         {
+            Action work = () => RunAndLog(action);
             var defer = Volatile.Read(ref EditModeDeferOverride);
             if (defer != null)
             {
@@ -563,6 +570,44 @@ namespace TurboHTTP.Unity
             return ExecuteInOrderCoreAsync(action, CancellationToken.None, lifecycle: true);
         }
 
+        /// <summary>
+        /// <see cref="ExecuteInOrderAsync"/> for a fire-and-forget callback: the same lane, order and inline
+        /// exception, without a task (#969). Never throws for a dispatch failure: <paramref name="fail"/> gets it,
+        /// before this returns when the work was not accepted, on the thread pool when queued work is evicted, shed
+        /// or canceled by a shutdown. <paramref name="run"/> handles its own exceptions. Pass cached delegates.
+        /// </summary>
+        internal static void PostInOrder(
+            PostedWork run,
+            PostedWorkFailed fail,
+            object owner,
+            object callback,
+            object state)
+        {
+            var workItem = PostedWorkItem.Rent(run, fail, owner, callback, state);
+
+            var initFailure = TryEnsureInitializedIfMainThread();
+            if (initFailure != null)
+            {
+                workItem.Refuse(initFailure);
+                return;
+            }
+
+            if (IsMainThread() && (State != MainThreadDispatcherLifecycleState.Ready || !IsPlaying()))
+            {
+                workItem.Execute();
+                return;
+            }
+
+            var unavailable = GetUnavailableException();
+            if (unavailable != null)
+            {
+                workItem.Refuse(unavailable);
+                return;
+            }
+
+            WorkQueue.Post(workItem);
+        }
+
         private static Task ExecuteInOrderCoreAsync(
             Action action,
             CancellationToken cancellationToken,
@@ -576,7 +621,7 @@ namespace TurboHTTP.Unity
             if (initFailure != null)
                 return Task.FromException(initFailure);
 
-            if (IsMainThread() && (State != MainThreadDispatcherLifecycleState.Ready || !Application.isPlaying))
+            if (IsMainThread() && (State != MainThreadDispatcherLifecycleState.Ready || !IsPlaying()))
             {
                 try
                 {
@@ -775,6 +820,13 @@ namespace TurboHTTP.Unity
             return captured > 0 && Thread.CurrentThread.ManagedThreadId == captured;
         }
 
+        // Main thread only. The engine call has its own method, so the dispatch methods that ask for it hold none
+        // and their worker-thread path runs in the engine-free harness (#969).
+        private static bool IsPlaying()
+        {
+            return Application.isPlaying;
+        }
+
         private static async Task ExecuteQueuedAsync(
             Action action,
             CancellationToken cancellationToken,
@@ -924,29 +976,6 @@ namespace TurboHTTP.Unity
             {
                 Debug.LogWarning("[TurboHTTP] Releasing an abandoned main-thread result failed: " + ex.Message);
             }
-        }
-
-        private static void ObserveBackgroundTask(Task task)
-        {
-            if (task == null)
-                return;
-
-            if (task.IsCompleted)
-            {
-                if (task.IsFaulted && task.Exception != null)
-                    Debug.LogException(task.Exception.GetBaseException());
-                return;
-            }
-
-            task.ContinueWith(
-                continuationAction: t =>
-                {
-                    if (t.IsFaulted && t.Exception != null)
-                        Debug.LogException(t.Exception.GetBaseException());
-                },
-                cancellationToken: CancellationToken.None,
-                continuationOptions: TaskContinuationOptions.ExecuteSynchronously,
-                scheduler: TaskScheduler.Default);
         }
 
         private static MainThreadDispatcher EnsureInstanceReady()
