@@ -1,9 +1,10 @@
 # Public types declared under Runtime/Core (assembly TurboHTTP.Core), one `Namespace.Name` per line, sorted.
-# Rule: every source line in Runtime/Core/**/*.cs that declares a `public` class, struct, enum, interface,
-# delegate or record, top-level or nested, whatever #if guards it (generic types as Name`N).
+# Rule: every `public` class, struct, enum, interface, delegate or record declared in Runtime/Core/**/*.cs,
+# top-level or nested, whatever #if guards it (generic types as Name`N), is listed once: the partial
+# declarations of a type are one entry (#1847), and two types may not share a name.
 # Checked by `Tools~/ci/check_repo.py coreapi` (run by Tools~/ci/check.sh and CI): the list must match the
-# source exactly, and the total may not exceed 60 (#77). Adding a public Core type means adding it here in
-# the same PR and naming it in the PR body; prefer internal (Core.Internal + InternalsVisibleTo).
+# source exactly, and the number of types may not exceed 60 (#77). Adding a public Core type means adding it
+# here in the same PR and naming it in the PR body; prefer internal (Core.Internal + InternalsVisibleTo).
 # count: 56
 TurboHTTP.Core.BufferedRequestBody
 TurboHTTP.Core.CleartextTrafficPolicy

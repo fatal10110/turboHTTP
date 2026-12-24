@@ -20,7 +20,8 @@ Checks (all on git-tracked files):
   reflect   no runtime code names a TurboHTTP type by assembly-qualified string (a by-name lookup
             that managed stripping breaks); modules reach each other through registration APIs (#186)
   coreapi   the public types declared under Runtime/Core match Tools~/ci/api-baseline/core-public-types.txt
-            and stay within the cap (#77): a new public Core type fails until the baseline lists it
+            and stay within the cap (#77): a new public Core type fails until the baseline lists it; a type
+            split into partial declarations counts once (#1847)
   docs      README.md and Documentation~ name no removed middleware API (*Middleware types, Middlewares,
             the request-level SendAsync()), their fenced csharp blocks parse (snippet directives), and every
             Samples~ folder ships an asmdef that package.json lists (#232, #98); the snippets and samples
@@ -772,8 +773,8 @@ _NAMESPACE = re.compile(r"^\s*namespace\s+([\w.]+)")
 
 
 def core_public_types(files):
-    """`Namespace.Name` (generic types as `Name`N`) for every line in Runtime/Core/**/*.cs that declares a
-    public type, top-level or nested, whatever #if guards it. Same rule as the baseline header."""
+    """(`Namespace.Name` (generic types as `Name`N`), path, is partial) for every line in Runtime/Core/**/*.cs
+    that declares a public type, top-level or nested, whatever #if guards it. Same rule as the baseline header."""
     found = []
     for path in files:
         if not (path.startswith("Runtime/Core/") and path.endswith(".cs")):
@@ -796,14 +797,15 @@ def core_public_types(files):
                 if not name:
                     continue
                 arity = name.group(2).count(",") + 1 if name.group(2) else 0
-                found.append((f"{namespace}.{name.group(1)}" + (f"`{arity}" if arity else ""), path))
+                partial = "partial" in line[:m.start(1)].split()
+                found.append((f"{namespace}.{name.group(1)}" + (f"`{arity}" if arity else ""), path, partial))
     return found
 
 
 def check_core_api(files):
     errors = []
     declared = core_public_types(files)
-    names = [n for n, _ in declared]
+    names = {n for n, _, _ in declared}
     baseline_path = os.path.join(ROOT, CORE_API_BASELINE)
     if not os.path.exists(baseline_path):
         return [f"coreapi: {CORE_API_BASELINE} is missing"]
@@ -812,11 +814,19 @@ def check_core_api(files):
     listed = [l for l in lines if l and not l.startswith("#")]
     for dup in sorted({n for n in listed if listed.count(n) > 1}):
         errors.append(f"coreapi: {CORE_API_BASELINE} lists {dup} more than once")
-    for name, path in declared:
+    for name, path, _ in declared:
         if name not in listed:
             errors.append(f"coreapi: {path}: public type {name} is not in {CORE_API_BASELINE}; make it internal, "
                           "or add it to the baseline in the same PR (new public Core API needs a PR mention)")
-    for name in sorted(set(listed) - set(names)):
+    # Lines of one name are one type only when each is partial. Otherwise a second type (nested in another
+    # one, say) would pass as the listed one and go uncounted.
+    for name in sorted(names):
+        parts = [(path, partial) for n, path, partial in declared if n == name]
+        if len(parts) > 1 and not all(partial for _, partial in parts):
+            errors.append(f"coreapi: public type {name} is declared {len(parts)} times "
+                          f"({', '.join(sorted({path for path, _ in parts}))}) and not every declaration is partial; "
+                          "rename one if they are two types, or mark each partial if they are one")
+    for name in sorted(set(listed) - names):
         errors.append(f"coreapi: {CORE_API_BASELINE} lists {name}, which Runtime/Core no longer declares public; "
                       "remove the line")
     count = [l for l in lines if l.startswith("# count:")]
