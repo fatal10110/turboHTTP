@@ -355,7 +355,7 @@ namespace TurboHTTP.Tests.Performance
         {
             AssertCompletes(task);
             Assert.AreEqual(TaskStatus.Canceled, task.Status);
-            var canceled = Assert.Catch<OperationCanceledException>(() => task.GetAwaiter().GetResult());
+            var canceled = AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(() => task);
             Assert.AreEqual(token, canceled.CancellationToken);
         }
 
