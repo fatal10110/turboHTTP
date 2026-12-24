@@ -67,8 +67,17 @@ namespace TurboHTTP.Cache
         /// </summary>
         public HttpHeaders Trailers { get; }
 
-        /// <summary> Gets the length of the response body. </summary>
-        public int BodyLength => Body.Length;
+        /// <summary>
+        /// Gets the length of the response body: of <see cref="Body"/>, or of the stored body when
+        /// <see cref="IsMetadataOnly"/> is true.
+        /// </summary>
+        public int BodyLength { get; }
+
+        /// <summary>
+        /// Gets a value indicating whether this entry describes a stored response without holding its body (see
+        /// <see cref="WithoutBody"/>). <see cref="Body"/> is then empty, whatever <see cref="BodyLength"/> says.
+        /// </summary>
+        public bool IsMetadataOnly { get; }
 
         // RFC 9111 section 4.2.3 (#471): the wall-clock time and the monotonic (Stopwatch) timestamp read together when
         // this process built the entry, so its resident time can be measured on a clock the user cannot move back.
@@ -234,6 +243,7 @@ namespace TurboHTTP.Cache
             StatusCode = statusCode;
             Headers = ownedHeaders;
             Body = body;
+            BodyLength = body.Length;
             CachedAtUtc = EnsureUtc(cachedAtUtc);
             ExpiresAtUtc = expiresAtUtc.HasValue ? EnsureUtc(expiresAtUtc.Value) : (DateTime?)null;
             ETag = eTag;
@@ -249,12 +259,21 @@ namespace TurboHTTP.Cache
 
         // A copy of source under key, with its own header collections; the other fields are immutable and already
         // normalized.
-        private CacheEntry(CacheEntry source, string key, HttpHeaders headers, HttpHeaders trailers)
+        private CacheEntry(
+            CacheEntry source,
+            string key,
+            HttpHeaders headers,
+            HttpHeaders trailers,
+            ReadOnlyMemory<byte> body,
+            int bodyLength,
+            bool isMetadataOnly)
         {
             Key = key;
             StatusCode = source.StatusCode;
             Headers = headers;
-            Body = source.Body;
+            Body = body;
+            BodyLength = bodyLength;
+            IsMetadataOnly = isMetadataOnly;
             CachedAtUtc = source.CachedAtUtc;
             ExpiresAtUtc = source.ExpiresAtUtc;
             ETag = source.ETag;
@@ -342,7 +361,38 @@ namespace TurboHTTP.Cache
         /// </summary>
         public CacheEntry Clone()
         {
-            return new CacheEntry(this, Key, Headers.Clone(), Trailers.Count == 0 ? HttpHeaders.Empty : Trailers.Clone());
+            return new CacheEntry(
+                this,
+                Key,
+                Headers.Clone(),
+                Trailers.Count == 0 ? HttpHeaders.Empty : Trailers.Clone(),
+                Body,
+                BodyLength,
+                IsMetadataOnly);
+        }
+
+        /// <summary>
+        /// Creates a read-only copy without the body, for <see cref="ICacheMetadataStorage.GetMetadataAsync"/>:
+        /// <see cref="IsMetadataOnly"/> is true and <see cref="Body"/> is empty. Changing its headers or trailers throws
+        /// <see cref="InvalidOperationException"/>, so a storage may keep one copy and return it to every caller. It
+        /// describes a stored response and cannot be stored itself.
+        /// </summary>
+        /// <param name="bodyLength">The length of the stored body in bytes. A storage that did not load the body builds
+        /// the entry with an empty one and passes the length it recorded.</param>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="bodyLength"/> is negative.</exception>
+        public CacheEntry WithoutBody(int bodyLength)
+        {
+            if (bodyLength < 0)
+                throw new ArgumentOutOfRangeException(nameof(bodyLength), bodyLength, "Must not be negative.");
+
+            return new CacheEntry(
+                this,
+                Key,
+                Headers.ToFrozen(),
+                Trailers.ToFrozen(),
+                ReadOnlyMemory<byte>.Empty,
+                bodyLength,
+                isMetadataOnly: true);
         }
 
         /// <summary>
@@ -351,7 +401,8 @@ namespace TurboHTTP.Cache
         /// </summary>
         internal CacheEntry ToReadOnly(string key)
         {
-            return new CacheEntry(this, key, Headers.ToFrozen(), Trailers.ToFrozen());
+            return new CacheEntry(
+                this, key, Headers.ToFrozen(), Trailers.ToFrozen(), Body, BodyLength, IsMetadataOnly);
         }
 
         private static DateTime EnsureUtc(DateTime value)

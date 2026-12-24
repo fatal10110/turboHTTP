@@ -16,8 +16,9 @@ namespace TurboHTTP.Cache
     /// Entries leave only through the entry/size bounds (least recently used first) or explicit
     /// removal. Freshness is the cache middleware's decision: a stale entry with a validator is kept
     /// for conditional revalidation (RFC 9111 section 4.3).
+    /// Several <see cref="CacheInterceptor"/> instances may share one storage (<see cref="ICacheMetadataStorage"/>).
     /// </remarks>
-    public sealed class MemoryCacheStorage : ICacheStorage, ICacheStorageLimits, IDisposable
+    public sealed class MemoryCacheStorage : ICacheStorage, ICacheMetadataStorage, ICacheStorageLimits, IDisposable
     {
         // Deterministic fixed overhead estimate per entry for object graph metadata.
         internal const int FixedMetadataBytesPerEntry = 1024;
@@ -36,7 +37,8 @@ namespace TurboHTTP.Cache
 
         private sealed class CacheSlot
         {
-            // Holds the stored read-only entry; one completed task serves every GetAsync.
+            // The stored read-only entry, and the completed task that serves every GetAsync with it.
+            public CacheEntry Entry;
             public Task<CacheEntry> EntryTask;
             public LinkedListNode<string> LruNode;
             public long SizeBytes;
@@ -105,7 +107,8 @@ namespace TurboHTTP.Cache
         /// Stores a copy of <paramref name="entry"/> under <paramref name="key"/>, replacing an existing entry, then evicts least recently
         /// used entries until both limits hold. An entry larger than the size limit is not stored.
         /// </summary>
-        /// <exception cref="ArgumentException"><paramref name="key"/> is null or empty.</exception>
+        /// <exception cref="ArgumentException"><paramref name="key"/> is null or empty, or <paramref name="entry"/> is
+        /// <see cref="CacheEntry.IsMetadataOnly"/>.</exception>
         /// <exception cref="ArgumentNullException"><paramref name="entry"/> is null.</exception>
         /// <exception cref="ObjectDisposedException">The storage is disposed.</exception>
         public Task SetAsync(string key, CacheEntry entry, CancellationToken cancellationToken = default)
@@ -116,6 +119,8 @@ namespace TurboHTTP.Cache
                 return Task.FromException(new ArgumentException("Cache key cannot be null or empty.", nameof(key)));
             if (entry == null)
                 return Task.FromException(new ArgumentNullException(nameof(entry)));
+            if (entry.IsMetadataOnly)
+                return Task.FromException(CreateMetadataOnlyException(nameof(entry)));
             if (cancellationToken.IsCancellationRequested)
                 return Task.FromCanceled(cancellationToken);
 
@@ -128,32 +133,66 @@ namespace TurboHTTP.Cache
                 if (_disposed)
                     return Task.FromException(CreateDisposedException());
 
-                if (_entries.TryGetValue(key, out var existing))
-                    RemoveSlotUnsafe(key, existing);
-
-                // Cannot fit this entry under current constraints.
-                if (entrySizeBytes > _maxSizeBytes)
-                    return Task.CompletedTask;
-
-                // No freshness sweep (#500): the bounds alone make room, least recently used first.
-                while (_entries.Count >= _maxEntries || _currentSizeBytes + entrySizeBytes > _maxSizeBytes)
-                {
-                    if (!EvictOneUnsafe())
-                        break;
-                }
-
-                var node = new LinkedListNode<string>(key);
-                _lruKeys.AddFirst(node);
-
-                _entries[key] = new CacheSlot
-                {
-                    EntryTask = Task.FromResult(stored),
-                    LruNode = node,
-                    SizeBytes = entrySizeBytes
-                };
-
-                _currentSizeBytes += entrySizeBytes;
+                StoreUnsafe(key, stored, entrySizeBytes);
                 return Task.CompletedTask;
+            }
+        }
+
+        /// <summary>
+        /// Same as <see cref="GetAsync"/>: the body is in memory already, so the entry returned is the complete one.
+        /// </summary>
+        /// <exception cref="ArgumentException"><paramref name="key"/> is null or empty.</exception>
+        /// <exception cref="ObjectDisposedException">The storage is disposed.</exception>
+        public Task<CacheEntry> GetMetadataAsync(string key, CancellationToken cancellationToken = default)
+        {
+            return GetAsync(key, cancellationToken);
+        }
+
+        /// <summary>
+        /// Stores a copy of <paramref name="replacement"/> under <paramref name="key"/>, or removes the stored entry when
+        /// it is null, only if the stored entry is still <paramref name="expected"/> (null: no entry is stored); see
+        /// <see cref="ICacheMetadataStorage.TryReplaceAsync"/>. Evicts like <see cref="SetAsync"/>. Returns false and
+        /// changes nothing when another entry is stored or the replacement is larger than the size limit.
+        /// </summary>
+        /// <exception cref="ArgumentException"><paramref name="key"/> is null or empty, or <paramref name="replacement"/>
+        /// is <see cref="CacheEntry.IsMetadataOnly"/>.</exception>
+        /// <exception cref="ObjectDisposedException">The storage is disposed.</exception>
+        public Task<bool> TryReplaceAsync(
+            string key,
+            CacheEntry expected,
+            CacheEntry replacement,
+            CancellationToken cancellationToken = default)
+        {
+            if (IsDisposed())
+                return Task.FromException<bool>(CreateDisposedException());
+            if (string.IsNullOrEmpty(key))
+                return Task.FromException<bool>(new ArgumentException("Cache key cannot be null or empty.", nameof(key)));
+            if (replacement != null && replacement.IsMetadataOnly)
+                return Task.FromException<bool>(CreateMetadataOnlyException(nameof(replacement)));
+            if (cancellationToken.IsCancellationRequested)
+                return Task.FromCanceled<bool>(cancellationToken);
+
+            // The copy and the size estimate are taken outside the lock.
+            var stored = replacement?.ToReadOnly(key);
+            var storedSizeBytes = stored == null ? 0 : EstimateEntrySizeBytes(stored);
+            if (storedSizeBytes > _maxSizeBytes)
+                return Task.FromResult(false);
+
+            lock (_lock)
+            {
+                if (_disposed)
+                    return Task.FromException<bool>(CreateDisposedException());
+
+                _entries.TryGetValue(key, out var slot);
+                if (!IsExpectedUnsafe(slot, expected))
+                    return Task.FromResult(false);
+
+                if (stored != null)
+                    StoreUnsafe(key, stored, storedSizeBytes);
+                else if (slot != null)
+                    RemoveSlotUnsafe(key, slot);
+
+                return Task.FromResult(true);
             }
         }
 
@@ -284,6 +323,49 @@ namespace TurboHTTP.Cache
             return bytes;
         }
 
+        // Replaces the entry of key, then evicts until both limits hold.
+        private void StoreUnsafe(string key, CacheEntry stored, long entrySizeBytes)
+        {
+            if (_entries.TryGetValue(key, out var existing))
+                RemoveSlotUnsafe(key, existing);
+
+            // Cannot fit this entry under current constraints.
+            if (entrySizeBytes > _maxSizeBytes)
+                return;
+
+            // No freshness sweep (#500): the bounds alone make room, least recently used first.
+            while (_entries.Count >= _maxEntries || _currentSizeBytes + entrySizeBytes > _maxSizeBytes)
+            {
+                if (!EvictOneUnsafe())
+                    break;
+            }
+
+            var node = new LinkedListNode<string>(key);
+            _lruKeys.AddFirst(node);
+
+            _entries[key] = new CacheSlot
+            {
+                Entry = stored,
+                EntryTask = Task.FromResult(stored),
+                LruNode = node,
+                SizeBytes = entrySizeBytes
+            };
+
+            _currentSizeBytes += entrySizeBytes;
+        }
+
+        private static bool IsExpectedUnsafe(CacheSlot slot, CacheEntry expected)
+        {
+            if (slot == null || expected == null)
+                return slot == null && expected == null;
+
+            var stored = slot.Entry;
+            return ReferenceEquals(stored, expected)
+                   || (stored.CachedAtUtc == expected.CachedAtUtc
+                       && string.Equals(stored.ETag, expected.ETag, StringComparison.Ordinal)
+                       && stored.Body.Span.SequenceEqual(expected.Body.Span));
+        }
+
         private bool EvictOneUnsafe()
         {
             var lruNode = _lruKeys.Last;
@@ -323,6 +405,11 @@ namespace TurboHTTP.Cache
         private bool IsDisposed()
         {
             return Volatile.Read(ref _disposed);
+        }
+
+        private static ArgumentException CreateMetadataOnlyException(string parameterName)
+        {
+            return new ArgumentException("An entry without its body (CacheEntry.WithoutBody) cannot be stored.", parameterName);
         }
 
         private static ObjectDisposedException CreateDisposedException()
