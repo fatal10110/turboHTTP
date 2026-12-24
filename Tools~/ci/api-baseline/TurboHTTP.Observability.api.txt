@@ -73,8 +73,24 @@ public sealed class TurboHTTP.Observability.MetricsInterceptor : TurboHTTP.Core.
   public TurboHTTP.Core.DispatchFunc Wrap(TurboHTTP.Core.DispatchFunc next)
   public TurboHTTP.Observability.HttpMetrics Metrics { get; }
   public void Reset()
+public sealed class TurboHTTP.Observability.MonitorCaptureStore
+  public .ctor()
+  public System.Action<string> DiagnosticLogger { get; set; }
+  public System.Func<string, string, string> HeaderValueTransform { get; set; }
+  public TurboHTTP.Observability.RedactionPolicy RedactionPolicy { get; set; }
+  public bool CaptureEnabled { get; set; }
+  public event System.Action<TurboHTTP.Observability.HttpMonitorEvent> OnRequestCaptured
+  public int BinaryPreviewBytes { get; set; }
+  public int HistoryCapacity { get; set; }
+  public int HistoryCount { get; }
+  public int MaxCaptureSizeBytes { get; set; }
+  public long MaxTotalCaptureBytes { get; set; }
+  public long TotalCapturedBytes { get; }
+  public void ClearHistory()
+  public void GetHistorySnapshot(System.Collections.Generic.List<TurboHTTP.Observability.HttpMonitorEvent> buffer)
 public sealed class TurboHTTP.Observability.MonitorInterceptor : TurboHTTP.Core.IHttpInterceptor
   public .ctor()
+  public .ctor(TurboHTTP.Observability.MonitorCaptureStore store)
   public TurboHTTP.Core.DispatchFunc Wrap(TurboHTTP.Core.DispatchFunc next)
   public static System.Action<string> DiagnosticLogger { get; set; }
   public static System.Func<string, string, string> HeaderValueTransform { get; set; }

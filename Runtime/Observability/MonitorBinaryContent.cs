@@ -6,7 +6,7 @@ namespace TurboHTTP.Observability
 {
     /// <summary>
     /// The one binary-body classifier of the Observability module (#1057): the live capture limit
-    /// (<see cref="MonitorSettings.GetBufferedResponseCaptureLimit"/>), the stored
+    /// (<see cref="MonitorSettings.GetResponseBufferLimit"/>), the stored
     /// <see cref="HttpMonitorEvent.IsResponseBodyBinary"/> classification, the Monitor body preview and the
     /// logging body preview all read this table and this sample size, so they cannot disagree.
     /// </summary>

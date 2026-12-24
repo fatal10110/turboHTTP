@@ -1,6 +1,5 @@
 #pragma warning disable UAL0010, UAL0013 // Unity 6.7 domain-reload analyzer (#1327)
 using System;
-using System.Buffers;
 using System.Collections.Generic;
 using TurboHTTP.Core;
 using TurboHTTP.Core.Internal;
@@ -11,30 +10,54 @@ namespace TurboHTTP.Observability
     /// Interceptor that captures request/response snapshots for the Editor monitor.
     /// </summary>
     /// <remarks>
+    /// The static members are the settings and history shared by every interceptor created without a
+    /// <see cref="MonitorCaptureStore"/>; an interceptor created with one uses only that store. The rest of
+    /// these remarks describes the shared ones.
+    /// <para>
     /// Capture is off unless <see cref="CaptureEnabled"/> is set and either a viewer is attached
     /// (<see cref="AttachViewer"/>, done by the HTTP Monitor window while it is open) or
     /// <see cref="CaptureWithoutViewer"/> is set. Captured data is redacted at capture time with
     /// <see cref="RedactionPolicy"/> and history is bounded by <see cref="HistoryCapacity"/> entries
     /// and <see cref="MaxTotalCaptureBytes"/> bytes.
+    /// </para>
     /// </remarks>
     public sealed class MonitorInterceptor : IHttpInterceptor
     {
-        // The static API below is a facade (#1057): configuration lives in MonitorSettings, the history
-        // ring and capture budget in MonitorHistoryStore, event construction in MonitorEventBuilder, and
-        // binary classification in MonitorBinaryContent. This type keeps the capture entry points, event
-        // publication and the throttled capture-failure log.
-        private static readonly TimeSpan CaptureErrorLogCooldown = TimeSpan.FromSeconds(30);
+        // The static API below forwards to MonitorCaptureStore.Default (#1605). A store groups the parts of one
+        // capture scope (#1057): configuration (MonitorSettings), the history ring and capture budget
+        // (MonitorHistoryStore), event publication and the throttled capture-failure log.
+        private readonly MonitorCaptureStore _store;
 
-        private static readonly object CaptureErrorLogLock = new object();
-        private static long _nextCaptureErrorLogUtcTicks = DateTime.MinValue.Ticks;
-        private static int _suppressedCaptureErrorCount;
+        /// <summary>
+        /// Creates an interceptor that captures with the process-wide settings and history of the static
+        /// members, which the Editor's HTTP Monitor window shows.
+        /// </summary>
+        public MonitorInterceptor()
+            : this(MonitorCaptureStore.Default)
+        {
+        }
+
+        /// <summary>
+        /// Creates an interceptor that captures with the settings and into the history of
+        /// <paramref name="store"/>. The static members, and so the HTTP Monitor window, do not apply to it.
+        /// </summary>
+        /// <param name="store">The store; several interceptors may share one.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="store"/> is <c>null</c>.</exception>
+        public MonitorInterceptor(MonitorCaptureStore store)
+        {
+            _store = store ?? throw new ArgumentNullException(nameof(store));
+        }
 
         /// <summary>
         /// Raised when history changes. Null payload means structural update (for example clear).
         /// Thread safety: event invocation is thread-safe (per-handler isolation).
         /// Subscription/unsubscription should occur on the main thread.
         /// </summary>
-        public static event Action<HttpMonitorEvent> OnRequestCaptured;
+        public static event Action<HttpMonitorEvent> OnRequestCaptured
+        {
+            add => MonitorCaptureStore.Default.OnRequestCaptured += value;
+            remove => MonitorCaptureStore.Default.OnRequestCaptured -= value;
+        }
 
         /// <summary>
         /// Optional hook for value-level header transformations of captured headers.
@@ -48,8 +71,8 @@ namespace TurboHTTP.Observability
         /// </remarks>
         public static Func<string, string, string> HeaderValueTransform
         {
-            get => MonitorSettings.HeaderValueTransform;
-            set => MonitorSettings.HeaderValueTransform = value;
+            get => MonitorCaptureStore.Default.Settings.HeaderValueTransform;
+            set => MonitorCaptureStore.Default.Settings.HeaderValueTransform = value;
         }
 
         /// <summary>
@@ -62,8 +85,8 @@ namespace TurboHTTP.Observability
         /// </remarks>
         public static Action<string> DiagnosticLogger
         {
-            get => MonitorSettings.DiagnosticLogger;
-            set => MonitorSettings.DiagnosticLogger = value;
+            get => MonitorCaptureStore.Default.Settings.DiagnosticLogger;
+            set => MonitorCaptureStore.Default.Settings.DiagnosticLogger = value;
         }
 
         /// <summary>
@@ -72,8 +95,8 @@ namespace TurboHTTP.Observability
         /// </summary>
         public static bool CaptureEnabled
         {
-            get => MonitorSettings.CaptureEnabled;
-            set => MonitorSettings.CaptureEnabled = value;
+            get => MonitorCaptureStore.Default.Settings.CaptureEnabled;
+            set => MonitorCaptureStore.Default.Settings.CaptureEnabled = value;
         }
 
         /// <summary>
@@ -81,24 +104,24 @@ namespace TurboHTTP.Observability
         /// </summary>
         public static bool CaptureWithoutViewer
         {
-            get => MonitorSettings.CaptureWithoutViewer;
-            set => MonitorSettings.CaptureWithoutViewer = value;
+            get => MonitorCaptureStore.Default.Settings.CaptureWithoutViewer;
+            set => MonitorCaptureStore.Default.Settings.CaptureWithoutViewer = value;
         }
 
         /// <summary>Number of attached viewers (open HTTP Monitor windows).</summary>
-        public static int ViewerCount => MonitorSettings.ViewerCount;
+        public static int ViewerCount => MonitorCaptureStore.Default.Settings.ViewerCount;
 
         /// <summary>
         /// Whether requests are captured now: <see cref="CaptureEnabled"/> and (a viewer is attached
         /// or <see cref="CaptureWithoutViewer"/>). When <c>false</c> the interceptor adds no per-request work.
         /// </summary>
-        public static bool IsCapturing => MonitorSettings.IsCapturing;
+        public static bool IsCapturing => MonitorCaptureStore.Default.Settings.IsCapturing;
 
         /// <summary>
         /// Registers a viewer (for example the HTTP Monitor window in <c>OnEnable</c>). Capture runs while
         /// at least one viewer is attached. Dispose the returned handle to detach; disposing twice is a no-op.
         /// </summary>
-        public static IDisposable AttachViewer() => MonitorSettings.AttachViewer();
+        public static IDisposable AttachViewer() => MonitorCaptureStore.Default.Settings.AttachViewer();
 
         /// <summary>
         /// Redaction applied at capture time to URLs (query values, user-info) and header values: the request
@@ -118,8 +141,8 @@ namespace TurboHTTP.Observability
         /// </remarks>
         public static RedactionPolicy RedactionPolicy
         {
-            get => MonitorSettings.RedactionPolicy;
-            set => MonitorSettings.RedactionPolicy = value;
+            get => MonitorCaptureStore.Default.Settings.RedactionPolicy;
+            set => MonitorCaptureStore.Default.Settings.RedactionPolicy = value;
         }
 
         /// <summary>
@@ -129,52 +152,41 @@ namespace TurboHTTP.Observability
         /// </summary>
         public static long MaxTotalCaptureBytes
         {
-            get => MonitorSettings.MaxTotalCaptureBytes;
-            set
-            {
-                MonitorSettings.MaxTotalCaptureBytes = value;
-                MonitorHistoryStore.EvictToBudget();
-            }
+            get => MonitorCaptureStore.Default.Settings.MaxTotalCaptureBytes;
+            set => MonitorCaptureStore.Default.MaxTotalCaptureBytes = value;
         }
 
         /// <summary>Bytes currently held by the capture history (see <see cref="MaxTotalCaptureBytes"/>).</summary>
-        public static long TotalCapturedBytes => MonitorHistoryStore.TotalBytes;
+        public static long TotalCapturedBytes => MonitorCaptureStore.Default.History.TotalBytes;
 
-        public static int HistoryCount => MonitorHistoryStore.Count;
+        public static int HistoryCount => MonitorCaptureStore.Default.History.Count;
 
         public static int HistoryCapacity
         {
-            get => MonitorHistoryStore.Capacity;
-            set => MonitorHistoryStore.Capacity = value;
+            get => MonitorCaptureStore.Default.History.Capacity;
+            set => MonitorCaptureStore.Default.History.Capacity = value;
         }
 
         public static int MaxCaptureSizeBytes
         {
-            get => MonitorSettings.MaxCaptureSizeBytes;
-            set => MonitorSettings.MaxCaptureSizeBytes = value;
+            get => MonitorCaptureStore.Default.Settings.MaxCaptureSizeBytes;
+            set => MonitorCaptureStore.Default.Settings.MaxCaptureSizeBytes = value;
         }
 
         public static int BinaryPreviewBytes
         {
-            get => MonitorSettings.BinaryPreviewBytes;
-            set => MonitorSettings.BinaryPreviewBytes = value;
+            get => MonitorCaptureStore.Default.Settings.BinaryPreviewBytes;
+            set => MonitorCaptureStore.Default.Settings.BinaryPreviewBytes = value;
         }
 
         public static void GetHistorySnapshot(List<HttpMonitorEvent> buffer)
         {
-            if (buffer == null)
-            {
-                throw new ArgumentNullException(nameof(buffer));
-            }
-
-            MonitorHistoryStore.CopyTo(buffer);
+            MonitorCaptureStore.Default.GetHistorySnapshot(buffer);
         }
 
         public static void ClearHistory()
         {
-            MonitorHistoryStore.Clear();
-            ResetCaptureFailureThrottle();
-            PublishEvent(null);
+            MonitorCaptureStore.Default.ClearHistory();
         }
 
         public DispatchFunc Wrap(DispatchFunc next)
@@ -182,14 +194,15 @@ namespace TurboHTTP.Observability
             if (next == null)
                 throw new ArgumentNullException(nameof(next));
 
+            var store = _store;
             return (request, handler, context, cancellationToken) =>
             {
-                if (!IsCapturing)
+                if (!store.Settings.IsCapturing)
                     return next(request, handler, context, cancellationToken);
 
                 return next(
                     request,
-                    new MonitorHandler(handler, request),
+                    new MonitorHandler(handler, request, store),
                     context,
                     cancellationToken);
             };
@@ -198,58 +211,7 @@ namespace TurboHTTP.Observability
         /// <summary>
         /// Bytes currently buffered by response captures whose event is not built yet.
         /// </summary>
-        internal static long InFlightCaptureBytes => MonitorHistoryStore.InFlightCaptureBytes;
-
-        /// <summary>
-        /// Captures the request half of a monitor event while <paramref name="request"/> is live. A
-        /// client-created request is disposed once a streamed response's headers arrive, before its body
-        /// completes, so the event must never read the request at completion (#1053). Headers and the URL
-        /// are redacted here with the current <see cref="RedactionPolicy"/>; the buffered body is copied
-        /// (bounded by the capture limits), so nothing references the request or its leased buffer.
-        /// Returns <c>null</c> after logging when the capture itself fails; the request is never affected.
-        /// </summary>
-        internal static MonitorEventBuilder.RequestCapture CaptureRequest(UHttpRequest request)
-        {
-            try
-            {
-                return MonitorEventBuilder.BuildRequestCapture(request);
-            }
-            catch (Exception captureEx)
-            {
-                LogCaptureFailure(captureEx);
-                return null;
-            }
-        }
-
-        internal static void Capture(
-            MonitorEventBuilder.RequestCapture request,
-            int statusCode,
-            HttpHeaders responseHeaders,
-            ReadOnlySequence<byte> responseBody,
-            int originalResponseBodySize,
-            bool responseBodyWasTruncated,
-            RequestContext context,
-            Exception exception)
-        {
-            try
-            {
-                var monitorEvent = MonitorEventBuilder.BuildEvent(
-                    request,
-                    statusCode,
-                    responseHeaders,
-                    responseBody,
-                    originalResponseBodySize,
-                    responseBodyWasTruncated,
-                    context,
-                    exception);
-                if (MonitorHistoryStore.TryStore(monitorEvent))
-                    PublishEvent(monitorEvent);
-            }
-            catch (Exception captureEx)
-            {
-                LogCaptureFailure(captureEx);
-            }
-        }
+        internal static long InFlightCaptureBytes => MonitorCaptureStore.Default.History.InFlightCaptureBytes;
 
         /// <summary>
         /// Timeline value redaction shared by capture and the Editor export; see
@@ -258,96 +220,6 @@ namespace TurboHTTP.Observability
         internal static string RedactTimelineValue(RedactionPolicy redactionPolicy, string key, string value)
         {
             return MonitorEventBuilder.RedactTimelineValue(redactionPolicy, key, value);
-        }
-
-        private static void PublishEvent(HttpMonitorEvent monitorEvent)
-        {
-            var handlers = OnRequestCaptured;
-            if (handlers == null)
-            {
-                return;
-            }
-
-            foreach (Action<HttpMonitorEvent> handler in handlers.GetInvocationList())
-            {
-                try
-                {
-                    handler(monitorEvent);
-                }
-                catch (Exception ex)
-                {
-                    LogCaptureFailure(ex);
-                }
-            }
-        }
-
-        /// <summary>
-        /// Reports a capture failure through <see cref="DiagnosticLogger"/> (or the TurboHTTP diagnostics
-        /// sink), at most once per cooldown with a count of the suppressed ones. Never throws.
-        /// </summary>
-        internal static void LogCaptureFailure(Exception ex)
-        {
-            if (ex == null)
-            {
-                return;
-            }
-
-            bool shouldLog = false;
-            int suppressedCount = 0;
-
-            lock (CaptureErrorLogLock)
-            {
-                var now = DateTime.UtcNow;
-                var nextCaptureErrorLogUtc = new DateTime(_nextCaptureErrorLogUtcTicks, DateTimeKind.Utc);
-                if (now >= nextCaptureErrorLogUtc)
-                {
-                    shouldLog = true;
-                    suppressedCount = _suppressedCaptureErrorCount;
-                    _suppressedCaptureErrorCount = 0;
-                    _nextCaptureErrorLogUtcTicks = (now + CaptureErrorLogCooldown).Ticks;
-                }
-                else
-                {
-                    _suppressedCaptureErrorCount++;
-                }
-            }
-
-            if (!shouldLog)
-            {
-                return;
-            }
-
-            // Type names only: exception text can carry URLs, header values or body fragments (#1056).
-            var message = "[TurboHTTP][Monitor] Capture failure (" + TurboDiagnostics.Describe(ex) + ")";
-            if (suppressedCount > 0)
-            {
-                message += $" (suppressed {suppressedCount} similar failures)";
-            }
-
-            var logger = DiagnosticLogger;
-            if (logger == null)
-            {
-                TurboDiagnostics.Log(message);
-                return;
-            }
-
-            try
-            {
-                logger(message);
-            }
-            catch
-            {
-                // Diagnostics path must never throw back into request processing.
-            }
-        }
-
-        private static void ResetCaptureFailureThrottle()
-        {
-            lock (CaptureErrorLogLock)
-            {
-                _nextCaptureErrorLogUtcTicks = DateTime.MinValue.Ticks;
-                _suppressedCaptureErrorCount = 0;
-            }
         }
     }
 }
