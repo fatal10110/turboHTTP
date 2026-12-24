@@ -6,10 +6,10 @@ public sealed class TurboHTTP.RateLimit.ConcurrencyInterceptor : System.IDisposa
   public TurboHTTP.Core.DispatchFunc Wrap(TurboHTTP.Core.DispatchFunc next)
   public void Dispose()
 public sealed class TurboHTTP.RateLimit.ConcurrencyLimiter : System.IDisposable
+  [Obsolete] public System.Threading.Tasks.Task AcquireAsync(string host, System.Threading.CancellationToken cancellationToken = default)
   [Obsolete] public void Release(string host)
   public .ctor(int maxConnectionsPerHost = 6, int maxTotalConnections = 64)
   public .ctor(int maxConnectionsPerHost, int maxTotalConnections, int maxQueueLength, System.TimeSpan maxWait)
-  public System.Threading.Tasks.Task AcquireAsync(string host, System.Threading.CancellationToken cancellationToken = default)
   public System.Threading.Tasks.Task<System.IDisposable> AcquireLeaseAsync(string host, System.Threading.CancellationToken cancellationToken = default)
   public System.TimeSpan MaxWait { get; }
   public int MaxConnectionsPerHost { get; }

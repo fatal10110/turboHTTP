@@ -154,14 +154,13 @@ namespace TurboHTTP.Tests.Core
             AssertAsync.Run(async () =>
             {
                 using var limiter = new ConcurrencyLimiter(1, 1, maxQueueLength: 0, maxWait: Own);
-                await limiter.AcquireAsync("example.test");
+                using var permit = await limiter.AcquireLeaseAsync("example.test");
                 using var transport = new MockTransport();
                 using var request = NewRequest();
 
                 await AssertTimedOutAsync(Send(transport, request, new ConcurrencyInterceptor(limiter)), string.Empty);
 
                 Assert.AreEqual(0, transport.RequestCount);
-                limiter.Release("example.test");
             });
         }
 

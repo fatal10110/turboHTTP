@@ -13,8 +13,8 @@ namespace TurboHTTP.RateLimit
     /// <para><b>Leases:</b> <see cref="AcquireLeaseAsync(string, CancellationToken)"/> returns the
     /// permit as an <see cref="IDisposable"/> lease; disposing it releases the per-host and the global
     /// permit exactly once, however often it is disposed. A failed or cancelled acquire returns no lease
-    /// and holds nothing. The older <see cref="AcquireAsync"/> / <see cref="Release"/> pair still works,
-    /// but <see cref="Release"/> is obsolete: it identifies the permit only by its host key (#509).</para>
+    /// and holds nothing. The older <see cref="AcquireAsync"/> / <see cref="Release"/> pair still works
+    /// but is obsolete: it identifies the permit only by its host key (#509, #1492).</para>
     /// <para>Host entries are reference-counted: an entry is pinned from the moment an acquire looks it
     /// up until its release (or the failed acquire) unpins it, and only unpinned entries are evicted. A
     /// release therefore always returns its permit to the same semaphore it was taken from, and two
@@ -49,7 +49,7 @@ namespace TurboHTTP.RateLimit
         private int _activeOperations;
         private int _disposed;
 
-        // AcquireAsync calls currently waiting for a permit (not admitted on the synchronous path).
+        // Acquire calls currently waiting for a permit (not admitted on the synchronous path).
         // Interlocked only.
         private int _queuedWaiters;
 
@@ -64,22 +64,22 @@ namespace TurboHTTP.RateLimit
         public int MaxTotalConnections { get; }
 
         /// <summary>
-        /// Maximum number of <see cref="AcquireAsync"/> calls that may wait for a permit at once, across
-        /// all hosts; 0 means unbounded (the default). A call that would exceed it fails at once with a
-        /// <see cref="UHttpException"/> of type <see cref="UHttpErrorType.LimitExceeded"/>. Calls
-        /// admitted without waiting do not count.
+        /// Maximum number of acquire calls (<see cref="AcquireLeaseAsync(string, CancellationToken)"/>)
+        /// that may wait for a permit at once, across all hosts; 0 means unbounded (the default). A call
+        /// that would exceed it fails at once with a <see cref="UHttpException"/> of type
+        /// <see cref="UHttpErrorType.LimitExceeded"/>. Calls admitted without waiting do not count.
         /// </summary>
         public int MaxQueueLength => _maxQueueLength;
 
         /// <summary>
-        /// Longest time an <see cref="AcquireAsync"/> call waits for its per-host and global permits;
-        /// <see cref="Timeout.InfiniteTimeSpan"/> means unbounded (the default). A wait that runs out
-        /// fails with a <see cref="UHttpException"/> of type <see cref="UHttpErrorType.Timeout"/> and
-        /// holds no permit.
+        /// Longest time an acquire call (<see cref="AcquireLeaseAsync(string, CancellationToken)"/>)
+        /// waits for its per-host and global permits; <see cref="Timeout.InfiniteTimeSpan"/> means
+        /// unbounded (the default). A wait that runs out fails with a <see cref="UHttpException"/> of
+        /// type <see cref="UHttpErrorType.Timeout"/> and holds no permit.
         /// </summary>
         public TimeSpan MaxWait => _maxWait;
 
-        /// <summary>Number of <see cref="AcquireAsync"/> calls currently waiting for a permit.</summary>
+        /// <summary>Number of acquire calls currently waiting for a permit.</summary>
         internal int QueuedWaiters => Volatile.Read(ref _queuedWaiters);
 
         /// <summary>
@@ -137,9 +137,9 @@ namespace TurboHTTP.RateLimit
         /// Acquire a concurrency permit for the given host.
         /// Blocks asynchronously until both a per-host and global permit are available. The per-host
         /// permit is taken first, so waiters queued behind a saturated host hold no global permit.
-        /// The caller MUST call <see cref="Release"/> when the operation completes; prefer
-        /// <see cref="AcquireLeaseAsync(string, CancellationToken)"/>, whose lease cannot release another
-        /// caller's permit (#509).
+        /// The caller MUST call <see cref="Release"/> when the operation completes.
+        /// Obsolete: use <see cref="AcquireLeaseAsync(string, CancellationToken)"/> and dispose the lease,
+        /// which cannot release another caller's permit however often it is disposed (#509, #1492).
         /// The wait is bounded only when <see cref="MaxQueueLength"/> or <see cref="MaxWait"/> is set.
         /// </summary>
         /// <param name="host">The host key (typically hostname or host:port).</param>
@@ -150,6 +150,8 @@ namespace TurboHTTP.RateLimit
         /// <exception cref="UHttpException"><see cref="UHttpErrorType.LimitExceeded"/>: the call would
         /// wait while <see cref="MaxQueueLength"/> calls already wait. <see cref="UHttpErrorType.Timeout"/>:
         /// no permit within <see cref="MaxWait"/>.</exception>
+        [Obsolete("AcquireAsync returns nothing that ties the permit to this call, so it can only be given back " +
+            "with the obsolete Release(string). Use AcquireLeaseAsync and dispose the returned lease (#1492).")]
         public async Task AcquireAsync(string host, CancellationToken cancellationToken = default)
         {
             await AcquireCoreAsync(host, _maxWait, cancellationToken).ConfigureAwait(false);
@@ -157,8 +159,9 @@ namespace TurboHTTP.RateLimit
 
         /// <summary>
         /// Acquires a concurrency permit for the given host and returns it as a lease (#509).
-        /// Waits as <see cref="AcquireAsync"/> does: the per-host permit first, then the global one,
-        /// bounded only when <see cref="MaxQueueLength"/> or <see cref="MaxWait"/> is set.
+        /// Waits asynchronously until both are available: the per-host permit first, so waiters queued
+        /// behind a saturated host hold no global permit, then the global one. The wait is bounded only
+        /// when <see cref="MaxQueueLength"/> or <see cref="MaxWait"/> is set.
         /// Disposing the lease releases the per-host and the global permit exactly once; later
         /// <see cref="IDisposable.Dispose"/> calls do nothing, and disposing it after the limiter itself
         /// was disposed does not throw. A failed or cancelled call returns no lease and holds no permit.
@@ -187,8 +190,8 @@ namespace TurboHTTP.RateLimit
         }
 
         /// <summary>
-        /// Acquires a permit as <see cref="AcquireAsync"/> does and returns it as a lease whose
-        /// <see cref="Lease.Dispose"/> releases it exactly once (#509). With <see cref="MaxWait"/> set,
+        /// Acquires a permit as <see cref="AcquireLeaseAsync(string, CancellationToken)"/> does; the
+        /// lease's <see cref="Lease.Dispose"/> releases it exactly once (#509). With <see cref="MaxWait"/> set,
         /// the wait also ends at <paramref name="requestTimeout"/> when that is shorter (#506).
         /// </summary>
         internal async ValueTask<Lease> AcquireLeaseAsync(string host, TimeSpan requestTimeout,
