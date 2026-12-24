@@ -330,7 +330,7 @@ namespace TurboHTTP.Unity.WebSocket
             if (handler == null)
                 return;
 
-            DispatchCore(new DispatchItem(this, () => handler(), "OnConnected", onDropped: null, DispatchKind.Lifecycle));
+            DispatchCore(new DispatchItem(this, () => handler(), "OnConnected", DispatchKind.Lifecycle));
         }
 
         private void HandleMessage(WebSocketMessage message)
@@ -471,25 +471,40 @@ namespace TurboHTTP.Unity.WebSocket
                 return;
             }
 
-            Dispatch(
-                () =>
-                {
-                    try
-                    {
-                        handler(message);
-                    }
-                    finally
-                    {
-                        if (message.IsReleasedAfterHandlers)
-                            message.Dispose();
-                    }
-                },
-                "OnMessage",
-                onDropped: () =>
-                {
-                    message.Dispose();
-                });
+            MainThreadDispatcher.PostInOrder(RunMessageHandler, ReleaseUndeliveredMessage, this, handler, message);
         }
+
+        // Cached, so a message costs no delegate or closure (#969).
+        private static readonly PostedWork RunMessageHandler = (_, handler, state) =>
+        {
+            var message = (WebSocketMessage)state;
+            try
+            {
+                ((Action<WebSocketMessage>)handler)(message);
+            }
+            catch (Exception ex)
+            {
+                message.Dispose();
+                Debug.LogException(ex);
+                return;
+            }
+
+            if (message.IsReleasedAfterHandlers)
+                message.Dispose();
+        };
+
+        // The handler never ran, so the message goes back here.
+        private static readonly PostedWorkFailed ReleaseUndeliveredMessage = (owner, message, exception) =>
+        {
+            ((WebSocketMessage)message).Dispose();
+
+            if (exception is MainThreadDispatchRejectedException)
+                ((UnityWebSocketBridge)owner).HandleDispatchDropped("OnMessage");
+            else if (exception is OperationCanceledException)
+                Debug.LogException(new OperationCanceledException("MainThread dispatch canceled for OnMessage.", exception));
+            else
+                Debug.LogException(exception);
+        };
 
         private void HandleError(WebSocketException error)
         {
@@ -497,7 +512,7 @@ namespace TurboHTTP.Unity.WebSocket
             if (handler == null)
                 return;
 
-            DispatchCore(new DispatchItem(this, () => handler(error), "OnError", onDropped: null, DispatchKind.BoundedLifecycle));
+            DispatchCore(new DispatchItem(this, () => handler(error), "OnError", DispatchKind.BoundedLifecycle));
         }
 
         private void HandleClosed(WebSocketCloseCode code, string reason)
@@ -506,7 +521,7 @@ namespace TurboHTTP.Unity.WebSocket
             if (handler == null)
                 return;
 
-            DispatchCore(new DispatchItem(this, () => handler(code, reason), "OnClosed", onDropped: null, DispatchKind.Lifecycle));
+            DispatchCore(new DispatchItem(this, () => handler(code, reason), "OnClosed", DispatchKind.Lifecycle));
         }
 
         private void HandleMetricsUpdated(WebSocketMetrics metrics)
@@ -553,12 +568,12 @@ namespace TurboHTTP.Unity.WebSocket
                 "OnReconnected");
         }
 
-        private void Dispatch(Action action, string callbackName, Action onDropped = null)
+        private void Dispatch(Action action, string callbackName)
         {
             if (action == null)
                 return;
 
-            DispatchCore(new DispatchItem(this, action, callbackName, onDropped, DispatchKind.Droppable));
+            DispatchCore(new DispatchItem(this, action, callbackName, DispatchKind.Droppable));
         }
 
         /// <summary>
@@ -573,7 +588,7 @@ namespace TurboHTTP.Unity.WebSocket
             if (action == null)
                 return;
 
-            DispatchCore(new DispatchItem(null, action, callbackName, onDropped: null, DispatchKind.Lifecycle));
+            DispatchCore(new DispatchItem(null, action, callbackName, DispatchKind.Lifecycle));
         }
 
         // Always queued, also when raised on the main thread (a close or disconnect raised by game code):
@@ -727,7 +742,7 @@ namespace TurboHTTP.Unity.WebSocket
 
         private enum DispatchKind
         {
-            /// <summary>Messages, metrics, quality, reconnect: dropped under backpressure.</summary>
+            /// <summary>Metrics, quality, reconnect: dropped under backpressure.</summary>
             Droppable = 0,
 
             /// <summary>Connected/closed: kept in order by the dispatcher's lifecycle lane, never dropped.</summary>
@@ -738,15 +753,15 @@ namespace TurboHTTP.Unity.WebSocket
         }
 
         /// <summary>
-        /// One dispatched callback. <see cref="Started"/> tells a backpressure drop (the callback never
-        /// ran) from a fault thrown by the callback itself, and keeps a lifecycle callback that is
-        /// re-dispatched on the control lane from running twice.
+        /// One dispatched callback other than a message (<see cref="DeliverMessage"/> posts those).
+        /// <see cref="Started"/> tells a backpressure drop (the callback never ran) from a fault thrown by the
+        /// callback itself, and keeps a lifecycle callback that is re-dispatched on the control lane from
+        /// running twice.
         /// </summary>
         private sealed class DispatchItem
         {
             private readonly UnityWebSocketBridge _owner;
             private readonly Action _action;
-            private readonly Action _onDropped;
             private readonly DispatchKind _kind;
             private int _started;
             private int _reservedFallback;
@@ -755,13 +770,11 @@ namespace TurboHTTP.Unity.WebSocket
                 UnityWebSocketBridge owner,
                 Action action,
                 string callbackName,
-                Action onDropped,
                 DispatchKind kind)
             {
                 _owner = owner;
                 _action = action;
                 CallbackName = callbackName;
-                _onDropped = onDropped;
                 _kind = kind;
                 RunAction = Run;
             }
@@ -807,12 +820,9 @@ namespace TurboHTTP.Unity.WebSocket
                         return;
                     }
 
-                    _onDropped?.Invoke();
                     _owner?.HandleDispatchDropped(CallbackName);
                     return;
                 }
-
-                _onDropped?.Invoke();
 
                 if (exception != null)
                     Debug.LogException(exception);

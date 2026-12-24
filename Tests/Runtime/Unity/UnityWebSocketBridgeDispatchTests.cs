@@ -114,9 +114,9 @@ namespace TurboHTTP.Tests.UnityModule
                 fake.EmitMessage("m5");
                 fake.EmitMessage("m6");
 
-                // An eviction faults the evicted item's task, whose continuations run on the thread pool
-                // (the dispatcher's completion sources run continuations asynchronously): OnMessageDropped
-                // and the control-lane re-dispatch arrive off the frame loop. A fast player loop (a headless
+                // An eviction is reported on the thread pool (a posted message there, #969, another callback
+                // through its faulted task's continuations): OnMessageDropped and the control-lane re-dispatch
+                // arrive off the frame loop. A fast player loop (a headless
                 // standalone player has no frame cap) can run any number of frames before them, so wait for
                 // the drop count itself, bounded in time rather than in frames (#411).
                 var deadline = Time.realtimeSinceStartup + WaitBoundSeconds;
