@@ -154,6 +154,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `PluginContext.RegisterInterceptor(IHttpInterceptor, InterceptorPlacement)` and `InterceptorPlacement`.
 - `ConcurrencyLimiter.AcquireLeaseAsync(string, CancellationToken)`.
 - `CachePolicy.AddXCacheHeader` and `CacheInterceptor.ProvenanceStateKey`.
+- `CachePolicy.AddCacheStatusHeader` (default `false`) appends an RFC 9211 `Cache-Status` member to each response
+  that passes the cache. `X-Cache` is unchanged and still on by default.
 - `LiteJsonSerializer(int, int, bool readFractionsAsDecimal)` and `ReadFractionsAsDecimal`.
 - `TurboHTTP.Core.UHttpDiagnostics.SetSink`/`ResetSink`: the diagnostic sink in Core, without the
   Observability module. `TurboHttpDiagnostics` forwards to it.
