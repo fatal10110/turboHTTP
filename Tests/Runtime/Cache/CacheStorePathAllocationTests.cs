@@ -10,8 +10,8 @@ namespace TurboHTTP.Tests.Cache
 {
     /// <summary>
     /// Managed bytes one 2xx response costs through <see cref="CacheStoringHandler"/> (#492), the background store
-    /// included: the process counter, because the store runs on the thread pool. The smallest of several rounds
-    /// drops what other threads allocated meanwhile.
+    /// included: counted across threads by <see cref="FlowAllocations"/>, because the store runs on the thread pool
+    /// (#1854).
     /// </summary>
     [TestFixture]
     public sealed class CacheStorePathAllocationTests
@@ -62,10 +62,11 @@ namespace TurboHTTP.Tests.Cache
             var smallest = long.MaxValue;
             AssertAsync.Run(async () =>
             {
+                var flow = FlowAllocations.Start();
                 using var cache = new CacheInterceptor(new CachePolicy { Storage = new MemoryCacheStorage() });
                 for (var run = 0; run < WarmupRuns + Rounds; run++)
                 {
-                    var bytes = await RunOnceAsync(cache, cacheControl, buffered);
+                    var bytes = await RunOnceAsync(flow, cache, cacheControl, buffered);
                     if (run >= WarmupRuns)
                         smallest = Math.Min(smallest, bytes);
                 }
@@ -77,7 +78,8 @@ namespace TurboHTTP.Tests.Cache
             return smallest;
         }
 
-        private static async Task<long> RunOnceAsync(CacheInterceptor cache, string cacheControl, bool buffered)
+        private static async Task<long> RunOnceAsync(
+            FlowAllocations flow, CacheInterceptor cache, string cacheControl, bool buffered)
         {
             var headers = new HttpHeaders();
             headers.Set("Content-Type", "application/json");
@@ -92,12 +94,12 @@ namespace TurboHTTP.Tests.Cache
                 exposeBufferedData: buffered);
             var consumer = new CacheStorePathConsumer(16 * 1024) { Record = false };
 
-            var start = GC.GetTotalAllocatedBytes(precise: true);
+            var start = flow.Read();
             var handler = new CacheStoringHandler(consumer, cache, request, "GET https://example.test/allocations");
             handler.OnRequestStart(request, context);
             await handler.OnResponseStartAsync(200, headers, body, context);
             CacheStorePathConsumer.WaitForStores(cache);
-            var allocated = GC.GetTotalAllocatedBytes(precise: true) - start;
+            var allocated = flow.Read() - start;
 
             Assert.AreEqual(BodyBytes, consumer.BytesRead);
             return allocated;
