@@ -687,7 +687,7 @@ poll_devlog_loop() {
   printf '%s\n%s\n%s\n' "$devlog_since" "$devlog_polls" "$devlog_edge" > "$devlog.state"
 }
 # Every way out while the loop runs: exit inside wsl_unity_launch, Ctrl-C, a fatal signal (bash runs EXIT then).
-# shellcheck disable=SC2317  # called by the EXIT trap
+# shellcheck disable=SC2317,SC2329  # called by the EXIT trap
 abort_devlog_loop() {
   [ -n "$devlog_loop" ] || return 0
   kill -KILL -- "-$devlog_loop" 2>/dev/null || true
