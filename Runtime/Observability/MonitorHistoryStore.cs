@@ -1,4 +1,3 @@
-#pragma warning disable UAL0010, UAL0013 // Unity 6.7 domain-reload analyzer (#1327)
 using System;
 using System.Collections.Generic;
 using System.Threading;
@@ -6,53 +5,59 @@ using System.Threading;
 namespace TurboHTTP.Observability
 {
     /// <summary>
-    /// Capture storage behind the static <see cref="MonitorInterceptor"/> API (#1057): the history ring,
-    /// its byte accounting against <see cref="MonitorSettings.MaxTotalCaptureBytes"/>, and the in-flight
-    /// bytes of streamed captures. The ring fields are owned by <see cref="HistoryLock"/>; the in-flight
-    /// counter is owned by <see cref="Interlocked"/>.
+    /// Capture storage of one <see cref="MonitorCaptureStore"/> (#1057, #1605): the history ring, its byte
+    /// accounting against <see cref="MonitorSettings.MaxTotalCaptureBytes"/>, and the in-flight bytes of
+    /// streamed captures. The ring fields are owned by <see cref="_historyLock"/>; the in-flight counter is
+    /// owned by <see cref="Interlocked"/>.
     /// </summary>
-    internal static class MonitorHistoryStore
+    internal sealed class MonitorHistoryStore
     {
         private const int DefaultHistoryCapacity = 1000;
 
-        private static readonly object HistoryLock = new object();
-        private static HttpMonitorEvent[] _historyBuffer = new HttpMonitorEvent[DefaultHistoryCapacity];
-        private static long[] _historySizes = new long[DefaultHistoryCapacity];
-        private static long _historyBytes;
-        private static int _historyStart;
-        private static int _historyCount;
-        private static int _historyCapacity = DefaultHistoryCapacity;
+        private readonly MonitorSettings _settings;
+        private readonly object _historyLock = new object();
+        private HttpMonitorEvent[] _historyBuffer = new HttpMonitorEvent[DefaultHistoryCapacity];
+        private long[] _historySizes = new long[DefaultHistoryCapacity];
+        private long _historyBytes;
+        private int _historyStart;
+        private int _historyCount;
+        private int _historyCapacity = DefaultHistoryCapacity;
         // Bytes streamed-response captures hold before their event is built (#1055); bounded by
         // MaxTotalCaptureBytes through ReserveInFlightCaptureBytes.
-        private static long _inFlightCaptureBytes;
+        private long _inFlightCaptureBytes;
 
-        internal static long TotalBytes
+        internal MonitorHistoryStore(MonitorSettings settings)
+        {
+            _settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        }
+
+        internal long TotalBytes
         {
             get
             {
-                lock (HistoryLock)
+                lock (_historyLock)
                 {
                     return _historyBytes;
                 }
             }
         }
 
-        internal static int Count
+        internal int Count
         {
             get
             {
-                lock (HistoryLock)
+                lock (_historyLock)
                 {
                     return _historyCount;
                 }
             }
         }
 
-        internal static int Capacity
+        internal int Capacity
         {
             get
             {
-                lock (HistoryLock)
+                lock (_historyLock)
                 {
                     return _historyCapacity;
                 }
@@ -60,7 +65,7 @@ namespace TurboHTTP.Observability
             set
             {
                 var clamped = Math.Max(1, value);
-                lock (HistoryLock)
+                lock (_historyLock)
                 {
                     if (_historyCapacity == clamped)
                     {
@@ -74,9 +79,9 @@ namespace TurboHTTP.Observability
         }
 
         /// <summary>Copies the stored events, oldest first, into <paramref name="buffer"/> (cleared first).</summary>
-        internal static void CopyTo(List<HttpMonitorEvent> buffer)
+        internal void CopyTo(List<HttpMonitorEvent> buffer)
         {
-            lock (HistoryLock)
+            lock (_historyLock)
             {
                 buffer.Clear();
                 for (int i = 0; i < _historyCount; i++)
@@ -91,9 +96,9 @@ namespace TurboHTTP.Observability
             }
         }
 
-        internal static void Clear()
+        internal void Clear()
         {
-            lock (HistoryLock)
+            lock (_historyLock)
             {
                 Array.Clear(_historyBuffer, 0, _historyBuffer.Length);
                 Array.Clear(_historySizes, 0, _historySizes.Length);
@@ -104,9 +109,9 @@ namespace TurboHTTP.Observability
         }
 
         /// <summary>Evicts the oldest entries until the history fits <see cref="MonitorSettings.MaxTotalCaptureBytes"/>.</summary>
-        internal static void EvictToBudget()
+        internal void EvictToBudget()
         {
-            lock (HistoryLock)
+            lock (_historyLock)
             {
                 EvictToBudgetLocked(0);
             }
@@ -116,12 +121,12 @@ namespace TurboHTTP.Observability
         /// Stores <paramref name="monitorEvent"/>, evicting the oldest entries to stay within the entry and
         /// byte budgets. Returns <c>false</c> (nothing stored) when the event alone exceeds the byte budget.
         /// </summary>
-        internal static bool TryStore(HttpMonitorEvent monitorEvent)
+        internal bool TryStore(HttpMonitorEvent monitorEvent)
         {
             var size = EstimateEventSize(monitorEvent);
-            lock (HistoryLock)
+            lock (_historyLock)
             {
-                if (size > MonitorSettings.MaxTotalCaptureBytes)
+                if (size > _settings.MaxTotalCaptureBytes)
                     return false;
 
                 if (_historyBuffer.Length != _historyCapacity)
@@ -148,7 +153,7 @@ namespace TurboHTTP.Observability
         /// <summary>
         /// Bytes currently buffered by response captures whose event is not built yet.
         /// </summary>
-        internal static long InFlightCaptureBytes => Interlocked.Read(ref _inFlightCaptureBytes);
+        internal long InFlightCaptureBytes => Interlocked.Read(ref _inFlightCaptureBytes);
 
         /// <summary>
         /// Reserves up to <paramref name="requested"/> in-flight capture bytes so that all captures in
@@ -156,7 +161,7 @@ namespace TurboHTTP.Observability
         /// the bytes granted (0 when the budget is used up); the caller releases them with
         /// <see cref="ReleaseInFlightCaptureBytes"/> once, when its capture completes.
         /// </summary>
-        internal static int ReserveInFlightCaptureBytes(int requested)
+        internal int ReserveInFlightCaptureBytes(int requested)
         {
             if (requested <= 0)
                 return 0;
@@ -164,7 +169,7 @@ namespace TurboHTTP.Observability
             while (true)
             {
                 var current = Interlocked.Read(ref _inFlightCaptureBytes);
-                var available = MonitorSettings.MaxTotalCaptureBytes - current;
+                var available = _settings.MaxTotalCaptureBytes - current;
                 if (available <= 0)
                     return 0;
 
@@ -174,7 +179,7 @@ namespace TurboHTTP.Observability
             }
         }
 
-        internal static void ReleaseInFlightCaptureBytes(int bytes)
+        internal void ReleaseInFlightCaptureBytes(int bytes)
         {
             if (bytes > 0)
                 Interlocked.Add(ref _inFlightCaptureBytes, -bytes);
@@ -209,16 +214,16 @@ namespace TurboHTTP.Observability
             return size;
         }
 
-        private static void EvictToBudgetLocked(long incomingSize)
+        private void EvictToBudgetLocked(long incomingSize)
         {
-            var budget = MonitorSettings.MaxTotalCaptureBytes;
+            var budget = _settings.MaxTotalCaptureBytes;
             while (_historyCount > 0 && _historyBytes + incomingSize > budget)
             {
                 RemoveOldestLocked();
             }
         }
 
-        private static void RemoveOldestLocked()
+        private void RemoveOldestLocked()
         {
             _historyBytes -= _historySizes[_historyStart];
             _historyBuffer[_historyStart] = null;
@@ -227,7 +232,7 @@ namespace TurboHTTP.Observability
             _historyCount--;
         }
 
-        private static void ResizeBufferLocked(int newCapacity)
+        private void ResizeBufferLocked(int newCapacity)
         {
             var capacity = Math.Max(1, newCapacity);
             var newBuffer = new HttpMonitorEvent[capacity];

@@ -7,9 +7,9 @@ using TurboHTTP.Core;
 namespace TurboHTTP.Observability
 {
     /// <summary>
-    /// Event construction behind the static <see cref="MonitorInterceptor"/> API (#1057): redacted copies of
-    /// the request and response halves, bounded body snapshots and the timeline. Stateless: it reads the
-    /// current <see cref="MonitorSettings"/> once per half and never references the live request, its
+    /// Event construction for a <see cref="MonitorCaptureStore"/> (#1057): redacted copies of the request and
+    /// response halves, bounded body snapshots and the timeline. Stateless: it reads the store's current
+    /// <see cref="MonitorSettings"/> for each half and never references the live request, its
     /// buffers or the response body after it returns.
     /// </summary>
     internal static class MonitorEventBuilder
@@ -87,21 +87,22 @@ namespace TurboHTTP.Observability
         /// <summary>
         /// Builds the request half from a live <paramref name="request"/>: headers and URL redacted with the
         /// current policy, the buffered body copied within the capture limits. Throws on a capture failure;
-        /// <see cref="MonitorInterceptor"/> logs it.
+        /// <see cref="MonitorCaptureStore"/> logs it.
         /// </summary>
-        internal static RequestCapture BuildRequestCapture(UHttpRequest request)
+        internal static RequestCapture BuildRequestCapture(MonitorCaptureStore store, UHttpRequest request)
         {
             if (request == null)
                 return RequestCapture.Empty;
 
-            var redactionPolicy = MonitorSettings.RedactionPolicy;
-            var requestHeaders = CopyHeaders(request.Headers, redactionPolicy);
+            var redactionPolicy = store.Settings.RedactionPolicy;
+            var requestHeaders = CopyHeaders(request.Headers, redactionPolicy, store);
             var requestBodyCaptured = request.TryGetBufferedContent(out var requestBody);
             var body = requestBodyCaptured ? requestBody : ReadOnlyMemory<byte>.Empty;
             var requestSnapshot = RedactBodySnapshot(
-                CreateBodySnapshot(body, requestHeaders, body.Length, wasTruncatedBeforeSnapshot: false),
+                CreateBodySnapshot(body, requestHeaders, body.Length, wasTruncatedBeforeSnapshot: false, store.Settings),
                 requestHeaders,
-                redactionPolicy);
+                redactionPolicy,
+                store.Settings);
             var requestBodyCaptureNote = requestBodyCaptured
                 ? string.Empty
                 : BuildRequestBodyCaptureNote(request.Content);
@@ -119,9 +120,10 @@ namespace TurboHTTP.Observability
 
         /// <summary>
         /// Builds the event from the captured request half and the response half. Throws on a capture
-        /// failure; <see cref="MonitorInterceptor"/> logs it.
+        /// failure; <see cref="MonitorCaptureStore"/> logs it.
         /// </summary>
         internal static HttpMonitorEvent BuildEvent(
+            MonitorCaptureStore store,
             RequestCapture request,
             int statusCode,
             HttpHeaders responseHeaders,
@@ -132,16 +134,18 @@ namespace TurboHTTP.Observability
             Exception exception)
         {
             request ??= RequestCapture.Empty;
-            var redactionPolicy = MonitorSettings.RedactionPolicy;
-            var copiedResponseHeaders = CopyHeaders(responseHeaders, redactionPolicy);
+            var redactionPolicy = store.Settings.RedactionPolicy;
+            var copiedResponseHeaders = CopyHeaders(responseHeaders, redactionPolicy, store);
             var responseSnapshot = RedactBodySnapshot(
                 CreateBodySnapshot(
                     responseBody,
                     copiedResponseHeaders,
                     originalResponseBodySize,
-                    responseBodyWasTruncated),
+                    responseBodyWasTruncated,
+                    store.Settings),
                 copiedResponseHeaders,
-                redactionPolicy);
+                redactionPolicy,
+                store.Settings);
 
             var (error, errorType, failureKind) = ResolveError(statusCode, exception);
             // Error text and timeline values can carry URLs (redirect hops, cache keys, exception
@@ -207,7 +211,8 @@ namespace TurboHTTP.Observability
 
         private static IReadOnlyDictionary<string, string> CopyHeaders(
             HttpHeaders headers,
-            RedactionPolicy redactionPolicy)
+            RedactionPolicy redactionPolicy,
+            MonitorCaptureStore store)
         {
             var copy = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (headers == null)
@@ -216,7 +221,7 @@ namespace TurboHTTP.Observability
             }
 
             // One entry per name: multi-value fields are joined below, so the copy is per name.
-            var transform = MonitorSettings.HeaderValueTransform;
+            var transform = store.Settings.HeaderValueTransform;
             foreach (var name in headers.Names)
             {
                 var headerKey = name ?? string.Empty;
@@ -250,7 +255,7 @@ namespace TurboHTTP.Observability
                     }
                     catch (Exception ex)
                     {
-                        MonitorInterceptor.LogCaptureFailure(ex);
+                        store.LogCaptureFailure(ex);
                     }
                 }
 
@@ -266,7 +271,8 @@ namespace TurboHTTP.Observability
         private static BodySnapshot RedactBodySnapshot(
             BodySnapshot snapshot,
             IReadOnlyDictionary<string, string> headers,
-            RedactionPolicy redactionPolicy)
+            RedactionPolicy redactionPolicy,
+            MonitorSettings settings)
         {
             if (snapshot.Body.IsEmpty || redactionPolicy == null || !redactionPolicy.IsEnabled)
                 return snapshot;
@@ -275,7 +281,7 @@ namespace TurboHTTP.Observability
                     snapshot.Body,
                     headers,
                     snapshot.IsTruncated,
-                    MonitorSettings.GetBodyCaptureLimit(isBinary: false),
+                    settings.GetBodyCaptureLimit(isBinary: false),
                     out var redacted))
             {
                 return snapshot;
@@ -288,7 +294,8 @@ namespace TurboHTTP.Observability
             ReadOnlyMemory<byte> body,
             IReadOnlyDictionary<string, string> headers,
             int originalSizeHint,
-            bool wasTruncatedBeforeSnapshot)
+            bool wasTruncatedBeforeSnapshot,
+            MonitorSettings settings)
         {
             if (body.IsEmpty)
             {
@@ -297,7 +304,7 @@ namespace TurboHTTP.Observability
 
             var originalSize = Math.Max(originalSizeHint, body.Length);
             var isBinary = MonitorBinaryContent.IsLikelyBinaryPayload(body, headers);
-            var limit = MonitorSettings.GetBodyCaptureLimit(isBinary);
+            var limit = settings.GetBodyCaptureLimit(isBinary);
             var captureSize = Math.Min(body.Length, Math.Max(0, limit));
             var isTruncated = wasTruncatedBeforeSnapshot || captureSize < originalSize;
 
@@ -315,7 +322,8 @@ namespace TurboHTTP.Observability
             ReadOnlySequence<byte> body,
             IReadOnlyDictionary<string, string> headers,
             int originalSizeHint,
-            bool wasTruncatedBeforeSnapshot)
+            bool wasTruncatedBeforeSnapshot,
+            MonitorSettings settings)
         {
             if (body.IsEmpty)
             {
@@ -328,7 +336,8 @@ namespace TurboHTTP.Observability
                     body.First,
                     headers,
                     originalSizeHint,
-                    wasTruncatedBeforeSnapshot);
+                    wasTruncatedBeforeSnapshot,
+                    settings);
             }
 
             var originalSize = Math.Max(
@@ -340,7 +349,7 @@ namespace TurboHTTP.Observability
                 ? CopyPrefix(body, sampleLength)
                 : Array.Empty<byte>();
             var isBinary = MonitorBinaryContent.IsLikelyBinaryPayload(sample, headers);
-            var limit = MonitorSettings.GetBodyCaptureLimit(isBinary);
+            var limit = settings.GetBodyCaptureLimit(isBinary);
             var captureSize = (int)Math.Min(body.Length, Math.Max(0L, limit));
             var isTruncated = wasTruncatedBeforeSnapshot || captureSize < originalSize;
 
