@@ -2,7 +2,6 @@ using System;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
-using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Transport.Tcp
 {
@@ -60,30 +59,7 @@ namespace TurboHTTP.Transport.Tcp
             Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
             ThrowIfDisposed();
-            // SaeaSocketChannel.ReceiveAsync accepts byte[]/offset/count. Extract the array segment.
-            if (!System.Runtime.InteropServices.MemoryMarshal.TryGetArray(
-                    (ReadOnlyMemory<byte>)buffer, out var segment))
-            {
-                var tmp = ByteArrayPool.Rent(buffer.Length);
-                var vt = _channel.ReceiveAsync(tmp, 0, buffer.Length, cancellationToken);
-                return CopyAndReturnPooledAsync(vt, tmp, buffer);
-            }
-            return _channel.ReceiveAsync(segment.Array!, segment.Offset, segment.Count, cancellationToken);
-        }
-
-        private static async ValueTask<int> CopyAndReturnPooledAsync(
-            ValueTask<int> readTask, byte[] tmp, Memory<byte> destination)
-        {
-            try
-            {
-                int n = await readTask.ConfigureAwait(false);
-                tmp.AsMemory(0, n).CopyTo(destination);
-                return n;
-            }
-            finally
-            {
-                ByteArrayPool.Return(tmp);
-            }
+            return _channel.ReceiveAsync(buffer, cancellationToken);
         }
 
         // ── Write ──────────────────────────────────────────────────────────────

@@ -206,8 +206,8 @@ namespace TurboHTTP.Tests.Transport
         private static System.Threading.Tasks.ValueTask<int> ResolveValueTask(SocketError error, Table table, int bytesTransferred)
         {
             var source = new SaeaCompletionSource();
-            source.Reset();
-            SaeaSocketChannel.ResolveFromSaea(error, bytesTransferred, source, table);
+            source.TryBegin(default);
+            source.Publish(bytesTransferred, SaeaSocketChannel.FailureOf(error, table));
             return source.AsValueTask();
         }
 

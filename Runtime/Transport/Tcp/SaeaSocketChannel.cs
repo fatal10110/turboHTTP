@@ -1,6 +1,7 @@
 #pragma warning disable UAL0010, UAL0013 // Unity 6.7 domain-reload analyzer (#1327)
 using System;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core.Internal;
@@ -8,8 +9,9 @@ using TurboHTTP.Core.Internal;
 namespace TurboHTTP.Transport.Tcp
 {
     /// <summary>
-    /// Provides zero-allocation send and receive primitives over a raw <see cref="Socket"/>
-    /// using <see cref="SocketAsyncEventArgs"/> (SAEA) for both directions.
+    /// Provides send and receive primitives over a raw <see cref="Socket"/> using
+    /// <see cref="SocketAsyncEventArgs"/> (SAEA) for both directions. The channel allocates nothing per
+    /// operation, pending or not: both directions return their reusable <see cref="SaeaCompletionSource"/>.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -19,9 +21,10 @@ namespace TurboHTTP.Transport.Tcp
     /// impose ordering).
     /// </para>
     /// <para>
-    /// <b>Concurrency contract:</b> At most one concurrent <see cref="ReceiveAsync"/> and at
-    /// most one concurrent <see cref="SendAsync"/> at a time. Violating this contract is detected
-    /// at runtime and throws <see cref="InvalidOperationException"/>.
+    /// <b>Concurrency contract:</b> At most one concurrent receive and at most one concurrent
+    /// <see cref="SendAsync"/> at a time; an operation lasts until its <see cref="ValueTask"/> was
+    /// awaited. Violating this contract is detected at runtime and throws
+    /// <see cref="InvalidOperationException"/>.
     /// </para>
     /// <para>
     /// <b>Buffer ownership:</b> Both pinned buffers are rented from
@@ -29,6 +32,16 @@ namespace TurboHTTP.Transport.Tcp
     /// in-flight SAEA operations have completed (the kernel is done with the buffer), ensuring
     /// no memory-corruption window between socket-disposal-triggered OperationAborted and
     /// the caller-side ArrayPool return.
+    /// </para>
+    /// <para>
+    /// <b>Caller buffers (#845):</b> on selector platforms a receive into array-backed memory submits a
+    /// zero-byte operation, which only waits until the socket is readable, and then receives straight into
+    /// the caller's array: no copy, and one call can take more than <see cref="ReceiveBufferSize"/>. The OS
+    /// operation never holds the caller's array, because a cancelled or disposed receive fails at once while
+    /// that operation may still be in flight (#384), and its caller may reuse the array from then on. The
+    /// thread that ends an operation claims its source first (<see cref="SaeaCompletionSource.TryClaim"/>):
+    /// from there on nothing else can end it, so the caller's memory is touched only while the caller waits.
+    /// On Windows, where the OS pins the buffer for the operation, the pooled buffer stays in between.
     /// </para>
     /// <para>
     /// <b>Cancellation:</b> <see cref="CancellationToken"/> cancellation disposes the channel
@@ -76,8 +89,17 @@ namespace TurboHTTP.Transport.Tcp
         private readonly byte[] _recvBuffer;
         private readonly byte[] _sendBuffer;
 
-        // In-flight tracking: 0 = idle, 1 = operation submitted to OS (and, for a receive that
-        // ended with a result, until its caller copied out of _recvBuffer, #847).
+        // True where a receive into array-backed memory bypasses _recvBuffer (selector platforms). Fixed per channel.
+        private readonly bool _receivesIntoCallerArray;
+
+        // The current operation's caller memory. Written by the starter before the operation is submitted, then
+        // owned by the thread that ends the OS operation; touched only while that thread holds the source's claim.
+        private Memory<byte> _recvTarget;
+        private bool _recvDirect;
+        private ReadOnlyMemory<byte> _sendRest;
+
+        // In-flight tracking: 0 = idle, 1 = operation submitted to OS (for a receive also until its
+        // result left _recvBuffer, #847; for a send until its last chunk ended).
         // Used to guard against concurrent same-direction calls (runtime detection)
         // and to defer ArrayPool.Return until the OS completion has fired (correct
         // buffer lifetime on every platform, where the kernel owns the buffer
@@ -102,6 +124,7 @@ namespace TurboHTTP.Transport.Tcp
         public SaeaSocketChannel(Socket socket)
         {
             _socket = socket ?? throw new ArgumentNullException(nameof(socket));
+            _receivesIntoCallerArray = ShutdownBeforeClose;
 
             _recvBuffer = ByteArrayPool.Rent(ReceiveBufferSize);
             _sendBuffer = ByteArrayPool.Rent(SendBufferSize);
@@ -111,12 +134,10 @@ namespace TurboHTTP.Transport.Tcp
 
             _recvSaea = new SocketAsyncEventArgs();
             _recvSaea.SetBuffer(_recvBuffer, 0, _recvBuffer.Length);
-            _recvSaea.UserToken = _recvSource;
             _recvSaea.Completed += OnRecvCompleted;
 
             _sendSaea = new SocketAsyncEventArgs();
             _sendSaea.SetBuffer(_sendBuffer, 0, _sendBuffer.Length);
-            _sendSaea.UserToken = _sendSource;
             _sendSaea.Completed += OnSendCompleted;
         }
 
@@ -148,19 +169,19 @@ namespace TurboHTTP.Transport.Tcp
         internal Action<SocketError> TestHookSendEnded { get; set; }
 
         /// <summary>
-        /// Test hook: runs right after an operation set its in-flight flag and before it resets its
-        /// completion source, so a test can dispose the channel inside that window (#384).
+        /// Test hook: runs once an operation set its in-flight flag and before it arms its completion
+        /// source (for a send, before every chunk), so a test can dispose the channel inside that window (#384).
         /// </summary>
         internal Action TestHookActivated { get; set; }
 
         /// <summary>
-        /// Test hook: runs on the awaiting thread once a receive ended with a result, right before
-        /// the channel copies it out of its pooled buffer, so a test can dispose the channel there (#847).
+        /// Test hook: runs on the completing thread once a receive ended with a result, right before the
+        /// channel moves the bytes into the caller's memory, so a test can dispose the channel there (#847).
         /// </summary>
         internal Action TestHookBeforeReceiveCopy { get; set; }
 
         /// <summary>
-        /// Test hook: runs on the awaiting thread once a send chunk ended with a result, before the
+        /// Test hook: runs on the completing thread once a send chunk ended with a result, before the
         /// channel checks the caller's token, so a test can cancel it there (#1526).
         /// </summary>
         internal Action TestHookSendResult { get; set; }
@@ -199,234 +220,341 @@ namespace TurboHTTP.Transport.Tcp
 
         // ── Receive ───────────────────────────────────────────────────────────
 
+        /// <summary>The array form of <see cref="ReceiveAsync(Memory{byte}, CancellationToken)"/>.</summary>
+        public ValueTask<int> ReceiveAsync(byte[] buffer, int offset, int count, CancellationToken ct)
+            => ReceiveAsync(new Memory<byte>(buffer, offset, count), ct);
+
         /// <summary>
-        /// Receives up to <paramref name="count"/> bytes into
-        /// <paramref name="buffer"/>.<paramref name="offset"/>.
-        /// Returns the number of bytes read, or 0 on graceful close.
+        /// Receives into <paramref name="buffer"/> and returns the number of bytes read, or 0 on
+        /// graceful close. Every failure is reported by the returned task, which must be awaited once.
         /// </summary>
         /// <exception cref="InvalidOperationException">A receive is already in flight.</exception>
-        public async ValueTask<int> ReceiveAsync(
-            byte[] buffer, int offset, int count, CancellationToken ct)
+        public ValueTask<int> ReceiveAsync(Memory<byte> buffer, CancellationToken ct)
         {
-            ThrowIfCancelledOrDisposed(ct);
+            var refusal = CancelledOrDisposed(ct);
+            if (refusal != null)
+                return SaeaCompletionSource.Failed(refusal).AsValueTask();
 
-            // Guard against concurrent same-direction calls.
+            // Guard against concurrent same-direction calls: one still at the OS, or one whose result
+            // was not awaited yet.
             if (Interlocked.CompareExchange(ref _recvActive, 1, 0) != 0)
-                throw new InvalidOperationException(
-                    "SaeaSocketChannel does not support concurrent ReceiveAsync calls.");
-            TestHookActivated?.Invoke();
-
-            // Before the buffer is touched: a Dispose that already released it is seen here.
-            _recvSource.Reset();
-            Interlocked.Exchange(ref _recvCompleting, 0);
-            if (Volatile.Read(ref _disposed) != 0)
-                throw AbandonDisposedStart(receive: true, ct);
-
-            int toRead = Math.Min(count, _recvBuffer.Length);
-            _recvSaea.SetBuffer(_recvBuffer, 0, toRead);
-
-            CancellationTokenRegistration reg = default;
-            if (ct.CanBeCanceled)
+                return SaeaCompletionSource.Failed(ConcurrentCall("ReceiveAsync")).AsValueTask();
+            if (!_recvSource.TryBegin(ct))
             {
-                TestHookBeforeRegister?.Invoke();
-                // Cancellation disposes the channel: the pending receive fails at once, and the
-                // descriptor stays open until the OS operation ended (#384).
-                reg = ct.Register(static state => ((SaeaSocketChannel)state).Dispose(), this);
+                ClearReceive();
+                return SaeaCompletionSource.Failed(ConcurrentCall("ReceiveAsync")).AsValueTask();
             }
 
-            // True while this call holds _recvActive for its own use of _recvBuffer: before the OS
-            // took the receive, and again once a result was handed over with the flag still set.
-            bool holdsFlag = true;
-            try
-            {
-                bool isPending = _socket.ReceiveAsync(_recvSaea);
-                // From here the completion owns the flag. A submitted receive failed by Dispose is
-                // still in flight: its completion clears the flag (#384).
-                holdsFlag = false;
-                if (!isPending)
-                {
-                    // Synchronous completion — the Completed event is NOT raised (BCL contract).
-                    CompleteReceive(_recvSaea.SocketError, _recvSaea.BytesTransferred);
-                }
-
-                int bytesRead = await _recvSource.AsValueTask().ConfigureAwait(false);
-
-                // A result comes with _recvActive still set, so Dispose cannot return _recvBuffer to
-                // the pool before this copy out of it (#847).
-                holdsFlag = true;
-                TestHookBeforeReceiveCopy?.Invoke();
-                // Cancellation wins over a result too (#1526): the registration disposed the channel,
-                // and the OS result can arrive before that dispose fails the receive (the shutdown
-                // ends it with end of stream, or the peer's bytes were already there).
-                ThrowIfResultLostToCancellation(ct);
-                if (bytesRead > 0)
-                    Buffer.BlockCopy(_recvBuffer, 0, buffer, offset, bytesRead);
-
-                return bytesRead;
-            }
-            catch (Exception ex)
-            {
-                if (IsCancellationRace(ex, ct))
-                    throw new OperationCanceledException("Socket I/O was cancelled.", ex, ct);
-                throw;
-            }
-            finally
-            {
-                // After the copy above. Interlocked (a full fence): Dispose sets _disposed and then
-                // reads this flag; this thread clears it and then reads _disposed, so one releases.
-                if (holdsFlag)
-                    Interlocked.Exchange(ref _recvActive, 0);
-                reg.Dispose();
-                // Releasing returns the receive buffer to the pool.
-                ReleaseIfDisposed();
-            }
+            StartReceive(buffer, ct);
+            return _recvSource.AsValueTask();
         }
 
-        // ── Send ──────────────────────────────────────────────────────────────
-
-        /// <summary>
-        /// Sends all bytes in <paramref name="data"/>. Loops internally until the full
-        /// payload is sent, chunking when the payload exceeds the pinned send buffer.
-        /// </summary>
-        /// <exception cref="InvalidOperationException">A send is already in flight.</exception>
-        public async ValueTask SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
+        private void StartReceive(Memory<byte> buffer, CancellationToken ct)
         {
-            ThrowIfCancelledOrDisposed(ct);
-
-            int offset = 0;
-            int remaining = data.Length;
-
-            while (remaining > 0)
+            // This thread holds the source's claim until Arm: a Dispose before it leaves the failure to us.
+            bool claimed = true;
+            bool isPending;
+            try
             {
-                ct.ThrowIfCancellationRequested();
-
-                if (Interlocked.CompareExchange(ref _sendActive, 1, 0) != 0)
-                    throw new InvalidOperationException(
-                        "SaeaSocketChannel does not support concurrent SendAsync calls.");
                 TestHookActivated?.Invoke();
-
-                // Before the buffer is touched: a Dispose that already released it is seen here.
-                _sendSource.Reset();
-                Interlocked.Exchange(ref _sendCompleting, 0);
-                if (Volatile.Read(ref _disposed) != 0)
-                    throw AbandonDisposedStart(receive: false, ct);
-
-                int toSend = Math.Min(remaining, _sendBuffer.Length);
-                data.Slice(offset, toSend).Span.CopyTo(_sendBuffer.AsSpan(0, toSend));
-                _sendSaea.SetBuffer(_sendBuffer, 0, toSend);
-
-                CancellationTokenRegistration reg = default;
                 if (ct.CanBeCanceled)
                 {
                     TestHookBeforeRegister?.Invoke();
-                    reg = ct.Register(static state => ((SaeaSocketChannel)state).Dispose(), this);
+                    // Cancellation disposes the channel: the pending receive fails at once, and the
+                    // descriptor stays open until the OS operation ended (#384).
+                    _recvSource.RegisterCancellation(this);
                 }
 
-                bool submitted = false;
-                try
-                {
-                    bool isPending = _socket.SendAsync(_sendSaea);
-                    if (!isPending)
-                    {
-                        Interlocked.Exchange(ref _sendActive, 0);
-                        ResolveFromSaea(_sendSaea, _sendSource);
-                    }
-                    else
-                    {
-                        submitted = true;
-                    }
+                _recvTarget = buffer;
+                _recvDirect = _receivesIntoCallerArray && !buffer.IsEmpty &&
+                              MemoryMarshal.TryGetArray((ReadOnlyMemory<byte>)buffer, out _);
 
-                    int sent = await _sendSource.AsValueTask().ConfigureAwait(false);
-                    TestHookSendResult?.Invoke();
-                    // The last chunk's result has no later loop check: cancellation wins here (#1526).
-                    ThrowIfResultLostToCancellation(ct);
-                    offset += sent;
-                    remaining -= sent;
-                }
-                catch (Exception ex)
-                {
-                    if (!submitted)
-                        Interlocked.CompareExchange(ref _sendActive, 0, 1);
-                    if (IsCancellationRace(ex, ct))
-                        throw new OperationCanceledException("Socket I/O was cancelled.", ex, ct);
-                    throw;
-                }
-                finally
-                {
-                    reg.Dispose();
-                    ReleaseIfDisposed();
-                }
+                claimed = false;
+                ArmReceive();
+
+                // Direct: zero bytes, so the operation only waits for readable data (or the end).
+                _recvSaea.SetBuffer(_recvBuffer, 0, _recvDirect ? 0 : Math.Min(buffer.Length, _recvBuffer.Length));
+                isPending = _socket.ReceiveAsync(_recvSaea);
+            }
+            catch (Exception ex)
+            {
+                // Nothing reached the OS.
+                if (claimed || _recvSource.TryClaim())
+                    EndReceive(0, ex);
+                else
+                    ClearReceive();
+                return;
+            }
+
+            // A pending receive now belongs to its completion, which may already have run.
+            // A synchronous completion does not raise the Completed event (BCL contract).
+            if (!isPending)
+            {
+                _recvCompleting = 1;
+                CompleteReceive(_recvSaea.SocketError, _recvSaea.BytesTransferred);
             }
         }
-
-        // ── Completed handlers (instance methods — access private fields) ──────
 
         private void OnRecvCompleted(object sender, SocketAsyncEventArgs saea)
         {
             TestHookReceiveEnded?.Invoke(saea.SocketError);
             _recvCompleting = 1;
             TestHookReceiveCompletionMarked?.Invoke(saea.SocketError);
-
-            // A handed-over result: the awaiting ReceiveAsync clears the flag and releases.
-            if (!CompleteReceive(saea.SocketError, saea.BytesTransferred))
-                ReleaseIfDisposed();
+            CompleteReceive(saea.SocketError, saea.BytesTransferred);
         }
 
         /// <summary>
-        /// Ends the current receive from its OS result. A result goes to the awaiting
-        /// <see cref="ReceiveAsync"/> with <c>_recvActive</c> still set, so the flag also covers the
-        /// copy out of <c>_recvBuffer</c> and <see cref="Dispose"/> cannot return the buffer to the
-        /// pool before it (#847). An error, or a receive Dispose already failed, clears the flag here,
-        /// before its caller sees the failure. Returns true when the flag was handed over.
+        /// Ends the current receive from its OS result. The bytes move into the caller's memory with
+        /// <c>_recvActive</c> still set, so <see cref="Dispose"/> cannot return <c>_recvBuffer</c> to
+        /// the pool or close the socket under it (#847).
         /// </summary>
-        private bool CompleteReceive(SocketError reported, int bytesTransferred)
+        private void CompleteReceive(SocketError reported, int bytesTransferred)
         {
-            var table = SocketErrorNormalizer.CurrentTable;
-            if (SocketErrorNormalizer.Normalize(reported, table) == SocketError.Success
-                && _recvSource.TrySetResult(bytesTransferred))
-                return true;
+            if (!_recvSource.TryClaim())
+            {
+                // Dispose failed the caller while the operation was at the OS: the memory is the caller's again.
+                ClearReceive();
+                return;
+            }
 
+            int count = 0;
+            Exception failure = FailureOf(reported, SocketErrorNormalizer.CurrentTable);
+            if (failure == null)
+            {
+                try
+                {
+                    TestHookBeforeReceiveCopy?.Invoke();
+                    // Cancellation wins over a result too (#1526), and moves nothing into the caller's memory.
+                    if (!_recvSource.IsCancellationRequested)
+                        count = TakeReceived(bytesTransferred, out failure);
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
+            }
+
+            EndReceive(count, failure);
+        }
+
+        private int TakeReceived(int bytesTransferred, out Exception failure)
+        {
+            failure = null;
+            if (!_recvDirect)
+            {
+                new ReadOnlySpan<byte>(_recvBuffer, 0, bytesTransferred).CopyTo(_recvTarget.Span);
+                return bytesTransferred;
+            }
+
+            // The socket is readable, at its end or failed, and this is its only receive, so this does not
+            // block. The array overload: Unity's runtime may serve the Span one through a temporary array.
+            MemoryMarshal.TryGetArray((ReadOnlyMemory<byte>)_recvTarget, out var segment);
+            int count = _socket.Receive(
+                segment.Array, segment.Offset, segment.Count, SocketFlags.None, out SocketError error);
+            failure = FailureOf(error, SocketErrorNormalizer.CurrentTable);
+            return failure == null ? count : 0;
+        }
+
+        /// <summary>Hands the outcome to the caller. The calling thread holds the source's claim.</summary>
+        private void EndReceive(int count, Exception failure)
+        {
+            failure = _recvSource.Settle(failure);
+            ClearReceive();
+            // Last: it runs the caller's continuation, which may start the next receive.
+            _recvSource.Publish(count, failure);
+        }
+
+        /// <summary>The OS operation is over (or never started): clears the flag and releases a disposed channel.</summary>
+        private void ClearReceive()
+        {
+            _recvTarget = default;
             // Interlocked (a full fence): Dispose sets _disposed and then reads this flag; this
-            // thread clears the flag and then reads _disposed, so one of the two releases.
+            // thread clears it and then reads _disposed, so one of the two releases.
             Interlocked.Exchange(ref _recvActive, 0);
-            ResolveFromSaea(reported, bytesTransferred, _recvSource, table);
-            return false;
+            ReleaseIfDisposed();
+        }
+
+        // ── Send ──────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Sends all bytes in <paramref name="data"/>, in chunks when the payload exceeds the pinned send
+        /// buffer. Every failure is reported by the returned task, which must be awaited once.
+        /// </summary>
+        /// <exception cref="InvalidOperationException">A send is already in flight.</exception>
+        public ValueTask SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
+        {
+            var refusal = CancelledOrDisposed(ct);
+            if (refusal != null)
+                return SaeaCompletionSource.Failed(refusal).AsVoidValueTask();
+            if (data.IsEmpty)
+                return default;
+
+            if (Interlocked.CompareExchange(ref _sendActive, 1, 0) != 0)
+                return SaeaCompletionSource.Failed(ConcurrentCall("SendAsync")).AsVoidValueTask();
+            if (!_sendSource.TryBegin(ct))
+            {
+                ClearSend();
+                return SaeaCompletionSource.Failed(ConcurrentCall("SendAsync")).AsVoidValueTask();
+            }
+
+            _sendRest = data;
+            SendChunks(first: true, ct);
+            return _sendSource.AsVoidValueTask();
+        }
+
+        /// <summary>
+        /// Submits chunks of <c>_sendRest</c> until one is pending or the send ended. The calling thread
+        /// (the caller's, then each completing one) holds the source's claim and <c>_sendActive</c> is set.
+        /// </summary>
+        private void SendChunks(bool first, CancellationToken ct)
+        {
+            while (true)
+            {
+                bool claimed = true;
+                bool isPending;
+                try
+                {
+                    TestHookActivated?.Invoke();
+                    if (first && ct.CanBeCanceled)
+                    {
+                        TestHookBeforeRegister?.Invoke();
+                        // One registration for the whole send.
+                        _sendSource.RegisterCancellation(this);
+                    }
+
+                    first = false;
+
+                    // Before the buffer is touched: a Dispose that already released it is seen here. A later
+                    // one sees _sendActive and leaves the buffer alone.
+                    ThrowIfDisposed();
+
+                    int toSend = Math.Min(_sendRest.Length, _sendBuffer.Length);
+                    _sendRest.Span.Slice(0, toSend).CopyTo(_sendBuffer);
+                    _sendSaea.SetBuffer(_sendBuffer, 0, toSend);
+
+                    claimed = false;
+                    ArmSend();
+                    isPending = _socket.SendAsync(_sendSaea);
+                }
+                catch (Exception ex)
+                {
+                    // This chunk did not reach the OS.
+                    if (claimed || _sendSource.TryClaim())
+                        EndSend(ex);
+                    else
+                        ClearSend();
+                    return;
+                }
+
+                // A pending chunk now belongs to its completion, which may already have run.
+                if (isPending)
+                    return;
+
+                _sendCompleting = 1;
+                if (!CompleteChunk(_sendSaea.SocketError, _sendSaea.BytesTransferred))
+                    return;
+            }
         }
 
         private void OnSendCompleted(object sender, SocketAsyncEventArgs saea)
         {
             TestHookSendEnded?.Invoke(saea.SocketError);
             _sendCompleting = 1;
+            if (CompleteChunk(saea.SocketError, saea.BytesTransferred))
+                SendChunks(first: false, default);
+        }
+
+        /// <summary>
+        /// Accounts one chunk's OS result. True when more is left to send; the calling thread then holds
+        /// the source's claim. False when the send ended here or was failed by <see cref="Dispose"/> before.
+        /// </summary>
+        private bool CompleteChunk(SocketError reported, int bytesTransferred)
+        {
+            if (!_sendSource.TryClaim())
+            {
+                // Dispose failed the caller while the chunk was at the OS: the data is the caller's again.
+                ClearSend();
+                return false;
+            }
+
+            var failure = FailureOf(reported, SocketErrorNormalizer.CurrentTable);
+            if (failure == null)
+            {
+                TestHookSendResult?.Invoke();
+                _sendRest = _sendRest.Slice(bytesTransferred);
+                // Cancellation wins over the last chunk's result too (#1526): EndSend reports it.
+                if (!_sendRest.IsEmpty && !_sendSource.IsCancellationRequested)
+                    return true;
+            }
+
+            EndSend(failure);
+            return false;
+        }
+
+        /// <summary>Hands the outcome to the caller. The calling thread holds the source's claim.</summary>
+        private void EndSend(Exception failure)
+        {
+            failure = _sendSource.Settle(failure);
+            ClearSend();
+            // Last: it runs the caller's continuation, which may start the next send.
+            _sendSource.Publish(0, failure);
+        }
+
+        /// <summary>The send counterpart of <see cref="ClearReceive"/>.</summary>
+        private void ClearSend()
+        {
+            _sendRest = default;
             Interlocked.Exchange(ref _sendActive, 0);
-            ResolveFromSaea(saea, _sendSource);
             ReleaseIfDisposed();
         }
 
-        private static void ResolveFromSaea(SocketAsyncEventArgs saea, SaeaCompletionSource source)
-            => ResolveFromSaea(saea.SocketError, saea.BytesTransferred, source, SocketErrorNormalizer.CurrentTable);
+        /// <summary>
+        /// Gives up the starting thread's claim, so the completion or <see cref="Dispose"/> can end the
+        /// receive. Throws when the channel is already disposed: Dispose may have run too early to see the
+        /// armed source, so nothing may be submitted (#384).
+        /// </summary>
+        /// <remarks>
+        /// The <c>Interlocked</c> write of the completing mark pairs with Dispose's CAS on
+        /// <c>_disposed</c>: either this sees <c>_disposed</c>, or Dispose sees the armed source and fails it.
+        /// </remarks>
+        private void ArmReceive()
+        {
+            _recvSource.Arm();
+            Interlocked.Exchange(ref _recvCompleting, 0);
+            ThrowIfDisposed();
+        }
+
+        /// <summary>The send counterpart of <see cref="ArmReceive"/>.</summary>
+        private void ArmSend()
+        {
+            _sendSource.Arm();
+            Interlocked.Exchange(ref _sendCompleting, 0);
+            ThrowIfDisposed();
+        }
+
+        private void ThrowIfDisposed()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                throw new ObjectDisposedException(nameof(SaeaSocketChannel));
+        }
 
         /// <summary>
-        /// Ends <paramref name="source"/> from a completed operation's error, read in <paramref name="table"/>:
+        /// The exception for an operation's error read in <paramref name="table"/>, or null on success:
         /// some IL2CPP players report the raw errno (#1290), so an EINTR or ECANCELED still cancels.
         /// </summary>
-        internal static void ResolveFromSaea(
-            SocketError reported, int bytesTransferred, SaeaCompletionSource source,
-            SocketErrorNormalizer.ErrnoTable table)
+        internal static Exception FailureOf(SocketError reported, SocketErrorNormalizer.ErrnoTable table)
         {
             var error = SocketErrorNormalizer.Normalize(reported, table);
             switch (error)
             {
                 case SocketError.Success:
-                    source.TrySetResult(bytesTransferred);
-                    break;
+                    return null;
                 case SocketError.OperationAborted:
                 case SocketError.Interrupted:
-                    source.TrySetException(new OperationCanceledException(
-                        "Socket I/O was cancelled (socket closed or operation aborted)."));
-                    break;
+                    return new OperationCanceledException(
+                        "Socket I/O was cancelled (socket closed or operation aborted).");
                 default:
-                    source.TrySetException(new SocketException((int)error));
-                    break;
+                    return new SocketException((int)error);
             }
         }
 
@@ -446,7 +574,10 @@ namespace TurboHTTP.Transport.Tcp
                 // layers turn a 0-byte read after a local SHUT_RD into EINTR (#410). The socket is
                 // closed only once every submitted operation ended: IL2CPP's close does not remove
                 // a pending job from its selector, and a new socket would get the same number (#384).
-                try { _socket.Shutdown(SocketShutdown.Both); } catch { }
+                // A receive whose completion already arrived needs no end and still takes its bytes from
+                // the socket, which a receive shutdown may discard (Apple): only the send side then.
+                bool takesResult = _recvActive != 0 && _recvCompleting != 0;
+                try { _socket.Shutdown(takesResult ? SocketShutdown.Send : SocketShutdown.Both); } catch { }
             }
             else
             {
@@ -475,34 +606,19 @@ namespace TurboHTTP.Transport.Tcp
 
         private void FailPendingOperations()
         {
-            // An operation whose completion already arrived ends with its own result.
+            // An operation whose completion already arrived ends with its own result. The OS operation of
+            // one failed here is still in flight: its completion clears the flag and releases (#384).
             if (_recvActive != 0 && _recvCompleting == 0)
-                _recvSource.TrySetException(new OperationCanceledException("Socket I/O was cancelled (channel disposed)."));
+                FailPending(_recvSource);
             if (_sendActive != 0 && _sendCompleting == 0)
-                _sendSource.TrySetException(new OperationCanceledException("Socket I/O was cancelled (channel disposed)."));
+                FailPending(_sendSource);
         }
 
-        /// <summary>
-        /// An operation that set its in-flight flag after <see cref="Dispose"/> began: Dispose may have
-        /// read a stale <c>_*Completing</c> mark or failed the source before its reset, so it never
-        /// fails this caller. The operation is not submitted; it clears its flag, releases like a
-        /// completion would, and returns what a call on a disposed channel throws (#384).
-        /// </summary>
-        /// <remarks>
-        /// The caller's <c>Interlocked</c> write of its <c>_*Completing</c> mark pairs with Dispose's
-        /// CAS on <c>_disposed</c>: either the caller sees <c>_disposed</c> here, or Dispose sees the
-        /// reset source and fails it.
-        /// </remarks>
-        private Exception AbandonDisposedStart(bool receive, CancellationToken ct)
+        private static void FailPending(SaeaCompletionSource source)
         {
-            if (receive)
-                Interlocked.Exchange(ref _recvActive, 0);
-            else
-                Interlocked.Exchange(ref _sendActive, 0);
-            TryRelease();
-            return ct.IsCancellationRequested
-                ? new OperationCanceledException(ct)
-                : new ObjectDisposedException(nameof(SaeaSocketChannel));
+            if (source.TryClaim())
+                source.Publish(0, source.Settle(
+                    new OperationCanceledException("Socket I/O was cancelled (channel disposed).")));
         }
 
         private void ReleaseIfDisposed()
@@ -569,35 +685,20 @@ namespace TurboHTTP.Transport.Tcp
         // ── Helpers ───────────────────────────────────────────────────────────
 
         /// <summary>
-        /// Cancellation wins over disposal: an already-cancelled token surfaces as
-        /// <see cref="OperationCanceledException"/> even when that cancellation disposed the socket (#170).
+        /// Why an operation cannot start, or null. Cancellation wins over disposal: an already-cancelled
+        /// token surfaces as <see cref="OperationCanceledException"/> even when that cancellation disposed
+        /// the socket (#170).
         /// </summary>
-        private void ThrowIfCancelledOrDisposed(CancellationToken ct)
-        {
-            ct.ThrowIfCancellationRequested();
-            if (Volatile.Read(ref _disposed) != 0)
-                throw new ObjectDisposedException(nameof(SaeaSocketChannel));
-        }
-
-        /// <summary>
-        /// Cancellation wins: once <paramref name="ct"/> is cancelled, any failure of the operation is
-        /// reported as that cancellation. The registration disposes the socket, so the socket call
-        /// throws <see cref="ObjectDisposedException"/> or reports an abort (#170), and an operation
-        /// that ends with another error while the token is cancelled lost the race to it too (#415).
-        /// </summary>
-        private static bool IsCancellationRace(Exception ex, CancellationToken ct) =>
-            ct.IsCancellationRequested && !(ex is OperationCanceledException oce && oce.CancellationToken == ct);
-
-        /// <summary>
-        /// Cancellation wins over a result as well (#1526): once <paramref name="ct"/> is cancelled its
-        /// registration disposed the channel, so an operation whose result arrived first still throws
-        /// <see cref="OperationCanceledException"/> with that token. Thrown inside the operation's
-        /// try, so its finally still clears the in-flight flag and releases.
-        /// </summary>
-        private static void ThrowIfResultLostToCancellation(CancellationToken ct)
+        private Exception CancelledOrDisposed(CancellationToken ct)
         {
             if (ct.IsCancellationRequested)
-                throw new OperationCanceledException("Socket I/O was cancelled.", ct);
+                return new OperationCanceledException(ct);
+            return Volatile.Read(ref _disposed) != 0
+                ? new ObjectDisposedException(nameof(SaeaSocketChannel))
+                : null;
         }
+
+        private static Exception ConcurrentCall(string method) =>
+            new InvalidOperationException($"SaeaSocketChannel does not support concurrent {method} calls.");
     }
 }

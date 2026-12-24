@@ -500,10 +500,9 @@ namespace TurboHTTP.WebSocket
 
             while (_bufferEnd < count)
             {
+                // The Memory overload: the byte[] one costs a Task per read (#845).
                 int read = await stream.ReadAsync(
-                    _receiveBuffer,
-                    _bufferEnd,
-                    _receiveBuffer.Length - _bufferEnd,
+                    new Memory<byte>(_receiveBuffer, _bufferEnd, _receiveBuffer.Length - _bufferEnd),
                     ct).ConfigureAwait(false);
 
                 if (read == 0)
@@ -540,7 +539,9 @@ namespace TurboHTTP.WebSocket
                 int read;
                 if (missing >= _receiveBuffer.Length)
                 {
-                    read = await stream.ReadAsync(payload, offset + received, missing, ct).ConfigureAwait(false);
+                    read = await stream.ReadAsync(
+                        new Memory<byte>(payload, offset + received, missing),
+                        ct).ConfigureAwait(false);
                     if (read > 0)
                         MarkBytesReceived();
                 }
