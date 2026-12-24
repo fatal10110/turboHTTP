@@ -168,12 +168,6 @@ namespace TurboHTTP.Unity
             }
         }
 
-        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
-        private static void RuntimeInitialize()
-        {
-            EnsureStartupCleanup();
-        }
-
         public static AudioClipPipelineOptions GetOptions()
         {
             lock (OptionsLock)
@@ -626,6 +620,7 @@ namespace TurboHTTP.Unity
             }
         }
 
+        // Called by the first audio use, never at startup (#965).
         private static void EnsureStartupCleanup()
         {
             UnityTempFileManager.Shared.EnsureStartupSweep();
