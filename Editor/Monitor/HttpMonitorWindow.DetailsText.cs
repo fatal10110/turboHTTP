@@ -33,7 +33,7 @@ namespace TurboHTTP.Editor
                 Text = text;
                 IsCapped = isCapped;
                 Notice = isCapped
-                    ? "Shortened for display. The copy button copies all captured text, redacted."
+                    ? "Shortened for display. The copy button copies the captured text, redacted like an export."
                     : "All captured text is shown.";
             }
 

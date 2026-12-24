@@ -71,6 +71,8 @@ namespace TurboHTTP.Tests.Observability
             Assert.AreEqual(string.Empty, note.GetRedactedResponseBodyAsString());
         }
 
+        // CoreCLR only: the counter reads 0 on Unity's Mono and can crash an IL2CPP player below Unity 6 (#414, #426).
+#if NETCOREAPP
         [Test]
         public void Preview_LargeBody_DecodesOnlyABoundedPrefix()
         {
@@ -87,6 +89,7 @@ namespace TurboHTTP.Tests.Observability
             Assert.IsTrue(capped);
             Assert.That(allocated, Is.LessThan(512 * 1024), "the whole body would take 10 MB");
         }
+#endif
 
         [Test]
         public void CopyText_IsTheWholeBody_WithSensitiveFieldsRedacted()
