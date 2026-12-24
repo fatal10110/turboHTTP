@@ -1,3 +1,4 @@
+#if UNITY_ANDROID || UNITY_EDITOR
 namespace TurboHTTP.Unity.Mobile.Android
 {
     /// <summary>
@@ -147,3 +148,4 @@ namespace TurboHTTP.Unity.Mobile.Android
 #endif
     }
 }
+#endif

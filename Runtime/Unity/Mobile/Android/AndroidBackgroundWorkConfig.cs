@@ -1,3 +1,4 @@
+#if UNITY_ANDROID || UNITY_EDITOR
 using System;
 
 namespace TurboHTTP.Unity.Mobile.Android
@@ -33,3 +34,4 @@ namespace TurboHTTP.Unity.Mobile.Android
         }
     }
 }
+#endif

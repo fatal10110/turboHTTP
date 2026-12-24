@@ -5,8 +5,12 @@ using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Unity.Mobile;
+#if UNITY_ANDROID || UNITY_EDITOR
 using TurboHTTP.Unity.Mobile.Android;
+#endif
+#if UNITY_IOS || UNITY_EDITOR
 using TurboHTTP.Unity.Mobile.iOS;
+#endif
 
 namespace TurboHTTP.Tests.Mobile
 {
@@ -19,6 +23,7 @@ namespace TurboHTTP.Tests.Mobile
     [TestFixture]
     public class BackgroundBridgeNativeTests
     {
+#if UNITY_IOS || UNITY_EDITOR
         [TestCase(double.MaxValue)]
         [TestCase(double.PositiveInfinity)]
         [TestCase(double.NaN)]
@@ -121,7 +126,9 @@ namespace TurboHTTP.Tests.Mobile
             Assert.IsNull(Acquire(new IosBackgroundTaskBridge(new FakeIosNative { ThrowOnBegin = true })));
             Assert.IsNull(Acquire(new IosBackgroundTaskBridge((IIosBackgroundTaskNative)null)));
         }
+#endif
 
+#if UNITY_ANDROID || UNITY_EDITOR
         [Test]
         public void AndroidAcquireAndEnqueue_CallPluginOnCallingThread_WithoutDispatcher()
         {
@@ -163,6 +170,7 @@ namespace TurboHTTP.Tests.Mobile
             plugin.ThrowOnEnqueue = false;
             Assert.IsTrue(bridge.TryEnqueueDeferredWork("key"), "a failed enqueue must not keep the dedupe key");
         }
+#endif
 
         private static IBackgroundExecutionScope Acquire(IBackgroundExecutionBridge bridge)
         {
@@ -194,6 +202,7 @@ namespace TurboHTTP.Tests.Mobile
                 throw failure;
         }
 
+#if UNITY_IOS || UNITY_EDITOR
         private sealed class FakeIosNative : IIosBackgroundTaskNative
         {
             private readonly object _gate = new object();
@@ -261,7 +270,9 @@ namespace TurboHTTP.Tests.Mobile
                 }
             }
         }
+#endif
 
+#if UNITY_ANDROID || UNITY_EDITOR
         private sealed class FakeAndroidPlugin : IAndroidBackgroundPlugin
         {
             public bool Initialized { get; set; } = true;
@@ -307,5 +318,6 @@ namespace TurboHTTP.Tests.Mobile
                     Threads.Add(thread);
             }
         }
+#endif
     }
 }

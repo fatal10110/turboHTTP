@@ -1,3 +1,4 @@
+#if UNITY_ANDROID || UNITY_EDITOR
 using System;
 using System.Collections.Concurrent;
 using System.Threading;
@@ -14,8 +15,9 @@ namespace TurboHTTP.Unity.Mobile.Android
     /// in-flight request and hands a replayable one to WorkManager through
     /// <see cref="TryEnqueueDeferredWork"/> (#267). Experimental: the Java plugin (<c>Plugins/Android/TurboHttpBackground.androidlib</c>)
     /// and its JNI calls are included only in Android players built with the
-    /// <c>TURBOHTTP_BACKGROUND_NETWORKING</c> scripting define; elsewhere no scope is acquired and the
-    /// deferred-work queue is tracked in memory only.
+    /// <c>TURBOHTTP_BACKGROUND_NETWORKING</c> scripting define; without them no scope is acquired and the
+    /// deferred-work queue is tracked in memory only. The type exists only under
+    /// <c>UNITY_ANDROID || UNITY_EDITOR</c> (#982).
     /// </summary>
     /// <remarks>
     /// Every plugin call is made synchronously through JNI on TurboHTTP's attached JNI thread (the
@@ -326,3 +328,4 @@ namespace TurboHTTP.Unity.Mobile.Android
         }
     }
 }
+#endif
