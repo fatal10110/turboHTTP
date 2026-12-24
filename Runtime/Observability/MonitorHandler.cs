@@ -10,6 +10,8 @@ namespace TurboHTTP.Observability
     internal sealed class MonitorHandler : IHttpHandler
     {
         private readonly IHttpHandler _inner;
+        // One store for the whole request: the reservation is released to the budget it came from (#1605).
+        private readonly MonitorCaptureStore _store;
         // Captured in the constructor, while the request is live: a client-created request is disposed
         // once streamed headers arrive, before the body-dispose callback runs CaptureOnce (#1053).
         private readonly MonitorEventBuilder.RequestCapture _request;
@@ -39,12 +41,14 @@ namespace TurboHTTP.Observability
         private int _captureCompleted;
         private RequestContext _responseContext;
 
-        internal MonitorHandler(IHttpHandler inner, UHttpRequest request)
+        // Without a store the handler captures into the one behind the static MonitorInterceptor API.
+        internal MonitorHandler(IHttpHandler inner, UHttpRequest request, MonitorCaptureStore store = null)
         {
             _inner = inner ?? throw new ArgumentNullException(nameof(inner));
             if (request == null)
                 throw new ArgumentNullException(nameof(request));
-            _request = MonitorInterceptor.CaptureRequest(request);
+            _store = store ?? MonitorCaptureStore.Default;
+            _request = _store.CaptureRequest(request);
             _onObservedChunkRead = CaptureBody;
             _onObservedBodyDispose = OnObservedBodyDispose;
             _onObservedBodyAbort = OnObservedBodyAbort;
@@ -64,7 +68,7 @@ namespace TurboHTTP.Observability
             _statusCode = statusCode;
             _headers = headers?.Clone() ?? new HttpHeaders();
             _responseContext = context;
-            _bufferedCaptureLimit = MonitorSettings.GetBufferedResponseCaptureLimit(headers);
+            _bufferedCaptureLimit = _store.Settings.GetResponseBufferLimit(headers);
             _bufferedResponseBytes = 0;
             _totalResponseBytes = 0;
             _responseBodyWasTruncated = false;
@@ -141,7 +145,7 @@ namespace TurboHTTP.Observability
                         _responseBodySniffedBinary = true;
                         _bufferedCaptureLimit = Math.Min(
                             _bufferedCaptureLimit,
-                            MonitorSettings.GetBufferedBinaryCaptureLimit());
+                            _store.Settings.GetBufferedBinaryCaptureLimit());
                     }
                 }
 
@@ -150,7 +154,7 @@ namespace TurboHTTP.Observability
                     var wanted = Math.Min(chunk.Length, _bufferedCaptureLimit - _bufferedResponseBytes);
                     // In-flight bytes count against MaxTotalCaptureBytes across all captures in progress.
                     // A short grant stops buffering for good, so the captured bytes stay a prefix of the body.
-                    var granted = MonitorHistoryStore.ReserveInFlightCaptureBytes(wanted);
+                    var granted = _store.History.ReserveInFlightCaptureBytes(wanted);
                     if (granted < wanted)
                         _responseCaptureStopped = true;
 
@@ -186,7 +190,7 @@ namespace TurboHTTP.Observability
             lock (_captureLock)
             {
                 _responseCaptureStopped = true;
-                MonitorHistoryStore.ReleaseInFlightCaptureBytes(_reservedCaptureBytes);
+                _store.History.ReleaseInFlightCaptureBytes(_reservedCaptureBytes);
                 _reservedCaptureBytes = 0;
             }
         }
@@ -203,7 +207,7 @@ namespace TurboHTTP.Observability
                     var body = _responseBody != null
                         ? _responseBody.AsSequence()
                         : ReadOnlySequence<byte>.Empty;
-                    MonitorInterceptor.Capture(
+                    _store.Capture(
                         _request,
                         _statusCode,
                         _headers,
@@ -217,7 +221,7 @@ namespace TurboHTTP.Observability
                 {
                     _responseBody?.Dispose();
                     _responseBody = null;
-                    MonitorHistoryStore.ReleaseInFlightCaptureBytes(_reservedCaptureBytes);
+                    _store.History.ReleaseInFlightCaptureBytes(_reservedCaptureBytes);
                     _reservedCaptureBytes = 0;
                     _bufferedCaptureLimit = 0;
                     _bufferedResponseBytes = 0;
