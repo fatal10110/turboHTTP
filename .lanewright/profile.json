@@ -40,6 +40,11 @@
   "commitTrailer": "Co-Authored-By: Claude <noreply@anthropic.com>",
   "prFooter": "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
   "metrics": true,
+  "metricsCommands": {
+    "check.sh": "(^|[\\s;&(])'?(\\./)?(\\S*/)?Tools~/ci/check\\.sh'?(\\s|$)",
+    "unit-tests": "Tools~/unit-tests/run\\.sh'?\\s",
+    "shadow-build": "python3 (-\\S+ )*'?\\S*Tools~/ci/shadow_build\\.py"
+  },
   "pricing": {
     "claude-opus-5-6": {"input": 4, "output": 20, "cacheRead": 0.2, "cacheWrite": 5, "cacheWrite1h": 8},
     "claude-sonnet-5-6": {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5, "cacheWrite1h": 4},
