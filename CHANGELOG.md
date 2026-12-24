@@ -162,6 +162,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fewer allocations and copies: main-thread delivery of WebSocket messages and `MainThreadDispatcher.Enqueue`,
   LiteJson string, number and top-level array reading, `PollSelect` receives, and pending `Saea` reads and
   writes (measured on .NET).
+- `RecordReplayTransport` records a content-coded JSON, form or multipart response with fewer copies of it in
+  memory.
 
 ### Added
 - `Http2Options.Enabled` (default `true`) keeps a client on HTTP/1.1. A server that answers
@@ -294,6 +296,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`{"data":{"token":"..."},"data":1}`) when nothing else in the body is redacted. Such a body is now stored without
   the replaced member. A recording made before holds the secret, and one with such a request body no longer matches it
   strictly: record it again.
+- A recording redacts a JSON body sent without a `Content-Type`, replaces a body with several media types, one of them
+  redactable, keeps secrets of URL-valued match headers out of the match key and mismatch messages, and drops digest
+  headers of a body that is not stored as it was sent. A gzip or deflate-coded JSON, form or multipart request body is
+  decoded before it is redacted and matched, so different bodies no longer share a match key. Some older recordings no
+  longer match strictly and may still hold the secret: see `Documentation~/Modules/Testing.md`, "Upgrading".
+- A redirect that keeps the method (such as 307 or 308) of a request with an empty body keeps its request
+  trailers; before, the hop sent the `Trailer` field without them. A hop that drops the body no longer sends that
+  `Trailer` field.
+- Canceling the token of `DecoderRegistry.WarmupImageDecodersAsync` or `WarmupAudioDecodersAsync` while a decoder
+  warms up cancels the returned task. Before, it logged "decoder warmup failed" and could complete successfully.
 
 ## [1.1.1] - 2026-12-14
 
