@@ -48,8 +48,9 @@ namespace TurboHTTP.Unity.Mobile
         }
 
         /// <summary>
-        /// Returns a dispatch that adapts the timeout and records a sample, then calls <paramref name="next"/>. While
-        /// <see cref="AdaptivePolicy.Enable"/> is <see langword="false"/> it only calls <paramref name="next"/>.
+        /// Returns a dispatch that adapts the timeout, calls <paramref name="next"/> and records a sample when the
+        /// response head, a timeout or a network error arrives. While <see cref="AdaptivePolicy.Enable"/> is
+        /// <see langword="false"/> it only calls <paramref name="next"/>.
         /// </summary>
         /// <param name="next">The rest of the pipeline.</param>
         /// <exception cref="ArgumentNullException"><paramref name="next"/> is null.</exception>

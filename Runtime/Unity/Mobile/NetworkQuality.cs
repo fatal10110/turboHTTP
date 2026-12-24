@@ -114,8 +114,8 @@ namespace TurboHTTP.Unity.Mobile
         }
 
         /// <summary>
-        /// The current class. It changes only after several samples agree, so it can lag behind the values
-        /// below.
+        /// The current class. It normally changes only after several samples in a row agree, so it can lag behind
+        /// the values below; a timeout ratio at the Fair limit demotes it to Poor at once.
         /// </summary>
         public NetworkQuality Quality { get; }
 

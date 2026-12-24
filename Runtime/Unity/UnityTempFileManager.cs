@@ -40,8 +40,8 @@ namespace TurboHTTP.Unity
         public int CleanupRetryCount { get; set; } = 3;
 
         /// <summary>
-        /// Pause of the delete worker after a failed delete, before it takes the next queued one. Zero for none;
-        /// default 100 ms.
+        /// Pause of the delete worker after a failed delete that has retries left, before it takes the next queued
+        /// one. Zero for none; default 100 ms.
         /// </summary>
         public TimeSpan CleanupRetryDelay { get; set; } = TimeSpan.FromMilliseconds(100);
 
@@ -156,9 +156,12 @@ namespace TurboHTTP.Unity
         // How long a session whose owner cannot be probed is kept (#1005).
         internal static readonly TimeSpan UnknownOwnerMaxAge = TimeSpan.FromDays(1);
 
+        // Never held while logging: a log handler runs app code, which may use this class or AudioClipHandler,
+        // whose lock is taken before this one (#1004).
         private readonly object _gate = new object();
         private readonly HashSet<string> _activeFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly Queue<DeleteWorkItem> _deleteQueue = new Queue<DeleteWorkItem>();
+        private readonly Func<string, bool> _tryDelete;
 
         private UnityTempFileManagerOptions _options = new UnityTempFileManagerOptions();
         private SemaphoreSlim _ioLimiter;
@@ -222,7 +225,14 @@ namespace TurboHTTP.Unity
 
         // Internal for tests that need an instance of their own; the package uses Shared.
         internal UnityTempFileManager()
+            : this(TryDeleteNow)
         {
+        }
+
+        // Test seam: tryDelete replaces the file delete of the delete worker.
+        internal UnityTempFileManager(Func<string, bool> tryDelete)
+        {
+            _tryDelete = tryDelete;
             _ioLimiter = new SemaphoreSlim(_options.MaxConcurrentIo, _options.MaxConcurrentIo);
         }
 
@@ -375,6 +385,7 @@ namespace TurboHTTP.Unity
             if (!extension.StartsWith(".", StringComparison.Ordinal))
                 extension = "." + extension;
 
+            string ownerWarning;
             lock (_gate)
             {
                 if (_activeFiles.Count >= _options.MaxActiveFiles)
@@ -383,7 +394,7 @@ namespace TurboHTTP.Unity
                     return false;
                 }
 
-                EnsureSessionOwnerLocked(root);
+                ownerWarning = EnsureSessionOwnerLocked(root);
 
                 var token = Guid.NewGuid().ToString("N");
                 var shard = ComputeShard(token, _options.ShardCount);
@@ -392,8 +403,12 @@ namespace TurboHTTP.Unity
 
                 _activeFiles.Add(path);
                 _created++;
-                return true;
             }
+
+            if (ownerWarning != null)
+                Debug.LogWarning(ownerWarning);
+
+            return true;
         }
 
         /// <summary>
@@ -533,7 +548,7 @@ namespace TurboHTTP.Unity
                 await limiter.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                 try
                 {
-                    if (TryDeleteNow(workItem.Path))
+                    if (_tryDelete(workItem.Path))
                     {
                         lock (_gate)
                         {
@@ -563,21 +578,23 @@ namespace TurboHTTP.Unity
                     continue;
                 }
 
+                bool abandoned;
                 lock (_gate)
                 {
                     _cleanupRetries++;
+                    abandoned = _deleteQueue.Count >= _options.MaxActiveFiles * 2;
 
-                    if (_deleteQueue.Count < _options.MaxActiveFiles * 2)
-                    {
-                        _deleteQueue.Enqueue(new DeleteWorkItem(workItem.Path, workItem.Attempt + 1));
-                    }
-                    else
-                    {
+                    if (abandoned)
                         _cleanupFailures++;
-                        Debug.LogWarning(
-                            "[TurboHTTP] Delete queue depth limit reached. " +
-                            "Abandoning retry for temp file.");
-                    }
+                    else
+                        _deleteQueue.Enqueue(new DeleteWorkItem(workItem.Path, workItem.Attempt + 1));
+                }
+
+                if (abandoned)
+                {
+                    Debug.LogWarning(
+                        "[TurboHTTP] Delete queue depth limit reached. " +
+                        "Abandoning retry for temp file.");
                 }
 
                 if (options.CleanupRetryDelay > TimeSpan.Zero)
@@ -615,21 +632,23 @@ namespace TurboHTTP.Unity
             }
         }
 
-        private void EnsureSessionOwnerLocked(string root)
+        // Returns the warning the caller logs after it released _gate, or null.
+        private string EnsureSessionOwnerLocked(string root)
         {
             if (_sessionOwnerWritten)
-                return;
+                return null;
 
             _sessionOwnerWritten = true;
             try
             {
                 Directory.CreateDirectory(root);
                 File.WriteAllText(OwnerMarkerPath(root, _sessionName), ReadCurrentProcessOwner().Format());
+                return null;
             }
             catch (Exception ex)
             {
                 // The files still work; without a marker another instance's sweep treats them as stale.
-                Debug.LogWarning("[TurboHTTP] Temp-file session marker could not be written: " + ex.Message);
+                return "[TurboHTTP] Temp-file session marker could not be written: " + ex.Message;
             }
         }
 
