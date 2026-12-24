@@ -445,9 +445,13 @@ public sealed class TurboHTTP.Core.UHttpStreamingResponse : System.IAsyncDisposa
   public System.Net.HttpStatusCode StatusCode { get; }
   public System.Threading.Tasks.ValueTask DisposeAsync()
   public System.Threading.Tasks.ValueTask<TurboHTTP.Core.HttpHeaders> GetTrailersAsync(System.Threading.CancellationToken ct = default)
+  public System.TimeSpan ElapsedTime { get; }
   public TurboHTTP.Core.HttpHeaders Headers { get; }
   public TurboHTTP.Core.ResponseBodyStream Body { get; }
+  public TurboHTTP.Core.UHttpRequest Request { get; }
+  public bool IsSuccessStatusCode { get; }
   public void Dispose()
+  public void EnsureSuccessStatusCode()
 public sealed class TurboHTTP.Transport.Connection.HappyEyeballsOptions
   public .ctor()
   public System.TimeSpan AttemptSpacingDelay { get; set; }

@@ -12,14 +12,22 @@ namespace TurboHTTP.Core
     {
         private readonly IResponseBodySource _bodySource;
         private readonly ResponseBodyStream _body;
-        private readonly object _disposeCallbackGate = new object();
+        private readonly UHttpRequest _request;
+        // Guards _onDispose, _runningContext and _elapsedTime.
+        private readonly object _gate = new object();
         private Action _onDispose;
+        // The clock of ElapsedTime while the response is being received; null once _elapsedTime holds the final value.
+        private RequestContext _runningContext;
+        private TimeSpan _elapsedTime;
         private int _disposed;
 #if DEBUG || UNITY_EDITOR
         private static int s_undisposedFinalizedCount;
 #endif
 
-        /// <summary>Creates a streaming response over <paramref name="bodySource"/>; null <paramref name="headers"/> become empty headers.</summary>
+        /// <summary>
+        /// Creates a streaming response over <paramref name="bodySource"/>; null <paramref name="headers"/> become empty
+        /// headers. It belongs to no send: <see cref="Request"/> is null and <see cref="ElapsedTime"/> is zero.
+        /// </summary>
         public UHttpStreamingResponse(
             HttpStatusCode statusCode,
             HttpHeaders headers,
@@ -31,6 +39,31 @@ namespace TurboHTTP.Core
             _body = new ResponseBodyStream(this);
         }
 
+        /// <summary>
+        /// Creates the response of a send: <paramref name="request"/> is the request that produced it, and the clock of
+        /// <paramref name="context"/> gives <see cref="ElapsedTime"/>. A response without content is complete at its
+        /// headers, so its time is final here: no caller has a reason to read a body that cannot exist.
+        /// </summary>
+        internal UHttpStreamingResponse(
+            HttpStatusCode statusCode,
+            HttpHeaders headers,
+            IResponseBodySource bodySource,
+            UHttpRequest request,
+            RequestContext context)
+            : this(statusCode, headers, bodySource)
+        {
+            _request = request ?? throw new ArgumentNullException(nameof(request));
+            if (context == null)
+                throw new ArgumentNullException(nameof(context));
+
+            // The status and method come first: HTTP/2 reports the content-length field as the length, which for a HEAD
+            // or 304 response is the length of the GET body.
+            if (NeverHasContent(request.Method, (int)statusCode) || bodySource.Length == 0)
+                _elapsedTime = context.Elapsed;
+            else
+                _runningContext = context;
+        }
+
         /// <summary>The HTTP status code.</summary>
         public HttpStatusCode StatusCode { get; }
 
@@ -39,6 +72,73 @@ namespace TurboHTTP.Core
 
         /// <summary>The body stream; it is closed when the response is disposed.</summary>
         public ResponseBodyStream Body => _body;
+
+        /// <summary>
+        /// The time from the start of the request until the response was received, body included, as for
+        /// <see cref="UHttpResponse.ElapsedTime"/>.
+        /// </summary>
+        /// <remarks>
+        /// The response is returned before its body has arrived, so the value grows until the body has been read to its
+        /// end, or until <see cref="Body"/> or the response is disposed before that; from then on it stays the same. Read
+        /// it right after the send for the time to the response headers. A response without content (to a HEAD request,
+        /// with a 1xx, 204 or 304 status, or with a declared length of 0) is complete at its headers, so its value never
+        /// grows. The value can be read from any thread and after the response is disposed. It is
+        /// <see cref="TimeSpan.Zero"/> for a response created with the public constructor.
+        /// </remarks>
+        public TimeSpan ElapsedTime
+        {
+            get
+            {
+                // Read under the gate, so no caller sees a later time than the final value.
+                lock (_gate)
+                    return _runningContext != null ? _runningContext.Elapsed : _elapsedTime;
+            }
+        }
+
+        /// <summary>
+        /// The request that generated this response, or null for a response created with the public constructor.
+        /// </summary>
+        /// <remarks>
+        /// Same contract as <see cref="UHttpResponse.Request"/>: treat it as read-only context, do not mutate or re-send
+        /// it. After a followed redirect it is the request of the last hop, whose body may already be released. The
+        /// property is only usable while the response is alive.
+        /// </remarks>
+        /// <exception cref="ObjectDisposedException">The response has been disposed.</exception>
+        public UHttpRequest Request
+        {
+            get
+            {
+                ThrowIfDisposed();
+                return _request;
+            }
+        }
+
+        /// <summary>
+        /// Returns true if the status code is in the 2xx range.
+        /// </summary>
+        public bool IsSuccessStatusCode =>
+            (int)StatusCode >= 200 && (int)StatusCode < 300;
+
+        /// <summary>
+        /// Throws an exception if the status code is not in the 2xx range, with the same error as
+        /// <see cref="UHttpResponse.EnsureSuccessStatusCode"/>.
+        /// </summary>
+        /// <remarks>
+        /// The body is neither read nor disposed, and the error carries only the status code. The caller still owns the
+        /// response after the exception: it can read the error body, and must dispose the response.
+        /// </remarks>
+        /// <exception cref="UHttpException">The status code is not in the 2xx range
+        /// (<see cref="UHttpErrorType.HttpError"/>).</exception>
+        public void EnsureSuccessStatusCode()
+        {
+            if (IsSuccessStatusCode)
+                return;
+
+            throw new UHttpException(new UHttpError(
+                UHttpErrorType.HttpError,
+                $"HTTP request failed with status {(int)StatusCode} {StatusCode}",
+                statusCode: StatusCode));
+        }
 
         internal bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
@@ -148,6 +248,7 @@ namespace TurboHTTP.Core
                 return;
 
             GC.SuppressFinalize(this);
+            StopElapsedTime();
 
             Task pendingBodyDispose = null;
             try
@@ -171,6 +272,7 @@ namespace TurboHTTP.Core
                 return default;
 
             GC.SuppressFinalize(this);
+            StopElapsedTime();
             return DisposeAsyncCore();
         }
 
@@ -180,7 +282,7 @@ namespace TurboHTTP.Core
                 return;
 
             var releaseImmediately = false;
-            lock (_disposeCallbackGate)
+            lock (_gate)
             {
                 if (Volatile.Read(ref _disposed) != 0)
                 {
@@ -201,7 +303,31 @@ namespace TurboHTTP.Core
             if (Volatile.Read(ref _disposed) != 0)
                 return;
 
+            StopElapsedTime();
             _bodySource.Abort();
+        }
+
+        /// <summary>RFC 9110 section 6.4.1: these responses do not include content, whatever their Content-Length says.</summary>
+        private static bool NeverHasContent(HttpMethod method, int statusCode)
+        {
+            return method == HttpMethod.HEAD || statusCode == 204 || statusCode == 304 ||
+                   (statusCode >= 100 && statusCode < 200);
+        }
+
+        /// <summary>
+        /// Fixes <see cref="ElapsedTime"/> at the current time; later calls do nothing. The context itself keeps running
+        /// for its other readers until the response is disposed (#70).
+        /// </summary>
+        internal void StopElapsedTime()
+        {
+            lock (_gate)
+            {
+                if (_runningContext == null)
+                    return;
+
+                _elapsedTime = _runningContext.Elapsed;
+                _runningContext = null;
+            }
         }
 
         /// <summary>
@@ -291,7 +417,7 @@ namespace TurboHTTP.Core
         private void InvokeDisposeCallbacks()
         {
             Action callbacks;
-            lock (_disposeCallbackGate)
+            lock (_gate)
             {
                 callbacks = _onDispose;
                 _onDispose = null;
