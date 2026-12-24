@@ -60,7 +60,8 @@ public sealed class TurboHTTP.Observability.HttpMonitorTimelineEvent
   public System.TimeSpan Timestamp { get; }
   public string Name { get; }
 public sealed class TurboHTTP.Observability.LoggingInterceptor : TurboHTTP.Core.IHttpInterceptor
-  public .ctor(System.Action<string> log = default, TurboHTTP.Observability.LoggingInterceptor.LogLevel logLevel = 2, bool logHeaders = false, bool logBody = false, bool redactSensitiveHeaders = true, TurboHTTP.Observability.RedactionPolicy redactionPolicy = default)
+  [Obsolete] public .ctor(System.Action<string> log = default, TurboHTTP.Observability.LoggingInterceptor.LogLevel logLevel = 2, bool logHeaders = false, bool logBody = false, bool redactSensitiveHeaders, TurboHTTP.Observability.RedactionPolicy redactionPolicy = default)
+  public .ctor(System.Action<string> log = default, TurboHTTP.Observability.LoggingInterceptor.LogLevel logLevel = 2, bool logHeaders = false, bool logBody = false, TurboHTTP.Observability.RedactionPolicy redactionPolicy = default)
   public TurboHTTP.Core.DispatchFunc Wrap(TurboHTTP.Core.DispatchFunc next)
 public enum TurboHTTP.Observability.LoggingInterceptor.LogLevel : int
   Detailed = 3
