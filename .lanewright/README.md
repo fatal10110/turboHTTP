@@ -1,7 +1,7 @@
 # lanewright profile for TurboHTTP
 
 Multi-PR runs use the [lanewright](https://github.com/fatal10110/lanewright) plugin (this
-profile targets lanewright 0.6.8; it replaced the in-repo `turbohttp-waves` runner). The
+profile targets lanewright 0.6.10; it replaced the in-repo `turbohttp-waves` runner). The
 profile is `profile.json`; its prompt texts are in `prompts/`. `plan.example.json` is a
 waves-and-tracks plan in lanewright's format (its issue numbers are historical).
 
@@ -52,6 +52,13 @@ settings allow the merge call (committed in `.claude/settings.json`: `Bash(gh ap
   CPU-heavy, so with more than about 4 lanes building at once pass `slots: 4`. `slots` is a run
   arg of the `lanewright:run` launch, not a profile field.
 
+## Options left at their defaults
+
+- `updateBranch` stays `always`: the ruleset of `main` requires branches to be up to date, so
+  `required` would change nothing.
+- `earlyGates` and `localGateSlots` act on `local` gates only, and the profile has none
+  (`ci` and `threads`): agents run `check.sh` themselves.
+
 ## Costs
 
 `pricing` in `profile.json` holds the API list prices in USD per million tokens, so `lw metrics`
@@ -60,6 +67,10 @@ reports cost as well as tokens. They were read from the
 entry is the price for prompts up to 100,000 tokens; larger ones cost more, and one entry cannot
 express that. Update the entries when a price changes or a run uses a new model: `lw metrics` lists
 a model without an entry under `unpriced_models`.
+
+`metricsCommands` makes `lw metrics` count the calls and minutes of `check.sh`, the unit-test harness
+and direct shadow builds. A line that runs two of them counts for both. In a copy of a run's state,
+keep the file times (`cp -p`): the end of a job is the time of its exit-code file.
 
 ## After a run
 
