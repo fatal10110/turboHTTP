@@ -750,6 +750,16 @@ fi
 suspend_adb() {
   ${suspend_call[@]+"${suspend_call[@]}"} "$adb_exe" ${adb_target[@]+"${adb_target[@]}"} "$@" 2>/dev/null | tr -d '\r'
 }
+# suspend_adb, resent while the call fails, for the calls whose effect nothing reads back (HOME, the activity start):
+# repeating either is harmless.
+suspend_send() {
+  local try end=$((SECONDS + suspend_stop_s))
+  for ((try = 0; try < suspend_tries && SECONDS < end; try++)); do
+    if suspend_adb "$@" >/dev/null; then return 0; fi
+    sleep "$launch_poll_s"
+  done
+  return 1
+}
 # The run's TURBOHTTP_ log lines: from the polled device log, from a Unity log dump where no poll gets an answer
 # (before Android 7). suspend_refresh runs in this shell (poll_devlog keeps its position in it).
 suspend_refresh() {
@@ -836,7 +846,7 @@ suspend_abort() {
 # it could not resume, or one whose test is over.
 suspend_cycle() {
   local pid state="" try end
-  suspend_adb shell input keyevent KEYCODE_HOME >/dev/null || true
+  suspend_send shell input keyevent KEYCODE_HOME || true
   sleep "$suspend_settle_s"  # Unity's main thread sees the pause first
   pid="$(player_pid)"
   if [ -z "$pid" ]; then echo "run-device-tests: suspend $1: no $pkg_id process to stop"; return 1; fi
@@ -868,8 +878,8 @@ suspend_cycle() {
   # Starting a player that ended or died would run its tests again, over this run's results.
   suspend_refresh
   if suspend_over || [ "$(suspend_state "$pid")" = gone ]; then return 1; fi
-  suspend_adb shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER \
-    -n "$pkg_id/com.unity3d.player.UnityPlayerActivity" >/dev/null || true
+  suspend_send shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER \
+    -n "$pkg_id/com.unity3d.player.UnityPlayerActivity" || true
 }
 # Runs the cycles of the newest TURBOHTTP_SUSPEND_READY line not driven yet; fails when there is none.
 drive_suspend() {

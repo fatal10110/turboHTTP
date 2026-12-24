@@ -6,7 +6,8 @@ player that is not stopped). After the last cycle the player logs TURBOHTTP_SUSP
 file. FAKE_STOP_DROPS / FAKE_CONT_DROPS lose that many kill calls without a sign, FAKE_STOP_IGNORED=1 loses every
 STOP, FAKE_THAWS_ITSELF=1 resumes the player behind the script's back, FAKE_LOSE_ADB_ON_STOP=1 fails every adb call
 from the first STOP on, FAKE_HANG_ON_STOP=1 makes every adb call but "devices" hang from that STOP on,
-FAKE_GUARD_DROPS loses that many calls that start the device timer, FAKE_LOGCAT_OLD=1 is a logcat without -v epoch,
+FAKE_GUARD_DROPS loses that many calls that start the device timer, FAKE_HOME_FAILS / FAKE_START_FAILS fail that many
+HOME / activity start calls, FAKE_LOGCAT_OLD=1 is a logcat without -v epoch,
 FAKE_NO_READY=1 a test that never asks.
 """
 import os
@@ -66,7 +67,11 @@ case "$*" in
       token="$*"; token="${token#*echo }"; echo "${token%% *}"
     fi
     exit 0 ;;
+  'shell input keyevent KEYCODE_HOME')
+    if dropped home "${FAKE_HOME_FAILS:-0}"; then exit 1; fi
+    exit 0 ;;
   'shell am start '*)
+    if dropped start "${FAKE_START_FAILS:-0}"; then exit 1; fi
     if [ "$(cat "$FAKE_WSL.pstate")" != T ]; then
       n=$(($(cat "$FAKE_WSL.resumes" 2>/dev/null || echo 0) + 1))
       echo "$n" > "$FAKE_WSL.resumes"
@@ -133,6 +138,13 @@ class SuspendCycleTests(unittest.TestCase):
         self.assertIn("2 of 2 cycles froze", out)
         self.assertEqual(self.calls("adb").count(STOP), 4)
         self.assertEqual(self.calls("adb").count(CONT), 4)
+
+    def test_failed_home_and_activity_start_calls_are_sent_again(self):
+        result, out = self.run_suspend(FAKE_HOME_FAILS="1", FAKE_START_FAILS="1")
+        self.assertEqual(result.returncode, 0, out)
+        self.assertIn("2 of 2 cycles froze", out)
+        steps = ["guard" if " sh -c " in c else c for c in self.driven()]
+        self.assertEqual(steps, [HOME, HOME, "guard", STOP, CONT, START, START, HOME, "guard", STOP, CONT, START])
 
     def test_a_stop_that_never_arrives_fails_the_run(self):
         result, out = self.run_suspend(FAKE_STOP_IGNORED="1", suspend_tries="3")
