@@ -205,22 +205,6 @@ pull API (`ReceiveAsync` / `ReceiveAllAsync`), or both:
   `ReceiveQueueMaxBytes`; older unread messages are discarded. The handlers share one detached copy of the
   message.
 
-#### Pooled delivery (opt-in)
-
-`WebSocketConnectionOptions.DeliverPooledMessages` (default `false`) raises `OnMessage` with the received, pooled
-message itself instead of a copy. It is meant for event-only consumers that read each message inside the handler:
-
-- `WebSocketMessage.Data` is valid only until the `OnMessage` handlers return or throw (an `async void` handler
-  returns at its first incomplete `await`). The message is then disposed and its buffer is reused, so a handler
-  that keeps the payload must copy it (`CreateDetachedCopy`). `Text` is a string of its own and may be kept.
-- All handlers get the same message, so one that disposes it empties it for the handlers after it.
-- While a handler is subscribed, the pull queue gets nothing until the first `ReceiveAsync` or `ReceiveAllAsync`
-  read of the connection (of the session, for a `ResilientWebSocketClient`): messages before it are raised through
-  `OnMessage` only. From then on the queue gets a copy of each message, with the limits and drop-oldest rule above.
-- Messages received while no handler is subscribed are queued as usual and keep their pooled buffers until a
-  receive takes them or the connection (or session) ends, so subscribe before `ConnectAsync`.
-- `UnityWebSocketBridge` always counts as a subscribed handler. A pull consumer behind it should leave the option off.
-
 With `OnMessage` handlers subscribed, `OnClosed` follows the `OnMessage` of every message received before
 the peer's Close frame, so a handler never sees a message after the close (RFC 6455 section 7.1.4). A pull
 consumer is not cut off by `OnClosed`: `ReceiveAsync` can still read the messages that were queued before
@@ -257,6 +241,22 @@ To change the limits, set `WebSocketConnectionOptions.QualityBands` (default `Co
 for that long, whatever `PingInterval` is; pings and pongs do not count as activity. The client sends a
 Close frame with 1001 (Going Away) and the connection ends with `WebSocketError.ConnectionClosed`; if the
 Close cannot be written within `CloseHandshakeTimeout`, the connection is aborted.
+
+#### Pooled delivery (opt-in)
+
+`WebSocketConnectionOptions.DeliverPooledMessages` (default `false`) raises `OnMessage` with the received, pooled
+message itself instead of a copy. It is meant for event-only consumers that read each message inside the handler:
+
+- `WebSocketMessage.Data` is valid only until the `OnMessage` handlers return or throw (an `async void` handler
+  returns at its first incomplete `await`). The message is then disposed and its buffer is reused, so a handler
+  that keeps the payload must copy it (`CreateDetachedCopy`). `Text` is a string of its own and may be kept.
+- All handlers get the same message, so one that disposes it empties it for the handlers after it.
+- While a handler is subscribed, the pull queue gets nothing until the first `ReceiveAsync` or `ReceiveAllAsync`
+  read of the connection (of the session, for a `ResilientWebSocketClient`): messages before it are raised through
+  `OnMessage` only. From then on the queue gets a copy of each message, with the limits and drop-oldest rule above.
+- Messages received while no handler is subscribed are queued as usual and keep their pooled buffers until a
+  receive takes them or the connection (or session) ends, so subscribe before `ConnectAsync`.
+- `UnityWebSocketBridge` always counts as a subscribed handler. A pull consumer behind it should leave the option off.
 
 ### Closing and disposing
 
