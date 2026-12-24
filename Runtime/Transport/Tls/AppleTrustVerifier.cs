@@ -75,6 +75,10 @@ namespace TurboHTTP.Transport.Tls
                 offset += der.Length;
             }
 
+            // Unlike MacSecTrustVerifier (#1683), no test anchors are passed: the bridge has no option for
+            // them and always evaluates against the system trust store. Nor is an empty chain or host
+            // checked here: the bridge rejects both as kTurboTrustBridgeError before it evaluates, which
+            // Rejection reports as Invalid. Neither difference can accept a chain the platform rejects.
             double verifyTime = (verificationTimeUtc.ToUniversalTime() - UnixEpoch).TotalSeconds;
             IntPtr pathBuffer = IntPtr.Zero;
             try
@@ -162,6 +166,9 @@ namespace TurboHTTP.Transport.Tls
             if (buffer == IntPtr.Zero || length < 4)
                 throw new FormatException("SecTrust bridge returned no path");
 
+            // The bridge copies up to 16 certificates (kTurboTrustMaxCertificates); the bound is applied
+            // here, where MacSecTrustVerifier.ReadPath applies it while reading the chain (#1683). It only
+            // rejects paths SecTrust already trusted, and never truncates one.
             int count = Marshal.ReadInt32(buffer, 0);
             if (count <= 0 || count > PlatformVerifierRunner.MaxPathLength)
                 throw new FormatException("SecTrust bridge path count out of range");
