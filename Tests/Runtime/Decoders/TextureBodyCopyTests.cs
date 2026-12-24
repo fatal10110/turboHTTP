@@ -107,6 +107,8 @@ namespace TurboHTTP.Tests.Decoders
             Assert.AreEqual(1, owner.Disposals);
         }
 
+        // CoreCLR only: the counter reads 0 on Unity's Mono and can crash an IL2CPP player below Unity 6 (#414, #426).
+#if NETCOREAPP
         [Test]
         public void HundredQueuedOneMegabyteImages_AllocateOneCopyEach()
         {
@@ -139,6 +141,7 @@ namespace TurboHTTP.Tests.Decoders
             foreach (var decode in decodes)
                 AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(() => decode, Bound);
         }
+#endif
 
         [Test]
         public void SegmentedHeader_ReadsLikeAContiguousOne()
