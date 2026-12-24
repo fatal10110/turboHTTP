@@ -30,7 +30,7 @@ settings allow the merge call (committed in `.claude/settings.json`: `Bash(gh ap
 - **hot** groups: lanes that share a hot file never run together. Use `http2-conn`
   (Runtime/Transport/Http2/Http2Connection*.cs), `raw-socket-transport`
   (Runtime/Transport/RawSocketTransport.cs), `http1-parser`, `tls`, `websocket`, `cache`,
-  `uhttpclient` (Runtime/Core/UHttpClient.cs), `asmdef` (any asmdef change) and `claude-md`
+  `uhttpclient` (Runtime/Core/UHttpClient*.cs), `asmdef` (any asmdef change) and `claude-md`
   (lanes whose note lets them edit CLAUDE.md or the guides in Development~/docs/agents/).
 - Leave out (list under `exclusions`): issues that need an owner decision (license, package
   metadata, distribution format, roadmap re-baseline), need device validation the agents cannot
