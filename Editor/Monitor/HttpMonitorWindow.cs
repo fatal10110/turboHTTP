@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
 using TurboHTTP.Observability;
@@ -30,6 +31,9 @@ namespace TurboHTTP.Editor
 
         private readonly List<HttpMonitorEvent> _historyCache = new List<HttpMonitorEvent>(1024);
         private readonly List<HttpMonitorEvent> _filteredCache = new List<HttpMonitorEvent>(1024);
+
+        // Row texts of _filteredCache, index for index; filled only by BuildFilteredCacheIfNeeded (#1011).
+        private readonly List<RequestRowLabels> _filteredRowLabels = new List<RequestRowLabels>(1024);
         private readonly string[] _tabNames = { "Request", "Response", "Timeline", "Raw" };
 
         private Vector2 _requestListScroll;
@@ -172,7 +176,7 @@ namespace TurboHTTP.Editor
             EditorGUILayout.EndHorizontal();
         }
 
-        private void RefreshHistoryCacheIfDirty()
+        internal void RefreshHistoryCacheIfDirty()
         {
             if (!_historyDirty)
             {
@@ -207,7 +211,8 @@ namespace TurboHTTP.Editor
 
             return false;
         }
-        private void BuildFilteredCacheIfNeeded()
+
+        internal void BuildFilteredCacheIfNeeded()
         {
             if (!_filterDirty)
             {
@@ -215,12 +220,15 @@ namespace TurboHTTP.Editor
             }
 
             _filteredCache.Clear();
+            _filteredRowLabels.Clear();
+            ConditionalWeakTable<HttpMonitorEvent, RequestRowLabels>.CreateValueCallback createLabels = CreateRowLabels;
             for (int i = _historyCache.Count - 1; i >= 0; i--)
             {
                 var evt = _historyCache[i];
                 if (MatchesFilter(evt))
                 {
                     _filteredCache.Add(evt);
+                    _filteredRowLabels.Add(_rowLabelsByEvent.GetValue(evt, createLabels));
                 }
             }
 
