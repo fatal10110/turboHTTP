@@ -295,7 +295,8 @@ namespace TurboHTTP.Testing
     /// body (which would be hashed unredacted), is not read: its key carries <c>body-not-compared</c>, the
     /// recording logs that, and a mismatch message says so, so such requests match whatever body they send.
     /// A JSON, form or multipart body is told by its Content-Type; without one, a body that starts like a JSON object
-    /// or array counts as JSON. One sent with a <c>gzip</c>, <c>x-gzip</c> or <c>deflate</c> coding is decoded before
+    /// or array counts as JSON, and other text that starts like a form (<c>name=value&amp;...</c>) and has a sensitive
+    /// field counts as a form. One sent with a <c>gzip</c>, <c>x-gzip</c> or <c>deflate</c> coding is decoded before
     /// it is redacted, hashed and stored, up to <see cref="RecordReplayTransportOptions.MaxRecordBytes"/>. When it
     /// cannot be decoded, a response fails the recording, and a request body is stored as the redaction placeholder
     /// and marked <c>body-not-compared</c>. So is a request body whose Content-Type names several media types, one of

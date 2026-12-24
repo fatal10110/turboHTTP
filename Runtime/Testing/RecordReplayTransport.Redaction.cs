@@ -207,7 +207,7 @@ namespace TurboHTTP.Testing
         {
             None,
 
-            // No media type is named: the content decides (JSON or None).
+            // No media type is named: the content decides (JSON, form or None; see UntypedBodyProbe).
             Unknown,
             Json,
             FormUrlEncoded,
@@ -249,11 +249,11 @@ namespace TurboHTTP.Testing
 
             if (kind != RedactableBodyKind.Unknown)
                 return kind;
-            if (LooksLikeJson(content.Span))
-                return RedactableBodyKind.Json;
 
-            content = body;
-            return RedactableBodyKind.None;
+            kind = ClassifyUntypedBody(content.Span);
+            if (kind == RedactableBodyKind.None)
+                content = body;
+            return kind;
         }
 
         // The redacted body as a new array, or null when redaction changes nothing. Fails closed: a JSON, form or
@@ -313,7 +313,7 @@ namespace TurboHTTP.Testing
             var redacted = failure != null
                 ? RedactUnparseableBody("content-coded", failure)
                 : RedactBody(kind, content, contentType, out replaced);
-            // contentType is null when the content, not a media type, made this a JSON body.
+            // contentType is null when the content, not a media type, made this a JSON or form body.
             compared = !replaced ||
                        (kind != RedactableBodyKind.Unredactable && codings == null && contentType != null);
             changed = codings != null || redacted != null;
@@ -375,9 +375,9 @@ namespace TurboHTTP.Testing
         {
             switch (kind)
             {
-                case RedactableBodyKind.Unknown:
                 case RedactableBodyKind.Json:
                     return _redactionPolicy.JsonBodyFieldNameCount > 0;
+                case RedactableBodyKind.Unknown:
                 case RedactableBodyKind.FormUrlEncoded:
                 case RedactableBodyKind.MultipartFormData:
                 case RedactableBodyKind.Unredactable:
@@ -556,11 +556,40 @@ namespace TurboHTTP.Testing
             return RedactableBodyKind.None;
         }
 
-        private static bool LooksLikeJson(ReadOnlySpan<byte> body)
+        // Json, FormUrlEncoded or None: how a body without a media type, and without a content coding, is redacted.
+        private RedactableBodyKind ClassifyUntypedBody(ReadOnlySpan<byte> body)
         {
-            var probe = new JsonShapeProbe();
+            var probe = new UntypedBodyProbe(_redactionPolicy);
             probe.Read(body);
-            return probe.IsJson;
+            return probe.Kind;
+        }
+
+        // The body may come in chunks. Kind is final once it is Json; until the end of the body, a later byte may still
+        // make a form of it, or show that it is none.
+        private struct UntypedBodyProbe
+        {
+            private readonly bool _redactsJson;
+            private JsonShapeProbe _json;
+            private UntypedFormProbe _form;
+
+            internal UntypedBodyProbe(RedactionSnapshot policy)
+            {
+                _redactsJson = policy.JsonBodyFieldNameCount > 0;
+                _json = new JsonShapeProbe();
+                _form = new UntypedFormProbe(policy.FormFieldPredicate);
+            }
+
+            internal RedactableBodyKind Kind =>
+                _json.IsJson ? (_redactsJson ? RedactableBodyKind.Json : RedactableBodyKind.None)
+                : _form.IsForm ? RedactableBodyKind.FormUrlEncoded
+                : RedactableBodyKind.None;
+
+            internal void Read(ReadOnlySpan<byte> bytes)
+            {
+                _json.Read(bytes);
+                if (!_json.IsJson)
+                    _form.Read(bytes);
+            }
         }
 
         // Whether a body starts like a JSON object or array, after a UTF-8 byte order mark (RFC 8259 section 8.1) and

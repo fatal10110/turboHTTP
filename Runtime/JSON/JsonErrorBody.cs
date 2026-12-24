@@ -20,7 +20,9 @@ namespace TurboHTTP.JSON
     /// content but every embedded URL has its query values and user-info redacted. Fails closed: a body
     /// that is larger than <see cref="MaxRedactedInputBytes"/>, is not strict UTF-8, still carries a
     /// content coding, is declared JSON or form but does not parse, nests deeper than the JSON reader's
-    /// limit, or has any other media type becomes <see cref="Placeholder"/> as a whole. The result is
+    /// limit, or has any other media type becomes <see cref="Placeholder"/> as a whole. A body without a media
+    /// type is JSON when it starts like a JSON object or array, a form when <see cref="UntypedFormProbe"/> says
+    /// so (its embedded URLs are redacted as well, #1872), and otherwise text. The result is
     /// cut to <see cref="MaxResponseBodyChars"/> characters. Pure functions, safe on any thread.
     /// </remarks>
     internal static class JsonErrorBody
@@ -42,12 +44,15 @@ namespace TurboHTTP.JSON
         private static readonly HashSet<string> NormalizedFormFields =
             RedactionDefaults.BuildNormalizedSet(RedactionDefaults.JsonFieldNames, RedactionDefaults.QueryParameterNames);
 
+        private static readonly Func<string, bool> IsSensitiveFormField = name => IsSensitive(name, NormalizedFormFields);
+
         private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
 
         private enum BodyKind
         {
             Json,
             Form,
+            UntypedForm,
             Text,
             Other
         }
@@ -92,10 +97,11 @@ namespace TurboHTTP.JSON
             if (HasContentCoding(headers))
                 return Placeholder;
 
+            var bytes = body.ToArray();
             string text;
             try
             {
-                text = StrictUtf8.GetString(body.ToArray());
+                text = StrictUtf8.GetString(bytes);
             }
             catch (ArgumentException)
             {
@@ -103,12 +109,15 @@ namespace TurboHTTP.JSON
                 return Placeholder;
             }
 
-            switch (Classify(headers, text))
+            switch (Classify(headers, text, bytes))
             {
                 case BodyKind.Json:
                     return RedactJson(text);
                 case BodyKind.Form:
                     return RedactForm(text);
+                case BodyKind.UntypedForm:
+                    // It may as well be text, so its URLs are redacted, too, as for text.
+                    return UrlRedaction.RedactUrlsInText(RedactForm(text), Placeholder);
                 case BodyKind.Text:
                     // A text or XML label on a JSON-shaped body: sniff toward redaction.
                     return LooksLikeJson(text)
@@ -146,7 +155,7 @@ namespace TurboHTTP.JSON
 
         // Mirrors MonitorBodyRedaction.Classify: every Content-Type value is read (several header lines
         // or a comma list); more than one media type is ambiguous and fails closed.
-        private static BodyKind Classify(HttpHeaders headers, string text)
+        private static BodyKind Classify(HttpHeaders headers, string text, byte[] bytes)
         {
             var values = headers?.GetValues("Content-Type");
             string mediaType = null;
@@ -174,7 +183,11 @@ namespace TurboHTTP.JSON
             }
 
             if (mediaTypes == 0)
-                return LooksLikeJson(text) ? BodyKind.Json : BodyKind.Text;
+            {
+                return LooksLikeJson(text) ? BodyKind.Json
+                    : UntypedFormProbe.Matches(bytes, IsSensitiveFormField) ? BodyKind.UntypedForm
+                    : BodyKind.Text;
+            }
 
             if (mediaTypes > 1)
                 return BodyKind.Other;

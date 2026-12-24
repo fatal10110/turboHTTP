@@ -123,8 +123,9 @@ namespace TurboHTTP.Testing
         // hashed in DrainChunkBytes chunks, up to its declared length. A non-replayable body is not read: that
         // would consume what the inner transport sends. A JSON, form or multipart body is not read either: the
         // salt is in the recording file, so hashing it unredacted would let its redacted values be guessed (#1079).
-        // Without a media type, a coded body counts as such a body, and any other one is read until its first
-        // characters show whether it is JSON (#1859).
+        // Without a media type, a coded body counts as such a body, and any other one is examined while it is read: it
+        // is not compared once its first characters show JSON (#1859), or when its end shows it is a form with a
+        // sensitive field, whose hash is then dropped (#1872).
         private async ValueTask<string> ComputeStreamingBodyHashAsync(UHttpRequest request, CancellationToken ct)
         {
             var content = request.Content;
@@ -133,14 +134,14 @@ namespace TurboHTTP.Testing
 
             var kind = ClassifyContentType(request.Headers, out _);
             var needsRedaction = BodyNeedsRedaction(kind);
-            var probeForJson = needsRedaction && kind == RedactableBodyKind.Unknown &&
+            var probeContent = needsRedaction && kind == RedactableBodyKind.Unknown &&
                                GetContentCodings(request.Headers) == null;
-            if (needsRedaction && !probeForJson)
+            if (needsRedaction && !probeContent)
                 return BodyNotComparedHash;
 
             try
             {
-                return await HashReadSessionAsync(content, _keySalt, probeForJson, ct).ConfigureAwait(false);
+                return await HashReadSessionAsync(content, _keySalt, probeContent, ct).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -156,10 +157,10 @@ namespace TurboHTTP.Testing
             }
         }
 
-        private static async ValueTask<string> HashReadSessionAsync(
+        private async ValueTask<string> HashReadSessionAsync(
             UHttpRequestBody content,
             byte[] key,
-            bool probeForJson,
+            bool probeContent,
             CancellationToken ct)
         {
             using var session = await content.OpenReadSessionAsync(ct).ConfigureAwait(false);
@@ -169,7 +170,7 @@ namespace TurboHTTP.Testing
             try
             {
                 long total = 0;
-                var probe = new JsonShapeProbe();
+                var probe = new UntypedBodyProbe(_redactionPolicy);
                 while (total < limit)
                 {
                     var want = (int)Math.Min(DrainChunkBytes, limit - total);
@@ -177,16 +178,19 @@ namespace TurboHTTP.Testing
                     if (read <= 0)
                         break;
 
-                    if (probeForJson)
+                    if (probeContent)
                     {
                         probe.Read(chunk.AsSpan(0, read));
-                        if (probe.IsJson)
+                        if (probe.Kind == RedactableBodyKind.Json)
                             return BodyNotComparedHash;
                     }
 
                     AppendToBodyHash(algorithm, chunk, 0, read);
                     total += read;
                 }
+
+                if (probe.Kind != RedactableBodyKind.None)
+                    return BodyNotComparedHash;
 
                 return total == 0 ? EmptyBodyHash : FinishBodyHash(algorithm, key);
             }

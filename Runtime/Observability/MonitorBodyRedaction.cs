@@ -20,7 +20,9 @@ namespace TurboHTTP.Observability
     /// truncated JSON or multipart, nesting deeper than <see cref="MaxJsonDepth"/>, multipart over the
     /// <see cref="MultipartFormRedaction"/> bounds), that still carries a content coding, whose
     /// media type is ambiguous, or whose redacted form would exceed the caller's byte bound is replaced by
-    /// the placeholder. Other media types are returned unchanged. Pure functions, safe on any thread.
+    /// the placeholder. Other media types are returned unchanged. A body without a media type is JSON when it
+    /// starts like a JSON object or array, and a form when <see cref="UntypedFormProbe"/> says so (#1872).
+    /// Pure functions, safe on any thread.
     /// </remarks>
     internal static class MonitorBodyRedaction
     {
@@ -143,25 +145,16 @@ namespace TurboHTTP.Observability
         // RFC 6839 section 3.1: any media type with the "+json" structured syntax suffix is JSON. A body
         // still carrying a content coding (the decompression stage removes Content-Encoding when it decodes)
         // cannot be parsed, and several Content-Type values make the media type ambiguous: both fail closed
-        // when any listed media type is redactable. A body without Content-Type that starts like a JSON
-        // object or array is treated as JSON (content sniffing errs toward redaction).
+        // when any listed media type is redactable. Without a media type (no Content-Type, or one that names
+        // none) the content decides, erring toward redaction: a body that starts like a JSON object or array is
+        // JSON, and UntypedFormProbe says what a form is (#1872).
         private static BodyKind Classify(IReadOnlyDictionary<string, string> headers, ReadOnlySpan<byte> body)
         {
             var contentType = GetHeader(headers, "Content-Type");
-            if (string.IsNullOrWhiteSpace(contentType))
-            {
-                if (!LooksLikeJson(body))
-                    return BodyKind.None;
-
-                return HasContentCoding(GetHeader(headers, "Content-Encoding"))
-                    ? BodyKind.Unredactable
-                    : BodyKind.Json;
-            }
-
             var kind = BodyKind.None;
             var mediaTypes = 0;
             var redactable = false;
-            var parts = contentType.Split(',');
+            var parts = (contentType ?? string.Empty).Split(',');
             for (int i = 0; i < parts.Length; i++)
             {
                 var part = parts[i];
@@ -177,6 +170,14 @@ namespace TurboHTTP.Observability
                     redactable = true;
                     kind = partKind;
                 }
+            }
+
+            if (mediaTypes == 0)
+            {
+                kind = LooksLikeJson(body) ? BodyKind.Json
+                    : UntypedFormProbe.Matches(body, IsSensitiveFormFieldPredicate) ? BodyKind.FormUrlEncoded
+                    : BodyKind.None;
+                redactable = kind != BodyKind.None;
             }
 
             if (!redactable)
