@@ -11,7 +11,9 @@ namespace TurboHTTP.WebSocket
 {
     internal sealed partial class WebSocketConnection
     {
-        private async Task WriteMessageWithExtensionsAsync(
+        /// <summary>Writes and counts one message.</summary>
+        /// <returns>True when a metrics snapshot is due; the caller publishes it once it holds no lock.</returns>
+        private async Task<bool> WriteMessageWithExtensionsAsync(
             WebSocketOpcode opcode,
             ReadOnlyMemory<byte> payload,
             CancellationToken ct)
@@ -56,19 +58,26 @@ namespace TurboHTTP.WebSocket
 
                 await WriteMessageFramesAsync(opcode, transformedPayload, rsvBits, ct).ConfigureAwait(false);
 
+                var metrics = _metrics;
+                if (metrics == null)
+                    return false;
+
                 CalculateMessageWireStats(
                     transformedPayload.Length,
                     _options.FragmentationThreshold,
                     out int frameCount,
                     out int byteCount);
 
-                _metrics?.RecordFramesSent(frameCount, byteCount);
-                _metrics?.RecordMessageSent();
-
-                if (IsCompressionRsvBitSet(rsvBits))
-                    _metrics?.RecordCompression(payload.Length, transformedPayload.Length);
-
-                // The MetricsUpdated raise follows in SendMessageAsync, after the message lock is released (#1118).
+                // One locked call per message (#1156). The MetricsUpdated raise follows in SendMessageAsync, after
+                // the message lock is released (#1118).
+                bool compressed = IsCompressionRsvBitSet(rsvBits);
+                return metrics.RecordMessageSent(
+                    frameCount,
+                    byteCount,
+                    compressed ? payload.Length : 0,
+                    compressed ? transformedPayload.Length : 0,
+                    _options.MetricsUpdateMessageInterval,
+                    _options.MetricsUpdateInterval);
             }
             finally
             {

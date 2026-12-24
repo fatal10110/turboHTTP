@@ -353,7 +353,8 @@ namespace TurboHTTP.WebSocket
 
         /// <summary>
         /// Takes a metrics snapshot when an interval is reached and posts it to the diagnostics dispatcher, which
-        /// raises <see cref="MetricsUpdated"/> on its worker (#1480): no handler runs on the calling loop.
+        /// raises <see cref="MetricsUpdated"/> on its worker (#1480): no handler runs on the calling loop. The
+        /// message paths call it only when the collector's count said a snapshot may be due (#1156).
         /// </summary>
         private void TryPublishMetricsUpdate()
         {
@@ -368,14 +369,14 @@ namespace TurboHTTP.WebSocket
             // from RecordRttSample on the receive loop, which takes this lock to post the quality).
             lock (_diagnostics.SyncRoot)
             {
-                if (!metrics.ShouldPublishSnapshot(
+                if (!metrics.TryTakeDueSnapshot(
                     options.MetricsUpdateMessageInterval,
-                    options.MetricsUpdateInterval))
+                    options.MetricsUpdateInterval,
+                    out var snapshot))
                 {
                     return;
                 }
 
-                var snapshot = metrics.GetSnapshot();
                 Volatile.Read(ref _healthMonitor)?.RecordMetricsSnapshot(snapshot);
                 _diagnostics.PostMetrics(snapshot);
             }

@@ -33,6 +33,9 @@ TURBOHTTP_BACKGROUND_NETWORKING) so that code is compiled and analyzed; the edit
 android-defaults variants (#870) drop them, the configuration of a project that opts into neither, so an
 assembly that needs the BouncyCastle assemblies without the define fails as DROPPED and code that only
 compiles with an opt-in define fails as a compile error. Same compile-only rules.
+The editor-no-bootstrap variant (#874) sets TURBOHTTP_NO_BOOTSTRAP, the opt-out that leaves TurboHTTP.Complete
+out: an assembly that references Complete without the same constraint fails as DROPPED, and
+TurboHTTP.Tests.NoBootstrap (the registration calls such a project makes itself) must compile without it.
 Two more compile-only variants fix who sees test and harness code (#869, #924):
   editor-harness   the editor with TURBOHTTP_DEV_HARNESS, the only builds that grant the Tools~ harnesses
                    InternalsVisibleTo; Tools~/{tls-interop,h2-interop,soak,fuzz} link these DLLs, not the editor ones
@@ -106,6 +109,8 @@ VARIANTS = {
 # What compiles the InternalsVisibleTo grants of the Tools~ harnesses and the player smoke (#869). Also set by
 # Tools~/unity/build-player.sh for the smoke project; nothing a customer builds sets it.
 HARNESS_DEFINE = "TURBOHTTP_DEV_HARNESS"
+# The package's opt-out of TurboHTTP.Complete (the startup registrations), #874. A project sets it in Player Settings.
+NO_BOOTSTRAP_DEFINE = "TURBOHTTP_NO_BOOTSTRAP"
 # Set by Unity for every assembly of the Editor and of a test player, never for a release player.
 TEST_DEFINE = "UNITY_INCLUDE_TESTS"
 # Compile-only define variants (#898): name -> (base variant, added defines, removed defines). Every assembly
@@ -117,6 +122,7 @@ DEFINE_VARIANTS = {
     "editor-opt-in": ("editor", ["TURBOHTTP_INTEGRATION_TESTS", "TURBOHTTP_USE_SYSTEM_TEXT_JSON"], []),
     "editor-defaults": ("editor", [], OPT_IN_DEFINES),
     "android-defaults": ("android", [], OPT_IN_DEFINES),
+    "editor-no-bootstrap": ("editor", [NO_BOOTSTRAP_DEFINE], []),
     "editor-harness": ("editor", [HARNESS_DEFINE], []),
     "android-release": ("android", [], [TEST_DEFINE]),
 }
@@ -132,7 +138,9 @@ DEFINE_PACKAGES = {"TURBOHTTP_USE_SYSTEM_TEXT_JSON": [("System.Text.Json", "8.0.
 # TurboHTTP.Samples.CustomInterceptor is the same proof for a whole retry interceptor (#76); the unit harness
 # runs this DLL (Tools~/unit-tests/Samples).
 REQUIRED_ASSEMBLIES = {"editor": ["TurboHTTP.Tests.PublicApi", "TurboHTTP.Samples.CustomInterceptor"],
-                       "editor-opt-in": ["TurboHTTP.JSON.SystemTextJson", "TurboHTTP.Tests.JSON.SystemTextJson"]}
+                       "editor-opt-in": ["TurboHTTP.JSON.SystemTextJson", "TurboHTTP.Tests.JSON.SystemTextJson"],
+                       # The registration calls a project without TurboHTTP.Complete makes itself (#874).
+                       "editor-no-bootstrap": ["TurboHTTP.Tests.NoBootstrap"]}
 ALL_VARIANTS = list(VARIANTS) + list(DEFINE_VARIANTS)
 
 DIAG = re.compile(r"^(?P<file>[^(\n]+?)\((?P<line>\d+),\d+\): (?P<kind>warning|error) (?P<rule>[A-Z]+\d+): (?P<msg>.*?)(?: \[[^\]]+\])?$")

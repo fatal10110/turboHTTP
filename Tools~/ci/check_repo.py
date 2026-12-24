@@ -88,6 +88,9 @@ ALLOWED_REFS = {
     "TurboHTTP.Complete": None,  # aggregation assembly: exactly COMPLETE_REFS (checked separately)
     "TurboHTTP.Tests.Runtime": None,
     "TurboHTTP.Tests.PublicApi": None,  # no InternalsVisibleTo grant: sees what a customer sees (#76)
+    # What a project that sets TURBOHTTP_NO_BOOTSTRAP calls itself; never references TurboHTTP.Complete (#874).
+    "TurboHTTP.Tests.NoBootstrap": {"TurboHTTP.Core", "TurboHTTP.Transport", "TurboHTTP.WebSocket",
+                                    "TurboHTTP.WebSocket.Transport", "TurboHTTP.JSON", "TurboHTTP.Unity"},
     "TurboHTTP.Tests.Editor": None,
     "TurboHTTP.Tests.UniTask": None,  # compiled only with com.cysharp.unitask installed
     "TurboHTTP.Tests.JSON.SystemTextJson": None,  # compiled only with TURBOHTTP_USE_SYSTEM_TEXT_JSON (#1036)
@@ -134,11 +137,13 @@ ASMDEF_EXPECTED = {
     "TurboHTTP.RateLimit": (True, [], [], []),
     "TurboHTTP.Retry": (True, [], [], []),
     "TurboHTTP.Testing": (False, [], [], []),
-    "TurboHTTP.Complete": (True, [], [], _WEBGL),
+    "TurboHTTP.Complete": (True, ["!TURBOHTTP_NO_BOOTSTRAP"], [], _WEBGL),  # on by default, opt-out define (#874)
     "TurboHTTP.Editor": (False, [], ["Editor"], []),
     "TurboHTTP.Tests.Editor": (False, ["UNITY_INCLUDE_TESTS"], ["Editor"], []),
-    "TurboHTTP.Tests.Runtime": (False, ["UNITY_INCLUDE_TESTS"], [], _WEBGL),
-    "TurboHTTP.Tests.PublicApi": (False, ["UNITY_INCLUDE_TESTS"], [], _WEBGL),
+    # Tests.Runtime uses TurboHTTP.Complete and Tests.PublicApi uses Tests.Runtime, so both leave with it (#874).
+    "TurboHTTP.Tests.Runtime": (False, ["UNITY_INCLUDE_TESTS", "!TURBOHTTP_NO_BOOTSTRAP"], [], _WEBGL),
+    "TurboHTTP.Tests.PublicApi": (False, ["UNITY_INCLUDE_TESTS", "!TURBOHTTP_NO_BOOTSTRAP"], [], _WEBGL),
+    "TurboHTTP.Tests.NoBootstrap": (False, ["UNITY_INCLUDE_TESTS"], [], _WEBGL),
     "TurboHTTP.Tests.UniTask": (False, ["UNITY_INCLUDE_TESTS", "TURBOHTTP_UNITASK"], [], _WEBGL),
     "TurboHTTP.Tests.JSON.SystemTextJson": (False, ["UNITY_INCLUDE_TESTS", "TURBOHTTP_USE_SYSTEM_TEXT_JSON"], [], []),
 }
