@@ -71,7 +71,7 @@ namespace TurboHTTP.Tests.UnityModule
                 var transport = new MockTransport(HttpStatusCode.OK, body: PatternBodySource.Generate(4096));
                 using var client = CreateClient(transport, maxBufferedBytes: 1024);
 
-                var ex = AssertAsync.ThrowsAsync<UHttpException>(() => client.DownloadToTempCacheAsync(
+                var ex = AssertAsync.ThrowsAsync<UHttpChecksumException>(() => client.DownloadToTempCacheAsync(
                     "https://example.test/pack.bin",
                     relativePath,
                     new UnityAtomicWriteOptions { ExpectedSha256Hex = "00" }));

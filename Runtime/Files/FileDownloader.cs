@@ -182,31 +182,18 @@ namespace TurboHTTP.Files
 
     /// <summary>
     /// Thrown when a downloaded file's checksum does not match the expected value. It is a
-    /// <see cref="UHttpException"/> with <see cref="UHttpErrorType.Unknown"/> (not retryable):
-    /// the partial file has already been deleted and the destination is untouched.
+    /// <see cref="UHttpChecksumException"/>, the type the Unity download helpers throw for the same
+    /// failure, and so a <see cref="UHttpException"/> with <see cref="UHttpErrorType.Unknown"/> (not
+    /// retryable): the partial file has already been deleted and the destination is untouched.
     /// </summary>
-    public class ChecksumMismatchException : UHttpException
+    public class ChecksumMismatchException : UHttpChecksumException
     {
-        /// <summary>The hash algorithm that failed: <c>"MD5"</c> or <c>"SHA256"</c>.</summary>
-        public string Algorithm { get; }
-
-        /// <summary>The expected hex digest from <see cref="DownloadOptions"/>.</summary>
-        public string Expected { get; }
-
-        /// <summary>The hex digest of the downloaded bytes.</summary>
-        public string Actual { get; }
-
         /// <summary>
         /// Initializes a new instance of the <see cref="ChecksumMismatchException"/> class.
         /// </summary>
         public ChecksumMismatchException(string algorithm, string expected, string actual)
-            : base(new UHttpError(
-                UHttpErrorType.Unknown,
-                $"{algorithm} checksum mismatch. Expected: {expected}, Actual: {actual}"))
+            : base(algorithm, expected, actual)
         {
-            Algorithm = algorithm;
-            Expected = expected;
-            Actual = actual;
         }
     }
 
@@ -222,7 +209,7 @@ namespace TurboHTTP.Files
     /// </summary>
     public class FileDownloader
     {
-        private const int DownloadBufferSize = 32 * 1024;
+        private const int DownloadBufferSize = StreamingFileWriter.TransferBufferSize;
         private const int MaxValidatorLength = 1024;
 
         // The sidecar is "<validator>\n<SHA-256 hex of the request URL>" (#1027): room for both lines.
@@ -708,9 +695,10 @@ namespace TurboHTTP.Files
         }
 
         /// <summary>
-        /// The copy loop: appends to (resume) or truncates the <c>.part</c> file, records the
-        /// validator of a new representation first, and stops before a write would pass
-        /// <see cref="DownloadOptions.MaxBytes"/>. The file stream is closed when this returns.
+        /// Streams the body through <see cref="StreamingFileWriter"/>: appends to (resume) or replaces the
+        /// <c>.part</c> file, records the validator of a new representation first, and stops before a
+        /// write would pass <see cref="DownloadOptions.MaxBytes"/>. The file stream is closed when this
+        /// returns.
         /// </summary>
         private static async Task CopyBodyToPartFileAsync(
             DownloadSession session,
@@ -721,8 +709,6 @@ namespace TurboHTTP.Files
             CancellationToken cancellationToken)
         {
             long existingSize = session.ExistingSize;
-            long maxBytes = session.MaxBytes;
-            long downloadedThisSession = 0;
             FileMode fileMode;
             if (existingSize > 0)
             {
@@ -782,48 +768,12 @@ namespace TurboHTTP.Files
                         session.Url);
                 }
 
-                byte[] buffer = ByteArrayPool.Rent(DownloadBufferSize);
-                try
-                {
-                    while (true)
-                    {
-                        int bytesRead = await response.Body.ReadAsync(
-                                buffer.AsMemory(0, buffer.Length),
-                                cancellationToken)
-                            .ConfigureAwait(false);
-                        if (bytesRead == 0)
-                            break;
-
-                        // Checked before the write, so the file never holds more
-                        // than MaxBytes (existingSize + downloaded <= MaxBytes here).
-                        if (maxBytes > 0 &&
-                            bytesRead > maxBytes - existingSize - downloadedThisSession)
-                        {
-                            session.MaxBytesExceeded = true;
-                            throw MaxBytesExceeded(maxBytes);
-                        }
-
-                        await fileStream.WriteAsync(
-                                new ReadOnlyMemory<byte>(buffer, 0, bytesRead),
-                                cancellationToken)
-                            .ConfigureAwait(false);
-
-                        downloadedThisSession += bytesRead;
-                        hashState.Append(buffer, bytesRead);
-                        ReportBodyProgress(
-                            session,
-                            existingSize + downloadedThisSession,
-                            downloadedThisSession,
-                            totalSize,
-                            timer);
-                    }
-                }
-                finally
-                {
-                    ByteArrayPool.Return(buffer);
-                }
-
-                await fileStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                await StreamingFileWriter.CopyAsync(
+                        response.Body,
+                        fileStream,
+                        new PartFileCopyObserver(session, hashState, totalSize, timer),
+                        cancellationToken)
+                    .ConfigureAwait(false);
 
                 // Stable storage before the commit rename (#1024): see DownloadOptions.FlushToDisk.
                 if (session.FlushToDisk)
@@ -1499,6 +1449,56 @@ namespace TurboHTTP.Files
             /// lead outside it, so no cleanup deletes through them (#1497).
             /// </summary>
             internal bool PathsRedirected { get; set; }
+        }
+
+        /// <summary>
+        /// Applies one download's rules to each chunk of the shared copy: refuses a chunk that would pass
+        /// <see cref="DownloadOptions.MaxBytes"/>, then hashes and reports the written bytes. Owned by one
+        /// copy, which calls it on its own flow, so it needs no synchronization.
+        /// </summary>
+        private sealed class PartFileCopyObserver : IStreamingCopyObserver
+        {
+            private readonly DownloadSession _session;
+            private readonly DownloadHashState _hashState;
+            private readonly long _totalSize;
+            private readonly Stopwatch _timer;
+            private long _downloaded;
+
+            internal PartFileCopyObserver(
+                DownloadSession session,
+                DownloadHashState hashState,
+                long totalSize,
+                Stopwatch timer)
+            {
+                _session = session;
+                _hashState = hashState;
+                _totalSize = totalSize;
+                _timer = timer;
+            }
+
+            public void BeforeWrite(int count)
+            {
+                // Checked before the write, so the file never holds more
+                // than MaxBytes (ExistingSize + _downloaded <= MaxBytes here).
+                long maxBytes = _session.MaxBytes;
+                if (maxBytes > 0 && count > maxBytes - _session.ExistingSize - _downloaded)
+                {
+                    _session.MaxBytesExceeded = true;
+                    throw MaxBytesExceeded(maxBytes);
+                }
+            }
+
+            public void AfterWrite(byte[] buffer, int count)
+            {
+                _downloaded += count;
+                _hashState.Append(buffer, count);
+                ReportBodyProgress(
+                    _session,
+                    _session.ExistingSize + _downloaded,
+                    _downloaded,
+                    _totalSize,
+                    _timer);
+            }
         }
 
         private sealed class DownloadHashState : IDisposable
