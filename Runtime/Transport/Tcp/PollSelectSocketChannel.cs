@@ -34,7 +34,9 @@ namespace TurboHTTP.Transport.Tcp
     /// receive side from draining (full-duplex HTTP/2 cannot deadlock on it). A send whose
     /// data is array-backed is first written inline on the caller's thread (non-blocking);
     /// only the part the kernel did not accept is handed to the poll thread. A receive is tried
-    /// inline the same way and queued only when the kernel has nothing to read (#838).
+    /// inline the same way and queued only when the kernel has nothing to read (#838), or when it is
+    /// issued on the poll thread itself (a continuation runs inline there) while a send is queued:
+    /// a read loop that keeps finding data must return to the poll loop for the send to progress.
     /// </para>
     /// <para>
     /// <b>Non-blocking sends:</b> every native send goes through the
@@ -229,9 +231,9 @@ namespace TurboHTTP.Transport.Tcp
 
         /// <summary>
         /// Receives up to <paramref name="count"/> bytes straight into <paramref name="buffer"/>.
-        /// Returns bytes read (0 = graceful close). Completes synchronously when the kernel already
-        /// has data, the end of stream or an error; the caller must leave the range alone until the
-        /// returned task completes.
+        /// Returns bytes read (0 = graceful close). Usually completes synchronously when the kernel
+        /// already has data, the end of stream or an error; the caller must leave the range alone until
+        /// the returned task completes.
         /// </summary>
         /// <exception cref="InvalidOperationException">A receive is already in flight.</exception>
         public ValueTask<int> ReceiveAsync(byte[] buffer, int offset, int count, CancellationToken ct)
@@ -247,11 +249,11 @@ namespace TurboHTTP.Transport.Tcp
             }
 
             // Inline fast path (#838). A zero-byte receive skips it: it waits for readability, which
-            // only the poll reports.
+            // only the poll reports. So does a receive that would keep the poll thread from a send.
             bool done = false;
             int received = 0;
             Exception failure = null;
-            if (count > 0)
+            if (count > 0 && !IsHoldingUpQueuedSend())
             {
                 try
                 {
@@ -509,6 +511,19 @@ namespace TurboHTTP.Transport.Tcp
             }
 
             src.SetResult(received);
+        }
+
+        /// <summary>
+        /// True on the poll thread while a send is queued for it. A receive issued there comes from a
+        /// continuation running inside the poll loop; completing it inline would let a reader that keeps
+        /// finding data stay in that continuation, and the queued send would never be serviced (#838).
+        /// </summary>
+        private bool IsHoldingUpQueuedSend()
+        {
+            if (Thread.CurrentThread != _pollThread)
+                return false;
+
+            lock (_sendLock) { return _sendPending; }
         }
 
         /// <summary>

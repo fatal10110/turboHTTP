@@ -124,19 +124,69 @@ namespace TurboHTTP.Tests.Transport
                 var receive = channel.ReceiveAsync(target, 0, target.Length, CancellationToken.None).AsTask();
 
                 // The poll thread saw the socket readable; take the byte away before it reads.
-                var drained = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var drained = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
                 channel.TestHookReceiveServicing = () =>
                 {
                     if (drained.Task.IsCompleted) return;
                     pair.Client.Receive(new byte[1]);
-                    drained.SetResult(true);
+                    drained.SetResult(channel.PollIterations);
                 };
                 pair.Server.Send(new byte[] { 9 });
-                await drained.Task;
+
+                // The next iteration starts only after the empty read, so the bytes below cannot fill it.
+                long emptyRead = await drained.Task;
+                await AbandonedSocketIoTests.WaitUntilAsync(
+                    () => channel.PollIterations > emptyRead, "the poll thread never went back to its loop");
+                Assert.IsFalse(receive.IsCompleted, "a read that would block leaves the receive pending");
                 pair.Server.Send(new byte[] { 1, 2, 3 });
 
                 Assert.AreEqual(3, await receive, "a read that would block is not end of stream");
                 CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, target.AsSpan(0, 3).ToArray());
+            }, Guard);
+        }
+
+        [Test]
+        public void ReceiveAsync_OnThePollThreadWithASendQueued_LetsTheSendProgress()
+        {
+            AssertAsync.Run(async () =>
+            {
+                const int reads = 256;
+                using var pair = await LoopbackPair.CreateAsync();
+                using var channel = new PollSelectSocketChannel(pair.Client);
+                using var data = new NonArrayMemory(8); // not array-backed: always queued for the poll thread
+                int done = 0, doneAtService = -1;
+                channel.TestHookSendServicing = () =>
+                    Interlocked.CompareExchange(ref doneAtService, Volatile.Read(ref done), -1);
+
+                Task send = null;
+                async Task ReadAllAsync()
+                {
+                    var one = new byte[1];
+                    while (Volatile.Read(ref done) < reads)
+                    {
+                        Assert.AreEqual(1, await channel.ReceiveAsync(one, 0, 1, CancellationToken.None).ConfigureAwait(false));
+                        if (send == null)
+                        {
+                            StringAssert.StartsWith("TurboHTTP.PollSelect-", Thread.CurrentThread.Name,
+                                "the first read continues on the poll thread");
+                            send = channel.SendAsync(data.Memory, CancellationToken.None).AsTask();
+
+                            // Every further read finds data, so none would block and yield by itself.
+                            Assert.IsTrue(SpinWait.SpinUntil(() => pair.Client.Available >= reads - 1, Guard),
+                                "the payload never arrived");
+                        }
+
+                        Interlocked.Increment(ref done);
+                    }
+                }
+
+                var loop = ReadAllAsync(); // nothing was sent yet: the first receive is queued
+                pair.Server.Send(new byte[reads]);
+                await loop;
+                await send;
+
+                TestContext.WriteLine($"{Volatile.Read(ref doneAtService)} of {reads} reads before the queued send was serviced");
+                Assert.Less(Volatile.Read(ref doneAtService), 10, "reads done before the poll thread serviced the queued send");
             }, Guard);
         }
 
