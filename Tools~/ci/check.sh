@@ -68,24 +68,7 @@ if [ "$full" = 1 ]; then
     git ls-files -z '*.sh' '.githooks/*' | xargs -0 shellcheck || fail "shellcheck"
   else echo "skip: shellcheck not installed"; fi
   step "python tool tests"
-  if [ -d "Tools~/agent-tools" ]; then
-    python3 -m unittest discover -s "Tools~/agent-tools" -p 'test_*.py' -q || fail "agent-tools tests"
-  fi
-  python3 "Tools~/ci/test_doc_snippets.py" -q || fail "doc snippet harness tests"
-  python3 "Tools~/ci/test_banned_symbols.py" -q || fail "banned-symbol (sync-over-async) gate test"
-  python3 "Tools~/ci/test_fuzz_minimize.py" -q || fail "fuzz corpus minimization test"
-  python3 "Tools~/ci/test_shadow_build_tests.py" -q || fail "shadow build of Tests/ (Unity NUnit) and define variant gate test"
-  python3 "Tools~/ci/test_no_bootstrap.py" -q || fail "TURBOHTTP_NO_BOOTSTRAP opt-out test"
-  python3 "Tools~/ci/test_check_repo_asmdef.py" -q || fail "asmdef and native plugin invariant test"
-  python3 "Tools~/ci/test_il2cpp_filter_check.py" -q || fail "il2cppfilter invariant test"
-  python3 "Tools~/ci/test_test_determinism_checks.py" -q || fail "swallowedassert and delayassert invariant test"
-  python3 "Tools~/ci/test_unity_modules.py" -q || fail "package.json built-in module check test"
-  python3 "Tools~/ci/test_unitask_pin.py" -q || fail "UniTask pin gate test"
-  python3 "Tools~/ci/test_api_baseline.py" -q || fail "public API baseline gate test"
-  python3 "Tools~/autobahn/test_check_report.py" -q || fail "Autobahn report gate test"
-  python3 "Tools~/unity/test_platform_matrix.py" -q || fail "Unity platform matrix tool test"
-  python3 "Tools~/unity/test_summarize_heartbeats.py" -q || fail "device heartbeat stall summarizer test"
-  python3 .github/issue-seed/test_create_issues.py -q || fail "issue seed script test"
+  python3 "Tools~/ci/run_tool_tests.py" || fail "Python tool tests"
   python3 .github/issue-seed/create_issues.py --dry-run >/dev/null || fail "issue seed validation"
 fi
 
