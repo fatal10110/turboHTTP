@@ -28,7 +28,7 @@ namespace TurboHTTP.Tests.Files
 
             // The two equal cuts put an empty segment in the middle.
             var body = SegmentedBody.Cut(bytes, SegmentSize, 2 * SegmentSize, 2 * SegmentSize, 3 * SegmentSize);
-            UnityTempFileManager.WriteSegmentsAsync(destination, body, CancellationToken.None).GetAwaiter().GetResult();
+            AssertAsync.Run(() => UnityTempFileManager.WriteSegmentsAsync(destination, body, CancellationToken.None));
 
             Assert.AreEqual(4, destination.Writes.Count, "one write per non-empty segment");
             var offset = 0;
@@ -51,8 +51,8 @@ namespace TurboHTTP.Tests.Files
                 var destination = new RecordingStream { AfterWrite = cancellation.Cancel };
                 var body = SegmentedBody.CutEvery(CreateBody(4 * SegmentSize), SegmentSize);
 
-                Assert.Catch<OperationCanceledException>(() => UnityTempFileManager
-                    .WriteSegmentsAsync(destination, body, cancellation.Token).GetAwaiter().GetResult());
+                AssertAsync.ThrowsInstanceOfAsync<OperationCanceledException>(
+                    () => UnityTempFileManager.WriteSegmentsAsync(destination, body, cancellation.Token));
                 Assert.AreEqual(1, destination.Writes.Count);
             }
         }
@@ -84,7 +84,7 @@ namespace TurboHTTP.Tests.Files
             var path = Path.Combine(directory, "body.bin");
             try
             {
-                write(new UnityTempFileManager(), path).GetAwaiter().GetResult();
+                AssertAsync.Run(() => write(new UnityTempFileManager(), path));
                 CollectionAssert.AreEqual(expected, File.ReadAllBytes(path));
             }
             finally
