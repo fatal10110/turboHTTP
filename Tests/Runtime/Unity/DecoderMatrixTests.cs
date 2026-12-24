@@ -22,12 +22,10 @@ namespace TurboHTTP.Tests.UnityModule
         }
 
         [Test]
-        public void DecoderRegistry_ImageDecoderResolution_TracksProviderAvailability()
+        public void DecoderRegistry_HasNoBuiltInImageDecoder()
         {
+            DecoderRegistry.ResetStaticState();
             DecoderRegistry.BootstrapDefaults();
-
-            var probe = new StbImageSharpDecoder();
-            var expectedCanDecode = probe.CanDecode("image/png", ".png");
 
             var resolved = DecoderRegistry.TryResolveImageDecoder(
                 "image/png",
@@ -35,17 +33,9 @@ namespace TurboHTTP.Tests.UnityModule
                 out var decoder,
                 out var reason);
 
-            Assert.AreEqual(expectedCanDecode, resolved);
-            if (expectedCanDecode)
-            {
-                Assert.IsNotNull(decoder);
-                Assert.IsNull(reason);
-            }
-            else
-            {
-                Assert.IsNull(decoder);
-                Assert.AreEqual("no-decoder", reason);
-            }
+            Assert.IsFalse(resolved, "the StbImageSharp placeholder is not registered (#158)");
+            Assert.IsNull(decoder);
+            Assert.AreEqual("no-decoder", reason);
         }
     }
 }

@@ -1,3 +1,4 @@
+#if UNITY_ANDROID || UNITY_EDITOR
 #pragma warning disable UAL0010, UAL0013 // Unity 6.7 domain-reload analyzer (#1327)
 using System;
 using System.Collections.Generic;
@@ -304,3 +305,4 @@ namespace TurboHTTP.Unity.Mobile.Android
 #endif
     }
 }
+#endif

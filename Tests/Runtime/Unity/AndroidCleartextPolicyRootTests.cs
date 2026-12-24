@@ -3,7 +3,9 @@ using System.Linq;
 using System.Reflection;
 using NUnit.Framework;
 using TurboHTTP.Core;
+#if UNITY_ANDROID || UNITY_EDITOR
 using TurboHTTP.Unity.Mobile.Android;
+#endif
 using UnityEngine;
 using UnityEngine.Scripting;
 
@@ -19,12 +21,14 @@ namespace TurboHTTP.Tests.UnityModule
     [TestFixture]
     public class AndroidCleartextPolicyRootTests
     {
+#if UNITY_ANDROID || UNITY_EDITOR
 #if !ENABLE_IL2CPP
         private const byte CallOpcode = 0x28;
 #endif
 
         private static readonly MethodInfo Hook = typeof(TurboHttpBootstrap).GetMethod(
             "RegisterPlatformPolicies", BindingFlags.Static | BindingFlags.NonPublic);
+#endif
 
         private Func<string, bool> _saved;
 
@@ -41,6 +45,7 @@ namespace TurboHTTP.Tests.UnityModule
             CleartextTrafficPolicy.PlatformPolicy = _saved;
         }
 
+#if UNITY_ANDROID || UNITY_EDITOR
         [Test]
         public void Bootstrap_InstallsThePolicyAtSubsystemRegistration_AndSurvivesStripping()
         {
@@ -85,6 +90,7 @@ namespace TurboHTTP.Tests.UnityModule
                 "(and TurboHTTP.Unity) in a stripped Android player");
 #endif
         }
+#endif
 
         [Test]
         public void AndroidPlayer_StartsWithThePlatformPolicyInstalled()
@@ -98,6 +104,7 @@ namespace TurboHTTP.Tests.UnityModule
 #endif
         }
 
+#if UNITY_ANDROID || UNITY_EDITOR
         [Test]
         public void EnsureRegistered_InstallsOnlyOnAndroidPlayers()
         {
@@ -122,6 +129,7 @@ namespace TurboHTTP.Tests.UnityModule
 
             Assert.That(CleartextTrafficPolicy.PlatformPolicy, Is.SameAs(appPolicy));
         }
+#endif
 
         [Test]
         public void InstallPlatformPolicyIfUnset_InstallsOnlyIntoAnEmptySlot()
@@ -137,7 +145,7 @@ namespace TurboHTTP.Tests.UnityModule
             Assert.Throws<ArgumentNullException>(() => CleartextTrafficPolicy.InstallPlatformPolicyIfUnset(null));
         }
 
-#if !ENABLE_IL2CPP
+#if (UNITY_ANDROID || UNITY_EDITOR) && !ENABLE_IL2CPP
         // Scans for a `call` whose method token resolves to callee; operand bytes that happen to be
         // 0x28 resolve to some other member or to nothing, so they cannot produce a false match.
         private static bool Calls(MethodInfo caller, byte[] il, MethodInfo callee)

@@ -2,7 +2,9 @@ using System;
 using TurboHTTP.Core;
 using TurboHTTP.JSON;
 using TurboHTTP.Transport;
+#if UNITY_ANDROID || UNITY_EDITOR
 using TurboHTTP.Unity.Mobile.Android;
+#endif
 using TurboHTTP.WebSocket.Transport;
 using UnityEngine;
 using UnityEngine.Scripting;
@@ -35,8 +37,9 @@ namespace TurboHTTP
     /// <list type="bullet">
     /// <item><description><see cref="RawSocketTransport.EnsureRegistered"/>: always, or
     /// <c>new UHttpClient()</c> has no transport.</description></item>
-    /// <item><description><see cref="AndroidCleartextTrafficPolicy.EnsureRegistered"/>: always when the
-    /// project builds for Android. Without it <c>AllowCleartext = true</c> can permit cleartext to every
+    /// <item><description><c>AndroidCleartextTrafficPolicy.EnsureRegistered</c>: always when the
+    /// project builds for Android, under <c>#if UNITY_ANDROID || UNITY_EDITOR</c> (the type exists only
+    /// there, #982). Without it <c>AllowCleartext = true</c> can permit cleartext to every
     /// host, whatever the app's network security configuration says.</description></item>
     /// <item><description><see cref="RawSocketWebSocketTransport.EnsureRegistered"/>: only with
     /// WebSockets.</description></item>
@@ -112,9 +115,11 @@ namespace TurboHTTP
             JsonUtilitySerializer.RegisterAsDefaultIfBuiltIn();
         }
 
+#if UNITY_ANDROID || UNITY_EDITOR
         /// <summary>
         /// Installs the Android cleartext platform policy through
-        /// <see cref="AndroidCleartextTrafficPolicy.EnsureRegistered"/> (a no-op off Android players).
+        /// <see cref="AndroidCleartextTrafficPolicy.EnsureRegistered"/> (a no-op in the Editor).
+        /// Compiled only for Android and the Editor, like the policy (#982).
         /// This call is the policy's stripping root: the startup hook inside TurboHTTP.Unity only
         /// runs while something else keeps that assembly in the player, and without the policy
         /// <c>AllowCleartext = true</c> would permit cleartext to every host (#875). Projects that
@@ -127,5 +132,6 @@ namespace TurboHTTP
         {
             AndroidCleartextTrafficPolicy.EnsureRegistered();
         }
+#endif
     }
 }
