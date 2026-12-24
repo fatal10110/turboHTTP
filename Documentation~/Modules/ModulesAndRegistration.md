@@ -12,11 +12,52 @@ This page covers what the `TurboHTTP.Complete` assembly does at startup, what to
 | `RawSocketWebSocketTransport.EnsureRegistered()` | Registers the default WebSocket transport. |
 | `JsonModuleRegistration.EnsureRegistered()` | Registers the JSON bridge that OAuth, mocks, `GetJsonCoroutine` and the WebSocket JSON helpers use. |
 | `JsonSerializer.SetDefault(...)` | Sets `JsonSerializer.Default`. `TurboHTTP.Complete` registers the `JsonUtility` based serializer here when it is built in; without it the default stays the bundled LiteJson serializer. |
-| `AndroidCleartextTrafficPolicy.EnsureRegistered()` | Registers the Android cleartext policy (a no-op off Android players). |
+| `AndroidCleartextTrafficPolicy.EnsureRegistered()` | Registers the Android cleartext policy. The type exists only in Android builds and the Editor (where the call does nothing), so a call of your own needs `#if UNITY_ANDROID \|\| UNITY_EDITOR`. |
 
-`ObservabilityModuleRegistration.EnsureRegistered()` also runs at `SubsystemRegistration` from its own assembly (it lets clients append the HTTP Monitor interceptor in the Editor).
+`ObservabilityModuleRegistration.EnsureRegistered()` also runs at `SubsystemRegistration` from its own assembly, only in the Editor (it lets clients append the HTTP Monitor interceptor there). In a player it does nothing; to capture there, add a `MonitorInterceptor` to `UHttpClientOptions.Interceptors`.
 
-If a request fails with "No transport factory configured", the transport registration did not run. `TurboHTTP.Complete` runs these registrations and is kept in builds by `[assembly: AlwaysLinkAssembly]`, so it is missing only when it was excluded from the build (for example removed from an embedded copy of the package). In that case call the methods above yourself at startup, before the first client is created (for example from a `[RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]` method). Without `TurboHTTP.Complete`, register the JSON serializer you want with `JsonSerializer.SetDefault`. `JsonModuleRegistration.EnsureRegistered()` replaces a JSON bridge registered earlier (see [API Reference](../APIReference.md), "JSON serializers").
+If a request fails with "No transport factory configured", the transport registration did not run. `TurboHTTP.Complete` runs these registrations and is kept in builds by `[assembly: AlwaysLinkAssembly]`, so it is missing only when it was excluded from the build (with `TURBOHTTP_NO_BOOTSTRAP`, see below, or removed from an embedded copy of the package). In that case call the methods above yourself at startup, before the first client is created (for example from a `[RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]` method). Without `TurboHTTP.Complete`, register the JSON serializer you want with `JsonSerializer.SetDefault`. `JsonModuleRegistration.EnsureRegistered()` replaces a JSON bridge registered earlier (see [API Reference](../APIReference.md), "JSON serializers").
+
+### Leaving `TurboHTTP.Complete` out (`TURBOHTTP_NO_BOOTSTRAP`)
+
+Add the scripting define `TURBOHTTP_NO_BOOTSTRAP` in Player Settings (it is set per build target) to leave the `TurboHTTP.Complete` assembly out. The project then makes these calls itself, before the first client is created, from a `[RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]` method:
+
+| Call | When |
+| --- | --- |
+| `TurboHTTP.Transport.RawSocketTransport.EnsureRegistered()` | Always. |
+| `TurboHTTP.Unity.Mobile.Android.AndroidCleartextTrafficPolicy.EnsureRegistered()` | Always when the project builds for Android, under `#if UNITY_ANDROID \|\| UNITY_EDITOR`. Without it `AllowCleartext = true` can permit cleartext to every host, whatever the app's network security configuration says. |
+| `TurboHTTP.WebSocket.Transport.RawSocketWebSocketTransport.EnsureRegistered()` | With WebSockets. |
+| `TurboHTTP.JSON.JsonModuleRegistration.EnsureRegistered()` | With OAuth, JSON in the `TurboHTTP.Testing` mocks, record/replay, `GetJsonCoroutine<T>` or WebSocket JSON messages. |
+| `TurboHTTP.JSON.JsonSerializer.SetDefault(...)` | To serialize custom types. |
+
+```csharp
+#if UNITY_ANDROID || UNITY_EDITOR
+using TurboHTTP.Unity.Mobile.Android;
+#endif
+using TurboHTTP.JSON;
+using TurboHTTP.Transport;
+using TurboHTTP.WebSocket.Transport;
+using UnityEngine;
+
+static class TurboHttpStartup
+{
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+    static void Register()
+    {
+        RawSocketTransport.EnsureRegistered();
+#if UNITY_ANDROID || UNITY_EDITOR
+        AndroidCleartextTrafficPolicy.EnsureRegistered();
+#endif
+        RawSocketWebSocketTransport.EnsureRegistered(); // only with WebSockets
+        JsonModuleRegistration.EnsureRegistered();      // only when something above needs JSON
+    }
+}
+```
+
+- `JsonUtilitySerializer` is part of `TurboHTTP.Complete` and is not available with the define; the default serializer is the bundled LiteJson.
+- The bootstrap's Editor hooks are gone too: Editor code that sends requests outside Play Mode makes the calls from an `[InitializeOnLoadMethod]` method.
+- Observability, the Public Suffix List and BouncyCastle (when enabled) register from their own assemblies; the define does not change that.
+- With Enter Play Mode without a domain reload, the default HTTP transport of the previous session stays in use.
 
 ## Scripting defines
 
@@ -29,11 +70,12 @@ If a request fails with "No transport factory configured", the transport registr
 | `TURBOHTTP_POOL_DIAGNOSTICS` | Adds allocation stack traces to `PooledBuffer<T>`'s `ObjectDisposedException` and makes a double `Dispose` throw `InvalidOperationException` (`DEBUG` alone enables neither). |
 | `TURBOHTTP_VERBOSE_DIAGNOSTICS` | Logs the selected socket I/O mode to the diagnostic sink (success-path information, compiled out by default). |
 | `TURBOHTTP_NO_PUBLIC_SUFFIX_LIST` | Leaves the bundled Public Suffix List (`TurboHTTP.PublicSuffix`, about 45 KB compressed) out of the build; the cookie jar then uses a small built-in list of common suffixes (see [Interceptors](Interceptors.md#redirect-adjacent-interceptors)). |
-| `TURBOHTTP_STBIMAGESHARP` | Enables the StbImageSharp image decoder adapter. |
-| `TURBOHTTP_NVORBIS` | Enables the NVorbis audio decoder adapter. |
-| `TURBOHTTP_NLAYER` | Enables the NLayer (MP3) audio decoder adapter. |
+| `TURBOHTTP_NO_BOOTSTRAP` | Leaves the `TurboHTTP.Complete` assembly, and with it the startup registrations, out of the build; see [above](#leaving-turbohttpcomplete-out-turbohttp_no_bootstrap). |
+| `TURBOHTTP_STBIMAGESHARP` | Enables nothing today: the StbImageSharp decoder is an unregistered placeholder (#1777). |
+| `TURBOHTTP_NVORBIS` | Enables nothing today: the NVorbis decoder is an unregistered placeholder (#1778). |
+| `TURBOHTTP_NLAYER` | Enables nothing today: the NLayer (MP3) decoder is an unregistered placeholder (#1779). |
 
-The managed decoder adapters behind the last three defines are stubs today: without a working provider `CanDecode` is false, and the Unity built-in decode path is used on the main thread (tracked in #158). To decode a format yourself, register an `IImageDecoder` or `IAudioDecoder` at startup, before the first decode (`DecoderRegistry.Initialize(b => b.AddImageDecoder(...))`, or `RegisterImageDecoder` / `RegisterAudioDecoder`); registration throws once the registry is sealed by the first decode, and `DecoderRegistry.Initialize` throws `InvalidOperationException` once the registry has bootstrapped, including the lazy bootstrap on the first managed decode or warmup: call it once at startup. Off-main-thread texture decoding also needs `TextureOptions.EnableThreadedDecode = true`.
+Managed decoding is **WAV and AIFF only**. `StbImageSharpDecoder`, `NVorbisDecoder` and `NLayerMp3Decoder` are public placeholder types that always throw, are not registered, and reference no third-party library, so the last three defines enable nothing. PNG/JPEG, OGG and MP3 are decoded by Unity. To decode a format yourself, register an `IImageDecoder` or `IAudioDecoder` at startup, before the first decode (`DecoderRegistry.Initialize(b => b.AddImageDecoder(...))`, or `RegisterImageDecoder` / `RegisterAudioDecoder`); registration throws once the registry is sealed by the first decode, and `DecoderRegistry.Initialize` throws `InvalidOperationException` once the registry has bootstrapped, including the lazy bootstrap on the first managed decode or warmup: call it once at startup. A managed decoder is called on a thread-pool thread and must not use main-thread Unity APIs. It is used only when the options ask for it: set `TextureOptions.EnableThreadedDecode = true` or `AudioClipPipelineOptions.EnableThreadedDecode = true` (see [Unity](Unity.md), "Content handlers").
 
 ### System.Text.Json adapter
 
@@ -54,10 +96,10 @@ Nothing registers it. Install it at startup with `JsonSerializer.SetDefault(new 
 | `IHttpHandler`, `IResponseBodySource` | The callback and the pull-based body contracts that TurboHTTP's transports and interceptors implement (third-party transports are not supported in 1.0, see [Supported transports](Transport.md#supported-transports)); `IResponseBodySource.GetTrailersAsync` returns response trailers. |
 | `IHttpPlugin`, `PluginCapabilities` | `UHttpClient.RegisterPluginAsync`, `GetRegisteredPlugins`. Capabilities (flags): `ObserveRequests`, `ReadOnlyMonitoring`, `MutateRequests`, `MutateResponses`, `HandleErrors`, `Diagnostics`, `AllowRedispatch`. Lifecycle (`PluginLifecycleState`): `Initialized`, `Faulted`, `ShuttingDown`, `Disposed` (`Created` and `Initializing` are obsolete and never reported). `PluginContext.RegisterInterceptor` works only during `InitializeAsync` and throws `InvalidOperationException` afterwards; the overload `RegisterInterceptor(interceptor, InterceptorPlacement)` places the interceptor `Outermost` (outside `options.Interceptors`) or `Innermost` (inside them, the default) (see [API Reference](../APIReference.md#plugins)). `UHttpClientOptions.PluginShutdownTimeout` bounds shutdown. The capabilities guard against accidents and are not a security boundary; a plugin interceptor must pass on at least one of the handler, context or request it received when it calls `next`. |
 | `ConnectionPoolOptions` (`options.ConnectionPool`) | `MaxConnectionsPerHost`, `ConnectionIdleTimeout`, `DnsTimeoutMs`, `ConnectTimeout`, `ReusedConnectionFirstByteTimeout`, `HappyEyeballs`, `SocketIoMode`. |
-| `SocketIoMode` | `NetworkStream` (default, most compatible), `Saea` (lower allocation socket I/O), `PollSelect`. |
+| `SocketIoMode` | `NetworkStream` (default, most compatible), `Saea` (lower allocation socket I/O: a pending read or write allocates nothing in the channel, measured on .NET and not yet on IL2CPP), `PollSelect`. |
 | `HappyEyeballsOptions` (`ConnectionPool.HappyEyeballs`) | `Enable`, `PreferIpv6`, `FamilyStaggerDelay`, `AttemptSpacingDelay`, `MaxConcurrentAttempts`. A `FamilyStaggerDelay` or `AttemptSpacingDelay` below 10 ms is applied as 10 ms (RFC 8305 recommends 100 ms to 2 s). |
 | `StreamingOptions` (`options.Streaming`) | HTTP/1.1 only: `SmallBufferedRequestThresholdBytes` (a buffered body up to this size is sent with the head, and it also limits the first read of a streamed body, when ready without waiting, that is sent with the head), `DefaultStreamingReceiveBufferBytes` (the most bytes one read discards while an HTTP/1.1 body nobody consumes is drained; it allocates no buffer and is not a socket buffer), `BufferedDrainReuseThresholdBytes`, and the response limits `MaxHttp11FieldLineBytes` (default 64 KiB), `MaxHttp11HeaderBytes` (100 KiB), `MaxHttp11TrailerBytes` (64 KiB) and `MaxHttp11InterimResponses` (10). HTTP/2 only: `DefaultHttp2PerStreamReceiveBufferBytes`, `MaxConnectionBufferedBytes` and `Http2StallTimeoutSeconds`. Both protocols: `DefaultStreamingSendBufferBytes`, `StreamingResponseIdleTimeoutMs` (per-read idle bound for streamed bodies, off by default), `ExpectContinueTimeoutMs`, `AutoExpectContinueThresholdBytes`. Assigning any property, even to its default value, makes the client build its own transport. |
-| `Http2Options` (`options.Http2`) | `MaxConcurrentStreams`, `MaxResponseBodySize`, `InitialWindowSize`, `MaxFrameSize`, `MaxHeaderListSize`, `MaxDecodedHeaderBytes`, `PingInterval`, `PingTimeout`, `EnableHttp2ThroughConnectTunnels`, `MaxConnectionsPerOrigin`, `ReuseProbeIdleThreshold`, `EnablePush` (default `false`). `InitialWindowSize` accepts 1 to 2^31-1 (2147483647); see [Transport](Transport.md#http2) for the header-block limits. |
+| `Http2Options` (`options.Http2`) | `Enabled` (default `true`; see [Transport](Transport.md#http2)), `MaxConcurrentStreams`, `MaxResponseBodySize`, `InitialWindowSize`, `MaxFrameSize`, `MaxHeaderListSize`, `MaxDecodedHeaderBytes`, `PingInterval`, `PingTimeout`, `EnableHttp2ThroughConnectTunnels`, `MaxConnectionsPerOrigin`, `ReuseProbeIdleThreshold`, `EnablePush` (default `false`). `InitialWindowSize` accepts 1 to 2^31-1 (2147483647); see [Transport](Transport.md#http2) for the header-block limits. |
 | `ProxyRequestBuilderExtensions` | `request.WithProxy(ProxySettings)` overrides the client proxy for one request; `request.WithoutProxy()` sends it directly. |
 | `UHttpRequest` | `WithRequestTrailers(declaredNames, provider)` sends request trailers (sent chunked on HTTP/1.1); `WithExpectContinue(bool)` sends `Expect: 100-continue`; the automatic `Expect: 100-continue` that the transport adds for large bodies (`AutoExpectContinueThresholdBytes`) is not on `context.Request`, so an interceptor does not see it. Responses expose `UHttpResponse.Trailers`. |
 
@@ -72,8 +114,8 @@ options.ConnectionPool.HappyEyeballs.PreferIpv6 = false;
 
 | Type | Members worth knowing |
 | --- | --- |
-| `WebSocketConnectionOptions` | `SubProtocols`, `CustomHeaders`, `PingInterval` (default 25 s), `IdleTimeout` (zero disables), `EnableHealthMonitoring` and `QualityBands` (see [Connection quality](WebSocket.md)), `MetricsUpdateMessageInterval`, `MetricsUpdateInterval`. `CloseHandshakeTimeout`, `HandshakeTimeout`, `PingInterval`, `PongTimeout` and `ConnectTimeout` accept at most `int.MaxValue` milliseconds (about 24.8 days), as does the `maxDelay` of `WebSocketReconnectPolicy`. |
-| `WebSocketClient`, `ResilientWebSocketClient` | `SubProtocol` (negotiated), `Metrics` (`WebSocketMetrics`), `OnMetricsUpdated`. |
+| `WebSocketConnectionOptions` | `SubProtocols`, `CustomHeaders`, `PingInterval` (default 25 s), `IdleTimeout` (zero disables), `EnableHealthMonitoring` and `QualityBands` (see [Connection quality](WebSocket.md)), `DeliverPooledMessages` (default `false`), `EnableMetrics` (default `true`), `MetricsUpdateMessageInterval`, `MetricsUpdateInterval`. `CloseHandshakeTimeout`, `HandshakeTimeout`, `PingInterval`, `PongTimeout` and `ConnectTimeout` accept at most `int.MaxValue` milliseconds (about 24.8 days), as does the `maxDelay` of `WebSocketReconnectPolicy`. |
+| `WebSocketClient`, `ResilientWebSocketClient` | `SubProtocol` (negotiated), `Metrics` (`WebSocketMetrics`), `OnMetricsUpdated`. With `EnableMetrics = false`, `Metrics` returns `default` and `OnMetricsUpdated` is never raised. |
 | `WebSocketHealthMonitor` | `OnQualityChanged` (`ConnectionQuality`), `GetSnapshot()` (`WebSocketHealthSnapshot`). |
 | `JsonWebSocketSerializer<T>` | An `IWebSocketMessageSerializer<T>` over the JSON module; `T` is a `[Serializable]` class with public fields unless you register another serializer. `new JsonWebSocketSerializer<T>(serialize, deserialize)` uses your own `Func<T, string>` and `Func<string, T>` instead of the registered one, for example to give the socket protocol its own JSON settings; no JSON serializer needs to be registered then. |
 | `UnityWebSocketClient` | A `MonoBehaviour` with `Connect`/`ConnectAsync`, `Disconnect`/`DisconnectAsync`, `Send`/`SendAsync`, `IsConnected`, `ConnectionState`, `AllowCleartext` and UnityEvents (`OnConnectedEvent`, `OnMessageReceivedEvent`, `OnBinaryReceivedEvent`, `OnDisconnectedEvent`, `OnErrorEvent`). |
@@ -106,6 +148,8 @@ Settings live under **Edit > Preferences > TurboHTTP**:
 | Include Bodies In Export | Writes bodies into JSON exports. Sensitive JSON, form and multipart form fields are redacted as described below and other body text is written as captured, so this is off by default. |
 
 **What is redacted.** A header is sensitive when its name is on `RedactionPolicy.DefaultSensitiveHeaderNames` or contains `auth`, `token`, `secret`, `session`, `signature` or `password`, or ends in `-key` (case-insensitive); `WithoutSensitiveHeaders` opts a name out (see [Interceptors](Interceptors.md#auth-logging-and-metrics)). Exports always apply the default names and the pattern, even when the active policy drops them. Redacted URLs drop the fragment, and a query component without a key is shown as `[REDACTED]`. In a captured or exported `multipart/form-data` body, the parts whose form-field name is sensitive are redacted; a multipart body that is malformed or truncated (so its parts cannot be told apart) is shown as `[REDACTED]` as a whole. Sensitive fields of JSON and `application/x-www-form-urlencoded` bodies are redacted the same way at capture while the policy is enabled, and always in exports; an unparseable JSON or form body becomes `[REDACTED]`. Other bodies (text, other multipart types) are stored as received.
+
+The details panel shows at most 16,000 characters per text (6,000 per body on the Raw tab). **Copy full body** and **Copy full text** copy everything captured, redacted like an export.
 
 ## Request timelines
 

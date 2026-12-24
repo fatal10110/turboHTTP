@@ -2,8 +2,9 @@
 
 TurboHTTP includes an RFC 6455 WebSocket client on its raw socket transport. Frame reads and writes
 use pooled buffers, but the receive path still allocates per message: every received message is a
-`WebSocketMessage` object, text messages carry a decoded `string`, and each `OnMessage` handler gets a
-detached copy. The protocol cases the client is checked against, and its documented deviations, are
+`WebSocketMessage` object, text messages carry a decoded `string`, and the `OnMessage` handlers share one
+detached copy (unless you opt into [pooled delivery](#pooled-delivery-opt-in)). A fragmented message may be
+delivered in an array allocated at its exact size, so it can cost as much garbage as its payload. The protocol cases the client is checked against, and its documented deviations, are
 listed under [Interop](#interop).
 
 ## Creating a Connection
@@ -83,7 +84,9 @@ are not lost before you subscribe: the client holds the messages received before
 `OnMessageDropped`) and delivers them, in order, to that subscriber. The hold also ends, and its
 messages are disposed, when you start pulling instead (`ReceiveAsync`, `ReceiveAllAsync`,
 `ReceiveAsCoroutine`, whose queue already has them) and when you dispose the client. If the connect
-fails, the created client is disposed before the exception reaches you.
+fails, the created client is disposed before the exception reaches you. With
+[`DeliverPooledMessages`](#pooled-delivery-opt-in) the pull queue does not have the held messages: a pull
+receive drops them, and each raises `OnMessageDropped`.
 
 ### Main-thread delivery under load
 
@@ -98,6 +101,9 @@ queue rejects or evicts it, with at most 32 errors waiting there at once, so und
 arrive before older queued messages. Work the
 user queue does not run fails with `MainThreadDispatchRejectedException` (its `Reason` says why),
 including work evicted by `DropOldest`.
+
+With [`DeliverPooledMessages`](#pooled-delivery-opt-in) the bridge takes its own hold on each message: the data
+stays valid until the main-thread handlers have returned or thrown, and the bridge then disposes the message.
 
 `UnityWebSocketClient` raises `OnDisconnectedEvent` exactly once per connection, also when the close
 fails or times out (code 1006). `Connect` while a `Disconnect` is still closing the previous
@@ -196,7 +202,7 @@ pull API (`ReceiveAsync` / `ReceiveAllAsync`), or both:
   connection's slot and the one the paused socket reader has just assembled.
 - **Mixed** (handlers subscribed and `ReceiveAsync` used): every message is raised through the event,
   and the pull queue keeps only the most recent messages that fit `ReceiveQueueCapacity` and
-  `ReceiveQueueMaxBytes`; older unread messages are discarded. Each handler gets its own copy of the
+  `ReceiveQueueMaxBytes`; older unread messages are discarded. The handlers share one detached copy of the
   message.
 
 With `OnMessage` handlers subscribed, `OnClosed` follows the `OnMessage` of every message received before
@@ -211,7 +217,7 @@ connection with `WebSocketError.PongTimeout`, and the send that was stuck fails.
 again after a short grace period (at most one second) before the connection is closed, and
 in Unity players app resume is reported to every connection (`WebSocketClient`,
 `ResilientWebSocketClient` and `UnityWebSocketClient` alike), so time spent suspended does not count against
-the timeout. The round-trip time in `WebSocketMetrics` is measured only from Pongs that echo the keep-alive Ping the client sent. The metrics update that a send triggers is raised after the send lock has been released.
+the timeout. The round-trip time in `WebSocketMetrics` is measured only from Pongs that echo the keep-alive Ping the client sent. The metrics update that a send triggers is raised after the send lock has been released. `WebSocketConnectionOptions.EnableMetrics` (default `true`) turns metrics collection off: the connection then counts nothing, `Metrics` returns `default(WebSocketMetrics)` (every counter and duration zero), `OnMetricsUpdated` is never raised, and `MetricsUpdateMessageInterval` and `MetricsUpdateInterval` have no effect.
 
 **Metrics and quality events.** `WebSocketClient.OnMetricsUpdated` and `OnConnectionQualityChanged` (and `WebSocketConnection.MetricsUpdated` and `ConnectionQualityChanged`) are raised on a background diagnostics worker, never on the receive loop, so a slow handler no longer delays Pong replies or message reads. One handler runs at a time. Snapshots arrive in the order they were taken, and while a handler runs a newer snapshot replaces the pending ones, so a handler may see fewer updates than were taken; a quality change that a newer one supersedes is coalesced. Nothing posted after the close, or still pending when it happens, is raised; a value the worker had already taken may still be raised once. The Unity bridge still delivers on the main thread. `MetricsUpdateInterval` may be shorter than a millisecond: sub-millisecond intervals now work on Mono and IL2CPP.
 
@@ -227,7 +233,7 @@ the timeout. The round-trip time in `WebSocketMetrics` is measured only from Pon
 
 The trend is secondary. While the average is at least twice the connection's baseline (the mean of its first 3 round trips) and at least 50 ms above it, the round-trip band counts one worse, down to `Critical`. The trend does not move the jitter band and never improves the quality.
 
-The quality is `Unknown` until 3 round trips are measured. Only keep-alive Pings measure them, about one per `PingInterval` (default 25 s), so with the default interval the first verdict takes about 75 s. With `PingInterval` zero there is never a verdict.
+The quality is `Unknown` until 3 round trips are measured. Only keep-alive Pings measure them, about one per `PingInterval` (default 25 s), so with the default interval the first verdict takes about 75 s. With `PingInterval` zero there is never a verdict. With `EnableMetrics = false` quality is still rated, but the health snapshot's `RecentThroughput` stays 0.
 
 To change the limits, set `WebSocketConnectionOptions.QualityBands` (default `ConnectionQualityBands.Default`; `null` is rejected). The `ConnectionQualityBands` constructor takes eight optional `TimeSpan` limits, `excellentMaxRtt` to `poorMaxRtt` and `excellentMaxJitter` to `poorMaxJitter`. Each must be greater than zero and must not decrease from Excellent to Poor, or it throws `ArgumentOutOfRangeException`. Set all four jitter limits to `TimeSpan.MaxValue` to ignore jitter.
 
@@ -235,6 +241,22 @@ To change the limits, set `WebSocketConnectionOptions.QualityBands` (default `Co
 for that long, whatever `PingInterval` is; pings and pongs do not count as activity. The client sends a
 Close frame with 1001 (Going Away) and the connection ends with `WebSocketError.ConnectionClosed`; if the
 Close cannot be written within `CloseHandshakeTimeout`, the connection is aborted.
+
+#### Pooled delivery (opt-in)
+
+`WebSocketConnectionOptions.DeliverPooledMessages` (default `false`) raises `OnMessage` with the received, pooled
+message itself instead of a copy. It is meant for event-only consumers that read each message inside the handler:
+
+- `WebSocketMessage.Data` is valid only until the `OnMessage` handlers return or throw (an `async void` handler
+  returns at its first incomplete `await`). The message is then disposed and its buffer is reused, so a handler
+  that keeps the payload must copy it (`CreateDetachedCopy`). `Text` is a string of its own and may be kept.
+- All handlers get the same message, so one that disposes it empties it for the handlers after it.
+- While a handler is subscribed, the pull queue gets nothing until the first `ReceiveAsync` or `ReceiveAllAsync`
+  read of the connection (of the session, for a `ResilientWebSocketClient`): messages before it are raised through
+  `OnMessage` only. From then on the queue gets a copy of each message, with the limits and drop-oldest rule above.
+- Messages received while no handler is subscribed are queued as usual and keep their pooled buffers until a
+  receive takes them or the connection (or session) ends, so subscribe before `ConnectAsync`.
+- `UnityWebSocketBridge` always counts as a subscribed handler. A pull consumer behind it should leave the option off.
 
 ### Closing and disposing
 
@@ -262,7 +284,9 @@ RFC 6455 sets no fragment limit and `MaxMessageSize` already bounds the bytes, s
 message that never ends in empty or tiny fragments. The default admits a 4 MB message in 1 KB frames;
 raise it together with `MaxMessageSize` for peers that send large messages in small frames
 (`MaxMessageSize <= min(MaxFrameSize, MaxMessageSize) * MaxFragmentCount` must hold). The fragment past the limit closes the
-connection with 1009.
+connection with 1009. While a fragmented message is being received, the arrays that hold it take at most twice
+its size, so at most 2x `MaxMessageSize` per connection (array headers, the receive buffer, and the decoded text
+or inflated copy of a message are not counted).
 
 ### Cancelling a send
 

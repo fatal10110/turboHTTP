@@ -40,6 +40,10 @@ Do not change the request you received; the caller still owns it. Call `request.
 Send it with `context.DispatchDerivedAsync(next, request, derived, handler, cancellationToken)`, which keeps
 `context.Request` correct while the copy is in flight.
 
+The `Timeout` you read can differ from the one the send uses: `AdaptiveInterceptor` (Unity module) applies an
+adapted timeout without copying the request, so an interceptor behind it sees the caller's value. A timeout you set
+yourself (`CreateDerived(timeout)`, `WithTimeout`) replaces the adapted one.
+
 - The copy is valid only while the original is. Use it inside the dispatch that received the original; do not store it.
 - A copy that only shares the body needs no disposal. If you give it a body of its own (`WithBody`, `WithStreamBody`,
   ...), dispose the copy after the task of `DispatchDerivedAsync` has completed successfully, never from a callback.

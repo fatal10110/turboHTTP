@@ -44,6 +44,8 @@ Main HTTP client class. Thread-safe and reusable. **Create one instance per appl
 
 **What the client owns.** A client created with default options (no `Transport`, and no `TlsBackend`, `ConnectionPool`, `Http2` or `Streaming` override, an assigned option counting as an override even at its default value) uses the shared `HttpTransportFactory.Default` transport and does **not** own it: disposing the client closes no connection and cancels no in-flight request, and idle pooled sockets stay open until the pool idle timeout (`ConnectionPoolOptions.ConnectionIdleTimeout`: 2 minutes in the Editor and on desktop, 45 seconds on iOS/Android). A client with a non-default `TlsBackend`, or any assigned `ConnectionPool`, `Http2` or `Streaming` option (even one set to its default value), owns the transport it created and disposes it. A `Transport` you set yourself is disposed only when `DisposeTransport` is `true`. To stop in-flight requests, cancel the `CancellationToken` you passed to them.
 
+`TurboHTTP.Complete` registers the shared default transport at startup. With the `TURBOHTTP_NO_BOOTSTRAP` define that assembly is left out, and you register the transport yourself ([Modules and manual registration](Modules/ModulesAndRegistration.md#leaving-turbohttpcomplete-out-turbohttp_no_bootstrap)).
+
 **Constructor:**
 
 ```csharp
@@ -161,7 +163,7 @@ Configuration options for `UHttpClient`.
 | `Interceptors` | `List<IHttpInterceptor>` | Interceptor pipeline, outermost first; see [Interceptors](Modules/Interceptors.md) for the required order |
 | `FollowRedirects` / `MaxRedirects` | `bool` / `int` | Redirect policy (default `true` / `10`); applied only when a `RedirectInterceptor` is configured. Left unset, the interceptor's constructor defaults apply instead. A default client (option unset, no interceptor) returns 3xx responses silently; setting `FollowRedirects = true` explicitly without the interceptor logs a one-time warning |
 | `MaxBufferedResponseBodySize` | `long` | Cap for buffered bodies (default 100 MB; `0` = unlimited). Not applied to streams. A decoding interceptor has its own cap: `DecompressionInterceptor` allows 32 MB of decoded body by default, for buffered and streamed responses, independent of this option |
-| `Http2` | `Http2Options` | HTTP/2 specific settings |
+| `Http2` | `Http2Options` | HTTP/2 specific settings. `Http2.Enabled = false` (default `true`) keeps the client on HTTP/1.1; see [Transport](Modules/Transport.md#http2) |
 | `ConnectionPool` | `ConnectionPoolOptions` | Connection pool configuration |
 | `Proxy` | `ProxySettings` | HTTP proxy configuration; environment variables are used when unset (read once per client). The `UHttpClient` constructor validates it; an `Address` with `user:password@` is rejected |
 | `TlsBackend` | `TlsBackend` | `Auto` (default, SslStream), `SslStream` or `BouncyCastle` (opt-in, needed for HTTP/2 on Unity); see [Transport](Modules/Transport.md) |
@@ -247,7 +249,8 @@ Every JSON helper (`AsJson<T>`, `TryAsJson`, `WithJsonBody`, `GetJsonAsync`/`Pos
   `JsonSerializationException`, and throws `JsonSerializationException` on serialize when a `float` or
   `double` field is NaN or infinite (JSON has no such numbers). Avoid `[SerializeReference]` fields in DTOs
   you read from untrusted servers: the JSON chooses the concrete type that field is created with.
-- **Without TurboHTTP.Complete** (or after `JsonSerializer.ResetToDefault()`) the default is
+- **Without TurboHTTP.Complete** (left out with `TURBOHTTP_NO_BOOTSTRAP` or removed, which also removes
+  `JsonUtilitySerializer`; or after `JsonSerializer.ResetToDefault()`) the default is
   `LiteJsonSerializer`, which has no engine dependency and reads only `object`, `Dictionary<string, object>`,
   `List<object>` and primitives; call `JsonModuleRegistration.EnsureRegistered()` and set a serializer for
   custom types yourself.
@@ -331,10 +334,10 @@ The client disposes these interceptors only when `DisposeInterceptors` is `true`
 
 | Value | Meaning |
 | :--- | :--- |
-| `NetworkError` | Connection failed (DNS, refused, reset), an HTTP/2 header block is so large that it ends the whole connection, or a `gzip`/`deflate` body is truncated or corrupt (retryable; it was `Unknown` before) |
+| `NetworkError` | Connection failed (DNS, refused, reset), another request's HTTP/2 header block was so large that it ended the connection, or a `gzip`/`deflate` body is truncated or corrupt (retryable; it was `Unknown` before) |
 | `Timeout` | A timeout expired: the request timeout, `ConnectTimeout` (including DNS), the WebSocket handshake timeout, `StreamingResponseIdleTimeoutMs` on a streamed body, or a `ConcurrencyLimiter.MaxWait` permit wait. The 30-second TLS handshake bound is a retryable `NetworkError`, not `Timeout` |
 | `HttpError` | HTTP error status (4xx, 5xx), raised by `EnsureSuccessStatusCode()`, and a failed proxy CONNECT (see below) |
-| `LimitExceeded` | Not retryable. A size limit configured on the client was exceeded: a buffered response over `MaxBufferedResponseBodySize` and a body over the HTTP/2 `Http2.MaxResponseBodySize` cap fail with it (both were `NetworkError` before), and so does a decompressed body over the decompression limit (or a bound derived from it; it was `Unknown` before). An HTTP/1.1 response over a limit of the [HTTP/1.1 response limits](Modules/Transport.md#http11-response-limits) fails with it too (it was `NetworkError` before), and so does a `ConcurrencyLimiter` call when `MaxQueueLength` waiters are already queued. So do an HTTP/2 header or trailer list over `Http2.MaxHeaderListSize`, too many interim (1xx) responses on an HTTP/2 stream, and a proxy CONNECT reply over a line, header block or interim limit (all were a retryable `NetworkError` before). Raise the limit, where it is configurable, or use `SendStreamingAsync` for a body limit |
+| `LimitExceeded` | Not retryable. A size limit configured on the client was exceeded: a buffered response over `MaxBufferedResponseBodySize` and a body over the HTTP/2 `Http2.MaxResponseBodySize` cap fail with it (both were `NetworkError` before), and so does a decompressed body over the decompression limit (or a bound derived from it; it was `Unknown` before). An HTTP/1.1 response over a limit of the [HTTP/1.1 response limits](Modules/Transport.md#http11-response-limits) fails with it too (it was `NetworkError` before), and so does a `ConcurrencyLimiter` call when `MaxQueueLength` waiters are already queued. So do an HTTP/2 header or trailer list over `Http2.MaxHeaderListSize`, a header or trailer block over the connection's hard limit (from `Http2.MaxDecodedHeaderBytes` and `MaxHeaderListSize`, see [Transport](Modules/Transport.md#http2)), too many interim (1xx) responses on an HTTP/2 stream, and a proxy CONNECT reply over a line, header block or interim limit (all were a retryable `NetworkError` before). Raise the limit, where it is configurable, or use `SendStreamingAsync` for a body limit |
 | `CertificateError` | TLS certificate rejection only (the platform or the certificate verifier rejected the server's chain or name, or the server rejected the client certificate). Other TLS handshake failures are a non-retryable `Unknown` whose `Message` carries the provider detail (the inner exception is a `TlsHandshakeException` with a `Category`); a TLS backend missing from the build is `InvalidRequest` |
 | `Cancelled` | Not retryable. Raised only when background networking's expiry (not your token) ended a request that was not queued; the inner exception is the `OperationCanceledException`. Cancelling through your `CancellationToken` throws `OperationCanceledException` |
 | `InvalidRequest` | Bad request configuration (for example a refused cleartext request, a URI path or query with a raw space, control or non-ASCII character, or a request-trailer provider that throws). On HTTP/2 as on HTTP/1.1, a request body source that fails to open or read, or that ends before its declared `Content-Length`, is `InvalidRequest`: it is not retryable and the source's exception is the cause. A redirect that `RedirectInterceptor` refuses to follow is `InvalidRequest` too: `UHttpError.RedirectRefusal` says why (`HopLimitExceeded`, `LoopDetected`, `HttpsDowngrade`, `NonReplayableBody` or `InvalidLocation`; new values may be added) and is `null` on every other error |
@@ -384,6 +387,8 @@ var downloadOptions = new DownloadOptions
 
 DownloadResult result = await downloader.DownloadFileAsync(url, savePath, downloadOptions);
 ```
+
+`DownloadOptions.Progress` gets the first report at the first write, later ones at most every 100 ms, and one final report after the file is at its destination, with `BytesDownloaded == TotalBytes`. A failed or cancelled download makes no final report. Each report is a new object.
 
 `DownloadOptions` are read once, when `DownloadFileAsync` starts: changing the object (or its values from a progress callback) while a download runs does not change that download's resume, progress, checksum or size rules.
 
