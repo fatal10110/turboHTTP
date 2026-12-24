@@ -498,11 +498,20 @@ def check_reflect(files):
     return errors
 
 
+# Characters that cannot start a comment, string or char literal.
+_PLAIN_CS = re.compile(r"""[^/"'@$]+""")
+
+
 def _blank_cs_literals(src):
     """Blanks comments, string and char literals (keeping newlines and offsets) so brace matching and
     keyword searches only see code."""
     out, i, n = [], 0, len(src)
     while i < n:
+        plain = _PLAIN_CS.match(src, i)
+        if plain:
+            out.append(plain.group(0))
+            i = plain.end()
+            continue
         c = src[i]
         if src.startswith("//", i):
             j = src.find("\n", i)
