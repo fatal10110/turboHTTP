@@ -25,6 +25,7 @@ namespace TurboHTTP.Tests.Cache
         private Func<Task> _beforeReplace;
         private Func<Task> _beforeSet;
         private Func<Task> _afterSet;
+        private Func<string, Task> _beforeRemove;
 
         internal int MetadataReads => Volatile.Read(ref _metadataReads);
 
@@ -62,6 +63,12 @@ namespace TurboHTTP.Tests.Cache
         internal Func<Task> AfterSet
         {
             set => Volatile.Write(ref _afterSet, value);
+        }
+
+        /// <summary>Runs before every removal, with its key, until it is set to null.</summary>
+        internal Func<string, Task> BeforeRemove
+        {
+            set => Volatile.Write(ref _beforeRemove, value);
         }
 
         internal bool SetHooksRan => Volatile.Read(ref _beforeSet) == null && Volatile.Read(ref _afterSet) == null;
@@ -118,8 +125,14 @@ namespace TurboHTTP.Tests.Cache
                 await after();
         }
 
-        public Task RemoveAsync(string key, CancellationToken cancellationToken = default)
-            => _inner.RemoveAsync(key, cancellationToken);
+        public async Task RemoveAsync(string key, CancellationToken cancellationToken = default)
+        {
+            var hook = Volatile.Read(ref _beforeRemove);
+            if (hook != null)
+                await hook(key);
+
+            await _inner.RemoveAsync(key, cancellationToken);
+        }
 
         public Task ClearAsync(CancellationToken cancellationToken = default)
             => _inner.ClearAsync(cancellationToken);

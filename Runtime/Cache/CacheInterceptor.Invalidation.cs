@@ -136,7 +136,7 @@ namespace TurboHTTP.Cache
         // targetKey: the unpartitioned base key of the target.
         private void QueueTargetInvalidation(string targetKey, DateTime invalidatedAtUtc, List<Task> invalidations)
         {
-            QueueBaseKeyInvalidation(targetKey, invalidatedAtUtc, invalidations, reportFailures: true);
+            QueueBaseKeyInvalidation(targetKey, invalidatedAtUtc, invalidations, _backgroundWorkToken, reportFailures: true);
             if (_policy.PartitionKeyProvider == null)
                 return;
 
@@ -145,7 +145,7 @@ namespace TurboHTTP.Cache
             _invalidations.RecordAllPartitions(
                 PartitionKeyPrefix + AllPartitionsToken + " " + targetKey, invalidatedAtUtc);
             foreach (var baseKey in FindPartitionedBaseKeys(targetKey))
-                QueueBaseKeyInvalidation(baseKey, invalidatedAtUtc, invalidations, reportFailures: true);
+                QueueBaseKeyInvalidation(baseKey, invalidatedAtUtc, invalidations, _backgroundWorkToken, reportFailures: true);
         }
 
         // Pending mutations first: a store that ends in between has registered its key in the index by then.
