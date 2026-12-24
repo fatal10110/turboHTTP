@@ -539,7 +539,9 @@ namespace TurboHTTP.WebSocket
                 int read;
                 if (missing >= _receiveBuffer.Length)
                 {
-                    read = await stream.ReadAsync(payload, offset + received, missing, ct).ConfigureAwait(false);
+                    read = await stream.ReadAsync(
+                        new Memory<byte>(payload, offset + received, missing),
+                        ct).ConfigureAwait(false);
                     if (read > 0)
                         MarkBytesReceived();
                 }
