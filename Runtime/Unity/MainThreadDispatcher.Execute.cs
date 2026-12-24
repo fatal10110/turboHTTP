@@ -106,34 +106,14 @@ namespace TurboHTTP.Unity
             Action action,
             CancellationToken cancellationToken = default)
         {
-            if (action == null) throw new ArgumentNullException(nameof(action));
-            if (cancellationToken.IsCancellationRequested)
-                return Task.FromCanceled(cancellationToken);
+            var refused = RefuseCall(action, cancellationToken);
+            if (refused != null)
+                return refused;
 
-            var initFailure = TryEnsureInitialized();
-            if (initFailure != null)
-                return Task.FromException(initFailure);
-
-            // Inline main-thread work touches neither the queue nor the instance, so it runs in every
-            // lifecycle state; only queued work is rejected after quit or reload (#967).
             if (SettingsSnapshot.AllowInlineExecutionOnMainThread && IsMainThread())
-            {
-                try
-                {
-                    action();
-                    return Task.CompletedTask;
-                }
-                catch (Exception ex)
-                {
-                    return Task.FromException(ex);
-                }
-            }
+                return RunInline(action);
 
-            var unavailable = GetUnavailableException();
-            if (unavailable != null)
-                return Task.FromException(unavailable);
-
-            return ExecuteQueuedAsync(action, cancellationToken, MainThreadDispatcherWorkKind.User);
+            return QueueUnlessTerminal(action, cancellationToken, MainThreadDispatcherWorkKind.User);
         }
 
         /// <summary>
@@ -216,32 +196,14 @@ namespace TurboHTTP.Unity
             CancellationToken cancellationToken,
             bool lifecycle)
         {
-            if (action == null) throw new ArgumentNullException(nameof(action));
-            if (cancellationToken.IsCancellationRequested)
-                return Task.FromCanceled(cancellationToken);
-
-            var initFailure = TryEnsureInitialized();
-            if (initFailure != null)
-                return Task.FromException(initFailure);
+            var refused = RefuseCall(action, cancellationToken);
+            if (refused != null)
+                return refused;
 
             if (IsMainThread() && (State != MainThreadDispatcherLifecycleState.Ready || !IsPlaying()))
-            {
-                try
-                {
-                    action();
-                    return Task.CompletedTask;
-                }
-                catch (Exception ex)
-                {
-                    return Task.FromException(ex);
-                }
-            }
+                return RunInline(action);
 
-            var unavailable = GetUnavailableException();
-            if (unavailable != null)
-                return Task.FromException(unavailable);
-
-            return ExecuteQueuedAsync(action, cancellationToken, MainThreadDispatcherWorkKind.User, lifecycle);
+            return QueueUnlessTerminal(action, cancellationToken, MainThreadDispatcherWorkKind.User, lifecycle);
         }
 
         /// <summary>
@@ -252,32 +214,14 @@ namespace TurboHTTP.Unity
             Action action,
             CancellationToken cancellationToken = default)
         {
-            if (action == null) throw new ArgumentNullException(nameof(action));
-            if (cancellationToken.IsCancellationRequested)
-                return Task.FromCanceled(cancellationToken);
-
-            var initFailure = TryEnsureInitialized();
-            if (initFailure != null)
-                return Task.FromException(initFailure);
+            var refused = RefuseCall(action, cancellationToken);
+            if (refused != null)
+                return refused;
 
             if (IsMainThread())
-            {
-                try
-                {
-                    action();
-                    return Task.CompletedTask;
-                }
-                catch (Exception ex)
-                {
-                    return Task.FromException(ex);
-                }
-            }
+                return RunInline(action);
 
-            var unavailable = GetUnavailableException();
-            if (unavailable != null)
-                return Task.FromException(unavailable);
-
-            return ExecuteQueuedAsync(action, cancellationToken, MainThreadDispatcherWorkKind.Control);
+            return QueueUnlessTerminal(action, cancellationToken, MainThreadDispatcherWorkKind.Control);
         }
 
         /// <summary>
@@ -300,31 +244,7 @@ namespace TurboHTTP.Unity
             Action<T> releaseAbandoned,
             CancellationToken cancellationToken)
         {
-            if (func == null) throw new ArgumentNullException(nameof(func));
-            if (cancellationToken.IsCancellationRequested)
-                return Task.FromCanceled<T>(cancellationToken);
-
-            var initFailure = TryEnsureInitialized();
-            if (initFailure != null)
-                return Task.FromException<T>(initFailure);
-
-            if (SettingsSnapshot.AllowInlineExecutionOnMainThread && IsMainThread())
-            {
-                try
-                {
-                    return Task.FromResult(func());
-                }
-                catch (Exception ex)
-                {
-                    return Task.FromException<T>(ex);
-                }
-            }
-
-            var unavailable = GetUnavailableException();
-            if (unavailable != null)
-                return Task.FromException<T>(unavailable);
-
-            return ExecuteQueuedAsync(func, releaseAbandoned, cancellationToken, MainThreadDispatcherWorkKind.User);
+            return ExecuteCoreAsync(func, releaseAbandoned, cancellationToken, MainThreadDispatcherWorkKind.User);
         }
 
         /// <summary>
@@ -338,6 +258,55 @@ namespace TurboHTTP.Unity
             Func<T> func,
             Action<T> releaseAbandoned,
             CancellationToken cancellationToken)
+        {
+            return ExecuteCoreAsync(func, releaseAbandoned, cancellationToken, MainThreadDispatcherWorkKind.Control);
+        }
+
+        // The checks every Action method makes first. Null when the call goes on: the caller then decides whether to
+        // run inline, on the state the initialization left.
+        private static Task RefuseCall(Action action, CancellationToken cancellationToken)
+        {
+            if (action == null) throw new ArgumentNullException(nameof(action));
+            if (cancellationToken.IsCancellationRequested)
+                return Task.FromCanceled(cancellationToken);
+
+            var initFailure = TryEnsureInitialized();
+            return initFailure != null ? Task.FromException(initFailure) : null;
+        }
+
+        // Inline main-thread work touches neither the queue nor the instance, so it runs in every
+        // lifecycle state; only queued work is rejected after quit or reload (#967).
+        private static Task RunInline(Action action)
+        {
+            try
+            {
+                action();
+                return Task.CompletedTask;
+            }
+            catch (Exception ex)
+            {
+                return Task.FromException(ex);
+            }
+        }
+
+        private static Task QueueUnlessTerminal(
+            Action action,
+            CancellationToken cancellationToken,
+            MainThreadDispatcherWorkKind workKind,
+            bool lifecycle = false)
+        {
+            var unavailable = GetUnavailableException();
+            return unavailable != null
+                ? Task.FromException(unavailable)
+                : ExecuteQueuedAsync(action, cancellationToken, workKind, lifecycle);
+        }
+
+        // Both value-producing methods: they differ only in the lane their queued work takes.
+        private static Task<T> ExecuteCoreAsync<T>(
+            Func<T> func,
+            Action<T> releaseAbandoned,
+            CancellationToken cancellationToken,
+            MainThreadDispatcherWorkKind workKind)
         {
             if (func == null) throw new ArgumentNullException(nameof(func));
             if (cancellationToken.IsCancellationRequested)
@@ -363,7 +332,7 @@ namespace TurboHTTP.Unity
             if (unavailable != null)
                 return Task.FromException<T>(unavailable);
 
-            return ExecuteQueuedAsync(func, releaseAbandoned, cancellationToken, MainThreadDispatcherWorkKind.Control);
+            return ExecuteQueuedAsync(func, releaseAbandoned, cancellationToken, workKind);
         }
 
         /// <summary>
