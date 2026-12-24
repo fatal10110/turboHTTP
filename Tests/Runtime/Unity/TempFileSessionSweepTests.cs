@@ -51,7 +51,7 @@ namespace TurboHTTP.Tests.UnityModule
 
             var deleted = UnityTempFileManager.SweepStaleSessions(
                 _root,
-                Own,
+                session => session == Own,
                 marker => Path.GetFileName(marker) == Dead + ".owner");
 
             Assert.AreEqual(3, deleted);
