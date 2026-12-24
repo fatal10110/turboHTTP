@@ -59,6 +59,11 @@ namespace TurboHTTP.Core
         // it whether the timeout it replaces is still the one the request has (#979). Written with Timeout.
         private int _timeoutRevision;
 
+        // Trailer names of the body that this request does not send (#1863), or null. They are kept here because the
+        // body, which holds the trailers, may be shared with the requests of the hops before. Written like
+        // _hasManagedTrailerHeader: by the constructor and by the caller's mutators before the send.
+        private IReadOnlyList<string> _withheldTrailerNames;
+
         // The one pipeline stage that may change this request in place instead of copying it (#785), see
         // HandOffTo. Null for every request a caller creates. Written and matched on the flow that dispatches the
         // request: HandOffTo is followed at once by the call of that stage, whose first statement takes it.
@@ -91,6 +96,13 @@ namespace TurboHTTP.Core
 
         /// <summary>Changes whenever <see cref="Timeout"/> is set; copies that keep the timeout keep it too.</summary>
         internal int TimeoutRevision => _timeoutRevision;
+
+        /// <summary>
+        /// The trailer names this request neither announces nor sends, whatever its body declares or its provider
+        /// returns (case-insensitive); null when there are none. A redirect to another origin sets them (#1863), and
+        /// every copy of the request keeps them. <see cref="WithRequestTrailers"/> clears them.
+        /// </summary>
+        internal IReadOnlyList<string> WithheldTrailerNames => _withheldTrailerNames;
 
         /// <summary>
         /// User-provided key-value metadata attached to this request.
@@ -177,7 +189,8 @@ namespace TurboHTTP.Core
             UHttpRequestBody content,
             bool ownsContent,
             TimeSpan? timeout,
-            IReadOnlyDictionary<string, object> metadata)
+            IReadOnlyDictionary<string, object> metadata,
+            IReadOnlyList<string> withheldTrailerNames = null)
             : this(
                 method,
                 uri ?? throw new ArgumentNullException(nameof(uri)),
@@ -189,7 +202,8 @@ namespace TurboHTTP.Core
                     ? new Dictionary<string, object>(metadata)
                     : new Dictionary<string, object>(),
                 timeoutExplicit: false,
-                timeoutRevision: 0)
+                timeoutRevision: 0,
+                withheldTrailerNames)
         {
         }
 
@@ -204,7 +218,8 @@ namespace TurboHTTP.Core
             TimeSpan timeout,
             Dictionary<string, object> ownedMetadata,
             bool timeoutExplicit,
-            int timeoutRevision)
+            int timeoutRevision,
+            IReadOnlyList<string> withheldTrailerNames)
         {
             Method = method;
             Uri = uri;
@@ -215,6 +230,7 @@ namespace TurboHTTP.Core
             _metadata = ownedMetadata;
             _timeoutExplicit = timeoutExplicit;
             _timeoutRevision = timeoutRevision;
+            _withheldTrailerNames = withheldTrailerNames;
             _hasManagedTrailerHeader = _content != null && _content.TrailerProvider != null ? 1 : 0;
             if (_hasManagedTrailerHeader != 0)
                 SyncManagedTrailerHeader();
@@ -235,7 +251,8 @@ namespace TurboHTTP.Core
                 Timeout,
                 new Dictionary<string, object>(_metadata),
                 _timeoutExplicit,
-                _timeoutRevision);
+                _timeoutRevision,
+                _withheldTrailerNames);
         }
 
         /// <summary>
@@ -453,6 +470,8 @@ namespace TurboHTTP.Core
             ValidateDeclaredTrailerNames(declaredNames);
 
             Content.SetRequestTrailers(declaredNames, provider);
+            // Trailers set on a redirect hop are meant for that hop, like a header set on it.
+            _withheldTrailerNames = null;
             Interlocked.Exchange(ref _hasManagedTrailerHeader, 1);
             SyncManagedTrailerHeader();
             return this;
@@ -672,7 +691,8 @@ namespace TurboHTTP.Core
                 Content,
                 ownsContent: false,
                 _timeoutExplicit ? Timeout : defaultTimeout,
-                _metadata)
+                _metadata,
+                _withheldTrailerNames)
             {
                 _timeoutExplicit = _timeoutExplicit
             };
@@ -856,7 +876,8 @@ namespace TurboHTTP.Core
                 timeout,
                 new Dictionary<string, object>(_metadata),
                 _timeoutExplicit,
-                timeoutRevision);
+                timeoutRevision,
+                _withheldTrailerNames);
         }
 
         internal static UHttpRequest CreateDerived(
@@ -882,14 +903,16 @@ namespace TurboHTTP.Core
         /// The request that follows this one in a redirect chain (#805). It takes <paramref name="ownedHeaders"/>
         /// and <paramref name="ownedMetadata"/> without copying them: pass fresh copies and keep no reference to
         /// either. With <paramref name="shareContent"/> it sends the body of this request, which stays its owner
-        /// (<see cref="TakeSharedContentFrom"/>); without, it has no body.
+        /// (<see cref="TakeSharedContentFrom"/>); without, it has no body. The follow-up sends none of the trailers in
+        /// <paramref name="withheldTrailerNames"/> (<see cref="WithheldTrailerNames"/>); the shared body does not change.
         /// </summary>
         internal UHttpRequest CreateFollowUp(
             HttpMethod method,
             Uri uri,
             HttpHeaders ownedHeaders,
             Dictionary<string, object> ownedMetadata,
-            bool shareContent)
+            bool shareContent,
+            IReadOnlyList<string> withheldTrailerNames)
         {
             if (uri == null)
                 throw new ArgumentNullException(nameof(uri));
@@ -903,7 +926,8 @@ namespace TurboHTTP.Core
                 Timeout,
                 ownedMetadata,
                 timeoutExplicit: false,
-                _timeoutRevision);
+                _timeoutRevision,
+                withheldTrailerNames);
         }
 
         /// <summary>
@@ -1020,14 +1044,14 @@ namespace TurboHTTP.Core
                 return;
             }
 
-            var declaredNames = _content.DeclaredTrailerNames;
-            if (declaredNames == null || declaredNames.Count == 0)
+            var value = BuildDeclaredTrailerHeaderValue(_content.DeclaredTrailerNames, _withheldTrailerNames);
+            if (value == null)
             {
                 _headers.Remove("Trailer");
                 return;
             }
 
-            _headers.Set("Trailer", BuildDeclaredTrailerHeaderValue(declaredNames));
+            _headers.Set("Trailer", value);
         }
 
         private static void ValidateDeclaredTrailerNames(IReadOnlyList<string> declaredNames)
@@ -1050,24 +1074,33 @@ namespace TurboHTTP.Core
             }
         }
 
-        private static string BuildDeclaredTrailerHeaderValue(IReadOnlyList<string> declaredNames)
+        // Null when no name remains.
+        private static string BuildDeclaredTrailerHeaderValue(
+            IReadOnlyList<string> declaredNames,
+            IReadOnlyList<string> withheldNames)
         {
-            if (declaredNames == null || declaredNames.Count == 0)
-                return string.Empty;
+            if (declaredNames == null)
+                return null;
 
-            if (declaredNames.Count == 1)
-                return declaredNames[0];
-
-            var builder = new StringBuilder();
+            string single = null;
+            StringBuilder builder = null;
             for (int i = 0; i < declaredNames.Count; i++)
             {
-                if (i > 0)
-                    builder.Append(", ");
+                var name = declaredNames[i];
+                if (SensitiveHeaders.IsListed(withheldNames, name))
+                    continue;
 
-                builder.Append(declaredNames[i]);
+                if (single == null)
+                {
+                    single = name;
+                    continue;
+                }
+
+                builder ??= new StringBuilder(single);
+                builder.Append(", ").Append(name);
             }
 
-            return builder.ToString();
+            return builder?.ToString() ?? single;
         }
 
         private static void ValidateTrailerFieldName(string name)
