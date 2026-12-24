@@ -192,6 +192,7 @@ namespace TurboHTTP.Tests.Observability
             Assert.IsEmpty(interceptors);
         }
 
+#if UNITY_EDITOR // the registration is compiled only in the Editor (#1060)
         [Test]
         public void Hook_ObservabilityRegistration_AppendsMonitorOnce()
         {
@@ -212,6 +213,7 @@ namespace TurboHTTP.Tests.Observability
             Assert.IsTrue(EditorMonitorHook.TryAppend(disabled));
             Assert.AreEqual(1, disabled.Count);
         }
+#endif
 
         [Test]
         public void Hook_ThrowingFactory_DoesNotBreakConstruction()

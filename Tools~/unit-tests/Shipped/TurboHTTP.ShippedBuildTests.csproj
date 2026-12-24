@@ -28,6 +28,9 @@
     <Compile Include="$(RepoRoot)Tests/Editor/ShippedFriendAssembliesTests.cs" />
     <Compile Include="$(RepoRoot)Tests/Runtime/Transport/Tls/TestTrustAnchorSeamTests.cs" />
     <Compile Include="$(RepoRoot)Tests/Runtime/Transport/Tls/ChainValidationTestCertificates.cs" />
+    <!-- The Editor-only monitor registration must be absent from a release player (#1060). -->
+    <Compile Include="$(RepoRoot)Tests/Runtime/Observability/MonitorRegistrationScopeTests.cs" />
+    <Compile Include="$(RepoRoot)Tests/Runtime/AssertAsync.cs" />
   </ItemGroup>
   <ItemGroup>
     <!-- Every TurboHTTP assembly the variant built; the friend-list test loads them by name. -->
