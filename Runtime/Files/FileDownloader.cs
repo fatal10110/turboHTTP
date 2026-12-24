@@ -73,6 +73,23 @@ namespace TurboHTTP.Files
         public bool EnableResume { get; set; } = true;
 
         /// <summary>
+        /// Caller-chosen name of the resource, used instead of the URL to decide whether a partial
+        /// may be resumed. Set it when the URL of one file changes between attempts, for example a
+        /// signed URL with a new signature or expiry each time. <c>null</c> or empty means unset:
+        /// only a partial started with the same URL is resumed. Defaults to <c>null</c>.
+        /// <para>The key must identify exactly one resource, such as an object's bucket and path or
+        /// a content id. Strong validators are unique only within one resource (RFC 9110 section
+        /// 8.8.1), so two files that share a key, a destination and a validator could be spliced
+        /// into one. The server must still repeat the stored strong validator; set
+        /// <see cref="ExpectedSha256"/> as well when the hash is known.</para>
+        /// <para>Keys are compared exactly (case-sensitively). A partial started with a key is
+        /// resumed only with that key, and one started without a key only without one. The key is
+        /// stored next to the partial as a SHA-256 hash, never as text, and is not sent to the
+        /// server. It has no effect when <see cref="EnableResume"/> is <c>false</c>.</para>
+        /// </summary>
+        public string ResumeKey { get; set; }
+
+        /// <summary>
         /// Flush the complete <c>.part</c> file to stable storage before it is renamed to the
         /// destination. Defaults to <c>true</c>.
         /// <para>Durability: with <c>true</c>, the file's bytes are written through the operating
@@ -212,7 +229,8 @@ namespace TurboHTTP.Files
         private const int DownloadBufferSize = StreamingFileWriter.TransferBufferSize;
         private const int MaxValidatorLength = 1024;
 
-        // The sidecar is "<validator>\n<SHA-256 hex of the request URL>" (#1027): room for both lines.
+        // The sidecar is "<validator>\n<SHA-256 hex of the request URL>" (#1027), or with a resume key
+        // "<validator>\nkey:<SHA-256 hex of the key>" (#1498): room for both lines.
         private const int MaxValidatorRecordLength = MaxValidatorLength + 128;
 
         // Shortest time between two progress reports of a running body (100 ms), in Stopwatch ticks (#1023).
@@ -220,6 +238,12 @@ namespace TurboHTTP.Files
 
         /// <summary>Suffix of the in-progress file written next to the destination.</summary>
         internal const string PartFileSuffix = ".part";
+
+        /// <summary>
+        /// Marks a sidecar bound to <see cref="DownloadOptions.ResumeKey"/>, so that a key equal to
+        /// a URL never matches a sidecar bound to that URL, and the other way round (#1498).
+        /// </summary>
+        private const string ResumeKeyRecordPrefix = "key:";
 
         /// <summary>Suffix of the sidecar holding the partial's strong validator (sent as If-Range).</summary>
         internal const string ValidatorFileSuffix = ".part.validator";
@@ -304,14 +328,16 @@ namespace TurboHTTP.Files
         /// and never touches an existing complete file there.</para>
         /// <para>With <see cref="DownloadOptions.EnableResume"/>, the strong validator of the
         /// response (strong <c>ETag</c>, or a strong <c>Last-Modified</c>) and a hash of
-        /// <paramref name="url"/> are kept in <c>destinationPath + ".part.validator"</c>, and a later
-        /// call with the same URL resumes the partial with <c>Range</c> + <c>If-Range</c> and
+        /// <paramref name="url"/> (or of <see cref="DownloadOptions.ResumeKey"/> when it is set) are
+        /// kept in <c>destinationPath + ".part.validator"</c>, and a later call with the same URL (or
+        /// the same key) resumes the partial with <c>Range</c> + <c>If-Range</c> and
         /// <c>Accept-Encoding: identity</c>. A changed resource (200), a 416, or a 206 whose
         /// <c>Content-Range</c> does not continue the partial or that does not repeat the stored
         /// validator restarts the download from scratch. Error responses (4xx/5xx) throw and leave
         /// every file untouched; any other failure of a resumed transfer except cancellation and
         /// timeout discards the partial. Partials without a strong validator, or recorded for
-        /// another URL, are not resumed; a validator that cannot be written only disables resume.
+        /// another URL or key, are not resumed; a validator that cannot be written only disables
+        /// resume.
         /// Resumable downloads are not transparently decoded by a decompression interceptor: a
         /// server that sends a content-coded body despite <c>Accept-Encoding: identity</c> has its
         /// bytes saved as sent.</para>
@@ -460,8 +486,8 @@ namespace TurboHTTP.Files
             if (!session.EnableResume || !File.Exists(session.PartPath))
                 return;
 
-            // Only a partial started for this same URL is resumed (#1027).
-            string ifRange = TryReadValidator(session.ValidatorPath, session.Url);
+            // Only a partial started for this same URL (#1027), or this same resume key (#1498), is resumed.
+            string ifRange = TryReadValidator(session.ValidatorPath, session.Url, session.ResumeKey);
             long existingSize = 0;
             if (ifRange != null)
                 existingSize = new FileInfo(session.PartPath).Length;
@@ -758,14 +784,16 @@ namespace TurboHTTP.Files
                 if (existingSize == 0)
                 {
                     // The partial is now truncated and belongs to the new
-                    // representation: record its strong validator and URL before
-                    // writing its bytes, so an interrupted download resumes only
-                    // against the same representation of the same URL. No strong
-                    // validator, or a sidecar that cannot be written: not resumed.
+                    // representation: record its strong validator and URL (or resume
+                    // key) before writing its bytes, so an interrupted download
+                    // resumes only against the same representation of the same URL
+                    // (or key). No strong validator, or a sidecar that cannot be
+                    // written: not resumed.
                     WriteValidatorBestEffort(
                         session.ValidatorPath,
                         session.EnableResume ? SelectStrongValidator(response.Headers) : null,
-                        session.Url);
+                        session.Url,
+                        session.ResumeKey);
                 }
 
                 await StreamingFileWriter.CopyAsync(
@@ -995,20 +1023,32 @@ namespace TurboHTTP.Files
 
         /// <summary>
         /// The validator sidecar's content: the strong validator, a line feed, and the lowercase
-        /// hex SHA-256 of the request URL the partial was started for (#1027). The URL itself is
-        /// not stored, so a signed query string never reaches the disk.
+        /// hex SHA-256 of the request URL the partial was started for (#1027). With a
+        /// <paramref name="resumeKey"/>, the prefix <c>key:</c> and the hash of the key replace the
+        /// hash of the URL (#1498). Neither the URL nor the key is stored, so a signed query string
+        /// never reaches the disk.
         /// </summary>
-        internal static string CreateValidatorRecord(string validator, string url)
+        internal static string CreateValidatorRecord(string validator, string url, string resumeKey = null)
         {
-            return validator + "\n" + HashUrl(url);
+            return validator + "\n" + CreateBinding(url, resumeKey);
         }
 
-        private static string HashUrl(string url)
+        /// <summary>
+        /// The sidecar's second line: what the partial is bound to. An empty key counts as not set.
+        /// </summary>
+        private static string CreateBinding(string url, string resumeKey)
+        {
+            return string.IsNullOrEmpty(resumeKey)
+                ? HashText(url)
+                : ResumeKeyRecordPrefix + HashText(resumeKey);
+        }
+
+        private static string HashText(string text)
         {
             // IncrementalHash, like the checksum path: no CryptoConfig name lookup for stripping to break.
             using (var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
             {
-                sha256.AppendData(Encoding.UTF8.GetBytes(url));
+                sha256.AppendData(Encoding.UTF8.GetBytes(text));
                 return ToHexLower(sha256.GetHashAndReset());
             }
         }
@@ -1019,11 +1059,12 @@ namespace TurboHTTP.Files
         }
 
         /// <summary>
-        /// Reads the strong validator recorded for <paramref name="url"/>; null when the sidecar is
-        /// missing, unreadable, malformed, from an older format without a URL, or recorded for
-        /// another URL. Any null means the partial is not resumed.
+        /// Reads the strong validator recorded for <paramref name="resumeKey"/>, or for
+        /// <paramref name="url"/> when no key is set; null when the sidecar is missing, unreadable,
+        /// malformed, from an older format without a URL, or recorded for another URL or key. Any
+        /// null means the partial is not resumed.
         /// </summary>
-        private static string TryReadValidator(string validatorPath, string url)
+        private static string TryReadValidator(string validatorPath, string url, string resumeKey)
         {
             try
             {
@@ -1034,7 +1075,10 @@ namespace TurboHTTP.Files
                 var record = File.ReadAllText(validatorPath);
                 int newline = record.IndexOf('\n');
                 if (newline <= 0 ||
-                    !string.Equals(record.Substring(newline + 1), HashUrl(url), StringComparison.Ordinal))
+                    !string.Equals(
+                        record.Substring(newline + 1),
+                        CreateBinding(url, resumeKey),
+                        StringComparison.Ordinal))
                 {
                     return null;
                 }
@@ -1061,7 +1105,11 @@ namespace TurboHTTP.Files
         /// (a path over the platform limit, a directory or a read-only entry in the way, a full
         /// disk) leaves no sidecar behind and the download continues without resume (#1021).
         /// </summary>
-        private static void WriteValidatorBestEffort(string validatorPath, string validator, string url)
+        private static void WriteValidatorBestEffort(
+            string validatorPath,
+            string validator,
+            string url,
+            string resumeKey)
         {
             if (validator == null)
             {
@@ -1074,14 +1122,14 @@ namespace TurboHTTP.Files
                 // Exclusive create after the unlink, like the partial (#1497): a link planted at
                 // the sidecar path fails the write instead of truncating its target.
                 File.Delete(validatorPath);
-                byte[] record = Utf8NoBom.GetBytes(CreateValidatorRecord(validator, url));
+                byte[] record = Utf8NoBom.GetBytes(CreateValidatorRecord(validator, url, resumeKey));
                 using (var stream = new FileStream(validatorPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     stream.Write(record, 0, record.Length);
             }
             catch (IOException)
             {
                 // Includes PathTooLongException and DirectoryNotFoundException. A half-written
-                // record fails the URL-hash check on read even if this delete fails too.
+                // record fails the hash check on read even if this delete fails too.
                 TryDeleteFile(validatorPath);
             }
             catch (UnauthorizedAccessException)
@@ -1409,6 +1457,7 @@ namespace TurboHTTP.Files
                 PartPath = destinationPath + PartFileSuffix;
                 ValidatorPath = destinationPath + ValidatorFileSuffix;
                 EnableResume = options.EnableResume;
+                ResumeKey = options.ResumeKey;
                 Progress = options.Progress;
                 ExpectedMd5 = options.ExpectedMd5;
                 ExpectedSha256 = options.ExpectedSha256;
@@ -1427,6 +1476,10 @@ namespace TurboHTTP.Files
             internal string PartPath { get; }
             internal string ValidatorPath { get; }
             internal bool EnableResume { get; }
+
+            /// <summary><see cref="DownloadOptions.ResumeKey"/>; null or empty when unset. Never logged or stored as text.</summary>
+            internal string ResumeKey { get; }
+
             internal IProgress<DownloadProgress> Progress { get; }
             internal string ExpectedMd5 { get; }
             internal string ExpectedSha256 { get; }

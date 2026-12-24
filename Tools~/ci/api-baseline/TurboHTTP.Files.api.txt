@@ -11,6 +11,7 @@ public class TurboHTTP.Files.DownloadOptions
   public long MaxBytes { get; set; }
   public string ExpectedMd5 { get; set; }
   public string ExpectedSha256 { get; set; }
+  public string ResumeKey { get; set; }
 public class TurboHTTP.Files.DownloadProgress
   public .ctor()
   public System.TimeSpan Elapsed { get; set; }
