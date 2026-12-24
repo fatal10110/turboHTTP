@@ -31,6 +31,9 @@ namespace TurboHTTP.Tests.Cache
 
         internal int ReplaceAttempts => Volatile.Read(ref _replaceAttempts);
 
+        /// <summary>The key of the response stored last; a test removes it the way a storage evicts an entry.</summary>
+        internal string LastStoredKey { get; private set; }
+
         internal bool RefuseReplacements { get; set; }
 
         internal bool FailReplacements { get; set; }
@@ -86,7 +89,10 @@ namespace TurboHTTP.Tests.Cache
         }
 
         public Task SetAsync(string key, CacheEntry entry, CancellationToken cancellationToken = default)
-            => _inner.SetAsync(key, entry, cancellationToken);
+        {
+            LastStoredKey = key;
+            return _inner.SetAsync(key, entry, cancellationToken);
+        }
 
         public Task RemoveAsync(string key, CancellationToken cancellationToken = default)
             => _inner.RemoveAsync(key, cancellationToken);

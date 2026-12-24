@@ -13,11 +13,12 @@ namespace TurboHTTP.Cache
     // compare-and-replace, and every change keeps this rule: a stored Vary variant is listed, or the mutation that
     // stored it has yet to list it. It holds because
     //  - a variant is stored first and listed next, with a retry when the record changed in between;
-    //  - a variant leaves the record only if it was removed from storage after the record was read. Another interceptor
-    //    that stores it again after that removal also writes the record again, so the replacement fails;
+    //  - a variant leaves the record only if it was removed from storage, or found missing there, after the record was
+    //    read. Another interceptor that stores it again after that also writes the record again, so the replacement fails;
     //  - every written record has an ETag of its own, so a record written again with the same variants is not taken for
     //    the one that was read.
-    // A listed variant that is not stored is harmless: a lookup misses it and a later mutation drops it.
+    // A listed variant that storage no longer holds would take the place of a live one under the variant bound. The lookup
+    // that misses it remembers it in VariantBucket.MissingKeys, and the next mutation neither loads nor lists it.
     public sealed partial class CacheInterceptor
     {
         // Each failed attempt means that another interceptor changed the record. The bound only stops a storage that
@@ -28,6 +29,7 @@ namespace TurboHTTP.Cache
         private sealed class SharedVariantRecord
         {
             private HashSet<string> _removedKeys;
+            private HashSet<string> _missingKeys;
             private RecordedVariant? _stored;
             private string _storedKey;
 
@@ -45,6 +47,7 @@ namespace TurboHTTP.Cache
                 Record = record;
                 Variants = variants;
                 IsCurrent = true;
+                _missingKeys?.Clear();
             }
 
             public void Invalidate() => IsCurrent = false;
@@ -62,6 +65,7 @@ namespace TurboHTTP.Cache
             public void MarkStored(string baseKey, in PreparedCacheEntry prepared)
             {
                 _removedKeys?.Remove(prepared.Entry.Key);
+                _missingKeys?.Remove(prepared.Entry.Key);
                 if (string.IsNullOrEmpty(prepared.Signature))
                     return;
 
@@ -71,8 +75,14 @@ namespace TurboHTTP.Cache
 
             public bool IsRemoved(string storageKey) => _removedKeys != null && _removedKeys.Contains(storageKey);
 
+            // Holds for the current Record only: another interceptor may store the variant again and list it.
+            public void MarkMissing(string storageKey) =>
+                (_missingKeys ??= new HashSet<string>(StringComparer.Ordinal)).Add(storageKey);
+
+            public bool IsMissing(string storageKey) => _missingKeys != null && _missingKeys.Contains(storageKey);
+
             // The variants to list, least recently stored first, or null for none: those of the record this mutation did
-            // not remove, those only the index knows (the storage evicted the record, or an earlier write failed), then
+            // not remove or find missing, those only the index knows (the storage evicted the record, or an earlier write failed), then
             // the one this mutation stored.
             public List<RecordedVariant> Merge(string baseKey, List<RecordedVariant> indexed)
             {
@@ -100,7 +110,8 @@ namespace TurboHTTP.Cache
 
                 for (int i = 0; i < source.Count; i++)
                 {
-                    if (!IsRemoved(BuildStorageKey(baseKey, source[i].VaryKey)) && listed.Add(source[i].VaryKey))
+                    var storageKey = BuildStorageKey(baseKey, source[i].VaryKey);
+                    if (!IsRemoved(storageKey) && !IsMissing(storageKey) && listed.Add(source[i].VaryKey))
                         merged.Add(source[i]);
                 }
             }
@@ -124,12 +135,61 @@ namespace TurboHTTP.Cache
                 var record = await _policy.Storage.GetAsync(BuildVariantRecordKey(baseKey), cancellationToken)
                     .ConfigureAwait(false);
                 shared.SetCurrent(record, ParseVariantRecord(record));
-                return true;
             }
             catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
             {
                 TurboDiagnostics.Log("[TurboHTTP][Cache] Variant record read failed", ex);
                 return false;
+            }
+
+            await MarkMissingVariantsAsync(baseKey, shared, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+
+        // Looks again, now that the record is read, for the variants a lookup found missing: one that is still missing may
+        // leave the record, one that was stored again stays. Nothing is removed here, so a variant another interceptor
+        // stored since the lookup is kept.
+        private async Task MarkMissingVariantsAsync(
+            string baseKey,
+            SharedVariantRecord shared,
+            CancellationToken cancellationToken)
+        {
+            HashSet<string> unlisted;
+            lock (_indexLock)
+            {
+                if (!_variantIndex.TryGetValue(baseKey, out var bucket) || bucket.MissingKeys == null)
+                    return;
+
+                unlisted = new HashSet<string>(bucket.MissingKeys, StringComparer.Ordinal);
+            }
+
+            for (int i = 0; shared.Variants != null && i < shared.Variants.Count; i++)
+            {
+                var storageKey = BuildStorageKey(baseKey, shared.Variants[i].VaryKey);
+                if (!unlisted.Remove(storageKey))
+                    continue;
+
+                try
+                {
+                    if (await _metadataStorage.GetMetadataAsync(storageKey, cancellationToken).ConfigureAwait(false) == null)
+                        shared.MarkMissing(storageKey);
+                }
+                catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
+                {
+                    TurboDiagnostics.Log("[TurboHTTP][Cache] Check of a missing variant failed; it stays listed", ex);
+                }
+            }
+
+            // Keys the record no longer lists need no further check. The others are kept until then: this mutation may
+            // end without writing the record.
+            lock (_indexLock)
+            {
+                if (_variantIndex.TryGetValue(baseKey, out var bucket) && bucket.MissingKeys != null)
+                {
+                    bucket.MissingKeys.ExceptWith(unlisted);
+                    if (bucket.MissingKeys.Count == 0)
+                        bucket.MissingKeys = null;
+                }
             }
         }
 
@@ -274,6 +334,7 @@ namespace TurboHTTP.Cache
                 }
             }
 
+            TurboDiagnostics.Log("[TurboHTTP][Cache] Variant record removal was refused; the record stays");
             return null;
         }
     }

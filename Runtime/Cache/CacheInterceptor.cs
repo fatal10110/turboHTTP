@@ -402,6 +402,9 @@ namespace TurboHTTP.Cache
             // write of this bucket failed (#462): the record may miss a variant the bucket lists, so an index-only
             // eviction removes the bucket's variants instead of leaving them untracked (#1593).
             public bool RecordStale;
+            // Vary storage keys a lookup found missing from storage while a shared record may still list them, or null.
+            // Never in StorageKeys too. Only with ICacheMetadataStorage; at most _maxVariantsPerBaseKey (#1346).
+            public HashSet<string> MissingKeys;
         }
 
         private sealed class PendingMutationState
@@ -1227,7 +1230,7 @@ namespace TurboHTTP.Cache
 
                 if (entry == null)
                 {
-                    UnregisterStoredVariant(baseKey, storageKey);
+                    UnregisterStoredVariant(baseKey, storageKey, foundMissing: true);
                     continue;
                 }
 
@@ -1274,7 +1277,7 @@ namespace TurboHTTP.Cache
 
             if (entry == null)
             {
-                UnregisterStoredVariant(baseKey, lookup.StorageKey);
+                UnregisterStoredVariant(baseKey, lookup.StorageKey, foundMissing: true);
                 return default;
             }
 

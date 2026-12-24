@@ -466,6 +466,7 @@ namespace TurboHTTP.Cache
                 AddSignatureRefUnsafe(bucket, signature);
             }
 
+            bucket.MissingKeys?.Remove(storageKey);
             // Signature and vary key are empty together: an empty signature is the unvaried key.
             AddStorageKeyUnsafe(bucket, storageKey, varied: signature.Length != 0);
         }
@@ -899,7 +900,7 @@ namespace TurboHTTP.Cache
                     {
                         var storageKey = BuildStorageKey(baseKey, recorded[i].VaryKey);
                         // A key registered in this process is newer than the record.
-                        if (!bucket.StorageKeys.ContainsKey(storageKey))
+                        if (!bucket.StorageKeys.ContainsKey(storageKey) && (shared == null || !shared.IsMissing(storageKey)))
                             SetStorageKeySignatureUnsafe(bucket, storageKey, recorded[i].Signature);
                     }
                 }
@@ -1008,15 +1009,26 @@ namespace TurboHTTP.Cache
             }
         }
 
-        private void UnregisterStoredVariant(string baseKey, string storageKey)
+        // foundMissing: a lookup found the variant gone from storage. A shared record, which every mutation reads again,
+        // still lists it, so the key is remembered for the next mutation (#1346).
+        private void UnregisterStoredVariant(string baseKey, string storageKey, bool foundMissing = false)
         {
             lock (_indexLock)
             {
                 if (!_variantIndex.TryGetValue(baseKey, out var bucket))
                     return;
 
+                var varied = bucket.StorageKeys.TryGetValue(storageKey, out var node) && node != null;
                 if (!RemoveStorageKeyUnsafe(bucket, storageKey))
                     return;
+
+                if (foundMissing
+                    && varied
+                    && _metadataStorage != null
+                    && (bucket.MissingKeys?.Count ?? 0) < _maxVariantsPerBaseKey)
+                {
+                    (bucket.MissingKeys ??= new HashSet<string>(StringComparer.Ordinal)).Add(storageKey);
+                }
 
                 if (bucket.StorageKeys.Count == 0)
                     RemoveVariantBucketUnsafe(baseKey, bucket);

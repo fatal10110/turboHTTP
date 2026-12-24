@@ -140,6 +140,70 @@ namespace TurboHTTP.Tests.Cache
             Assert.AreEqual(fail ? 1 : CacheInterceptor.MaxSharedRecordAttempts, storage.ReplaceAttempts);
         });
 
+        [Test]
+        public void VariantEvictedByTheStorage_DoesNotDisplaceALiveOne() => AssertAsync.Run(async () =>
+        {
+            var storage = new ProbeCacheStorage();
+            var origin = new ProbeOrigin();
+            using var cache = origin.CreateCache(storage);
+            cache.MaxVariantsPerBaseKey = 4;
+            await origin.GetAsync(cache, "e0");
+            var evictedKey = storage.LastStoredKey;
+            for (int i = 1; i < 4; i++)
+                await origin.GetAsync(cache, "e" + i);
+
+            await storage.RemoveAsync(evictedKey);
+            await GetWithoutStoringAsync(origin, cache, "e0");
+            await origin.GetAsync(cache, "e4");
+
+            Assert.AreEqual(5, await storage.GetCountAsync(), "Four live variants and their record.");
+            for (int i = 1; i < 5; i++)
+                await AssertHitAsync(origin, cache, "e" + i);
+            await AssertPostInvalidatesAllAsync(origin, storage);
+        });
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void MissingVariantStoredAgainByAnother_IsKept(bool duringTheNextStore) => AssertAsync.Run(async () =>
+        {
+            var storage = new ProbeCacheStorage();
+            var origin = new ProbeOrigin();
+            using var first = origin.CreateCache(storage);
+            using var second = origin.CreateCache(storage);
+            await origin.GetAsync(first, "gzip");
+            var evictedKey = storage.LastStoredKey;
+            await origin.GetAsync(first, "br");
+            await storage.RemoveAsync(evictedKey);
+            await GetWithoutStoringAsync(origin, first, "gzip");
+
+            // The second interceptor stores gzip again: before the first one reads the record for its next store, or
+            // after the first one saw that gzip is still missing.
+            if (duringTheNextStore)
+                storage.BeforeReplace = () => origin.GetAsync(second, "gzip");
+            else
+                await origin.GetAsync(second, "gzip");
+            await origin.GetAsync(first, "deflate");
+
+            Assert.IsTrue(storage.BeforeReplaceRan);
+            Assert.AreEqual(4, await storage.GetCountAsync(), "Three variants and their record.");
+            await AssertHitAsync(origin, second, "gzip");
+            await AssertPostInvalidatesAllAsync(origin, storage);
+        });
+
+        private static async Task GetWithoutStoringAsync(ProbeOrigin origin, CacheInterceptor cache, string acceptEncoding)
+        {
+            var cacheControl = origin.CacheControl;
+            origin.CacheControl = "no-store";
+            await origin.GetAsync(cache, acceptEncoding);
+            origin.CacheControl = cacheControl;
+        }
+
+        private static async Task AssertHitAsync(ProbeOrigin origin, CacheInterceptor cache, string acceptEncoding)
+        {
+            var response = await origin.SendAsync(cache, HttpMethod.GET, acceptEncoding);
+            Assert.AreEqual("HIT", response.Headers.Get("X-Cache"), acceptEncoding);
+        }
+
         private static async Task AssertPostInvalidatesAllAsync(
             ProbeOrigin origin,
             ICacheStorage storage,
