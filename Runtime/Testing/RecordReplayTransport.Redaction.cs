@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
@@ -13,33 +14,33 @@ namespace TurboHTTP.Testing
     {
         // Immutable copy of the caller's RecordReplayRedactionPolicy, taken by the constructor (#1083): a later
         // change to the caller's sets or placeholder never reaches a transport that is recording, the sets are
-        // never read while the caller mutates them, the names are normalized once instead of per lookup, and
-        // the placeholder is never null.
+        // never read while the caller mutates them, the names are normalized once, and the placeholder is never
+        // null. Field names are matched as characters, so redacting a body allocates nothing per field (#1791).
         private sealed class RedactionSnapshot
         {
             private readonly HashSet<string> _headerNames;
             private readonly bool _matchSensitiveHeaderPatterns;
-            private readonly HashSet<string> _queryNames;
-            private readonly HashSet<string> _normalizedQueryNames;
-            private readonly HashSet<string> _jsonFieldNames;
-            private readonly HashSet<string> _normalizedJsonFieldNames;
+            private readonly string[] _queryNames;
+            private readonly string[] _normalizedQueryNames;
+            private readonly string[] _jsonFieldNames;
+            private readonly string[] _normalizedJsonFieldNames;
 
             internal RedactionSnapshot(RecordReplayRedactionPolicy policy)
             {
                 _headerNames = new HashSet<string>(policy.HeaderNames, StringComparer.OrdinalIgnoreCase);
                 _matchSensitiveHeaderPatterns = policy.MatchSensitiveHeaderPatterns;
-                _queryNames = new HashSet<string>(policy.QueryParameterNames, StringComparer.OrdinalIgnoreCase);
+                _queryNames = policy.QueryParameterNames.ToArray();
                 _normalizedQueryNames = Normalize(_queryNames);
-                _jsonFieldNames = new HashSet<string>(policy.JsonBodyFieldNames, StringComparer.OrdinalIgnoreCase);
+                _jsonFieldNames = policy.JsonBodyFieldNames.ToArray();
                 _normalizedJsonFieldNames = Normalize(_jsonFieldNames);
                 RedactedValue = policy.RedactedValue ?? RecordReplayRedactionPolicy.DefaultRedactedValue;
                 QueryParameterPredicate = ShouldRedactQueryParameter;
-                FormFieldPredicate = ShouldRedactFormField;
+                FormFieldPredicate = name => ShouldRedactFormField(name);
             }
 
             internal string RedactedValue { get; }
-            internal int QueryParameterNameCount => _queryNames.Count;
-            internal int JsonBodyFieldNameCount => _jsonFieldNames.Count;
+            internal int QueryParameterNameCount => _queryNames.Length;
+            internal int JsonBodyFieldNameCount => _jsonFieldNames.Length;
             internal Func<string, bool> QueryParameterPredicate { get; }
             internal Func<string, bool> FormFieldPredicate { get; }
 
@@ -58,33 +59,57 @@ namespace TurboHTTP.Testing
                 return Matches(_queryNames, _normalizedQueryNames, queryKey);
             }
 
-            internal bool ShouldRedactJsonField(string fieldName)
+            internal bool ShouldRedactJsonField(ReadOnlySpan<char> fieldName)
             {
                 return Matches(_jsonFieldNames, _normalizedJsonFieldNames, fieldName);
             }
 
-            internal bool ShouldRedactFormField(string fieldName)
+            internal bool ShouldRedactFormField(ReadOnlySpan<char> fieldName)
             {
                 return Matches(_jsonFieldNames, _normalizedJsonFieldNames, fieldName)
                        || Matches(_queryNames, _normalizedQueryNames, fieldName);
             }
 
-            private static HashSet<string> Normalize(HashSet<string> names)
+            private static string[] Normalize(string[] names)
             {
-                var normalized = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var name in names)
-                    normalized.Add(RedactionDefaults.NormalizeFieldName(name));
-                return normalized;
+                return names.Select(RedactionDefaults.NormalizeFieldName).Distinct(StringComparer.Ordinal).ToArray();
             }
 
-            // Same result as RecordReplayRedactionPolicy.MatchesNormalized, with the names normalized up front.
-            private static bool Matches(HashSet<string> names, HashSet<string> normalizedNames, string candidate)
+            // Same result as RecordReplayRedactionPolicy.MatchesNormalized.
+            private static bool Matches(string[] names, string[] normalizedNames, ReadOnlySpan<char> candidate)
             {
-                if (string.IsNullOrWhiteSpace(candidate) || names.Count == 0)
+                if (candidate.IsWhiteSpace())
                     return false;
 
-                return names.Contains(candidate)
-                       || normalizedNames.Contains(RedactionDefaults.NormalizeFieldName(candidate));
+                foreach (var name in names)
+                {
+                    if (candidate.Equals(name, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+
+                foreach (var name in normalizedNames)
+                {
+                    if (NormalizesTo(candidate, name))
+                        return true;
+                }
+
+                return false;
+            }
+
+            // Whether RedactionDefaults.NormalizeFieldName(candidate) is the normalized name.
+            private static bool NormalizesTo(ReadOnlySpan<char> candidate, string normalized)
+            {
+                int matched = 0;
+                foreach (char c in candidate)
+                {
+                    if (c == '_' || c == '-' || c == '.' || c == ' ')
+                        continue;
+                    if (matched == normalized.Length || normalized[matched] != char.ToLowerInvariant(c))
+                        return false;
+                    matched++;
+                }
+
+                return matched == normalized.Length;
             }
         }
 
@@ -363,27 +388,14 @@ namespace TurboHTTP.Testing
             if (_redactionPolicy.JsonBodyFieldNameCount == 0)
                 return ToExactByteArray(body);
 
-            object parsedBody;
             try
             {
-                // The body is already in memory and bounded by MaxRecordBytes, so its size is the cap.
-                parsedBody = DeserializeJson(Utf8.GetString(body.Span), body.Length);
-            }
-            catch (Exception ex)
-            {
-                return RedactUnparseableBody("JSON", ex.GetType().Name);
-            }
+                // Through the bridge: without TurboHTTP.JSON a recording cannot be saved, and the body is not kept.
+                var placeholder = Utf8.GetBytes(SerializeJson(_redactionPolicy.RedactedValue));
+                if (!JsonBodyRedactor.TryRedact(body, _redactionPolicy, placeholder, out var redacted))
+                    return RedactUnparseableBody("JSON", "not a JSON text within the parser's limits");
 
-            var changed = false;
-            if (!TryRedactJsonNode(parsedBody, ref changed))
-                return RedactUnparseableBody("JSON", "unsupported JSON node type");
-
-            if (!changed)
-                return ToExactByteArray(body);
-
-            try
-            {
-                return Utf8.GetBytes(SerializeJson(parsedBody));
+                return redacted ?? ToExactByteArray(body);
             }
             catch (Exception ex)
             {
@@ -392,7 +404,8 @@ namespace TurboHTTP.Testing
         }
 
         // application/x-www-form-urlencoded: names are percent- and '+'-decoded before matching; the
-        // value of a sensitive field is replaced and every other byte is kept as recorded.
+        // value of a sensitive field is replaced and every other byte is kept as recorded. The bytes are walked twice,
+        // to measure and to write, so the result is the only copy (#1791).
         private byte[] RedactFormBody(ReadOnlyMemory<byte> body)
         {
             // Nothing to redact: keep the body as is, as BodyNeedsRedaction (and so the replay key) assumes. Even a
@@ -400,43 +413,109 @@ namespace TurboHTTP.Testing
             if (_redactionPolicy.JsonBodyFieldNameCount == 0 && _redactionPolicy.QueryParameterNameCount == 0)
                 return ToExactByteArray(body);
 
-            string text;
             try
             {
-                text = StrictUtf8.GetString(body.Span);
+                StrictUtf8.GetCharCount(body.Span); // throws when the body is not UTF-8
+
+                byte[] placeholder = null;
+                int length = WriteRedactedForm(body.Span, null, ref placeholder);
+                if (placeholder == null)
+                    return ToExactByteArray(body);
+
+                var redacted = new byte[length];
+                WriteRedactedForm(body.Span, redacted, ref placeholder);
+                return redacted;
             }
             catch (Exception ex)
             {
                 return RedactUnparseableBody("form", ex.GetType().Name);
             }
+        }
 
-            var pairs = text.Split('&');
-            var changed = false;
-            for (int i = 0; i < pairs.Length; i++)
+        // Returns the length of the redacted form; writes it unless output is null. The placeholder is set at the
+        // first sensitive field: null afterwards means there is none.
+        private int WriteRedactedForm(ReadOnlySpan<byte> body, byte[] output, ref byte[] placeholder)
+        {
+            int length = 0;
+            while (true)
             {
-                var pair = pairs[i];
-                var equals = pair.IndexOf('=');
-                var rawName = equals >= 0 ? pair.Substring(0, equals) : pair;
-                string name;
-                try
+                int separator = body.IndexOf((byte)'&');
+                var pair = separator < 0 ? body : body.Slice(0, separator);
+                int equals = pair.IndexOf((byte)'=');
+                if (equals >= 0 && IsSensitiveFormName(pair.Slice(0, equals)))
                 {
-                    name = Uri.UnescapeDataString(rawName.Replace('+', ' '));
+                    placeholder ??= Utf8.GetBytes(Uri.EscapeDataString(_redactionPolicy.RedactedValue));
+                    Append(pair.Slice(0, equals + 1), output, ref length);
+                    Append(placeholder, output, ref length);
                 }
-                catch (Exception ex)
+                else
                 {
-                    return RedactUnparseableBody("form", ex.GetType().Name);
+                    Append(pair, output, ref length);
                 }
 
-                if (equals < 0 || !_redactionPolicy.ShouldRedactFormField(name))
-                    continue;
+                if (separator < 0)
+                    return length;
 
-                pairs[i] = rawName + "=" + Uri.EscapeDataString(_redactionPolicy.RedactedValue);
-                changed = true;
+                Append(body.Slice(separator, 1), output, ref length);
+                body = body.Slice(separator + 1);
             }
 
-            return changed
-                ? Utf8.GetBytes(string.Join("&", pairs))
-                : ToExactByteArray(body);
+            static void Append(ReadOnlySpan<byte> bytes, byte[] output, ref int length)
+            {
+                if (output != null)
+                    bytes.CopyTo(output.AsSpan(length));
+                length = checked(length + bytes.Length);
+            }
+        }
+
+        private bool IsSensitiveFormName(ReadOnlySpan<byte> rawName)
+        {
+            const int stackChars = 256;
+            char[] rented = rawName.Length > stackChars ? ArrayPool<char>.Shared.Rent(rawName.Length) : null;
+            Span<char> name = rented ?? stackalloc char[stackChars];
+            try
+            {
+                name = name.Slice(0, Utf8.GetChars(rawName, name));
+                bool onlyAsciiEscapes = true;
+                for (int i = 0; i < name.Length; i++)
+                {
+                    if (name[i] == '+')
+                        name[i] = ' ';
+                    else if (name[i] == '%')
+                        onlyAsciiEscapes &= AsciiEscapeAt(name, i) >= 0;
+                }
+
+                // A malformed escape or one that is not ASCII is left to Uri, whose answer depends on the runtime.
+                if (!onlyAsciiEscapes)
+                    return _redactionPolicy.ShouldRedactFormField(Uri.UnescapeDataString(name.ToString()));
+
+                int length = 0;
+                for (int i = 0; i < name.Length; i++)
+                {
+                    int escaped = AsciiEscapeAt(name, i);
+                    name[length++] = escaped >= 0 ? (char)escaped : name[i];
+                    if (escaped >= 0)
+                        i += 2;
+                }
+
+                return _redactionPolicy.ShouldRedactFormField(name.Slice(0, length));
+            }
+            finally
+            {
+                if (rented != null)
+                    ArrayPool<char>.Shared.Return(rented);
+            }
+        }
+
+        // The character of a "%00" to "%7F" at index, or -1.
+        private static int AsciiEscapeAt(ReadOnlySpan<char> text, int index)
+        {
+            if (text[index] != '%' || text.Length - index < 3)
+                return -1;
+
+            int high = HexValue(text[index + 1]);
+            int low = HexValue(text[index + 2]);
+            return high >= 0 && high < 8 && low >= 0 ? (high << 4) | low : -1;
         }
 
         // multipart/form-data (RFC 7578): a part whose Content-Disposition name is a sensitive form field has
@@ -486,61 +565,6 @@ namespace TurboHTTP.Testing
             }
 
             return body.ToArray();
-        }
-
-        // Walks the tree the JSON bridge's document model returned (LiteJson whatever JsonSerializer.Default
-        // is, #1034). Returns false for any node type it does not know: the caller then records the
-        // placeholder instead of the raw body, so redaction fails closed if a bridge ever returns another tree.
-        private bool TryRedactJsonNode(object node, ref bool changed)
-        {
-            switch (node)
-            {
-                case null:
-                case string _:
-                case bool _:
-                    return true;
-
-                case Dictionary<string, object> objectDict:
-                    {
-                        var keys = objectDict.Keys.ToArray();
-                        for (int i = 0; i < keys.Length; i++)
-                        {
-                            var key = keys[i];
-                            if (_redactionPolicy.ShouldRedactJsonField(key))
-                            {
-                                objectDict[key] = _redactionPolicy.RedactedValue;
-                                changed = true;
-                                continue;
-                            }
-
-                            if (!TryRedactJsonNode(objectDict[key], ref changed))
-                                return false;
-                        }
-
-                        return true;
-                    }
-
-                case List<object> objectList:
-                    {
-                        for (int i = 0; i < objectList.Count; i++)
-                        {
-                            if (!TryRedactJsonNode(objectList[i], ref changed))
-                                return false;
-                        }
-
-                        return true;
-                    }
-
-                default:
-                    return IsJsonNumber(node);
-            }
-        }
-
-        private static bool IsJsonNumber(object node)
-        {
-            return node is double || node is long || node is int || node is float || node is decimal ||
-                   node is ulong || node is uint || node is short || node is ushort || node is byte ||
-                   node is sbyte;
         }
     }
 }
