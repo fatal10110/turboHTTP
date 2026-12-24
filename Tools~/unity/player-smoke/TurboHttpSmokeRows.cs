@@ -49,50 +49,23 @@ public static class TurboHttpSmokeRows
     }
 
     // link.xml targets begin
-    // Every <type> of the link.xml files whose assembly is in every smoke build (Runtime/Core, JSON, Transport,
-    // Unity, WebSocket and WebSocket.Transport; Testing and Observability are not referenced, so their rules
-    // never reach UnityLinker). test_android_player_run.py fails when a link.xml rule is missing here. The
+    // Every <type> of the link.xml files whose assembly is in every smoke build (Runtime/Transport and
+    // WebSocket; Testing and Observability are not referenced, so their rules never reach UnityLinker, and the
+    // other modules have no link.xml). test_android_player_run.py fails when a link.xml rule is missing here. The
     // names are looked up from this array, not from literals at the call site, so UnityLinker cannot keep a
     // type because of this smoke's own Type.GetType call: only the link.xml rule (#8) keeps it.
     private static readonly string[] LinkXmlTargets =
     {
-        "TurboHTTP.Core.Internal.RequestBodyReadSession, TurboHTTP.Core",
-        "TurboHTTP.Core.Internal.BufferedResponseBodySource, TurboHTTP.Core",
-        "TurboHTTP.Core.IResponseBodySource, TurboHTTP.Core",
-        "TurboHTTP.Core.UHttpStreamingResponse, TurboHTTP.Core",
-        "System.IAsyncDisposable, mscorlib",
-        "TurboHTTP.JSON.JsonExtensions, TurboHTTP.JSON",
-        "TurboHTTP.JSON.JsonSerializer, TurboHTTP.JSON",
-        "System.Net.Security.SslStream, System",
-        "System.Net.Security.SslClientAuthenticationOptions, System",
-        "System.Net.Security.SslApplicationProtocol, System",
         "System.Net.Configuration.NetSectionGroup, System",
         "System.Net.Configuration.ConnectionManagementSection, System",
         "System.Net.Configuration.ConnectionManagementElementCollection, System",
-        "System.Collections.Generic.List`1, mscorlib",
-        "System.Threading.Tasks.Sources.ManualResetValueTaskSourceCore`1, mscorlib",
         "TurboHTTP.Transport.Http2.SingleReaderChannel`1, TurboHTTP.Transport",
         "TurboHTTP.Transport.Http2.Http2ResponseBodySource, TurboHTTP.Transport",
-        "TurboHTTP.Transport.TransportModuleInitializer, TurboHTTP.Transport",
-        "TurboHTTP.Transport.RawSocketTransport, TurboHTTP.Transport",
-        "TurboHTTP.Unity.Decoders.IImageDecoder, TurboHTTP.Unity",
-        "TurboHTTP.Unity.Decoders.IAudioDecoder, TurboHTTP.Unity",
-        "TurboHTTP.Unity.Decoders.DecodedImage, TurboHTTP.Unity",
-        "TurboHTTP.Unity.Decoders.DecodedAudio, TurboHTTP.Unity",
-        "TurboHTTP.Unity.Decoders.DecoderRegistry, TurboHTTP.Unity",
-        "TurboHTTP.Unity.Decoders.StbImageSharpDecoder, TurboHTTP.Unity",
-        "TurboHTTP.Unity.Decoders.WavPcmDecoder, TurboHTTP.Unity",
-        "TurboHTTP.Unity.Decoders.AiffPcmDecoder, TurboHTTP.Unity",
-        "TurboHTTP.Unity.Decoders.NVorbisDecoder, TurboHTTP.Unity",
-        "TurboHTTP.Unity.Decoders.NLayerMp3Decoder, TurboHTTP.Unity",
         "System.Security.Cryptography.SHA1, mscorlib",
         "System.Security.Cryptography.SHA1Managed, mscorlib",
         "System.Security.Cryptography.RandomNumberGenerator, mscorlib",
-        "System.Security.Cryptography.HMACSHA256, mscorlib",
         "System.Security.Cryptography.SHA256Managed, mscorlib",
         "System.Security.Cryptography.RNGCryptoServiceProvider, mscorlib",
-        "TurboHTTP.WebSocket.Transport.WebSocketTransportModuleInitializer, TurboHTTP.WebSocket.Transport",
-        "TurboHTTP.WebSocket.Transport.RawSocketWebSocketTransport, TurboHTTP.WebSocket.Transport",
     };
 
     // Rules for the configuration system only Mono's class library has (#450): IL2CPP's has no
@@ -163,7 +136,7 @@ public static class TurboHttpSmokeRows
             count += Resolve(BouncyCastleLinkXmlTargets, missing);
         if (missing.Count > 0)
             throw new InvalidOperationException("not in the player: " + string.Join("; ", missing));
-        return "types=" + count + " (link.xml of Core, JSON, Transport, Unity, WebSocket, WebSocket.Transport" +
+        return "types=" + count + " (link.xml of Transport, WebSocket" +
                (bouncyCastle ? ", BouncyCastle" : string.Empty) + ")";
     }
 

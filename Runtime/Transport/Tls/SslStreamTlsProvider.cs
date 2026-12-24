@@ -17,8 +17,8 @@ namespace TurboHTTP.Transport.Tls
     /// TLS provider using System.Net.Security.SslStream.
     /// Calls the .NET Standard 2.1 ALPN API (<see cref="SslClientAuthenticationOptions"/>,
     /// <see cref="SslApplicationProtocol"/>) directly, without reflection (#303): the static call
-    /// sites make IL2CPP generate <c>List&lt;SslApplicationProtocol&gt;</c> and keep the members
-    /// (link.xml preserves them as well). If building the options still fails on a runtime
+    /// sites make IL2CPP generate <c>List&lt;SslApplicationProtocol&gt;</c> and keep the members.
+    /// If building the options still fails on a runtime
     /// (missing AOT code or metadata), TLS works without ALPN (HTTP/1.1 fallback).
     /// Unity's runtimes (Editor and players) build the options but ignore them and cannot report
     /// a negotiated protocol (mono#12880), so they count as having no ALPN: HTTP/2 there needs the

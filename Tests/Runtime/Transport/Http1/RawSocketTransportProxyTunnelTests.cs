@@ -1145,12 +1145,9 @@ namespace TurboHTTP.Tests.Transport.Http1
             string tunnelPoolKey,
             TlsResult tlsResult)
         {
-            var method = typeof(RawSocketTransport).GetMethod(
-                "RebindConnectTunnelLease",
-                BindingFlags.NonPublic | BindingFlags.Static);
-            Assert.IsNotNull(method);
-
-            method.Invoke(null, new object[] { lease, targetHost, targetPort, tunnelPoolKey, tlsResult });
+            // A direct call: only this test uses the forwarder, so a stripped test player would not keep it
+            // for a lookup by name.
+            RawSocketTransport.RebindConnectTunnelLease(lease, targetHost, targetPort, tunnelPoolKey, tlsResult);
         }
 
         private static void EnqueueIdleConnection(

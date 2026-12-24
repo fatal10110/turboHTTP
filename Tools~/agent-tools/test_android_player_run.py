@@ -86,7 +86,7 @@ def h2_log(provider, protocol="h2"):
 REPO = wsl.REPO
 SMOKE_ROWS = REPO / "Tools~" / "unity" / "player-smoke" / "TurboHttpSmokeRows.cs"
 # The link.xml files whose assemblies every smoke build contains, and the one only --bouncycastle adds.
-SMOKE_LINK_XML = ["Core", "JSON", "Transport", "Unity", "WebSocket", "WebSocket.Transport"]
+SMOKE_LINK_XML = ["Transport", "WebSocket"]
 BC_LINK_XML = "Transport/BouncyCastle"
 
 
