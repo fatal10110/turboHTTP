@@ -231,7 +231,7 @@ namespace TurboHTTP.Core
         {
             if (read <= 0)
             {
-                Interlocked.Exchange(ref _endOfStreamReached, 1);
+                MarkEndOfStream();
                 return 0;
             }
 
@@ -239,10 +239,16 @@ namespace TurboHTTP.Core
             {
                 var totalRead = Interlocked.Add(ref _bytesRead, read);
                 if (totalRead >= _owner.BodyLength.Value)
-                    Interlocked.Exchange(ref _endOfStreamReached, 1);
+                    MarkEndOfStream();
             }
 
             return read;
+        }
+
+        private void MarkEndOfStream()
+        {
+            if (Interlocked.Exchange(ref _endOfStreamReached, 1) == 0)
+                _owner.StopElapsedTime();
         }
 
         private void DisposeStreamCore()
