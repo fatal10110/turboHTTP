@@ -6,10 +6,6 @@ using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.RateLimit;
 
-// These tests cover the obsolete AcquireAsync/Release(string) pair on purpose; the lease API is
-// covered by ConcurrencyPublicLeaseTests (#509).
-#pragma warning disable CS0618
-
 namespace TurboHTTP.Tests.RateLimit
 {
     /// <summary>
@@ -127,6 +123,9 @@ namespace TurboHTTP.Tests.RateLimit
     [TestFixture]
     public class ConcurrencyLeaseTests
     {
+        // The next three tests cover the obsolete AcquireAsync/Release(string) pair, which ships until the
+        // breaking part of #1492.
+#pragma warning disable CS0618
         [Test]
         public void DoubleRelease_IsNoOp_AndLimitsStayAtTheirConfiguredValues()
         {
@@ -188,6 +187,7 @@ namespace TurboHTTP.Tests.RateLimit
                 AssertHost(limiter, "a.test", refCount: 0, available: 1);
             });
         }
+#pragma warning restore CS0618
 
         [Test]
         public void Lease_DisposeTwice_ReleasesOnce()
@@ -232,26 +232,26 @@ namespace TurboHTTP.Tests.RateLimit
             {
                 using var limiter = new ConcurrencyLimiter(1, 1, maxQueueLength: 1, maxWait: Timeout.InfiniteTimeSpan);
                 using var cts = new CancellationTokenSource();
-                await limiter.AcquireAsync("a.test");
+                var holder = await limiter.AcquireLeaseAsync("a.test");
 
-                var queued = limiter.AcquireAsync("a.test", cts.Token);
+                var queued = limiter.AcquireLeaseAsync("a.test", cts.Token);
                 Assert.IsFalse(queued.IsCompleted);
                 Assert.AreEqual(1, limiter.QueuedWaiters);
 
-                var rejected = limiter.AcquireAsync("a.test");
+                var rejected = limiter.AcquireLeaseAsync("a.test");
                 Assert.IsTrue(rejected.IsCompleted, "a full queue must fail fast");
                 var ex = await ExpectUHttpAsync(rejected);
                 Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type);
 
                 // The global wait queues too: another host is rejected while the queue is full.
-                var otherHost = limiter.AcquireAsync("b.test");
+                var otherHost = limiter.AcquireLeaseAsync("b.test");
                 ex = await ExpectUHttpAsync(otherHost);
                 Assert.AreEqual(UHttpErrorType.LimitExceeded, ex.HttpError.Type);
                 AssertHostAfterReject(limiter);
 
                 cts.Cancel();
                 await RequestQueueShutdownRaceTests.ExpectAsync<OperationCanceledException>(queued);
-                limiter.Release("a.test");
+                holder.Dispose();
 
                 Assert.AreEqual(0, limiter.QueuedWaiters);
                 Assert.AreEqual(1, limiter.AvailableGlobalPermits);
@@ -265,21 +265,21 @@ namespace TurboHTTP.Tests.RateLimit
             AssertAsync.Run(async () =>
             {
                 using var limiter = new ConcurrencyLimiter(1, 1, maxQueueLength: 0, maxWait: TimeSpan.FromMilliseconds(20));
-                await limiter.AcquireAsync("a.test");
+                var holder = await limiter.AcquireLeaseAsync("a.test");
 
                 // Waits on the host semaphore.
-                var ex = await ExpectUHttpAsync(limiter.AcquireAsync("a.test"));
+                var ex = await ExpectUHttpAsync(limiter.AcquireLeaseAsync("a.test"));
                 Assert.AreEqual(UHttpErrorType.Timeout, ex.HttpError.Type);
 
                 // Takes b.test's host permit, then waits on the global one: the host permit comes back.
-                ex = await ExpectUHttpAsync(limiter.AcquireAsync("b.test"));
+                ex = await ExpectUHttpAsync(limiter.AcquireLeaseAsync("b.test"));
                 Assert.AreEqual(UHttpErrorType.Timeout, ex.HttpError.Type);
 
                 Assert.AreEqual(0, limiter.QueuedWaiters);
                 ConcurrencyLeaseTests.AssertHost(limiter, "b.test", refCount: 0, available: 1);
                 ConcurrencyLeaseTests.AssertHost(limiter, "a.test", refCount: 1, available: 0);
 
-                limiter.Release("a.test");
+                holder.Dispose();
                 Assert.AreEqual(1, limiter.AvailableGlobalPermits);
                 ConcurrencyLeaseTests.AssertHost(limiter, "a.test", refCount: 0, available: 1);
             });
@@ -296,7 +296,7 @@ namespace TurboHTTP.Tests.RateLimit
                 options.Interceptors.Add(new ConcurrencyInterceptor(limiter));
                 using var client = new UHttpClient(options);
 
-                await limiter.AcquireAsync("example.test");
+                var holder = await limiter.AcquireLeaseAsync("example.test");
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/x"),
                     timeout: TimeSpan.FromMilliseconds(20));
@@ -304,7 +304,7 @@ namespace TurboHTTP.Tests.RateLimit
                 Assert.AreEqual(UHttpErrorType.Timeout, ex.HttpError.Type);
                 Assert.AreEqual(0, transport.Dispatches, "the request must not reach the transport");
 
-                limiter.Release("example.test");
+                holder.Dispose();
                 Assert.AreEqual(1, limiter.AvailableGlobalPermits);
                 ConcurrencyLeaseTests.AssertHost(limiter, "example.test", refCount: 0, available: 1);
             });

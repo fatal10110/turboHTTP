@@ -8,10 +8,6 @@ using NUnit.Framework;
 using TurboHTTP.RateLimit;
 using UnityEngine.TestTools;
 
-// These tests cover the obsolete AcquireAsync/Release(string) pair on purpose; the lease API is
-// covered by ConcurrencyPublicLeaseTests (#509).
-#pragma warning disable CS0618
-
 namespace TurboHTTP.Tests.Performance
 {
     public class ConcurrencyLimiterTests
@@ -27,7 +23,7 @@ namespace TurboHTTP.Tests.Performance
         }
 
         [Test]
-        public void AcquireAsync_ThrowsOnNullHost()
+        public void AcquireLease_ThrowsOnNullHost()
         {
             AssertAsync.Run(async () =>
             {
@@ -35,7 +31,7 @@ namespace TurboHTTP.Tests.Performance
 
                 try
                 {
-                    await limiter.AcquireAsync(null);
+                    await limiter.AcquireLeaseAsync(null);
                     Assert.Fail("Expected ArgumentNullException");
                 }
                 catch (ArgumentNullException)
@@ -49,7 +45,9 @@ namespace TurboHTTP.Tests.Performance
         public void Release_ThrowsOnNullHost()
         {
             using var limiter = new ConcurrencyLimiter();
+#pragma warning disable CS0618 // The obsolete Release(string) itself is under test.
             Assert.Throws<ArgumentNullException>(() => limiter.Release(null));
+#pragma warning restore CS0618
         }
 
         [Test]
@@ -59,34 +57,33 @@ namespace TurboHTTP.Tests.Performance
             {
                 using var limiter = new ConcurrencyLimiter(maxConnectionsPerHost: 2);
 
-                await limiter.AcquireAsync("host1");
-                await limiter.AcquireAsync("host1");
+                var first = await limiter.AcquireLeaseAsync("host1");
+                var second = await limiter.AcquireLeaseAsync("host1");
 
-                limiter.Release("host1");
-                limiter.Release("host1");
+                first.Dispose();
+                second.Dispose();
 
                 // Should be able to acquire again after releasing
-                await limiter.AcquireAsync("host1");
-                limiter.Release("host1");
+                (await limiter.AcquireLeaseAsync("host1")).Dispose();
             });
         }
 
         [Test]
-        public void AcquireAsync_EnforcesPerHostLimit()
+        public void AcquireLease_EnforcesPerHostLimit()
         {
             AssertAsync.Run(async () =>
             {
                 using var limiter = new ConcurrencyLimiter(maxConnectionsPerHost: 2, maxTotalConnections: 100);
 
-                await limiter.AcquireAsync("host1");
-                await limiter.AcquireAsync("host1");
+                var first = await limiter.AcquireLeaseAsync("host1");
+                var second = await limiter.AcquireLeaseAsync("host1");
 
                 // Third acquire should block - test with a short timeout
                 using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
 
                 try
                 {
-                    await limiter.AcquireAsync("host1", cts.Token);
+                    await limiter.AcquireLeaseAsync("host1", cts.Token);
                     Assert.Fail("Expected OperationCanceledException");
                 }
                 catch (OperationCanceledException)
@@ -94,28 +91,28 @@ namespace TurboHTTP.Tests.Performance
                     // Expected - per-host limit enforced
                 }
 
-                limiter.Release("host1");
-                limiter.Release("host1");
+                first.Dispose();
+                second.Dispose();
             });
         }
 
         [Test]
-        public void AcquireAsync_EnforcesGlobalLimit()
+        public void AcquireLease_EnforcesGlobalLimit()
         {
             AssertAsync.Run(async () =>
             {
                 using var limiter = new ConcurrencyLimiter(maxConnectionsPerHost: 10, maxTotalConnections: 3);
 
-                await limiter.AcquireAsync("host1");
-                await limiter.AcquireAsync("host2");
-                await limiter.AcquireAsync("host3");
+                var first = await limiter.AcquireLeaseAsync("host1");
+                var second = await limiter.AcquireLeaseAsync("host2");
+                var third = await limiter.AcquireLeaseAsync("host3");
 
                 // Fourth acquire should block (global limit = 3)
                 using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
 
                 try
                 {
-                    await limiter.AcquireAsync("host4", cts.Token);
+                    await limiter.AcquireLeaseAsync("host4", cts.Token);
                     Assert.Fail("Expected OperationCanceledException");
                 }
                 catch (OperationCanceledException)
@@ -123,37 +120,36 @@ namespace TurboHTTP.Tests.Performance
                     // Expected - global limit enforced
                 }
 
-                limiter.Release("host1");
-                limiter.Release("host2");
-                limiter.Release("host3");
+                first.Dispose();
+                second.Dispose();
+                third.Dispose();
             });
         }
 
         [Test]
-        public void AcquireAsync_Cancellation_DoesNotLeakPermit()
+        public void AcquireLease_Cancellation_DoesNotLeakPermit()
         {
             AssertAsync.Run(async () =>
             {
                 using var limiter = new ConcurrencyLimiter(maxConnectionsPerHost: 1, maxTotalConnections: 1);
 
                 // Fill the limiter
-                await limiter.AcquireAsync("host1");
+                var original = await limiter.AcquireLeaseAsync("host1");
 
                 // Cancel a waiting acquire
                 using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
                 try
                 {
-                    await limiter.AcquireAsync("host1", cts.Token);
+                    await limiter.AcquireLeaseAsync("host1", cts.Token);
                 }
                 catch (OperationCanceledException) { }
 
                 // Release the original
-                limiter.Release("host1");
+                original.Dispose();
 
                 // Should be able to acquire again (no leaked permit)
                 using var cts2 = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
-                await limiter.AcquireAsync("host1", cts2.Token);
-                limiter.Release("host1");
+                (await limiter.AcquireLeaseAsync("host1", cts2.Token)).Dispose();
             });
         }
 
@@ -172,9 +168,9 @@ namespace TurboHTTP.Tests.Performance
             {
                 var limiter = new ConcurrencyLimiter(maxConnectionsPerHost: 1, maxTotalConnections: 1);
 
-                await limiter.AcquireAsync("host1");
+                var lease = await limiter.AcquireLeaseAsync("host1");
                 Assert.DoesNotThrow(() => limiter.Dispose());
-                Assert.DoesNotThrow(() => limiter.Release("host1"));
+                Assert.DoesNotThrow(() => lease.Dispose());
                 Assert.DoesNotThrow(() => limiter.Dispose());
             });
         }
@@ -185,9 +181,9 @@ namespace TurboHTTP.Tests.Performance
             AssertAsync.Run(async () =>
             {
                 var limiter = new ConcurrencyLimiter(maxConnectionsPerHost: 1, maxTotalConnections: 1);
-                await limiter.AcquireAsync("host1");
+                var holder = await limiter.AcquireLeaseAsync("host1");
 
-                var waitingAcquire = limiter.AcquireAsync("host1");
+                var waitingAcquire = limiter.AcquireLeaseAsync("host1");
                 await Task.Delay(25);
 
                 limiter.Dispose();
@@ -202,13 +198,13 @@ namespace TurboHTTP.Tests.Performance
                     // Expected.
                 }
 
-                Assert.DoesNotThrow(() => limiter.Release("host1"));
+                Assert.DoesNotThrow(() => holder.Dispose());
                 Assert.DoesNotThrow(() => limiter.Dispose());
             });
         }
 
         [Test]
-        public void AcquireAsync_ThrowsAfterDispose()
+        public void AcquireLease_ThrowsAfterDispose()
         {
             AssertAsync.Run(async () =>
             {
@@ -217,7 +213,7 @@ namespace TurboHTTP.Tests.Performance
 
                 try
                 {
-                    await limiter.AcquireAsync("host1");
+                    await limiter.AcquireLeaseAsync("host1");
                     Assert.Fail("Expected ObjectDisposedException");
                 }
                 catch (ObjectDisposedException)
@@ -238,8 +234,7 @@ namespace TurboHTTP.Tests.Performance
             {
                 var limiter = new ConcurrencyLimiter(maxConnectionsPerHost: 1, maxTotalConnections: 1);
 
-                await limiter.AcquireAsync("host1");
-                limiter.Release("host1");
+                (await limiter.AcquireLeaseAsync("host1")).Dispose();
                 limiter.Dispose();
 
                 var disposedField = typeof(ConcurrencyLimiter).GetField(
@@ -259,8 +254,7 @@ namespace TurboHTTP.Tests.Performance
 
                 for (int i = 0; i < 1100; i++)
                 {
-                    await limiter.AcquireAsync($"host-{i}");
-                    limiter.Release($"host-{i}");
+                    (await limiter.AcquireLeaseAsync($"host-{i}")).Dispose();
                 }
 
                 Assert.LessOrEqual(limiter.HostEntryCount, ConcurrencyLimiter.MaxHostSemaphoreEntries);
@@ -282,9 +276,8 @@ namespace TurboHTTP.Tests.Performance
                     {
                         for (int j = 0; j < 20; j++)
                         {
-                            await limiter.AcquireAsync(host);
-                            await Task.Yield();
-                            limiter.Release(host);
+                            using (await limiter.AcquireLeaseAsync(host))
+                                await Task.Yield();
                         }
                     }));
                 }
