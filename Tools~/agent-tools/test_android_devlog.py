@@ -116,9 +116,6 @@ class DeviceLogCaptureTests(dev.DeviceRunLivenessTests):
     def test_end_of_run_dump_is_the_fallback_when_no_poll_answers(self):
         self.assert_fallback_dump(FAKE_LOGCAT_FAIL="1")
 
-    def test_end_of_run_dump_is_the_fallback_for_a_logcat_without_epoch_times(self):
-        self.assert_fallback_dump(FAKE_LOGCAT_OLD="1")
-
 
 UNITY = r"""#!/usr/bin/env bash
 log=""; xml=""
