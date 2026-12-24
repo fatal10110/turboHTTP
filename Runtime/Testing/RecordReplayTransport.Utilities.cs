@@ -72,8 +72,11 @@ namespace TurboHTTP.Testing
 
         private const string BodyNotComparedNote =
             "The request body was not compared (body-not-compared): it is a non-replayable stream, which cannot be " +
-            "read without consuming what is sent, or a stream-backed JSON, form or multipart body, which would be " +
-            "hashed unredacted. Send it as an in-memory body to have it compared.";
+            "read without consuming what is sent, or a JSON, form or multipart body that would be hashed unredacted, " +
+            "because it is stream-backed, has a content coding that cannot be decoded, names several media types, or " +
+            "cannot be parsed and has a content coding or no media type. " +
+            "Send it as an in-memory body, uncoded or gzip/deflate-coded within MaxRecordBytes, with one " +
+            "Content-Type to have it compared.";
 
         // Appended to a Warn/Relaxed mismatch of a replay-only transport (#1073).
         private const string NoInnerTransportNote =
@@ -120,18 +123,24 @@ namespace TurboHTTP.Testing
         // hashed in DrainChunkBytes chunks, up to its declared length. A non-replayable body is not read: that
         // would consume what the inner transport sends. A JSON, form or multipart body is not read either: the
         // salt is in the recording file, so hashing it unredacted would let its redacted values be guessed (#1079).
+        // Without a media type, a coded body counts as such a body, and any other one is read until its first
+        // characters show whether it is JSON (#1859).
         private async ValueTask<string> ComputeStreamingBodyHashAsync(UHttpRequest request, CancellationToken ct)
         {
             var content = request.Content;
-            if (content.Replayability == RequestBodyReplayability.NonReplayable ||
-                BodyNeedsRedaction(ClassifyBody(request.Headers?.Get("Content-Type"))))
-            {
+            if (content.Replayability == RequestBodyReplayability.NonReplayable)
                 return BodyNotComparedHash;
-            }
+
+            var kind = ClassifyContentType(request.Headers, out _);
+            var needsRedaction = BodyNeedsRedaction(kind);
+            var probeForJson = needsRedaction && kind == RedactableBodyKind.Unknown &&
+                               GetContentCodings(request.Headers) == null;
+            if (needsRedaction && !probeForJson)
+                return BodyNotComparedHash;
 
             try
             {
-                return await HashReadSessionAsync(content, _keySalt, ct).ConfigureAwait(false);
+                return await HashReadSessionAsync(content, _keySalt, probeForJson, ct).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -150,6 +159,7 @@ namespace TurboHTTP.Testing
         private static async ValueTask<string> HashReadSessionAsync(
             UHttpRequestBody content,
             byte[] key,
+            bool probeForJson,
             CancellationToken ct)
         {
             using var session = await content.OpenReadSessionAsync(ct).ConfigureAwait(false);
@@ -159,12 +169,20 @@ namespace TurboHTTP.Testing
             try
             {
                 long total = 0;
+                var probe = new JsonShapeProbe();
                 while (total < limit)
                 {
                     var want = (int)Math.Min(DrainChunkBytes, limit - total);
                     var read = await session.ReadAsync(chunk.AsMemory(0, want), ct).ConfigureAwait(false);
                     if (read <= 0)
                         break;
+
+                    if (probeForJson)
+                    {
+                        probe.Read(chunk.AsSpan(0, read));
+                        if (probe.IsJson)
+                            return BodyNotComparedHash;
+                    }
 
                     AppendToBodyHash(algorithm, chunk, 0, read);
                     total += read;
