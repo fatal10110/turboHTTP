@@ -154,7 +154,7 @@ namespace TurboHTTP.Tests.Core
                 var context = new RequestContext(request);
                 IResponseBodySource source = Body("abcd");
                 if (!knownLength)
-                    source = new UnknownLengthSource(source);
+                    source = new ReportedLengthSource(source, null);
                 var response = new UHttpStreamingResponse(
                     HttpStatusCode.OK, new HttpHeaders(), source, request, context);
 
@@ -172,6 +172,29 @@ namespace TurboHTTP.Tests.Core
                 if (!knownLength)
                     Assert.AreEqual(0, await response.Body.ReadAsync(buffer, 0, 2));
 
+                await AssertStoppedAsync(response, context);
+            });
+        }
+
+        [TestCase(HttpMethod.HEAD, 200, 1234L)]
+        [TestCase(HttpMethod.HEAD, 200, null)]
+        [TestCase(HttpMethod.GET, 101, null)]
+        [TestCase(HttpMethod.GET, 204, null)]
+        [TestCase(HttpMethod.GET, 304, 1234L)]
+        [TestCase(HttpMethod.GET, 200, 0L)]
+        public void ElapsedTime_OfAResponseWithoutContent_IsFinalAtTheHeaders(
+            HttpMethod method, int status, long? reportedLength)
+        {
+            AssertAsync.Run(async () =>
+            {
+                var request = SecretRequest(method);
+                var context = new RequestContext(request);
+                WaitForClock(context, TimeSpan.Zero);
+                var source = new ReportedLengthSource(Body(string.Empty), reportedLength);
+                var response = new UHttpStreamingResponse(
+                    (HttpStatusCode)status, new HttpHeaders(), source, request, context);
+
+                // Neither read nor disposed.
                 await AssertStoppedAsync(response, context);
             });
         }
@@ -240,9 +263,9 @@ namespace TurboHTTP.Tests.Core
             Assert.IsTrue(SpinWait.SpinUntil(() => context.Elapsed > time, Timeout), "the context clock stopped");
         }
 
-        private static UHttpRequest SecretRequest()
+        private static UHttpRequest SecretRequest(HttpMethod method = HttpMethod.GET)
         {
-            return new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/?token=" + Secret));
+            return new UHttpRequest(method, new Uri("https://example.test/?token=" + Secret));
         }
 
         private static MockResponseBodySource Body(string text)
@@ -282,17 +305,21 @@ namespace TurboHTTP.Tests.Core
             }
         }
 
-        /// <summary>Hides the length of its inner source, like a chunked body: only a read of 0 marks the end.</summary>
-        private sealed class UnknownLengthSource : IResponseBodySource
+        /// <summary>
+        /// Reports another length than its inner source has: null like a chunked body (only a read of 0 marks the end),
+        /// or the content-length field of a response without content, as HTTP/2 does.
+        /// </summary>
+        private sealed class ReportedLengthSource : IResponseBodySource
         {
             private readonly IResponseBodySource _inner;
 
-            internal UnknownLengthSource(IResponseBodySource inner)
+            internal ReportedLengthSource(IResponseBodySource inner, long? length)
             {
                 _inner = inner;
+                Length = length;
             }
 
-            public long? Length => null;
+            public long? Length { get; }
 
             public bool TryGetBufferedData(out ReadOnlyMemory<byte> data) => _inner.TryGetBufferedData(out data);
 

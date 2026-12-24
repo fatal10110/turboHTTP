@@ -41,7 +41,8 @@ namespace TurboHTTP.Core
 
         /// <summary>
         /// Creates the response of a send: <paramref name="request"/> is the request that produced it, and the clock of
-        /// <paramref name="context"/> gives <see cref="ElapsedTime"/>.
+        /// <paramref name="context"/> gives <see cref="ElapsedTime"/>. A response without content is complete at its
+        /// headers, so its time is final here: no caller has a reason to read a body that cannot exist.
         /// </summary>
         internal UHttpStreamingResponse(
             HttpStatusCode statusCode,
@@ -52,7 +53,15 @@ namespace TurboHTTP.Core
             : this(statusCode, headers, bodySource)
         {
             _request = request ?? throw new ArgumentNullException(nameof(request));
-            _runningContext = context ?? throw new ArgumentNullException(nameof(context));
+            if (context == null)
+                throw new ArgumentNullException(nameof(context));
+
+            // The status and method come first: HTTP/2 reports the content-length field as the length, which for a HEAD
+            // or 304 response is the length of the GET body.
+            if (NeverHasContent(request.Method, (int)statusCode) || bodySource.Length == 0)
+                _elapsedTime = context.Elapsed;
+            else
+                _runningContext = context;
         }
 
         /// <summary>The HTTP status code.</summary>
@@ -71,8 +80,10 @@ namespace TurboHTTP.Core
         /// <remarks>
         /// The response is returned before its body has arrived, so the value grows until the body has been read to its
         /// end, or until <see cref="Body"/> or the response is disposed before that; from then on it stays the same. Read
-        /// it right after the send for the time to the response headers. It can be read from any thread and after the
-        /// response is disposed. It is <see cref="TimeSpan.Zero"/> for a response created with the public constructor.
+        /// it right after the send for the time to the response headers. A response without content (to a HEAD request,
+        /// with a 1xx, 204 or 304 status, or with a declared length of 0) is complete at its headers, so its value never
+        /// grows. The value can be read from any thread and after the response is disposed. It is
+        /// <see cref="TimeSpan.Zero"/> for a response created with the public constructor.
         /// </remarks>
         public TimeSpan ElapsedTime
         {
@@ -294,6 +305,13 @@ namespace TurboHTTP.Core
 
             StopElapsedTime();
             _bodySource.Abort();
+        }
+
+        /// <summary>RFC 9110 section 6.4.1: these responses do not include content, whatever their Content-Length says.</summary>
+        private static bool NeverHasContent(HttpMethod method, int statusCode)
+        {
+            return method == HttpMethod.HEAD || statusCode == 204 || statusCode == 304 ||
+                   (statusCode >= 100 && statusCode < 200);
         }
 
         /// <summary>
