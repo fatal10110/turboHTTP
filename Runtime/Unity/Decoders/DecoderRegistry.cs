@@ -1,7 +1,9 @@
 #pragma warning disable UAL0010, UAL0013 // Unity 6.7 domain-reload analyzer (#1327)
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
@@ -134,6 +136,11 @@ namespace TurboHTTP.Unity.Decoders
     /// <summary>
     /// Managed decoder registration and policy-driven resolution.
     /// </summary>
+    /// <remarks>
+    /// The built-in managed decoders are WAV (<see cref="WavPcmDecoder"/>) and AIFF
+    /// (<see cref="AiffPcmDecoder"/>). There is no built-in managed decoder for images, OGG or MP3:
+    /// those use Unity's own decoders unless a custom decoder is registered (#158).
+    /// </remarks>
     public static class DecoderRegistry
     {
         private static readonly object Gate = new object();
@@ -327,7 +334,13 @@ namespace TurboHTTP.Unity.Decoders
         /// <summary>
         /// Runs <paramref name="decoder"/> inside the image decode limiter, which admits
         /// <see cref="DecoderRoutingPolicy.MaxImageDecodeConcurrency"/> decodes at once (#960).
+        /// The decoder is called on a thread-pool thread, never on the caller's (#961).
         /// </summary>
+        /// <remarks>
+        /// <paramref name="encodedBytes"/> may alias a pooled response body. The returned task completes
+        /// only after the decoder has ended, also when the call is canceled, so the caller can release
+        /// the body then.
+        /// </remarks>
         internal static async Task<DecodedImage> DecodeImageAsync(
             IImageDecoder decoder,
             ReadOnlyMemory<byte> encodedBytes,
@@ -339,7 +352,11 @@ namespace TurboHTTP.Unity.Decoders
             await limiter.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                return await decoder.DecodeAsync(encodedBytes, cancellationToken).ConfigureAwait(false);
+                // The lambda awaits, so a decoder that returns a null task fails the decode. Task.Run's
+                // own unwrapping would report it as canceled, and the handlers would not fall back.
+                return await Task.Run(
+                    async () => await decoder.DecodeAsync(encodedBytes, cancellationToken).ConfigureAwait(false),
+                    cancellationToken).ConfigureAwait(false);
             }
             finally
             {
@@ -350,10 +367,17 @@ namespace TurboHTTP.Unity.Decoders
         /// <summary>
         /// Runs <paramref name="decoder"/> inside the audio decode limiter, which admits
         /// <see cref="DecoderRoutingPolicy.MaxAudioDecodeConcurrency"/> decodes at once (#960).
+        /// The decoder is called on a thread-pool thread, never on the caller's (#961); a body in
+        /// several segments is joined there too.
         /// </summary>
+        /// <remarks>
+        /// <paramref name="encodedBody"/> may alias a pooled response body. The returned task completes
+        /// only after the decoder has ended, also when the call is canceled, so the caller can release
+        /// the body then.
+        /// </remarks>
         internal static async Task<DecodedAudio> DecodeAudioAsync(
             IAudioDecoder decoder,
-            ReadOnlyMemory<byte> encodedBytes,
+            ReadOnlySequence<byte> encodedBody,
             CancellationToken cancellationToken)
         {
             if (decoder == null) throw new ArgumentNullException(nameof(decoder));
@@ -362,7 +386,15 @@ namespace TurboHTTP.Unity.Decoders
             await limiter.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                return await decoder.DecodeAsync(encodedBytes, cancellationToken).ConfigureAwait(false);
+                return await Task.Run(
+                    async () =>
+                    {
+                        var encodedBytes = encodedBody.IsSingleSegment
+                            ? encodedBody.First
+                            : encodedBody.ToArray();
+                        return await decoder.DecodeAsync(encodedBytes, cancellationToken).ConfigureAwait(false);
+                    },
+                    cancellationToken).ConfigureAwait(false);
             }
             finally
             {
@@ -389,12 +421,17 @@ namespace TurboHTTP.Unity.Decoders
             }
         }
 
+        // Its own method, so that without the engine runtime (the Unity-free test harness) the failure
+        // is thrown at the call, inside the caller's try, and not when the caller is compiled.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static RuntimePlatform ReadPlatform() => Application.platform;
+
         private static DecoderRoutingPolicy GetPlatformPolicy()
         {
             RuntimePlatform platform;
             try
             {
-                platform = Application.platform;
+                platform = ReadPlatform();
             }
             catch
             {
@@ -638,14 +675,14 @@ namespace TurboHTTP.Unity.Decoders
             Debug.LogWarning("[TurboHTTP] " + message);
         }
 
-        private static void AddDefaultDecoders(DecoderRegistryBuilder builder)
+        /// <summary>
+        /// Adds the built-in decoders. StbImageSharpDecoder, NVorbisDecoder and NLayerMp3Decoder are
+        /// placeholders that cannot decode, so they are not added (#158). Internal for tests.
+        /// </summary>
+        internal static void AddDefaultDecoders(DecoderRegistryBuilder builder)
         {
-            builder.AddImageDecoder(new StbImageSharpDecoder());
-
             builder.AddAudioDecoder(new WavPcmDecoder());
             builder.AddAudioDecoder(new AiffPcmDecoder());
-            builder.AddAudioDecoder(new NVorbisDecoder());
-            builder.AddAudioDecoder(new NLayerMp3Decoder());
         }
     }
 }

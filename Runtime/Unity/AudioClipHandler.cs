@@ -1,6 +1,5 @@
 #pragma warning disable UAL0010, UAL0013 // Unity 6.7 domain-reload analyzer (#1327)
 using System;
-using System.Buffers;
 using System.Collections;
 using System.Threading;
 using System.Threading.Tasks;
@@ -45,7 +44,10 @@ namespace TurboHTTP.Unity
         /// <summary> Delay between cleanup retries. </summary>
         public TimeSpan CleanupRetryDelay { get; set; } = TimeSpan.FromMilliseconds(100);
 
-        /// <summary> Specifies whether to enable background threaded decode if supported. </summary>
+        /// <summary>
+        /// Decodes on a thread-pool thread when a managed decoder accepts the payload: WAV and AIFF, or
+        /// a custom decoder of <see cref="Decoders.DecoderRegistry"/>. Other formats use Unity's loader.
+        /// </summary>
         public bool EnableThreadedDecode { get; set; }
 
         /// <summary> Minimum size in bytes to trigger threaded decode instead of Unity main thread. </summary>
@@ -340,9 +342,10 @@ namespace TurboHTTP.Unity
             try
             {
                 // The registry's audio decode limiter enforces the routing policy's
-                // MaxAudioDecodeConcurrency inside the decode slot (#960).
+                // MaxAudioDecodeConcurrency inside the decode slot (#960); the decode runs on a
+                // thread-pool thread (#961).
                 var decoded = await DecoderRegistry
-                    .DecodeAudioAsync(decoder, GetBodyMemory(response.Body), cancellationToken)
+                    .DecodeAudioAsync(decoder, response.Body, cancellationToken)
                     .ConfigureAwait(false);
 
                 // Control lane: a full user lane must not fail a clip that is already decoded; the
@@ -621,17 +624,6 @@ namespace TurboHTTP.Unity
                         audioType,
                         "Unsupported audio format. Supported values: WAV, MP3, OGG, AIFF.");
             }
-        }
-
-        private static ReadOnlyMemory<byte> GetBodyMemory(ReadOnlySequence<byte> body)
-        {
-            if (body.IsEmpty)
-                return ReadOnlyMemory<byte>.Empty;
-
-            if (body.IsSingleSegment)
-                return body.First;
-
-            return body.ToArray();
         }
 
         private static void EnsureStartupCleanup()
