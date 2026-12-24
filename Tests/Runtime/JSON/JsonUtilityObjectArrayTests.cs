@@ -91,6 +91,35 @@ namespace TurboHTTP.Tests.JSON
             Assert.AreEqual("\u00E9\u20AC\uD83D\uDE00", items[3].name);
         }
 
+        // The engine used to get each element rewritten by LiteJson (2 for 2.0, 1000 for 1e3, only the last of a
+        // repeated name) and now gets the original text. These two tests hold the results of the rewritten text;
+        // a failure means that the engine reads the original differently, so callers see a change (#942).
+        [Test]
+        public void IntegerFields_ReadFractionAndExponentForms()
+        {
+            Item[] items = Serializer.Deserialize<Item[]>(
+                "[{\"id\":2.0,\"big\":1e3,\"scores\":[3.0,2E1,1.5e1]},{\"id\":1e3,\"big\":2.0}]");
+
+            Assert.AreEqual(2, items[0].id);
+            Assert.AreEqual(1000L, items[0].big);
+            Assert.AreEqual(new[] { 3, 20, 15 }, items[0].scores);
+            Assert.AreEqual(1000, items[1].id);
+            Assert.AreEqual(2L, items[1].big);
+        }
+
+        [Test]
+        public void RepeatedNames_KeepTheLastValue()
+        {
+            Item[] items = Serializer.Deserialize<Item[]>(
+                "[{\"id\":1,\"name\":\"first\",\"scores\":[1,2],\"owner\":{\"email\":\"first\"},"
+                + "\"id\":2,\"name\":\"last\",\"scores\":[3],\"owner\":{\"email\":\"last\"}}]");
+
+            Assert.AreEqual(2, items[0].id);
+            Assert.AreEqual("last", items[0].name);
+            Assert.AreEqual(new[] { 3 }, items[0].scores);
+            Assert.AreEqual("last", items[0].owner.email);
+        }
+
         [Test]
         public void Structs_NullableStructs_AndJaggedArrays()
         {
