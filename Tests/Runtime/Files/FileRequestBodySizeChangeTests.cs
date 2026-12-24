@@ -21,11 +21,7 @@ namespace TurboHTTP.Tests.Files
         private string _directory;
 
         [SetUp]
-        public void SetUp()
-        {
-            _directory = Path.Combine(TestTempPath.Root, "file-body-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(_directory);
-        }
+        public void SetUp() => _directory = TestTempPath.NewLinkDirectory("file-body-");
 
         [TearDown]
         public void TearDown() => Directory.Delete(_directory, recursive: true);
