@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
 # Runs an already built Linux standalone (x86_64, Mono) test player of TurboHTTP's PlayMode suite headless and
-# reports its results (#404, #411). The player must come from the Unity Test Runner (-runTests -testPlatform
-# StandaloneLinux64) on the test project build-ios-test-player.sh writes, so it carries the device-results callback:
-# it logs TURBOHTTP_DEVICE_RUN started tests=<n> before the first test, TURBOHTTP_DEVICE_TEST per test,
-# TURBOHTTP_DEVICE_FAIL per failure and TURBOHTTP_DEVICE_RUN finished total=.. passed=.. failed=.. path=<results.xml>
-# at the end, then quits.
+# reports its results (#404, #411). Build the player with build-linux-test-player.sh (#1524); it carries the
+# device-results callback: it logs TURBOHTTP_DEVICE_RUN started tests=<n> before the first test, TURBOHTTP_DEVICE_TEST
+# per test, TURBOHTTP_DEVICE_FAIL per failure and TURBOHTTP_DEVICE_RUN finished total=.. passed=.. failed=..
+# path=<results.xml> at the end, then quits.
 #
 #   Tools~/unity/run-linux-player-tests.sh [--out <dir>] [--attempts <n>] <player folder | player .x86_64 binary>
 #
-# The Mono runtime of the 2021.3 Linux player sometimes dies with SIGSEGV inside its garbage collector while the
-# Test Runner builds the test tree, before any test runs (#423): the log shows "Caught fatal signal" and no
-# "TURBOHTTP_DEVICE_RUN started" line. Such a launch carries no result, so it is relaunched, up to --attempts
-# launches in all (default 3, env TURBOHTTP_LINUX_PLAYER_ATTEMPTS). Any other launch is final: a player that
-# crashes or stops after the run started, or exits without starting it for another reason, is never relaunched.
+# With incremental GC on, the 2022.3 Mono player can die with SIGSEGV in its garbage collector (GC_mark_from) at two
+# points: while the Test Runner builds the test tree, before any test runs (#423), and in the middle of the run (seen
+# about 5460 tests in, during the results callback, #1524). build-linux-test-player.sh builds with incremental GC off.
+# A crash before the run (the log shows "Caught fatal signal" and no "TURBOHTTP_DEVICE_RUN started" line) carries no
+# result, so it is relaunched, up to --attempts launches in all (default 3, env TURBOHTTP_LINUX_PLAYER_ATTEMPTS).
+# Any other launch is final: a player that crashes or stops after the run started is a failed run, and one that exits
+# without starting it for another reason is a setup error; neither is relaunched.
 # Each launch is bounded by TURBOHTTP_LINUX_PLAYER_TIMEOUT seconds (default 3600). --out (default
 # <cache>/linux-player-<timestamp>) receives per launch player-<k>.log (the Unity log) and player-<k>.out
 # (the player's stdout and stderr), and the player's results.xml.

@@ -32,8 +32,7 @@ namespace TurboHTTP.Tests.Files
         [SetUp]
         public void SetUp()
         {
-            _tempDir = Path.Combine(TestTempPath.Root, "turbohttp_binding_" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(_tempDir);
+            _tempDir = TestTempPath.NewLinkDirectory("turbohttp_binding_");
         }
 
         [TearDown]
