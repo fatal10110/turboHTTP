@@ -47,6 +47,7 @@ namespace TurboHTTP.Tests.Observability
             ObservabilityModuleRegistration.EnsureRegistered();
         }
 
+#if UNITY_EDITOR // the registration is compiled only in the Editor (#1060)
         [Test]
         public void Factory_AppendsMonitor_WhileCaptureIsDisabled()
         {
@@ -58,7 +59,6 @@ namespace TurboHTTP.Tests.Observability
             Assert.IsInstanceOf<MonitorInterceptor>(interceptors[0]);
         }
 
-#if UNITY_EDITOR
         [Test]
         public void ClientBuiltWithCaptureDisabled_CapturesOnceCaptureIsEnabled()
         {
