@@ -263,17 +263,34 @@ namespace TurboHTTP.JSON.Lite
         private string ReadString()
         {
             Expect('"');
-            _stringBuffer.Clear();
+
+            // Text is copied in runs: a string without escapes is one Substring, and the builder is used
+            // only from the first backslash on (#1039).
+            int runStart = _position;
+            bool hasEscape = false;
 
             while (_position < _json.Length)
             {
                 char c = _json[_position++];
 
                 if (c == '"')
-                    return _stringBuffer.ToString();
+                {
+                    int runLength = _position - 1 - runStart;
+                    return hasEscape
+                        ? _stringBuffer.Append(_json, runStart, runLength).ToString()
+                        : _json.Substring(runStart, runLength);
+                }
 
                 if (c == '\\')
                 {
+                    if (!hasEscape)
+                    {
+                        _stringBuffer.Clear();
+                        hasEscape = true;
+                    }
+
+                    _stringBuffer.Append(_json, runStart, _position - 1 - runStart);
+
                     if (_position >= _json.Length)
                         throw new JsonParseException("Unterminated string escape");
 
@@ -292,16 +309,14 @@ namespace TurboHTTP.JSON.Lite
                         default:
                             throw new JsonParseException($"Invalid escape sequence '\\{escaped}'");
                     }
+
+                    runStart = _position;
                 }
                 else if (c < '\u0020')
                 {
                     // RFC 8259 section 7: control characters must be escaped.
                     throw new JsonParseException(
                         $"Unescaped control character U+{(int)c:X4} in string at position {_position - 1}");
-                }
-                else
-                {
-                    _stringBuffer.Append(c);
                 }
             }
 
@@ -428,45 +443,45 @@ namespace TurboHTTP.JSON.Lite
                 ReadDigits("exponent");
             }
 
-            string numStr = _json.Substring(start, _position - start);
+            ReadOnlySpan<char> token = _json.AsSpan(start, _position - start);
 
             if (!hasFraction && !hasExponent)
             {
-                if (long.TryParse(numStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out long l))
+                if (long.TryParse(token, NumberStyles.Integer, CultureInfo.InvariantCulture, out long l))
                     return l;
 
-                if (numStr[0] != '-' &&
-                    ulong.TryParse(numStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong ul))
+                if (token[0] != '-' &&
+                    ulong.TryParse(token, NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong ul))
                     return ul;
 
                 // Outside the 64-bit range: fall through to double like other JSON implementations (#1040).
             }
 
-            if (_readFractionsAsDecimal && TryParseDecimal(numStr, out decimal m))
+            if (_readFractionsAsDecimal && TryParseDecimal(token, out decimal m))
                 return m;
 
             // The grammar above already validated the token, so a failed parse (Mono, IL2CPP) or an
             // infinite result (.NET Core 3.0+) both mean the magnitude exceeds double.MaxValue.
-            if (double.TryParse(numStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double result) &&
+            if (double.TryParse(token, NumberStyles.Float, CultureInfo.InvariantCulture, out double result) &&
                 !double.IsInfinity(result))
                 return result;
 
-            throw NumberOutOfRange(start, numStr.Length);
+            throw NumberOutOfRange(start, token.Length);
         }
 
         // Decimal reading (#394): the token is already grammar-checked. A magnitude above decimal.MaxValue
         // fails the parse, and a non-zero value below decimal's smallest step (1e-28) would round to zero:
         // both fall back to double, which holds them.
-        private static bool TryParseDecimal(string numStr, out decimal value)
+        private static bool TryParseDecimal(ReadOnlySpan<char> token, out decimal value)
         {
-            if (!decimal.TryParse(numStr, NumberStyles.Float, CultureInfo.InvariantCulture, out value))
+            if (!decimal.TryParse(token, NumberStyles.Float, CultureInfo.InvariantCulture, out value))
                 return false;
             if (value != 0m)
                 return true;
 
-            for (int i = 0; i < numStr.Length; i++)
+            for (int i = 0; i < token.Length; i++)
             {
-                char c = numStr[i];
+                char c = token[i];
                 if (c == 'e' || c == 'E')
                     break;
                 if (c >= '1' && c <= '9')
