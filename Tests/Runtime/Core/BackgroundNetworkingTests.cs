@@ -51,8 +51,7 @@ namespace TurboHTTP.Tests.Core
                 var interceptor = new BackgroundNetworkingInterceptor(new BackgroundNetworkingPolicy
                 {
                     Enable = true,
-                    QueueOnAppPause = true,
-                    RequireReplayableBodyForQueue = true
+                    QueueOnAppPause = true
                 }, bridge);
 
                 using var stream = new NonSeekableStream(Encoding.UTF8.GetBytes("post"));
@@ -92,8 +91,7 @@ namespace TurboHTTP.Tests.Core
                 var interceptor = new BackgroundNetworkingInterceptor(new BackgroundNetworkingPolicy
                 {
                     Enable = true,
-                    QueueOnAppPause = true,
-                    RequireReplayableBodyForQueue = true
+                    QueueOnAppPause = true
                 });
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/cancel-no-bridge"));
@@ -123,8 +121,7 @@ namespace TurboHTTP.Tests.Core
                 var interceptor = new BackgroundNetworkingInterceptor(new BackgroundNetworkingPolicy
                 {
                     Enable = true,
-                    QueueOnAppPause = true,
-                    RequireReplayableBodyForQueue = true
+                    QueueOnAppPause = true
                 }, bridge);
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/get"));
@@ -160,8 +157,7 @@ namespace TurboHTTP.Tests.Core
                 var interceptor = new BackgroundNetworkingInterceptor(new BackgroundNetworkingPolicy
                 {
                     Enable = true,
-                    QueueOnAppPause = true,
-                    RequireReplayableBodyForQueue = true
+                    QueueOnAppPause = true
                 }, bridge);
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/cancel"));
@@ -212,8 +208,7 @@ namespace TurboHTTP.Tests.Core
                 var interceptor = new BackgroundNetworkingInterceptor(new BackgroundNetworkingPolicy
                 {
                     Enable = true,
-                    QueueOnAppPause = true,
-                    RequireReplayableBodyForQueue = true
+                    QueueOnAppPause = true
                 }, bridge);
 
                 using var client = new UHttpClient(new UHttpClientOptions

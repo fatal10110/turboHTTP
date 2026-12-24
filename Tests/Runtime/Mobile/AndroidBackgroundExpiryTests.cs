@@ -76,8 +76,7 @@ namespace TurboHTTP.Tests.Mobile
                     new BackgroundNetworkingPolicy
                     {
                         Enable = true,
-                        QueueOnAppPause = true,
-                        RequireReplayableBodyForQueue = true
+                        QueueOnAppPause = true
                     },
                     new AndroidBackgroundWorkBridge(new AndroidBackgroundWorkConfig(), plugin, signal));
 

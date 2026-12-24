@@ -226,12 +226,12 @@ public sealed class TurboHTTP.Unity.Mobile.BackgroundNetworkingInterceptor : Sys
   public void CompleteReplay(TurboHTTP.Core.UHttpRequest request)
   public void Dispose()
 public sealed class TurboHTTP.Unity.Mobile.BackgroundNetworkingPolicy
+  [Obsolete] public bool RequireReplayableBodyForQueue { get; set; }
   public .ctor()
   public System.TimeSpan GracePeriodBeforeQueue { get; set; }
   public TurboHTTP.Unity.Mobile.BackgroundNetworkingPolicy Clone()
   public bool Enable { get; set; }
   public bool QueueOnAppPause { get; set; }
-  public bool RequireReplayableBodyForQueue { get; set; }
   public int MaxQueuedRequests { get; set; }
 public static class TurboHTTP.Unity.Mobile.BackgroundRequestBuilderExtensions
   public static TurboHTTP.Core.UHttpRequest WithBackgroundReplayKey(this TurboHTTP.Core.UHttpRequest request, string dedupeKey)

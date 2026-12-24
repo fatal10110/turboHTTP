@@ -397,8 +397,7 @@ namespace TurboHTTP.Unity.Mobile
                 return false;
             }
 
-            // A non-replayable body cannot be copied into the queue, whatever
-            // BackgroundNetworkingPolicy.RequireReplayableBodyForQueue says (#987).
+            // A non-replayable body cannot be copied into the queue (#987).
             return request.Content.Replayability != RequestBodyReplayability.NonReplayable;
         }
 
