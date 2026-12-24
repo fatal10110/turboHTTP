@@ -21,7 +21,8 @@ namespace TurboHTTP.Editor
     /// merged only when that assembly is part of the build, so the rules of a define-gated module
     /// (BouncyCastle) apply only when it is compiled. Every other module is compiled whether or not the
     /// project uses it, so a rule must name only a type that something looks up by name: a rule for a
-    /// TurboHTTP type would keep its whole module in every stripped player (#863). Every merged
+    /// TurboHTTP type makes UnityLinker keep that type, and process its module, in every stripped player
+    /// (#863). Every merged
     /// <c>assembly</c> element whose DLL is not confirmed in the linker input carries
     /// <c>ignoreIfMissing="1"</c>, so a rule for an assembly absent from a player build can never
     /// fail UnityLinker with an unresolved-assembly error.
