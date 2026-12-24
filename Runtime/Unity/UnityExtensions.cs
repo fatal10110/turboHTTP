@@ -18,9 +18,11 @@ namespace TurboHTTP.Unity
         /// <remarks>
         /// The body is streamed to a temporary sibling file and then promoted (an atomic replace where the
         /// platform supports one, see <see cref="UnityAtomicWriteOptions.RequireAtomicReplace"/>), so it is
-        /// not limited by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 or integrity mismatch
-        /// throws <see cref="UHttpException"/> (<see cref="UHttpErrorType.Unknown"/>) and leaves the
-        /// destination untouched. There is no resume; an interrupted download starts over.
+        /// not limited by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 mismatch
+        /// throws <see cref="UHttpChecksumException"/>, a payload rejected by a custom validator throws
+        /// <see cref="UHttpException"/> (both <see cref="UHttpErrorType.Unknown"/>), and the destination
+        /// stays untouched. There is no resume; an interrupted download starts over. For a download that
+        /// resumes, use <c>FileDownloader</c> in the <c>TurboHTTP.Files</c> module.
         /// The client's request timeout covers only the time until the response headers arrive; the
         /// body is not bounded by it, so bound a long or possibly stalled body with
         /// <paramref name="cancellationToken"/>.
@@ -52,9 +54,11 @@ namespace TurboHTTP.Unity
         /// <remarks>
         /// The body is streamed to a temporary sibling file and then promoted (an atomic replace where the
         /// platform supports one, see <see cref="UnityAtomicWriteOptions.RequireAtomicReplace"/>), so it is
-        /// not limited by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 or integrity mismatch
-        /// throws <see cref="UHttpException"/> (<see cref="UHttpErrorType.Unknown"/>) and leaves the
-        /// destination untouched. There is no resume; an interrupted download starts over.
+        /// not limited by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 mismatch
+        /// throws <see cref="UHttpChecksumException"/>, a payload rejected by a custom validator throws
+        /// <see cref="UHttpException"/> (both <see cref="UHttpErrorType.Unknown"/>), and the destination
+        /// stays untouched. There is no resume; an interrupted download starts over. For a download that
+        /// resumes, use <c>FileDownloader</c> in the <c>TurboHTTP.Files</c> module.
         /// The client's request timeout covers only the time until the response headers arrive; the
         /// body is not bounded by it, so bound a long or possibly stalled body with
         /// <paramref name="cancellationToken"/>.
@@ -87,9 +91,11 @@ namespace TurboHTTP.Unity
         /// <remarks>
         /// The body is streamed to a temporary sibling file and then promoted (an atomic replace where the
         /// platform supports one, see <see cref="UnityAtomicWriteOptions.RequireAtomicReplace"/>), so it is
-        /// not limited by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 or integrity mismatch
-        /// throws <see cref="UHttpException"/> (<see cref="UHttpErrorType.Unknown"/>) and leaves the
-        /// destination untouched. There is no resume; an interrupted download starts over.
+        /// not limited by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 mismatch
+        /// throws <see cref="UHttpChecksumException"/>, a payload rejected by a custom validator throws
+        /// <see cref="UHttpException"/> (both <see cref="UHttpErrorType.Unknown"/>), and the destination
+        /// stays untouched. There is no resume; an interrupted download starts over. For a download that
+        /// resumes, use <c>FileDownloader</c> in the <c>TurboHTTP.Files</c> module.
         /// The client's request timeout covers only the time until the response headers arrive; the
         /// body is not bounded by it, so bound a long or possibly stalled body with
         /// <paramref name="cancellationToken"/>.
@@ -121,9 +127,11 @@ namespace TurboHTTP.Unity
         /// <remarks>
         /// The body is streamed to a temporary sibling file and then promoted (an atomic replace where the
         /// platform supports one, see <see cref="UnityAtomicWriteOptions.RequireAtomicReplace"/>), so it is
-        /// not limited by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 or integrity mismatch
-        /// throws <see cref="UHttpException"/> (<see cref="UHttpErrorType.Unknown"/>) and leaves the
-        /// destination untouched. There is no resume; an interrupted download starts over.
+        /// not limited by <see cref="UHttpClientOptions.MaxBufferedResponseBodySize"/>. A SHA-256 mismatch
+        /// throws <see cref="UHttpChecksumException"/>, a payload rejected by a custom validator throws
+        /// <see cref="UHttpException"/> (both <see cref="UHttpErrorType.Unknown"/>), and the destination
+        /// stays untouched. There is no resume; an interrupted download starts over. For a download that
+        /// resumes, use <c>FileDownloader</c> in the <c>TurboHTTP.Files</c> module.
         /// The client's request timeout covers only the time until the response headers arrive; the
         /// body is not bounded by it, so bound a long or possibly stalled body with
         /// <paramref name="cancellationToken"/>.
