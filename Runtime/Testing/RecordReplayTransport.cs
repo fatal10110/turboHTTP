@@ -6,7 +6,6 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -244,6 +243,8 @@ namespace TurboHTTP.Testing
         /// recording's key salt. That salt is stored in the recording file so Replay can recompute the key,
         /// so the HMAC does not protect a low-entropy value: anyone with the file can test guesses against it.
         /// Opt in only high-entropy values (random bearer tokens), never passwords or short codes.
+        /// A URL-valued header (Referer, ...) enters the key redacted, as it is stored, and a digest header
+        /// (Content-Digest, Repr-Digest, Digest, Content-MD5) only when redaction leaves the body as it was sent.
         /// </summary>
         public IEnumerable<string> MatchHeaderNames { get; set; }
 
@@ -258,7 +259,9 @@ namespace TurboHTTP.Testing
         /// Largest response body recorded, in bytes (default 16 MB). A larger response fails the request
         /// with a clear <see cref="UHttpException"/> instead of being truncated, and the recording is then
         /// incomplete: <see cref="RecordReplayTransport.SaveRecordings"/> throws and writes no file. The limit
-        /// also bounds a <c>gzip</c>/<c>deflate</c> body decoded for redaction. It is per response:
+        /// also bounds a <c>gzip</c>/<c>deflate</c> response or request body decoded for redaction. A request body
+        /// above it is not compared (its key carries <c>body-not-compared</c>) and is recorded as the placeholder;
+        /// Replay decodes under its own limit, so give it the one Record had. The limit is per body:
         /// <see cref="MaxTotalRecordBytes"/> limits the whole recording, and Replay loads a file of any size
         /// Record wrote.
         /// </summary>
@@ -291,6 +294,15 @@ namespace TurboHTTP.Testing
     /// seekable stream, a body factory). A non-replayable stream, or a stream-backed JSON, form or multipart
     /// body (which would be hashed unredacted), is not read: its key carries <c>body-not-compared</c>, the
     /// recording logs that, and a mismatch message says so, so such requests match whatever body they send.
+    /// A JSON, form or multipart body is told by its Content-Type; without one, a body that starts like a JSON object
+    /// or array counts as JSON. One sent with a <c>gzip</c>, <c>x-gzip</c> or <c>deflate</c> coding is decoded before
+    /// it is redacted, hashed and stored, up to <see cref="RecordReplayTransportOptions.MaxRecordBytes"/>. When it
+    /// cannot be decoded, a response fails the recording, and a request body is stored as the redaction placeholder
+    /// and marked <c>body-not-compared</c>. So is a request body whose Content-Type names several media types, one of
+    /// them redactable; such a response is stored as the placeholder. A coded body without a Content-Type is decoded
+    /// to be checked, under the same rules. A JSON, form or multipart body that cannot be parsed is stored as the
+    /// placeholder; a request body like that is also marked <c>body-not-compared</c> when it was sent with a content
+    /// coding or without a media type. Digest headers of a body that is not stored as it was sent are dropped.
     /// A query component without <c>=</c> (such as <c>?SIGNEDTOKEN</c>) is stored, and matched, as the redaction
     /// placeholder, and URL-valued response headers lose their fragment.
     /// </remarks>
@@ -502,10 +514,19 @@ namespace TurboHTTP.Testing
                 return;
             }
 
-            var requestBodyHash = request.Content.TryGetBufferedData(out var bufferedBody)
-                ? ComputeKeyBodyHash(bufferedBody, request.Headers)
-                : await ComputeStreamingBodyHashAsync(request, cancellationToken).ConfigureAwait(false);
-            if (TryResolveReplay(request, requestBodyHash, out var entry, out var fallbackToInner, out var mismatchMessage))
+            string requestBodyHash;
+            bool bodyRedacted;
+            if (request.Content.TryGetBufferedData(out var bufferedBody))
+            {
+                requestBodyHash = ComputeKeyBodyHash(bufferedBody, request.Headers, out bodyRedacted);
+            }
+            else
+            {
+                requestBodyHash = await ComputeStreamingBodyHashAsync(request, cancellationToken).ConfigureAwait(false);
+                bodyRedacted = UnreadBodyMayNeedRedaction(request.Headers, requestBodyHash);
+            }
+
+            if (TryResolveReplay(request, requestBodyHash, bodyRedacted, out var entry, out var fallbackToInner, out var mismatchMessage))
             {
                 safeHandler.OnRequestStart(request, context);
                 cancellationToken.ThrowIfCancellationRequested();
@@ -676,6 +697,7 @@ namespace TurboHTTP.Testing
         private bool TryResolveReplay(
             UHttpRequest request,
             string requestBodyHash,
+            bool bodyRedacted,
             out RecordingEntryDto entry,
             out bool fallbackToInner,
             out string mismatchMessage)
@@ -685,7 +707,8 @@ namespace TurboHTTP.Testing
             mismatchMessage = null;
 
             var normalizedUrl = NormalizeUri(request.Uri);
-            var strictKey = BuildRequestKey(request.Method.ToUpperString(), normalizedUrl, request.Headers, requestBodyHash);
+            var strictKey = BuildRequestKey(
+                request.Method.ToUpperString(), normalizedUrl, request.Headers, requestBodyHash, bodyRedacted);
             if (TryDequeue(_replayByRequestKey, strictKey, out entry))
             {
                 return true;
@@ -701,8 +724,10 @@ namespace TurboHTTP.Testing
                 }
             }
 
+            var displayKey = BuildDisplayKey(
+                request.Method.ToUpperString(), normalizedUrl, request.Headers, requestBodyHash, bodyRedacted);
             mismatchMessage =
-                $"No replay recording matched request key '{strictKey}'. " +
+                $"No replay recording matched request key '{displayKey}'. " +
                 $"Mode={_mode}, MismatchPolicy={_mismatchPolicy}, RecordingPath='{_recordingPath}'.";
             if (requestBodyHash == BodyNotComparedHash)
                 mismatchMessage += " " + BodyNotComparedNote;
@@ -801,48 +826,55 @@ namespace TurboHTTP.Testing
             var normalizedUrl = NormalizeUri(request.Uri);
             byte[] redactedRequestBody = null;
             string requestHash;
+            bool requestBodyRedacted;
             if (request.Content.TryGetBufferedData(out var bufferedRequestBody))
             {
                 // The HMAC key (KeySalt) is stored in the file, so the digest is taken over the redacted body:
-                // a redacted value never enters it and cannot be guessed from it (#1079). Replay redacts the
+                // a redacted value never enters it and cannot be guessed from it (#1079). Replay prepares the
                 // incoming request the same way before hashing (ComputeKeyBodyHash).
-                redactedRequestBody = RedactBodyIfNeeded(bufferedRequestBody, request.Headers);
-                // Redaction returns the request's own array when it changes nothing; the caller may reuse that
-                // array before the recording is saved.
-                if (redactedRequestBody != null &&
-                    MemoryMarshal.TryGetArray(bufferedRequestBody, out var requestArray) &&
-                    ReferenceEquals(requestArray.Array, redactedRequestBody))
-                {
-                    redactedRequestBody = (byte[])redactedRequestBody.Clone();
-                }
-
-                requestHash = ComputeBodyHash(redactedRequestBody, _keySalt);
+                var recordedBody = PrepareRequestBody(
+                    bufferedRequestBody, request.Headers, out requestBodyRedacted, out var compared);
+                requestHash = compared ? ComputeBodyHash(recordedBody, _keySalt) : BodyNotComparedHash;
+                // The caller may reuse the request's own memory before the recording is saved.
+                redactedRequestBody = requestBodyRedacted || recordedBody.IsEmpty
+                    ? ToExactByteArray(recordedBody)
+                    : recordedBody.ToArray();
             }
             else
             {
                 requestHash = streamingBodyHash ?? BodyNotComparedHash;
-                if (requestHash == BodyNotComparedHash)
-                {
-                    Log(string.Format(
-                        CultureInfo.InvariantCulture,
-                        "RecordReplay: the request body of {0} {1} is not part of the match key. {2}",
-                        request.Method.ToUpperString(),
-                        normalizedUrl,
-                        BodyNotComparedNote));
-                }
+                requestBodyRedacted = UnreadBodyMayNeedRedaction(request.Headers, requestHash);
+            }
+
+            if (requestHash == BodyNotComparedHash)
+            {
+                Log(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "RecordReplay: the request body of {0} {1} is not part of the match key. {2}",
+                    request.Method.ToUpperString(),
+                    normalizedUrl,
+                    BodyNotComparedNote));
             }
 
             var requestKey = BuildRequestKey(
                 request.Method.ToUpperString(),
                 normalizedUrl,
                 request.Headers,
-                requestHash);
+                requestHash,
+                requestBodyRedacted);
 
+            // Stored as sent, Content-Encoding and Content-Length included, even when the stored body is decoded or
+            // redacted: they say what the request was, and the key covers Content-Encoding.
             var requestHeaders = ToDictionary(request.Headers, redact: true);
+            if (requestBodyRedacted)
+                RemoveBodyDigests(requestHeaders);
 
             var recordedResponseHeaders = responseHeaders != null
                 ? ToDictionary(responseHeaders, redact: true)
                 : new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            // The body of a failed exchange was cut or never read, so its digest covers bytes nobody checked here.
+            if (threwException)
+                RemoveBodyDigests(recordedResponseHeaders);
             byte[] recordedResponseBody = null;
             if (responseBody != null && responseBody.Length > 0 &&
                 !TryPrepareResponseBody(
