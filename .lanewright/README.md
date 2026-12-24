@@ -1,7 +1,7 @@
 # lanewright profile for TurboHTTP
 
 Multi-PR runs use the [lanewright](https://github.com/fatal10110/lanewright) plugin (this
-profile targets lanewright 0.6.6; it replaced the in-repo `turbohttp-waves` runner). The
+profile targets lanewright 0.6.8; it replaced the in-repo `turbohttp-waves` runner). The
 profile is `profile.json`; its prompt texts are in `prompts/`. `plan.example.json` is a
 waves-and-tracks plan in lanewright's format (its issue numbers are historical).
 
@@ -51,6 +51,15 @@ settings allow the merge call (committed in `.claude/settings.json`: `Bash(gh ap
   8-CPU dev box pass `slots: 6` (three lanes per workflow); the local gate's shadow build is
   CPU-heavy, so with more than about 4 lanes building at once pass `slots: 4`. `slots` is a run
   arg of the `lanewright:run` launch, not a profile field.
+
+## Costs
+
+`pricing` in `profile.json` holds the API list prices in USD per million tokens, so `lw metrics`
+reports cost as well as tokens. They were read from the
+[pricing page](https://platform.claude.com/docs/en/about-claude/pricing) on 2026-12-24. The Haiku
+entry is the price for prompts up to 100,000 tokens; larger ones cost more, and one entry cannot
+express that. Update the entries when a price changes or a run uses a new model: `lw metrics` lists
+a model without an entry under `unpriced_models`.
 
 ## After a run
 
