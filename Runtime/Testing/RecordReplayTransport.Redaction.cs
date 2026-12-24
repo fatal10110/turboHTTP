@@ -133,17 +133,7 @@ namespace TurboHTTP.Testing
                     }
                     else if (redact)
                     {
-                        // Location, Content-Location, Referer, Link and Refresh carry URLs: user-info and the
-                        // sensitive query values are redacted like the match key's query (#1067), so a
-                        // replayed redirect still matches the recorded next hop. A key-less query component is
-                        // replaced whole, as in the key, and the fragment, which may carry a token, is dropped
-                        // (RFC 3986 sections 3.4, 3.5; #1404).
-                        copiedValues.Add(UrlRedaction.RedactUrlHeaderValue(
-                            name,
-                            value,
-                            _redactionPolicy.QueryParameterPredicate,
-                            _redactionPolicy.RedactedValue,
-                            redactOpaqueParts: true));
+                        copiedValues.Add(RedactUrlHeaderValue(name, value));
                     }
                     else
                     {
@@ -154,6 +144,39 @@ namespace TurboHTTP.Testing
             }
 
             return result;
+        }
+
+        // Location, Content-Location, Referer, Link and Refresh carry URLs: user-info and the sensitive query
+        // values are redacted like the match key's query (#1067), so a replayed redirect still matches the
+        // recorded next hop. A key-less query component is replaced whole, as in the key, and the fragment, which
+        // may carry a token, is dropped (RFC 3986 sections 3.4, 3.5; #1404). Any other value is returned as is.
+        private string RedactUrlHeaderValue(string name, string value)
+        {
+            return UrlRedaction.RedactUrlHeaderValue(
+                name,
+                value,
+                _redactionPolicy.QueryParameterPredicate,
+                _redactionPolicy.RedactedValue,
+                redactOpaqueParts: true);
+        }
+
+        // RFC 9530 and the fields it obsoletes (Digest, RFC 3230; Content-MD5, RFC 1864). They are unsalted digests of
+        // the body as sent: next to a redacted body a short secret could be guessed from them, and a client that checks
+        // them would reject the replayed body (#1860).
+        private static bool IsBodyDigestHeader(string name)
+        {
+            return string.Equals(name, "Content-Digest", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(name, "Repr-Digest", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(name, "Digest", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(name, "Content-MD5", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static void RemoveBodyDigests(Dictionary<string, List<string>> storedHeaders)
+        {
+            storedHeaders.Remove("Content-Digest");
+            storedHeaders.Remove("Repr-Digest");
+            storedHeaders.Remove("Digest");
+            storedHeaders.Remove("Content-MD5");
         }
 
         private static HttpHeaders FromDictionary(Dictionary<string, List<string>> headers)
@@ -183,20 +206,62 @@ namespace TurboHTTP.Testing
         private enum RedactableBodyKind
         {
             None,
+
+            // No media type is named: the content decides (JSON or None).
+            Unknown,
             Json,
             FormUrlEncoded,
-            MultipartFormData
+            MultipartFormData,
+
+            // Has to be redacted but cannot be: several media types, or a content coding that cannot be decoded.
+            Unredactable
         }
 
-        // Fails closed: a JSON, form or multipart body that cannot be parsed, or whose redacted form cannot
-        // be serialized, is replaced by the placeholder instead of being stored raw (#93, #1368).
-        private byte[] RedactBodyIfNeeded(ReadOnlyMemory<byte> body, HttpHeaders headers)
+        // Finds out how to redact a body, and removes its content codings when it has to be parsed for that
+        // (gzip, x-gzip, deflate; bounded by MaxRecordBytes). For None content is the body as received; with a
+        // failure (a coding that cannot be decoded) the kind is Unredactable. The failure names no body bytes.
+        private RedactableBodyKind PrepareForRedaction(
+            ReadOnlyMemory<byte> body,
+            HttpHeaders headers,
+            List<string> codings,
+            out ReadOnlyMemory<byte> content,
+            out string contentType,
+            out string failure)
+        {
+            content = body;
+            failure = null;
+            var kind = ClassifyContentType(headers, out contentType);
+            if (!BodyNeedsRedaction(kind))
+                return RedactableBodyKind.None;
+            if (kind == RedactableBodyKind.Unredactable)
+                return kind;
+
+            for (int i = (codings?.Count ?? 0) - 1; i >= 0; i--)
+            {
+                if (!TryDecodeContentCoding(content, codings[i], _maxRecordBytes, out var decoded, out failure))
+                    return RedactableBodyKind.Unredactable;
+
+                content = decoded;
+            }
+
+            if (kind != RedactableBodyKind.Unknown)
+                return kind;
+            if (LooksLikeJson(content.Span))
+                return RedactableBodyKind.Json;
+
+            content = body;
+            return RedactableBodyKind.None;
+        }
+
+        // The redacted body as a new array, or null when redaction changes nothing. Fails closed: a JSON, form or
+        // multipart body that cannot be parsed, or whose redacted form cannot be serialized, is replaced by the
+        // placeholder instead of being stored raw (#93, #1368).
+        private byte[] RedactBody(RedactableBodyKind kind, ReadOnlyMemory<byte> body, string contentType)
         {
             if (body.IsEmpty)
                 return null;
 
-            var contentType = headers?.Get("Content-Type");
-            switch (ClassifyBody(contentType))
+            switch (kind)
             {
                 case RedactableBodyKind.Json:
                     return RedactJsonBody(body);
@@ -204,17 +269,47 @@ namespace TurboHTTP.Testing
                     return RedactFormBody(body);
                 case RedactableBodyKind.MultipartFormData:
                     return RedactMultipartBody(body, contentType);
+                case RedactableBodyKind.Unredactable:
+                    return RedactUnparseableBody("JSON, form or multipart", "Content-Type names several media types");
                 default:
-                    return ToExactByteArray(body);
+                    return null;
             }
+        }
+
+        // The request body as it is recorded and hashed for the match key; Record and Replay both use this, so they
+        // agree (#1861). A body that needs no redaction is returned as is, not copied. A body that cannot be redacted
+        // is recorded as the placeholder and is not compared: hashing the placeholder would give all such bodies one
+        // key without saying so. changed: the result is not the body the request carries, but memory of its own.
+        private ReadOnlyMemory<byte> PrepareRequestBody(
+            ReadOnlyMemory<byte> body,
+            HttpHeaders headers,
+            out bool changed,
+            out bool compared)
+        {
+            changed = false;
+            compared = true;
+            if (body.IsEmpty)
+                return body;
+
+            var codings = GetContentCodings(headers);
+            var kind = PrepareForRedaction(body, headers, codings, out var content, out var contentType, out var failure);
+            if (kind == RedactableBodyKind.None)
+                return body;
+
+            compared = kind != RedactableBodyKind.Unredactable;
+            var redacted = failure != null
+                ? RedactUnparseableBody("content-coded", failure)
+                : RedactBody(kind, content, contentType);
+            changed = codings != null || redacted != null;
+            return redacted ?? content;
         }
 
         // RFC 9110 section 8.4: Content-Encoding describes the stored representation, and section 8.6:
         // Content-Length is the stored body's length. Redaction parses the body, so a JSON or form body sent
-        // with a content coding is decoded first (gzip, x-gzip, deflate; bounded by MaxRecordBytes) and
-        // stored as identity, without Content-Encoding. A coding it cannot decode fails the recording rather
-        // than storing a placeholder under the old coding (#1078). Content-Length is rewritten whenever the
-        // stored body differs from the received one. A body redaction leaves alone is stored as the received array.
+        // with a content coding is decoded first and stored as identity, without Content-Encoding. A coding it
+        // cannot decode fails the recording rather than storing a placeholder under the old coding (#1078).
+        // Content-Length is rewritten, and a digest of the body dropped, whenever the stored body differs from the
+        // received one. A body redaction leaves alone is stored as the received array.
         private bool TryPrepareResponseBody(
             byte[] received,
             HttpHeaders headers,
@@ -222,28 +317,31 @@ namespace TurboHTTP.Testing
             out byte[] storedBody,
             out string failure)
         {
-            failure = null;
-            var bodyForRedaction = received;
-
             var codings = GetContentCodings(headers);
-            if (codings != null && BodyNeedsRedaction(ClassifyBody(headers.Get("Content-Type"))))
+            var kind = PrepareForRedaction(
+                received,
+                headers,
+                codings,
+                out var content,
+                out var contentType,
+                out failure);
+            if (failure != null)
             {
-                for (int i = codings.Count - 1; i >= 0; i--)
-                {
-                    if (!TryDecodeContentCoding(bodyForRedaction, codings[i], _maxRecordBytes, out var decoded, out failure))
-                    {
-                        storedBody = null;
-                        return false;
-                    }
-
-                    bodyForRedaction = decoded;
-                }
-
-                storedHeaders.Remove("Content-Encoding");
+                failure += " Recordings never store an unredacted body or a placeholder under the original coding: " +
+                           "if the coding is the problem, remove it from the request's Accept-Encoding while recording.";
+                storedBody = null;
+                return false;
             }
 
-            storedBody = RedactBodyIfNeeded(new ReadOnlyMemory<byte>(bodyForRedaction), headers);
-            if (!ReferenceEquals(storedBody, received) && storedHeaders.ContainsKey("Content-Length"))
+            storedBody = RedactBody(kind, content, contentType) ?? ToExactByteArray(content);
+            if (codings != null && kind != RedactableBodyKind.None)
+                storedHeaders.Remove("Content-Encoding");
+
+            if (ReferenceEquals(storedBody, received))
+                return true;
+
+            RemoveBodyDigests(storedHeaders);
+            if (storedHeaders.ContainsKey("Content-Length"))
             {
                 storedHeaders["Content-Length"] = new List<string>
                 {
@@ -258,10 +356,12 @@ namespace TurboHTTP.Testing
         {
             switch (kind)
             {
+                case RedactableBodyKind.Unknown:
                 case RedactableBodyKind.Json:
                     return _redactionPolicy.JsonBodyFieldNameCount > 0;
                 case RedactableBodyKind.FormUrlEncoded:
                 case RedactableBodyKind.MultipartFormData:
+                case RedactableBodyKind.Unredactable:
                     return _redactionPolicy.JsonBodyFieldNameCount > 0 ||
                            _redactionPolicy.QueryParameterNameCount > 0;
                 default:
@@ -296,7 +396,7 @@ namespace TurboHTTP.Testing
         // Decodes into pooled segments and then into one array of the exact size, which the caller owns: two copies of
         // the decoded body at most (#1846). The segments and the chunk go back to the pool on every path.
         private static bool TryDecodeContentCoding(
-            byte[] input,
+            ReadOnlyMemory<byte> input,
             string coding,
             long maxBytes,
             out byte[] decoded,
@@ -309,17 +409,18 @@ namespace TurboHTTP.Testing
             if (!isGzip && !coding.Equals("deflate", StringComparison.OrdinalIgnoreCase))
             {
                 failure = "Content-Encoding '" + coding + "' cannot be decoded for redaction (gzip, x-gzip and " +
-                          "deflate can). Recordings never store an unredacted body or a placeholder under the " +
-                          "original coding: remove the coding from the request's Accept-Encoding while recording.";
+                          "deflate can).";
                 return false;
             }
 
             byte[] chunk = null;
             try
             {
-                using var source = new MemoryStream(input ?? Array.Empty<byte>(), writable: false);
+                if (!MemoryMarshal.TryGetArray(input, out var segment) || segment.Array == null)
+                    segment = new ArraySegment<byte>(input.ToArray());
+                using var source = new MemoryStream(segment.Array, segment.Offset, segment.Count, writable: false);
                 // RFC 9110 section 8.4.1.2: "deflate" is the zlib format; raw DEFLATE is accepted as well.
-                if (!isGzip && HasZlibHeader(input))
+                if (!isGzip && HasZlibHeader(input.Span))
                     source.Position = 2;
 
                 using Stream inflater = isGzip
@@ -356,24 +457,55 @@ namespace TurboHTTP.Testing
         }
 
         // RFC 1950: CM 8 (deflate), CINFO <= 7, FCHECK makes CMF*256+FLG a multiple of 31.
-        private static bool HasZlibHeader(byte[] input)
+        private static bool HasZlibHeader(ReadOnlySpan<byte> input)
         {
-            if (input == null || input.Length < 2)
+            if (input.Length < 2)
                 return false;
             int cmf = input[0];
             int flg = input[1];
             return (cmf & 0x0F) == 8 && (cmf >> 4) <= 7 && ((cmf << 8) | flg) % 31 == 0;
         }
 
-        // RFC 6839 section 3.1: any media type with the "+json" structured syntax suffix is JSON.
-        private static RedactableBodyKind ClassifyBody(string contentType)
+        // Classifies as the HTTP Monitor (MonitorBodyRedaction) and the error body copy (JsonErrorBody) do (#1859), so a
+        // body they hide is not recorded. Every Content-Type value counts, over several header lines or in a comma
+        // list; a list item without '/' is a parameter value that contained a comma. No media type at all is Unknown
+        // (RFC 9110 section 8.3: the recipient may examine the data); several, one of them redactable, are ambiguous
+        // and fail closed. contentType is the header value that names the media type.
+        private static RedactableBodyKind ClassifyContentType(HttpHeaders headers, out string contentType)
         {
-            if (string.IsNullOrWhiteSpace(contentType))
-                return RedactableBodyKind.None;
+            contentType = null;
+            var values = headers?.GetValues("Content-Type");
+            var kind = RedactableBodyKind.None;
+            var mediaTypes = 0;
+            for (int i = 0; i < (values?.Count ?? 0); i++)
+            {
+                var parts = (values[i] ?? string.Empty).Split(',');
+                for (int j = 0; j < parts.Length; j++)
+                {
+                    var separator = parts[j].IndexOf(';');
+                    var mediaType = (separator >= 0 ? parts[j].Substring(0, separator) : parts[j]).Trim();
+                    if (mediaType.IndexOf('/') < 0)
+                        continue;
 
-            var separator = contentType.IndexOf(';');
-            var mediaType = (separator >= 0 ? contentType.Substring(0, separator) : contentType).Trim();
+                    mediaTypes++;
+                    var partKind = ClassifyMediaType(mediaType);
+                    if (partKind != RedactableBodyKind.None)
+                    {
+                        kind = partKind;
+                        contentType = values[i];
+                    }
+                }
+            }
 
+            if (mediaTypes == 0)
+                return RedactableBodyKind.Unknown;
+
+            return kind != RedactableBodyKind.None && mediaTypes > 1 ? RedactableBodyKind.Unredactable : kind;
+        }
+
+        // RFC 6839 section 3.1: any media type with the "+json" structured syntax suffix is JSON.
+        private static RedactableBodyKind ClassifyMediaType(string mediaType)
+        {
             if (mediaType.Equals("application/x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase))
                 return RedactableBodyKind.FormUrlEncoded;
 
@@ -390,10 +522,57 @@ namespace TurboHTTP.Testing
             return RedactableBodyKind.None;
         }
 
+        private static bool LooksLikeJson(ReadOnlySpan<byte> body)
+        {
+            var probe = new JsonShapeProbe();
+            probe.Read(body);
+            return probe.IsJson;
+        }
+
+        // Whether a body starts like a JSON object or array, after a UTF-8 byte order mark (RFC 8259 section 8.1) and
+        // whitespace. The body may come in chunks; not decided at its end means it does not.
+        private struct JsonShapeProbe
+        {
+            private int _bomBytes;
+            private bool _pastBom;
+
+            internal bool IsDecided { get; private set; }
+            internal bool IsJson { get; private set; }
+
+            internal void Read(ReadOnlySpan<byte> bytes)
+            {
+                for (int i = 0; i < bytes.Length && !IsDecided; i++)
+                {
+                    var b = bytes[i];
+                    if (!_pastBom)
+                    {
+                        if (b == (_bomBytes == 0 ? 0xEF : _bomBytes == 1 ? 0xBB : 0xBF))
+                        {
+                            _pastBom = ++_bomBytes == 3;
+                            continue;
+                        }
+
+                        _pastBom = true;
+                        if (_bomBytes > 0)
+                        {
+                            IsDecided = true;
+                            return;
+                        }
+                    }
+
+                    if (b == ' ' || b == '\t' || b == '\r' || b == '\n')
+                        continue;
+
+                    IsDecided = true;
+                    IsJson = b == '{' || b == '[';
+                }
+            }
+        }
+
         private byte[] RedactJsonBody(ReadOnlyMemory<byte> body)
         {
             if (_redactionPolicy.JsonBodyFieldNameCount == 0)
-                return ToExactByteArray(body);
+                return null;
 
             try
             {
@@ -402,7 +581,7 @@ namespace TurboHTTP.Testing
                 if (!JsonBodyRedactor.TryRedact(body, _redactionPolicy, placeholder, out var redacted))
                     return RedactUnparseableBody("JSON", "not a JSON text within the parser's limits");
 
-                return redacted ?? ToExactByteArray(body);
+                return redacted;
             }
             catch (Exception ex)
             {
@@ -418,7 +597,7 @@ namespace TurboHTTP.Testing
             // Nothing to redact: keep the body as is, as BodyNeedsRedaction (and so the replay key) assumes. Even a
             // body that is not UTF-8 is not replaced by the placeholder then.
             if (_redactionPolicy.JsonBodyFieldNameCount == 0 && _redactionPolicy.QueryParameterNameCount == 0)
-                return ToExactByteArray(body);
+                return null;
 
             try
             {
@@ -427,7 +606,7 @@ namespace TurboHTTP.Testing
                 byte[] placeholder = null;
                 int length = WriteRedactedForm(body.Span, null, ref placeholder);
                 if (placeholder == null)
-                    return ToExactByteArray(body);
+                    return null;
 
                 var redacted = new byte[length];
                 WriteRedactedForm(body.Span, redacted, ref placeholder);
@@ -531,7 +710,7 @@ namespace TurboHTTP.Testing
         private byte[] RedactMultipartBody(ReadOnlyMemory<byte> body, string contentType)
         {
             if (_redactionPolicy.JsonBodyFieldNameCount == 0 && _redactionPolicy.QueryParameterNameCount == 0)
-                return ToExactByteArray(body);
+                return null;
 
             switch (MultipartFormRedaction.Redact(
                         body.Span,
@@ -543,7 +722,7 @@ namespace TurboHTTP.Testing
                 case MultipartFormRedaction.Outcome.Redacted:
                     return redacted;
                 case MultipartFormRedaction.Outcome.Unchanged:
-                    return ToExactByteArray(body);
+                    return null;
                 default:
                     return RedactUnparseableBody("multipart/form-data", "malformed, truncated or over the part limits");
             }

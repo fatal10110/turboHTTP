@@ -11,14 +11,30 @@ namespace TurboHTTP.Testing
     public sealed partial class RecordReplayTransport
     {
         // Body part of the key of an incoming request with an in-memory body. Version-1 recordings hashed the raw
-        // body; later ones hash the body as recorded, after redaction (#1079). A body redaction leaves unchanged is
-        // hashed in place, without the copy RedactBodyIfNeeded makes.
-        private string ComputeKeyBodyHash(ReadOnlyMemory<byte> body, HttpHeaders headers)
+        // body; later ones hash the body as recorded, after decoding and redaction (#1079, #1861). bodyRedacted: a
+        // digest header of this body, or a version-1 hash, may tell what redaction hides, so neither is shown.
+        private string ComputeKeyBodyHash(ReadOnlyMemory<byte> body, HttpHeaders headers, out bool bodyRedacted)
         {
-            if (_rawBodyRequestKeys || !BodyNeedsRedaction(ClassifyBody(headers?.Get("Content-Type"))))
+            if (_rawBodyRequestKeys)
+            {
+                // Judged without decoding or parsing the body, which the key does not need.
+                var kind = ClassifyContentType(headers, out _);
+                bodyRedacted = !body.IsEmpty && BodyNeedsRedaction(kind) &&
+                               (kind != RedactableBodyKind.Unknown ||
+                                GetContentCodings(headers) != null ||
+                                LooksLikeJson(body.Span));
                 return ComputeBodyHash(body, _keySalt);
+            }
 
-            return ComputeBodyHash(RedactBodyIfNeeded(body, headers), _keySalt);
+            var recorded = PrepareRequestBody(body, headers, out bodyRedacted, out var compared);
+            return compared ? ComputeBodyHash(recorded, _keySalt) : BodyNotComparedHash;
+        }
+
+        // A stream-backed body that is not read may hold something redaction would hide: its digest headers then count
+        // as those of a redacted body.
+        private bool UnreadBodyMayNeedRedaction(HttpHeaders headers, string bodyHash)
+        {
+            return bodyHash == BodyNotComparedHash && BodyNeedsRedaction(ClassifyContentType(headers, out _));
         }
 
         private string BuildRequestKeyFromEntry(RecordingEntryDto entry)
@@ -31,19 +47,49 @@ namespace TurboHTTP.Testing
                 entry.RequestBodyHash ?? EmptyBodyHash);
         }
 
-        private string BuildRequestKey(string method, string normalizedUrl, HttpHeaders headers, string bodyHash)
+        private string BuildRequestKey(
+            string method,
+            string normalizedUrl,
+            HttpHeaders headers,
+            string bodyHash,
+            bool bodyRedacted)
         {
-            return BuildRequestKey(method, normalizedUrl, ToDictionary(headers, redact: false), bodyHash);
+            return BuildRequestKey(
+                method,
+                normalizedUrl,
+                ToDictionary(headers, redact: false),
+                bodyHash,
+                omitBodyDigests: bodyRedacted && !_rawBodyRequestKeys);
+        }
+
+        // The key as shown in a mismatch message or log line. It is the match key, except where an old recording makes
+        // that hold a raw value: a header value (version 1, or no KeySalt) or a version-1 body hash (#1860).
+        private string BuildDisplayKey(
+            string method,
+            string normalizedUrl,
+            HttpHeaders headers,
+            string bodyHash,
+            bool bodyRedacted)
+        {
+            return BuildRequestKey(
+                method,
+                normalizedUrl,
+                ToDictionary(headers, redact: false),
+                bodyRedacted && _rawBodyRequestKeys ? _redactionPolicy.RedactedValue : bodyHash,
+                omitBodyDigests: bodyRedacted,
+                forDisplay: true);
         }
 
         private string BuildRequestKey(
             string method,
             string normalizedUrl,
             Dictionary<string, List<string>> headers,
-            string bodyHash)
+            string bodyHash,
+            bool omitBodyDigests = false,
+            bool forDisplay = false)
         {
             var normalizedMethod = (method ?? string.Empty).Trim().ToUpperInvariant();
-            var headerSignature = BuildHeaderSignature(headers);
+            var headerSignature = BuildHeaderSignature(headers, omitBodyDigests, forDisplay);
             return string.Concat(
                 normalizedMethod,
                 "|",
@@ -62,7 +108,10 @@ namespace TurboHTTP.Testing
                 normalizedUrl ?? string.Empty);
         }
 
-        private string BuildHeaderSignature(Dictionary<string, List<string>> headers)
+        private string BuildHeaderSignature(
+            Dictionary<string, List<string>> headers,
+            bool omitBodyDigests,
+            bool forDisplay)
         {
             if (headers == null || headers.Count == 0)
                 return string.Empty;
@@ -76,12 +125,13 @@ namespace TurboHTTP.Testing
             {
                 if (!headers.TryGetValue(name, out var values) || values == null || values.Count == 0)
                     continue;
+                if (omitBodyDigests && IsBodyDigestHeader(name))
+                    continue;
 
                 builder.Append(name.ToLowerInvariant());
                 builder.Append('=');
-                var protect = _keySalt != null && _redactionPolicy.ShouldRedactHeader(name);
                 var sortedValues = values
-                    .Select(v => protect ? ComputeKeyedValueHash(v ?? string.Empty, _keySalt) : v)
+                    .Select(v => KeyHeaderValue(name, v ?? string.Empty, forDisplay))
                     .OrderBy(v => v ?? string.Empty, StringComparer.Ordinal)
                     .ToArray();
                 for (int i = 0; i < sortedValues.Length; i++)
@@ -93,6 +143,22 @@ namespace TurboHTTP.Testing
             }
 
             return builder.ToString();
+        }
+
+        // A sensitive value enters the key only as an HMAC, and a URL as it is stored in the entry (#1860). Recordings
+        // older than these rules hold the raw value in their keys, so it is matched as is but never displayed: a
+        // sensitive header when the file has no KeySalt, a URL in a version-1 file.
+        private string KeyHeaderValue(string name, string value, bool forDisplay)
+        {
+            if (_redactionPolicy.ShouldRedactHeader(name))
+            {
+                if (_keySalt != null)
+                    return ComputeKeyedValueHash(value, _keySalt);
+
+                return forDisplay ? _redactionPolicy.RedactedValue : value;
+            }
+
+            return _rawBodyRequestKeys && !forDisplay ? value : RedactUrlHeaderValue(name, value);
         }
 
         private bool ShouldIncludeHeaderInMatchKey(string headerName)
