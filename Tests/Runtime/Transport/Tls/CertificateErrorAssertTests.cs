@@ -113,6 +113,7 @@ namespace TurboHTTP.Tests.Transport.Tls
         [TestCase(UHttpErrorType.NetworkError)]
         [TestCase(UHttpErrorType.Timeout)]
         [TestCase(UHttpErrorType.Unknown)]
+        [TestCase(UHttpErrorType.TlsError)]
         public void OtherErrorType_IsAViolation(UHttpErrorType type)
         {
             var failure = new UHttpException(new UHttpError(type, "x", new AuthenticationException("x")));

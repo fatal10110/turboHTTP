@@ -375,6 +375,7 @@ public enum TurboHTTP.Core.UHttpErrorType : int
   LimitExceeded = 7
   NetworkError = 0
   Timeout = 1
+  TlsError = 8
   Unknown = 6
 public class TurboHTTP.Core.UHttpException : System.Exception
   public .ctor(TurboHTTP.Core.UHttpError error)

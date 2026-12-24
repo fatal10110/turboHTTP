@@ -3,7 +3,9 @@ namespace TurboHTTP.Transport.Tls
     /// <summary>
     /// What a failed TLS handshake reports, carried by <see cref="TlsHandshakeException.Category"/>.
     /// The transport maps it to a <c>UHttpErrorType</c>: only <see cref="Certificate"/> is a
-    /// certificate error, and no category is retryable (the same handshake gets the same answer).
+    /// <c>CertificateError</c>, <see cref="Negotiation"/> and <see cref="PlatformCapability"/> are
+    /// <c>TlsError</c> and <see cref="Configuration"/> is <c>InvalidRequest</c>. No category is retryable
+    /// (the same handshake gets the same answer).
     /// </summary>
     public enum TlsFailureCategory
     {

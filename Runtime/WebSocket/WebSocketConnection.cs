@@ -291,7 +291,8 @@ namespace TurboHTTP.WebSocket
         /// <summary>
         /// Maps a connect failure that is neither a handshake rejection, an abort nor the handshake timer
         /// by its cause (#1139), as the HTTP transport does: a TLS authentication failure is a
-        /// certificate error, a connect timeout a timeout, an argument the transport rejects (for example
+        /// certificate error, a <see cref="UHttpErrorType.TlsError"/> a failed handshake (not retryable,
+        /// #1351), a connect timeout a timeout, an argument the transport rejects (for example
         /// a non-ws scheme) an invalid request, a resolver failure a DNS failure; a
         /// <see cref="WebSocketException"/> keeps its error, and anything else is a dropped connection.
         /// </summary>
@@ -311,6 +312,8 @@ namespace TurboHTTP.WebSocket
                     return new WebSocketException(WebSocketError.InvalidRequest, ex.Message, ex);
                 case UHttpException http when http.HttpError?.Type == UHttpErrorType.CertificateError:
                     return new WebSocketException(WebSocketError.CertificateError, ex.Message, ex);
+                case UHttpException http when http.HttpError?.Type == UHttpErrorType.TlsError:
+                    return new WebSocketException(WebSocketError.HandshakeFailed, ex.Message, ex);
                 case UHttpException http when http.HttpError?.Type == UHttpErrorType.Timeout:
                     return new WebSocketException(WebSocketError.Timeout, ex.Message, ex);
                 default:
