@@ -44,12 +44,12 @@ namespace TurboHTTP.Tests.Editor
             ["TurboHTTP.Retry"] = new[] { Tests },
             ["TurboHTTP.JSON"] = new[] { "TurboHTTP.Complete" },
             ["TurboHTTP.Testing"] = new string[0],
-            ["TurboHTTP.Complete"] = new[] { Tests },
         };
 
         // Not in every build: behind a define or a package, or only in the Editor. Checked when present.
         private static readonly Dictionary<string, string[]> ExpectedWhenBuilt = new Dictionary<string, string[]>
         {
+            ["TurboHTTP.Complete"] = new[] { Tests },
             ["TurboHTTP.PublicSuffix"] = new[] { Tests },
             ["TurboHTTP.Transport.BouncyCastle"] = new string[0],
             ["TurboHTTP.SecureProtocol"] = new string[0],
