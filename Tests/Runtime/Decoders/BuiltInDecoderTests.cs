@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using System.Threading;
-using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Unity.Decoders;
 
@@ -34,7 +33,7 @@ namespace TurboHTTP.Tests.Decoders
         [TestCase(null, ".aif", true)]
         [TestCase("audio/ogg", ".ogg", false)]
         [TestCase("audio/mpeg", ".mp3", false)]
-        public async Task AudioDefault_ThatAcceptsAFormat_DecodesIt(string contentType, string extension, bool supported)
+        public void AudioDefault_ThatAcceptsAFormat_DecodesIt(string contentType, string extension, bool supported)
         {
             var accepting = Defaults().AudioDecoders.Where(decoder => decoder.CanDecode(contentType, extension)).ToList();
 
@@ -42,9 +41,8 @@ namespace TurboHTTP.Tests.Decoders
             foreach (var decoder in accepting)
             {
                 var fixture = decoder is WavPcmDecoder ? AudioFixtures.Wav() : AudioFixtures.Aiff();
-                var decoded = await decoder.DecodeAsync(fixture, CancellationToken.None);
-
-                AudioFixtures.AssertDecoded(decoded);
+                AssertAsync.Run(async () =>
+                    AudioFixtures.AssertDecoded(await decoder.DecodeAsync(fixture, CancellationToken.None)));
             }
         }
 
