@@ -23,7 +23,8 @@ on:
       - "Runtime/JSON/**"
       # The set-cookie, inflate-layer and cache-headers targets (#901).
       - "Runtime/Middleware/CookieJar*.cs"
-      - "Runtime/Middleware/InflateLayerStream.cs"
+      - "Runtime/Middleware/InflateLayerStream*.cs"
+      - "Runtime/Middleware/InflaterInput.cs"
       - "Runtime/Middleware/DecompressionBudget.cs"
       # Parsing.cs (freshness), Variants.cs (Vary) and CacheInterceptor.cs (CacheControlDirectives, MaxVaryHeaders).
       - "Runtime/Cache/CacheInterceptor*.cs"
