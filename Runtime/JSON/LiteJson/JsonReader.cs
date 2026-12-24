@@ -53,7 +53,7 @@ namespace TurboHTTP.JSON.Lite
         private const int MaxQuotedNumberChars = 32;
 
         private readonly string _json;
-        private readonly StringBuilder _stringBuffer;
+        private StringBuilder _stringBuffer; // created at the first escape
         private readonly bool _readFractionsAsDecimal;
         private int _position;
         private int _depth;
@@ -90,7 +90,6 @@ namespace TurboHTTP.JSON.Lite
             if (maxNodes <= 0)
                 throw new ArgumentOutOfRangeException(nameof(maxNodes), maxNodes, "Must be positive.");
             MaxNodes = maxNodes;
-            _stringBuffer = new StringBuilder(256);
             _position = 0;
             _depth = 0;
             _nodeCount = 0;
@@ -285,7 +284,7 @@ namespace TurboHTTP.JSON.Lite
                 {
                     if (!hasEscape)
                     {
-                        _stringBuffer.Clear();
+                        (_stringBuffer ??= new StringBuilder(256)).Clear();
                         hasEscape = true;
                     }
 

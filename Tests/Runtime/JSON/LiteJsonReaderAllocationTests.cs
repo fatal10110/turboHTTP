@@ -19,9 +19,10 @@ namespace TurboHTTP.Tests.JSON
         private const int NumberCount = 10_000;
         private const int StringChars = 100_000;
 
-        // The reader object, its initial builder and the serializer's bookkeeping. One string per number
-        // would add at least 24 B * 10,000, a builder copy of the string at least 200,000 B.
-        private const long MaxOverheadBytes = 2048;
+        // The reader object and the serializer's bookkeeping. A builder created before the first escape would
+        // add more than 512 B, one string per number at least 24 B * 10,000, a builder copy of the string at
+        // least 200,000 B.
+        private const long MaxOverheadBytes = 512;
 
         private static readonly LiteJsonSerializer DecimalLite = new LiteJsonSerializer(
             LiteJsonSerializer.DefaultMaxInputBytes, LiteJsonSerializer.DefaultMaxNodes, readFractionsAsDecimal: true);
