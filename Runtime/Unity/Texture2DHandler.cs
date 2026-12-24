@@ -144,6 +144,9 @@ namespace TurboHTTP.Unity
         internal const int DefaultSchedulerMaxConcurrentDecodes = 2;
         internal const int DefaultSchedulerMaxQueuedDecodes = 128;
 
+        // Signature(8), then the IHDR chunk up to its height: length(4) "IHDR" width(4) height(4).
+        private const int PngHeaderLength = 24;
+
         private static int _legacySchedulerOptionWarningIssued;
 
         // Last legacy (MaxConcurrentDecodes, MaxQueuedDecodes) pair that was not applied and
@@ -204,16 +207,35 @@ namespace TurboHTTP.Unity
             options ??= new TextureOptions();
             ValidateOptions(options);
 
-            using var response = await client
+            var response = await client
                 .Get(url)
                 .WithHeader("Accept", "image/*")
                 .SendBufferedAsync(cancellationToken)
                 .ConfigureAwait(false);
 
-            response.EnsureSuccessStatusCode();
-            cancellationToken.ThrowIfCancellationRequested();
+            return await DecodeAndReleaseAsync(response, options, spriteCreation, cancellationToken)
+                .ConfigureAwait(false);
+        }
 
-            var decodeInput = PrepareDecodeInput(response, options);
+        /// <summary>
+        /// Decodes <paramref name="response"/> through the decode scheduler and disposes it, on every
+        /// path. The response is released before the decode is queued: a queued decode holds one array
+        /// of the encoded size, not the pooled body as well (#998). Internal for tests.
+        /// </summary>
+        internal static async Task<Texture2D> DecodeAndReleaseAsync(
+            UHttpResponse response,
+            TextureOptions options,
+            SpriteCreation spriteCreation,
+            CancellationToken cancellationToken)
+        {
+            DecodeInput decodeInput;
+            using (response)
+            {
+                response.EnsureSuccessStatusCode();
+                cancellationToken.ThrowIfCancellationRequested();
+                decodeInput = PrepareDecodeInput(response, options, outlivesResponse: true);
+            }
+
             if (decodeInput.Options.WarmupManagedDecoders)
             {
                 await TextureDecodeScheduler.Shared
@@ -224,8 +246,8 @@ namespace TurboHTTP.Unity
             var scheduled = await TextureDecodeScheduler.Shared
                 .ScheduleAsync(
                     token => spriteCreation == null
-                        ? DecodeScheduledAsync(response, decodeInput, token)
-                        : DecodeScheduledWithSpriteAsync(response, decodeInput, spriteCreation, token),
+                        ? DecodeScheduledAsync(decodeInput, token)
+                        : DecodeScheduledWithSpriteAsync(decodeInput, spriteCreation, token),
                     cancellationToken)
                 .ConfigureAwait(false);
 
@@ -307,12 +329,11 @@ namespace TurboHTTP.Unity
         /// creation, <see cref="CreateSpriteOwningTextureAsync"/> destroys the texture and rethrows.
         /// </summary>
         private static async Task<Texture2D> DecodeScheduledWithSpriteAsync(
-            UHttpResponse response,
             DecodeInput decodeInput,
             SpriteCreation spriteCreation,
             CancellationToken cancellationToken)
         {
-            var texture = await DecodeScheduledAsync(response, decodeInput, cancellationToken)
+            var texture = await DecodeScheduledAsync(decodeInput, cancellationToken)
                 .ConfigureAwait(false);
 
             spriteCreation.Sprite = await CreateSpriteOwningTextureAsync(
@@ -324,21 +345,16 @@ namespace TurboHTTP.Unity
         }
 
         private static Task<Texture2D> DecodeScheduledAsync(
-            UHttpResponse response,
             DecodeInput decodeInput,
             CancellationToken cancellationToken)
         {
             IImageDecoder managedDecoder = null;
-            string contentType = null;
 
             if (ShouldUseThreadedDecode(decodeInput))
             {
-                contentType = response.Headers?.Get("Content-Type");
-                var sourcePath = response.Request?.Uri?.AbsolutePath ?? string.Empty;
-
                 if (!DecoderRegistry.TryResolveImageDecoder(
-                        contentType,
-                        sourcePath,
+                        decodeInput.ContentType,
+                        decodeInput.SourcePath,
                         out managedDecoder,
                         out var reason))
                 {
@@ -350,7 +366,7 @@ namespace TurboHTTP.Unity
                 }
             }
 
-            return DecodeAsync(managedDecoder, contentType, decodeInput, cancellationToken);
+            return DecodeAsync(managedDecoder, decodeInput.ContentType, decodeInput, cancellationToken);
         }
 
         /// <summary>
@@ -500,7 +516,19 @@ namespace TurboHTTP.Unity
             }
         }
 
-        internal static DecodeInput PrepareDecodeInput(UHttpResponse response, TextureOptions options)
+        /// <summary>
+        /// Checks the response against <paramref name="options"/> and returns the encoded bytes to decode.
+        /// Every size and pixel limit is checked on the body sequence, before the body is copied.
+        /// </summary>
+        /// <param name="response">The response; the caller keeps it and disposes it.</param>
+        /// <param name="options">The decode options, or null for the defaults.</param>
+        /// <param name="outlivesResponse">True when the input is used after <paramref name="response"/> is
+        /// disposed: the bytes are then always a copy. False lets them alias a body that is already one
+        /// exactly sized array, which may be pooled and is valid only while the response is.</param>
+        internal static DecodeInput PrepareDecodeInput(
+            UHttpResponse response,
+            TextureOptions options,
+            bool outlivesResponse = false)
         {
             if (response == null) throw new ArgumentNullException(nameof(response));
             response.EnsureSuccessStatusCode();
@@ -517,10 +545,16 @@ namespace TurboHTTP.Unity
 
             ValidateContentType(response, options);
             ValidateBodyLength(response, options);
-            var bytes = GetDecodeBytes(response.Body);
-            ValidatePixelGuardFromHeader(bytes, options);
 
-            return new DecodeInput(bytes, options);
+            var body = response.Body;
+            ValidatePixelGuardFromHeader(body, options);
+
+            var uri = response.Request.Uri;
+            return new DecodeInput(
+                outlivesResponse ? body.ToArray() : GetDecodeBytes(body),
+                options,
+                response.Headers.Get("Content-Type"),
+                uri != null && uri.IsAbsoluteUri ? uri.AbsolutePath : string.Empty);
         }
 
         /// <summary>
@@ -673,14 +707,16 @@ namespace TurboHTTP.Unity
             }
         }
 
-        private static void ValidatePixelGuardFromHeader(byte[] bytes, TextureOptions options)
+        private static void ValidatePixelGuardFromHeader(
+            in ReadOnlySequence<byte> body,
+            TextureOptions options)
         {
             if (!options.MaxPixels.HasValue)
                 return;
 
             // Fail closed: without dimensions from the header the decoder would allocate an image
             // of unknown size before the post-decode check could run.
-            if (!TryReadImageDimensions(bytes, out var width, out var height))
+            if (!TryReadImageDimensions(body, out var width, out var height))
             {
                 throw new InvalidOperationException(
                     "Image dimensions could not be read from a PNG or JPEG header, so the " +
@@ -779,12 +815,32 @@ namespace TurboHTTP.Unity
             return false;
         }
 
+        /// <summary>
+        /// Reads the image size from the body as it is segmented, without joining it (#998). Same result
+        /// as the span overload for the same bytes.
+        /// </summary>
+        internal static bool TryReadImageDimensions(
+            in ReadOnlySequence<byte> body,
+            out int width,
+            out int height)
+        {
+            if (body.Length >= PngHeaderLength)
+            {
+                Span<byte> header = stackalloc byte[PngHeaderLength];
+                body.Slice(0, PngHeaderLength).CopyTo(header);
+                if (TryReadPngDimensions(header, out width, out height))
+                    return true;
+            }
+
+            return TryReadJpegDimensions(new HeaderReader(body), out width, out height);
+        }
+
         internal static bool TryReadPngDimensions(ReadOnlySpan<byte> bytes, out int width, out int height)
         {
             width = 0;
             height = 0;
 
-            if (bytes.Length < 24)
+            if (bytes.Length < PngHeaderLength)
                 return false;
 
             // 8-byte signature, then the IHDR chunk: length(4) "IHDR" width(4) height(4).
@@ -802,32 +858,34 @@ namespace TurboHTTP.Unity
 
         internal static bool TryReadJpegDimensions(ReadOnlySpan<byte> bytes, out int width, out int height)
         {
+            return TryReadJpegDimensions(new HeaderReader(bytes), out width, out height);
+        }
+
+        private static bool TryReadJpegDimensions(HeaderReader reader, out int width, out int height)
+        {
             width = 0;
             height = 0;
 
-            if (bytes.Length < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8)
+            if (reader.Remaining < 4 ||
+                !reader.TryReadUInt16BigEndian(out var startOfImage) ||
+                startOfImage != 0xFFD8)
+            {
                 return false;
+            }
 
             // ITU-T T.81 B.1.1.2: any marker may be preceded by fill bytes (0xFF); SOI, EOI, TEM
             // and RSTn carry no length field. Non-marker bytes between segments are skipped, as
             // libjpeg does.
-            var index = 2;
-            while (index < bytes.Length)
+            while (reader.TryRead(out var marker))
             {
-                if (bytes[index] != 0xFF)
-                {
-                    index++;
+                if (marker != 0xFF)
                     continue;
+
+                while (marker == 0xFF)
+                {
+                    if (!reader.TryRead(out marker))
+                        return false;
                 }
-
-                while (index < bytes.Length && bytes[index] == 0xFF)
-                    index++;
-
-                if (index >= bytes.Length)
-                    return false;
-
-                var marker = bytes[index];
-                index++;
 
                 if (marker == 0x00 || marker == 0x01 || marker == 0xD8 ||
                     (marker >= 0xD0 && marker <= 0xD7))
@@ -839,12 +897,13 @@ namespace TurboHTTP.Unity
                 if (marker == 0xD9 || marker == 0xDA)
                     return false;
 
-                if (index + 2 > bytes.Length)
+                // The length counts its own two bytes.
+                if (!reader.TryReadUInt16BigEndian(out var segmentLength) ||
+                    segmentLength < 2 ||
+                    segmentLength - 2 > reader.Remaining)
+                {
                     return false;
-
-                var segmentLength = (bytes[index] << 8) | bytes[index + 1];
-                if (segmentLength < 2 || index + segmentLength > bytes.Length)
-                    return false;
+                }
 
                 var isStartOfFrame =
                     marker == 0xC0 || marker == 0xC1 || marker == 0xC2 || marker == 0xC3 ||
@@ -855,15 +914,16 @@ namespace TurboHTTP.Unity
                 if (isStartOfFrame)
                 {
                     // Lf(2) P(1) Y(2) X(2).
-                    if (segmentLength < 7)
-                        return false;
-
-                    height = (bytes[index + 3] << 8) | bytes[index + 4];
-                    width = (bytes[index + 5] << 8) | bytes[index + 6];
-                    return width > 0 && height > 0;
+                    return segmentLength >= 7 &&
+                        reader.TryRead(out _) &&
+                        reader.TryReadUInt16BigEndian(out height) &&
+                        reader.TryReadUInt16BigEndian(out width) &&
+                        width > 0 &&
+                        height > 0;
                 }
 
-                index += segmentLength;
+                if (!reader.TrySkip(segmentLength - 2))
+                    return false;
             }
 
             return false;
@@ -902,12 +962,95 @@ namespace TurboHTTP.Unity
             }
         }
 
+        /// <summary>Forward reader over a span or a segmented body; it copies nothing.</summary>
+        private ref struct HeaderReader
+        {
+            private readonly ReadOnlySequence<byte> _sequence;
+            private SequencePosition _nextSegment;
+            private ReadOnlySpan<byte> _segment;
+            private int _index;
+
+            public HeaderReader(ReadOnlySpan<byte> bytes)
+            {
+                _sequence = default;
+                _nextSegment = default;
+                _segment = bytes;
+                _index = 0;
+                Remaining = bytes.Length;
+            }
+
+            public HeaderReader(in ReadOnlySequence<byte> sequence)
+            {
+                _sequence = sequence;
+                _nextSegment = sequence.Start;
+                _segment = default;
+                _index = 0;
+                Remaining = sequence.Length;
+            }
+
+            /// <summary>Bytes not read yet.</summary>
+            public long Remaining { get; private set; }
+
+            public bool TryRead(out byte value)
+            {
+                while (_index == _segment.Length)
+                {
+                    if (!TryMoveToNextSegment())
+                    {
+                        value = 0;
+                        return false;
+                    }
+                }
+
+                value = _segment[_index++];
+                Remaining--;
+                return true;
+            }
+
+            public bool TryReadUInt16BigEndian(out int value)
+            {
+                value = 0;
+                if (!TryRead(out var high) || !TryRead(out var low))
+                    return false;
+
+                value = (high << 8) | low;
+                return true;
+            }
+
+            public bool TrySkip(int count)
+            {
+                while (count > _segment.Length - _index)
+                {
+                    var available = _segment.Length - _index;
+                    count -= available;
+                    Remaining -= available;
+                    _index = _segment.Length;
+                    if (!TryMoveToNextSegment())
+                        return false;
+                }
+
+                _index += count;
+                Remaining -= count;
+                return true;
+            }
+
+            private bool TryMoveToNextSegment()
+            {
+                if (!_sequence.TryGet(ref _nextSegment, out var memory))
+                    return false;
+
+                _segment = memory.Span;
+                _index = 0;
+                return true;
+            }
+        }
+
         /// <summary>
         /// Sprite factory of one <see cref="GetSpriteAsync"/> call and the sprite it created. The
         /// scheduled decode writes <see cref="Sprite"/> before it completes the scheduler task, and the
         /// caller reads it after awaiting that task.
         /// </summary>
-        private sealed class SpriteCreation
+        internal sealed class SpriteCreation
         {
             public SpriteCreation(Func<Texture2D, Sprite> create)
             {
@@ -921,14 +1064,27 @@ namespace TurboHTTP.Unity
 
         internal sealed class DecodeInput
         {
-            public DecodeInput(byte[] imageBytes, TextureOptions options)
+            public DecodeInput(
+                byte[] imageBytes,
+                TextureOptions options,
+                string contentType = null,
+                string sourcePath = "")
             {
                 ImageBytes = imageBytes ?? throw new ArgumentNullException(nameof(imageBytes));
                 Options = options ?? throw new ArgumentNullException(nameof(options));
+                ContentType = contentType;
+                SourcePath = sourcePath;
             }
 
             public byte[] ImageBytes { get; }
             public TextureOptions Options { get; }
+
+            /// <summary>Content-Type of the response, or null. Read here because the response is gone by the decode.</summary>
+            public string ContentType { get; }
+
+            /// <summary>Path of the request URI, or empty.</summary>
+            public string SourcePath { get; }
+
             public bool LastDecodeUsedThreaded { get; set; }
             public bool LastDecodeFellBackToUnity { get; set; }
         }
