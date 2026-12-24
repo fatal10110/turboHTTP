@@ -5,6 +5,9 @@
     RandomNumberGenerator is required for Sec-WebSocket-Key and mask key generation.
     On Unity's Mono/IL2CPP class libraries all three are implemented in mscorlib; the
     System.Security.Cryptography.Algorithms facade only forwards to it.
+    The code calls SHA1.Create() and RandomNumberGenerator.Create(), which find their provider by name.
+    These rules are not limited to projects that use this module: the framework types cannot carry
+    [Preserve], and TurboHttpLinkerProcessor only sees whether the module's DLL is in the build (#863).
   -->
   <assembly fullname="mscorlib">
     <type fullname="System.Security.Cryptography.SHA1" preserve="all"/>

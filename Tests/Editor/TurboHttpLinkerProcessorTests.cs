@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Net.Security;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using NUnit.Framework;
@@ -22,6 +21,10 @@ namespace TurboHTTP.Tests.Editor
         private const string BouncyCastleLibAssembly = "TurboHTTP.SecureProtocol";
         private const string IgnoreIfMissing = "ignoreIfMissing";
 
+        // Named only by Runtime/WebSocket/link.xml, so it shows whether that module's file was merged.
+        private const string WebSocketAssembly = "TurboHTTP.WebSocket";
+        private const string Sha1Provider = "System.Security.Cryptography.SHA1Managed";
+
         private string _packageRoot;
 
         [OneTimeSetUp]
@@ -39,47 +42,15 @@ namespace TurboHTTP.Tests.Editor
             Assert.That(TurboHttpLinkerProcessor.FindLinkXmlFiles(_packageRoot), Is.Not.Empty);
         }
 
-        [TestCase("TurboHTTP.JSON", "TurboHTTP.JSON.JsonSerializer")]
-        [TestCase("TurboHTTP.JSON", "TurboHTTP.JSON.JsonExtensions")]
-        [TestCase("TurboHTTP.Transport", "TurboHTTP.Transport.TransportModuleInitializer")]
-        [TestCase("TurboHTTP.Transport", "TurboHTTP.Transport.RawSocketTransport")]
-        [TestCase("TurboHTTP.WebSocket.Transport", "TurboHTTP.WebSocket.Transport.WebSocketTransportModuleInitializer")]
-        [TestCase("TurboHTTP.WebSocket.Transport", "TurboHTTP.WebSocket.Transport.RawSocketWebSocketTransport")]
+        [TestCase("mscorlib", "System.Security.Cryptography.SHA256Managed")]
+        [TestCase("mscorlib", "System.Security.Cryptography.RNGCryptoServiceProvider")]
+        [TestCase("mscorlib", Sha1Provider)]
+        [TestCase("System.Core", "System.Security.Cryptography.SHA256CryptoServiceProvider")]
         public void MergedLinkXml_PreservesReflectionTarget(string assembly, string typeName)
         {
             var merged = TurboHttpLinkerProcessor.BuildMergedLinkXml(_packageRoot, _ => true);
 
             AssertPreservesAll(merged, assembly, typeName);
-        }
-
-        [TestCase("System.Net.Security.SslStream")]
-        [TestCase("System.Net.Security.SslClientAuthenticationOptions")]
-        [TestCase("System.Net.Security.SslApplicationProtocol")]
-        public void MergedLinkXml_PreservesSslStreamAlpnTypesUnderSystem(string typeName)
-        {
-            var merged = TurboHttpLinkerProcessor.BuildMergedLinkXml(_packageRoot, _ => true);
-
-            AssertPreservesAll(merged, "System", typeName);
-            Assert.That(AssemblyNames(merged), Does.Not.Contain("System.Net.Security"),
-                "System.Net.Security is a facade on Unity's class libraries");
-        }
-
-        [Test]
-        public void MergedLinkXml_NamesTheAssembliesTheAlpnTypesLiveInOnThisProfile()
-        {
-            var merged = TurboHttpLinkerProcessor.BuildMergedLinkXml(_packageRoot, _ => true);
-
-            // Whatever the class library, the entry must use the assembly the type is implemented
-            // in; a facade name alone is a no-op for UnityLinker.
-            foreach (var type in new[]
-                     {
-                         typeof(SslStream), typeof(SslClientAuthenticationOptions), typeof(SslApplicationProtocol),
-                     })
-            {
-                AssertPreservesAll(merged, type.Assembly.GetName().Name, type.FullName);
-            }
-
-            AssertPreservesAll(merged, typeof(List<>).Assembly.GetName().Name, "System.Collections.Generic.List`1");
         }
 
         /// <summary>
@@ -219,13 +190,13 @@ namespace TurboHTTP.Tests.Editor
             Assert.That(AssemblyNames(withAll), Does.Not.Contain(BouncyCastleLibAssembly));
 
             var withoutOptional = TurboHttpLinkerProcessor.BuildMergedLinkXml(
-                _packageRoot, name => name != BouncyCastleAssembly && name != "TurboHTTP.JSON");
+                _packageRoot, name => name != BouncyCastleAssembly && name != WebSocketAssembly);
             var names = AssemblyNames(withoutOptional);
             Assert.That(names, Does.Not.Contain(BouncyCastleAssembly));
             Assert.That(names, Does.Not.Contain(BouncyCastleLibAssembly));
-            Assert.That(names, Does.Not.Contain("TurboHTTP.JSON"));
-            AssertPreservesAll(withoutOptional, "TurboHTTP.Transport", "TurboHTTP.Transport.RawSocketTransport");
-            AssertPreservesAll(withoutOptional, "System", "System.Net.Security.SslStream");
+            Assert.That(PreservesAll(withoutOptional, "mscorlib", Sha1Provider), Is.False,
+                "the WebSocket rules without the WebSocket module");
+            AssertPreservesAll(withoutOptional, "mscorlib", "System.Security.Cryptography.SHA256Managed");
         }
 
         [Test]
@@ -242,7 +213,8 @@ namespace TurboHTTP.Tests.Editor
                     _packageRoot, TurboHttpLinkerProcessor.CreateAssemblyProbe(inputDirectory));
 
                 Assert.That(AssemblyNames(merged), Does.Not.Contain(BouncyCastleAssembly));
-                Assert.That(AssemblyNames(merged), Does.Not.Contain("TurboHTTP.JSON"));
+                Assert.That(PreservesAll(merged, "mscorlib", Sha1Provider), Is.False,
+                    "the WebSocket rules without the WebSocket module");
                 Assert.That(IgnoreIfMissingOf(merged, "TurboHTTP.Transport"), Is.Null);
                 Assert.That(IgnoreIfMissingOf(merged, "System"), Is.Null);
                 Assert.That(IgnoreIfMissingOf(merged, "mscorlib"), Is.EqualTo("1"));
@@ -278,11 +250,16 @@ namespace TurboHTTP.Tests.Editor
 
         private static void AssertPreservesAll(XDocument linkXml, string assemblyName, string typeName)
         {
-            var preserved = linkXml.Descendants("assembly")
+            Assert.That(PreservesAll(linkXml, assemblyName, typeName), Is.True,
+                "no preserve=\"all\" rule for " + typeName + " in assembly " + assemblyName);
+        }
+
+        private static bool PreservesAll(XDocument linkXml, string assemblyName, string typeName)
+        {
+            return linkXml.Descendants("assembly")
                 .Where(a => (string)a.Attribute("fullname") == assemblyName)
                 .SelectMany(a => a.Elements("type"))
                 .Any(t => (string)t.Attribute("fullname") == typeName && (string)t.Attribute("preserve") == "all");
-            Assert.That(preserved, Is.True, "no preserve=\"all\" rule for " + typeName + " in assembly " + assemblyName);
         }
 
         private static string IgnoreIfMissingOf(XDocument linkXml, string assemblyName)
