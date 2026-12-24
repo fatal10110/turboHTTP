@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Tests for summarize_heartbeats.py (#1297) on synthetic logcat -v epoch files; no device needed."""
+"""Tests for summarize_heartbeats.py (#1297) on synthetic logcat files; no device needed."""
+import datetime
 import io
 import os
 import sys
@@ -21,6 +22,13 @@ def beat(at, n, tick=1001, pool=2, main=16, workers="399/400", test="TurboHTTP.T
 
 def other(at, text="some other line"):
     return f"  {at:.3f}  4242  4242 I Unity   : {text}"
+
+
+def wall(line, start="2026-11-24 16:00:00"):
+    """The same line as a logcat before Android 7 writes it (#1300): month-day and time of day, no year; T0 at start."""
+    stamp, rest = line.split(None, 1)
+    at = datetime.datetime.strptime(start, "%Y-%m-%d %H:%M:%S") + datetime.timedelta(seconds=float(stamp) - T0)
+    return f"{at:%m-%d %H:%M:%S}.{at.microsecond // 1000:03d}  {rest}"
 
 
 class SummarizeHeartbeatsTests(unittest.TestCase):
@@ -91,6 +99,48 @@ class SummarizeHeartbeatsTests(unittest.TestCase):
         self.assertEqual(self.run_main(silent, "--live"), (1, "silent\n"))
         finished = self.clean(2) + [other(T0 + 20, "TURBOHTTP_DEVICE_RUN finished total=1"), other(T0 + 15 + 120)]
         self.assertEqual(self.run_main(finished, "--live"), (0, ""))
+
+    def test_wall_clock_stamps_of_a_logcat_without_epoch_are_read(self):
+        # The line as the API 23 dump holds it: threadtime, the default format there.
+        line = ("11-24 16:00:00.000  4242  4300 I Unity   : TURBOHTTP_DEVICE_HEARTBEAT n=1 up_s=15 tick_max_ms=1001 "
+                "pool_ms=2 main_ms=16 workers=399/400 io=200/200 min=4/4 pending=n/a threads=52 gc=3 mem_mb=80 test=")
+        code, out = self.run_main(["--------- beginning of system", line])
+        self.assertEqual(code, 0, out)
+        self.assertIn("heartbeat: 1 samples over 0 s; 1 s wait max 1001 ms", out)
+        code, out = self.run_main([wall(x) for x in self.clean()])
+        self.assertEqual(code, 0, out)
+        self.assertIn("heartbeat: 6 samples over 75 s", out)
+        self.assertIn("heartbeat gap max 15 s", out)
+        self.assertNotIn("STALL", out)
+
+    def test_wall_clock_stamps_go_on_over_a_new_day_and_a_new_year(self):
+        # The year is in no line; 2027 has no 29 February, 2028 has one.
+        for start in ("2026-06-30 23:59:30", "2026-12-31 23:59:30", "2027-02-28 23:59:30", "2028-02-28 23:59:30",
+                      "2028-02-29 23:59:30"):
+            with self.subTest(start=start):
+                code, out = self.run_main([wall(x, start) for x in self.clean()])
+                self.assertEqual(code, 0, out)
+                self.assertIn("heartbeat: 6 samples over 75 s", out)
+                self.assertIn("heartbeat gap max 15 s", out)
+
+    def test_a_late_wall_clock_line_from_before_the_new_year_does_not_move_the_day(self):
+        lines = [wall(x, "2026-12-31 23:59:30") for x in self.clean()]
+        lines.insert(4, wall(other(T0 + 14, "late line of another buffer"), "2026-12-31 23:59:30"))
+        code, out = self.run_main(lines)
+        self.assertEqual(code, 0, out)
+        self.assertIn("6 samples over 75 s", out)
+
+    def test_wall_clock_stall_is_flagged_with_the_device_time(self):
+        lines = self.clean(3) + [beat(T0 + 45, 4, pool=45000), beat(T0 + 200, 5)]
+        code, out = self.run_main([wall(x) for x in lines])
+        self.assertEqual(code, 1, out)
+        self.assertIn("STALL SUSPECTED (thread-pool starvation: the 1 s wait was on time but pool work items waited "
+                      "to start) from 16:00:45 to 16:00:45 device time,", out)
+        self.assertIn("STALL SUSPECTED (heartbeat gap", out)
+
+    def test_live_flags_silent_heartbeats_with_wall_clock_stamps(self):
+        silent = self.clean(2) + [other(T0 + 15 + 120)]
+        self.assertEqual(self.run_main([wall(x, "2026-12-31 23:59:00") for x in silent], "--live"), (1, "silent\n"))
 
     def test_missing_log_is_not_an_error(self):
         out, err = io.StringIO(), io.StringIO()
