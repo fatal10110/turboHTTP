@@ -215,7 +215,7 @@ namespace TurboHTTP.Tests.Middleware
                 var wire = Gzip(s_payload);
                 var source = new HeldBodySource(Cut(wire, 2048));
                 var capture = await StartAsync("gzip", source, DefaultLimit).ConfigureAwait(false);
-                var body = (DecompressionHandler.DecompressionBodySource)capture.Body;
+                var body = (DecompressionBodySource)capture.Body;
                 var pending = await ReadUntilHeldAsync(body, source).ConfigureAwait(false);
 
                 body.Abort();
@@ -240,7 +240,7 @@ namespace TurboHTTP.Tests.Middleware
                 var wire = Gzip(s_payload);
                 var source = new HeldBodySource(Cut(wire, 2048));
                 var capture = await StartAsync("gzip", source, DefaultLimit).ConfigureAwait(false);
-                var body = (DecompressionHandler.DecompressionBodySource)capture.Body;
+                var body = (DecompressionBodySource)capture.Body;
                 var pending = await ReadUntilHeldAsync(body, source).ConfigureAwait(false);
 
                 await body.DisposeAsync().ConfigureAwait(false);
@@ -263,7 +263,7 @@ namespace TurboHTTP.Tests.Middleware
                 var wire = Gzip(s_payload);
                 var source = new HeldBodySource(Cut(wire, 2048));
                 var capture = await StartAsync("gzip", source, DefaultLimit).ConfigureAwait(false);
-                var body = (DecompressionHandler.DecompressionBodySource)capture.Body;
+                var body = (DecompressionBodySource)capture.Body;
                 var buffer = new byte[1024];
                 Assert.Greater(await body.ReadAsync(buffer, CancellationToken.None).ConfigureAwait(false), 0);
 
