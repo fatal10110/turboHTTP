@@ -49,7 +49,7 @@ namespace TurboHTTP.Middleware
             _defaultEnforceRedirectTotalTimeout = defaultEnforceRedirectTotalTimeout;
         }
 
-        /// <summary>Creates the interceptor with extra origin-bound headers. On a hop to another origin it removes <paramref name="crossOriginStrippedHeaders"/> as well as <c>Authorization</c>, <c>Proxy-Authorization</c> and <c>Cookie</c>, and it lists them under <see cref="RequestMetadataKeys.CrossOriginStrippedHeaders"/> on every hop so a <see cref="DefaultHeadersInterceptor"/> inside this interceptor does not add them as defaults to such a hop. A request can name more through that metadata key. The other arguments are as in <see cref="RedirectInterceptor(bool, int, bool, bool)"/>.</summary>
+        /// <summary>Creates the interceptor with extra origin-bound headers. On a hop to another origin it removes <paramref name="crossOriginStrippedHeaders"/> as well as <c>Authorization</c>, <c>Proxy-Authorization</c> and <c>Cookie</c>, from the header fields and from the request trailers, and it lists them under <see cref="RequestMetadataKeys.CrossOriginStrippedHeaders"/> on every hop so a <see cref="DefaultHeadersInterceptor"/> inside this interceptor does not add them as defaults to such a hop. A request can name more through that metadata key. The other arguments are as in <see cref="RedirectInterceptor(bool, int, bool, bool)"/>.</summary>
         /// <param name="crossOriginStrippedHeaders">Names of headers that carry credentials (for example <c>X-Api-Key</c>); matched case-insensitively. The sequence is copied.</param>
         /// <param name="defaultFollowRedirects">Whether redirects are followed.</param>
         /// <param name="defaultMaxRedirects">Most hops followed before the request fails; 0 follows none.</param>
@@ -272,6 +272,7 @@ namespace TurboHTTP.Middleware
         {
             var followUp = ResolveFollowUpBehavior(source.Method, statusCode);
             var sharesBody = SharesBody(source, statusCode, followUp.DropsBody);
+            var hasTrailers = source.Content?.TrailerProvider != null;
 
             // The only copy of the fields and of the metadata: the hop takes both (#805).
             var headers = HttpHeaders.CreateRequestFields(source.Headers);
@@ -284,7 +285,7 @@ namespace TurboHTTP.Middleware
 
                 // The trailers go with the body, and so does the Trailer field written for them (RFC 9110
                 // sections 6.6.2 and 15.4 step 2). Without trailers the field is the caller's own and stays.
-                if (source.Content?.TrailerProvider != null)
+                if (hasTrailers)
                     headers.Remove("Trailer");
             }
 
@@ -299,7 +300,16 @@ namespace TurboHTTP.Middleware
                     for (int i = 0; i < crossOriginStrippedHeaders.Count; i++)
                         headers.Remove(crossOriginStrippedHeaders[i]);
                 }
+
+                // With trailers the hop writes the field itself, from the names it still sends.
+                if (!hasTrailers)
+                    RemoveOriginBoundTrailerMembers(headers, crossOriginStrippedHeaders);
             }
+
+            // The trailers stay on the shared body, so the hop holds the names it leaves out (#1863).
+            var withheldTrailers = sharesBody && hasTrailers
+                ? ResolveWithheldTrailerNames(source.WithheldTrailerNames, crossOrigin, crossOriginStrippedHeaders)
+                : null;
 
             var metadata = CopyMetadata(source.Metadata);
 
@@ -318,7 +328,62 @@ namespace TurboHTTP.Middleware
             if (crossOriginStrippedHeaders != null && crossOriginStrippedHeaders.Count > 0)
                 metadata[RequestMetadataKeys.CrossOriginStrippedHeaders] = crossOriginStrippedHeaders;
 
-            return source.CreateFollowUp(followUp.Method, targetUri, headers, metadata, sharesBody);
+            return source.CreateFollowUp(followUp.Method, targetUri, headers, metadata, sharesBody, withheldTrailers);
+        }
+
+        /// <summary>
+        /// The trailer names a hop leaves out: on a hop to another origin the names it also removes from the header
+        /// fields. Sticky, like that removal: every later hop leaves them out too, one back to the first origin
+        /// included. Null when there are none.
+        /// </summary>
+        private static IReadOnlyList<string> ResolveWithheldTrailerNames(
+            IReadOnlyList<string> withheldBySource,
+            bool crossOrigin,
+            IReadOnlyList<string> crossOriginStrippedHeaders)
+        {
+            if (!crossOrigin)
+                return withheldBySource;
+
+            var withheld = withheldBySource ?? SensitiveHeaders.OriginBoundNames;
+            if (crossOriginStrippedHeaders == null || crossOriginStrippedHeaders.Count == 0)
+                return withheld;
+
+            var names = new List<string>(withheld);
+            for (int i = 0; i < crossOriginStrippedHeaders.Count; i++)
+                AddDistinct(names, crossOriginStrippedHeaders[i]);
+            return names;
+        }
+
+        /// <summary>
+        /// Removes the names a hop to another origin does not send from a <c>Trailer</c> field the caller set. A
+        /// field that lists none of them stays as it is.
+        /// </summary>
+        private static void RemoveOriginBoundTrailerMembers(
+            HttpHeaders headers,
+            IReadOnlyList<string> crossOriginStrippedHeaders)
+        {
+            if (!headers.Contains("Trailer"))
+                return;
+
+            var kept = new List<string>();
+            var removed = false;
+            var members = new HttpFieldListTokenizer(headers.GetFieldValues("Trailer"));
+            while (members.MoveNext())
+            {
+                var name = members.Current.ToString();
+                if (SensitiveHeaders.IsOriginBound(name) || SensitiveHeaders.IsListed(crossOriginStrippedHeaders, name))
+                    removed = true;
+                else
+                    kept.Add(name);
+            }
+
+            if (!removed)
+                return;
+
+            if (kept.Count == 0)
+                headers.Remove("Trailer");
+            else
+                headers.Set("Trailer", string.Join(", ", kept));
         }
 
         internal static UHttpRequest ApplyTotalRedirectTimeoutBudget(

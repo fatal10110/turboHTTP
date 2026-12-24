@@ -803,7 +803,8 @@ namespace TurboHTTP.Transport.Http1
                         session,
                         ct,
                         requestWriteState,
-                        streamingOptions)
+                        streamingOptions,
+                        request.WithheldTrailerNames)
                     .ConfigureAwait(false);
 
                 // The whole message (for an empty chunked body only its terminator) went to the

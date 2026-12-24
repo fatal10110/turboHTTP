@@ -2,6 +2,8 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using TurboHTTP.Core;
+using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Transport.Internal
 {
@@ -62,21 +64,35 @@ namespace TurboHTTP.Transport.Internal
         }
 
         /// <summary>
-        /// The Trailer header field value both protocols announce: the declared names, comma-joined, without
-        /// the prohibited ones, which are never sent (RFC 9110 Section 6.6.2, #635). Null when none remains,
-        /// so no field is sent. Allocates only for two or more names.
+        /// True for a request trailer that is not sent: a prohibited name, or one this request leaves out
+        /// (<see cref="UHttpRequest.WithheldTrailerNames"/>, #1863; null is none).
         /// </summary>
-        internal static string BuildTrailerHeaderValue(IReadOnlyList<string> declaredNames) =>
-            JoinNames(declaredNames, prohibited: false);
+        internal static bool IsOmittedRequestTrailer(string name, IReadOnlyList<string> withheldNames)
+        {
+            return IsProhibitedTrailer(name) || SensitiveHeaders.IsListed(withheldNames, name);
+        }
+
+        /// <summary>
+        /// The Trailer header field value both protocols announce: the declared names, comma-joined, without
+        /// the omitted ones (<see cref="IsOmittedRequestTrailer"/>), which are never sent (RFC 9110 Section
+        /// 6.6.2, #635). Null when none remains, so no field is sent. Allocates only for two or more names.
+        /// </summary>
+        internal static string BuildTrailerHeaderValue(
+            IReadOnlyList<string> declaredNames,
+            IReadOnlyList<string> withheldNames = null) =>
+            JoinNames(declaredNames, prohibited: false, withheldNames);
 
         /// <summary>
         /// The declared request trailer names that are prohibited (and so neither announced in the
         /// Trailer header field nor sent), comma-joined, or null when there is none (#635).
         /// </summary>
         internal static string GetProhibitedRequestTrailers(IReadOnlyList<string> declaredNames) =>
-            JoinNames(declaredNames, prohibited: true);
+            JoinNames(declaredNames, prohibited: true, withheldNames: null);
 
-        private static string JoinNames(IReadOnlyList<string> names, bool prohibited)
+        private static string JoinNames(
+            IReadOnlyList<string> names,
+            bool prohibited,
+            IReadOnlyList<string> withheldNames)
         {
             if (names == null)
                 return null;
@@ -86,7 +102,7 @@ namespace TurboHTTP.Transport.Internal
             for (int i = 0; i < names.Count; i++)
             {
                 var name = names[i];
-                if (IsProhibitedTrailer(name) != prohibited)
+                if (IsOmittedRequestTrailer(name, withheldNames) != prohibited)
                     continue;
 
                 if (single == null)
