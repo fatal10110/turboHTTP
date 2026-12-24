@@ -116,12 +116,22 @@ namespace TurboHTTP.Unity
         private long _cleanupRetries;
         private long _cleanupFailures;
 
-        public static UnityTempFileManager Shared { get; } = new UnityTempFileManager();
+        private static UnityTempFileManager s_shared;
 
+        /// <summary>The manager the audio handlers use, created on first access (#965).</summary>
+        public static UnityTempFileManager Shared => Volatile.Read(ref s_shared) ?? CreateShared();
+
+        private static UnityTempFileManager CreateShared()
+        {
+            var created = new UnityTempFileManager();
+            return Interlocked.CompareExchange(ref s_shared, created, null) ?? created;
+        }
+
+        // Resets an existing manager and never creates one (#965).
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetStaticState()
         {
-            Shared.Reset();
+            Volatile.Read(ref s_shared)?.Reset();
         }
 
         // Starts a new session. A startup sweep of the previous one may still run (Enter Play Mode
@@ -197,7 +207,8 @@ namespace TurboHTTP.Unity
         /// Starts the removal of temp files left by sessions whose owner process is gone (a crashed or
         /// killed instance, or an earlier session of this process). Files of the current session and of
         /// another running instance of the same app, which shares the temp root, are kept. Runs once
-        /// per session, on the thread pool: this method returns before the files are deleted, and
+        /// per session, started by the first audio use and not at startup (#965), on the thread pool:
+        /// this method returns before the files are deleted, and
         /// <see cref="UnityTempFileManagerMetrics.StartupSweepDeleted"/> is updated when the sweep ends.
         /// </summary>
         public void EnsureStartupSweep()
@@ -727,7 +738,9 @@ namespace TurboHTTP.Unity
         // The platform paths are main-thread only (Application.temporaryCachePath; the Android
         // Context is reached through the activity), but files are reserved from the continuation
         // of a network read, which runs on a worker; the path is resolved once up front on the main
-        // thread, where AndroidJniThread runs the JNI work inline.
+        // thread, where AndroidJniThread runs the JNI work inline. This stays a startup hook (#965): the public
+        // synchronous TryReservePath may be the first use on a worker, which cannot wait for the main thread.
+        // It stores the path only; the manager and the sweep come with the first audio use.
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
         private static void CacheRootPath()
         {

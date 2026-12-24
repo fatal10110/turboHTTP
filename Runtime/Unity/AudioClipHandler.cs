@@ -168,12 +168,6 @@ namespace TurboHTTP.Unity
             }
         }
 
-        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
-        private static void RuntimeInitialize()
-        {
-            EnsureStartupCleanup();
-        }
-
         public static AudioClipPipelineOptions GetOptions()
         {
             lock (OptionsLock)
@@ -236,6 +230,9 @@ namespace TurboHTTP.Unity
             EnsureStartupCleanup();
             cancellationToken.ThrowIfCancellationRequested();
 
+            // The first dispatch may come from a worker thread, after the decode limiter or a managed decode (#965).
+            MainThreadDispatcher.EnsureCreatedByMainThreadCaller();
+
             var options = GetOptions();
 
             // Bounds run before the decode slot and the temp file are taken, so rejected input
@@ -289,6 +286,9 @@ namespace TurboHTTP.Unity
             if (client == null) throw new ArgumentNullException(nameof(client));
             if (string.IsNullOrWhiteSpace(url))
                 throw new ArgumentException("URL cannot be null or empty.", nameof(url));
+
+            // The clip is created from the thread that completes the download (#965).
+            MainThreadDispatcher.EnsureCreatedByMainThreadCaller();
 
             using var response = await client
                 .Get(url)
@@ -626,6 +626,7 @@ namespace TurboHTTP.Unity
             }
         }
 
+        // Called by the first audio use, never at startup (#965).
         private static void EnsureStartupCleanup()
         {
             UnityTempFileManager.Shared.EnsureStartupSweep();

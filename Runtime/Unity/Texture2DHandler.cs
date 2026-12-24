@@ -207,6 +207,9 @@ namespace TurboHTTP.Unity
             options ??= new TextureOptions();
             ValidateOptions(options);
 
+            // The first dispatch comes from the thread that completes the download (#965).
+            MainThreadDispatcher.EnsureCreatedByMainThreadCaller();
+
             var response = await client
                 .Get(url)
                 .WithHeader("Accept", "image/*")
