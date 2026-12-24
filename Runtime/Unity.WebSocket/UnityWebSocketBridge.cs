@@ -138,6 +138,10 @@ namespace TurboHTTP.Unity.WebSocket
         internal UnityWebSocketBridge(IWebSocketClient client, bool bufferMessagesUntilSubscribed)
         {
             _client = client ?? throw new ArgumentNullException(nameof(client));
+
+            // The client raises its events on worker threads, so the first dispatch comes from one (#965).
+            MainThreadDispatcher.EnsureCreatedByMainThreadCaller();
+
             _reconnectEvents = client as IWebSocketReconnectEvents;
 
             if (bufferMessagesUntilSubscribed)

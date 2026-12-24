@@ -23,7 +23,8 @@ namespace TurboHTTP.Transport.Tcp
     /// unreliable or unavailable. <c>PollSelect</c> bypasses those entirely: a dedicated
     /// poll thread waits for readiness, performs a synchronous read/write, and delivers the
     /// result via reusable <see cref="PollSelectSource"/> instances so the caller's
-    /// <c>async</c> pipeline remains unchanged.
+    /// <c>async</c> pipeline remains unchanged. An operation the kernel can serve at once completes
+    /// on the caller's thread without that round trip.
     /// </para>
     /// <para>
     /// <b>Thread model:</b> One background poll thread per channel services both directions.
@@ -32,7 +33,10 @@ namespace TurboHTTP.Transport.Tcp
     /// read and write interest, so a send stalled on a full kernel buffer never stops the
     /// receive side from draining (full-duplex HTTP/2 cannot deadlock on it). A send whose
     /// data is array-backed is first written inline on the caller's thread (non-blocking);
-    /// only the part the kernel did not accept is handed to the poll thread.
+    /// only the part the kernel did not accept is handed to the poll thread. A receive is tried
+    /// inline the same way and queued only when the kernel has nothing to read (#838), or when it is
+    /// issued on the poll thread itself (a continuation runs inline there) while a send is queued:
+    /// a read loop that keeps finding data must return to the poll loop for the send to progress.
     /// </para>
     /// <para>
     /// <b>Non-blocking sends:</b> every native send goes through the
@@ -40,7 +44,15 @@ namespace TurboHTTP.Transport.Tcp
     /// which makes one native call and returns the count the kernel accepted. Mono's and IL2CPP's
     /// <c>Send(byte[], int, int, SocketFlags, out SocketError)</c> (and the span overload, which
     /// forwards to it) retries <c>WouldBlock</c> until the whole count is written, so on a
-    /// non-blocking socket whose peer does not read it never returns (#329).
+    /// non-blocking socket whose peer does not read it never returns (#329). The matching
+    /// <c>Receive</c> overload makes one native call in Mono, so receives use it.
+    /// </para>
+    /// <para>
+    /// <b>Receive target:</b> bytes are read straight into the caller's array, by the caller's thread
+    /// during the inline attempt and by the poll thread while the receive is queued. A dispose or
+    /// cancellation never completes a receive the poll thread is servicing: that thread completes it
+    /// itself after its last write, so the caller never gets the array back while it can still be
+    /// written (#838).
     /// </para>
     /// <para>
     /// <b>Concurrency contract:</b> At most one concurrent <see cref="ReceiveAsync"/> and at
@@ -65,28 +77,29 @@ namespace TurboHTTP.Transport.Tcp
     /// tearing it down and failed with "socket shut down" (#415).
     /// </para>
     /// <para>
-    /// <b>Close and buffer ownership:</b> the poll thread owns the close of the socket and the two
-    /// pooled buffers (only it reads and writes them): its exit path closes the socket after its
-    /// last socket call and returns the buffers. <see cref="Dispose"/> on another thread waits a
-    /// bounded time for that exit and, if the thread is stuck, closes the socket itself and gives
-    /// the buffers up (<see cref="ByteArrayPool.Abandon"/>). <see cref="Dispose"/> on the poll thread
+    /// <b>Close and buffer ownership:</b> the poll thread owns the close of the socket and the
+    /// pooled send staging buffer (only it reads and writes it): its exit path closes the socket
+    /// after its last socket call and returns the buffer. <see cref="Dispose"/> on another thread
+    /// waits a bounded time for that exit and, if the thread is stuck, closes the socket itself and
+    /// gives the buffer up (<see cref="ByteArrayPool.Abandon"/>). <see cref="Dispose"/> on the poll thread
     /// (a continuation of a completed operation runs inline there) never waits for itself (#840).
     /// </para>
     /// </remarks>
     internal sealed class PollSelectSocketChannel : IDisposable
     {
-        private const int BufferSize = 16 * 1024;
+        /// <summary>Size of the staging buffer for sends whose memory is not array-backed.</summary>
+        private const int SendBufferSize = 16 * 1024;
 
         /// <summary>How long <see cref="Dispose"/> on another thread waits for the poll thread to exit.</summary>
         internal const int DisposeJoinTimeoutMs = 500;
 
-        /// <summary><see cref="BufferState"/>: the poll thread still owns the pooled buffers.</summary>
+        /// <summary><see cref="BufferState"/>: the poll thread still owns the pooled send buffer.</summary>
         internal const int BuffersOwned = 0;
 
-        /// <summary><see cref="BufferState"/>: the buffers went back to the pool.</summary>
+        /// <summary><see cref="BufferState"/>: the send buffer went back to the pool.</summary>
         internal const int BuffersReturned = 1;
 
-        /// <summary><see cref="BufferState"/>: the poll thread outlived the dispose bound; the buffers were given up.</summary>
+        /// <summary><see cref="BufferState"/>: the poll thread outlived the dispose bound; the send buffer was given up.</summary>
         internal const int BuffersAbandoned = 2;
 
         /// <summary>Upper bound of one readiness wait, in microseconds (20 ms).</summary>
@@ -98,7 +111,6 @@ namespace TurboHTTP.Transport.Tcp
             static state => ((PollSelectSocketChannel)state).BeginDispose();
 
         private readonly Socket _socket;
-        private readonly byte[] _recvBuffer;
         private readonly byte[] _sendBuffer;
         // The one-element list passed to Socket.Send (see SendOnce). Only the current owner of
         // the send direction uses it: the SendAsync caller during the inline attempt, then the
@@ -112,7 +124,7 @@ namespace TurboHTTP.Transport.Tcp
         // Interlocked: 1 once Dispose ran (the bounded wait for the poll thread happens once).
         private int _disposeCalled;
         // Interlocked: BuffersOwned until the first of the poll thread's exit (return) or a timed-out
-        // Dispose (abandon) settles the buffers; exactly one of them does.
+        // Dispose (abandon) settles the send buffer; exactly one of them does.
         private int _bufferState;
         private int _joinTimeoutMs = DisposeJoinTimeoutMs;
         private long _pollIterations;
@@ -125,7 +137,9 @@ namespace TurboHTTP.Transport.Tcp
         private byte[] _recvTarget;
         private int _recvOffset;
         private int _recvCount;
-        private bool _recvPending;
+        private bool _recvBusy;      // a ReceiveAsync owns the receive direction (inline or queued)
+        private bool _recvPending;   // the receive is queued for the poll thread
+        private bool _recvServicing; // the poll thread may be writing the queued receive's target (#838)
 
         private readonly object _sendLock = new object();
         private readonly PollSelectSource _sendSource = new PollSelectSource();
@@ -140,8 +154,7 @@ namespace TurboHTTP.Transport.Tcp
             _socket = socket ?? throw new ArgumentNullException(nameof(socket));
             _socket.Blocking = false; // Required for non-blocking Poll-based I/O.
 
-            _recvBuffer = ByteArrayPool.Rent(BufferSize);
-            _sendBuffer = ByteArrayPool.Rent(BufferSize);
+            _sendBuffer = ByteArrayPool.Rent(SendBufferSize);
 
             int id = Interlocked.Increment(ref s_threadCounter);
             _pollThread = new Thread(RunPollLoop)
@@ -168,7 +181,7 @@ namespace TurboHTTP.Transport.Tcp
         /// </summary>
         internal Action TestHookSendFailing { get; set; }
 
-        /// <summary>Test hook: as <see cref="TestHookSendFailing"/>, for a pending receive.</summary>
+        /// <summary>Test hook: as <see cref="TestHookSendFailing"/>, for a receive.</summary>
         internal Action TestHookReceiveFailing { get; set; }
 
         /// <summary>
@@ -179,9 +192,15 @@ namespace TurboHTTP.Transport.Tcp
         internal Action TestHookBeforeClose { get; set; }
 
         /// <summary>
-        /// Test hook: runs on the poll thread once a receive read its bytes from the socket, before it
-        /// claims the pending receive to copy and complete it, so a test can fail the receive in
-        /// between (#839).
+        /// Test hook: runs right before each native receive, so a test can dispose, cancel or drain
+        /// the socket there (#838): on the caller's thread for the inline attempt, on the poll thread
+        /// for a queued receive it took for servicing.
+        /// </summary>
+        internal Action TestHookReceiveServicing { get; set; }
+
+        /// <summary>
+        /// Test hook: runs on the poll thread once a queued receive read its bytes from the socket,
+        /// before it completes the receive, so a test can dispose or cancel in between (#839).
         /// </summary>
         internal Action TestHookReceiveServiced { get; set; }
 
@@ -195,7 +214,7 @@ namespace TurboHTTP.Transport.Tcp
         internal Action TestHookSendServicing { get; set; }
 
         /// <summary>
-        /// Test hook: runs on the caller's thread when an operation was published as pending and
+        /// Test hook: runs on the caller's thread when an operation was queued as pending and
         /// before the channel checks for a racing dispose, so a test can dispose it there (#839).
         /// </summary>
         internal Action TestHookBeforePublish { get; set; }
@@ -211,7 +230,10 @@ namespace TurboHTTP.Transport.Tcp
         // ── Public API ────────────────────────────────────────────────────────
 
         /// <summary>
-        /// Receives up to <paramref name="count"/> bytes. Returns bytes read (0 = graceful close).
+        /// Receives up to <paramref name="count"/> bytes straight into <paramref name="buffer"/>.
+        /// Returns bytes read (0 = graceful close). Usually completes synchronously when the kernel
+        /// already has data, the end of stream or an error; the caller must leave the range alone until
+        /// the returned task completes.
         /// </summary>
         /// <exception cref="InvalidOperationException">A receive is already in flight.</exception>
         public ValueTask<int> ReceiveAsync(byte[] buffer, int offset, int count, CancellationToken ct)
@@ -220,19 +242,63 @@ namespace TurboHTTP.Transport.Tcp
 
             lock (_recvLock)
             {
-                if (_recvPending)
+                if (_recvBusy)
                     throw new InvalidOperationException(
                         "PollSelectSocketChannel does not support concurrent ReceiveAsync calls.");
-
-                _recvSource.Reset();
-                _recvTarget = buffer;
-                _recvOffset = offset;
-                _recvCount = Math.Min(count, _recvBuffer.Length);
-                _recvPending = true;
+                _recvBusy = true;
             }
 
+            // Inline fast path (#838). A zero-byte receive skips it: it waits for readability, which
+            // only the poll reports. So does a receive that would keep the poll thread from a send.
+            bool done = false;
+            int received = 0;
+            Exception failure = null;
+            if (count > 0 && !IsHoldingUpQueuedSend())
+            {
+                try
+                {
+                    done = TryReceive(buffer, offset, count, out received);
+                }
+                catch (Exception ex)
+                {
+                    TestHookReceiveFailing?.Invoke();
+                    failure = MapException(DisposedFailure(ex), default);
+                    done = true;
+                }
+
+                if (done && failure == null && !ct.IsCancellationRequested)
+                {
+                    lock (_recvLock) { _recvBusy = false; }
+                    return new ValueTask<int>(received);
+                }
+            }
+
+            lock (_recvLock)
+            {
+                _recvSource.Reset();
+                if (done)
+                {
+                    _recvBusy = false;
+                }
+                else
+                {
+                    _recvTarget = buffer;
+                    _recvOffset = offset;
+                    _recvCount = count;
+                    _recvPending = true;
+                }
+            }
+
+            // An inline failure, or a result whose token was cancelled meanwhile, goes through the
+            // source, so it surfaces through the returned task exactly as from the poll thread.
             var vt = _recvSource.AsValueTask();
-            PublishWork();
+            if (failure != null)
+                _recvSource.SetException(failure);
+            else if (done)
+                _recvSource.SetResult(received);
+            else
+                PublishWork();
+
             if (!ct.CanBeCanceled)
                 return vt;
 
@@ -379,8 +445,8 @@ namespace TurboHTTP.Transport.Tcp
 
         /// <summary>
         /// The poll thread's exit: no socket call of this thread is in flight any more, so the
-        /// socket is closed here (#846) and the pooled buffers, which only this thread uses, go back
-        /// to the pool unless a timed-out <see cref="Dispose"/> already gave them up (#840). Pending
+        /// socket is closed here (#846) and the pooled send buffer, which only this thread uses, goes back
+        /// to the pool unless a timed-out <see cref="Dispose"/> already gave it up (#840). Pending
         /// operations fail last: their continuations may run inline on this thread.
         /// </summary>
         private void ExitPollLoop()
@@ -393,7 +459,6 @@ namespace TurboHTTP.Transport.Tcp
 
             if (Interlocked.CompareExchange(ref _bufferState, BuffersReturned, BuffersOwned) == BuffersOwned)
             {
-                ByteArrayPool.Return(_recvBuffer);
                 ByteArrayPool.Return(_sendBuffer);
             }
 
@@ -403,61 +468,97 @@ namespace TurboHTTP.Transport.Tcp
 
         private void ServiceRecv()
         {
-            PollSelectSource src;
             byte[] target;
             int offset, count;
 
+            // While _recvServicing is set this thread may write the caller's array outside the lock,
+            // so AbortPendingOperations leaves the receive pending instead of failing it: the caller
+            // must not see the receive end (and reuse the array) while it can still be written (#838).
             lock (_recvLock)
             {
                 if (!_recvPending) return;
-                src = _recvSource;
                 target = _recvTarget;
                 offset = _recvOffset;
                 count = _recvCount;
+                _recvServicing = true;
             }
 
             int received;
             try
             {
-                received = _socket.Receive(_recvBuffer, 0, count, SocketFlags.None, out var rawErr);
-                // A raw errno (EAGAIN unmapped on an IL2CPP player, #1290) must still read as WouldBlock.
-                var err = SocketErrorNormalizer.Normalize(rawErr);
-
-                if (err == SocketError.WouldBlock)
+                if (!TryReceive(target, offset, count, out received))
                 {
-                    // Spurious readiness (TOCTOU on non-blocking socket) — loop back.
-                    // Do NOT deliver 0 bytes, which would falsely signal EOF to the parser.
+                    // Still pending: the loop polls again, or exits on a dispose and fails it.
+                    lock (_recvLock) { _recvServicing = false; }
                     return;
                 }
 
-                if (err != SocketError.Success)
-                    throw new SocketException((int)err);
-
-                // A disposal that raced the readiness check shut the socket down: this is not the
-                // peer's end of stream. Leave the receive pending; the loop exits and aborts it.
-                if (received == 0 && Volatile.Read(ref _disposed) != 0)
-                    return;
+                TestHookReceiveServiced?.Invoke();
             }
             catch (Exception ex)
             {
+                lock (_recvLock) { _recvServicing = false; }
                 FailRecv(ex);
                 return;
             }
 
-            TestHookReceiveServiced?.Invoke();
-
-            // Claim the receive under the guard FailRecv and AbortPendingOperations use: a dispose
-            // may have failed it since the sample, and then its caller owns the target array again
-            // and the source is already complete (#839). Only the winner copies and completes.
+            // Nobody else completes a receive that is being serviced, so it is still pending here.
+            PollSelectSource src;
             lock (_recvLock)
             {
-                if (!_recvPending) return;
-                _recvPending = false;
+                _recvServicing = false;
+                src = EndPendingRecv();
             }
 
-            if (received > 0)
-                Buffer.BlockCopy(_recvBuffer, 0, target, offset, received);
             src.SetResult(received);
+        }
+
+        /// <summary>
+        /// True on the poll thread while a send is queued for it. A receive issued there comes from a
+        /// continuation running inside the poll loop; completing it inline would let a reader that keeps
+        /// finding data stay in that continuation, and the queued send would never be serviced (#838).
+        /// </summary>
+        private bool IsHoldingUpQueuedSend()
+        {
+            if (Thread.CurrentThread != _pollThread)
+                return false;
+
+            lock (_sendLock) { return _sendPending; }
+        }
+
+        /// <summary>
+        /// One native non-blocking receive straight into <paramref name="buffer"/>. Returns false when
+        /// there is nothing to deliver: the kernel has no data yet (or readiness was spurious), or this
+        /// channel's own disposal shut the socket down, which is not the peer's end of stream.
+        /// </summary>
+        private bool TryReceive(byte[] buffer, int offset, int count, out int received)
+        {
+            TestHookReceiveServicing?.Invoke();
+
+            received = _socket.Receive(buffer, offset, count, SocketFlags.None, out var rawErr);
+            // A raw errno (EAGAIN unmapped on an IL2CPP player, #1290) must still read as WouldBlock.
+            var err = SocketErrorNormalizer.Normalize(rawErr);
+
+            // Do NOT deliver 0 bytes here, which would falsely signal EOF to the parser.
+            if (err == SocketError.WouldBlock)
+                return false;
+
+            if (err != SocketError.Success)
+                throw new SocketException((int)err);
+
+            return received != 0 || Volatile.Read(ref _disposed) == 0;
+        }
+
+        /// <summary>
+        /// Ends the queued receive and returns its source for the caller to complete outside the lock.
+        /// Call under <c>_recvLock</c> with a receive pending and not being serviced.
+        /// </summary>
+        private PollSelectSource EndPendingRecv()
+        {
+            _recvPending = false;
+            _recvBusy = false;
+            _recvTarget = null; // do not keep the caller's array alive
+            return _recvSource;
         }
 
         private void ServiceSend()
@@ -508,7 +609,8 @@ namespace TurboHTTP.Transport.Tcp
 
             TestHookSendServiced?.Invoke();
 
-            // Claim the send as ServiceRecv claims its receive: a dispose may have failed it (#839).
+            // Claim the send under the guard AbortPendingOperations uses: a dispose may have failed it
+            // since the read ended, and then its source is already complete (#839).
             lock (_sendLock)
             {
                 if (!_sendPending) return;
@@ -590,8 +692,7 @@ namespace TurboHTTP.Transport.Tcp
             lock (_recvLock)
             {
                 if (!_recvPending) return;
-                _recvPending = false;
-                src = _recvSource;
+                src = EndPendingRecv();
             }
 
             src.SetException(MapException(DisposedFailure(ex), default));
@@ -632,7 +733,10 @@ namespace TurboHTTP.Transport.Tcp
             PollSelectSource recvSrc = null, sendSrc = null;
             lock (_recvLock)
             {
-                if (_recvPending) { recvSrc = _recvSource; _recvPending = false; }
+                // As the send below: a receive the poll thread is servicing stays pending, and that
+                // thread completes it once it no longer writes the caller's array (#838).
+                if (_recvPending && !_recvServicing)
+                    recvSrc = EndPendingRecv();
             }
             lock (_sendLock)
             {
@@ -667,8 +771,9 @@ namespace TurboHTTP.Transport.Tcp
 
         /// <summary>
         /// Disposes the channel. On another thread it waits up to <see cref="DisposeJoinTimeoutMs"/>
-        /// for the poll thread to close the socket and return the buffers; past that bound it closes
-        /// the socket itself and gives the buffers up. On the poll thread (from an inline
+        /// for the poll thread to close the socket and return the send buffer; past that bound it
+        /// closes the socket itself and gives the buffer up; a receive or send that thread is still
+        /// servicing then stays pending until the thread lets go of the caller's memory. On the poll thread (from an inline
         /// continuation) it returns at once and the thread's exit does both (#840).
         /// </summary>
         public void Dispose()
@@ -678,22 +783,21 @@ namespace TurboHTTP.Transport.Tcp
 
             BeginDispose();
 
-            // Joining itself would only time out, and abandon buffers the exit path returns.
+            // Joining itself would only time out, and abandon the buffer the exit path returns.
             if (Thread.CurrentThread == _pollThread)
                 return;
 
             if (_pollThread.Join(Volatile.Read(ref _joinTimeoutMs)))
-                return; // the exit path closed the socket and returned the buffers
+                return; // the exit path closed the socket and returned the send buffer
 
             // Pathological (e.g. the thread was not scheduled within the bound): close here, and
-            // give the buffers up rather than return one the thread might still be writing into.
+            // give the buffer up rather than return it while the thread might still use it.
             // (_workSignal is deliberately not disposed: a racing ReceiveAsync/SendAsync may still
             // Set it; it holds no unmanaged handle until a wait blocks, and that handle is
             // finalizable.)
             try { _socket.Dispose(); } catch { }
             if (Interlocked.CompareExchange(ref _bufferState, BuffersAbandoned, BuffersOwned) == BuffersOwned)
             {
-                ByteArrayPool.Abandon(_recvBuffer);
                 ByteArrayPool.Abandon(_sendBuffer);
             }
         }

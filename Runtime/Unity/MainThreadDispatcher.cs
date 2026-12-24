@@ -129,6 +129,13 @@ namespace TurboHTTP.Unity
         private static int _nextPlayerLoopCheckFrame;
         private static int _editorHooksRegistered;
 
+        // First use from a worker thread (#965). The context is Unity's own, recorded by the startup hooks of a
+        // Play session that has not created the dispatcher; the request identifies the one creation posted to it,
+        // so a callback left over from an earlier session does nothing. Both are written under LifecycleLock and
+        // cleared once the dispatcher exists, shuts down or is reset.
+        private static SynchronizationContext _workerCreationContext;
+        private static object _workerCreationRequest;
+
         private static long _executedUserItems;
         private static long _executedControlItems;
         private static long _dispatchExceptions;
@@ -149,8 +156,22 @@ namespace TurboHTTP.Unity
         private static MainThreadDispatcherSettings SettingsSnapshot => Volatile.Read(ref _settings);
 
         /// <summary>
-        /// Returns the singleton dispatcher instance.
+        /// Returns the singleton dispatcher instance, creating it on the first access from the Unity main thread.
         /// </summary>
+        /// <remarks>
+        /// Nothing is created at startup: the dispatcher object, its PlayerLoop system and its
+        /// <c>Application.lowMemory</c> subscription come with the first use (#965). A worker thread cannot
+        /// create the object, so this property throws there until it exists; the static <c>Enqueue</c> and
+        /// <c>Execute*Async</c> methods work from any thread, also as the first use. A worker thread's first use
+        /// reaches the main thread through Unity's <see cref="SynchronizationContext"/>: a game that replaces that
+        /// context after the first scene loaded should access this property on the main thread before, otherwise
+        /// such work stays queued until the main thread uses the dispatcher. Starting a texture, sprite or audio
+        /// load, or creating a <c>UnityWebSocketBridge</c>, on the main thread is such a use.
+        /// </remarks>
+        /// <exception cref="InvalidOperationException">
+        /// The dispatcher does not exist yet and the caller is on a worker thread, or application quit, Play Mode
+        /// exit or domain reload began.
+        /// </exception>
         public static MainThreadDispatcher Instance => EnsureInstanceReady();
 
         /// <summary>
@@ -238,6 +259,15 @@ namespace TurboHTTP.Unity
         {
             TryUninstallPlayerLoop();
 
+            // A shutdown clears _instance before OnDestroy, which then leaves the subscription; without a domain
+            // reload it would reach the next session, which starts with none (#965).
+            Application.lowMemory -= HandleLowMemory;
+
+            lock (LifecycleLock)
+            {
+                ClearWorkerCreation_NoLock();
+            }
+
             Volatile.Write(ref _state, (int)MainThreadDispatcherLifecycleState.Uninitialized);
             Volatile.Write(ref _mainThreadManagedId, 0);
             Volatile.Write(ref _unitySynchronizationContext, null);
@@ -287,14 +317,48 @@ namespace TurboHTTP.Unity
                 MainThreadDispatcherLifecycleState.Disposing);
         }
 
+        // Creates nothing (#965): records the main thread and how a worker thread can reach it. Internal for tests.
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
-        private static void BootstrapBeforeSceneLoad()
+        internal static void BootstrapBeforeSceneLoad()
         {
             if (!Application.isPlaying)
                 return;
 
             CaptureMainThreadIdentity();
-            EnsureInstanceReady();
+            PrepareWorkerFirstUse();
+        }
+
+        // The first scene's Awake and OnEnable may have replaced Unity's context since BeforeSceneLoad.
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+        private static void RecheckAfterSceneLoad()
+        {
+            if (Application.isPlaying)
+                PrepareWorkerFirstUse();
+        }
+
+        /// <summary>
+        /// Makes a first use from a worker thread possible without creating the dispatcher (#965): records the
+        /// main thread's Unity <see cref="SynchronizationContext"/>, to which a worker posts the creation with
+        /// managed code only. Unity runs its context only while it is the main thread's current one, so when a
+        /// game or plugin replaced it (#970) no worker could reach the main thread, and the dispatcher is created
+        /// here instead. Main thread, Play Mode only. Internal for tests.
+        /// </summary>
+        internal static void PrepareWorkerFirstUse()
+        {
+            if (State != MainThreadDispatcherLifecycleState.Uninitialized)
+                return;
+
+            var context = SynchronizationContext.Current;
+            if (!IsUnitySynchronizationContext(context))
+            {
+                EnsureInstanceReady();
+                return;
+            }
+
+            lock (LifecycleLock)
+            {
+                _workerCreationContext = context;
+            }
         }
 
 #if UNITY_EDITOR
@@ -417,7 +481,7 @@ namespace TurboHTTP.Unity
         /// thread and whatever <see cref="MainThreadDispatcherSettings.AllowInlineExecutionOnMainThread"/>
         /// says, so it runs on a later dispatch. Lifecycle states never throw: after application quit,
         /// Play Mode exit or domain reload began the work is dropped, as the work still queued then is;
-        /// other dispatch failures (queue full, dispatcher not initialized on a worker thread) and an
+        /// other dispatch failures (queue full, a worker thread's call before the first scene loads) and an
         /// exception thrown by <paramref name="action"/> are logged. In the Editor outside Play Mode nothing
         /// drains the dispatcher's queue, so a main-thread call there runs the work on a later editor tick
         /// (<c>EditorApplication.delayCall</c>) instead, still never inline.
@@ -439,7 +503,7 @@ namespace TurboHTTP.Unity
             }
 #endif
 
-            var failure = TryEnsureInitializedIfMainThread() ?? GetUnavailableException();
+            var failure = TryEnsureInitialized() ?? GetUnavailableException();
             if (failure != null)
             {
                 if (!IsTerminal(State))
@@ -494,9 +558,10 @@ namespace TurboHTTP.Unity
         /// </summary>
         /// <remarks>
         /// Throws only for argument errors. Every other failure, including a lifecycle state that rejects
-        /// work (not initialized on a worker thread, application quit, Play Mode exit, domain reload), a
-        /// full queue and an exception thrown by <paramref name="action"/>, faults the returned task. The
-        /// same holds for every <c>Execute*Async</c> method (#968).
+        /// work (a worker thread's call before the first scene loads, application quit, Play Mode exit, domain
+        /// reload), a full queue and an exception thrown by <paramref name="action"/>, faults the returned task.
+        /// The same holds for every <c>Execute*Async</c> method (#968). When a worker thread makes the first use,
+        /// the work waits in the queue until the main thread has created the dispatcher on its next frame (#965).
         /// </remarks>
         /// <exception cref="ArgumentNullException"><paramref name="action"/> is null.</exception>
         public static Task ExecuteAsync(
@@ -507,7 +572,7 @@ namespace TurboHTTP.Unity
             if (cancellationToken.IsCancellationRequested)
                 return Task.FromCanceled(cancellationToken);
 
-            var initFailure = TryEnsureInitializedIfMainThread();
+            var initFailure = TryEnsureInitialized();
             if (initFailure != null)
                 return Task.FromException(initFailure);
 
@@ -585,7 +650,7 @@ namespace TurboHTTP.Unity
         {
             var workItem = PostedWorkItem.Rent(run, fail, owner, callback, state);
 
-            var initFailure = TryEnsureInitializedIfMainThread();
+            var initFailure = TryEnsureInitialized();
             if (initFailure != null)
             {
                 workItem.Refuse(initFailure);
@@ -617,7 +682,7 @@ namespace TurboHTTP.Unity
             if (cancellationToken.IsCancellationRequested)
                 return Task.FromCanceled(cancellationToken);
 
-            var initFailure = TryEnsureInitializedIfMainThread();
+            var initFailure = TryEnsureInitialized();
             if (initFailure != null)
                 return Task.FromException(initFailure);
 
@@ -653,7 +718,7 @@ namespace TurboHTTP.Unity
             if (cancellationToken.IsCancellationRequested)
                 return Task.FromCanceled(cancellationToken);
 
-            var initFailure = TryEnsureInitializedIfMainThread();
+            var initFailure = TryEnsureInitialized();
             if (initFailure != null)
                 return Task.FromException(initFailure);
 
@@ -701,7 +766,7 @@ namespace TurboHTTP.Unity
             if (cancellationToken.IsCancellationRequested)
                 return Task.FromCanceled<T>(cancellationToken);
 
-            var initFailure = TryEnsureInitializedIfMainThread();
+            var initFailure = TryEnsureInitialized();
             if (initFailure != null)
                 return Task.FromException<T>(initFailure);
 
@@ -740,7 +805,7 @@ namespace TurboHTTP.Unity
             if (cancellationToken.IsCancellationRequested)
                 return Task.FromCanceled<T>(cancellationToken);
 
-            var initFailure = TryEnsureInitializedIfMainThread();
+            var initFailure = TryEnsureInitialized();
             if (initFailure != null)
                 return Task.FromException<T>(initFailure);
 
@@ -774,9 +839,6 @@ namespace TurboHTTP.Unity
         {
             if (action == null) throw new ArgumentNullException(nameof(action));
 
-            EnsureInitializedIfMainThread();
-
-            // Always inline on the main thread, so it runs in every lifecycle state (#967).
             if (!IsMainThread())
             {
                 throw new InvalidOperationException(
@@ -784,6 +846,9 @@ namespace TurboHTTP.Unity
                     "Use ExecuteAsync for worker-thread callers.");
             }
 
+            EnsureInitialized();
+
+            // Always inline on the main thread, so it runs in every lifecycle state (#967).
             action();
         }
 
@@ -798,9 +863,6 @@ namespace TurboHTTP.Unity
         {
             if (func == null) throw new ArgumentNullException(nameof(func));
 
-            EnsureInitializedIfMainThread();
-
-            // Always inline on the main thread, so it runs in every lifecycle state (#967).
             if (!IsMainThread())
             {
                 throw new InvalidOperationException(
@@ -808,6 +870,9 @@ namespace TurboHTTP.Unity
                     "Use ExecuteAsync<T> for worker-thread callers.");
             }
 
+            EnsureInitialized();
+
+            // Always inline on the main thread, so it runs in every lifecycle state (#967).
             return func();
         }
 
@@ -995,12 +1060,13 @@ namespace TurboHTTP.Unity
                 {
                     throw new InvalidOperationException(
                         "MainThreadDispatcher is not initialized yet and cannot be created " +
-                        "from a worker thread. Access MainThreadDispatcher.Instance from the " +
-                        "Unity main thread during startup before dispatching background work.");
+                        "from a worker thread. Use Enqueue or an Execute*Async method there, or " +
+                        "access MainThreadDispatcher.Instance from the Unity main thread first.");
                 }
 
                 // After an unexpected destroy (#967) the queue was closed by FailAll; re-open it for the
-                // new instance. Terminal states never get here (RejectIfUnavailable throws above).
+                // new instance. Work a worker thread queued as the first use (#965) stays queued. Terminal
+                // states never get here (RejectIfUnavailable throws above).
                 if (State == MainThreadDispatcherLifecycleState.Uninitialized)
                     WorkQueue.Reset();
 
@@ -1015,11 +1081,12 @@ namespace TurboHTTP.Unity
                     Volatile.Write(ref _state, (int)MainThreadDispatcherLifecycleState.Ready);
                 }
 
+                ClearWorkerCreation_NoLock();
                 return _instance;
             }
         }
 
-        private static void EnsureInitializedIfMainThread()
+        private static void EnsureInitialized()
         {
             if (State != MainThreadDispatcherLifecycleState.Uninitialized)
                 return;
@@ -1030,18 +1097,102 @@ namespace TurboHTTP.Unity
                 return;
             }
 
+            if (TryRequestCreationFromWorker())
+                return;
+
             throw new InvalidOperationException(
                 "MainThreadDispatcher is not initialized yet and cannot be used from worker threads. " +
                 "Access MainThreadDispatcher.Instance on the Unity main thread during startup first.");
         }
 
+        /// <summary>
+        /// Creates the dispatcher when a feature starts on the main thread but dispatches first from a worker
+        /// thread (a texture or audio load, a WebSocket bridge). Without it that first dispatch would depend on
+        /// Unity's context still being current, which a game may have replaced since startup (#965). Does nothing
+        /// on a worker thread, in a terminal state and outside a Play session, where no context is recorded.
+        /// </summary>
+        internal static void EnsureCreatedByMainThreadCaller()
+        {
+            if (State != MainThreadDispatcherLifecycleState.Uninitialized || !IsMainThread())
+                return;
+
+            lock (LifecycleLock)
+            {
+                if (State == MainThreadDispatcherLifecycleState.Uninitialized && _workerCreationContext != null)
+                    EnsureInstanceReady();
+            }
+        }
+
+        private static readonly SendOrPostCallback CreateForWorkerCallback = CreateForWorker;
+
+        // First use from a worker thread (#965): posts the creation to the main thread once and returns true, so
+        // the caller queues its work, which the new dispatcher drains. False when no Play session recorded a
+        // context (before BeforeSceneLoad, Edit Mode) and after an unexpected destroy, which the PlayerLoop hook
+        // recovers from (#1356). Calls no engine API.
+        private static bool TryRequestCreationFromWorker()
+        {
+            SynchronizationContext context;
+            object request;
+            lock (LifecycleLock)
+            {
+                // Created or shut down since the caller looked: its own state checks decide.
+                if (State != MainThreadDispatcherLifecycleState.Uninitialized || _workerCreationRequest != null)
+                    return true;
+
+                context = _workerCreationContext;
+                if (context == null)
+                    return false;
+
+                request = new object();
+                _workerCreationRequest = request;
+            }
+
+            context.Post(CreateForWorkerCallback, request);
+            return true;
+        }
+
+        // Runs on the main thread, from Unity's context.
+        private static void CreateForWorker(object request)
+        {
+            lock (LifecycleLock)
+            {
+                // Already created, shut down, or a request of an earlier Play session.
+                if (!ReferenceEquals(_workerCreationRequest, request))
+                    return;
+            }
+
+            try
+            {
+                EnsureInstanceReady();
+            }
+            catch (Exception ex)
+            {
+                lock (LifecycleLock)
+                {
+                    if (State == MainThreadDispatcherLifecycleState.Initializing)
+                        Volatile.Write(ref _state, (int)MainThreadDispatcherLifecycleState.Uninitialized);
+                    _workerCreationRequest = null;
+                }
+
+                // Nothing will drain the queue: fail the waiting work instead of leaving its callers hanging.
+                WorkQueue.FailAll(new InvalidOperationException("MainThreadDispatcher could not be created.", ex));
+                Debug.LogException(ex);
+            }
+        }
+
+        private static void ClearWorkerCreation_NoLock()
+        {
+            _workerCreationContext = null;
+            _workerCreationRequest = null;
+        }
+
         // Runs Execute*Async's lazy initialization and returns its failure instead of throwing it, so
         // lifecycle failures reach the caller through the returned task (#968).
-        private static Exception TryEnsureInitializedIfMainThread()
+        private static Exception TryEnsureInitialized()
         {
             try
             {
-                EnsureInitializedIfMainThread();
+                EnsureInitialized();
                 return null;
             }
             catch (Exception ex)
@@ -1091,6 +1242,7 @@ namespace TurboHTTP.Unity
                     return;
                 }
 
+                ClearWorkerCreation_NoLock();
                 Volatile.Write(ref _state, (int)terminalState);
                 WorkQueue.RejectNewWork(CreateUnavailableMessage(terminalState));
                 _instance = null;
