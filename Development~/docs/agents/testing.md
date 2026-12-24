@@ -401,22 +401,29 @@ A release candidate adds the certification matrix (item 8): the Win64 standalone
    without all of them reads `incomplete`, not `pass` (a `--filter` run certifies nothing). Its unit
    tests (`Tools~/unity/test_platform_matrix.py`) run in `check.sh --full`. CI does not build the matrix: it has no Unity license (#188).
 
-7. **Linux standalone player (Mono, #423).** Unity 2021.3's Mono runtime sometimes dies with SIGSEGV in the
-   Boehm GC (`GC_mark_from`) while the Test Runner builds the test tree, before any test runs. The log has
-   `Caught fatal signal` and no `TURBOHTTP_DEVICE_RUN started`. On WSL2 this happened in 10 of 140 launches
-   with incremental GC on and 0 of 140 with it off, and also with every TurboHTTP startup hook removed, so it
-   is a runtime issue, not package code. Run the player (built by the Test Runner, `-runTests -testPlatform
-   StandaloneLinux64`, on the project `build-ios-test-player.sh` writes) through
-   `'./Tools~/unity/run-linux-player-tests.sh' [--out <dir>] [--attempts <n>] <player folder | .x86_64 binary>`.
-   It relaunches a launch that crashed before `started`, up to `--attempts` launches in all (default 3, env
-   `TURBOHTTP_LINUX_PLAYER_ATTEMPTS`; `TURBOHTTP_LINUX_PLAYER_TIMEOUT` bounds each launch, default 3600 s).
-   A crash, timeout or exit after `started` is a real result and is never relaunched. Exit codes as
-   `run-tests.sh`: 0 pass, 1 failures, 2 setup error (no player; every launch crashed before the run; a pre-run timeout or
-   non-crash exit; a crash, timeout or exit after `started` without a finished line, partial results at the
-   player's persistentDataPath/results.xml; no results file; the runner's stderr line names the case).
-   `--out` receives `player-<k>.log`, `player-<k>.out` per launch and `results.xml`. The runner leaves the GC
-   mode as built; turning incremental GC off for a crash-free row is a build choice (#404). It does not use
-   `wsl-interop.sh`. Whether a native non-WSL2 Linux host also crashes is untested (follow-up #436).
+7. **Linux standalone player (Mono, #423, #1524).** Build it with one command from a clean checkout:
+   `UNITY_PATH=<2022.3 editor with Linux Build Support (Mono)> './Tools~/unity/build-linux-test-player.sh'
+   [--out <dir>] [--filter <regex>] [--category <name>] [--integration]`. The Test Runner builds the player in its
+   own project (`UNITY_LINUX_TEST_PROJECT`, default `<cache>/linux-testproj`) with `TURBOHTTP_BOUNCYCASTLE`,
+   incremental GC off, stripping Disabled and the results callback that quits the player, and does not run it.
+   `--out` (default `~/.cache/turbohttp/linux-test-player`) receives `TurboHttpTests.x86_64` and its data folder;
+   the script prints the run command. From WSL it takes a Windows `Unity.exe` too (exit 5 on an interop outage).
+   It exits 2 when the build fails or the built player still has incremental GC on, 3 without Unity or the module.
+   Run it with `'./Tools~/unity/run-linux-player-tests.sh' [--out <dir>] [--attempts <n>] <player folder | .x86_64 binary>`.
+   **GC crash (2022.3.62f3, WSL2).** With incremental GC on, the Mono player died with SIGSEGV in the Boehm GC
+   (`GC_mark_from`) in 2 of 2 launches: one while the Test Runner built the test tree, before any test ran
+   (#423), and one mid-run, about 5460 tests in, during the results callback. With incremental GC off the one
+   launch ran the suite to the end. (On 2021.3 the pre-run crash showed in 10 of 140 launches with incremental GC
+   on, 0 of 140 with it off, also with every TurboHTTP startup hook removed.) The runner relaunches only a launch
+   that crashed before `started` (the log has `Caught fatal signal` and no `TURBOHTTP_DEVICE_RUN started`), up to
+   `--attempts` launches in all (default 3, env `TURBOHTTP_LINUX_PLAYER_ATTEMPTS`;
+   `TURBOHTTP_LINUX_PLAYER_TIMEOUT` bounds each launch, default 3600 s). A crash, timeout or exit after `started`
+   is a failed run and is never relaunched, a mid-run GC crash included. Exit codes as `run-tests.sh`: 0 pass,
+   1 failures, 2 setup error (no player; every launch crashed before the run; a pre-run timeout or non-crash
+   exit; a crash, timeout or exit after `started` without a finished line, partial results at the player's
+   persistentDataPath/results.xml; no results file; the runner's stderr line names the case). `--out` receives
+   `player-<k>.log`, `player-<k>.out` per launch and `results.xml`. The runner leaves the GC mode as built and does
+   not use `wsl-interop.sh`. Whether a native non-WSL2 Linux host also crashes is untested (follow-up #436).
 
 8. **Release-candidate matrix, tiering and capacity (#404, Phase 15.6 Step 3).** The Win64 standalone
    suite runs through the Unity Test Runner: `'./Tools~/unity/run-tests.sh' --platform StandaloneWindows64
@@ -457,8 +464,9 @@ never run the whole suite.
 
 WSL-to-Windows interop fails now and then, sometimes for a minute or more (`cmd.exe`, `adb.exe` and
 `Unity.exe` do not start; stderr shows `UtilAcceptVsock ... accept4 failed 110`). `run-tests.sh`,
-`run-device-tests.sh`, `run-emulator-tests.sh`, `build-player.sh`, `run-samples.sh` and
-`build-ios-test-player.sh` source `Tools~/unity/wsl-interop.sh` (#355): the `%LOCALAPPDATA%` lookup, a Unity start that wrote no log and an
+`run-device-tests.sh`, `run-emulator-tests.sh`, `build-player.sh`, `run-samples.sh`,
+`build-ios-test-player.sh` and `build-linux-test-player.sh` source `Tools~/unity/wsl-interop.sh` (#355): the
+`%LOCALAPPDATA%` lookup, a Unity start that wrote no log and an
 `adb.exe` call that failed while `cmd.exe` does not answer either are retried with a growing pause (about
 two minutes). A longer outage prints `WSL interop unavailable` and exits **5**: not a test, compile or
 device result, so rerun once `cmd.exe /c ver` answers.
