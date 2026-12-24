@@ -1,22 +1,11 @@
 <linker>
   <!--
-    SslStream ALPN types (SslStreamTlsProvider.BuildAlpnOptions and the ALPN handshake:
-    SslClientAuthenticationOptions, ApplicationProtocols, SslApplicationProtocol.Http2/Http11,
-    AuthenticateAsClientAsync(options, CancellationToken), NegotiatedApplicationProtocol).
-    The provider calls them statically (no reflection since #303), so the linker already keeps
-    what it uses; these rules stay as defense in depth. If the options cannot be built at run
-    time, the provider falls back to a handshake without ALPN (http/1.1 offered) and HTTP/2 is
-    never negotiated over SslStream.
-    On Unity 2021.3 Mono/IL2CPP (unityaot and unityjit profiles) these types are implemented in
-    System.dll; System.Net.Security.dll is only a .NET Standard facade that forwards to it, so the
-    rule must name "System" (#35). No facade is named: a facade is not in a player build unless
-    something references it, and preserving a forwarded type there keeps nothing.
+    Only types something looks up by name belong here. UnityLinker keeps what code references
+    statically, and a rule in this file applies to every player that contains TurboHTTP.Transport, so
+    a rule for a statically used type (RawSocketTransport, SslStream, List<T>) only keeps members the
+    application does not need (#861, #863). Tests/Editor/LinkXmlByNameTargetTests.cs lists the allowed
+    rules with their reasons.
   -->
-  <assembly fullname="System">
-    <type fullname="System.Net.Security.SslStream" preserve="all"/>
-    <type fullname="System.Net.Security.SslClientAuthenticationOptions" preserve="all"/>
-    <type fullname="System.Net.Security.SslApplicationProtocol" preserve="all"/>
-  </assembly>
 
   <!--
     #450: SslStream's first handshake runs ServicePointManager's type initializer, which on Mono players
@@ -43,41 +32,23 @@
   </assembly>
 
   <!--
-    Generic templates for IL2CPP/AOT. List<SslApplicationProtocol> is instantiated by a static
-    call site in SslStreamTlsProvider.BuildAlpnOptions (#303), which is what makes IL2CPP generate
-    its AOT code; preserving the open List<> template keeps its members against stripping.
-    UnityLinker matches open generic type names only; closed instantiations such as
-    ValueTask`1[[...]] are ignored, so only the open templates are listed.
-  -->
-  <assembly fullname="mscorlib">
-    <type fullname="System.Collections.Generic.List`1" preserve="all"/>
-    <type fullname="System.Threading.Tasks.Sources.ManualResetValueTaskSourceCore`1" preserve="all"/>
-  </assembly>
-
-  <!--
-    22a.1 HTTP/2 receive-queue primitive used by the streaming design.
-    Preserve the generic channel template so IL2CPP keeps its async-waiter methods.
-    Transport registration: the TurboHttpBootstrap RuntimeInitializeOnLoadMethod (TurboHTTP.Complete,
-    [Preserve]) calls RawSocketTransport.EnsureRegistered statically. TransportModuleInitializer is
-    the secondary path for runtimes that run module initializers; nothing references it statically.
+    HTTP/2 receive queue (22a.1). Both types are referenced statically; the rules stay until the HTTP/2
+    stack has been measured in an IL2CPP player and its removal is decided (#872).
     ignoreIfMissing="1": the assembly is not compiled for WebGL (excludePlatforms), and with the
     package under Assets/ Unity reads this file without TurboHttpLinkerProcessor's filtering (#871).
   -->
   <assembly fullname="TurboHTTP.Transport" ignoreIfMissing="1">
     <type fullname="TurboHTTP.Transport.Http2.SingleReaderChannel`1" preserve="all"/>
     <type fullname="TurboHTTP.Transport.Http2.Http2ResponseBodySource" preserve="all"/>
-    <type fullname="TurboHTTP.Transport.TransportModuleInitializer" preserve="all"/>
-    <type fullname="TurboHTTP.Transport.RawSocketTransport" preserve="all"/>
   </assembly>
 
   <!--
     #835: ProxyConnector.BuildTunnelProxyKeyHost keys CONNECT tunnels by an HMAC-SHA256 of the proxy
-    credentials under a per-process random key. HMACSHA256 is constructed directly (the linker keeps
-    what it calls); its SHA-256 implementation and the provider RandomNumberGenerator.Create() resolves
-    by name are preserved as defense in depth, as for RecordReplayTransport (Runtime/Testing/link.xml).
+    credentials under a per-process random key. HMACSHA256 is constructed directly and needs no rule
+    (#861); the SHA-256 implementation and the provider RandomNumberGenerator.Create() returns are
+    resolved by name.
   -->
   <assembly fullname="mscorlib">
-    <type fullname="System.Security.Cryptography.HMACSHA256" preserve="all" />
     <type fullname="System.Security.Cryptography.SHA256Managed" preserve="all" />
     <type fullname="System.Security.Cryptography.RNGCryptoServiceProvider" preserve="all" />
   </assembly>
