@@ -17,7 +17,8 @@ namespace TurboHTTP.Unity
         Reject = 0,
 
         /// <summary>
-        /// Wait for queue capacity until cancellation/timeout.
+        /// Wait for queue capacity until cancellation/timeout. Waiting work enters the queue in the order it was
+        /// offered.
         /// </summary>
         Wait = 1,
 
@@ -364,11 +365,12 @@ namespace TurboHTTP.Unity
         // producer bounds its own lifecycle work (one item per lifecycle event). Kept sorted by barrier,
         // oldest first, so the head is always the next lifecycle entry in queue order.
         private readonly LinkedList<LifecycleEntry> _lifecycleQueue = new LinkedList<LifecycleEntry>();
-        // Callers waiting for user-queue space under the Wait policy, oldest first. Owned by _gate. A
-        // waiter that times out or is canceled removes its own node (#973), so Count is the number of
-        // live waiters that MaxPendingWaiters bounds.
-        private readonly LinkedList<TaskCompletionSource<bool>> _spaceWaiters =
-            new LinkedList<TaskCompletionSource<bool>>();
+        // User work waiting for user-queue space under the Wait policy, oldest first. Owned by _gate. Whoever
+        // removes a node decides how that wait ends, so each ends once: the lock that frees a slot admits the
+        // oldest item (#1802), a timeout or cancellation removes its own node (#973), and FailAll clears the
+        // list. So while a waiter is listed the user queue is full, and no newer work can pass it; Count is
+        // the number of live waiters that MaxPendingWaiters bounds.
+        private readonly LinkedList<SpaceWaiter> _spaceWaiters = new LinkedList<SpaceWaiter>();
 
         private int _userQueueCapacity;
         private MainThreadBackpressurePolicy _backpressurePolicy;
@@ -422,7 +424,6 @@ namespace TurboHTTP.Unity
                     while (_userQueue.Count > _userQueueCapacity)
                     {
                         var entry = DequeueUser_NoLock();
-                        SignalSpaceWaiter_NoLock();
                         if (entry.IsLifecycle)
                         {
                             MoveToLifecycleLane_NoLock(entry);
@@ -433,6 +434,9 @@ namespace TurboHTTP.Unity
                         _droppedItems++;
                     }
                 }
+
+                // A larger capacity frees slots.
+                AdmitSpaceWaiters_NoLock();
             }
 
             if (dropped == null || dropped.Count == 0)
@@ -474,6 +478,8 @@ namespace TurboHTTP.Unity
         /// (Reject, Wait with the waiter limit reached or the wait timed out) it takes the lifecycle lane
         /// behind every user item queued so far, and where DropOldest, a resize or low-memory shedding
         /// would evict it, it moves to the lifecycle lane ahead of the user items queued after it (#1478).
+        /// Throws only when the queue did not take the item: a cancellation that arrives once a slot was
+        /// granted does not take the item back.
         /// </summary>
         public async ValueTask EnqueueAsync(
             IMainThreadDispatchWorkItem workItem,
@@ -494,19 +500,8 @@ namespace TurboHTTP.Unity
                 return;
             }
 
-            var waitTimedOut = false;
-            while (!TryEnqueueUser(workItem, lifecycle, waitTimedOut, out var waiter, out var waitTimeout))
-            {
-                try
-                {
-                    await WaitForQueueSpaceAsync(waiter, waitTimeout, cancellationToken).ConfigureAwait(false);
-                }
-                catch (MainThreadDispatchRejectedException) when (lifecycle)
-                {
-                    // The wait timed out: the next pass puts the lifecycle item behind the user work.
-                    waitTimedOut = true;
-                }
-            }
+            if (!TryEnqueueUser(workItem, lifecycle, out var waiter, out var waitTimeout))
+                await WaitForAdmissionAsync(waiter, waitTimeout, cancellationToken).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -519,11 +514,11 @@ namespace TurboHTTP.Unity
         {
             if (workItem == null) throw new ArgumentNullException(nameof(workItem));
 
-            LinkedListNode<TaskCompletionSource<bool>> waiter;
+            LinkedListNode<SpaceWaiter> waiter;
             TimeSpan waitTimeout;
             try
             {
-                if (TryEnqueueUser(workItem, lifecycle: false, waitTimedOut: false, out waiter, out waitTimeout))
+                if (TryEnqueueUser(workItem, lifecycle: false, out waiter, out waitTimeout))
                     return;
             }
             catch (Exception ex)
@@ -534,44 +529,44 @@ namespace TurboHTTP.Unity
 
             // Owned by the waiter list, which MaxPendingWaiters bounds: a free slot, the wait timeout or FailAll
             // ends the wait, and every outcome reaches the item, so the task never faults.
-            _ = PostWhenSpaceAsync(workItem, waiter, waitTimeout);
+            _ = RefuseUnlessAdmittedAsync(workItem, waiter, waitTimeout);
         }
 
-        private async Task PostWhenSpaceAsync(
+        private async Task RefuseUnlessAdmittedAsync(
             PostedWorkItem workItem,
-            LinkedListNode<TaskCompletionSource<bool>> waiter,
+            LinkedListNode<SpaceWaiter> waiter,
             TimeSpan waitTimeout)
         {
             try
             {
-                await WaitForQueueSpaceAsync(waiter, waitTimeout, CancellationToken.None).ConfigureAwait(false);
-                await EnqueueAsync(workItem, MainThreadDispatcherWorkKind.User, CancellationToken.None)
-                    .ConfigureAwait(false);
+                await WaitForAdmissionAsync(waiter, waitTimeout, CancellationToken.None).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
-                // Both calls throw only while the item is not queued.
+                // Thrown only when the queue never took the item. Once it did, the item may have run and be
+                // back in the pool, so nothing here may touch it.
                 workItem.Refuse(ex);
             }
         }
 
-        // One attempt to queue user work: true when the queue took the item, false when the caller has to wait on
-        // waiter and try again. Throws when the item is turned away.
+        // Offers user work to the queue: true when the queue took the item, false when it waits for space and the
+        // caller has to await waiter. Throws when the item is turned away.
         private bool TryEnqueueUser(
             IMainThreadDispatchWorkItem workItem,
             bool lifecycle,
-            bool waitTimedOut,
-            out LinkedListNode<TaskCompletionSource<bool>> waiter,
+            out LinkedListNode<SpaceWaiter> waiter,
             out TimeSpan waitTimeout)
         {
             waiter = null;
             waitTimeout = TimeSpan.Zero;
             IMainThreadDispatchWorkItem droppedWorkItem = null;
+            List<IMainThreadDispatchWorkItem> droppedForWaiters = null;
 
             lock (_gate)
             {
                 EnsureAcceptingWork_NoLock();
 
+                // A free slot means nobody waits (see _spaceWaiters), so this passes no older item.
                 if (_userQueue.Count < _userQueueCapacity)
                 {
                     EnqueueUser_NoLock(workItem, lifecycle);
@@ -593,29 +588,27 @@ namespace TurboHTTP.Unity
                             "MainThreadDispatcher queue is full and rejected new user work.");
 
                     case MainThreadBackpressurePolicy.DropOldest:
+                        // Only a change from Wait leaves waiters here. They were offered before this item, so
+                        // each enters first and evicts in its turn.
+                        while (_spaceWaiters.Count > 0)
                         {
-                            if (_userQueue.Count > 0)
+                            var droppedForWaiter = EvictOldestUser_NoLock();
+                            if (droppedForWaiter != null)
                             {
-                                var dropped = DequeueUser_NoLock();
-                                if (dropped.IsLifecycle)
-                                {
-                                    MoveToLifecycleLane_NoLock(dropped);
-                                }
-                                else
-                                {
-                                    droppedWorkItem = dropped.WorkItem;
-                                    _droppedItems++;
-                                }
+                                droppedForWaiters ??= new List<IMainThreadDispatchWorkItem>();
+                                droppedForWaiters.Add(droppedForWaiter);
                             }
 
-                            EnqueueUser_NoLock(workItem, lifecycle);
-                            SignalSpaceWaiter_NoLock();
-                            break;
+                            AdmitSpaceWaiters_NoLock();
                         }
+
+                        droppedWorkItem = EvictOldestUser_NoLock();
+                        EnqueueUser_NoLock(workItem, lifecycle);
+                        break;
 
                     case MainThreadBackpressurePolicy.Wait:
                     default:
-                        if (lifecycle && (waitTimedOut || _spaceWaiters.Count >= _maxPendingWaiters))
+                        if (lifecycle && _spaceWaiters.Count >= _maxPendingWaiters)
                         {
                             EnqueueLifecycleBehindUserWork_NoLock(workItem);
                             return true;
@@ -630,23 +623,31 @@ namespace TurboHTTP.Unity
                         }
 
                         _waitedItems++;
-                        waiter = _spaceWaiters.AddLast(new TaskCompletionSource<bool>(
-                            TaskCreationOptions.RunContinuationsAsynchronously));
+                        waiter = _spaceWaiters.AddLast(new SpaceWaiter(workItem, lifecycle));
                         waitTimeout = _waitTimeout;
                         return false;
                 }
             }
 
-            if (droppedWorkItem != null)
+            if (droppedForWaiters != null)
             {
-                TryFailWorkItem(
-                    droppedWorkItem,
-                    new MainThreadDispatchRejectedException(
-                        MainThreadDispatchRejectionReason.DroppedOldest,
-                        "MainThreadDispatcher dropped oldest queued user work due to backpressure."));
+                for (var i = 0; i < droppedForWaiters.Count; i++)
+                    FailDroppedOldest(droppedForWaiters[i]);
             }
 
+            if (droppedWorkItem != null)
+                FailDroppedOldest(droppedWorkItem);
+
             return true;
+        }
+
+        private static void FailDroppedOldest(IMainThreadDispatchWorkItem workItem)
+        {
+            TryFailWorkItem(
+                workItem,
+                new MainThreadDispatchRejectedException(
+                    MainThreadDispatchRejectionReason.DroppedOldest,
+                    "MainThreadDispatcher dropped oldest queued user work due to backpressure."));
         }
 
         public bool TryDequeue(out MainThreadDequeuedWorkItem dequeuedItem)
@@ -683,7 +684,7 @@ namespace TurboHTTP.Unity
                 {
                     var user = DequeueUser_NoLock();
                     _dequeuedItems++;
-                    SignalSpaceWaiter_NoLock();
+                    AdmitSpaceWaiters_NoLock();
 
                     dequeuedItem = new MainThreadDequeuedWorkItem(
                         user.WorkItem,
@@ -714,7 +715,6 @@ namespace TurboHTTP.Unity
                 for (var i = 0; i < toDrop; i++)
                 {
                     var entry = DequeueUser_NoLock();
-                    SignalSpaceWaiter_NoLock();
                     if (entry.IsLifecycle)
                     {
                         MoveToLifecycleLane_NoLock(entry);
@@ -725,6 +725,8 @@ namespace TurboHTTP.Unity
                     _droppedItems++;
                     _lowMemoryDroppedItems++;
                 }
+
+                AdmitSpaceWaiters_NoLock();
             }
 
             for (var i = 0; i < dropped.Count; i++)
@@ -740,7 +742,7 @@ namespace TurboHTTP.Unity
             if (exception == null) throw new ArgumentNullException(nameof(exception));
 
             List<QueueEntry> pendingWork;
-            List<TaskCompletionSource<bool>> waiters;
+            List<SpaceWaiter> waiters;
 
             lock (_gate)
             {
@@ -765,7 +767,7 @@ namespace TurboHTTP.Unity
                     pendingWork.Add(DequeueUser_NoLock());
                 }
 
-                waiters = new List<TaskCompletionSource<bool>>(_spaceWaiters.Count);
+                waiters = new List<SpaceWaiter>(_spaceWaiters.Count);
                 foreach (var spaceWaiter in _spaceWaiters)
                 {
                     waiters.Add(spaceWaiter);
@@ -803,8 +805,10 @@ namespace TurboHTTP.Unity
             }
         }
 
-        private async Task WaitForQueueSpaceAsync(
-            LinkedListNode<TaskCompletionSource<bool>> node,
+        // Completes once the queue took the waiter's item. Throws only when it did not and never will, so the
+        // caller still owns the item then.
+        private async Task WaitForAdmissionAsync(
+            LinkedListNode<SpaceWaiter> node,
             TimeSpan waitTimeout,
             CancellationToken cancellationToken)
         {
@@ -812,33 +816,34 @@ namespace TurboHTTP.Unity
             CancellationTokenRegistration cancellationRegistration = default;
             CancellationTokenSource timeoutCts = null;
 
-            if (cancellationToken.CanBeCanceled)
-            {
-                cancellationRegistration = cancellationToken.Register(() =>
-                {
-                    waiter.TrySetCanceled(cancellationToken);
-                });
-            }
-
             try
             {
-                if (waitTimeout <= TimeSpan.Zero)
+                try
                 {
-                    await waiter.Task.ConfigureAwait(false);
-                    return;
-                }
+                    if (cancellationToken.CanBeCanceled)
+                    {
+                        cancellationRegistration = cancellationToken.Register(() =>
+                        {
+                            if (TryRemoveSpaceWaiter(node))
+                                waiter.TrySetCanceled(cancellationToken);
+                        });
+                    }
 
-                timeoutCts = new CancellationTokenSource();
-                var timeoutTask = Task.Delay(waitTimeout, timeoutCts.Token);
-                var completed = await Task.WhenAny(waiter.Task, timeoutTask).ConfigureAwait(false);
-                if (!ReferenceEquals(completed, waiter.Task))
+                    if (waitTimeout > TimeSpan.Zero)
+                    {
+                        timeoutCts = new CancellationTokenSource();
+                        var timeoutTask = Task.Delay(waitTimeout, timeoutCts.Token);
+                        var completed = await Task.WhenAny(waiter.Task, timeoutTask).ConfigureAwait(false);
+                        if (!ReferenceEquals(completed, waiter.Task))
+                            TimeOutSpaceWaiter(node, waitTimeout);
+                    }
+                }
+                catch (Exception ex)
                 {
-                    var timeout = new TimeoutException(
-                        $"Timed out waiting {waitTimeout.TotalMilliseconds:F0}ms for MainThreadDispatcher queue space.");
-                    waiter.TrySetException(new MainThreadDispatchRejectedException(
-                        MainThreadDispatchRejectionReason.WaitTimedOut,
-                        timeout.Message,
-                        timeout));
+                    // The timer or the registration could not be set up (a WaitTimeout past Task.Delay's limit).
+                    // The item may have been admitted meanwhile; then the wait succeeded.
+                    if (TryRemoveSpaceWaiter(node))
+                        waiter.TrySetException(ex);
                 }
 
                 await waiter.Task.ConfigureAwait(false);
@@ -847,28 +852,64 @@ namespace TurboHTTP.Unity
             {
                 cancellationRegistration.Dispose();
 
-                // A signalled or canceled waiter stops its timeout timer instead of leaving it
+                // An admitted or canceled waiter stops its timeout timer instead of leaving it
                 // pending for the rest of WaitTimeout (#973).
                 if (timeoutCts != null)
                 {
                     timeoutCts.Cancel();
                     timeoutCts.Dispose();
                 }
-
-                // A waiter that timed out, was canceled or failed leaves the waiter list, so it no
-                // longer counts against MaxPendingWaiters (#973). A signalled waiter was already
-                // removed by SignalSpaceWaiter_NoLock, and FailAll clears the list.
-                RemoveSpaceWaiter(node);
             }
         }
 
-        private void RemoveSpaceWaiter(LinkedListNode<TaskCompletionSource<bool>> node)
+        // Ends a wait that ran out of time, unless it already ended. A lifecycle item is not turned away: it goes
+        // behind the user work queued so far, in the lock that ends its wait, so nothing offered later passes it.
+        private void TimeOutSpaceWaiter(LinkedListNode<SpaceWaiter> node, TimeSpan waitTimeout)
+        {
+            var waiter = node.Value;
+            lock (_gate)
+            {
+                if (!TryRemoveSpaceWaiter_NoLock(node))
+                    return;
+
+                if (waiter.IsLifecycle)
+                {
+                    if (_rejectNewWork)
+                    {
+                        waiter.TrySetException(new InvalidOperationException(_rejectReason));
+                        return;
+                    }
+
+                    EnqueueLifecycleBehindUserWork_NoLock(waiter.WorkItem);
+                    waiter.TrySetResult(true);
+                    return;
+                }
+            }
+
+            var timeout = new TimeoutException(
+                $"Timed out waiting {waitTimeout.TotalMilliseconds:F0}ms for MainThreadDispatcher queue space.");
+            waiter.TrySetException(new MainThreadDispatchRejectedException(
+                MainThreadDispatchRejectionReason.WaitTimedOut,
+                timeout.Message,
+                timeout));
+        }
+
+        private bool TryRemoveSpaceWaiter(LinkedListNode<SpaceWaiter> node)
         {
             lock (_gate)
             {
-                if (ReferenceEquals(node.List, _spaceWaiters))
-                    _spaceWaiters.Remove(node);
+                return TryRemoveSpaceWaiter_NoLock(node);
             }
+        }
+
+        // True for the one caller that ends this wait; false when it was admitted, ended or failed before.
+        private bool TryRemoveSpaceWaiter_NoLock(LinkedListNode<SpaceWaiter> node)
+        {
+            if (!ReferenceEquals(node.List, _spaceWaiters))
+                return false;
+
+            _spaceWaiters.Remove(node);
+            return true;
         }
 
         private void EnqueueControl_NoLock(IMainThreadDispatchWorkItem workItem)
@@ -896,6 +937,21 @@ namespace TurboHTTP.Unity
         {
             _userRemoved++;
             return _userQueue.Dequeue();
+        }
+
+        // Makes room under DropOldest: the evicted item to fail outside the lock, or null when it was lifecycle
+        // work, which moves to its own lane instead.
+        private IMainThreadDispatchWorkItem EvictOldestUser_NoLock()
+        {
+            var evicted = DequeueUser_NoLock();
+            if (evicted.IsLifecycle)
+            {
+                MoveToLifecycleLane_NoLock(evicted);
+                return null;
+            }
+
+            _droppedItems++;
+            return evicted.WorkItem;
         }
 
         // A lifecycle item the full user lane turned away waits behind every user item queued so far.
@@ -935,16 +991,24 @@ namespace TurboHTTP.Unity
             throw new InvalidOperationException(_rejectReason);
         }
 
-        private void SignalSpaceWaiter_NoLock()
+        // Moves waiting items into the free slots, oldest first. Called in the lock that freed them, so no newer
+        // work can take a slot in between (#1802). Continuations run on the thread pool, never under the lock.
+        private void AdmitSpaceWaiters_NoLock()
         {
-            // Skips a waiter that already completed (timed out or canceled) but has not yet removed
-            // its own node.
-            while (_spaceWaiters.First != null)
+            while (_spaceWaiters.Count > 0 && _userQueue.Count < _userQueueCapacity)
             {
                 var waiter = _spaceWaiters.First.Value;
                 _spaceWaiters.RemoveFirst();
-                if (waiter.TrySetResult(true))
-                    return;
+
+                // Waiting work was not accepted yet, so a closed queue turns it away like new work.
+                if (_rejectNewWork)
+                {
+                    waiter.TrySetException(new InvalidOperationException(_rejectReason));
+                    continue;
+                }
+
+                EnqueueUser_NoLock(waiter.WorkItem, waiter.IsLifecycle);
+                waiter.TrySetResult(true);
             }
         }
 
@@ -961,6 +1025,23 @@ namespace TurboHTTP.Unity
             {
                 // Intentionally ignored: queue failure paths should not throw.
             }
+        }
+
+        /// <summary>
+        /// User work waiting for a slot. The task completes when the queue takes the item and fails or is
+        /// canceled when it never will.
+        /// </summary>
+        private sealed class SpaceWaiter : TaskCompletionSource<bool>
+        {
+            public SpaceWaiter(IMainThreadDispatchWorkItem workItem, bool isLifecycle)
+                : base(TaskCreationOptions.RunContinuationsAsynchronously)
+            {
+                WorkItem = workItem;
+                IsLifecycle = isLifecycle;
+            }
+
+            public IMainThreadDispatchWorkItem WorkItem { get; }
+            public bool IsLifecycle { get; }
         }
 
         private readonly struct QueueEntry
