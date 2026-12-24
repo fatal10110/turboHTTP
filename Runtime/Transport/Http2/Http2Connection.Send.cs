@@ -444,6 +444,7 @@ namespace TurboHTTP.Transport.Http2
         private async Task<long> SendDataAsync(
             int streamId,
             UHttpRequestBody content,
+            IReadOnlyList<string> withheldTrailers,
             Http2Stream stream,
             CancellationToken ct)
         {
@@ -454,7 +455,7 @@ namespace TurboHTTP.Transport.Http2
             {
                 if (buffered.IsEmpty)
                 {
-                    var trailers = CollectRequestTrailers(content.TrailerProvider, stream);
+                    var trailers = CollectRequestTrailers(content.TrailerProvider, withheldTrailers, stream);
                     if (trailers != null)
                     {
                         await SendTrailingHeadersAsync(streamId, trailers, stream, ct)
@@ -470,7 +471,7 @@ namespace TurboHTTP.Transport.Http2
 
                 // Trailers are collected (not encoded) before the body so the final DATA frame knows
                 // whether it carries END_STREAM; they are encoded at send time.
-                var bufferedTrailers = CollectRequestTrailers(content.TrailerProvider, stream);
+                var bufferedTrailers = CollectRequestTrailers(content.TrailerProvider, withheldTrailers, stream);
                 var totalBufferedBytes = await SendBufferedDataAsync(
                         streamId,
                         buffered,
@@ -499,7 +500,8 @@ namespace TurboHTTP.Transport.Http2
             }
 
             using var session = openedSession;
-            return await SendStreamingDataAsync(streamId, session, content.TrailerProvider, stream, ct)
+            return await SendStreamingDataAsync(
+                    streamId, session, content.TrailerProvider, stream, ct, withheldTrailers)
                 .ConfigureAwait(false);
         }
 
@@ -617,7 +619,8 @@ namespace TurboHTTP.Transport.Http2
             RequestBodyReadSession session,
             Func<HttpHeaders> trailerProvider,
             Http2Stream stream,
-            CancellationToken ct)
+            CancellationToken ct,
+            IReadOnlyList<string> withheldTrailers = null)
         {
             byte[] buffer = null;
             long totalBytesSent = 0;
@@ -632,7 +635,7 @@ namespace TurboHTTP.Transport.Http2
                         // went out without END_STREAM because trailers were configured, so the trailers
                         // (or, when the provider returns none, an empty DATA frame) carry END_STREAM, as for
                         // an empty buffered body. Without it the dispatch resets the stream with CANCEL.
-                        var emptyBodyTrailers = CollectRequestTrailers(trailerProvider, stream);
+                        var emptyBodyTrailers = CollectRequestTrailers(trailerProvider, withheldTrailers, stream);
                         if (emptyBodyTrailers != null)
                         {
                             await SendTrailingHeadersAsync(streamId, emptyBodyTrailers, stream, ct)
@@ -681,7 +684,7 @@ namespace TurboHTTP.Transport.Http2
                         remaining -= bytesRead;
                         List<(string Name, string Value)> trailers = null;
                         if (remaining.Value == 0)
-                            trailers = CollectRequestTrailers(trailerProvider, stream);
+                            trailers = CollectRequestTrailers(trailerProvider, withheldTrailers, stream);
 
                         totalBytesSent += await SendBufferedDataAsync(
                                 streamId,
@@ -724,7 +727,7 @@ namespace TurboHTTP.Transport.Http2
 
                     if (bytesRead == 0)
                     {
-                        var trailers = CollectRequestTrailers(trailerProvider, stream);
+                        var trailers = CollectRequestTrailers(trailerProvider, withheldTrailers, stream);
                         if (trailers != null)
                         {
                             await SendTrailingHeadersAsync(streamId, trailers, stream, ct)
@@ -836,6 +839,7 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         private static List<(string Name, string Value)> CollectRequestTrailers(
             Func<HttpHeaders> trailerProvider,
+            IReadOnlyList<string> withheldTrailers,
             Http2Stream stream)
         {
             if (trailerProvider == null || stream.IsRequestBodyAborted)
@@ -860,7 +864,7 @@ namespace TurboHTTP.Transport.Http2
             foreach (var field in trailers.Fields)
             {
                 var name = field.Name;
-                if (TrailerFieldValidator.IsProhibitedTrailer(name))
+                if (TrailerFieldValidator.IsOmittedRequestTrailer(name, withheldTrailers))
                     continue;
 
                 var lowerName = ToLowerAsciiHeaderName(name);

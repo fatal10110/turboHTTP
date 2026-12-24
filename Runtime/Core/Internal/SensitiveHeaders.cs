@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace TurboHTTP.Core.Internal
 {
@@ -61,6 +62,21 @@ namespace TurboHTTP.Core.Internal
 
         /// <summary>Whether <paramref name="name"/> is in <see cref="OriginBoundNames"/> (exact, case-insensitive). Allocation-free.</summary>
         internal static bool IsOriginBound(string name) => Contains(OriginBoundNames, name);
+
+        /// <summary>Whether <paramref name="names"/> (null is empty) has <paramref name="name"/> (exact, case-insensitive). Allocation-free.</summary>
+        internal static bool IsListed(IReadOnlyList<string> names, string name)
+        {
+            if (names == null)
+                return false;
+
+            for (int i = 0; i < names.Count; i++)
+            {
+                if (string.Equals(names[i], name, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            return false;
+        }
 
         private static bool Contains(string[] names, string name)
         {

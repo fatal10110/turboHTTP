@@ -261,7 +261,8 @@ namespace TurboHTTP.Transport.Http1
             RequestBodyReadSession session,
             CancellationToken ct,
             Http11RequestWriteState writeState = null,
-            StreamingOptions streamingOptions = null)
+            StreamingOptions streamingOptions = null,
+            IReadOnlyList<string> withheldTrailerNames = null)
         {
             if (stream == null) throw new ArgumentNullException(nameof(stream));
             if (body == null) throw new ArgumentNullException(nameof(body));
@@ -297,6 +298,7 @@ namespace TurboHTTP.Transport.Http1
 
             await WriteStreamedBodyAsync(
                     body,
+                    withheldTrailerNames,
                     bodyWriteMode,
                     session,
                     RentSendBuffer(bodyWriteMode, sendBufferBytes),
@@ -419,6 +421,7 @@ namespace TurboHTTP.Transport.Http1
             using var session = openedSession;
             await WriteStreamedBodyAsync(
                     request.Content,
+                    request.WithheldTrailerNames,
                     bodyWriteMode,
                     session,
                     buffer ?? RentSendBuffer(bodyWriteMode, sendBufferBytes),
@@ -698,7 +701,10 @@ namespace TurboHTTP.Transport.Http1
             }
 
             if (hasRequestTrailers)
-                AppendDeclaredTrailerHeader(ref headerWriter, request.Content.DeclaredTrailerNames);
+            {
+                AppendDeclaredTrailerHeader(
+                    ref headerWriter, request.Content.DeclaredTrailerNames, request.WithheldTrailerNames);
+            }
 
             // 5. Auto-add User-Agent
             if (!request.Headers.Contains("User-Agent"))
@@ -774,6 +780,7 @@ namespace TurboHTTP.Transport.Http1
         /// one more write (RFC 9112 Section 7.1).
         /// </summary>
         /// <param name="content">The body; its trailer provider runs after the last read.</param>
+        /// <param name="withheldTrailerNames">Trailers of the body this request does not send; null is none.</param>
         /// <param name="bodyWriteMode">Known length or chunked.</param>
         /// <param name="session">The open body source; the caller disposes it.</param>
         /// <param name="buffer">A <see cref="RentSendBuffer"/> buffer. This method owns and releases it.</param>
@@ -786,6 +793,7 @@ namespace TurboHTTP.Transport.Http1
         /// <param name="ct">Cancels the body.</param>
         private static async Task WriteStreamedBodyAsync(
             UHttpRequestBody content,
+            IReadOnlyList<string> withheldTrailerNames,
             RequestBodyWriteMode bodyWriteMode,
             RequestBodyReadSession session,
             byte[] buffer,
@@ -861,7 +869,7 @@ namespace TurboHTTP.Transport.Http1
             try
             {
                 trailerWriter.Append("0\r\n");
-                AppendRequestTrailers(ref trailerWriter, content.TrailerProvider, writeState);
+                AppendRequestTrailers(ref trailerWriter, content.TrailerProvider, withheldTrailerNames, writeState);
                 trailerWriter.Append("\r\n");
                 await trailerWriter.WriteToAsync(stream, ct).ConfigureAwait(false);
             }
@@ -972,9 +980,10 @@ namespace TurboHTTP.Transport.Http1
 
         private static void AppendDeclaredTrailerHeader(
             ref PooledHeaderWriter headerWriter,
-            IReadOnlyList<string> declaredTrailerNames)
+            IReadOnlyList<string> declaredTrailerNames,
+            IReadOnlyList<string> withheldTrailerNames)
         {
-            var value = TrailerFieldValidator.BuildTrailerHeaderValue(declaredTrailerNames);
+            var value = TrailerFieldValidator.BuildTrailerHeaderValue(declaredTrailerNames, withheldTrailerNames);
             if (value == null)
                 return;
 
@@ -986,6 +995,7 @@ namespace TurboHTTP.Transport.Http1
         private static void AppendRequestTrailers(
             ref PooledHeaderWriter headerWriter,
             Func<HttpHeaders> trailerProvider,
+            IReadOnlyList<string> withheldTrailerNames,
             Http11RequestWriteState writeState)
         {
             if (trailerProvider == null)
@@ -1010,7 +1020,7 @@ namespace TurboHTTP.Transport.Http1
             foreach (var field in trailers.Fields)
             {
                 var name = field.Name;
-                if (TrailerFieldValidator.IsProhibitedTrailer(name))
+                if (TrailerFieldValidator.IsOmittedRequestTrailer(name, withheldTrailerNames))
                     continue;
 
                 var values = field.Values;

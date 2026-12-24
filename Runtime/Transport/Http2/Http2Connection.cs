@@ -485,6 +485,7 @@ namespace TurboHTTP.Transport.Http2
                 bool hasBody = shouldWaitForExpectContinue || bodyWriteMode.Kind != RequestBodyWriteKind.None;
                 long contentLengthHeader = RequestBodyFraming.GetContentLengthHeaderValue(request.Method, bodyWriteMode);
                 bool hasRequestTrailers = content != null && content.TrailerProvider != null;
+                var withheldTrailers = request.WithheldTrailerNames;
 
                 // The request token only gates acquiring the write lock. Stream-id allocation and the
                 // HEADERS write share one _writeLock hold so ids reach the wire in increasing order
@@ -604,7 +605,8 @@ namespace TurboHTTP.Transport.Http2
                     }
 
                     if (hasRequestTrailers)
-                        AppendRequestTrailerDeclarationHeader(_headerListScratch, content.DeclaredTrailerNames);
+                        AppendRequestTrailerDeclarationHeader(
+                            _headerListScratch, content.DeclaredTrailerNames, withheldTrailers);
 
                     if (contentLengthHeader != RequestBodyFraming.NoContentLength)
                     {
@@ -665,7 +667,7 @@ namespace TurboHTTP.Transport.Http2
                                     ct,
                                     writeLockHeld: true)
                                 .ConfigureAwait(false)
-                            : await SendDataAsync(streamId, content, stream, ct).ConfigureAwait(false);
+                            : await SendDataAsync(streamId, content, withheldTrailers, stream, ct).ConfigureAwait(false);
 
                         context.SetRequestBodyBytesSent(requestBodyBytesSent);
                         requestEndStreamSent = stream.IsLocalClosed;
@@ -952,9 +954,10 @@ namespace TurboHTTP.Transport.Http2
 
         private static void AppendRequestTrailerDeclarationHeader(
             List<(string Name, string Value)> headers,
-            IReadOnlyList<string> declaredTrailerNames)
+            IReadOnlyList<string> declaredTrailerNames,
+            IReadOnlyList<string> withheldTrailerNames)
         {
-            var value = TrailerFieldValidator.BuildTrailerHeaderValue(declaredTrailerNames);
+            var value = TrailerFieldValidator.BuildTrailerHeaderValue(declaredTrailerNames, withheldTrailerNames);
             if (value != null)
                 headers.Add(("trailer", value));
         }
