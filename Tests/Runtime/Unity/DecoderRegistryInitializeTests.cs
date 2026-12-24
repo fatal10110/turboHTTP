@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -139,6 +140,7 @@ namespace TurboHTTP.Tests.UnityModule
             var decoder = new GatedImageDecoder();
 
             var first = DecoderRegistry.DecodeImageAsync(decoder, ReadOnlyMemory<byte>.Empty, CancellationToken.None);
+            Assert.IsTrue(SpinWait.SpinUntil(() => decoder.Entered == 1, Bound), "the first decode runs");
             var second = DecoderRegistry.DecodeImageAsync(decoder, ReadOnlyMemory<byte>.Empty, CancellationToken.None);
 
             Assert.AreEqual(1, decoder.Entered, "the second decode waits for the only slot");
@@ -165,8 +167,9 @@ namespace TurboHTTP.Tests.UnityModule
             var decoder = new GatedAudioDecoder();
             using var cts = new CancellationTokenSource();
 
-            var first = DecoderRegistry.DecodeAudioAsync(decoder, ReadOnlyMemory<byte>.Empty, CancellationToken.None);
-            var waiter = DecoderRegistry.DecodeAudioAsync(decoder, ReadOnlyMemory<byte>.Empty, cts.Token);
+            var first = DecoderRegistry.DecodeAudioAsync(decoder, ReadOnlySequence<byte>.Empty, CancellationToken.None);
+            Assert.IsTrue(SpinWait.SpinUntil(() => decoder.Entered == 1, Bound), "the first decode runs");
+            var waiter = DecoderRegistry.DecodeAudioAsync(decoder, ReadOnlySequence<byte>.Empty, cts.Token);
             Assert.AreEqual(1, decoder.Entered, "the second decode waits for the only slot");
 
             cts.Cancel();

@@ -44,6 +44,9 @@ namespace TurboHTTP.Tests.UnityModule
             using var waiterCts = new CancellationTokenSource();
 
             var first = Texture2DHandler.DecodeAsync(decoder, "image/x-test", NewDecodeInput(), firstCts.Token);
+            Assert.IsTrue(SpinWait.SpinUntil(() => decoder.Entered == 1 || first.IsCompleted, Bound));
+            Assert.IsFalse(first.IsCompleted, "the first decode is inside the managed decoder: " + first.Exception);
+
             var waiter = Texture2DHandler.DecodeAsync(decoder, "image/x-test", NewDecodeInput(), waiterCts.Token);
 
             Assert.AreEqual(1, decoder.Entered, "the second managed decode waits for the only image slot");

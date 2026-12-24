@@ -5,9 +5,10 @@ using System.Threading.Tasks;
 namespace TurboHTTP.Unity.Decoders
 {
     /// <summary>
-    /// MP3 managed decoder adapter.
-    /// Falls back when NLayer is not available.
-    /// Enable via TURBOHTTP_NLAYER scripting define when the package is installed.
+    /// Placeholder for a MP3 managed decoder based on NLayer. It cannot decode:
+    /// <see cref="DecodeAsync"/> always throws <see cref="NotSupportedException"/>, with or without the
+    /// TURBOHTTP_NLAYER scripting define, so <see cref="DecoderRegistry"/> does not register it (#158).
+    /// The working adapter is tracked in #1779.
     /// </summary>
     public sealed class NLayerMp3Decoder : IAudioDecoder
     {
