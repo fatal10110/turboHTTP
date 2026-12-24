@@ -20,6 +20,8 @@
 # back, n times (so gap also comes before the first suspension).
 # Results: <cache>/results-iOS-<sim|device>-<ts>.xml and the console log beside it
 # (<cache>: ${XDG_CACHE_HOME:-~/.cache}/turbohttp). Keep machine paths out of issues and PRs.
+# A build made with --with-unitask (the turbohttp-unitask file in <xcode dir>, #1644) also fails a launch in which no
+# UniTask adapter test ran.
 # Exit codes: 0 every launch passed its gates, 1 a launch failed a test or a gate, 2 setup/build/install error.
 set -euo pipefail
 
@@ -169,6 +171,9 @@ for i in $(seq 1 "$launches"); do
   if [ ! -s "$out" ]; then echo "run-ios-player: launch $i left no results.xml (console $console)"; status=1; continue; fi
   grep -q 'partial="true"' "$out" && { echo "run-ios-player: launch $i results are partial (the run did not finish)"; status=1; }
   python3 "$repo/Tools~/unity/summarize_results.py" "$out" "$key" "$filtered" "$repo/Tools~/unity/skip-baseline.txt" || status=1
+  if [ -f "$xcode/turbohttp-unitask" ]; then
+    python3 "$repo/Tools~/ci/unitask_pin.py" check-results "$out" || status=1
+  fi
   echo "run-ios-player: results $out"
 done
 exit "$status"

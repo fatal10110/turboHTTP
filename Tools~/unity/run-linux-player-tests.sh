@@ -18,7 +18,8 @@
 # <cache>/linux-player-<timestamp>) receives per launch player-<k>.log (the Unity log) and player-<k>.out
 # (the player's stdout and stderr), and the player's results.xml.
 # Exit codes as run-tests.sh: 0 pass, 1 failures, 2 setup error (no player, every launch crashed before the run,
-# a crash, timeout or exit without a finished line after the run started, no results file).
+# a crash, timeout or exit without a finished line after the run started, no results file), 4 no UniTask adapter test
+# ran in a player built with --with-unitask (the turbohttp-unitask file beside the player, #1644).
 set -euo pipefail
 
 out=""; attempts="${TURBOHTTP_LINUX_PLAYER_ATTEMPTS:-3}"; limit="${TURBOHTTP_LINUX_PLAYER_TIMEOUT:-3600}"; player=""
@@ -114,5 +115,10 @@ cp "$results" "$out/results.xml"
 echo "run-linux-player-tests: results $out/results.xml, log $log"
 failed="$(printf '%s\n' "$finished" | sed -n 's/.* failed=\([0-9][0-9]*\).*/\1/p')"
 [ -n "$failed" ] || { echo "run-linux-player-tests: cannot read failed=<n> from: $finished" >&2; exit 2; }
+# The UniTask gate of a player built with --with-unitask: a run in which no adapter test ran proves nothing.
+gate=0
+if [ -f "$(dirname "$player")/turbohttp-unitask" ]; then
+  python3 "$(dirname "$0")/../ci/unitask_pin.py" check-results "$out/results.xml" || gate=4
+fi
 [ "$failed" = 0 ] || exit 1
-exit 0
+exit "$gate"
