@@ -298,13 +298,14 @@ namespace TurboHTTP.Testing
     /// or array counts as JSON. One sent with a <c>gzip</c>, <c>x-gzip</c> or <c>deflate</c> coding is decoded before
     /// it is redacted, hashed and stored, up to <see cref="RecordReplayTransportOptions.MaxRecordBytes"/>. When it
     /// cannot be decoded, a response fails the recording, and a request body is stored as the redaction placeholder
-    /// and marked <c>body-not-compared</c>. A response whose coding is cut or fails its checksum counts as one that
-    /// cannot be decoded, unless the exchange failed anyway; a cut request body is taken for what the platform
-    /// decodes of it, as recordings have always done, so that they keep matching. So is a request body whose Content-Type names several media types, one of
-    /// them redactable; such a response is stored as the placeholder. A coded body without a Content-Type is decoded
-    /// to be checked, under the same rules. A JSON, form or multipart body that cannot be parsed is stored as the
-    /// placeholder; a request body like that is also marked <c>body-not-compared</c> when it was sent with a content
-    /// coding or without a media type. Digest headers of a body that is not stored as it was sent are dropped.
+    /// and marked <c>body-not-compared</c>. So is a request body whose Content-Type names several media types, one of
+    /// them redactable; such a response is stored as the placeholder. A response whose coding is cut or fails its
+    /// checksum counts as one that cannot be decoded, unless the exchange failed anyway; a cut request body is taken
+    /// for what the platform decodes of it, as recordings have always done, so that they keep matching. A coded body
+    /// without a Content-Type is decoded to be checked, under the same rules. A JSON, form or multipart body that
+    /// cannot be parsed is stored as the placeholder; a request body like that is also marked
+    /// <c>body-not-compared</c> when it was sent with a content coding or without a media type. Digest headers of a
+    /// body that is not stored as it was sent are dropped.
     /// A query component without <c>=</c> (such as <c>?SIGNEDTOKEN</c>) is stored, and matched, as the redaction
     /// placeholder, and URL-valued response headers lose their fragment.
     /// </remarks>
