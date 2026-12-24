@@ -15,9 +15,16 @@ namespace TurboHTTP.Unity
     /// </summary>
     public enum AudioClipType
     {
+        /// <summary>RIFF/WAVE audio.</summary>
         WAV,
+
+        /// <summary>MPEG audio (MP3).</summary>
         MP3,
+
+        /// <summary>Ogg Vorbis audio.</summary>
         OGG,
+
+        /// <summary>AIFF or AIFF-C audio.</summary>
         AIFF
     }
 
@@ -104,6 +111,7 @@ namespace TurboHTTP.Unity
         /// </remarks>
         public long? MaxDecodedSamples { get; set; } = DefaultMaxDecodedSamples;
 
+        /// <summary>Returns an independent copy of these options.</summary>
         public AudioClipPipelineOptions Clone()
         {
             return new AudioClipPipelineOptions
@@ -123,6 +131,13 @@ namespace TurboHTTP.Unity
             };
         }
 
+        /// <summary>
+        /// Checks every value. <see cref="AudioClipHandler.Configure"/> calls it on its own copy.
+        /// </summary>
+        /// <exception cref="ArgumentOutOfRangeException">
+        /// A count, size or limit is less than 1, or <see cref="CleanupRetryCount"/> or
+        /// <see cref="CleanupRetryDelay"/> is negative.
+        /// </exception>
         public void Validate()
         {
             if (MaxConcurrentDecodes < 1) throw new ArgumentOutOfRangeException(nameof(MaxConcurrentDecodes));
@@ -149,7 +164,10 @@ namespace TurboHTTP.Unity
     /// </remarks>
     public static class AudioClipHandler
     {
+        // Taken before the temp-file manager's own lock, never the other way around.
         private static readonly object OptionsLock = new object();
+
+        // The temp-file values in here are never read: UnityTempFileManager.Shared owns them (#1004).
         private static AudioClipPipelineOptions _options = new AudioClipPipelineOptions();
         private static SemaphoreSlim _decodeLimiter = new SemaphoreSlim(
             _options.MaxConcurrentDecodes,
@@ -168,14 +186,52 @@ namespace TurboHTTP.Unity
             }
         }
 
+        /// <summary>
+        /// Returns a copy of the options in use. Changing it has no effect until it is passed to
+        /// <see cref="Configure"/>. Callable from any thread.
+        /// </summary>
+        /// <remarks>
+        /// The temp-file values (<see cref="AudioClipPipelineOptions.MaxActiveTempFiles"/>,
+        /// <see cref="AudioClipPipelineOptions.TempShardCount"/>,
+        /// <see cref="AudioClipPipelineOptions.TempMaxConcurrentIo"/>,
+        /// <see cref="AudioClipPipelineOptions.CleanupRetryCount"/> and
+        /// <see cref="AudioClipPipelineOptions.CleanupRetryDelay"/>) are read from
+        /// <see cref="UnityTempFileManager.Shared"/>, which owns them, so they are current also after a direct
+        /// <see cref="UnityTempFileManager.Configure"/>.
+        /// </remarks>
+        /// <returns>A new copy of the current options.</returns>
         public static AudioClipPipelineOptions GetOptions()
         {
             lock (OptionsLock)
             {
-                return _options.Clone();
+                var options = _options.Clone();
+                var temp = UnityTempFileManager.Shared.GetOptions();
+                options.TempShardCount = temp.ShardCount;
+                options.MaxActiveTempFiles = temp.MaxActiveFiles;
+                options.TempMaxConcurrentIo = temp.MaxConcurrentIo;
+                options.CleanupRetryCount = temp.CleanupRetryCount;
+                options.CleanupRetryDelay = temp.CleanupRetryDelay;
+                return options;
             }
         }
 
+        /// <summary>
+        /// Replaces the audio options of the process, including the temp-file options of
+        /// <see cref="UnityTempFileManager.Shared"/>. This is the entry point for all audio settings. Callable
+        /// from any thread.
+        /// </summary>
+        /// <remarks>
+        /// The options are copied, so later changes to <paramref name="options"/> have no effect. They apply to
+        /// loads that start afterwards: a load in flight keeps the options and the decode slot it started with,
+        /// so after a change of <see cref="AudioClipPipelineOptions.MaxConcurrentDecodes"/> old and new loads
+        /// can briefly exceed the new limit together. The temp-file options apply at once, also to the files a
+        /// load in flight still writes or deletes. In the Editor each Play session starts from the defaults.
+        /// </remarks>
+        /// <param name="options">The new options; every value is applied, not only the changed ones.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="options"/> is null.</exception>
+        /// <exception cref="ArgumentOutOfRangeException">
+        /// A value is out of range (<see cref="AudioClipPipelineOptions.Validate"/>); nothing is changed.
+        /// </exception>
         public static void Configure(AudioClipPipelineOptions options)
         {
             if (options == null) throw new ArgumentNullException(nameof(options));
@@ -196,16 +252,17 @@ namespace TurboHTTP.Unity
                         clone.MaxConcurrentDecodes,
                         clone.MaxConcurrentDecodes);
                 }
-            }
 
-            UnityTempFileManager.Shared.Configure(new UnityTempFileManagerOptions
-            {
-                ShardCount = clone.TempShardCount,
-                MaxActiveFiles = clone.MaxActiveTempFiles,
-                MaxConcurrentIo = clone.TempMaxConcurrentIo,
-                CleanupRetryCount = clone.CleanupRetryCount,
-                CleanupRetryDelay = clone.CleanupRetryDelay
-            });
+                // Inside the lock, so concurrent calls cannot mix their audio and temp-file values.
+                UnityTempFileManager.Shared.Configure(new UnityTempFileManagerOptions
+                {
+                    ShardCount = clone.TempShardCount,
+                    MaxActiveFiles = clone.MaxActiveTempFiles,
+                    MaxConcurrentIo = clone.TempMaxConcurrentIo,
+                    CleanupRetryCount = clone.CleanupRetryCount,
+                    CleanupRetryDelay = clone.CleanupRetryDelay
+                });
+            }
         }
 
         /// <summary>
@@ -303,6 +360,11 @@ namespace TurboHTTP.Unity
                 .ConfigureAwait(false);
         }
 
+        /// <summary>
+        /// Returns a snapshot of the audio temp-file counters, the same as
+        /// <see cref="UnityTempFileManager.GetMetrics"/> of <see cref="UnityTempFileManager.Shared"/>.
+        /// Callable from any thread.
+        /// </summary>
         public static UnityTempFileManagerMetrics GetTempFileMetrics()
         {
             return UnityTempFileManager.Shared.GetMetrics();

@@ -16,8 +16,15 @@ namespace TurboHTTP.Unity.Decoders
     /// </remarks>
     public sealed class WavPcmDecoder : IAudioDecoder
     {
+        /// <summary>Always <c>"wav-pcm"</c>.</summary>
         public string Id => "wav-pcm";
 
+        /// <summary>
+        /// Whether the payload is WAV: an <c>audio/wav</c>, <c>audio/x-wav</c> or <c>audio/wave</c> content type, or
+        /// the extension <c>.wav</c>. The payload itself is checked by <see cref="DecodeAsync"/>.
+        /// </summary>
+        /// <param name="contentType">The <c>Content-Type</c> value, parameters included; may be null.</param>
+        /// <param name="fileExtension">The extension with its leading dot, or an empty string when unknown.</param>
         public bool CanDecode(string contentType, string fileExtension)
         {
             if (!string.IsNullOrWhiteSpace(contentType) &&
@@ -31,6 +38,11 @@ namespace TurboHTTP.Unity.Decoders
             return string.Equals(fileExtension, ".wav", StringComparison.OrdinalIgnoreCase);
         }
 
+        /// <summary>
+        /// Nothing to warm up: returns a completed task.
+        /// </summary>
+        /// <param name="cancellationToken">Checked once.</param>
+        /// <exception cref="OperationCanceledException">The token is already canceled.</exception>
         public Task WarmupAsync(CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();

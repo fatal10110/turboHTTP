@@ -17,7 +17,16 @@ namespace TurboHTTP.Unity.Decoders
     /// </summary>
     public sealed class DecoderRoutingPolicy
     {
+        /// <summary>
+        /// Whether managed image decoders are used on this platform. Off in a new instance; the registry turns it
+        /// on for iOS, Android, desktop players and the Editor.
+        /// </summary>
         public bool EnableManagedImageDecode { get; set; }
+
+        /// <summary>
+        /// Whether managed audio decoders are used on this platform. Off in a new instance; the registry turns it
+        /// on for iOS, Android, desktop players and the Editor.
+        /// </summary>
         public bool EnableManagedAudioDecode { get; set; }
 
         /// <summary>
@@ -35,8 +44,14 @@ namespace TurboHTTP.Unity.Decoders
         /// Changing an instance returned by <see cref="DecoderRegistry.GetRoutingPolicy"/> has no effect.
         /// </summary>
         public int MaxAudioDecodeConcurrency { get; set; } = 2;
+
+        /// <summary>
+        /// Name of the platform profile, for logs: <c>editor-standalone</c>, <c>mobile-il2cpp</c>,
+        /// <c>webgl-fallback</c>, <c>unknown-fallback</c> or <c>fallback</c>.
+        /// </summary>
         public string PolicyName { get; set; } = "fallback";
 
+        /// <summary>Returns an independent copy of this policy.</summary>
         public DecoderRoutingPolicy Clone()
         {
             return new DecoderRoutingPolicy
@@ -276,6 +291,10 @@ namespace TurboHTTP.Unity.Decoders
             _sealed = true;
         }
 
+        /// <summary>
+        /// Bootstraps the registry with the built-in decoders and those registered so far, and seals registration;
+        /// the same as <see cref="Initialize"/> without a callback. A no-op once it has run.
+        /// </summary>
         public static void BootstrapDefaults()
         {
             Initialize();
@@ -301,6 +320,13 @@ namespace TurboHTTP.Unity.Decoders
             }
         }
 
+        /// <summary>
+        /// Registers a managed audio decoder for threaded audio decode. It is consulted before the built-in ones.
+        /// Call it at startup, before the registry is bootstrapped.
+        /// </summary>
+        /// <param name="decoder">The decoder to register.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="decoder"/> is null.</exception>
+        /// <exception cref="InvalidOperationException">The registry is already bootstrapped.</exception>
         public static void RegisterAudioDecoder(IAudioDecoder decoder)
         {
             if (decoder == null) throw new ArgumentNullException(nameof(decoder));
@@ -495,6 +521,21 @@ namespace TurboHTTP.Unity.Decoders
             }
         }
 
+        /// <summary>
+        /// Finds the managed decoder for an image by content type and file extension.
+        /// </summary>
+        /// <remarks>
+        /// Bootstraps the registry when <see cref="Initialize"/> has not run, which seals registration. Callable
+        /// from any thread.
+        /// </remarks>
+        /// <param name="contentType">The <c>Content-Type</c> value; may be null.</param>
+        /// <param name="fileNameOrPath">A file name or path to take the extension from; may be null.</param>
+        /// <param name="decoder">The first registered decoder that accepts the payload, or null.</param>
+        /// <param name="reason">
+        /// Null on success; otherwise <c>"policy-disabled"</c> (managed decoding is off on this platform) or
+        /// <c>"no-decoder"</c>.
+        /// </param>
+        /// <returns>Whether a decoder was found. Without one, TurboHTTP decodes with Unity.</returns>
         public static bool TryResolveImageDecoder(
             string contentType,
             string fileNameOrPath,
@@ -537,6 +578,21 @@ namespace TurboHTTP.Unity.Decoders
             return false;
         }
 
+        /// <summary>
+        /// Finds the managed decoder for an audio payload by content type and file extension.
+        /// </summary>
+        /// <remarks>
+        /// Bootstraps the registry when <see cref="Initialize"/> has not run, which seals registration. Callable
+        /// from any thread.
+        /// </remarks>
+        /// <param name="contentType">The <c>Content-Type</c> value; may be null.</param>
+        /// <param name="fileNameOrPath">A file name or path to take the extension from; may be null.</param>
+        /// <param name="decoder">The first registered decoder that accepts the payload, or null.</param>
+        /// <param name="reason">
+        /// Null on success; otherwise <c>"policy-disabled"</c> (managed decoding is off on this platform) or
+        /// <c>"no-decoder"</c>.
+        /// </param>
+        /// <returns>Whether a decoder was found. Without one, TurboHTTP decodes with Unity.</returns>
         public static bool TryResolveAudioDecoder(
             string contentType,
             string fileNameOrPath,
@@ -579,6 +635,18 @@ namespace TurboHTTP.Unity.Decoders
             return false;
         }
 
+        /// <summary>
+        /// Calls <see cref="IImageDecoder.WarmupAsync"/> on every registered image decoder, one after the
+        /// other, also on platforms whose policy turns managed decoding off.
+        /// </summary>
+        /// <remarks>
+        /// Bootstraps the registry when <see cref="Initialize"/> has not run, which seals registration. A decoder
+        /// that fails is logged as a warning and does not fail the returned task; a cancellation that a decoder
+        /// reports itself is treated the same way.
+        /// </remarks>
+        /// <param name="cancellationToken">
+        /// Passed to every decoder, and checked before each one: a canceled token ends the warmup there.
+        /// </param>
         public static async Task WarmupImageDecodersAsync(CancellationToken cancellationToken = default)
         {
             Initialize();
@@ -609,6 +677,18 @@ namespace TurboHTTP.Unity.Decoders
             }
         }
 
+        /// <summary>
+        /// Calls <see cref="IAudioDecoder.WarmupAsync"/> on every registered audio decoder, one after the
+        /// other, also on platforms whose policy turns managed decoding off.
+        /// </summary>
+        /// <remarks>
+        /// Bootstraps the registry when <see cref="Initialize"/> has not run, which seals registration. A decoder
+        /// that fails is logged as a warning and does not fail the returned task; a cancellation that a decoder
+        /// reports itself is treated the same way.
+        /// </remarks>
+        /// <param name="cancellationToken">
+        /// Passed to every decoder, and checked before each one: a canceled token ends the warmup there.
+        /// </param>
         public static async Task WarmupAudioDecodersAsync(CancellationToken cancellationToken = default)
         {
             Initialize();

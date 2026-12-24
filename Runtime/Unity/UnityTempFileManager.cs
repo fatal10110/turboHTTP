@@ -15,12 +15,37 @@ namespace TurboHTTP.Unity
     /// </summary>
     public sealed class UnityTempFileManagerOptions
     {
+        /// <summary>
+        /// Number of subdirectories the files of a session are spread over. At least 1; default 32.
+        /// </summary>
         public int ShardCount { get; set; } = 32;
+
+        /// <summary>
+        /// Maximum number of paths reserved at the same time; beyond it
+        /// <see cref="UnityTempFileManager.TryReservePath(string, out string)"/> returns
+        /// <see langword="false"/>. Twice this number bounds the queue of deletes waiting for a retry. At least
+        /// 1; default 128.
+        /// </summary>
         public int MaxActiveFiles { get; set; } = 128;
+
+        /// <summary>
+        /// Maximum number of file writes and deletes that run at the same time. At least 1; default 2.
+        /// </summary>
         public int MaxConcurrentIo { get; set; } = 2;
+
+        /// <summary>
+        /// How often a failed delete is retried before it is given up (a later session's startup sweep removes
+        /// the file). Zero turns retries off; default 3.
+        /// </summary>
         public int CleanupRetryCount { get; set; } = 3;
+
+        /// <summary>
+        /// Pause of the delete worker after a failed delete that has retries left, before it takes the next queued
+        /// one. Zero for none; default 100 ms.
+        /// </summary>
         public TimeSpan CleanupRetryDelay { get; set; } = TimeSpan.FromMilliseconds(100);
 
+        /// <summary>Returns an independent copy of these options.</summary>
         public UnityTempFileManagerOptions Clone()
         {
             return new UnityTempFileManagerOptions
@@ -33,6 +58,13 @@ namespace TurboHTTP.Unity
             };
         }
 
+        /// <summary>
+        /// Checks every value. <see cref="UnityTempFileManager.Configure"/> calls it on its own copy.
+        /// </summary>
+        /// <exception cref="ArgumentOutOfRangeException">
+        /// <see cref="ShardCount"/>, <see cref="MaxActiveFiles"/> or <see cref="MaxConcurrentIo"/> is less than 1,
+        /// or <see cref="CleanupRetryCount"/> or <see cref="CleanupRetryDelay"/> is negative.
+        /// </exception>
         public void Validate()
         {
             if (ShardCount < 1)
@@ -53,6 +85,16 @@ namespace TurboHTTP.Unity
     /// </summary>
     public readonly struct UnityTempFileManagerMetrics
     {
+        /// <summary>
+        /// Creates a snapshot from the given values.
+        /// </summary>
+        /// <param name="activeFiles">Value of <see cref="ActiveFiles"/>.</param>
+        /// <param name="pendingDeleteQueueDepth">Value of <see cref="PendingDeleteQueueDepth"/>.</param>
+        /// <param name="created">Value of <see cref="Created"/>.</param>
+        /// <param name="deleted">Value of <see cref="Deleted"/>.</param>
+        /// <param name="startupSweepDeleted">Value of <see cref="StartupSweepDeleted"/>.</param>
+        /// <param name="cleanupRetries">Value of <see cref="CleanupRetries"/>.</param>
+        /// <param name="cleanupFailures">Value of <see cref="CleanupFailures"/>.</param>
         public UnityTempFileManagerMetrics(
             int activeFiles,
             int pendingDeleteQueueDepth,
@@ -71,12 +113,32 @@ namespace TurboHTTP.Unity
             CleanupFailures = cleanupFailures;
         }
 
+        /// <summary>Paths reserved and not yet released. A streamed clip holds its path until it is destroyed.</summary>
         public int ActiveFiles { get; }
+
+        /// <summary>Released files waiting for the delete worker.</summary>
         public int PendingDeleteQueueDepth { get; }
+
+        /// <summary>Paths reserved since the session started, whether or not a file was written.</summary>
         public long Created { get; }
+
+        /// <summary>
+        /// Released files deleted since the session started. A file that no longer existed counts too.
+        /// </summary>
         public long Deleted { get; }
+
+        /// <summary>
+        /// Files of ended sessions removed by the startup sweep; updated once, when the sweep ends.
+        /// </summary>
         public long StartupSweepDeleted { get; }
+
+        /// <summary>Deletes that failed and had retries left, since the session started.</summary>
         public long CleanupRetries { get; }
+
+        /// <summary>
+        /// Files whose delete was given up since the session started, because the retries or the retry queue
+        /// were exhausted.
+        /// </summary>
         public long CleanupFailures { get; }
     }
 
@@ -94,9 +156,12 @@ namespace TurboHTTP.Unity
         // How long a session whose owner cannot be probed is kept (#1005).
         internal static readonly TimeSpan UnknownOwnerMaxAge = TimeSpan.FromDays(1);
 
+        // Never held while logging: a log handler runs app code, which may use this class or AudioClipHandler,
+        // whose lock is taken before this one (#1004).
         private readonly object _gate = new object();
         private readonly HashSet<string> _activeFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly Queue<DeleteWorkItem> _deleteQueue = new Queue<DeleteWorkItem>();
+        private readonly Func<string, bool> _tryDelete;
 
         private UnityTempFileManagerOptions _options = new UnityTempFileManagerOptions();
         private SemaphoreSlim _ioLimiter;
@@ -160,10 +225,21 @@ namespace TurboHTTP.Unity
 
         // Internal for tests that need an instance of their own; the package uses Shared.
         internal UnityTempFileManager()
+            : this(TryDeleteNow)
         {
+        }
+
+        // Test seam: tryDelete replaces the file delete of the delete worker.
+        internal UnityTempFileManager(Func<string, bool> tryDelete)
+        {
+            _tryDelete = tryDelete;
             _ioLimiter = new SemaphoreSlim(_options.MaxConcurrentIo, _options.MaxConcurrentIo);
         }
 
+        /// <summary>
+        /// Returns a copy of the options in use. Changing it has no effect until it is passed to
+        /// <see cref="Configure"/>. Callable from any thread.
+        /// </summary>
         public UnityTempFileManagerOptions GetOptions()
         {
             lock (_gate)
@@ -172,6 +248,21 @@ namespace TurboHTTP.Unity
             }
         }
 
+        /// <summary>
+        /// Replaces the options. Prefer <see cref="AudioClipHandler.Configure"/>, which sets the same values
+        /// together with the other audio options. Callable from any thread.
+        /// </summary>
+        /// <remarks>
+        /// The options are copied. For <see cref="Shared"/> the values are the ones
+        /// <see cref="AudioClipHandler.GetOptions"/> reports, and a later <see cref="AudioClipHandler.Configure"/>
+        /// replaces them. Reserved paths stay reserved when <see cref="UnityTempFileManagerOptions.MaxActiveFiles"/>
+        /// is lowered, and writes and deletes in progress keep the slot they started with.
+        /// </remarks>
+        /// <param name="options">The new options.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="options"/> is null.</exception>
+        /// <exception cref="ArgumentOutOfRangeException">
+        /// A value is out of range (<see cref="UnityTempFileManagerOptions.Validate"/>); nothing is changed.
+        /// </exception>
         public void Configure(UnityTempFileManagerOptions options)
         {
             if (options == null) throw new ArgumentNullException(nameof(options));
@@ -264,6 +355,23 @@ namespace TurboHTTP.Unity
             return string.Equals(sessionName, SessionName, StringComparison.Ordinal);
         }
 
+        /// <summary>
+        /// Reserves a unique path in this session's temp directory. The file is not created: write it with
+        /// <see cref="WriteBytesAsync(string, ReadOnlyMemory{byte}, CancellationToken)"/>. The caller owns the path
+        /// and must pass it to <see cref="ReleaseAndScheduleDelete"/>, also when the write failed.
+        /// </summary>
+        /// <remarks>
+        /// The first call of a session also starts the sweep of <see cref="EnsureStartupSweep"/> and writes the
+        /// session's owner marker on the calling thread.
+        /// </remarks>
+        /// <param name="extension">
+        /// File extension, with or without the leading dot; <c>.bin</c> when null, empty or whitespace.
+        /// </param>
+        /// <param name="path">The reserved full path, or null when the method returns false.</param>
+        /// <returns>
+        /// <see langword="false"/> when <see cref="UnityTempFileManagerOptions.MaxActiveFiles"/> paths are
+        /// reserved already.
+        /// </returns>
         public bool TryReservePath(string extension, out string path)
         {
             EnsureStartupSweep();
@@ -277,6 +385,7 @@ namespace TurboHTTP.Unity
             if (!extension.StartsWith(".", StringComparison.Ordinal))
                 extension = "." + extension;
 
+            string ownerWarning;
             lock (_gate)
             {
                 if (_activeFiles.Count >= _options.MaxActiveFiles)
@@ -285,7 +394,7 @@ namespace TurboHTTP.Unity
                     return false;
                 }
 
-                EnsureSessionOwnerLocked(root);
+                ownerWarning = EnsureSessionOwnerLocked(root);
 
                 var token = Guid.NewGuid().ToString("N");
                 var shard = ComputeShard(token, _options.ShardCount);
@@ -294,10 +403,27 @@ namespace TurboHTTP.Unity
 
                 _activeFiles.Add(path);
                 _created++;
-                return true;
             }
+
+            if (ownerWarning != null)
+                Debug.LogWarning(ownerWarning);
+
+            return true;
         }
 
+        /// <summary>
+        /// Writes <paramref name="payload"/> to <paramref name="path"/>, creating the directory and replacing an
+        /// existing file. Waits for one of the <see cref="UnityTempFileManagerOptions.MaxConcurrentIo"/> slots
+        /// first.
+        /// </summary>
+        /// <remarks>
+        /// A write that fails or is canceled can leave a partial file; release the path as usual to delete it.
+        /// </remarks>
+        /// <param name="path">The target file, normally one from <see cref="TryReservePath(string, out string)"/>.</param>
+        /// <param name="payload">The bytes to write; must stay valid and unchanged until the task completes.</param>
+        /// <param name="cancellationToken">Cancels the wait for a slot and the write.</param>
+        /// <returns>A task that completes when the file is written and closed.</returns>
+        /// <exception cref="ArgumentException"><paramref name="path"/> is null, empty or whitespace.</exception>
         public Task WriteBytesAsync(
             string path,
             ReadOnlyMemory<byte> payload,
@@ -352,6 +478,15 @@ namespace TurboHTTP.Unity
             }
         }
 
+        /// <summary>
+        /// Ends the reservation of <paramref name="path"/> and queues the file for deletion on the thread pool.
+        /// Returns at once and reports no failure: a failed delete is retried
+        /// (<see cref="UnityTempFileManagerOptions.CleanupRetryCount"/>) and then logged as a warning.
+        /// </summary>
+        /// <param name="path">
+        /// A path from <see cref="TryReservePath(string, out string)"/> whose file is closed. The file is deleted
+        /// even when this manager did not reserve the path. Null, empty or whitespace is ignored.
+        /// </param>
         public void ReleaseAndScheduleDelete(string path)
         {
             if (string.IsNullOrWhiteSpace(path))
@@ -370,6 +505,10 @@ namespace TurboHTTP.Unity
             }
         }
 
+        /// <summary>
+        /// Returns a consistent snapshot of the counters. They start at zero with each session (player start or
+        /// Play Mode entry). Callable from any thread.
+        /// </summary>
         public UnityTempFileManagerMetrics GetMetrics()
         {
             lock (_gate)
@@ -409,7 +548,7 @@ namespace TurboHTTP.Unity
                 await limiter.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                 try
                 {
-                    if (TryDeleteNow(workItem.Path))
+                    if (_tryDelete(workItem.Path))
                     {
                         lock (_gate)
                         {
@@ -439,21 +578,23 @@ namespace TurboHTTP.Unity
                     continue;
                 }
 
+                bool abandoned;
                 lock (_gate)
                 {
                     _cleanupRetries++;
+                    abandoned = _deleteQueue.Count >= _options.MaxActiveFiles * 2;
 
-                    if (_deleteQueue.Count < _options.MaxActiveFiles * 2)
-                    {
-                        _deleteQueue.Enqueue(new DeleteWorkItem(workItem.Path, workItem.Attempt + 1));
-                    }
-                    else
-                    {
+                    if (abandoned)
                         _cleanupFailures++;
-                        Debug.LogWarning(
-                            "[TurboHTTP] Delete queue depth limit reached. " +
-                            "Abandoning retry for temp file.");
-                    }
+                    else
+                        _deleteQueue.Enqueue(new DeleteWorkItem(workItem.Path, workItem.Attempt + 1));
+                }
+
+                if (abandoned)
+                {
+                    Debug.LogWarning(
+                        "[TurboHTTP] Delete queue depth limit reached. " +
+                        "Abandoning retry for temp file.");
                 }
 
                 if (options.CleanupRetryDelay > TimeSpan.Zero)
@@ -491,21 +632,23 @@ namespace TurboHTTP.Unity
             }
         }
 
-        private void EnsureSessionOwnerLocked(string root)
+        // Returns the warning the caller logs after it released _gate, or null.
+        private string EnsureSessionOwnerLocked(string root)
         {
             if (_sessionOwnerWritten)
-                return;
+                return null;
 
             _sessionOwnerWritten = true;
             try
             {
                 Directory.CreateDirectory(root);
                 File.WriteAllText(OwnerMarkerPath(root, _sessionName), ReadCurrentProcessOwner().Format());
+                return null;
             }
             catch (Exception ex)
             {
                 // The files still work; without a marker another instance's sweep treats them as stale.
-                Debug.LogWarning("[TurboHTTP] Temp-file session marker could not be written: " + ex.Message);
+                return "[TurboHTTP] Temp-file session marker could not be written: " + ex.Message;
             }
         }
 

@@ -13,8 +13,15 @@ namespace TurboHTTP.Unity.Decoders
     /// </summary>
     public sealed class AiffPcmDecoder : IAudioDecoder
     {
+        /// <summary>Always <c>"aiff-pcm"</c>.</summary>
         public string Id => "aiff-pcm";
 
+        /// <summary>
+        /// Whether the payload is AIFF: an <c>audio/aiff</c> or <c>audio/x-aiff</c> content type, or the extension
+        /// <c>.aif</c> or <c>.aiff</c>. The payload itself is checked by <see cref="DecodeAsync"/>.
+        /// </summary>
+        /// <param name="contentType">The <c>Content-Type</c> value, parameters included; may be null.</param>
+        /// <param name="fileExtension">The extension with its leading dot, or an empty string when unknown.</param>
         public bool CanDecode(string contentType, string fileExtension)
         {
             if (!string.IsNullOrWhiteSpace(contentType) &&
@@ -28,6 +35,11 @@ namespace TurboHTTP.Unity.Decoders
                    string.Equals(fileExtension, ".aiff", StringComparison.OrdinalIgnoreCase);
         }
 
+        /// <summary>
+        /// Nothing to warm up: returns a completed task.
+        /// </summary>
+        /// <param name="cancellationToken">Checked once.</param>
+        /// <exception cref="OperationCanceledException">The token is already canceled.</exception>
         public Task WarmupAsync(CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
