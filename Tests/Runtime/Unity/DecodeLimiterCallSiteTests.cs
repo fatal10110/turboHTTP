@@ -46,6 +46,7 @@ namespace TurboHTTP.Tests.UnityModule
             var first = Texture2DHandler.DecodeAsync(decoder, "image/x-test", NewDecodeInput(), firstCts.Token);
             Assert.IsTrue(SpinWait.SpinUntil(() => decoder.Entered == 1 || first.IsCompleted, Bound));
             Assert.IsFalse(first.IsCompleted, "the first decode is inside the managed decoder: " + first.Exception);
+            Assert.AreEqual(0, DecoderRegistry.GetImageDecodeLimiter().CurrentCount, "the first decode holds the only slot");
 
             var waiter = Texture2DHandler.DecodeAsync(decoder, "image/x-test", NewDecodeInput(), waiterCts.Token);
 
@@ -85,6 +86,7 @@ namespace TurboHTTP.Tests.UnityModule
             var first = CreateWavResponse().AsAudioClipAsync(AudioClipType.WAV, "first", firstCts.Token);
             Assert.IsTrue(SpinWait.SpinUntil(() => decoder.Entered == 1 || first.IsCompleted, Bound));
             Assert.IsFalse(first.IsCompleted, "the first load is inside the managed decoder: " + first.Exception);
+            Assert.AreEqual(0, DecoderRegistry.GetAudioDecodeLimiter().CurrentCount, "the first decode holds the only slot");
 
             var waiter = CreateWavResponse().AsAudioClipAsync(AudioClipType.WAV, "waiter", waiterCts.Token);
             Assert.AreEqual(1, decoder.Entered, "the second managed decode waits for the only audio slot");

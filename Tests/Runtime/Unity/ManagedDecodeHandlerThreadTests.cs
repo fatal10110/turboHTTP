@@ -21,7 +21,7 @@ namespace TurboHTTP.Tests.UnityModule
     /// </summary>
     public class ManagedDecodeHandlerThreadTests
     {
-        private const int MaxFrames = 300;
+        private const float WaitBoundSeconds = 30f;
 
         private AudioClipPipelineOptions _originalAudioOptions;
 
@@ -62,7 +62,8 @@ namespace TurboHTTP.Tests.UnityModule
             {
                 Assert.IsFalse(Thread.CurrentThread.IsThreadPoolThread, "the caller is the main thread");
                 var task = response.AsAudioClipAsync(AudioClipType.WAV, "threaded");
-                for (var frame = 0; frame < MaxFrames && !task.IsCompleted; frame++)
+                var deadline = Time.realtimeSinceStartup + WaitBoundSeconds;
+                while (!task.IsCompleted && Time.realtimeSinceStartup < deadline)
                     yield return null;
 
                 Assert.AreEqual(TaskStatus.RanToCompletion, task.Status, "load: " + task.Exception);

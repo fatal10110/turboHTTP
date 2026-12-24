@@ -5,7 +5,7 @@ using System.Threading.Tasks;
 namespace TurboHTTP.Unity.Decoders
 {
     /// <summary>
-    /// Placeholder for a OGG/Vorbis managed decoder based on NVorbis. It cannot decode:
+    /// Placeholder for an OGG/Vorbis managed decoder based on NVorbis. It cannot decode:
     /// <see cref="DecodeAsync"/> always throws <see cref="NotSupportedException"/>, with or without the
     /// TURBOHTTP_NVORBIS scripting define, so <see cref="DecoderRegistry"/> does not register it (#158).
     /// The working adapter is tracked in #1778.

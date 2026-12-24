@@ -64,10 +64,12 @@ namespace TurboHTTP.Tests.Decoders
         public void DecodeImageAsync_SynchronousDecoder_RunsOnAPoolThread()
         {
             var onPool = false;
+            var freeSlots = -1;
             var image = new DecodedImage(1, 1, new byte[4]);
             var decoder = new DelegateImageDecoder((bytes, token) =>
             {
                 onPool = Thread.CurrentThread.IsThreadPoolThread;
+                freeSlots = DecoderRegistry.GetImageDecodeLimiter().CurrentCount;
                 return Task.FromResult(image);
             });
 
@@ -79,6 +81,9 @@ namespace TurboHTTP.Tests.Decoders
             Assert.AreEqual(TaskStatus.RanToCompletion, decoded.Status, "decode: " + decoded.Exception);
             Assert.AreSame(image, decoded.Result);
             Assert.IsTrue(onPool, "the decoder ran on the caller's thread");
+            var slots = DecoderRegistry.GetRoutingPolicy().MaxImageDecodeConcurrency;
+            Assert.AreEqual(slots - 1, freeSlots, "the decode holds a slot");
+            Assert.AreEqual(slots, DecoderRegistry.GetImageDecodeLimiter().CurrentCount, "the slot was returned");
         }
 
         [Test]
