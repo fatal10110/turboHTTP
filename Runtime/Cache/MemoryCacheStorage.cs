@@ -16,7 +16,8 @@ namespace TurboHTTP.Cache
     /// Entries leave only through the entry/size bounds (least recently used first) or explicit
     /// removal. Freshness is the cache middleware's decision: a stale entry with a validator is kept
     /// for conditional revalidation (RFC 9111 section 4.3).
-    /// Several <see cref="CacheInterceptor"/> instances may share one storage (<see cref="ICacheMetadataStorage"/>).
+    /// Several <see cref="CacheInterceptor"/> instances may share one storage (<see cref="ICacheMetadataStorage"/>). The
+    /// entry in which they list the <c>Vary</c> variants of a URL is evicted after the variants it lists.
     /// </remarks>
     public sealed class MemoryCacheStorage : ICacheStorage, ICacheMetadataStorage, ICacheStorageLimits, IDisposable
     {
@@ -368,17 +369,29 @@ namespace TurboHTTP.Cache
 
         private bool EvictOneUnsafe()
         {
-            var lruNode = _lruKeys.Last;
-            if (lruNode == null)
-                return false;
+            while (_lruKeys.Last != null)
+            {
+                var key = _lruKeys.Last.Value;
+                if (!_entries.TryGetValue(key, out var slot))
+                {
+                    _lruKeys.RemoveLast();
+                    return true;
+                }
 
-            var key = lruNode.Value;
-            if (_entries.TryGetValue(key, out var slot))
-                RemoveSlotUnsafe(key, slot);
-            else
-                _lruKeys.RemoveLast();
+                // A hit makes a variant most recently used, not the record that lists it, but the record must outlive its
+                // variants: without it another interceptor cannot find them to invalidate them (#1837). It counts as just
+                // used instead. A listed variant is never a record and is in _lruKeys too, so the loop reaches an entry to
+                // remove.
+                if (!CacheInterceptor.ListsStoredVariant(key, slot.Entry, _entries))
+                {
+                    RemoveSlotUnsafe(key, slot);
+                    return true;
+                }
 
-            return true;
+                TouchUnsafe(slot);
+            }
+
+            return false;
         }
 
         private void RemoveSlotUnsafe(string key, CacheSlot slot)

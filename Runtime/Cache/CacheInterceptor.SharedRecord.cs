@@ -12,7 +12,8 @@ namespace TurboHTTP.Cache
     // Mutations of a base key are serialized only inside one interceptor, so the record is changed with a
     // compare-and-replace, and every change keeps this rule: a stored Vary variant is listed, or the mutation that
     // stored it has yet to list it. It holds because
-    //  - a variant is stored first and listed next, with a retry when the record changed in between;
+    //  - a variant is stored first and listed next, with a retry when the record changed in between; when it cannot be
+    //    listed, also because the interceptor is disposed meanwhile, it is removed again;
     //  - a variant leaves the record only if it was removed from storage, or found missing there, after the record was
     //    read. Another interceptor that stores it again after that also writes the record again, so the replacement fails;
     //  - every written record has an ETag of its own, so a record written again with the same variants is not taken for
@@ -245,15 +246,103 @@ namespace TurboHTTP.Cache
             return written;
         }
 
-        // Removes one variant from storage on the background token. Best-effort (#462): after a failure, false, the variant
-        // stays listed, and the mutation goes on to list what it stored.
-        private async Task<bool> TryRemoveSharedVariantAsync(string storageKey, SharedVariantRecord shared)
+        // The end of StorePreparedEntryCoreAsync for a shared record: stores the entry, then lists it. What must not stay is
+        // removed again: a variant that is not listed, which another interceptor could not find to invalidate (RFC 9111
+        // section 4.4), and an entry whose request an invalidation overtook. The time is compared after the entry is listed
+        // because the invalidation of another interceptor records its time before it reads the record: it either finds the
+        // entry there or is found here (#1837).
+        private async Task StoreSharedEntryAsync(
+            string baseKey,
+            PreparedCacheEntry prepared,
+            SharedVariantRecord shared,
+            bool recordSynced,
+            CancellationToken cancellationToken)
+        {
+            if (IsOvertakenByInvalidation(baseKey, prepared))
+                return;
+
+            var varied = prepared.Signature.Length != 0;
+            var stored = false;
+            var listed = false;
+            var kept = false;
+            try
+            {
+                await _policy.Storage
+                    .SetAsync(prepared.Entry.Key, prepared.Entry, cancellationToken)
+                    .ConfigureAwait(false);
+                stored = true;
+                shared.MarkStored(baseKey, prepared);
+                var evictedVariant = RegisterStoredVariant(
+                    baseKey, prepared.Signature, prepared.Entry.Key, recordSynced, out _);
+                if (evictedVariant != null)
+                    await RemoveEvictedVariantAsync(evictedVariant, shared).ConfigureAwait(false);
+
+                var supersededRemoved = await RemoveSupersededVariantsAsync(baseKey, prepared.Signature, shared)
+                    .ConfigureAwait(false);
+
+                // Rewritten on every Vary store, not only when the list changes, so an LRU store keeps the record at
+                // least as recent as the variant it lists.
+                if (varied || evictedVariant != null || supersededRemoved)
+                    listed = await ReplaceSharedRecordAsync(baseKey, shared).ConfigureAwait(false);
+
+                kept = (listed || !varied) && !IsOvertakenByInvalidation(baseKey, prepared);
+            }
+            finally
+            {
+                if (!kept)
+                    await RemoveUnkeptEntryAsync(baseKey, prepared, shared, stored).ConfigureAwait(false);
+            }
+
+            if (!kept && varied && listed)
+                await ReplaceSharedRecordAsync(baseKey, shared).ConfigureAwait(false);
+        }
+
+        private bool IsOvertakenByInvalidation(string baseKey, in PreparedCacheEntry prepared)
+        {
+            return prepared.RequestTimeUtc.HasValue && _invalidations.Precedes(baseKey, prepared.RequestTimeUtc.Value);
+        }
+
+        // Not cancelled by dispose, which is one of the reasons to be here: the storage may outlive this interceptor.
+        // Never throws. stored: SetAsync completed. After a failed or cancelled one the entry is removed only when it is
+        // there nevertheless, so an entry that was stored before stays.
+        private async Task RemoveUnkeptEntryAsync(
+            string baseKey,
+            PreparedCacheEntry prepared,
+            SharedVariantRecord shared,
+            bool stored)
+        {
+            var storageKey = prepared.Entry.Key;
+            if (!stored)
+            {
+                try
+                {
+                    var current = await _metadataStorage.GetMetadataAsync(storageKey, CancellationToken.None).ConfigureAwait(false);
+                    if (!IsSameStoredEntry(current, prepared.Entry))
+                        return;
+                }
+                catch (Exception ex)
+                {
+                    TurboDiagnostics.Log("[TurboHTTP][Cache] Check after a failed store failed", ex);
+                    return;
+                }
+            }
+
+            if (await TryRemoveSharedVariantAsync(storageKey, shared, CancellationToken.None).ConfigureAwait(false))
+                UnregisterStoredVariant(baseKey, storageKey);
+        }
+
+        // Removes one variant from storage. Best-effort (#462): after a failure, false, the variant stays listed, and the
+        // mutation goes on to list what it stored.
+        private async Task<bool> TryRemoveSharedVariantAsync(
+            string storageKey,
+            SharedVariantRecord shared,
+            CancellationToken cancellationToken)
         {
             try
             {
-                await _policy.Storage.RemoveAsync(storageKey, _backgroundWorkToken).ConfigureAwait(false);
+                await _policy.Storage.RemoveAsync(storageKey, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception ex) when (!IsCallerCancellation(ex, _backgroundWorkToken))
+            catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
             {
                 TurboDiagnostics.Log("[TurboHTTP][Cache] Removal of a variant failed", ex);
                 return false;

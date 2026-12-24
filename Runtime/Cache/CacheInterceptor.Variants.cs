@@ -719,13 +719,40 @@ namespace TurboHTTP.Cache
             return baseKey + "|" + VariantRecordToken;
         }
 
-        /// <summary>True for the storage key of a persisted variant record. For tests.</summary>
+        /// <summary>True for the storage key of a persisted variant record.</summary>
         internal static bool IsVariantRecordKey(string storageKey)
         {
             return storageKey != null
                    && storageKey.Length > VariantRecordToken.Length
                    && storageKey[storageKey.Length - VariantRecordToken.Length - 1] == '|'
                    && storageKey.EndsWith(VariantRecordToken, StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// Whether <paramref name="entry"/>, stored under <paramref name="storageKey"/>, is a variant record that lists a
+        /// response <paramref name="entries"/> holds. Another record does not count as one, whatever the entry says.
+        /// </summary>
+        internal static bool ListsStoredVariant<TSlot>(
+            string storageKey,
+            CacheEntry entry,
+            Dictionary<string, TSlot> entries)
+        {
+            if (!IsVariantRecordKey(storageKey))
+                return false;
+
+            var recorded = ParseVariantRecord(entry);
+            if (recorded == null)
+                return false;
+
+            var baseKey = storageKey.Substring(0, storageKey.Length - VariantRecordToken.Length - 1);
+            for (int i = 0; i < recorded.Count; i++)
+            {
+                var variantKey = BuildStorageKey(baseKey, recorded[i].VaryKey);
+                if (!IsVariantRecordKey(variantKey) && entries.ContainsKey(variantKey))
+                    return true;
+            }
+
+            return false;
         }
 
         private CacheEntry BuildVariantRecord(string baseKey, List<RecordedVariant> variants, string eTag = null)
