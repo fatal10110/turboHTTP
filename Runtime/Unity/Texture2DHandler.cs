@@ -107,7 +107,9 @@ namespace TurboHTTP.Unity
             Texture2DHandler.DefaultSchedulerMaxQueuedDecodes;
 
         /// <summary>
-        /// Enables optional managed threaded decode via decoder registry.
+        /// Decodes on a thread-pool thread when a custom image decoder of
+        /// <see cref="Decoders.DecoderRegistry"/> accepts the payload. There is no built-in managed
+        /// image decoder: without a custom one the image is decoded by Unity on the main thread (#158).
         /// </summary>
         public bool EnableThreadedDecode { get; set; }
 
@@ -420,7 +422,8 @@ namespace TurboHTTP.Unity
             try
             {
                 // The registry's image decode limiter enforces the routing policy's
-                // MaxImageDecodeConcurrency inside the scheduler slot (#960).
+                // MaxImageDecodeConcurrency inside the scheduler slot (#960); the decode runs on a
+                // thread-pool thread (#961).
                 var decoded = await DecoderRegistry.DecodeImageAsync(
                         decoder,
                         decodeInput.ImageBytes,

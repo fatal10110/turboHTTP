@@ -5,9 +5,10 @@ using System.Threading.Tasks;
 namespace TurboHTTP.Unity.Decoders
 {
     /// <summary>
-    /// OGG/Vorbis managed decoder adapter.
-    /// Falls back when NVorbis is not available.
-    /// Enable via TURBOHTTP_NVORBIS scripting define when the package is installed.
+    /// Placeholder for an OGG/Vorbis managed decoder based on NVorbis. It cannot decode:
+    /// <see cref="DecodeAsync"/> always throws <see cref="NotSupportedException"/>, with or without the
+    /// TURBOHTTP_NVORBIS scripting define, so <see cref="DecoderRegistry"/> does not register it (#158).
+    /// The working adapter is tracked in #1778.
     /// </summary>
     public sealed class NVorbisDecoder : IAudioDecoder
     {
