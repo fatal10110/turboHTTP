@@ -15,7 +15,7 @@ namespace TurboHTTP.Transport.Tls
     /// failure of <c>SslStream</c> keeps working. The HTTP transport maps
     /// <see cref="TlsFailureCategory.Certificate"/> to <c>UHttpErrorType.CertificateError</c>,
     /// <see cref="TlsFailureCategory.Configuration"/> to <c>InvalidRequest</c> and the other
-    /// categories to <c>Unknown</c>, all non-retryable, with this message as <c>UHttpError.Message</c>.
+    /// categories to <c>TlsError</c>, all non-retryable, with this message as <c>UHttpError.Message</c>.
     /// </remarks>
     public sealed class TlsHandshakeException : AuthenticationException
     {

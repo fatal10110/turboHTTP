@@ -154,9 +154,9 @@ namespace TurboHTTP.Tests.Transport.Tls
             var ex = AssertAsync.ThrowsAsync<UHttpException>(() => SendAsync(backend, server.Port, "localhost"));
 
             // #906: a protocol version below TLS 1.2 (RFC 8996) is a negotiation failure, not a
-            // certificate verdict: non-retryable Unknown, classified by the provider.
+            // certificate verdict: non-retryable TlsError (#1351), classified by the provider.
             string context = $"TLS 1.1 server over {backend}";
-            Assert.AreEqual(UHttpErrorType.Unknown, ex.HttpError.Type, context + ": " + ex);
+            Assert.AreEqual(UHttpErrorType.TlsError, ex.HttpError.Type, context + ": " + ex);
             Assert.IsFalse(ex.HttpError.IsRetryable(), context);
             var tls = ex.HttpError.InnerException as TlsHandshakeException;
             Assert.IsNotNull(tls, context + ": expected TlsHandshakeException, got " + ex.HttpError.InnerException);

@@ -213,10 +213,10 @@ namespace TurboHTTP.WebSocket
         /// cleartext policy refusal, a 407 from the proxy, a 3xx answer to the opening handshake (redirects
         /// are not followed, RFC 6455 section 4.1, so the same URI gets the same answer, #1107), a 4xx
         /// rejection other than 408 and 429 (RFC 9110 section 15.5.9, RFC 6585 section 4: the server may
-        /// accept a later attempt), the same 4xx answer from the proxy to CONNECT, and a TLS handshake that failed for a reason other than the certificate
-        /// (<see cref="WebSocketError.HandshakeFailed"/> with no status, caused by an
-        /// <see cref="AuthenticationException"/>: no shared protocol version or cipher suite, an
-        /// unrecognized server name, no usable platform TLS; RFC 8446 section 6.2, #1349). Everything
+        /// accept a later attempt), the same 4xx answer from the proxy to CONNECT, and a TLS handshake that
+        /// failed for a reason other than the certificate (<see cref="UHttpErrorType.TlsError"/>: no shared
+        /// protocol version or cipher suite, an unrecognized server name, no usable platform TLS; RFC 8446
+        /// section 6.2, #1349). Everything
         /// <see cref="IsRetryable"/> calls transient is not permanent.
         /// </summary>
         internal bool IsPermanentConnectFailure()
@@ -231,10 +231,9 @@ namespace TurboHTTP.WebSocket
 
                 case WebSocketError.HandshakeFailed:
                     // No status: the opening handshake got no response, or TLS failed to negotiate
-                    // (the transport reports that with the provider's AuthenticationException as the
-                    // cause; the same handshake gets the same answer, #1349).
+                    // (the same handshake gets the same answer, #1349).
                     if (!HandshakeStatusCode.HasValue)
-                        return InnerException is AuthenticationException;
+                        return IsTlsFailure(InnerException);
 
                     int status = HandshakeStatusCode.Value;
                     if (status >= 300 && status < 400)
@@ -257,6 +256,12 @@ namespace TurboHTTP.WebSocket
         private static bool IsTransientHandshakeStatus(int status) =>
             status == 408 || status == 429 || (status >= 500 && status < 600);
 
+        // The cause of a statusless HandshakeFailed that is a TLS failure: the provider's
+        // AuthenticationException, or a TlsError a custom IWebSocketTransport reported (#1351).
+        private static bool IsTlsFailure(Exception cause) =>
+            cause is AuthenticationException ||
+            (cause is UHttpException http && http.HttpError?.Type == UHttpErrorType.TlsError);
+
         private static UHttpErrorType MapErrorType(WebSocketError error, Exception innerException, int? handshakeStatusCode, int? proxyStatusCode)
         {
             switch (error)
@@ -269,6 +274,10 @@ namespace TurboHTTP.WebSocket
                     when innerException is UHttpException http && http.HttpError?.Type == UHttpErrorType.LimitExceeded:
                     // A CONNECT reply over a client limit, as the HTTP transport reports it (#1729).
                     return UHttpErrorType.LimitExceeded;
+
+                case WebSocketError.HandshakeFailed when !handshakeStatusCode.HasValue && IsTlsFailure(innerException):
+                    // TLS failed before the opening handshake was sent, as the HTTP transport reports it (#1351).
+                    return UHttpErrorType.TlsError;
 
                 case WebSocketError.HandshakeFailed:
                     return handshakeStatusCode >= 400 && handshakeStatusCode < 600

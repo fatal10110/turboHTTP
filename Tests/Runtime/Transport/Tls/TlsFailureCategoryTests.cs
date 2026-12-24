@@ -18,7 +18,7 @@ namespace TurboHTTP.Tests.Transport.Tls
     /// #906: providers classify a failed handshake with <see cref="TlsHandshakeException.Category"/>
     /// and the transport maps it explicitly. Only a certificate verdict is a
     /// <see cref="UHttpErrorType.CertificateError"/>; negotiation failures such as handshake_failure
-    /// and protocol_version are non-retryable <see cref="UHttpErrorType.Unknown"/>, and the reason
+    /// and protocol_version are non-retryable <see cref="UHttpErrorType.TlsError"/> (#1351), and the reason
     /// the TLS stack gave reaches <see cref="UHttpError.Message"/>.
     /// </summary>
     [TestFixture]
@@ -100,7 +100,7 @@ namespace TurboHTTP.Tests.Transport.Tls
             var ex = SendThroughTransport(
                 new TcpConnectionPool(tlsBackend: TlsBackend.BouncyCastle), TlsBackend.BouncyCastle, server.Port);
 
-            Assert.AreEqual(UHttpErrorType.Unknown, ex.HttpError.Type, ex.ToString());
+            Assert.AreEqual(UHttpErrorType.TlsError, ex.HttpError.Type, ex.ToString());
             Assert.IsFalse(ex.HttpError.IsRetryable(), "The same handshake gets the same answer.");
             StringAssert.Contains(text, ex.HttpError.Message);
             StringAssert.Contains("received from the server", ex.HttpError.Message);
@@ -151,8 +151,8 @@ namespace TurboHTTP.Tests.Transport.Tls
         }
 
         [TestCase(TlsFailureCategory.Certificate, UHttpErrorType.CertificateError)]
-        [TestCase(TlsFailureCategory.Negotiation, UHttpErrorType.Unknown)]
-        [TestCase(TlsFailureCategory.PlatformCapability, UHttpErrorType.Unknown)]
+        [TestCase(TlsFailureCategory.Negotiation, UHttpErrorType.TlsError)]
+        [TestCase(TlsFailureCategory.PlatformCapability, UHttpErrorType.TlsError)]
         [TestCase(TlsFailureCategory.Configuration, UHttpErrorType.InvalidRequest)]
         public void Transport_MapsEachCategoryExplicitly(TlsFailureCategory category, UHttpErrorType expected)
         {

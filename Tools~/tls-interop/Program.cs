@@ -145,9 +145,9 @@ namespace TurboHTTP.Tools.TlsInterop
                 rows.Add((p + "/reject/ip-host-without-ip-san", () => ExpectCertificateErrorAsync(backend, "127.0.0.1", "ip-in-dns-san")));
                 rows.Add((p + "/reject/missing-intermediate", () => ExpectCertificateErrorAsync(backend, "localhost", "via-intermediate")));
                 rows.Add((p + "/reject/tld-wildcard@example.com", () => ExpectProviderRejectsAsync(backend, "example.com", "tld-wildcard")));
-                // #906: a version below TLS 1.2 is a negotiation failure (non-retryable Unknown).
+                // #906: a version below TLS 1.2 is a negotiation failure (non-retryable TlsError).
                 rows.Add((p + "/reject/tls1.1-server", () => ExpectErrorAsync(
-                    UHttpErrorType.Unknown, backend, "localhost", "valid", "-tls1_1", "-cipher", "DEFAULT:@SECLEVEL=0")));
+                    UHttpErrorType.TlsError, backend, "localhost", "valid", "-tls1_1", "-cipher", "DEFAULT:@SECLEVEL=0")));
             }
 
             return rows;

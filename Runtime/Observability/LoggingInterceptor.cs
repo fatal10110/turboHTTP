@@ -1,5 +1,6 @@
 using System;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 using TurboHTTP.Core;
 
@@ -22,8 +23,6 @@ namespace TurboHTTP.Observability
         private readonly LogLevel _logLevel;
         private readonly bool _logHeaders;
         private readonly bool _logBody;
-        private readonly bool _redactSensitiveHeaders;
-
         private readonly RedactionPolicy _redactionPolicy;
 
         /// <summary>Verbosity of <see cref="LoggingInterceptor"/>.</summary>
@@ -65,14 +64,12 @@ namespace TurboHTTP.Observability
         /// <c>\r</c>, <c>\x1b</c>, ...); a body with a binary content type or a NUL byte is logged
         /// as <c>&lt;binary N bytes&gt;</c>.
         /// </param>
-        /// <param name="redactSensitiveHeaders">
-        /// Redact the values of the policy's sensitive headers (default <c>true</c>). URL redaction is
-        /// controlled by <see cref="RedactionPolicy.RedactQueryValues"/>.
-        /// </param>
         /// <param name="redactionPolicy">
-        /// Shared redaction policy; <c>null</c> uses <see cref="RedactionPolicy.Default"/>. Add or remove
-        /// sensitive headers with <see cref="RedactionPolicy.WithSensitiveHeaders"/> /
-        /// <see cref="RedactionPolicy.WithoutSensitiveHeaders"/>; keep raw URLs with
+        /// The only control of header and URL redaction; <c>null</c> uses <see cref="RedactionPolicy.Default"/>.
+        /// Add or remove sensitive headers with <see cref="RedactionPolicy.WithSensitiveHeaders"/> /
+        /// <see cref="RedactionPolicy.WithoutSensitiveHeaders"/>, or list exactly the headers to redact with
+        /// <see cref="RedactionPolicy(System.Collections.Generic.IEnumerable{string}, bool)"/> (an empty list
+        /// redacts no header by name); keep raw URLs with
         /// <see cref="RedactionPolicy.WithQueryValueRedaction"/>(false).
         /// </param>
         public LoggingInterceptor(
@@ -80,7 +77,6 @@ namespace TurboHTTP.Observability
             LogLevel logLevel = LogLevel.Standard,
             bool logHeaders = false,
             bool logBody = false,
-            bool redactSensitiveHeaders = true,
             RedactionPolicy redactionPolicy = null)
         {
             // Without a sink nobody receives the messages, so none are built (#1050).
@@ -88,8 +84,44 @@ namespace TurboHTTP.Observability
             _logLevel = log == null ? LogLevel.None : logLevel;
             _logHeaders = logHeaders;
             _logBody = logBody;
-            _redactSensitiveHeaders = redactSensitiveHeaders;
             _redactionPolicy = redactionPolicy ?? RedactionPolicy.Default;
+        }
+
+        /// <summary>
+        /// Creates a logging interceptor whose header redaction can also be switched off with
+        /// <paramref name="redactSensitiveHeaders"/>. Kept for compatibility: the redaction policy alone controls
+        /// redaction in the other constructor.
+        /// </summary>
+        /// <param name="log">Log sink; <c>null</c> logs nothing.</param>
+        /// <param name="logLevel">Verbosity (default <see cref="LogLevel.Standard"/>).</param>
+        /// <param name="logHeaders">Log headers at <see cref="LogLevel.Detailed"/> (default <c>false</c>).</param>
+        /// <param name="logBody">Log a body preview at <see cref="LogLevel.Detailed"/> (default <c>false</c>).</param>
+        /// <param name="redactSensitiveHeaders">
+        /// <c>true</c> uses <paramref name="redactionPolicy"/> as it is. <c>false</c> uses a copy of it without
+        /// sensitive headers: its URL redaction (<see cref="RedactionPolicy.RedactQueryValues"/>) still applies.
+        /// </param>
+        /// <param name="redactionPolicy">
+        /// Shared redaction policy; <c>null</c> uses <see cref="RedactionPolicy.Default"/>.
+        /// </param>
+        // The flag has no default value, so a call that omits it can only bind to the other constructor: two
+        // all-optional constructors would make such calls ambiguous. C# has no syntax for optional parameters
+        // before a required one, hence the attributes; they keep calls such as (sink, redactSensitiveHeaders: false)
+        // compiling.
+        [Obsolete("Control header redaction with redactionPolicy alone: omit redactSensitiveHeaders: true, and replace redactSensitiveHeaders: false with redactionPolicy: new RedactionPolicy(Array.Empty<string>()). Will be removed in v1.2.")]
+        public LoggingInterceptor(
+            [Optional, DefaultParameterValue(null)] Action<string> log,
+            [Optional, DefaultParameterValue(LogLevel.Standard)] LogLevel logLevel,
+            [Optional, DefaultParameterValue(false)] bool logHeaders,
+            [Optional, DefaultParameterValue(false)] bool logBody,
+            bool redactSensitiveHeaders,
+            RedactionPolicy redactionPolicy = null)
+            : this(
+                log,
+                logLevel,
+                logHeaders,
+                logBody,
+                redactSensitiveHeaders ? redactionPolicy : WithoutHeaderRedaction(redactionPolicy))
+        {
         }
 
         public DispatchFunc Wrap(DispatchFunc next)
@@ -115,7 +147,6 @@ namespace TurboHTTP.Observability
                         _logLevel,
                         _logHeaders,
                         _logBody,
-                        _redactSensitiveHeaders,
                         _redactionPolicy,
                         context.Elapsed),
                     context,
@@ -133,9 +164,7 @@ namespace TurboHTTP.Observability
                 messageBuilder.Append("\n  Headers:");
                 foreach (var header in request.Headers.Pairs)
                 {
-                    var value = ShouldRedact(header.Key)
-                        ? RedactionPolicy.RedactedValue
-                        : _redactionPolicy.RedactUrlValuedHeader(header.Key, header.Value);
+                    var value = _redactionPolicy.RedactHeaderValue(header.Key, header.Value);
                     messageBuilder.Append("\n    ");
                     AppendEscaped(messageBuilder, header.Key);
                     messageBuilder.Append(": ");
@@ -174,10 +203,7 @@ namespace TurboHTTP.Observability
             _log($"[TurboHTTP] {messageBuilder}");
         }
 
-        internal static string FormatResponseHeaders(
-            HttpHeaders headers,
-            bool redactSensitiveHeaders,
-            RedactionPolicy redactionPolicy)
+        internal static string FormatResponseHeaders(HttpHeaders headers, RedactionPolicy redactionPolicy)
         {
             if (headers == null || headers.Count == 0)
                 return string.Empty;
@@ -186,9 +212,7 @@ namespace TurboHTTP.Observability
             builder.Append("\n  Headers:");
             foreach (var header in headers.Pairs)
             {
-                var value = redactSensitiveHeaders && redactionPolicy.IsSensitiveHeader(header.Key)
-                    ? RedactionPolicy.RedactedValue
-                    : redactionPolicy.RedactUrlValuedHeader(header.Key, header.Value);
+                var value = redactionPolicy.RedactHeaderValue(header.Key, header.Value);
                 builder.Append("\n    ");
                 AppendEscaped(builder, header.Key);
                 builder.Append(": ");
@@ -336,9 +360,12 @@ namespace TurboHTTP.Observability
             }
         }
 
-        private bool ShouldRedact(string headerName)
+        /// <summary>The policy that redacts no header by name and keeps the URL redaction of <paramref name="policy"/>.</summary>
+        private static RedactionPolicy WithoutHeaderRedaction(RedactionPolicy policy)
         {
-            return _redactSensitiveHeaders && _redactionPolicy.IsSensitiveHeader(headerName);
+            return new RedactionPolicy(
+                Array.Empty<string>(),
+                (policy ?? RedactionPolicy.Default).RedactQueryValues);
         }
     }
 }

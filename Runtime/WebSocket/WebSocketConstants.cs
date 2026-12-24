@@ -252,7 +252,11 @@ namespace TurboHTTP.WebSocket
     /// </summary>
     public enum WebSocketError
     {
-        /// <summary>The upgrade was rejected or its response failed validation (RFC 6455 section 4.1).</summary>
+        /// <summary>
+        /// The upgrade was rejected or its response failed validation (RFC 6455 section 4.1), or the TLS
+        /// handshake failed for a reason other than a certificate; the latter is reported as
+        /// <see cref="TurboHTTP.Core.UHttpErrorType.TlsError"/>.
+        /// </summary>
         HandshakeFailed,
         /// <summary><c>Sec-WebSocket-Extensions</c> negotiation failed, or a required extension was not negotiated.</summary>
         ExtensionNegotiationFailed,
