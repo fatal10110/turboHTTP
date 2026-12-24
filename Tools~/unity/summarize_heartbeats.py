@@ -14,20 +14,25 @@ post to the main thread's synchronization context. A sample is flagged as
   main        the main thread did not run a post for a minute: a test or callback blocks it;
   gap         the heartbeat line came far later than the wait allows: the heartbeat thread itself was held (logging).
 
-Input is a logcat file written with -v epoch (run-device-tests.sh's device log): the first field of a line is the
-guest epoch time. Without --live it prints a summary line and one line per stalled episode, and exits 1 when a
-stall is suspected (0 otherwise, also when no heartbeat was logged). With --live it looks only at the newest
-heartbeat, prints its flag and exits 1 when it is flagged, or when the heartbeats stopped while the log goes on
+Input is a logcat file (run-device-tests.sh's device log). A line starts with the guest epoch time (-v epoch) or,
+where logcat has no epoch format (before Android 7), with the device's wall-clock time "month-day hours:minutes:
+seconds" (the default format there). Only differences between stamps count.
+
+Without --live it prints a summary line and one line per stalled episode, and exits 1 when a stall is suspected
+(0 otherwise, also when no heartbeat was logged). With --live it looks only at the newest heartbeat, prints its flag and exits 1 when it is flagged, or when the heartbeats stopped while the log goes on
 (flag "silent"; not after the run's finished marker), so the wait loop can take a thread dump during the stall.
 """
 import argparse
+import datetime
 import re
 import sys
 import time
 
 MARKER = "TURBOHTTP_DEVICE_HEARTBEAT "
 FINISHED = "TURBOHTTP_DEVICE_RUN finished"
-STAMP = re.compile(r"^\s*(\d+\.\d+)\s")
+EPOCH = re.compile(r"^\s*(\d+\.\d+)\s")
+# threadtime and time formats: device local time, no year.
+WALL_CLOCK = re.compile(r"^(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d\.\d+)\s")
 FIELD = re.compile(r"(\w+)=(\S+)")
 
 DESCRIPTIONS = {
@@ -38,12 +43,46 @@ DESCRIPTIONS = {
 }
 
 
+class Stamps:
+    """Reads the stamps of one log, line by line, as seconds. An epoch stamp is taken as it is. A wall-clock stamp has
+    no year, so its day is counted from the line before it: a new day or a new year moves on by one day."""
+
+    def __init__(self):
+        self.date = None  # of the newest wall-clock line, in 2000: a leap year, so every month-day exists
+        self.day = 0
+
+    def read(self, line):
+        """(seconds, name of the clock), or (None, None) for a line without a stamp."""
+        m = EPOCH.match(line)
+        if m:
+            return float(m.group(1)), "UTC"
+        m = WALL_CLOCK.match(line)
+        if not m:
+            return None, None
+        try:
+            date = datetime.date(2000, int(m.group(1)), int(m.group(2)))
+        except ValueError:
+            return None, None
+        if self.date is None:
+            self.day = (date - datetime.date(1970, 1, 1)).days
+        else:
+            step = (date - self.date).days
+            if abs(step) > 183:  # over the new year, either way (buffers are merged, a late line can go back)
+                step += 366 if step < 0 else -366
+            leap_gap = {(self.date.month, self.date.day), (date.month, date.day)} == {(2, 28), (3, 1)}
+            if leap_gap:  # no 29 February between them: no run skips a whole day
+                step //= 2
+            self.day += step
+        self.date = date
+        return self.day * 86400 + int(m.group(3)) * 3600 + int(m.group(4)) * 60 + float(m.group(5)), "device time"
+
+
 def parse(lines):
-    """Returns (samples, last_stamp, finished_stamp): one dict per heartbeat line with its epoch stamp."""
+    """Returns (samples, last_stamp, finished_stamp): one dict per heartbeat line with its stamp in seconds."""
     samples, last, finished = [], None, None
+    stamps = Stamps()
     for line in lines:
-        m = STAMP.match(line)
-        stamp = float(m.group(1)) if m else None
+        stamp, clock_name = stamps.read(line)
         if stamp is not None:
             last = stamp
         if FINISHED in line and stamp is not None:
@@ -59,7 +98,7 @@ def parse(lines):
         fields = dict(FIELD.findall(body))
         if "tick_max_ms" not in fields:
             continue  # an error line, not a sample
-        sample = {"stamp": stamp, "test": test.strip()}
+        sample = {"stamp": stamp, "clock": clock_name, "test": test.strip()}
         for key in ("n", "tick_max_ms", "pool_ms", "main_ms", "threads"):
             sample[key] = _int(fields.get(key))
         for key in ("workers", "io"):
@@ -150,8 +189,8 @@ def summarize(samples, limits, prefix):
         worst = max(s["tick_max_ms"] or 0 for s in samples[first["index"]:last["index"] + 1])
         pool = max(s["pool_ms"] or 0 for s in samples[first["index"]:last["index"] + 1])
         print(f"{prefix}STALL SUSPECTED ({DESCRIPTIONS[flag]}) from {clock(first['stamp'])} to "
-              f"{clock(last['stamp'])} UTC, {count} sample(s), 1 s wait max {worst} ms, pool probe max {pool} ms; "
-              f"running: {first['test'] or 'n/a'}")
+              f"{clock(last['stamp'])} {first['clock']}, {count} sample(s), 1 s wait max {worst} ms, "
+              f"pool probe max {pool} ms; running: {first['test'] or 'n/a'}")
     if len(found) > 8:
         print(f"{prefix}STALL SUSPECTED: {len(found) - 8} more episode(s)")
     if found:
@@ -174,7 +213,7 @@ def live(samples, last, finished, limits):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("log", help="logcat file written with -v epoch")
+    p.add_argument("log", help="logcat file with epoch or wall-clock stamps")
     p.add_argument("--live", action="store_true", help="check only the newest heartbeat")
     p.add_argument("--prefix", default="", help="prefix of every printed line")
     p.add_argument("--tick-ms", type=int, default=5000, help="1 s wait at or above this is a guest stall")
