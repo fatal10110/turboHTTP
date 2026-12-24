@@ -1,3 +1,4 @@
+#if UNITY_ANDROID || UNITY_EDITOR
 using System;
 using System.Collections.Concurrent;
 using TurboHTTP.Core;
@@ -20,7 +21,8 @@ namespace TurboHTTP.Unity.Mobile.Android
     /// configuration cannot change while the process runs. The JNI query runs on
     /// <see cref="AndroidJniThread"/>, so the transport thread asking is never attached to the Java
     /// VM (#328). Any JNI failure propagates, and <see cref="CleartextTrafficPolicy"/> treats it as
-    /// "not permitted". Needs device validation (#99).
+    /// "not permitted". Needs device validation (#99). Compiled only for Android and the Editor (#982):
+    /// code shared with other platforms calls it under <c>#if UNITY_ANDROID || UNITY_EDITOR</c>.
     /// </remarks>
     public static class AndroidCleartextTrafficPolicy
     {
@@ -39,7 +41,7 @@ namespace TurboHTTP.Unity.Mobile.Android
         /// <summary>
         /// On Android players, installs the Android network security configuration as
         /// <see cref="CleartextTrafficPolicy.PlatformPolicy"/> unless a policy is already installed
-        /// (the app's own policy is never replaced); elsewhere it does nothing. TurboHTTP.Complete
+        /// (the app's own policy is never replaced); in the Editor it does nothing. TurboHTTP.Complete
         /// calls it at startup. A build that strips or excludes TurboHTTP.Complete must call it
         /// once at startup (for example from a
         /// <c>[RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]</c>
@@ -56,7 +58,7 @@ namespace TurboHTTP.Unity.Mobile.Android
 
         /// <summary>
         /// Returns whether the Android network security configuration permits cleartext traffic to
-        /// <paramref name="host"/>. Outside Android players it returns <see langword="true"/>
+        /// <paramref name="host"/>. In the Editor it returns <see langword="true"/>
         /// (no platform restriction). Safe on any thread.
         /// </summary>
         internal static bool IsCleartextTrafficPermitted(string host)
@@ -136,3 +138,4 @@ namespace TurboHTTP.Unity.Mobile.Android
 #endif
     }
 }
+#endif

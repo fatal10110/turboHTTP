@@ -1,6 +1,10 @@
 using TurboHTTP.Core;
+#if UNITY_ANDROID || UNITY_EDITOR
 using TurboHTTP.Unity.Mobile.Android;
+#endif
+#if UNITY_IOS || UNITY_EDITOR
 using TurboHTTP.Unity.Mobile.iOS;
+#endif
 
 namespace TurboHTTP.Unity.Mobile
 {

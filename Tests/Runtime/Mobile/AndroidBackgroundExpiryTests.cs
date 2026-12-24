@@ -1,3 +1,4 @@
+#if UNITY_ANDROID || UNITY_EDITOR
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -346,3 +347,4 @@ namespace TurboHTTP.Tests.Mobile
         }
     }
 }
+#endif
