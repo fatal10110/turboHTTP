@@ -82,7 +82,10 @@ namespace TurboHTTP.Unity
     /// </summary>
     public sealed class TextureDecodeScheduler
     {
-        public static TextureDecodeScheduler Shared { get; } = new TextureDecodeScheduler();
+        private static TextureDecodeScheduler s_shared;
+
+        /// <summary>The scheduler the texture handlers use, created on first access (#965).</summary>
+        public static TextureDecodeScheduler Shared => Volatile.Read(ref s_shared) ?? CreateShared();
 
         private readonly object _gate = new object();
         private readonly Queue<PendingDecode> _pending = new Queue<PendingDecode>();
@@ -94,6 +97,9 @@ namespace TurboHTTP.Unity
         // without a domain reload) releases no slot of the new session's count when it ends (#1329).
         private int _epoch;
 
+        // 1 once the Application.lowMemory subscription was made or requested (#965). Interlocked/Volatile.
+        private int _lowMemoryHooked;
+
         private long _scheduled;
         private long _completed;
         private long _dropped;
@@ -104,12 +110,22 @@ namespace TurboHTTP.Unity
         [ThreadStatic]
         private static TextureDecodeScheduler t_pumping;
 
-        // Internal for tests (#1329).
+        private static TextureDecodeScheduler CreateShared()
+        {
+            var created = new TextureDecodeScheduler();
+            return Interlocked.CompareExchange(ref s_shared, created, null) ?? created;
+        }
+
+        // Resets an existing scheduler and never creates one (#965). Internal for tests (#1329).
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         internal static void ResetStaticState()
         {
-            var shared = Shared;
+            var shared = Volatile.Read(ref s_shared);
+            if (shared == null)
+                return;
+
             Application.lowMemory -= shared.OnLowMemory;
+            Volatile.Write(ref shared._lowMemoryHooked, 0);
 
             lock (shared._gate)
             {
@@ -129,11 +145,39 @@ namespace TurboHTTP.Unity
                 shared._dropped = 0;
                 shared._rejected = 0;
             }
-
-            Application.lowMemory += shared.OnLowMemory;
         }
 
         private TextureDecodeScheduler()
+        {
+        }
+
+        // The first scheduled decode subscribes to Application.lowMemory (#965): directly on the main thread, else
+        // through the dispatcher, so a worker thread calls no engine API.
+        private void EnsureLowMemoryHook()
+        {
+            if (Volatile.Read(ref _lowMemoryHooked) != 0 || Interlocked.Exchange(ref _lowMemoryHooked, 1) != 0)
+                return;
+
+            if (MainThreadDispatcher.IsMainThread())
+                SubscribeLowMemory();
+            else
+                _ = SubscribeLowMemoryFromWorkerAsync();
+        }
+
+        // Never faults: a refused or canceled dispatch (quit, reload) lets the next decode try again.
+        private async Task SubscribeLowMemoryFromWorkerAsync()
+        {
+            try
+            {
+                await MainThreadDispatcher.ExecuteControlAsync(SubscribeLowMemory).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                Volatile.Write(ref _lowMemoryHooked, 0);
+            }
+        }
+
+        private void SubscribeLowMemory()
         {
             Application.lowMemory -= OnLowMemory;
             Application.lowMemory += OnLowMemory;
@@ -169,6 +213,8 @@ namespace TurboHTTP.Unity
 
             if (cancellationToken.IsCancellationRequested)
                 return Task.FromCanceled<ScheduledTextureDecodeResult>(cancellationToken);
+
+            EnsureLowMemoryHook();
 
             var tcs = new TaskCompletionSource<ScheduledTextureDecodeResult>(
                 TaskCreationOptions.RunContinuationsAsynchronously);

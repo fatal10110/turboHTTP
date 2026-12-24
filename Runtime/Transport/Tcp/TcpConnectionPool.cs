@@ -546,6 +546,18 @@ namespace TurboHTTP.Transport.Tcp
         /// </summary>
         internal Func<int, CancellationToken, Task> DnsTimeoutDelayHook { get; set; }
 
+        /// <summary>
+        /// What this pool's dials learned about the NAT64 of the current network (#818). The setter is a test
+        /// seam for its clock; set it before the first dial.
+        /// </summary>
+        internal Nat64PrefixCache Nat64Cache { get; set; } = new Nat64PrefixCache();
+
+        /// <summary>
+        /// Test seam (#818): replaces the TCP connect to one address inside the Happy Eyeballs race. Set before
+        /// the first dial.
+        /// </summary>
+        internal Func<IPAddress, int, CancellationToken, Task<Socket>> SocketConnectHook { get; set; }
+
         // Requests waiting for a per-host permit (Interlocked). Only the contended path touches it.
         private int _permitWaiterCount;
 
@@ -1337,13 +1349,14 @@ namespace TurboHTTP.Transport.Tcp
 
             // Socket connection with address racing (IPv6-safe) under the connect deadline.
             // An IPv4 literal that has no IPv4 route retries through NAT64-synthesized
-            // addresses (RFC 8305 section 7.1, #167).
+            // addresses (RFC 8305 section 7.1, #167); the pool remembers them for a short time (#818).
             var socket = await Nat64AddressSynthesizer.ConnectWithLiteralFallbackAsync(
                 host,
                 addresses,
                 candidates => ConnectSocketAsync(candidates, port, ct),
                 name => ResolveDnsAsync(name, ct),
-                ct).ConfigureAwait(false);
+                ct,
+                Nat64Cache).ConfigureAwait(false);
 
             // Build the base stream based on the configured socket I/O mode.
             // All three streams own and close the socket when disposed (the hold of
@@ -1521,7 +1534,7 @@ namespace TurboHTTP.Transport.Tcp
         private Task<Socket> ConnectSocketAsync(
             IPAddress[] addresses, int port, CancellationToken ct)
         {
-            return ConnectWithDeadlineAsync(addresses, port, _connectTimeout, _happyEyeballsOptions, ct);
+            return ConnectWithDeadlineAsync(addresses, port, _connectTimeout, _happyEyeballsOptions, ct, SocketConnectHook);
         }
 
         /// <summary>
