@@ -138,7 +138,7 @@ namespace TurboHTTP.Tests.Transport.Tls
 
             var platform = MapToHttpError(new TlsHandshakeException(
                 TlsFailureCategory.PlatformCapability, "no platform TLS", new PlatformNotSupportedException("no platform TLS")));
-            Assert.AreEqual(UHttpErrorType.Unknown, platform.Type);
+            Assert.AreEqual(UHttpErrorType.TlsError, platform.Type);
             Assert.IsFalse(platform.IsRetryable());
             Assert.AreEqual("no platform TLS", platform.Message);
         }

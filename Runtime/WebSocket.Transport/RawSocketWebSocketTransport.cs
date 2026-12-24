@@ -303,8 +303,8 @@ namespace TurboHTTP.WebSocket.Transport
         /// verdict is <see cref="WebSocketError.CertificateError"/>; a backend the build lacks or this
         /// platform cannot use is <see cref="WebSocketError.InvalidRequest"/>; a negotiation or platform
         /// failure is <see cref="WebSocketError.HandshakeFailed"/> with no status, caused by the provider's
-        /// exception (permanent for the resilient client). None is retryable; the message is the
-        /// provider's.
+        /// exception, which makes its error type <see cref="UHttpErrorType.TlsError"/> (#1351; permanent for
+        /// the resilient client). None is retryable; the message is the provider's.
         /// </summary>
         internal static WebSocketException MapTlsFailure(TlsHandshakeException tls)
         {

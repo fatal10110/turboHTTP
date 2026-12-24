@@ -25,10 +25,9 @@ namespace TurboHTTP.Core
 
         /// <summary>
         /// TLS certificate rejection: the platform or the certificate verifier rejected the server's
-        /// chain or name, or the server rejected the client's certificate. Other TLS handshake failures
-        /// (protocol version, cipher suite, a fatal alert unrelated to certificates, a TLS capability the
-        /// platform lacks) are a non-retryable <see cref="Unknown"/> whose message carries the provider
-        /// detail; a TLS backend missing from the build is <see cref="InvalidRequest"/>.
+        /// chain or name, or the server rejected the client's certificate. Not retryable. Other TLS
+        /// handshake failures are <see cref="TlsError"/>; a TLS backend missing from the build is
+        /// <see cref="InvalidRequest"/>.
         /// </summary>
         CertificateError,
 
@@ -61,7 +60,17 @@ namespace TurboHTTP.Core
         /// same request would exceed it again, so retrying only repeats the download; raise the limit or
         /// use a streaming API instead.
         /// </summary>
-        LimitExceeded
+        LimitExceeded,
+
+        /// <summary>
+        /// Not retryable. The TLS handshake failed for a reason other than a certificate
+        /// (<see cref="CertificateError"/>): client and server share no protocol version (TLS 1.2 is the
+        /// minimum, RFC 8996) or cipher suite, a fatal alert such as handshake_failure ended the handshake
+        /// (RFC 8446 section 6.2), or the platform lacks a TLS capability the handshake needs. The same
+        /// handshake gets the same answer; the message carries the provider detail. A handshake cut off by
+        /// a transient fault (a reset connection) is a <see cref="NetworkError"/>.
+        /// </summary>
+        TlsError
     }
 
     /// <summary>
@@ -233,6 +242,7 @@ namespace TurboHTTP.Core
                 case UHttpErrorType.InvalidRequest:
                 case UHttpErrorType.Unknown:
                 case UHttpErrorType.LimitExceeded:
+                case UHttpErrorType.TlsError:
                 default:
                     return false;
             }

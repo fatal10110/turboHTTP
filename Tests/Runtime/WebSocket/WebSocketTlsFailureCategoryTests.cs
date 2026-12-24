@@ -16,7 +16,7 @@ namespace TurboHTTP.Tests.WebSocket
     /// <summary>
     /// #1349: a wss:// connect reports a classified TLS failure as the HTTP transport does (RFC 8446
     /// section 6.2: negotiation alerts are not certificate alerts). Only the Certificate category is
-    /// CertificateError; negotiation and platform failures are a statusless HandshakeFailed and a missing
+    /// CertificateError; negotiation and platform failures are a statusless HandshakeFailed (TlsError) and a missing
     /// backend an InvalidRequest, each with the provider's message, none retryable, and the resilient client
     /// does not reconnect into any of them. A backend that cannot be resolved fails before any socket.
     /// </summary>
@@ -26,8 +26,8 @@ namespace TurboHTTP.Tests.WebSocket
         private static readonly TimeSpan Guard = TimeSpan.FromSeconds(10);
 
         [TestCase(TlsFailureCategory.Certificate, WebSocketError.CertificateError, UHttpErrorType.CertificateError)]
-        [TestCase(TlsFailureCategory.Negotiation, WebSocketError.HandshakeFailed, UHttpErrorType.InvalidRequest)]
-        [TestCase(TlsFailureCategory.PlatformCapability, WebSocketError.HandshakeFailed, UHttpErrorType.InvalidRequest)]
+        [TestCase(TlsFailureCategory.Negotiation, WebSocketError.HandshakeFailed, UHttpErrorType.TlsError)]
+        [TestCase(TlsFailureCategory.PlatformCapability, WebSocketError.HandshakeFailed, UHttpErrorType.TlsError)]
         [TestCase(TlsFailureCategory.Configuration, WebSocketError.InvalidRequest, UHttpErrorType.InvalidRequest)]
         public void ProviderFailure_IsReportedByCategory_NeverRetried(
             TlsFailureCategory category, WebSocketError expected, UHttpErrorType expectedType)
