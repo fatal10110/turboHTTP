@@ -3,8 +3,19 @@ using System.Threading;
 
 namespace TurboHTTP.Unity.Mobile
 {
+    /// <summary>
+    /// Thrown to the caller of a request that <see cref="BackgroundNetworkingInterceptor"/> canceled because
+    /// background execution ended, and copied into its replay queue. The request may already have reached the
+    /// server; its replay is up to the app (<see cref="BackgroundNetworkingInterceptor.TryDequeueReplayable"/>).
+    /// </summary>
     public sealed class BackgroundRequestQueuedException : OperationCanceledException
     {
+        /// <summary>
+        /// Creates the exception.
+        /// </summary>
+        /// <param name="replayDedupeKey">Replay dedupe key of the queued request.</param>
+        /// <param name="scopeId">Identifier of the background scope that expired, or <see langword="null"/>.</param>
+        /// <param name="cancellationToken">The token that canceled the request.</param>
         public BackgroundRequestQueuedException(
             string replayDedupeKey,
             string scopeId,
@@ -24,6 +35,8 @@ namespace TurboHTTP.Unity.Mobile
         /// never contains the URL, its query or its userinfo.
         /// </summary>
         public string ReplayDedupeKey { get; }
+
+        /// <summary>Identifier of the background scope that expired, or <see langword="null"/>.</summary>
         public string ScopeId { get; }
     }
 
@@ -58,9 +71,27 @@ namespace TurboHTTP.Unity.Mobile
         public string ScopeId { get; }
     }
 
+    /// <summary>
+    /// Options of <see cref="BackgroundNetworkingInterceptor"/>: whether requests hold a background execution
+    /// scope, and what happens to a request that is still running when that scope expires.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="MobileNetworkingOptionsExtensions.UseBackgroundNetworking"/> copies the policy. An interceptor
+    /// created directly keeps the instance and reads it for every request, except
+    /// <see cref="MaxQueuedRequests"/>, which it reads once.
+    /// </remarks>
     public sealed class BackgroundNetworkingPolicy
     {
+        /// <summary>
+        /// Turns background handling on. Default <see langword="false"/>: requests pass through unchanged.
+        /// </summary>
         public bool Enable { get; set; }
+
+        /// <summary>
+        /// Capacity of the in-memory replay queue. A request that expires while the queue is full is not queued: it
+        /// fails and is counted in <see cref="BackgroundNetworkingInterceptor.Dropped"/>. Must be greater than 0 when
+        /// the interceptor is created; default 256.
+        /// </summary>
         public int MaxQueuedRequests { get; set; } = 256;
 
         /// <summary>
@@ -88,6 +119,14 @@ namespace TurboHTTP.Unity.Mobile
         /// was disposed; the result is then ignored.</para>
         /// </remarks>
         public TimeSpan GracePeriodBeforeQueue { get; set; } = TimeSpan.FromSeconds(2);
+
+        /// <summary>
+        /// Queues a replayable request for replay when its background scope expires; the caller then gets
+        /// <see cref="BackgroundRequestQueuedException"/>. Default <see langword="true"/>. When
+        /// <see langword="false"/>, an expired request fails with a <see cref="TurboHTTP.Core.UHttpException"/> of
+        /// type <see cref="TurboHTTP.Core.UHttpErrorType.Cancelled"/> and nothing is queued. The name is historical:
+        /// pausing the app alone queues nothing.
+        /// </summary>
         public bool QueueOnAppPause { get; set; } = true;
 
         /// <summary>
@@ -101,6 +140,7 @@ namespace TurboHTTP.Unity.Mobile
         [Obsolete("Has no effect: a request is queued only when its body can be read twice (UHttpRequestBody.Replayability), whatever this is set to. Remove the assignment; the property will be removed in a future breaking release.")]
         public bool RequireReplayableBodyForQueue { get; set; } = true;
 
+        /// <summary>Returns an independent copy of this policy.</summary>
         public BackgroundNetworkingPolicy Clone()
         {
 #pragma warning disable CS0618 // a clone keeps every property, the obsolete one included (#1488)

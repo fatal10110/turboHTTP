@@ -15,9 +15,18 @@ namespace TurboHTTP.Unity
     /// </summary>
     public sealed class TextureDecodeSchedulerOptions
     {
+        /// <summary>
+        /// Maximum number of texture decodes that run at the same time. At least 1; default 2.
+        /// </summary>
         public int MaxConcurrentDecodes { get; set; } = 2;
+
+        /// <summary>
+        /// Maximum number of decodes waiting for a free worker. A decode scheduled while the queue is full fails
+        /// with <see cref="InvalidOperationException"/>. At least 1; default 128.
+        /// </summary>
         public int MaxQueuedDecodes { get; set; } = 128;
 
+        /// <summary>Returns an independent copy of these options.</summary>
         public TextureDecodeSchedulerOptions Clone()
         {
             return new TextureDecodeSchedulerOptions
@@ -27,6 +36,10 @@ namespace TurboHTTP.Unity
             };
         }
 
+        /// <summary>
+        /// Checks both values. <see cref="TextureDecodeScheduler.Configure"/> calls it on its own copy.
+        /// </summary>
+        /// <exception cref="ArgumentOutOfRangeException">A value is less than 1.</exception>
         public void Validate()
         {
             if (MaxConcurrentDecodes < 1)
@@ -41,6 +54,15 @@ namespace TurboHTTP.Unity
     /// </summary>
     public readonly struct TextureDecodeSchedulerMetrics
     {
+        /// <summary>
+        /// Creates a snapshot from the given values.
+        /// </summary>
+        /// <param name="queueDepth">Value of <see cref="QueueDepth"/>.</param>
+        /// <param name="activeWorkers">Value of <see cref="ActiveWorkers"/>.</param>
+        /// <param name="scheduled">Value of <see cref="Scheduled"/>.</param>
+        /// <param name="completed">Value of <see cref="Completed"/>.</param>
+        /// <param name="dropped">Value of <see cref="Dropped"/>.</param>
+        /// <param name="rejected">Value of <see cref="Rejected"/>.</param>
         public TextureDecodeSchedulerMetrics(
             int queueDepth,
             int activeWorkers,
@@ -57,11 +79,32 @@ namespace TurboHTTP.Unity
             Rejected = rejected;
         }
 
+        /// <summary>
+        /// Decodes waiting for a worker. A canceled one is counted until a worker takes it off the queue.
+        /// </summary>
         public int QueueDepth { get; }
+
+        /// <summary>Decodes running now.</summary>
         public int ActiveWorkers { get; }
+
+        /// <summary>Decodes accepted into the queue since the session started.</summary>
         public long Scheduled { get; }
+
+        /// <summary>
+        /// Decodes that left a worker since the session started, successful, failed or canceled.
+        /// </summary>
         public long Completed { get; }
+
+        /// <summary>
+        /// Queued decodes shed on <c>Application.lowMemory</c> since the session started. Each one fails with
+        /// <see cref="MainThreadDispatchRejectedException"/>.
+        /// </summary>
         public long Dropped { get; }
+
+        /// <summary>
+        /// Decodes refused since the session started because
+        /// <see cref="TextureDecodeSchedulerOptions.MaxQueuedDecodes"/> were waiting.
+        /// </summary>
         public long Rejected { get; }
     }
 
@@ -183,6 +226,10 @@ namespace TurboHTTP.Unity
             Application.lowMemory += OnLowMemory;
         }
 
+        /// <summary>
+        /// Returns a copy of the options in use. Changing it has no effect until it is passed to
+        /// <see cref="Configure"/>. Callable from any thread.
+        /// </summary>
         public TextureDecodeSchedulerOptions GetOptions()
         {
             lock (_gate)
@@ -191,6 +238,18 @@ namespace TurboHTTP.Unity
             }
         }
 
+        /// <summary>
+        /// Replaces the options; call it once at startup. Callable from any thread.
+        /// </summary>
+        /// <remarks>
+        /// The options are copied. A higher <see cref="TextureDecodeSchedulerOptions.MaxConcurrentDecodes"/> starts
+        /// waiting decodes before this method returns; a lower one lets the running decodes finish. Queued decodes
+        /// stay queued when <see cref="TextureDecodeSchedulerOptions.MaxQueuedDecodes"/> is lowered. In the Editor
+        /// each Play session starts from the defaults.
+        /// </remarks>
+        /// <param name="options">The new options.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="options"/> is null.</exception>
+        /// <exception cref="ArgumentOutOfRangeException">A value is less than 1; nothing is changed.</exception>
         public void Configure(TextureDecodeSchedulerOptions options)
         {
             if (options == null) throw new ArgumentNullException(nameof(options));
@@ -249,6 +308,9 @@ namespace TurboHTTP.Unity
             return tcs.Task;
         }
 
+        /// <summary>
+        /// Returns a consistent snapshot of the queue and its counters. Callable from any thread.
+        /// </summary>
         public TextureDecodeSchedulerMetrics GetMetrics()
         {
             lock (_gate)
@@ -263,6 +325,11 @@ namespace TurboHTTP.Unity
             }
         }
 
+        /// <summary>
+        /// Warms up the registered managed image decoders; the same as
+        /// <see cref="DecoderRegistry.WarmupImageDecodersAsync"/>. It does not use the decode queue.
+        /// </summary>
+        /// <param name="cancellationToken">Stops the warmup before the next decoder.</param>
         public Task WarmupAsync(CancellationToken cancellationToken = default)
         {
             return DecoderRegistry.WarmupImageDecodersAsync(cancellationToken);

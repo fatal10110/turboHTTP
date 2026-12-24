@@ -86,8 +86,10 @@
   -->
   <ItemGroup>
     <!-- TurboHTTP.Unity module tests: they create engine objects (AudioClip, Texture2D) and dispatch to the Unity
-         main thread, which need the native engine runtime. Host editor only. -->
-    <UnitExclude Include="$(RepoRoot)Tests/Runtime/Unity/**/*.cs" />
+         main thread, which need the native engine runtime. Host editor only, except the files under Exclude,
+         which reach no engine call: AudioTempFileOptionsTests reads and writes option objects only (#1004). -->
+    <UnitExclude Include="$(RepoRoot)Tests/Runtime/Unity/**/*.cs"
+                 Exclude="$(RepoRoot)Tests/Runtime/Unity/AudioTempFileOptionsTests.cs" />
   </ItemGroup>
   <!--
     Explicit include list: shared helpers that mention UnityEngine but whose engine calls the harness never

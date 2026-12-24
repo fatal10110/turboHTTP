@@ -15,8 +15,18 @@ namespace TurboHTTP.Unity.Decoders
     /// </remarks>
     public interface IImageDecoder
     {
+        /// <summary>Short, stable name of the decoder. TurboHTTP uses it in log messages.</summary>
         string Id { get; }
 
+        /// <summary>
+        /// Whether this decoder accepts a payload. Called under the registry lock on the resolving thread, so
+        /// return quickly and do not block.
+        /// </summary>
+        /// <param name="contentType">The <c>Content-Type</c> value, parameters included; may be null.</param>
+        /// <param name="fileExtension">The extension with its leading dot, or an empty string when unknown.</param>
+        /// <returns>
+        /// <see langword="true"/> to receive the payload; the first registered decoder that accepts it wins.
+        /// </returns>
         bool CanDecode(string contentType, string fileExtension);
 
         /// <summary>
@@ -26,6 +36,12 @@ namespace TurboHTTP.Unity.Decoders
         /// </summary>
         Task<DecodedImage> DecodeAsync(ReadOnlyMemory<byte> encodedBytes, CancellationToken cancellationToken);
 
+        /// <summary>
+        /// Prepares the decoder ahead of its first decode, for example by building tables. Called only by
+        /// <see cref="DecoderRegistry.WarmupImageDecodersAsync"/>; a failure is logged and the decoder stays
+        /// registered.
+        /// </summary>
+        /// <param name="cancellationToken">Cancels the warmup.</param>
         Task WarmupAsync(CancellationToken cancellationToken = default);
     }
 }

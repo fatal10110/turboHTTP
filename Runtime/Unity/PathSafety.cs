@@ -387,6 +387,19 @@ namespace TurboHTTP.Unity
             }
         }
 
+        /// <summary>
+        /// Whether <paramref name="canonicalTarget"/> is <paramref name="canonicalRoot"/> itself or lies below it.
+        /// </summary>
+        /// <remarks>
+        /// Compares the path text only: it touches no file and resolves no symbolic link. Pass full, already
+        /// canonicalized paths; the answer says nothing about where a link inside the root leads.
+        /// </remarks>
+        /// <param name="canonicalRoot">The full path of the root directory.</param>
+        /// <param name="canonicalTarget">The full path to check.</param>
+        /// <returns>
+        /// <see langword="false"/> when the target is outside the root, or when either path is null, empty or
+        /// whitespace.
+        /// </returns>
         public static bool IsPathWithinRoot(string canonicalRoot, string canonicalTarget)
         {
             if (string.IsNullOrWhiteSpace(canonicalRoot) || string.IsNullOrWhiteSpace(canonicalTarget))

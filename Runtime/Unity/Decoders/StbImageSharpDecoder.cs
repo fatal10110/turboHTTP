@@ -18,8 +18,15 @@ namespace TurboHTTP.Unity.Decoders
         private static readonly bool ProviderAvailable = false;
 #endif
 
+        /// <summary>Always <c>"stbimagesharp"</c>.</summary>
         public string Id => "stbimagesharp";
 
+        /// <summary>
+        /// Always <see langword="false"/> without the TURBOHTTP_STBIMAGESHARP define; with it, whether the payload
+        /// is PNG or JPEG by content type or extension.
+        /// </summary>
+        /// <param name="contentType">The <c>Content-Type</c> value, parameters included; may be null.</param>
+        /// <param name="fileExtension">The extension with its leading dot, or an empty string when unknown.</param>
         public bool CanDecode(string contentType, string fileExtension)
         {
             if (!ProviderAvailable)
@@ -43,6 +50,14 @@ namespace TurboHTTP.Unity.Decoders
                    string.Equals(fileExtension, ".jpeg", StringComparison.OrdinalIgnoreCase);
         }
 
+        /// <summary>
+        /// Always throws: the adapter is not implemented.
+        /// </summary>
+        /// <param name="encodedBytes">Not read.</param>
+        /// <param name="cancellationToken">Checked before the method throws.</param>
+        /// <returns>Never returns.</returns>
+        /// <exception cref="NotSupportedException">Always, unless the token is canceled.</exception>
+        /// <exception cref="OperationCanceledException">The token is already canceled.</exception>
         public Task<DecodedImage> DecodeAsync(ReadOnlyMemory<byte> encodedBytes, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -56,6 +71,11 @@ namespace TurboHTTP.Unity.Decoders
                 "Managed image decode provider adapter is not wired in this build.");
         }
 
+        /// <summary>
+        /// Nothing to warm up: returns a completed task.
+        /// </summary>
+        /// <param name="cancellationToken">Checked once.</param>
+        /// <exception cref="OperationCanceledException">The token is already canceled.</exception>
         public Task WarmupAsync(CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();

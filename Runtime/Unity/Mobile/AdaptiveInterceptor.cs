@@ -31,12 +31,28 @@ namespace TurboHTTP.Unity.Mobile
         private TimeoutOverride _lastOverride;
         private object _lastSampleCount;
 
+        /// <summary>
+        /// Creates the interceptor.
+        /// </summary>
+        /// <param name="policy">
+        /// The policy. It is not copied: the interceptor reads it for every request.
+        /// </param>
+        /// <param name="detector">
+        /// The detector that supplies the quality and receives at most one sample per request; it may be shared.
+        /// </param>
+        /// <exception cref="ArgumentNullException">An argument is null.</exception>
         public AdaptiveInterceptor(AdaptivePolicy policy, NetworkQualityDetector detector)
         {
             _policy = policy ?? throw new ArgumentNullException(nameof(policy));
             _detector = detector ?? throw new ArgumentNullException(nameof(detector));
         }
 
+        /// <summary>
+        /// Returns a dispatch that adapts the timeout and records a sample, then calls <paramref name="next"/>. While
+        /// <see cref="AdaptivePolicy.Enable"/> is <see langword="false"/> it only calls <paramref name="next"/>.
+        /// </summary>
+        /// <param name="next">The rest of the pipeline.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="next"/> is null.</exception>
         public DispatchFunc Wrap(DispatchFunc next)
         {
             if (next == null)

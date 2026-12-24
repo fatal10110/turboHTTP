@@ -12,9 +12,21 @@ namespace TurboHTTP.Unity
     /// </summary>
     public enum LifecycleCancellationReason
     {
+        /// <summary>Not canceled.</summary>
         None = 0,
+
+        /// <summary>The caller's cancellation token was canceled.</summary>
         ExplicitToken = 1,
+
+        /// <summary>
+        /// The owner object was destroyed, was already destroyed when the binding was made, or belonged to a Play
+        /// session that ended.
+        /// </summary>
         OwnerDestroyed = 2,
+
+        /// <summary>
+        /// The owner became inactive and the binding was made with <c>cancelOnOwnerInactive</c>.
+        /// </summary>
         OwnerInactive = 3
     }
 
@@ -57,11 +69,22 @@ namespace TurboHTTP.Unity
         internal UnityEngine.Object Owner { get; }
         internal bool CancelOnOwnerInactive { get; }
 
+        /// <summary>
+        /// Canceled when the owner's lifetime ends or the caller's token is canceled. Disposing the binding does
+        /// not cancel it.
+        /// </summary>
+        /// <exception cref="ObjectDisposedException">The binding is disposed; read the token before.</exception>
         public CancellationToken Token => _cts.Token;
 
+        /// <summary>
+        /// What canceled the binding first; <see cref="LifecycleCancellationReason.None"/> until then.
+        /// </summary>
         public LifecycleCancellationReason Reason =>
             (LifecycleCancellationReason)Volatile.Read(ref _reason);
 
+        /// <summary>
+        /// Whether <see cref="Token"/> is canceled. Readable after <see cref="Dispose"/> too.
+        /// </summary>
         public bool IsCancellationRequested => _cts.IsCancellationRequested;
 
         internal bool IsDisposed => Volatile.Read(ref _disposed) != 0;
@@ -88,6 +111,10 @@ namespace TurboHTTP.Unity
             }
         }
 
+        /// <summary>
+        /// Stops watching the owner and the caller's token without canceling <see cref="Token"/>. Safe to call
+        /// more than once.
+        /// </summary>
         public void Dispose()
         {
             if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0)
@@ -150,6 +177,23 @@ namespace TurboHTTP.Unity
             }
         }
 
+        /// <summary>
+        /// Creates a cancellation token that follows the lifetime of a Unity object and, optionally, another
+        /// token.
+        /// </summary>
+        /// <remarks>
+        /// The owner is checked once per frame on the main thread, so its cancellation, and the callbacks
+        /// registered on the token, run there up to a frame after it was destroyed or deactivated. An owner that is
+        /// already destroyed cancels the binding before this method returns.
+        /// </remarks>
+        /// <param name="owner">
+        /// The object to follow. A null reference binds to <paramref name="externalToken"/> only.
+        /// </param>
+        /// <param name="externalToken">A token whose cancellation also cancels the binding.</param>
+        /// <param name="cancelOnOwnerInactive">
+        /// Also cancel when the owner is inactive; by default only its destruction cancels.
+        /// </param>
+        /// <returns>The binding. The caller owns it and disposes it when the operation ends.</returns>
         public static LifecycleCancellationBinding Bind(
             UnityEngine.Object owner,
             CancellationToken externalToken = default,

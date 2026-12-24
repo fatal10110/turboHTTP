@@ -17,8 +17,22 @@ namespace TurboHTTP.Unity
     /// </summary>
     public sealed class TextureOptions
     {
+        /// <summary>
+        /// Keeps the pixel data in CPU memory after the upload, so scripts can read it
+        /// (<c>Texture2D.isReadable</c>). Default <see langword="false"/>, which frees that copy.
+        /// </summary>
         public bool Readable { get; set; }
+
+        /// <summary>
+        /// Creates the texture with a full mip chain, which takes about a third more memory. Default
+        /// <see langword="true"/>.
+        /// </summary>
         public bool MipMaps { get; set; } = true;
+
+        /// <summary>
+        /// Treats the pixels as linear data, for example a normal map or mask. Default <see langword="false"/>:
+        /// sRGB color.
+        /// </summary>
         public bool Linear { get; set; }
 
         /// <summary>

@@ -3,6 +3,9 @@ using TurboHTTP.Core;
 
 namespace TurboHTTP.Unity.Mobile
 {
+    /// <summary>
+    /// Per-request settings of background replay, read by <see cref="BackgroundNetworkingInterceptor"/>.
+    /// </summary>
     public static class BackgroundRequestBuilderExtensions
     {
         // Metadata keys owned by background replay; read through the methods below.
