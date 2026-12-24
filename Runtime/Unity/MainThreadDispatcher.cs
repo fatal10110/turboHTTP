@@ -165,7 +165,8 @@ namespace TurboHTTP.Unity
         /// <c>Execute*Async</c> methods work from any thread, also as the first use. A worker thread's first use
         /// reaches the main thread through Unity's <see cref="SynchronizationContext"/>: a game that replaces that
         /// context after the first scene loaded should access this property on the main thread before, otherwise
-        /// such work stays queued until the main thread uses the dispatcher.
+        /// such work stays queued until the main thread uses the dispatcher. Starting a texture, sprite or audio
+        /// load, or creating a <c>UnityWebSocketBridge</c>, on the main thread is such a use.
         /// </remarks>
         /// <exception cref="InvalidOperationException">
         /// The dispatcher does not exist yet and the caller is on a worker thread, or application quit, Play Mode
@@ -1102,6 +1103,24 @@ namespace TurboHTTP.Unity
             throw new InvalidOperationException(
                 "MainThreadDispatcher is not initialized yet and cannot be used from worker threads. " +
                 "Access MainThreadDispatcher.Instance on the Unity main thread during startup first.");
+        }
+
+        /// <summary>
+        /// Creates the dispatcher when a feature starts on the main thread but dispatches first from a worker
+        /// thread (a texture or audio load, a WebSocket bridge). Without it that first dispatch would depend on
+        /// Unity's context still being current, which a game may have replaced since startup (#965). Does nothing
+        /// on a worker thread, in a terminal state and outside a Play session, where no context is recorded.
+        /// </summary>
+        internal static void EnsureCreatedByMainThreadCaller()
+        {
+            if (State != MainThreadDispatcherLifecycleState.Uninitialized || !IsMainThread())
+                return;
+
+            lock (LifecycleLock)
+            {
+                if (State == MainThreadDispatcherLifecycleState.Uninitialized && _workerCreationContext != null)
+                    EnsureInstanceReady();
+            }
         }
 
         private static readonly SendOrPostCallback CreateForWorkerCallback = CreateForWorker;

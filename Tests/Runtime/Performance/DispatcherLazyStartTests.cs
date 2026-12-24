@@ -8,7 +8,11 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
+using TurboHTTP.Core;
+using TurboHTTP.Testing;
 using TurboHTTP.Unity;
+using TurboHTTP.Unity.WebSocket;
+using TurboHTTP.WebSocket;
 
 namespace TurboHTTP.Tests.Performance
 {
@@ -138,6 +142,60 @@ namespace TurboHTTP.Tests.Performance
             Assert.AreEqual(0, _context.Posted.Count);
         }
 
+        // The harness has no engine object to create, so the posted creation fails.
+        [Test]
+        public void FailedCreation_FaultsTheQueuedWork()
+        {
+            MainThreadDispatcher.PrepareWorkerFirstUse();
+            Task queued = null;
+            OnWorker(() => queued = MainThreadDispatcher.ExecuteAsync(() => { }));
+
+            try
+            {
+                _context.RunPosted();
+            }
+            catch (Exception)
+            {
+                // Logging the failure is an engine call too.
+            }
+
+            Assert.Throws<AggregateException>(() => queued.Wait(TimeSpan.FromSeconds(10)));
+            Assert.IsTrue(queued.IsFaulted, queued.Status.ToString());
+            StringAssert.Contains("could not be created", queued.Exception.InnerException.Message);
+            Assert.AreEqual(MainThreadDispatcherLifecycleState.Uninitialized, MainThreadDispatcher.LifecycleState);
+        }
+
+        // These features dispatch first from a worker, whose way to the main thread a game may have replaced by then.
+        [TestCase("texture")]
+        [TestCase("sprite")]
+        [TestCase("bridge")]
+        public void FeatureStartedOnTheMainThread_CreatesTheDispatcherThere(string feature)
+        {
+            MainThreadDispatcher.PrepareWorkerFirstUse();
+            SynchronizationContext.SetSynchronizationContext(new SynchronizationContext());
+
+            // The harness has no engine object to create: the attempt fails, and its stack shows where it was made.
+            var failure = Start(feature);
+            Assert.IsNotNull(failure, "the creation was attempted");
+            StringAssert.Contains(
+                nameof(MainThreadDispatcher.EnsureCreatedByMainThreadCaller), failure.GetBaseException().StackTrace);
+            Assert.AreEqual(0, _context.Posted.Count);
+        }
+
+        [TestCase("texture")]
+        [TestCase("sprite")]
+        [TestCase("bridge")]
+        public void FeatureStartedOnAWorkerOrOutsideAPlaySession_CreatesNothing(string feature)
+        {
+            Start(feature);
+            Assert.AreEqual(MainThreadDispatcherLifecycleState.Uninitialized, MainThreadDispatcher.LifecycleState,
+                "no Play session recorded a context");
+
+            MainThreadDispatcher.PrepareWorkerFirstUse();
+            OnWorker(() => Start(feature));
+            Assert.AreEqual(MainThreadDispatcherLifecycleState.Uninitialized, MainThreadDispatcher.LifecycleState);
+        }
+
         [Test]
         public void SessionReset_CreatesNoSingleton()
         {
@@ -158,13 +216,27 @@ namespace TurboHTTP.Tests.Performance
             MainThreadDispatcher.PrepareWorkerFirstUse();
             Field(typeof(TextureDecodeScheduler), "s_shared").SetValue(null, null);
 
-            Task decode = null;
-            OnWorker(() => decode = TextureDecodeScheduler.Shared.ScheduleAsync(
-                _ => throw new OperationCanceledException(), CancellationToken.None));
+            ScheduleDecodeFromAWorker();
 
             Assert.AreEqual(1, _context.Posted.Count, "the dispatcher is requested");
             Assert.AreEqual(1, MainThreadDispatcher.GetMetrics().Queue.ControlQueueDepth, "the subscription is queued");
-            Assert.Throws<AggregateException>(() => decode.Wait(TimeSpan.FromSeconds(10)));
+        }
+
+        [Test]
+        public void LowMemorySubscription_IsRequestedAgain_AfterARefusedDispatch()
+        {
+            Field(typeof(TextureDecodeScheduler), "s_shared").SetValue(null, null);
+
+            // No Play session yet: the dispatcher refuses the worker.
+            ScheduleDecodeFromAWorker();
+            Assert.AreEqual(0, MainThreadDispatcher.GetMetrics().Queue.ControlQueueDepth);
+
+            MainThreadDispatcher.PrepareWorkerFirstUse();
+            ScheduleDecodeFromAWorker();
+            Assert.AreEqual(1, MainThreadDispatcher.GetMetrics().Queue.ControlQueueDepth);
+
+            ScheduleDecodeFromAWorker();
+            Assert.AreEqual(1, MainThreadDispatcher.GetMetrics().Queue.ControlQueueDepth, "requested once");
         }
 
         // A new startup hook that runs in every player has to be added here on purpose.
@@ -186,6 +258,38 @@ namespace TurboHTTP.Tests.Performance
                     "UnityTempFileManager.CacheRootPath"
                 },
                 hooks);
+        }
+
+        // Returns the failure of the start, or null when it is still running or succeeded.
+        private static Exception Start(string feature)
+        {
+            try
+            {
+                if (feature == "bridge")
+                {
+                    _ = new UnityWebSocketBridge(DispatchProxy.Create<IWebSocketClient, NoOpClient>());
+                    return null;
+                }
+
+                using var client = new UHttpClient(new UHttpClientOptions { Transport = new MockTransport() });
+                Task load = feature == "sprite"
+                    ? client.GetSpriteAsync("https://example.test/a.png")
+                    : (Task)client.GetTextureAsync("https://example.test/a.png");
+                return load.Exception;
+            }
+            catch (Exception ex)
+            {
+                return ex;
+            }
+        }
+
+        // The decode itself is canceled at once: only the scheduling matters here.
+        private static void ScheduleDecodeFromAWorker()
+        {
+            Task decode = null;
+            OnWorker(() => decode = TextureDecodeScheduler.Shared.ScheduleAsync(
+                _ => throw new OperationCanceledException(), CancellationToken.None));
+            Assert.Throws<AggregateException>(() => decode.Wait(TimeSpan.FromSeconds(10)));
         }
 
         private static int LoadType(MethodInfo method)
@@ -263,6 +367,14 @@ namespace TurboHTTP.Tests.Performance
             var field = type.GetField(name, Statics);
             Assert.IsNotNull(field, type.Name + "." + name);
             return field;
+        }
+
+        public class NoOpClient : DispatchProxy
+        {
+            protected override object Invoke(MethodInfo targetMethod, object[] args)
+            {
+                return null;
+            }
         }
 
         // The dispatcher recognizes Unity's context by its type name.

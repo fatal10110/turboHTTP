@@ -1,10 +1,14 @@
 using System;
 using System.Collections;
+using System.Net;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
+using TurboHTTP.Core;
+using TurboHTTP.Testing;
 using TurboHTTP.Unity;
+using TurboHTTP.Unity.WebSocket;
 using UnityEngine;
 using UnityEngine.LowLevel;
 using UnityEngine.TestTools;
@@ -82,6 +86,77 @@ namespace TurboHTTP.Tests.UnityModule
             finally
             {
                 RestoreLiveDispatcher(oldHost);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator FeatureStartedOnTheMainThread_CreatesTheDispatcher_WithAContextReplacedLater(
+            [Values("texture", "sprite", "audio", "clip", "bridge")] string feature)
+        {
+            var oldHost = MainThreadDispatcher.Instance.gameObject;
+            var original = SynchronizationContext.Current;
+            using var client = new UHttpClient(new UHttpClientOptions { Transport = new MockTransport() });
+            using var response = new UHttpResponse(
+                HttpStatusCode.OK,
+                new HttpHeaders(),
+                new byte[64],
+                TimeSpan.Zero,
+                new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/clip.wav")));
+            yield return null;
+
+            try
+            {
+                ReplayStartup(oldHost);
+                oldHost = null;
+                AssertNothingCreated("right after startup");
+
+                Task load;
+                Task work;
+                try
+                {
+                    SynchronizationContext.SetSynchronizationContext(new SynchronizationContext());
+                    load = Start(feature, client, response);
+                    Assert.AreEqual(
+                        MainThreadDispatcherLifecycleState.Ready, MainThreadDispatcher.LifecycleState, feature);
+                    work = Task.Run(() => MainThreadDispatcher.ExecuteAsync(() => { }));
+                }
+                finally
+                {
+                    SynchronizationContext.SetSynchronizationContext(original);
+                }
+
+                for (var i = 0; i < FrameBound && !work.IsCompleted; i++)
+                    yield return null;
+                Assert.AreEqual(TaskStatus.RanToCompletion, work.Status, "a worker's dispatch runs");
+
+                // The empty or invalid body fails the load; it must end either way.
+                var bound = Time.realtimeSinceStartup + 30f;
+                while (!load.IsCompleted && Time.realtimeSinceStartup < bound)
+                    yield return null;
+                Assert.IsTrue(load.IsCompleted, feature + " load ended");
+                _ = load.Exception;
+            }
+            finally
+            {
+                RestoreLiveDispatcher(oldHost);
+            }
+        }
+
+        private static Task Start(string feature, UHttpClient client, UHttpResponse response)
+        {
+            switch (feature)
+            {
+                case "texture":
+                    return client.GetTextureAsync("https://example.test/a.png");
+                case "sprite":
+                    return client.GetSpriteAsync("https://example.test/a.png");
+                case "audio":
+                    return client.GetAudioClipAsync("https://example.test/a.wav", AudioClipType.WAV);
+                case "clip":
+                    return response.AsAudioClipAsync(AudioClipType.WAV);
+                default:
+                    new UnityWebSocketBridge(new ScriptedWebSocketClient()).Dispose();
+                    return Task.CompletedTask;
             }
         }
 

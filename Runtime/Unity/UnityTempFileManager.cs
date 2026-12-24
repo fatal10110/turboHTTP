@@ -207,7 +207,8 @@ namespace TurboHTTP.Unity
         /// Starts the removal of temp files left by sessions whose owner process is gone (a crashed or
         /// killed instance, or an earlier session of this process). Files of the current session and of
         /// another running instance of the same app, which shares the temp root, are kept. Runs once
-        /// per session, started by the first audio use and not at startup (#965), on the thread pool: this method returns before the files are deleted, and
+        /// per session, started by the first audio use and not at startup (#965), on the thread pool:
+        /// this method returns before the files are deleted, and
         /// <see cref="UnityTempFileManagerMetrics.StartupSweepDeleted"/> is updated when the sweep ends.
         /// </summary>
         public void EnsureStartupSweep()
