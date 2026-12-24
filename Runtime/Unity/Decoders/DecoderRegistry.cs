@@ -641,11 +641,13 @@ namespace TurboHTTP.Unity.Decoders
         /// </summary>
         /// <remarks>
         /// Bootstraps the registry when <see cref="Initialize"/> has not run, which seals registration. A decoder
-        /// that fails is logged as a warning and does not fail the returned task; a cancellation that a decoder
-        /// reports itself is treated the same way.
+        /// that fails is logged as a warning and does not fail the returned task. A cancellation counts as such a
+        /// failure unless <paramref name="cancellationToken"/> is canceled: then it cancels the returned task and
+        /// is not logged.
         /// </remarks>
         /// <param name="cancellationToken">
-        /// Passed to every decoder, and checked before each one: a canceled token ends the warmup there.
+        /// Passed to every decoder, and checked before each one. Once it is canceled, the warmup ends as canceled
+        /// when the running decoder reports the cancellation, or before the next decoder.
         /// </param>
         public static async Task WarmupImageDecodersAsync(CancellationToken cancellationToken = default)
         {
@@ -668,7 +670,7 @@ namespace TurboHTTP.Unity.Decoders
                 {
                     await decoder.WarmupAsync(cancellationToken).ConfigureAwait(false);
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (!(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
                 {
                     WarnPolicyDisabledOnce(
                         "image-warmup-" + decoder.Id,
@@ -683,11 +685,13 @@ namespace TurboHTTP.Unity.Decoders
         /// </summary>
         /// <remarks>
         /// Bootstraps the registry when <see cref="Initialize"/> has not run, which seals registration. A decoder
-        /// that fails is logged as a warning and does not fail the returned task; a cancellation that a decoder
-        /// reports itself is treated the same way.
+        /// that fails is logged as a warning and does not fail the returned task. A cancellation counts as such a
+        /// failure unless <paramref name="cancellationToken"/> is canceled: then it cancels the returned task and
+        /// is not logged.
         /// </remarks>
         /// <param name="cancellationToken">
-        /// Passed to every decoder, and checked before each one: a canceled token ends the warmup there.
+        /// Passed to every decoder, and checked before each one. Once it is canceled, the warmup ends as canceled
+        /// when the running decoder reports the cancellation, or before the next decoder.
         /// </param>
         public static async Task WarmupAudioDecodersAsync(CancellationToken cancellationToken = default)
         {
@@ -710,7 +714,7 @@ namespace TurboHTTP.Unity.Decoders
                 {
                     await decoder.WarmupAsync(cancellationToken).ConfigureAwait(false);
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (!(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
                 {
                     WarnPolicyDisabledOnce(
                         "audio-warmup-" + decoder.Id,
