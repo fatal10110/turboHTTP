@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core.Internal;
@@ -18,6 +19,7 @@ namespace TurboHTTP.Transport.Connection
     /// synthesized AAAA records. An IPv4 literal never reaches the resolver, so it is first tried
     /// as-is; only when that fails because the host has no IPv4 route is the prefix discovered and
     /// the synthesized addresses raced instead. Dual-stack and IPv4 networks therefore pay nothing.
+    /// <see cref="Nat64PrefixCache"/> spares later dials of a pool the failed attempt and the lookup.
     /// </remarks>
     internal static class Nat64AddressSynthesizer
     {
@@ -187,17 +189,50 @@ namespace TurboHTTP.Transport.Connection
         /// in discovery order; see <see cref="IsSynthesisAllowed(Nat64Prefix, IPAddress)"/>). Without such a prefix the
         /// original failure is rethrown unchanged.
         /// </summary>
+        /// <remarks>
+        /// With a <paramref name="cache"/> (#818) a literal it knows to have no IPv4 route goes to the
+        /// synthesized addresses at once, and another literal reuses the cached prefixes instead of a lookup.
+        /// Any failure of a connect through the cache drops the entry. A <see cref="SocketException"/> then
+        /// continues as without the cache, from the direct address. Any other failure is rethrown: the connect
+        /// deadline is spent, or the caller cancelled.
+        /// </remarks>
         internal static async Task<Socket> ConnectWithLiteralFallbackAsync(
             string host,
             IPAddress[] resolved,
             Func<IPAddress[], Task<Socket>> connect,
             Func<string, Task<IPAddress[]>> resolve,
-            CancellationToken ct)
+            CancellationToken ct,
+            Nat64PrefixCache cache = null)
         {
             if (connect == null) throw new ArgumentNullException(nameof(connect));
 
             if (!TryParseIpv4Literal(host, out var literal))
                 return await connect(resolved).ConfigureAwait(false);
+
+            // The attempt through the cache that failed in this dial, if any.
+            IPAddress[] failedCandidates = null;
+            ExceptionDispatchInfo cachedFailure = null;
+
+            if (cache != null)
+            {
+                var entry = cache.Find(literal, out var noIpv4Route);
+                if (noIpv4Route)
+                {
+                    var candidates = SynthesizeAllowed(entry.Prefixes, literal);
+                    try
+                    {
+                        return await connect(candidates).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        cache.Drop(entry);
+                        if (!(ex is SocketException) || ct.IsCancellationRequested)
+                            throw;
+                        failedCandidates = candidates;
+                        cachedFailure = ExceptionDispatchInfo.Capture(ex);
+                    }
+                }
+            }
 
             try
             {
@@ -207,23 +242,74 @@ namespace TurboHTTP.Transport.Connection
             {
                 // Link-local, multicast and broadcast literals are never synthesized under any prefix,
                 // so the ipv4only.arpa query is skipped for them.
-                var literalBytes = literal.GetAddressBytes();
-                if (IsNeverSynthesized(literalBytes))
+                if (IsNeverSynthesized(literal.GetAddressBytes()))
                     throw;
 
-                var prefixes = await DiscoverPrefixesAsync(resolve, ct).ConfigureAwait(false);
-                var synthesized = new List<IPAddress>(prefixes.Count);
-                for (int i = 0; i < prefixes.Count; i++)
+                // Prefixes another literal discovered: no lookup, unless they do not work for this one.
+                if (cache != null && cachedFailure == null)
                 {
-                    if (IsSynthesisAllowedCore(prefixes[i], literalBytes))
-                        synthesized.Add(Synthesize(prefixes[i], literal));
+                    var entry = cache.Find(literal, out _);
+                    var candidates = entry != null ? SynthesizeAllowed(entry.Prefixes, literal) : Array.Empty<IPAddress>();
+                    if (candidates.Length > 0)
+                    {
+                        try
+                        {
+                            var socket = await connect(candidates).ConfigureAwait(false);
+                            cache.RememberRoute(entry, literal);
+                            return socket;
+                        }
+                        catch (Exception cachedEx)
+                        {
+                            cache.Drop(entry);
+                            if (!(cachedEx is SocketException) || ct.IsCancellationRequested)
+                                throw;
+                            failedCandidates = candidates;
+                            cachedFailure = ExceptionDispatchInfo.Capture(cachedEx);
+                        }
+                    }
                 }
 
-                if (synthesized.Count == 0)
+                var prefixes = (await DiscoverPrefixesAsync(resolve, ct).ConfigureAwait(false)).ToArray();
+                var synthesized = SynthesizeAllowed(prefixes, literal);
+                if (synthesized.Length == 0)
                     throw;
 
-                return await connect(synthesized.ToArray()).ConfigureAwait(false);
+                // The network did not change: these addresses just failed, so their error is the result.
+                if (cachedFailure != null && SameAddresses(failedCandidates, synthesized))
+                    cachedFailure.Throw();
+
+                var connected = await connect(synthesized).ConfigureAwait(false);
+                cache?.Remember(prefixes, literal);
+                return connected;
             }
+        }
+
+        // The addresses of literal under every prefix that may carry it, in prefix order.
+        private static IPAddress[] SynthesizeAllowed(Nat64Prefix[] prefixes, IPAddress literal)
+        {
+            var literalBytes = literal.GetAddressBytes();
+            var synthesized = new List<IPAddress>(prefixes.Length);
+            for (int i = 0; i < prefixes.Length; i++)
+            {
+                if (IsSynthesisAllowedCore(prefixes[i], literalBytes))
+                    synthesized.Add(Synthesize(prefixes[i], literal));
+            }
+
+            return synthesized.ToArray();
+        }
+
+        // Order-insensitive (a resolver may rotate its answers); neither list holds duplicates.
+        private static bool SameAddresses(IPAddress[] left, IPAddress[] right)
+        {
+            if (left.Length != right.Length)
+                return false;
+            for (int i = 0; i < left.Length; i++)
+            {
+                if (Array.IndexOf(right, left[i]) < 0)
+                    return false;
+            }
+
+            return true;
         }
 
         /// <summary>
