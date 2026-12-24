@@ -199,6 +199,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   several `CacheInterceptor` instances. `MemoryCacheStorage` implements it.
 - `JsonWebSocketSerializer<T>(Func<T, string> serialize, Func<string, T> deserialize)`: a serializer of its own
   instead of the registered one.
+- `UHttpClient.WebSocketBridge(...)` (string or `Uri`, with or without a configure callback) connects like
+  `UHttpClient.WebSocket(...)` and returns `Task<UnityWebSocketBridge>`. To migrate, replace
+  `(UnityWebSocketBridge)await client.WebSocket(url)` with `await client.WebSocketBridge(url)`; `WebSocket(...)`
+  is unchanged and still returns `Task<IWebSocketClient>`.
 
 ### Fixed
 - `PooledBuffer<T>.Memory` throws `ObjectDisposedException` after `Dispose` in release builds.
