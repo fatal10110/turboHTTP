@@ -2,6 +2,7 @@ using System;
 using UnityEditor;
 using UnityEditor.Build;
 using UnityEditor.Build.Reporting;
+using UnityEditor.Compilation;
 
 namespace TurboHTTP.Editor
 {
@@ -19,7 +20,8 @@ namespace TurboHTTP.Editor
     /// without the define still packaged the .androidlib), so the gate uses
     /// <see cref="PluginImporter.SetIncludeInBuildDelegate"/>; the plugins' .meta files keep the same
     /// define as a constraint (it marks them as gated for <c>Tools~/ci/check_repo.py</c>). The delegate
-    /// is registered after every domain reload and again before each build. <see cref="BuildOptionsCapture"/>, a
+    /// is registered after every domain reload, on the package's own importers looked up by path, and
+    /// again before each build, on every matching importer in the project. <see cref="BuildOptionsCapture"/>, a
     /// <see cref="BuildPlayerProcessor"/>, records the extra defines Unity passes with each player
     /// build. Before the build, <see cref="OnPreprocessBuild"/> asks each gated importer whether it
     /// will be included and fails the build with a <see cref="BuildFailedException"/> naming the define
@@ -45,7 +47,7 @@ namespace TurboHTTP.Editor
 
         static TurboHttpBackgroundPluginGate()
         {
-            Register();
+            RegisterPackagePlugins(FindPackageAssetRoot(), Register);
         }
 
         // Run before Unity collects plugins, and before other TurboHTTP preprocessors except the WebGL guard.
@@ -73,7 +75,58 @@ namespace TurboHTTP.Editor
             ClearBuild();
         }
 
-        /// <summary>Installs the include delegate on every gated plugin importer in the project.</summary>
+        /// <summary>
+        /// Installs the include delegate on the gated plugins below <paramref name="packageAssetRoot"/>
+        /// without enumerating the project's plugins (#1015). Runs <paramref name="fullScan"/> and returns
+        /// its count when the root is unknown or a gated plugin has no importer there, for example because
+        /// it was moved out of the package folder or is not imported yet.
+        /// </summary>
+        internal static int RegisterPackagePlugins(string packageAssetRoot, Func<int> fullScan)
+        {
+            if (string.IsNullOrEmpty(packageAssetRoot))
+                return fullScan();
+
+            foreach (var gated in GatedPluginPaths)
+            {
+                if (!(AssetImporter.GetAtPath(packageAssetRoot + "/" + gated) is PluginImporter importer))
+                    return fullScan();
+
+                importer.SetIncludeInBuildDelegate(ShouldIncludeInBuild);
+            }
+
+            return GatedPluginPaths.Length;
+        }
+
+        /// <summary>
+        /// Project-relative folder the package lives in, below <c>Packages/</c> or <c>Assets/</c>, or
+        /// <see langword="null"/> when Unity does not know this assembly's definition file.
+        /// </summary>
+        internal static string FindPackageAssetRoot()
+        {
+            return PackageRootFromAsmdef(CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyName(
+                typeof(TurboHttpBackgroundPluginGate).Assembly.GetName().Name));
+        }
+
+        /// <summary>
+        /// The folder above the one holding <paramref name="asmdefPath"/> (<c>Editor/TurboHTTP.Editor.asmdef</c>
+        /// sits one level below the package root), or <see langword="null"/> when there is none.
+        /// </summary>
+        internal static string PackageRootFromAsmdef(string asmdefPath)
+        {
+            if (string.IsNullOrEmpty(asmdefPath))
+                return null;
+
+            var normalized = asmdefPath.Replace('\\', '/');
+            var file = normalized.LastIndexOf('/');
+            var folder = file > 0 ? normalized.LastIndexOf('/', file - 1) : -1;
+            return folder > 0 ? normalized.Substring(0, folder) : null;
+        }
+
+        /// <summary>
+        /// Installs the include delegate on every gated plugin importer in the project, copies outside the
+        /// package folder included. Enumerates every plugin importer, so only builds and the fallback of
+        /// <see cref="RegisterPackagePlugins"/> run it.
+        /// </summary>
         internal static int Register()
         {
             var registered = 0;
