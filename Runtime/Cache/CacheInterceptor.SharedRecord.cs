@@ -390,6 +390,7 @@ namespace TurboHTTP.Cache
             {
                 ExceptionDispatchInfo failure = null;
                 CacheEntry record = null;
+                cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
                     record = await _policy.Storage.GetAsync(recordKey, cancellationToken).ConfigureAwait(false);
@@ -411,6 +412,7 @@ namespace TurboHTTP.Cache
                 if (failure != null || record == null)
                     return failure;
 
+                cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
                     if (await _metadataStorage.TryReplaceAsync(recordKey, record, null, cancellationToken).ConfigureAwait(false))

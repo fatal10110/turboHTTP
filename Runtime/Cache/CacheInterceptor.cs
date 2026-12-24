@@ -240,8 +240,8 @@ namespace TurboHTTP.Cache
     /// </para>
     /// <para>
     /// Stores, stale-while-revalidate revalidations and unsafe-method invalidations continue in the background after
-    /// the response reaches the caller. <see cref="Dispose"/> cancels them; <see cref="DisposeAsync"/> also waits for
-    /// them (bounded) before it completes.
+    /// the response reaches the caller. <see cref="Dispose"/> cancels them, except the unsafe-method invalidations in a
+    /// storage this interceptor does not own; <see cref="DisposeAsync"/> also waits (bounded) for the work already running.
     /// </para>
     /// <para>
     /// Request <c>Cache-Control</c> directives (RFC 9111 section 5.2.1): <c>no-cache</c> (and <c>Pragma: no-cache</c>)
@@ -1088,8 +1088,9 @@ namespace TurboHTTP.Cache
         }
 
         // Queues the invalidation of uri in the requester's partition and, when that is not the shared one, in the
-        // shared partition too (#466). The removals run on the background token (#463): the non-error response has
-        // arrived, so RFC 9111 section 4.4 requires them whatever the caller does next; only dispose cancels them.
+        // shared partition too (#466). The non-error response has arrived, so RFC 9111 section 4.4 requires the removals
+        // whatever the caller does next (#463). Dispose cancels them only for an owned storage, which is disposed with
+        // this interceptor; any other one may serve the entries to another interceptor (#1870).
         // Each base key also records the invalidation time, which drops the store of a GET that started before it (#491).
         private void QueueUriInvalidation(Uri uri, string partitionToken, DateTime invalidatedAtUtc, List<Task> invalidations)
         {
@@ -1104,15 +1105,20 @@ namespace TurboHTTP.Cache
             DateTime invalidatedAtUtc,
             List<Task> invalidations)
         {
-            QueueBaseKeyInvalidation(BuildBaseKey(HttpMethod.GET, uri, partitionToken), invalidatedAtUtc, invalidations);
-            QueueBaseKeyInvalidation(BuildBaseKey(HttpMethod.HEAD, uri, partitionToken), invalidatedAtUtc, invalidations);
+            var removalToken = _ownsStorage ? _backgroundWorkToken : CancellationToken.None;
+            QueueBaseKeyInvalidation(
+                BuildBaseKey(HttpMethod.GET, uri, partitionToken), invalidatedAtUtc, invalidations, removalToken);
+            QueueBaseKeyInvalidation(
+                BuildBaseKey(HttpMethod.HEAD, uri, partitionToken), invalidatedAtUtc, invalidations, removalToken);
         }
 
-        // reportFailures: the task faults with the first failed storage call, after every removal was attempted.
+        // reportFailures: the task faults with the first failed storage call, after every removal was attempted, and its
+        // caller observes that. Otherwise storage faults are only logged.
         private void QueueBaseKeyInvalidation(
             string baseKey,
             DateTime invalidatedAtUtc,
             List<Task> invalidations,
+            CancellationToken cancellationToken,
             bool reportFailures = false)
         {
             // Before the removals: a store of another interceptor that they miss finds this time afterwards (#1837).
@@ -1120,11 +1126,12 @@ namespace TurboHTTP.Cache
             var invalidation = QueueMutationAsync(
                 baseKey,
                 static (owner, key, token, state) => owner.InvalidateBaseKeyCoreAsync(key, state != null, token),
-                _backgroundWorkToken,
+                cancellationToken,
                 reportFailures ? s_reportFailures : null);
-            // Owned by the background tracker too, so dispose waits for it after the caller stops waiting. Its
-            // faults reach the caller, which logs them; the tracker does not log them again.
-            QueueBackgroundWork(invalidation, null);
+            // Owned by the background tracker too, so dispose waits for it after the caller stops waiting. The tracker
+            // also logs an unexpected fault of an unsafe method's removals: they may outlive the request and, for a
+            // storage that is not owned, this interceptor.
+            QueueBackgroundWork(invalidation, reportFailures ? null : "invalidation");
             invalidations.Add(invalidation);
         }
 
@@ -1808,11 +1815,17 @@ namespace TurboHTTP.Cache
         }
 
         /// <summary>
-        /// Cancels background work (stores, stale-while-revalidate revalidations, invalidations) and returns without
-        /// waiting for it. A storage this interceptor created is disposed once that work has finished, or after
-        /// 5 seconds if it has not; use <see cref="DisposeAsync"/> to wait for that.
+        /// Cancels background work and returns without waiting for it. A storage this interceptor created is disposed once
+        /// that work has finished, or after 5 seconds if it has not; use <see cref="DisposeAsync"/> to wait for that.
         /// A storage the caller assigned to <see cref="CachePolicy.Storage"/> is owned by the caller and is not disposed.
         /// </summary>
+        /// <remarks>
+        /// Cancelled are stores, stale-while-revalidate revalidations, and the removals of <see cref="InvalidateAsync"/> and
+        /// <see cref="ClearAsync"/>. The removals for an unsafe method (POST, PUT, PATCH, DELETE) that got a non-error
+        /// response are cancelled only in a storage this interceptor owns and disposes. In any other storage, such as one the
+        /// caller assigned, they still run, also when that response arrives after the dispose, because another interceptor
+        /// may use the storage (RFC 9111 section 4.4).
+        /// </remarks>
         public void Dispose()
         {
             if (!TryBeginDispose())
@@ -1823,13 +1836,18 @@ namespace TurboHTTP.Cache
         }
 
         /// <summary>
-        /// Cancels background work (stores, stale-while-revalidate revalidations, invalidations) and completes once
-        /// that work has finished, or after 5 seconds if it has not, and a storage this
-        /// interceptor owns (the default storage its policy created) has been disposed. A storage the caller assigned to
-        /// <see cref="CachePolicy.Storage"/> is owned by the caller: dispose it after this completes so no background
-        /// store reaches a disposed storage.
+        /// Cancels the same background work as <see cref="Dispose"/> and completes once all background work has finished,
+        /// or after 5 seconds if it has not, and a storage this interceptor owns (the default storage its policy created)
+        /// has been disposed.
         /// Calling it again, or after <see cref="Dispose"/>, returns the same completion.
         /// </summary>
+        /// <remarks>
+        /// A storage the caller assigned to <see cref="CachePolicy.Storage"/> is owned by the caller: dispose it after this
+        /// completes so no background store reaches a disposed storage. The removals for an unsafe method that are running
+        /// in such a storage are not cancelled but waited for, within the same 5 seconds. An unsafe request that has no
+        /// response yet is not waited for: its removals reach the storage when the response arrives, so let those requests
+        /// finish too before disposing the storage.
+        /// </remarks>
         /// <returns>A task that completes when the interceptor has finished disposing.</returns>
         public ValueTask DisposeAsync()
         {
@@ -1839,8 +1857,8 @@ namespace TurboHTTP.Cache
             return new ValueTask(_disposeCompletion.Task);
         }
 
-        // The longest time dispose waits for background work before it disposes a storage this interceptor created. The
-        // work is cancelled first, so it normally finishes well before.
+        // The longest time dispose waits for background work before it disposes a storage this interceptor created. Work on
+        // such a storage is cancelled first, so it normally finishes well before.
         internal static readonly TimeSpan DefaultDisposeDrainTimeout = TimeSpan.FromSeconds(5);
 
         // Bound of CacheInvalidationTimes (#491).
@@ -2383,7 +2401,8 @@ namespace TurboHTTP.Cache
         }
 
         // Every key is attempted: one failed removal must not leave the remaining variants stored (#462). Returns the
-        // first failure, or null.
+        // first failure, or null. The token is checked here too: a storage that ignores it may return from a call only
+        // after dispose stopped waiting and disposed the storage (#1870).
         private async Task<ExceptionDispatchInfo> RemoveInvalidatedKeysAsync(
             IEnumerable<string> storageKeys,
             CancellationToken cancellationToken)
@@ -2391,6 +2410,7 @@ namespace TurboHTTP.Cache
             ExceptionDispatchInfo failure = null;
             foreach (var key in storageKeys)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
                     await _policy.Storage.RemoveAsync(key, cancellationToken).ConfigureAwait(false);

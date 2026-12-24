@@ -18,17 +18,15 @@ namespace TurboHTTP.Cache
         {
             var invalidationTargets = CollectInvalidationTargets(requestUri, responseHeaders ?? HttpHeaders.Empty);
 
-            // RFC 9111 section 4.4: the non-error response is in hand, so every invalidation is queued now on the
-            // background token (#463) and runs even if the caller cancels; cancellationToken only stops this request
-            // waiting for it. Later lookups and stores of each key still queue behind its invalidation.
+            // RFC 9111 section 4.4: the non-error response is in hand, so every invalidation is queued now as background
+            // work (#463) and runs even if the caller cancels; cancellationToken only stops this request waiting for it.
+            // Later lookups and stores of each key still queue behind its invalidation.
             var invalidatedAtUtc = GetUtcNow();
             var invalidations = new List<Task>(invalidationTargets.Count * 4);
             for (int i = 0; i < invalidationTargets.Count; i++)
                 QueueUriInvalidation(invalidationTargets[i], partitionToken, invalidatedAtUtc, invalidations);
 
-            var allInvalidations = Task.WhenAll(invalidations);
-            await WaitForCompletionAsync(allInvalidations, cancellationToken).ConfigureAwait(false);
-            await allInvalidations.ConfigureAwait(false);
+            await WaitForCallerAsync(Task.WhenAll(invalidations), cancellationToken).ConfigureAwait(false);
 
             context.RecordEvent("CacheInvalidated", new Dictionary<string, object>
             {
