@@ -71,7 +71,8 @@ namespace TurboHTTP.Testing
 
             /// <summary>
             /// Returns <c>false</c> when <paramref name="body"/> is not a JSON text within the limits; otherwise
-            /// <paramref name="redacted"/> is the new body, or <c>null</c> when no field is sensitive.
+            /// <paramref name="redacted"/> is the new body, or <c>null</c> when no field is sensitive, the replaced
+            /// ones of a repeated name included.
             /// </summary>
             /// <param name="body">The body.</param>
             /// <param name="policy">Decides which names are sensitive.</param>
@@ -89,7 +90,7 @@ namespace TurboHTTP.Testing
                     return false;
 
                 redactor.Write();
-                if (!redactor._changed)
+                if (!redactor._changed && !redactor.HasReplacedSensitiveMember())
                     return true;
 
                 var output = new byte[redactor._length];
@@ -127,6 +128,33 @@ namespace TurboHTTP.Testing
                 MoveToStart();
                 SkipWhitespace();
                 WriteValue();
+            }
+
+            // Whether a member that a later one of the same name replaces is, or holds, a sensitive field: keeping the
+            // received bytes would keep its value (#1845). Only after a Write that found no sensitive field: then
+            // every sensitive name of the text is in such a member, and one pass over all names finds it.
+            private bool HasReplacedSensitiveMember()
+            {
+                if (_supersededBy == null)
+                    return false;
+
+                MoveToStart();
+                while (_position < _end)
+                {
+                    if (_body[_position] != '"')
+                    {
+                        _position++;
+                        continue;
+                    }
+
+                    int text = _position;
+                    SkipValue();
+                    SkipWhitespace();
+                    if (Peek() == ':' && IsSensitiveName(text))
+                        return true;
+                }
+
+                return false;
             }
 
             // RFC 8259 section 8.1: one leading byte-order mark is ignored.

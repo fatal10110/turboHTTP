@@ -93,6 +93,40 @@ namespace TurboHTTP.Tests.Testing
             AssertRecordingHasNoSecrets(AccessSecret, RefreshSecret, IdTokenSecret);
         }
 
+        // #1845: a later member of the same name replaces an earlier one (RFC 8259 section 4), whose sensitive fields
+        // must not stay in the file because no field of the written body is sensitive.
+        [TestCase("{\"data\":{\"token\":\"$\"},\"data\":1}", "{\"data\":1}")]
+        [TestCase("{\"data\":0,\"data\":[1,{\"a\":{\"\\u0074oken\" : \"$\"}}],\"d\\u0061ta\":\"x\"}", "{\"data\":\"x\"}")]
+        [TestCase("[ {\"o\":{\"i\":{\"password\":\"$\"},\"i\":2},\"t\":\"token\"} ]", "[{\"o\":{\"i\":2},\"t\":\"token\"}]")]
+        [TestCase("{\"data\":{\"x\":{\"token\":\"$\"},\"x\":1},\"data\":{\"y\":2}}", "{\"data\":{\"y\":2}}")]
+        public void SensitiveFieldInReplacedDuplicateMember_IsNotRecorded(string template, string stored)
+        {
+            var body = template.Replace("$", AccessSecret);
+            var forwarded = RecordTokenExchange("application/json", body, "application/json", body);
+
+            Assert.AreEqual(body, forwarded, "the caller still gets the received response");
+            AssertRecordingHasNoSecrets(AccessSecret);
+            var bodies = Regex.Matches(DecodedRecording(), "^" + Regex.Escape(stored) + "$", RegexOptions.Multiline);
+            Assert.AreEqual(2, bodies.Count, "both bodies are stored without the replaced member");
+
+            using var replay = new RecordReplayTransport(
+                null,
+                new RecordReplayTransportOptions { Mode = RecordReplayMode.Replay, RecordingPath = _path });
+            var replayed = Dispatch(replay, TokenRequest("application/json", template.Replace("$", "other")));
+            Assert.IsNull(replayed.Error, "the key does not depend on the replaced secret");
+            Assert.AreEqual(stored, replayed.Body);
+        }
+
+        [TestCase("{ \"data\":{\"id\":1}, \"data\":\"token\" }")]
+        [TestCase("{ \"a\":[\"token\",\"password\"], \"a\":{\"b\":\"token\"} }")]
+        public void DuplicateMembersWithoutSensitiveField_AreStoredAsReceived(string body)
+        {
+            RecordTokenExchange("application/json", body, "application/json", body);
+
+            var bodies = Regex.Matches(DecodedRecording(), "^" + Regex.Escape(body) + "$", RegexOptions.Multiline);
+            Assert.AreEqual(2, bodies.Count);
+        }
+
         [Test]
         public void UnparseableJsonBody_IsNotRecordedRaw()
         {
@@ -208,17 +242,21 @@ namespace TurboHTTP.Tests.Testing
                 inner,
                 new RecordReplayTransportOptions { Mode = RecordReplayMode.Record, RecordingPath = _path });
 
-            var headers = new HttpHeaders();
-            headers.Set("Content-Type", requestContentType);
-            var request = new UHttpRequest(
-                HttpMethod.POST,
-                new Uri("https://auth.example.test/token"),
-                headers,
-                Encoding.UTF8.GetBytes(requestBody));
-            var result = Dispatch(transport, request);
+            var result = Dispatch(transport, TokenRequest(requestContentType, requestBody));
             Assert.IsNull(result.Error);
             transport.SaveRecordings();
             return result.Body;
+        }
+
+        private static UHttpRequest TokenRequest(string contentType, string body)
+        {
+            var headers = new HttpHeaders();
+            headers.Set("Content-Type", contentType);
+            return new UHttpRequest(
+                HttpMethod.POST,
+                new Uri("https://auth.example.test/token"),
+                headers,
+                Encoding.UTF8.GetBytes(body));
         }
 
         private static DispatchResult Dispatch(RecordReplayTransport transport, UHttpRequest request)
