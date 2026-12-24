@@ -23,6 +23,8 @@ namespace TurboHTTP.Tests.Cache
         private int _replaceAttempts;
         private Func<Task> _beforeBodyRead;
         private Func<Task> _beforeReplace;
+        private Func<Task> _beforeSet;
+        private Func<Task> _afterSet;
 
         internal int MetadataReads => Volatile.Read(ref _metadataReads);
 
@@ -49,6 +51,20 @@ namespace TurboHTTP.Tests.Cache
         {
             set => Volatile.Write(ref _beforeReplace, value);
         }
+
+        /// <summary>Runs once, before the next response is stored.</summary>
+        internal Func<Task> BeforeSet
+        {
+            set => Volatile.Write(ref _beforeSet, value);
+        }
+
+        /// <summary>Runs once, after the next response is stored and before the interceptor learns of it.</summary>
+        internal Func<Task> AfterSet
+        {
+            set => Volatile.Write(ref _afterSet, value);
+        }
+
+        internal bool SetHooksRan => Volatile.Read(ref _beforeSet) == null && Volatile.Read(ref _afterSet) == null;
 
         internal bool BeforeReplaceRan => Volatile.Read(ref _beforeReplace) == null;
 
@@ -88,10 +104,18 @@ namespace TurboHTTP.Tests.Cache
             return !RefuseReplacements && await _inner.TryReplaceAsync(key, expected, replacement, cancellationToken);
         }
 
-        public Task SetAsync(string key, CacheEntry entry, CancellationToken cancellationToken = default)
+        public async Task SetAsync(string key, CacheEntry entry, CancellationToken cancellationToken = default)
         {
+            var before = Interlocked.Exchange(ref _beforeSet, null);
+            if (before != null)
+                await before();
+
             LastStoredKey = key;
-            return _inner.SetAsync(key, entry, cancellationToken);
+            await _inner.SetAsync(key, entry, cancellationToken);
+
+            var after = Interlocked.Exchange(ref _afterSet, null);
+            if (after != null)
+                await after();
         }
 
         public Task RemoveAsync(string key, CancellationToken cancellationToken = default)
@@ -115,10 +139,24 @@ namespace TurboHTTP.Tests.Cache
     {
         private static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(10);
         private int _answers;
+        private Func<Task> _beforeAnswer;
 
         internal ProbeOrigin()
         {
-            Transport = new MockTransport((request, context, cancellationToken) => Task.FromResult(Answer(request)));
+            Transport = new MockTransport(async (request, context, cancellationToken) =>
+            {
+                var hook = Interlocked.Exchange(ref _beforeAnswer, null);
+                if (hook != null)
+                    await hook();
+
+                return Answer(request);
+            });
+        }
+
+        /// <summary>Runs once, while the next request that reaches the origin is in flight.</summary>
+        internal Func<Task> BeforeAnswer
+        {
+            set => Volatile.Write(ref _beforeAnswer, value);
         }
 
         internal MockTransport Transport { get; }
@@ -145,6 +183,11 @@ namespace TurboHTTP.Tests.Cache
             if (acceptEncoding != null)
                 request.Headers.Set("Accept-Encoding", acceptEncoding);
 
+            return await SendAsync(cache, request);
+        }
+
+        internal async Task<UHttpResponse> SendAsync(CacheInterceptor cache, UHttpRequest request)
+        {
             var response = await new TestInterceptorPipeline(new[] { cache }, Transport)
                 .ExecuteAsync(request, new RequestContext(request));
             var deadline = DateTime.UtcNow + DrainTimeout;

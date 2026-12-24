@@ -102,6 +102,8 @@
     <UnitHelper Include="$(RepoRoot)Tests/Runtime/BoundedShutdown.cs" />
     <!-- Installs its own managed Debug.unityLogger.logHandler, so no warning reaches the engine (#1004). -->
     <UnitHelper Include="$(RepoRoot)Tests/Runtime/Files/TempFileWarningLockTests.cs" />
+    <!-- Same: a managed log handler records the warmup warnings (#1856). -->
+    <UnitHelper Include="$(RepoRoot)Tests/Runtime/Decoders/DecoderWarmupCancellationTests.cs" />
   </ItemGroup>
 
   <!-- Selection: every Tests/Runtime file outside UnitExclude whose text mentions none of UnityEngine, UnityEditor, UnityTest. -->

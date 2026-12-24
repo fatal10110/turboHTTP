@@ -329,7 +329,10 @@ namespace TurboHTTP.Unity
         /// Warms up the registered managed image decoders; the same as
         /// <see cref="DecoderRegistry.WarmupImageDecodersAsync"/>. It does not use the decode queue.
         /// </summary>
-        /// <param name="cancellationToken">Stops the warmup before the next decoder.</param>
+        /// <param name="cancellationToken">
+        /// Passed to every decoder, and checked before each one. Once it is canceled, the warmup ends as canceled
+        /// when the running decoder reports the cancellation, or before the next decoder.
+        /// </param>
         public Task WarmupAsync(CancellationToken cancellationToken = default)
         {
             return DecoderRegistry.WarmupImageDecodersAsync(cancellationToken);

@@ -11,8 +11,8 @@ namespace TurboHTTP.Tests.Transport
 {
     /// <summary>
     /// #845: a pending SAEA read or write allocates nothing once warm, with a cancellable token too. Compiled
-    /// for .NET only, where <c>GC.GetTotalAllocatedBytes</c> is exact across threads (a pending operation
-    /// completes on another one).
+    /// for .NET only, where <see cref="FlowAllocations"/> is exact across threads (a pending operation completes
+    /// on another one) and blind to the test host's own threads (#1854).
     /// </summary>
     [TestFixture]
     public class SaeaAllocationTests
@@ -24,26 +24,102 @@ namespace TurboHTTP.Tests.Transport
         // Enough that a round's fixed cost (the state machine of the test's own loop) is a byte or two per operation.
         private const int OperationsPerRound = 200;
 
+        // Far more than the budget allows a round, so a counter that sees other threads fails every round.
+        private const long ForeignBytesPerRound = 1024 * 1024;
+        private static object s_allocated;
+
         [TestCase(true, true)]
         [TestCase(true, false)]
         [TestCase(false, true)]
         [TestCase(false, false)]
         public void PendingRead_AllocatesNothing(bool selectorPlatform, bool cancellable)
         {
+            AssertAllocatesNothing("read", MeasureReads(selectorPlatform, cancellable));
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void PendingWrite_AllocatesNothing(bool cancellable)
+        {
+            AssertAllocatesNothing("write", MeasureWrites(cancellable));
+        }
+
+        // #1854: the test host may allocate through every round.
+        [Test]
+        public void PendingRead_WhileAnotherThreadAllocates_AllocatesNothing()
+        {
+            using var foreign = new AllocatingThread();
+            AssertAllocatesNothing("read", MeasureReads(selectorPlatform: true, cancellable: true, foreign: foreign));
+        }
+
+        [Test]
+        public void PendingWrite_WhileAnotherThreadAllocates_AllocatesNothing()
+        {
+            using var foreign = new AllocatingThread();
+            AssertAllocatesNothing("write", MeasureWrites(cancellable: true, foreign: foreign));
+        }
+
+        // The gate's own check: one object per operation, on the starting or on the completing side, is over the budget.
+        [TestCase(true)]
+        [TestCase(false)]
+        public void PendingRead_OneObjectPerRead_IsOverTheBudget(bool completing)
+        {
+            var rounds = MeasureReads(selectorPlatform: true, cancellable: true, prepare: channel =>
+            {
+                if (completing)
+                    channel.TestHookBeforeReceiveCopy = AllocateOneObject;
+                else
+                    channel.TestHookActivated = AllocateOneObject;
+            });
+
+            Assert.GreaterOrEqual(rounds.BytesPerUnit, SmallestObjectBytes, rounds.Describe());
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void PendingWrite_OneObjectPerWrite_IsOverTheBudget(bool completing)
+        {
+            var rounds = MeasureWrites(cancellable: true, prepare: channel =>
+            {
+                if (completing)
+                    channel.TestHookSendResult = AllocateOneObject;
+                else
+                    channel.TestHookActivated = AllocateOneObject;
+            });
+
+            Assert.GreaterOrEqual(rounds.BytesPerUnit, SmallestObjectBytes, rounds.Describe());
+        }
+
+        private static void AllocateOneObject() => Volatile.Write(ref s_allocated, new object());
+
+        private static void AssertAllocatesNothing(string operation, AllocationRounds rounds)
+        {
+            TestContext.WriteLine($"[#845] bytes per pending {operation}: {rounds.BytesPerUnit}, {rounds.Describe()}");
+            // Less than one object per operation: a round has the fixed cost of the test's own loop.
+            Assert.Less(rounds.BytesPerUnit, SmallestObjectBytes, $"bytes per pending {operation}: {rounds.Describe()}");
+        }
+
+        private static AllocationRounds MeasureReads(
+            bool selectorPlatform, bool cancellable, AllocatingThread foreign = null, Action<SaeaSocketChannel> prepare = null)
+        {
             bool savedOrder = SaeaSocketChannel.ShutdownBeforeClose;
             SaeaSocketChannel.ShutdownBeforeClose = selectorPlatform;
             try
             {
+                var rounds = new AllocationRounds();
                 AssertAsync.Run(async () =>
                 {
                     using var pair = await LoopbackPair.CreateAsync().ConfigureAwait(false);
-                    using var stream = new SaeaStream(new SaeaSocketChannel(pair.Client));
+                    var channel = new SaeaSocketChannel(pair.Client);
+                    using var stream = new SaeaStream(channel);
+                    prepare?.Invoke(channel);
                     using var cts = new CancellationTokenSource();
                     var token = cancellable ? cts.Token : CancellationToken.None;
                     var message = new byte[128];
                     var target = new byte[1024];
-                    await MeasureAsync("read", count => ReadAsync(pair.Server, message, stream, target, token, count)).ConfigureAwait(false);
+                    await MeasureAsync(rounds, foreign, count => ReadAsync(pair.Server, message, stream, target, token, count)).ConfigureAwait(false);
                 }, Guard);
+                return rounds;
             }
             finally
             {
@@ -51,38 +127,38 @@ namespace TurboHTTP.Tests.Transport
             }
         }
 
-        [TestCase(true)]
-        [TestCase(false)]
-        public void PendingWrite_AllocatesNothing(bool cancellable)
+        private static AllocationRounds MeasureWrites(
+            bool cancellable, AllocatingThread foreign = null, Action<SaeaSocketChannel> prepare = null)
         {
+            var rounds = new AllocationRounds();
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync(bufferSize: 64 * 1024).ConfigureAwait(false);
-                using var stream = new SaeaStream(new SaeaSocketChannel(pair.Client));
+                var channel = new SaeaSocketChannel(pair.Client);
+                using var stream = new SaeaStream(channel);
+                prepare?.Invoke(channel);
                 using var cts = new CancellationTokenSource();
                 var token = cancellable ? cts.Token : CancellationToken.None;
                 // More than both socket buffers hold, in several chunks, so a chunk of every write goes pending.
                 var message = new byte[512 * 1024];
                 var sink = new byte[64 * 1024];
-                await MeasureAsync("write", count => WriteAsync(pair.Server, sink, stream, message, token, count)).ConfigureAwait(false);
+                await MeasureAsync(rounds, foreign, count => WriteAsync(pair.Server, sink, stream, message, token, count)).ConfigureAwait(false);
             }, Guard);
+            return rounds;
         }
 
-        private static async Task MeasureAsync(string operation, Func<int, Task> run)
+        private static async Task MeasureAsync(AllocationRounds rounds, AllocatingThread foreign, Func<int, Task> run)
         {
+            var flow = FlowAllocations.Start();
             await run(Warmup).ConfigureAwait(false);
 
-            var rounds = new AllocationRounds();
             for (int round = 0; round < Rounds; round++)
             {
-                long start = GC.GetTotalAllocatedBytes(precise: true);
+                long start = flow.Read();
                 await run(OperationsPerRound).ConfigureAwait(false);
-                rounds.AddRound(GC.GetTotalAllocatedBytes(precise: true) - start, OperationsPerRound);
+                foreign?.WaitForBurst(ForeignBytesPerRound);
+                rounds.AddRound(flow.Read() - start, OperationsPerRound);
             }
-
-            TestContext.WriteLine($"[#845] bytes per pending {operation}: {rounds.BytesPerUnit}, {rounds.Describe()}");
-            // Less than one object per operation: the runtime's own threads add a few bytes to some rounds.
-            Assert.Less(rounds.BytesPerUnit, SmallestObjectBytes, $"bytes per pending {operation}: {rounds.Describe()}");
         }
 
         private static async Task ReadAsync(

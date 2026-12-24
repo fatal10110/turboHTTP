@@ -352,18 +352,9 @@ namespace TurboHTTP.Cache
             new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
         // Ticks; Interlocked (a 64-bit field on 32-bit IL2CPP). Replaced only by tests.
         private long _disposeDrainTimeoutTicks = DefaultDisposeDrainTimeout.Ticks;
-        // RFC 9111 section 4.4 (#491): when each base key was last invalidated by an unsafe method, guarded by
-        // _invalidationLock. A store whose request started before that time is dropped. Bounded by
-        // MaxTrackedInvalidations: when full it is cleared and _invalidationFloorUtc (the latest invalidation it held)
-        // applies to every base key instead.
-        private readonly object _invalidationLock = new object();
-        private readonly Dictionary<string, DateTime> _invalidatedAtUtc = new Dictionary<string, DateTime>(StringComparer.Ordinal);
-        private DateTime _invalidationFloorUtc = DateTime.MinValue;
-        private DateTime _latestInvalidationUtc = DateTime.MinValue;
-        // The same two times for the all-partitions marks of InvalidateAsync only, which also decide lookups (#498): an
-        // unsafe request must not make the entries of other partitions unusable when the table overflows.
-        private DateTime _allPartitionsFloorUtc = DateTime.MinValue;
-        private DateTime _latestAllPartitionsInvalidationUtc = DateTime.MinValue;
+        // When each base key was last invalidated (#491): a store whose request started before that time is dropped.
+        // Shared with the other interceptors over the same ICacheMetadataStorage object (#1837).
+        private readonly CacheInvalidationTimes _invalidations;
         // Given the announced body length, or null when it is unknown. Replaced only by tests.
         private Func<long?, IStreamingCacheAccumulator> _streamingAccumulatorFactory =
             static bodyLength => ExactLengthStreamingCacheAccumulator.Supports(bodyLength)
@@ -518,11 +509,14 @@ namespace TurboHTTP.Cache
         {
             public readonly CacheEntry Entry;
             public readonly string Signature;
+            // When the request that Entry answers (or that validated it) was sent; null when unknown.
+            public readonly DateTime? RequestTimeUtc;
 
-            public PreparedCacheEntry(CacheEntry entry, string signature)
+            public PreparedCacheEntry(CacheEntry entry, string signature, DateTime? requestTimeUtc = null)
             {
                 Entry = entry;
                 Signature = signature;
+                RequestTimeUtc = requestTimeUtc;
             }
         }
 
@@ -645,6 +639,7 @@ namespace TurboHTTP.Cache
             _maxStorageBodyBytes = ResolveMaxStorageBodyBytes(snapshot);
             _policy = snapshot;
             _metadataStorage = snapshot.Storage as ICacheMetadataStorage;
+            _invalidations = CacheInvalidationTimes.For(_metadataStorage);
             _ownsStorage = policy.TryClaimCreatedStorage(snapshot.Storage) || ownsStorage;
 
             _backgroundWorkToken = _backgroundWorkCancellation.Token;
@@ -1120,7 +1115,8 @@ namespace TurboHTTP.Cache
             List<Task> invalidations,
             bool reportFailures = false)
         {
-            RecordInvalidation(baseKey, invalidatedAtUtc);
+            // Before the removals: a store of another interceptor that they miss finds this time afterwards (#1837).
+            _invalidations.Record(baseKey, invalidatedAtUtc);
             var invalidation = QueueMutationAsync(
                 baseKey,
                 static (owner, key, token, state) => owner.InvalidateBaseKeyCoreAsync(key, state != null, token),
@@ -1130,54 +1126,6 @@ namespace TurboHTTP.Cache
             // faults reach the caller, which logs them; the tracker does not log them again.
             QueueBackgroundWork(invalidation, null);
             invalidations.Add(invalidation);
-        }
-
-        private void RecordInvalidation(string baseKey, DateTime invalidatedAtUtc)
-        {
-            lock (_invalidationLock)
-            {
-                if (_invalidatedAtUtc.Count >= MaxTrackedInvalidations && !_invalidatedAtUtc.ContainsKey(baseKey))
-                {
-                    // Bounded: the floor stands in for every cleared key. It can only drop more stores, never keep
-                    // one that precedes an invalidation.
-                    ClearInvalidationTableUnsafe();
-                }
-
-                if (!_invalidatedAtUtc.TryGetValue(baseKey, out var previous) || previous < invalidatedAtUtc)
-                    _invalidatedAtUtc[baseKey] = invalidatedAtUtc;
-                if (_latestInvalidationUtc < invalidatedAtUtc)
-                    _latestInvalidationUtc = invalidatedAtUtc;
-            }
-        }
-
-        private void ClearInvalidationTableUnsafe()
-        {
-            _invalidationFloorUtc = _latestInvalidationUtc;
-            _allPartitionsFloorUtc = _latestAllPartitionsInvalidationUtc;
-            _invalidatedAtUtc.Clear();
-        }
-
-        // RFC 9111 section 4.4 (#491): a response to a request that started before the last invalidation of its base key
-        // may predate the unsafe change, so storing it would bring the invalidated representation back. A request stamped
-        // in the same clock tick as the invalidation has an unknown order, so it is treated as preceding it (<=): the
-        // conservative choice only skips a store, it never keeps an invalidated representation.
-        private bool PrecedesInvalidation(string baseKey, DateTime requestTimeUtc)
-        {
-            var allPartitionsKey = BuildAllPartitionsKey(baseKey);
-            lock (_invalidationLock)
-            {
-                if (allPartitionsKey != null
-                    && _invalidatedAtUtc.TryGetValue(allPartitionsKey, out var allInvalidatedAtUtc)
-                    && requestTimeUtc <= allInvalidatedAtUtc)
-                {
-                    return true;
-                }
-
-                if (_invalidationFloorUtc != DateTime.MinValue && requestTimeUtc <= _invalidationFloorUtc)
-                    return true;
-
-                return _invalidatedAtUtc.TryGetValue(baseKey, out var invalidatedAtUtc) && requestTimeUtc <= invalidatedAtUtc;
-            }
         }
 
         private async Task<CacheLookupResult> TryLookupAsync(
@@ -1395,7 +1343,7 @@ namespace TurboHTTP.Cache
                 trailers: trailers,
                 ownedHeaders: headers).WithMonotonicAnchor(_utcNow(), _monotonicTimestamp());
 
-            return new PreparedCacheEntry(entry, signature);
+            return new PreparedCacheEntry(entry, signature, requestTimeUtc);
         }
 
         /// <summary>
@@ -1895,7 +1843,7 @@ namespace TurboHTTP.Cache
         // work is cancelled first, so it normally finishes well before.
         internal static readonly TimeSpan DefaultDisposeDrainTimeout = TimeSpan.FromSeconds(5);
 
-        // Bound of _invalidatedAtUtc (#491).
+        // Bound of CacheInvalidationTimes (#491).
         internal const int MaxTrackedInvalidations = 1024;
 
         private bool TryBeginDispose()
@@ -2087,7 +2035,7 @@ namespace TurboHTTP.Cache
                     return;
 
                 // Runs after every invalidation of this key queued before it (#491).
-                if (requestTimeUtc.HasValue && PrecedesInvalidation(baseKey, requestTimeUtc.Value))
+                if (requestTimeUtc.HasValue && _invalidations.Precedes(baseKey, requestTimeUtc.Value))
                     return;
 
                 var statusCodeForStorage = (HttpStatusCode)statusCode;
@@ -2204,35 +2152,26 @@ namespace TurboHTTP.Cache
             if (!ShouldStoreVariant(baseKey, prepared.Signature, prepared.Entry.Key))
                 return;
 
+            if (shared != null)
+            {
+                await StoreSharedEntryAsync(baseKey, prepared, shared, recordSynced, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
             await _policy.Storage
                 .SetAsync(prepared.Entry.Key, prepared.Entry, cancellationToken)
                 .ConfigureAwait(false);
-            shared?.MarkStored(baseKey, prepared);
             var evictedVariant = RegisterStoredVariant(
                 baseKey, prepared.Signature, prepared.Entry.Key, recordSynced, out var recreated);
             if (evictedVariant != null)
-                await RemoveEvictedVariantAsync(evictedVariant, shared).ConfigureAwait(false);
+                await RemoveEvictedVariantAsync(evictedVariant, shared: null).ConfigureAwait(false);
 
-            var supersededRemoved = await RemoveSupersededVariantsAsync(baseKey, prepared.Signature, shared).ConfigureAwait(false);
+            var supersededRemoved = await RemoveSupersededVariantsAsync(baseKey, prepared.Signature, shared: null)
+                .ConfigureAwait(false);
 
             // Rewritten on every Vary store, not only when the list changes, so an LRU store keeps the record at
             // least as recent as the variant it lists. A re-created bucket (#1387) replaces the record too: the
             // variants the old record lists are queued for removal.
-            if (shared != null)
-            {
-                if ((prepared.Signature.Length != 0 || evictedVariant != null || supersededRemoved)
-                    && !await ReplaceSharedRecordAsync(baseKey, shared).ConfigureAwait(false)
-                    && prepared.Signature.Length != 0
-                    // Another interceptor over this storage could not find the variant to invalidate it (RFC 9111
-                    // section 4.4), so it is not kept.
-                    && await TryRemoveSharedVariantAsync(prepared.Entry.Key, shared).ConfigureAwait(false))
-                {
-                    UnregisterStoredVariant(baseKey, prepared.Entry.Key);
-                }
-
-                return;
-            }
-
             if (recordSynced && (prepared.Signature.Length != 0 || evictedVariant != null || recreated || supersededRemoved))
                 await WriteVariantRecordAsync(baseKey).ConfigureAwait(false);
         }
@@ -2296,7 +2235,7 @@ namespace TurboHTTP.Cache
         private Task RemoveEvictedVariantAsync(string evictedVariant, SharedVariantRecord shared)
         {
             return shared != null
-                ? TryRemoveSharedVariantAsync(evictedVariant, shared)
+                ? TryRemoveSharedVariantAsync(evictedVariant, shared, _backgroundWorkToken)
                 : _policy.Storage.RemoveAsync(evictedVariant, _backgroundWorkToken);
         }
 
@@ -2731,7 +2670,7 @@ namespace TurboHTTP.Cache
             || Monitor.IsEntered(_indexLock)
             || Monitor.IsEntered(_backgroundRevalidationLock)
             || Monitor.IsEntered(_backgroundWorkLock)
-            || Monitor.IsEntered(_invalidationLock);
+            || _invalidations.IsLockHeld;
 
         internal int PendingMutationCount
         {

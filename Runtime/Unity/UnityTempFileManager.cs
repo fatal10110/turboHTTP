@@ -4,6 +4,7 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
@@ -793,43 +794,118 @@ namespace TurboHTTP.Unity
         }
 
         // Gone: no process has the PID, or the PID was reused by a process started at another time.
-        // Unknown: the platform cannot look processes up (e.g. a sandboxed mobile player).
+        // Unknown: the platform cannot look processes up. Only a positive "no such process" is Gone,
+        // because Gone deletes files.
         internal static TempSessionOwnerState ProbeOwnerProcess(TempSessionOwner owner)
+        {
+            return ProbeOwnerProcess(owner, SendNullSignal, ReadStartTimeUtcTicks);
+        }
+
+        // sendNullSignal: see SendNullSignal. readStartTime: see ReadStartTimeUtcTicks. The signal decides
+        // whether the process exists, because on a Posix IL2CPP player Process.GetProcessById returns a
+        // process for every PID and never reports a missing one (#1486). /proc is no substitute: Android
+        // mounts it with hidepid=2, which hides a live second process of the same app unless it is dumpable,
+        // and the processes of a release app are not.
+        internal static TempSessionOwnerState ProbeOwnerProcess(
+            TempSessionOwner owner,
+            Func<int, int> sendNullSignal,
+            Func<int, long> readStartTime)
         {
             if (!owner.IsKnown)
                 return TempSessionOwnerState.Unknown;
 
-            System.Diagnostics.Process process;
+            var error = sendNullSignal(owner.ProcessId);
+            if (error == PosixNoSuchProcess)
+                return TempSessionOwnerState.Gone;
+
+            // EPERM: the process exists and belongs to another user.
+            var exists = error == 0 || error == PosixNotPermitted;
+            if (!exists && error != NullSignalUnavailable)
+                return TempSessionOwnerState.Unknown;
+
+            long started;
             try
             {
-                process = System.Diagnostics.Process.GetProcessById(owner.ProcessId);
+                started = readStartTime(owner.ProcessId);
             }
             catch (ArgumentException)
             {
-                return TempSessionOwnerState.Gone;
+                // Mono looks a PID up in /proc, which can hide a process that the signal found.
+                return exists ? TempSessionOwnerState.Alive : TempSessionOwnerState.Gone;
             }
             catch
             {
-                return TempSessionOwnerState.Unknown;
+                return exists ? TempSessionOwnerState.Alive : TempSessionOwnerState.Unknown;
             }
 
-            using (process)
-            {
-                if (owner.StartTimeUtcTicks == 0)
-                    return TempSessionOwnerState.Alive;
+            // The PID is live. Without both start times a reused PID cannot be told apart: keep its files.
+            return owner.StartTimeUtcTicks == 0 ||
+                   started == 0 ||
+                   TempSessionOwner.StartTimesMatch(started, owner.StartTimeUtcTicks)
+                ? TempSessionOwnerState.Alive
+                : TempSessionOwnerState.Gone;
+        }
 
-                try
-                {
-                    var started = process.StartTime.ToUniversalTime().Ticks;
-                    return TempSessionOwner.StartTimesMatch(started, owner.StartTimeUtcTicks)
-                        ? TempSessionOwnerState.Alive
-                        : TempSessionOwnerState.Gone;
-                }
-                catch
-                {
-                    // The PID is live but its start time is unreadable (access denied): keep its files.
-                    return TempSessionOwnerState.Alive;
-                }
+        // Same values on Linux, Android, macOS and iOS.
+        internal const int PosixNotPermitted = 1; // EPERM
+        internal const int PosixNoSuchProcess = 3; // ESRCH
+        internal const int NullSignalUnavailable = -1;
+
+        // kill(pid, 0) sends nothing and only checks that the process exists. Returns 0, the errno, or
+        // NullSignalUnavailable where there is no kill (Windows) or it cannot be called.
+        internal static int SendNullSignal(int processId)
+        {
+            // 0 and negative values address process groups.
+            if (processId <= 0 || Path.DirectorySeparatorChar != '/')
+                return NullSignalUnavailable;
+
+            try
+            {
+                return NativeLibc.Kill(processId, 0) == 0 ? 0 : Marshal.GetLastWin32Error();
+            }
+            catch (Exception ex) when (ex is DllNotFoundException || ex is EntryPointNotFoundException)
+            {
+                // Glibc's "libc.so" is a linker script, present only with the development files: use the versioned name.
+            }
+
+            try
+            {
+                return NativeLibc.KillGlibc(processId, 0) == 0 ? 0 : Marshal.GetLastWin32Error();
+            }
+            catch
+            {
+                return NullSignalUnavailable;
+            }
+        }
+
+        private static class NativeLibc
+        {
+            [DllImport("libc", EntryPoint = "kill", SetLastError = true)]
+            internal static extern int Kill(int processId, int signal);
+
+            [DllImport("libc.so.6", EntryPoint = "kill", SetLastError = true)]
+            internal static extern int KillGlibc(int processId, int signal);
+        }
+
+        // 0 when the process exists but its start time is unreadable (access denied, or not implemented by
+        // the player). Throws ArgumentException when the process API reports no such process.
+        private static long ReadStartTimeUtcTicks(int processId)
+        {
+            using (var process = System.Diagnostics.Process.GetProcessById(processId))
+            {
+                return ReadStartTimeUtcTicks(process);
+            }
+        }
+
+        private static long ReadStartTimeUtcTicks(System.Diagnostics.Process process)
+        {
+            try
+            {
+                return process.StartTime.ToUniversalTime().Ticks;
+            }
+            catch
+            {
+                return 0;
             }
         }
 
@@ -839,17 +915,8 @@ namespace TurboHTTP.Unity
             {
                 using (var process = System.Diagnostics.Process.GetCurrentProcess())
                 {
-                    long started = 0;
-                    try
-                    {
-                        started = process.StartTime.ToUniversalTime().Ticks;
-                    }
-                    catch
-                    {
-                        // Recorded as unknown: liveness then rests on the PID alone.
-                    }
-
-                    return new TempSessionOwner(process.Id, started);
+                    // An unknown start time is recorded as 0: liveness then rests on the PID alone.
+                    return new TempSessionOwner(process.Id, ReadStartTimeUtcTicks(process));
                 }
             }
             catch
