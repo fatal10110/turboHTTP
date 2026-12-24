@@ -50,11 +50,9 @@ namespace TurboHTTP.Cache
             string baseKey,
             CacheLookupResult lookup,
             DateTime requestTimeUtc,
+            DateTime responseTimeUtc,
             CancellationToken cancellationToken)
         {
-            // RFC 9111 section 4.2.3 response_time: the 304's header fields have arrived.
-            var responseTimeUtc = GetUtcNow();
-
             // A 304 has no content (RFC 9110 section 15.4.5): release the transport body before touching storage.
             if (body != null)
                 await body.DisposeAsync().ConfigureAwait(false);
@@ -268,7 +266,8 @@ namespace TurboHTTP.Cache
 
         /// <summary>
         /// Receives the conditional (validation) response. 304: the empty body is released and the merged
-        /// stored entry is served; a 304 whose ETag does not select the stored entry is not delivered and marks the
+        /// stored entry is served; a 304 whose ETag does not select the stored entry, or whose stored entry is gone when
+        /// its body is read (#1346), is not delivered and marks the
         /// request for an unconditional refetch (<see cref="RefetchRequired"/>, #485). 2xx/404/410: the stored entry
         /// is removed and the response streams to the caller through <see cref="CacheStoringHandler"/>, which tees
         /// it into the store when storable. Any other status is forwarded and the stored entry is kept (#461).
@@ -353,24 +352,18 @@ namespace TurboHTTP.Cache
                     return body != null ? body.DisposeAsync() : default;
                 }
 
+                if (statusCode == 304)
+                {
+                    // RFC 9111 section 4.2.3 response_time: the 304's header fields have arrived.
+                    var responseTimeUtc = _owner.GetUtcNow();
+                    return _lookup.Entry.IsMetadataOnly
+                        ? CompleteWithStoredBodyAsync(headers, body, responseTimeUtc, context)
+                        : CompleteNotModifiedAsync(headers, body, _lookup, responseTimeUtc, context);
+                }
+
                 // Every other branch starts the caller's lifecycle with the original (unconditional) request.
                 Interlocked.Exchange(ref _innerRequestStarted, 1);
                 context.UpdateRequest(_request);
-
-                if (statusCode == 304)
-                {
-                    return _owner.CompleteNotModifiedRevalidationAsync(
-                        CacheStatusHandler.ForNotModified(_inner),
-                        _request,
-                        Volatile.Read(ref _effectiveRequest),
-                        context,
-                        headers,
-                        body,
-                        _baseKey,
-                        _lookup,
-                        _requestTimeUtc,
-                        _cancellationToken);
-                }
 
                 return _owner.CompleteModifiedRevalidationAsync(
                     _inner,
@@ -384,6 +377,54 @@ namespace TurboHTTP.Cache
                     _baseKey,
                     _lookup,
                     _requestTimeUtc,
+                    _cancellationToken);
+            }
+
+            // #1346: only a 304 needs the stored body, so it is read now. The 304 validated the looked-up entry; when that
+            // one is gone, replaced or unreadable there is nothing it may freshen (RFC 9111 section 4.3.4), and
+            // RevalidateAsync refetches unconditionally, like after a 304 for another representation.
+            private async ValueTask CompleteWithStoredBodyAsync(
+                HttpHeaders headers,
+                IResponseBodySource body,
+                DateTime responseTimeUtc,
+                RequestContext context)
+            {
+                // A 304 has no content (RFC 9110 section 15.4.5): release the transport body before touching storage.
+                if (body != null)
+                    await body.DisposeAsync().ConfigureAwait(false);
+
+                var complete = await _owner.LoadCompleteEntryAsync(_baseKey, _lookup, _cancellationToken).ConfigureAwait(false);
+                if (!IsSameStoredEntry(complete.Entry, _lookup.Entry))
+                {
+                    Volatile.Write(ref _refetchRequired, 1);
+                    context.RecordEvent("CacheRevalidateEntryGone");
+                    return;
+                }
+
+                await CompleteNotModifiedAsync(headers, null, complete, responseTimeUtc, context).ConfigureAwait(false);
+            }
+
+            private ValueTask CompleteNotModifiedAsync(
+                HttpHeaders headers,
+                IResponseBodySource body,
+                CacheLookupResult lookup,
+                DateTime responseTimeUtc,
+                RequestContext context)
+            {
+                // The caller's lifecycle starts with the original (unconditional) request.
+                Interlocked.Exchange(ref _innerRequestStarted, 1);
+                context.UpdateRequest(_request);
+                return _owner.CompleteNotModifiedRevalidationAsync(
+                    CacheStatusHandler.ForNotModified(_inner),
+                    _request,
+                    Volatile.Read(ref _effectiveRequest),
+                    context,
+                    headers,
+                    body,
+                    _baseKey,
+                    lookup,
+                    _requestTimeUtc,
+                    responseTimeUtc,
                     _cancellationToken);
             }
 

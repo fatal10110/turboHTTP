@@ -194,6 +194,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CacheInterceptor.InvalidateAsync(Uri, CancellationToken)` and `ClearAsync(CancellationToken)`.
 - `ICacheStorageLimits` (`MaxEntryBodyBytes`): an `ICacheStorage` reports the largest body it keeps.
   `MemoryCacheStorage` implements it.
+- `ICacheMetadataStorage` (`GetMetadataAsync`, `TryReplaceAsync`), `CacheEntry.WithoutBody` and
+  `CacheEntry.IsMetadataOnly`: an `ICacheStorage` answers cache decisions without loading bodies and can be shared by
+  several `CacheInterceptor` instances. `MemoryCacheStorage` implements it.
 - `JsonWebSocketSerializer<T>(Func<T, string> serialize, Func<string, T> deserialize)`: a serializer of its own
   instead of the registered one.
 

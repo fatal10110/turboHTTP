@@ -12,6 +12,7 @@ public sealed class TurboHTTP.Cache.CacheEntry
   public System.ReadOnlyMemory<byte> Body { get; }
   public System.Uri ResponseUrl { get; }
   public TurboHTTP.Cache.CacheEntry Clone()
+  public TurboHTTP.Cache.CacheEntry WithoutBody(int bodyLength)
   public TurboHTTP.Core.HttpHeaders Headers { get; }
   public TurboHTTP.Core.HttpHeaders Trailers { get; }
   public bool AlwaysValidate { get; }
@@ -19,6 +20,7 @@ public sealed class TurboHTTP.Cache.CacheEntry
   public bool IsExpired()
   public bool IsExpired(System.DateTime utcNow)
   public bool IsFresh(System.DateTime utcNow)
+  public bool IsMetadataOnly { get; }
   public bool IsStaleWhileRevalidate(System.DateTime utcNow)
   public bool MustRevalidate { get; }
   public bool NoStaleReuse { get; }
@@ -55,6 +57,9 @@ public sealed class TurboHTTP.Cache.CachePolicy
   public bool InvalidateOnUnsafeMethods { get; set; }
   public int VariantIndexCapacity { get; set; }
   public long MaxCacheableResponseBodyBytes { get; set; }
+public interface TurboHTTP.Cache.ICacheMetadataStorage
+  public System.Threading.Tasks.Task<TurboHTTP.Cache.CacheEntry> GetMetadataAsync(string key, System.Threading.CancellationToken cancellationToken = default)
+  public System.Threading.Tasks.Task<bool> TryReplaceAsync(string key, TurboHTTP.Cache.CacheEntry expected, TurboHTTP.Cache.CacheEntry replacement, System.Threading.CancellationToken cancellationToken = default)
 public interface TurboHTTP.Cache.ICacheStorage
   public System.Threading.Tasks.Task ClearAsync(System.Threading.CancellationToken cancellationToken = default)
   public System.Threading.Tasks.Task RemoveAsync(string key, System.Threading.CancellationToken cancellationToken = default)
@@ -64,12 +69,14 @@ public interface TurboHTTP.Cache.ICacheStorage
   public System.Threading.Tasks.Task<long> GetSizeAsync(System.Threading.CancellationToken cancellationToken = default)
 public interface TurboHTTP.Cache.ICacheStorageLimits
   public long MaxEntryBodyBytes { get; }
-public sealed class TurboHTTP.Cache.MemoryCacheStorage : System.IDisposable, TurboHTTP.Cache.ICacheStorage, TurboHTTP.Cache.ICacheStorageLimits
+public sealed class TurboHTTP.Cache.MemoryCacheStorage : System.IDisposable, TurboHTTP.Cache.ICacheMetadataStorage, TurboHTTP.Cache.ICacheStorage, TurboHTTP.Cache.ICacheStorageLimits
   public .ctor(int maxEntries = 100, long maxSizeBytes = 10485760)
   public System.Threading.Tasks.Task ClearAsync(System.Threading.CancellationToken cancellationToken = default)
   public System.Threading.Tasks.Task RemoveAsync(string key, System.Threading.CancellationToken cancellationToken = default)
   public System.Threading.Tasks.Task SetAsync(string key, TurboHTTP.Cache.CacheEntry entry, System.Threading.CancellationToken cancellationToken = default)
   public System.Threading.Tasks.Task<TurboHTTP.Cache.CacheEntry> GetAsync(string key, System.Threading.CancellationToken cancellationToken = default)
+  public System.Threading.Tasks.Task<TurboHTTP.Cache.CacheEntry> GetMetadataAsync(string key, System.Threading.CancellationToken cancellationToken = default)
+  public System.Threading.Tasks.Task<bool> TryReplaceAsync(string key, TurboHTTP.Cache.CacheEntry expected, TurboHTTP.Cache.CacheEntry replacement, System.Threading.CancellationToken cancellationToken = default)
   public System.Threading.Tasks.Task<int> GetCountAsync(System.Threading.CancellationToken cancellationToken = default)
   public System.Threading.Tasks.Task<long> GetSizeAsync(System.Threading.CancellationToken cancellationToken = default)
   public void Dispose()
