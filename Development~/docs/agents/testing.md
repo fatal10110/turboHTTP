@@ -258,6 +258,22 @@ A release candidate adds the certification matrix (item 8): the Win64 standalone
    lock screen, or a parental-control screen holding the focus) exits 2 naming the focused window, and a
    player whose process runs but never starts its tests (left behind the launcher) is relaunched once, then
    exits 2. Both verdicts need complete adb answers; an unanswered check hands over to the wait.
+   `--suspend-cycles` (needs `--serial`, #1312) drives the suspend rows on a physical phone, as
+   `run-ios-player.sh --suspend-cycles` does: `'./Tools~/unity/run-device-tests.sh' --serial <serial> --integration
+   --filter 'DeviceSuspendResumeTests|DeviceRealSocketSuspendResumeTests' --suspend-cycles` (#1132, #1289; without
+   the real-socket row, drop `--integration` and name `DeviceSuspendResumeTests` alone). On each
+   `TURBOHTTP_SUSPEND_READY` (`cycles=<n>`, `bg=<s>` default 10, `gap=<s>` default 6) it runs n cycles: wait
+   `gap`; HOME; wait 1 s; `kill -STOP` the player as `run-as com.turbohttp.devicetests` (no root; the test player
+   is debuggable, the smoke player is not); wait `bg`; `kill -CONT`; start the activity; wait for
+   `TURBOHTTP_SUSPEND_RESUMED`. Both kills are resent until `/proc/<pid>/stat` shows the expected state (a WSL
+   interop error can drop a call). A cycle counts only when the state reads `T` after the STOP and again after
+   `bg`; the run exits 1 when a requested cycle did not count, or when no READY line was seen (the filter selected
+   no suspend test). The player is resumed on every way out, Ctrl-C included, and a timer started on the device
+   resumes it 60 s after `bg` when adb is lost while it is stopped (`needs-device-validation`); no STOP is sent
+   before the device confirmed that timer. The driver's adb calls are bounded to 10 s each: with a hung adb the
+   resume is tried for about a minute, then the command that resumes the player is printed. Keep the phone
+   unlocked with the screen on and do not touch it during the cycles. The `STALL SUSPECTED` heartbeat lines of
+   the frozen cycles are the freezes themselves.
    The device-only test project (`UNITY_DEVICE_TEST_PROJECT`, never `run-tests.sh`'s `UNITY_TEST_PROJECT`)
    opts into cleartext and points `TMPDIR` at the app cache; neither touches the package. The player
    smoke runs next to it: `'./Tools~/unity/build-player.sh' --target android-il2cpp [--bouncycastle] --run
