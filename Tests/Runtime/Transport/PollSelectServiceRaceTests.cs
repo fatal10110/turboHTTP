@@ -9,10 +9,9 @@ using NonArrayMemory = TurboHTTP.Tests.Transport.StreamReadIntoSmallMemoryTests.
 namespace TurboHTTP.Tests.Transport
 {
     /// <summary>
-    /// The poll thread completes a receive or send it is servicing only if a dispose did not fail it
-    /// first: an operation published after the dispose began fails every pending one from the
-    /// caller's thread (PublishWork), and the poll thread must then neither write into the receive's
-    /// target nor complete the source a second time (#839).
+    /// An operation published after a dispose began fails every pending one from the caller's thread
+    /// (PublishWork). The operation the poll thread is servicing must still complete only once (#839),
+    /// and a receive must not complete at all while that thread can write its target (#838).
     /// </summary>
     [TestFixture]
     public class PollSelectServiceRaceTests
@@ -21,7 +20,7 @@ namespace TurboHTTP.Tests.Transport
         private static readonly TimeSpan Guard = TimeSpan.FromSeconds(15);
 
         [Test]
-        public void ServiceRecv_ReceiveFailedByADisposeMeanwhile_LeavesTheTargetAloneAndCompletesOnce()
+        public void ServiceRecv_DisposeFailsPendingOperationsMeanwhile_CompletesOnceWithTheBytesRead()
         {
             AssertAsync.Run(async () =>
             {
@@ -46,7 +45,7 @@ namespace TurboHTTP.Tests.Transport
                     var send = channel.SendAsync(data.Memory, CancellationToken.None).AsTask();
 
                     await AssertCanceledAsync(send, "send");
-                    await AssertCanceledAsync(receive, "receive");
+                    Assert.IsFalse(receive.IsCompleted, "a receive the poll thread is servicing was completed by another thread");
                 }
                 finally
                 {
@@ -55,7 +54,8 @@ namespace TurboHTTP.Tests.Transport
 
                 await watch.JoinAsync();
                 Assert.IsNull(watch.Escaped, "the poll thread failed completing the receive a second time: " + watch.Escaped);
-                CollectionAssert.AreEqual(new byte[16], target, "the poll thread wrote into a receive its caller already saw fail");
+                Assert.AreEqual(8, await receive, "the bytes read before the dispose are delivered");
+                CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0 }, target);
             }, Guard + Guard);
         }
 
