@@ -40,7 +40,8 @@ namespace TurboHTTP.JSON
     /// <c>List&lt;object&gt;</c>, strings, numbers, booleans, enums, <see cref="DateTime"/>,
     /// <see cref="DateTimeOffset"/> and <see cref="Guid"/> go through
     /// <see cref="LiteJsonSerializer"/>, which <see cref="JsonUtility"/> cannot parse at the top
-    /// level. A top-level JSON array is read into <c>T[]</c> element by element; a top-level
+    /// level. A top-level JSON array is read into <c>T[]</c> element by element: one pass checks the
+    /// document and finds the elements, then each element's own text is parsed once; a top-level
     /// <c>List&lt;T&gt;</c> or <c>Dictionary&lt;string, T&gt;</c> of a custom <c>T</c> is not
     /// supported (no runtime generic instantiation under IL2CPP): use <c>T[]</c> or a
     /// <c>[Serializable]</c> wrapper class.
@@ -53,7 +54,9 @@ namespace TurboHTTP.JSON
     /// the engine's parser. The output of <see cref="JsonUtility.ToJson(object)"/> is checked the same way,
     /// and a value whose float or double field is NaN or infinite throws
     /// <see cref="JsonSerializationException"/> instead of sending a body that is not JSON (RFC 8259
-    /// section 6 has no NaN or Infinity). <c>[SerializeReference]</c> fields let the JSON choose the
+    /// section 6 has no NaN or Infinity). A top-level array is held to the grammar and all limits of
+    /// <see cref="LiteJsonSerializer.Instance"/> as one document (nesting depth, size, number of values)
+    /// before its first element is read. <c>[SerializeReference]</c> fields let the JSON choose the
     /// concrete type to create: do not use them in DTOs read from untrusted servers.
     /// </para>
     /// <para>
@@ -137,7 +140,7 @@ namespace TurboHTTP.JSON
 
             try
             {
-                return DeserializeValue(json, type, 0);
+                return DeserializeValue(json, type, scanned: false);
             }
             catch (Exception ex) when (ex is not JsonSerializationException)
             {
@@ -162,10 +165,14 @@ namespace TurboHTTP.JSON
 
         /// <summary>
         /// Deserializes <typeparamref name="T"/> from a UTF-8 JSON byte sequence (decoded to a
-        /// string first; <see cref="JsonUtility"/> needs contiguous text).
+        /// string first; <see cref="JsonUtility"/> needs contiguous text). A single segment is decoded in
+        /// place; several are first copied to one pooled buffer.
         /// </summary>
         public T Deserialize<T>(ReadOnlySequence<byte> input)
         {
+            if (input.IsSingleSegment)
+                return Deserialize<T>(Encoding.UTF8.GetString(input.First.Span));
+
             int length = checked((int)input.Length);
             byte[] buffer = ArrayPool<byte>.Shared.Rent(Math.Max(length, 1));
             string json;
@@ -252,16 +259,14 @@ namespace TurboHTTP.JSON
             return sb.ToString();
         }
 
-        private static object DeserializeValue(string json, Type type, int depth)
+        // scanned: json is an array element that ArrayScanner already checked, depth included.
+        private static object DeserializeValue(string json, Type type, bool scanned)
         {
-            if (depth > MaxDepth)
-                throw new JsonSerializationException($"Maximum nesting depth ({MaxDepth}) exceeded");
-
             if (IsBuiltInShape(type))
                 return LiteJsonSerializer.Instance.Deserialize(json, type);
 
-            if (type.IsArray && type.GetArrayRank() == 1)
-                return DeserializeArray(json, type.GetElementType(), depth);
+            if (IsVector(type))
+                return DeserializeArray(json, type.GetElementType());
 
             if (typeof(IEnumerable).IsAssignableFrom(type) || type.IsInterface || type.IsAbstract)
             {
@@ -280,7 +285,8 @@ namespace TurboHTTP.JSON
             }
 
             // The engine parser gets no text deeper than LiteJson accepts (#941).
-            ScanJsonText(json, rejectNonJsonWords: false);
+            if (!scanned)
+                ScanJsonText(json, rejectNonJsonWords: false);
 
             Type target = nullableUnderlying ?? type;
             EnsureHasSerializableFields(target);
@@ -378,23 +384,51 @@ namespace TurboHTTP.JSON
                 + "numbers (RFC 8259 section 6). Use finite values, or a nullable or string field for missing values.");
         }
 
-        private static Array DeserializeArray(string json, Type elementType, int depth)
+        private static bool IsVector(Type type) => type.IsArray && type.GetArrayRank() == 1;
+
+        /// <summary>
+        /// Reads a JSON array document: one scan checks it and records where the elements are, nested arrays
+        /// of a jagged target included, then each element's text is parsed once (#942).
+        /// </summary>
+        private static Array DeserializeArray(string json, Type elementType)
         {
-            object parsed = LiteJsonSerializer.Instance.Deserialize(json, typeof(object));
-            if (parsed == null)
+            int arrayLevels = 1;
+            for (Type type = elementType; IsVector(type); type = type.GetElementType())
+                arrayLevels++;
+
+            var values = new List<ScannedValue>();
+            if (!IsWithinInputLimit(json) || !new ArrayScanner(json, values).TryScan(arrayLevels))
+                throw RejectedByLiteJson(json);
+
+            int next = 0;
+            return BuildArray(json, values, ref next, elementType);
+        }
+
+        // Consumes the values of one array, itself included, from the scan's document-order list.
+        private static Array BuildArray(string json, List<ScannedValue> values, ref int next, Type elementType)
+        {
+            ScannedValue root = values[next++];
+            if (json[root.Start] == 'n')
                 return null;
-            if (!(parsed is List<object> items))
+            if (json[root.Start] != '[')
             {
                 throw new JsonSerializationException(
                     $"Expected a JSON array for '{elementType.Name}[]' but got a JSON object.");
             }
 
-            Array array = Array.CreateInstance(elementType, items.Count);
+            bool nested = IsVector(elementType);
+            Array array = Array.CreateInstance(elementType, root.Count);
             IList target = array;
-            for (int i = 0; i < items.Count; i++)
+            for (int i = 0; i < root.Count; i++)
             {
-                object item = items[i];
-                if (item == null)
+                if (nested)
+                {
+                    target[i] = BuildArray(json, values, ref next, elementType.GetElementType());
+                    continue;
+                }
+
+                ScannedValue item = values[next++];
+                if (json[item.Start] == 'n')
                 {
                     if (elementType.IsValueType && Nullable.GetUnderlyingType(elementType) == null)
                     {
@@ -405,11 +439,321 @@ namespace TurboHTTP.JSON
                     continue;
                 }
 
-                string itemJson = LiteJsonSerializer.Instance.Serialize(item, typeof(object));
-                target[i] = DeserializeValue(itemJson, elementType, depth + 1);
+                target[i] = DeserializeValue(json.Substring(item.Start, item.Length), elementType, scanned: true);
             }
 
             return array;
+        }
+
+        private static bool IsWithinInputLimit(string json)
+        {
+            // UTF-8 needs at most 3 bytes per UTF-16 char, so only count when that bound exceeds the limit.
+            int limit = LiteJsonSerializer.Instance.MaxInputBytes;
+            return (long)json.Length * 3 <= limit
+                || (json.Length <= limit && Encoding.UTF8.GetByteCount(json) <= limit);
+        }
+
+        // LiteJson words the error, with its position in the document. ArrayScanner rejects exactly what
+        // LiteJson rejects, so the last line only guards against the two drifting apart.
+        private static JsonSerializationException RejectedByLiteJson(string json)
+        {
+            try
+            {
+                LiteJsonSerializer.Instance.Deserialize(json, typeof(object));
+            }
+            catch (JsonSerializationException ex)
+            {
+                return ex;
+            }
+
+            return new JsonSerializationException("JSON parse error: invalid JSON array");
+        }
+
+        /// <summary>Where a value is in the document, and how many elements it has when it is an array.</summary>
+        private readonly struct ScannedValue
+        {
+            internal readonly int Start;
+            internal readonly int Length;
+            internal readonly int Count;
+
+            internal ScannedValue(int start, int length, int count)
+            {
+                Start = start;
+                Length = length;
+                Count = count;
+            }
+        }
+
+        /// <summary>
+        /// One pass over a JSON document that accepts what LiteJson's <see cref="JsonReader"/> accepts
+        /// (strict RFC 8259 grammar, 64 levels, the value budget, numbers a double holds) without building
+        /// anything but the positions of the values an array target needs.
+        /// </summary>
+        private struct ArrayScanner
+        {
+            // A token without an exponent and no longer than this is below 1e308, so a double holds it.
+            private const int MaxDigitsInDoubleRange = 308;
+
+            private readonly string _json;
+            private readonly List<ScannedValue> _values;
+            private readonly int _maxNodes;
+            private int _position;
+            private int _depth;
+            private int _nodeCount;
+
+            internal ArrayScanner(string json, List<ScannedValue> values)
+            {
+                _json = json;
+                _values = values;
+                _maxNodes = LiteJsonSerializer.Instance.MaxNodes;
+                _position = 0;
+                _depth = 0;
+                _nodeCount = 0;
+            }
+
+            /// <summary>
+            /// Records, in document order, the root value and the elements of the arrays down to
+            /// <paramref name="arrayLevels"/> levels. False when LiteJson rejects the document.
+            /// </summary>
+            internal bool TryScan(int arrayLevels)
+            {
+                // LiteJson ignores one byte-order mark of its own.
+                if (_json.Length > 0 && _json[0] == '\uFEFF')
+                    _position = 1;
+
+                if (!ScanValue(arrayLevels))
+                    return false;
+                SkipWhitespace();
+                return _position == _json.Length;
+            }
+
+            // recordLevels: negative = record nothing, 0 = this value, n = also n levels of array elements in it.
+            private bool ScanValue(int recordLevels)
+            {
+                SkipWhitespace();
+                if (_position >= _json.Length || ++_nodeCount > _maxNodes)
+                    return false;
+
+                int start = _position;
+                int index = _values.Count;
+                if (recordLevels >= 0)
+                    _values.Add(default);
+
+                int count = 0;
+                bool valid;
+                switch (_json[start])
+                {
+                    case '{': valid = ScanObject(); break;
+                    case '[': valid = ScanArray(recordLevels - 1, out count); break;
+                    case '"': valid = ScanString(); break;
+                    case 't': valid = Match("true"); break;
+                    case 'f': valid = Match("false"); break;
+                    case 'n': valid = Match("null"); break;
+                    default: valid = ScanNumber(); break;
+                }
+
+                if (valid && recordLevels >= 0)
+                    _values[index] = new ScannedValue(start, _position - start, count);
+                return valid;
+            }
+
+            private bool ScanObject()
+            {
+                if (++_depth > MaxDepth)
+                    return false;
+                _position++;
+                SkipWhitespace();
+                if (!TryTake('}'))
+                {
+                    do
+                    {
+                        SkipWhitespace();
+                        if (!ScanString())
+                            return false;
+                        SkipWhitespace();
+                        if (!TryTake(':') || !ScanValue(-1))
+                            return false;
+                        SkipWhitespace();
+                    }
+                    while (TryTake(','));
+
+                    if (!TryTake('}'))
+                        return false;
+                }
+
+                _depth--;
+                return true;
+            }
+
+            private bool ScanArray(int recordLevels, out int count)
+            {
+                count = 0;
+                if (++_depth > MaxDepth)
+                    return false;
+                _position++;
+                SkipWhitespace();
+                if (!TryTake(']'))
+                {
+                    do
+                    {
+                        if (!ScanValue(recordLevels))
+                            return false;
+                        count++;
+                        SkipWhitespace();
+                    }
+                    while (TryTake(','));
+
+                    if (!TryTake(']'))
+                        return false;
+                }
+
+                _depth--;
+                return true;
+            }
+
+            private bool ScanString()
+            {
+                if (!TryTake('"'))
+                    return false;
+                while (_position < _json.Length)
+                {
+                    char c = _json[_position++];
+                    if (c == '"')
+                        return true;
+                    if (c < '\u0020' || (c == '\\' && !ScanEscape()))
+                        return false;
+                }
+
+                return false;
+            }
+
+            private bool ScanEscape()
+            {
+                if (_position >= _json.Length)
+                    return false;
+                switch (_json[_position++])
+                {
+                    case '"':
+                    case '\\':
+                    case '/':
+                    case 'b':
+                    case 'f':
+                    case 'n':
+                    case 'r':
+                    case 't':
+                        return true;
+                    case 'u':
+                        return ScanUnicodeEscape();
+                    default:
+                        return false;
+                }
+            }
+
+            // LiteJson takes an escaped surrogate only as a high and low pair of escapes.
+            private bool ScanUnicodeEscape()
+            {
+                int unit = ReadHexCodeUnit();
+                if (unit < 0)
+                    return false;
+                if (!char.IsSurrogate((char)unit))
+                    return true;
+                if (!char.IsHighSurrogate((char)unit) || !TryTake('\\') || !TryTake('u'))
+                    return false;
+                int low = ReadHexCodeUnit();
+                return low >= 0 && char.IsLowSurrogate((char)low);
+            }
+
+            // The code unit of four hex digits, or -1.
+            private int ReadHexCodeUnit()
+            {
+                if (_position + 4 > _json.Length)
+                    return -1;
+                int unit = 0;
+                for (int i = 0; i < 4; i++)
+                {
+                    char c = _json[_position++];
+                    int digit = IsAsciiDigit(c) ? c - '0'
+                        : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                        : c >= 'A' && c <= 'F' ? c - 'A' + 10
+                        : -1;
+                    if (digit < 0)
+                        return -1;
+                    unit = (unit << 4) | digit;
+                }
+
+                return unit;
+            }
+
+            private bool ScanNumber()
+            {
+                int start = _position;
+                TryTake('-');
+                if (!TryTake('0'))
+                {
+                    if (!ScanDigits())
+                        return false;
+                }
+                else if (_position < _json.Length && IsAsciiDigit(_json[_position]))
+                {
+                    return false;
+                }
+
+                if (TryTake('.') && !ScanDigits())
+                    return false;
+
+                bool hasExponent = TryTake('e') || TryTake('E');
+                if (hasExponent)
+                {
+                    if (!TryTake('+'))
+                        TryTake('-');
+                    if (!ScanDigits())
+                        return false;
+                }
+
+                int length = _position - start;
+                if (!hasExponent && length <= MaxDigitsInDoubleRange)
+                    return true;
+
+                // Mono fails on overflow where .NET returns infinity (JsonReader has the same check).
+                return double.TryParse(
+                        _json.AsSpan(start, length), NumberStyles.Float, CultureInfo.InvariantCulture, out double value)
+                    && !double.IsInfinity(value);
+            }
+
+            private bool ScanDigits()
+            {
+                int start = _position;
+                while (_position < _json.Length && IsAsciiDigit(_json[_position]))
+                    _position++;
+                return _position > start;
+            }
+
+            private bool Match(string literal)
+            {
+                if (string.CompareOrdinal(_json, _position, literal, 0, literal.Length) != 0)
+                    return false;
+                _position += literal.Length;
+                return true;
+            }
+
+            private bool TryTake(char expected)
+            {
+                if (_position >= _json.Length || _json[_position] != expected)
+                    return false;
+                _position++;
+                return true;
+            }
+
+            private void SkipWhitespace()
+            {
+                while (_position < _json.Length)
+                {
+                    char c = _json[_position];
+                    if (c != ' ' && c != '\t' && c != '\n' && c != '\r')
+                        return;
+                    _position++;
+                }
+            }
         }
 
         private static bool IsBuiltInShape(Type type)
