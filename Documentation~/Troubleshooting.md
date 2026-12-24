@@ -48,7 +48,7 @@ See [Transport](Modules/Transport.md#tls-failures) for how each TLS failure maps
 
 **Symptom:** `UHttpException` with `UHttpErrorType.LimitExceeded`.
 
-**Cause:** a buffered response is larger than `UHttpClientOptions.MaxBufferedResponseBodySize`, a body is larger than the HTTP/2 `Http2.MaxResponseBodySize` cap, a decompressed body is larger than the decompression limit, or a `ConcurrencyLimiter` queue (`MaxQueueLength`) is full (the first two were `NetworkError` before, the decompression case `Unknown`). It is not retryable: the same request would exceed the limit again. An HTTP/2 header or trailer list over `Http2.MaxHeaderListSize`, too many interim (1xx) responses, and a proxy CONNECT reply over a line, header block or interim limit fail with it too.
+**Cause:** a buffered response is larger than `UHttpClientOptions.MaxBufferedResponseBodySize`, a body is larger than the HTTP/2 `Http2.MaxResponseBodySize` cap, a decompressed body is larger than the decompression limit, or a `ConcurrencyLimiter` queue (`MaxQueueLength`) is full (the first two were `NetworkError` before, the decompression case `Unknown`). It is not retryable: the same request would exceed the limit again. An HTTP/2 header or trailer list over `Http2.MaxHeaderListSize`, a header or trailer block over the connection's hard limit (from `Http2.MaxDecodedHeaderBytes` and `MaxHeaderListSize`), too many interim (1xx) responses, and a proxy CONNECT reply over a line, header block or interim limit fail with it too.
 
 **Solutions:** raise the limit or read the body with `SendStreamingAsync`. The HTTP/2 interim-response limit and the CONNECT limits are fixed: fix the server or proxy.
 

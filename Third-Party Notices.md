@@ -84,16 +84,16 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 Nothing in this part is part of the TurboHTTP package. It documents optional, user-installed
 dependencies so that the package contents can be audited against it.
 
-## Optional decoder libraries (adapters only)
+## Optional decoder libraries (not used yet)
 
 `Runtime/Unity/Decoders/NLayerMp3Decoder.cs`, `NVorbisDecoder.cs` and `StbImageSharpDecoder.cs` are
-TurboHTTP-owned adapter classes (MIT, like the rest of the package). They compile against the
-libraries below only when the application installs one and defines the matching scripting symbol
-(`TURBOHTTP_NLAYER`, `TURBOHTTP_NVORBIS`, `TURBOHTTP_STBIMAGESHARP`); otherwise they throw a
-"provider not installed" error. `AiffPcmDecoder.cs` and `WavPcmDecoder.cs` are TurboHTTP-owned and use
-no third-party code.
+TurboHTTP-owned placeholder classes (MIT, like the rest of the package). They do not compile against or
+call any of the libraries below, with or without the scripting symbols `TURBOHTTP_NLAYER`,
+`TURBOHTTP_NVORBIS` and `TURBOHTTP_STBIMAGESHARP`: they always throw `NotSupportedException` and are not
+registered. Working adapters for these libraries are tracked in #1777, #1778 and #1779.
+`AiffPcmDecoder.cs` and `WavPcmDecoder.cs` are TurboHTTP-owned and use no third-party code.
 
-| Library | Used by | Upstream | Licence |
+| Library | Placeholder adapter | Upstream | Licence |
 | --- | --- | --- | --- |
 | NLayer (MP3 decoding) | `NLayerMp3Decoder` | https://github.com/naudio/NLayer | see the upstream repository |
 | NVorbis (Ogg Vorbis decoding) | `NVorbisDecoder` | https://github.com/NVorbis/NVorbis | see the upstream repository |

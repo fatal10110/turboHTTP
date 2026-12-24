@@ -147,7 +147,7 @@ Retries, caching, redirects, cookies and authentication are interceptors you add
 *   **Supported:** Editor, Windows, macOS, Linux, iOS and Android (Mono and IL2CPP). See [Platform Notes](Documentation~/PlatformNotes.md).
 *   **WebGL: unsupported in v1.0.** Browsers provide no raw sockets, so a WebGL player build fails at build time with an explanatory error.
 
-The default HTTP and WebSocket transports register themselves at startup; no initialization code is needed (see [Modules and manual registration](Documentation~/Modules/ModulesAndRegistration.md) if you do not use `TurboHTTP.Complete`).
+The default HTTP and WebSocket transports register themselves at startup; no initialization code is needed (see [Modules and manual registration](Documentation~/Modules/ModulesAndRegistration.md) if you do not use `TurboHTTP.Complete`, for example with the `TURBOHTTP_NO_BOOTSTRAP` define).
 
 ## Assembly References
 

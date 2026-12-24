@@ -80,6 +80,7 @@ using var response = await client.Get("https://api.example.com").SendBufferedAsy
 
 Behavior changes that can affect code written for an earlier TurboHTTP version:
 
+*   **Breaking: Android and iOS types.** The types in `TurboHTTP.Unity.Mobile.Android` and `TurboHTTP.Unity.Mobile.iOS` now exist only on their own platform and in the Editor. Code shared with other platforms needs a platform check; see [below](#android-and-ios-types-exist-only-on-their-platform-breaking).
 *   **Bearer tokens over plain `http`.** `AuthInterceptor` now sends its token only over `https` or to a loopback host. If you relied on a token reaching a non-loopback `http://` host (for example a LAN development server), set `AuthInterceptorOptions.AllowCleartext = true`; see [Auth](Modules/Auth.md).
 *   **Request headers are validated.** `WithHeader`, `WithHeaders`, `Headers.Set`/`Add` and `UHttpClientOptions.DefaultHeaders` throw `ArgumentException` for invalid names or values (control characters, leading or trailing whitespace) instead of failing later in the transport; see [Core](Modules/Core.md#request-headers).
 *   **Cache.** Persistent `ICacheStorage` instances written by an earlier version may hold entries keyed by raw `Vary` values. They are no longer looked up: call `ICacheStorage.ClearAsync` once after upgrading (`CacheInterceptor.ClearAsync` where an interceptor uses the storage). If one cache serves several users, set `CachePolicy.PartitionKeyProvider` ([Interceptors](Modules/Interceptors.md#cacheinterceptor)).
@@ -111,6 +112,30 @@ Behavior changes that can affect code written for an earlier TurboHTTP version:
 *   **Monitor.** Changing **Enable HTTP Monitor** applies to existing Play Mode clients at once. Read `MetricsInterceptor` counters through `Metrics.Snapshot()`.
 *   **WebSocket.** `ConnectAsync` throws `ArgumentException` for a relative or non-`ws`/`wss` URI. The timer options (`CloseHandshakeTimeout`, `HandshakeTimeout`, `PingInterval`, `PongTimeout`, `ConnectTimeout`, the reconnect `maxDelay`) accept at most `int.MaxValue` ms. Bridge callbacks raised on the main thread are queued for the next dispatcher drain instead of running inline ([WebSocket](Modules/WebSocket.md)).
 *   **WebSocket headers.** `CustomHeaders` with a reserved name or an invalid name or value now fail `ConnectAsync` ([WebSocket](Modules/WebSocket.md#custom-upgrade-request-headers)).
+
+### Android and iOS types exist only on their platform (breaking)
+
+`AndroidCleartextTrafficPolicy`, `AndroidBackgroundWorkBridge` and `AndroidBackgroundWorkConfig` (`TurboHTTP.Unity.Mobile.Android`) exist only in Android builds and the Editor. `IosBackgroundTaskBridge` (`TurboHTTP.Unity.Mobile.iOS`) exists only in iOS builds and the Editor. Code shared with other platforms needs `#if UNITY_ANDROID || UNITY_EDITOR` or `#if UNITY_IOS || UNITY_EDITOR` around each use, the `using` line included:
+
+```csharp
+#if UNITY_ANDROID || UNITY_EDITOR
+using TurboHTTP.Unity.Mobile.Android;
+#endif
+using UnityEngine;
+
+static class Startup
+{
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+    static void Register()
+    {
+#if UNITY_ANDROID || UNITY_EDITOR
+        AndroidCleartextTrafficPolicy.EnsureRegistered();
+#endif
+    }
+}
+```
+
+The Editor always has both sets of types, so a missing `#if` shows up only as a compile error (CS0234 or CS0246) in the player build of another platform. Projects that use `TurboHTTP.Complete` and name none of these types change nothing.
 
 ## Checklist for Migration
 

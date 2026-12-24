@@ -146,6 +146,8 @@ A redirect that changes the method to GET (301 or 302 after a POST, and 303) dro
 
 A hop that keeps the method (307 and 308, and 301 or 302 for a request other than POST) sends the original request body, not a copy, so `response.Request` shares that body with your request. Do not read the body through `response.Request` after you released the original request: a leased body is back with its owner then, and bytes you change in your own array show up there.
 
+A leased or stream body that an interceptor inside `RedirectInterceptor` put on the last hop (`WithLeasedBody`, `WithStreamBody`) is released when the send ends: `response.Request.Content` keeps its length but no longer its data.
+
 For `SameSite` cookies, a redirect hop is judged against the first request of the chain: it is cross-site when its scheme or its registrable domain differs (`https://app.example.com` to `https://cdn.example.com` is same-site, to `https://other.test` is not). Once a hop is cross-site, so is every later hop of the same chain, even one that returns to the first site: `Strict` cookies are never sent on those hops and `Lax` cookies only on safe methods. A request you mark with `RequestMetadataKeys.IsCrossSiteRequest = true` stays cross-site through its same-origin redirects as well.
 
 The request timeout covers the whole redirect chain by default (`defaultEnforceRedirectTotalTimeout`). A request with `Timeout.InfiniteTimeSpan` has no total budget: each hop keeps its infinite timeout.

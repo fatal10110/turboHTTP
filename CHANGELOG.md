@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+- **Breaking:** the types in `TurboHTTP.Unity.Mobile.Android` (`AndroidCleartextTrafficPolicy`, `AndroidBackgroundWorkBridge`, `AndroidBackgroundWorkConfig`) exist only in Android builds and the Editor, and `TurboHTTP.Unity.Mobile.iOS.IosBackgroundTaskBridge` only in iOS builds and the Editor. Code shared with other platforms needs `#if UNITY_ANDROID || UNITY_EDITOR` or `#if UNITY_IOS || UNITY_EDITOR` around each use, the `using` line included. See `Documentation~/MigrationGuide.md`, "Upgrading TurboHTTP".
+
 ### Changed
 - `HttpHeaders`: a plain `new HttpHeaders()` (also `UHttpClientOptions.DefaultHeaders`,
   `WebSocketConnectionOptions.CustomHeaders` and `Clone()`) throws `ArgumentException` from `Set`, `Add` and
@@ -110,8 +113,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HTTP/1.1 writes each chunk of a streamed request body in one stream write and sends a ready first read with the
   head (up to `SmallBufferedRequestThresholdBytes`). A chunk holds at most `DefaultStreamingSendBufferBytes`, also when that is not a power of two.
 - `DefaultStreamingReceiveBufferBytes` is now the exact bound of one HTTP/1.1 drain read and sizes no buffer.
+- An HTTP/2 response header or trailer block over the connection's hard limit fails its own request with a
+  non-retryable `UHttpErrorType.LimitExceeded`; the connection's other requests still get `NetworkError`.
+- Managed audio and image decoders run on a thread-pool thread, so a custom decoder must not use main-thread
+  Unity APIs. The StbImageSharp, NVorbis and NLayer placeholder decoders are no longer registered; their
+  public types stay.
+- While a fragmented WebSocket message is received, the arrays that hold it take at most twice its size.
+- `FileDownloader` reports progress at most every 100 ms instead of after every read, plus one final report
+  once the file is at its destination.
+- Interceptors behind `AdaptiveInterceptor`, and `response.Request`, see the caller's `Timeout`; the adapted
+  value applies to the send without a copy of the request.
+- `MainThreadDispatcher`, its PlayerLoop system and its low-memory subscription are created on first use, not
+  at startup. `MainThreadDispatcher.Instance` read on a worker thread before the first use throws.
+- Old audio temp files are swept from the first audio use, not at startup, on a background thread.
+- The HTTP Monitor registration is compiled only in the Editor: `ObservabilityModuleRegistration.EnsureRegistered()`
+  does nothing in a player.
+- The HTTP Monitor details panel shows at most 16,000 characters per text; "Copy full body" and "Copy full
+  text" copy everything captured, redacted like an export.
+- `SaveRecordings` writes through a temporary file next to the recording, so the directory must allow new files
+  and a recording path that is a symbolic link is replaced.
+- The NAT64 fallback for IPv4 literals remembers prefixes and unroutable literals per connection pool for 30
+  seconds.
+- The package's `link.xml` files no longer keep types that TurboHTTP references directly (such as `SslStream`,
+  `HMACSHA256`, `RawSocketTransport`, `JsonSerializer` and `UHttpStreamingResponse`), so a stripped player no
+  longer keeps their unused members. An application that looks such a type up by name needs its own rule. Not
+  verified with a stripped player build.
+- Fewer allocations and copies: main-thread delivery of WebSocket messages and `MainThreadDispatcher.Enqueue`,
+  LiteJson string, number and top-level array reading, `PollSelect` receives, and pending `Saea` reads and
+  writes (measured on .NET).
 
 ### Added
+- `Http2Options.Enabled` (default `true`) keeps a client on HTTP/1.1. A server that answers
+  `HTTP_1_1_REQUIRED` moves its origin to HTTP/1.1, and the refused request is sent once more when that is safe.
+- `WebSocketConnectionOptions.DeliverPooledMessages` (default `false`): `OnMessage` gets the pooled message
+  without a copy, valid until the handlers return.
+- `WebSocketConnectionOptions.EnableMetrics` (default `true`).
+- `RecordReplayTransportOptions.MaxTotalRecordBytes` (off by default) limits the body bytes of a whole recording.
+- `TURBOHTTP_NO_BOOTSTRAP` scripting define: leaves the `TurboHTTP.Complete` assembly out, and the project
+  registers what it needs itself.
 - `PluginContext.RegisterInterceptor(IHttpInterceptor, InterceptorPlacement)` and `InterceptorPlacement`.
 - `ConcurrencyLimiter.AcquireLeaseAsync(string, CancellationToken)`.
 - `CachePolicy.AddXCacheHeader` and `CacheInterceptor.ProvenanceStateKey`.
@@ -206,6 +245,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   writing past the buffer or the `Content-Length`.
 - On Mono, a URI with a malformed punycode host label no longer lets an `IndexOutOfRangeException` escape; it is
   rejected like any other host without an A-label form.
+- A leased or stream body that an interceptor put on the final redirect hop is released when the send ends.
+- `WithFileBody` fails the send instead of sending an empty body when an empty file has grown. An empty file is
+  now opened at the send, so a missing or unreadable one fails too.
+- A failed `SaveRecordings` keeps the previous recording file.
 
 ## [1.1.1] - 2026-12-14
 
