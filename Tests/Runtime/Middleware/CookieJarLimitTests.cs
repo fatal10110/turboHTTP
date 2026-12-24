@@ -15,10 +15,13 @@ namespace TurboHTTP.Tests.Middleware
     {
         private static readonly DateTime T0 = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
+        // The clock of the jars below; Store sets it to the time of the call (#1457).
+        private readonly CookieTestClock _clock = new CookieTestClock(T0);
+
         [Test]
         public void ResponseSettingCookiesOnEveryParentDomain_DoesNotEvictUnrelatedSites()
         {
-            var jar = new CookieJar(maxCookiesPerDomain: 3, maxTotalCookies: 10);
+            var jar = _clock.NewJar(maxCookiesPerDomain: 3, maxTotalCookies: 10);
             Store(jar, "https://www.example.org/", T0, "org=1; Path=/");
             Store(jar, "https://shop.test.net/", T0, "net=1; Path=/");
             Store(jar, "https://store.site.co.uk/", T0, "uk=1; Path=/");
@@ -34,7 +37,8 @@ namespace TurboHTTP.Tests.Middleware
             for (int i = 0; i < 3; i++)
                 flood.Add("h" + i + "=x; Path=/");
 
-            jar.StoreFromSetCookieHeaders(new Uri("https://a.b.c.evil.com/"), flood, T0.AddMinutes(1));
+            _clock.UtcNow = T0.AddMinutes(1);
+            jar.StoreFromSetCookieHeaders(new Uri("https://a.b.c.evil.com/"), flood);
 
             Assert.AreEqual("org=1", Header(jar, "https://www.example.org/"));
             Assert.AreEqual("net=1", Header(jar, "https://shop.test.net/"));
@@ -50,13 +54,13 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void PerDomainLimit_RunsBeforeTotalLimit_ForASingleDomain()
         {
-            var jar = new CookieJar(maxCookiesPerDomain: 2, maxTotalCookies: 3);
+            var jar = _clock.NewJar(maxCookiesPerDomain: 2, maxTotalCookies: 3);
             Store(jar, "https://other.org/", T0, "keep=1; Path=/");
 
+            _clock.UtcNow = T0.AddMinutes(1);
             jar.StoreFromSetCookieHeaders(
                 new Uri("https://evil.com/"),
-                new[] { "a=1; Path=/", "b=1; Path=/", "c=1; Path=/" },
-                T0.AddMinutes(1));
+                new[] { "a=1; Path=/", "b=1; Path=/", "c=1; Path=/" });
 
             Assert.AreEqual("keep=1", Header(jar, "https://other.org/"));
             Assert.AreEqual(3, jar.Count);
@@ -65,7 +69,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void PerDomainLimit_CountsSubdomainsOfOneRegistrableDomainTogether()
         {
-            var jar = new CookieJar(maxCookiesPerDomain: 2, maxTotalCookies: 100);
+            var jar = _clock.NewJar(maxCookiesPerDomain: 2, maxTotalCookies: 100);
             Store(jar, "https://a.example.com/", T0, "first=1; Path=/");
             Store(jar, "https://b.example.com/", T0.AddMinutes(1), "second=1; Path=/");
             Store(jar, "https://example.com/", T0.AddMinutes(2), "third=1; Path=/");
@@ -79,12 +83,13 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void PerDomainLimit_EvictsTheLeastRecentlyUsedCookieOfTheDomain()
         {
-            var jar = new CookieJar(maxCookiesPerDomain: 2, maxTotalCookies: 100);
+            var jar = _clock.NewJar(maxCookiesPerDomain: 2, maxTotalCookies: 100);
             Store(jar, "https://a.example.com/", T0, "first=1; Path=/");
             Store(jar, "https://b.example.com/", T0.AddMinutes(1), "second=1; Path=/");
 
             // Reading "first" makes "second" the least recently used cookie of example.com.
-            Assert.AreEqual("first=1", jar.GetCookieHeader(new Uri("https://a.example.com/"), HttpMethod.GET, isCrossSiteRequest: false, T0.AddMinutes(2)));
+            _clock.UtcNow = T0.AddMinutes(2);
+            Assert.AreEqual("first=1", Header(jar, "https://a.example.com/"));
             Store(jar, "https://example.com/", T0.AddMinutes(3), "third=1; Path=/");
 
             Assert.AreEqual(2, jar.Count);
@@ -98,7 +103,7 @@ namespace TurboHTTP.Tests.Middleware
         [TestCase("https://[::1]/", "https://[::2]/")]
         public void PerDomainLimit_KeepsSitesUnderAPublicSuffixOrIpLiteralsApart(string first, string second)
         {
-            var jar = new CookieJar(maxCookiesPerDomain: 1, maxTotalCookies: 100);
+            var jar = _clock.NewJar(maxCookiesPerDomain: 1, maxTotalCookies: 100);
             Store(jar, first, T0, "a=1; Path=/");
             Store(jar, second, T0.AddMinutes(1), "b=1; Path=/");
 
@@ -110,7 +115,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void PerDomainLimit_UsesTheCallerPublicSuffixPredicate()
         {
-            var jar = new CookieJar(maxCookiesPerDomain: 1, maxTotalCookies: 100, isPublicSuffix: d => d == "platform.test");
+            var jar = _clock.NewJar(maxCookiesPerDomain: 1, maxTotalCookies: 100, isPublicSuffix: d => d == "platform.test");
             Store(jar, "https://one.platform.test/", T0, "a=1; Path=/");
             Store(jar, "https://two.platform.test/", T0.AddMinutes(1), "b=1; Path=/");
 
@@ -120,7 +125,7 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void TotalLimit_StillEvictsTheLeastRecentlyUsedCookie()
         {
-            var jar = new CookieJar(maxCookiesPerDomain: 50, maxTotalCookies: 3);
+            var jar = _clock.NewJar(maxCookiesPerDomain: 50, maxTotalCookies: 3);
             Store(jar, "https://one.example/", T0, "a=1; Path=/");
             Store(jar, "https://two.example/", T0.AddMinutes(1), "b=1; Path=/");
             Store(jar, "https://three.example/", T0.AddMinutes(2), "c=1; Path=/");
@@ -143,9 +148,10 @@ namespace TurboHTTP.Tests.Middleware
             Assert.AreEqual(expected, CookieJar.GetLimitGroup(domain, isIpHost, isPublicSuffix: null));
         }
 
-        private static void Store(CookieJar jar, string uri, DateTime nowUtc, string setCookie)
+        private void Store(CookieJar jar, string uri, DateTime nowUtc, string setCookie)
         {
-            jar.StoreFromSetCookieHeaders(new Uri(uri), new[] { setCookie }, nowUtc);
+            _clock.UtcNow = nowUtc;
+            jar.StoreFromSetCookieHeaders(new Uri(uri), new[] { setCookie });
         }
 
         private static string Header(CookieJar jar, string uri)

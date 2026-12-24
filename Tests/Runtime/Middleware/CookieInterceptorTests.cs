@@ -141,26 +141,26 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void CookieJar_MaxAgeTakesPrecedenceOverExpires()
         {
-            var jar = new CookieJar();
             var now = DateTime.UtcNow;
+            var clock = new CookieTestClock(now);
+            var jar = clock.NewJar();
 
             jar.StoreFromSetCookieHeaders(
                 new Uri("https://example.test/login"),
-                new[] { "a=b; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/" },
-                utcNowOverride: now);
+                new[] { "a=b; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/" });
 
+            clock.UtcNow = now.AddMinutes(30);
             var beforeExpiry = jar.GetCookieHeader(
                 new Uri("https://example.test/profile"),
                 HttpMethod.GET,
-                isCrossSiteRequest: false,
-                utcNowOverride: now.AddMinutes(30));
+                isCrossSiteRequest: false);
             Assert.AreEqual("a=b", beforeExpiry);
 
+            clock.UtcNow = now.AddHours(2);
             var afterExpiry = jar.GetCookieHeader(
                 new Uri("https://example.test/profile"),
                 HttpMethod.GET,
-                isCrossSiteRequest: false,
-                utcNowOverride: now.AddHours(2));
+                isCrossSiteRequest: false);
             Assert.IsNull(afterExpiry);
         }
 
@@ -208,19 +208,19 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void CookieJar_RejectsSecureCookiesFromHttpOrigins()
         {
-            var jar = new CookieJar();
             var now = DateTime.UtcNow;
+            var clock = new CookieTestClock(now);
+            var jar = clock.NewJar();
 
             jar.StoreFromSetCookieHeaders(
                 new Uri("http://example.test/login"),
-                new[] { "sid=secure; Path=/; Secure" },
-                utcNowOverride: now);
+                new[] { "sid=secure; Path=/; Secure" });
 
+            clock.UtcNow = now.AddSeconds(1);
             var secureHeader = jar.GetCookieHeader(
                 new Uri("https://example.test/profile"),
                 HttpMethod.GET,
-                isCrossSiteRequest: false,
-                utcNowOverride: now.AddSeconds(1));
+                isCrossSiteRequest: false);
 
             Assert.IsNull(secureHeader);
             Assert.AreEqual(0, jar.Count);
@@ -229,9 +229,10 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void CookieJar_EnforcesDomainAndTotalLimits()
         {
-            var jar = new CookieJar(maxCookiesPerDomain: 2, maxTotalCookies: 3);
-
             var baseTime = DateTime.UtcNow;
+            var clock = new CookieTestClock(baseTime);
+            var jar = clock.NewJar(maxCookiesPerDomain: 2, maxTotalCookies: 3);
+
             jar.StoreFromSetCookieHeaders(
                 new Uri("https://example.test/"),
                 new[]
@@ -239,25 +240,24 @@ namespace TurboHTTP.Tests.Middleware
                     "c1=1; Path=/",
                     "c2=2; Path=/",
                     "c3=3; Path=/"
-                },
-                utcNowOverride: baseTime);
+                });
 
             Assert.LessOrEqual(jar.GetDomainCount("example.test"), 2);
+            clock.UtcNow = baseTime.AddSeconds(1);
             var exampleCookies = jar.GetCookieHeader(
                 new Uri("https://example.test/"),
                 HttpMethod.GET,
-                isCrossSiteRequest: false,
-                utcNowOverride: baseTime.AddSeconds(1));
+                isCrossSiteRequest: false);
             Assert.IsFalse(exampleCookies != null && exampleCookies.Contains("c1=1"));
 
+            clock.UtcNow = baseTime.AddSeconds(2);
             jar.StoreFromSetCookieHeaders(
                 new Uri("https://other.test/"),
                 new[]
                 {
                     "o1=1; Path=/",
                     "o2=2; Path=/"
-                },
-                utcNowOverride: baseTime.AddSeconds(2));
+                });
 
             Assert.LessOrEqual(jar.Count, 3);
         }
@@ -265,21 +265,21 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void CookieJar_ReadPath_SweepsExpiredCookies()
         {
-            var jar = new CookieJar();
             var now = DateTime.UtcNow;
+            var clock = new CookieTestClock(now);
+            var jar = clock.NewJar();
 
             jar.StoreFromSetCookieHeaders(
                 new Uri("https://example.test/login"),
-                new[] { "sid=1; Path=/; Max-Age=1" },
-                utcNowOverride: now);
+                new[] { "sid=1; Path=/; Max-Age=1" });
 
             Assert.AreEqual(1, jar.Count);
 
+            clock.UtcNow = now.AddSeconds(2);
             var header = jar.GetCookieHeader(
                 new Uri("https://example.test/profile"),
                 HttpMethod.GET,
-                isCrossSiteRequest: false,
-                utcNowOverride: now.AddSeconds(2));
+                isCrossSiteRequest: false);
 
             Assert.IsNull(header);
             Assert.AreEqual(0, jar.Count);
@@ -288,8 +288,9 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void CookieJar_UpdatesLastAccessedUtc_ForLruEviction()
         {
-            var jar = new CookieJar(maxCookiesPerDomain: 2, maxTotalCookies: 2);
             var now = DateTime.UtcNow;
+            var clock = new CookieTestClock(now);
+            var jar = clock.NewJar(maxCookiesPerDomain: 2, maxTotalCookies: 2);
 
             jar.StoreFromSetCookieHeaders(
                 new Uri("https://example.test/a/login"),
@@ -297,40 +298,37 @@ namespace TurboHTTP.Tests.Middleware
                 {
                     "a=1; Path=/a",
                     "b=2; Path=/b"
-                },
-                utcNowOverride: now);
+                });
 
+            clock.UtcNow = now.AddSeconds(1);
             var touched = jar.GetCookieHeader(
                 new Uri("https://example.test/a/resource"),
                 HttpMethod.GET,
-                isCrossSiteRequest: false,
-                utcNowOverride: now.AddSeconds(1));
+                isCrossSiteRequest: false);
             StringAssert.Contains("a=1", touched);
 
+            clock.UtcNow = now.AddSeconds(2);
             jar.StoreFromSetCookieHeaders(
                 new Uri("https://example.test/c/login"),
-                new[] { "c=3; Path=/c" },
-                utcNowOverride: now.AddSeconds(2));
+                new[] { "c=3; Path=/c" });
 
+            clock.UtcNow = now.AddSeconds(3);
             var aHeader = jar.GetCookieHeader(
                 new Uri("https://example.test/a/next"),
                 HttpMethod.GET,
-                isCrossSiteRequest: false,
-                utcNowOverride: now.AddSeconds(3));
+                isCrossSiteRequest: false);
             StringAssert.Contains("a=1", aHeader);
 
             var bHeader = jar.GetCookieHeader(
                 new Uri("https://example.test/b/next"),
                 HttpMethod.GET,
-                isCrossSiteRequest: false,
-                utcNowOverride: now.AddSeconds(3));
+                isCrossSiteRequest: false);
             Assert.IsNull(bHeader);
 
             var cHeader = jar.GetCookieHeader(
                 new Uri("https://example.test/c/next"),
                 HttpMethod.GET,
-                isCrossSiteRequest: false,
-                utcNowOverride: now.AddSeconds(3));
+                isCrossSiteRequest: false);
             StringAssert.Contains("c=3", cHeader);
         }
 
@@ -385,24 +383,23 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void CookieJar_DefaultPath_ExcludesTrailingSlash()
         {
-            var jar = new CookieJar();
             var now = DateTime.UtcNow;
+            var clock = new CookieTestClock(now);
+            var jar = clock.NewJar();
 
             jar.StoreFromSetCookieHeaders(
                 new Uri("https://example.test/app/login"),
-                new[] { "sid=1" },
-                utcNowOverride: now);
+                new[] { "sid=1" });
 
+            clock.UtcNow = now.AddSeconds(1);
             var atParent = jar.GetCookieHeader(
                 new Uri("https://example.test/app"),
                 HttpMethod.GET,
-                isCrossSiteRequest: false,
-                utcNowOverride: now.AddSeconds(1));
+                isCrossSiteRequest: false);
             var atSibling = jar.GetCookieHeader(
                 new Uri("https://example.test/app/other"),
                 HttpMethod.GET,
-                isCrossSiteRequest: false,
-                utcNowOverride: now.AddSeconds(1));
+                isCrossSiteRequest: false);
 
             StringAssert.Contains("sid=1", atParent);
             StringAssert.Contains("sid=1", atSibling);
@@ -411,19 +408,19 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void CookieJar_RejectsSingleLabelDomainAttribute()
         {
-            var jar = new CookieJar();
             var now = DateTime.UtcNow;
+            var clock = new CookieTestClock(now);
+            var jar = clock.NewJar();
 
             jar.StoreFromSetCookieHeaders(
                 new Uri("https://example.com/login"),
-                new[] { "sid=1; Domain=com; Path=/" },
-                utcNowOverride: now);
+                new[] { "sid=1; Domain=com; Path=/" });
 
+            clock.UtcNow = now.AddSeconds(1);
             var header = jar.GetCookieHeader(
                 new Uri("https://example.com/profile"),
                 HttpMethod.GET,
-                isCrossSiteRequest: false,
-                utcNowOverride: now.AddSeconds(1));
+                isCrossSiteRequest: false);
 
             Assert.IsNull(header);
         }
@@ -431,19 +428,19 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void CookieJar_RejectsKnownMultiLabelPublicSuffixDomainAttribute()
         {
-            var jar = new CookieJar();
             var now = DateTime.UtcNow;
+            var clock = new CookieTestClock(now);
+            var jar = clock.NewJar();
 
             jar.StoreFromSetCookieHeaders(
                 new Uri("https://example.co.uk/login"),
-                new[] { "sid=1; Domain=co.uk; Path=/" },
-                utcNowOverride: now);
+                new[] { "sid=1; Domain=co.uk; Path=/" });
 
+            clock.UtcNow = now.AddSeconds(1);
             var header = jar.GetCookieHeader(
                 new Uri("https://example.co.uk/profile"),
                 HttpMethod.GET,
-                isCrossSiteRequest: false,
-                utcNowOverride: now.AddSeconds(1));
+                isCrossSiteRequest: false);
 
             Assert.IsNull(header);
         }
@@ -451,19 +448,19 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void CookieJar_PreservesSurroundingQuotesInCookieValues()
         {
-            var jar = new CookieJar();
             var now = DateTime.UtcNow;
+            var clock = new CookieTestClock(now);
+            var jar = clock.NewJar();
 
             jar.StoreFromSetCookieHeaders(
                 new Uri("https://example.test/"),
-                new[] { "token=\"abc\"; Path=/" },
-                utcNowOverride: now);
+                new[] { "token=\"abc\"; Path=/" });
 
+            clock.UtcNow = now.AddSeconds(1);
             var header = jar.GetCookieHeader(
                 new Uri("https://example.test/resource"),
                 HttpMethod.GET,
-                isCrossSiteRequest: false,
-                utcNowOverride: now.AddSeconds(1));
+                isCrossSiteRequest: false);
 
             Assert.AreEqual("token=\"abc\"", header);
         }
@@ -471,8 +468,9 @@ namespace TurboHTTP.Tests.Middleware
         [Test]
         public void CookieJar_FiltersSameSiteByMethodAndCrossSiteMode()
         {
-            var jar = new CookieJar();
             var now = DateTime.UtcNow;
+            var clock = new CookieTestClock(now);
+            var jar = clock.NewJar();
 
             jar.StoreFromSetCookieHeaders(
                 new Uri("https://example.test/login"),
@@ -481,23 +479,22 @@ namespace TurboHTTP.Tests.Middleware
                     "strict_cookie=1; Path=/; SameSite=Strict",
                     "lax_cookie=1; Path=/; SameSite=Lax",
                     "none_cookie=1; Path=/; SameSite=None"
-                },
-                utcNowOverride: now);
+                });
 
+            clock.UtcNow = now.AddSeconds(1);
             var crossSiteGet = jar.GetCookieHeader(
                 new Uri("https://example.test/data"),
                 HttpMethod.GET,
-                isCrossSiteRequest: true,
-                utcNowOverride: now.AddSeconds(1));
+                isCrossSiteRequest: true);
             Assert.IsFalse(crossSiteGet.Contains("strict_cookie=1"));
             StringAssert.Contains("lax_cookie=1", crossSiteGet);
             StringAssert.Contains("none_cookie=1", crossSiteGet);
 
+            clock.UtcNow = now.AddSeconds(2);
             var crossSitePost = jar.GetCookieHeader(
                 new Uri("https://example.test/data"),
                 HttpMethod.POST,
-                isCrossSiteRequest: true,
-                utcNowOverride: now.AddSeconds(2));
+                isCrossSiteRequest: true);
             Assert.IsFalse(crossSitePost.Contains("strict_cookie=1"));
             Assert.IsFalse(crossSitePost.Contains("lax_cookie=1"));
             StringAssert.Contains("none_cookie=1", crossSitePost);
