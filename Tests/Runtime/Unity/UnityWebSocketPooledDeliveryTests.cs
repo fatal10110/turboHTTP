@@ -65,7 +65,7 @@ namespace TurboHTTP.Tests.UnityModule
                     throw new InvalidOperationException(HandlerError);
             };
 
-            // The failed dispatch is logged from a worker thread after the buffer went back.
+            // The failed handler is logged after the buffer went back.
             int logged = 0;
             Application.LogCallback onLog = (condition, stackTrace, type) =>
             {

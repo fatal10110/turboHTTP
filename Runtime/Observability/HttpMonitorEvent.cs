@@ -207,6 +207,119 @@ namespace TurboHTTP.Observability
             return text;
         }
 
+        /// <summary>
+        /// The first <paramref name="maxChars"/> characters of <see cref="GetRequestBodyAsString"/>, for the HTTP
+        /// Monitor window (#1011). Decodes only the bytes it shows.
+        /// </summary>
+        internal string GetRequestBodyPreview(int maxChars, out bool isCapped)
+        {
+            if (RequestBody.IsEmpty)
+                return CapText(GetRequestBodyAsString(), maxChars, out isCapped);
+
+            return GetBodyPreview(
+                RequestBody,
+                RequestHeaders,
+                IsRequestBodyBinary,
+                IsRequestBodyTruncated,
+                OriginalRequestBodySize,
+                maxChars,
+                out isCapped);
+        }
+
+        /// <summary>Response counterpart of <see cref="GetRequestBodyPreview"/>.</summary>
+        internal string GetResponseBodyPreview(int maxChars, out bool isCapped)
+        {
+            return GetBodyPreview(
+                ResponseBody,
+                ResponseHeaders,
+                IsResponseBodyBinary,
+                IsResponseBodyTruncated,
+                OriginalResponseBodySize,
+                maxChars,
+                out isCapped);
+        }
+
+        /// <summary>
+        /// The whole captured request body as text for use outside the Monitor window (clipboard, #1011): like the
+        /// exports, sensitive JSON, form and multipart fields are redacted whatever the capture policy was.
+        /// </summary>
+        internal string GetRedactedRequestBodyAsString()
+        {
+            if (RequestBody.IsEmpty)
+                return GetRequestBodyAsString();
+
+            return GetRedactedBodyAsString(
+                RequestBody,
+                RequestHeaders,
+                IsRequestBodyBinary,
+                IsRequestBodyTruncated,
+                OriginalRequestBodySize);
+        }
+
+        /// <summary>Response counterpart of <see cref="GetRedactedRequestBodyAsString"/>.</summary>
+        internal string GetRedactedResponseBodyAsString()
+        {
+            return GetRedactedBodyAsString(
+                ResponseBody,
+                ResponseHeaders,
+                IsResponseBodyBinary,
+                IsResponseBodyTruncated,
+                OriginalResponseBodySize);
+        }
+
+        /// <summary>
+        /// The first <paramref name="maxChars"/> UTF-16 units of <paramref name="text"/>, one fewer when the cut
+        /// would split a surrogate pair.
+        /// </summary>
+        internal static string CapText(string text, int maxChars, out bool isCapped)
+        {
+            isCapped = text.Length > maxChars;
+            if (!isCapped)
+                return text;
+
+            var length = maxChars > 0 && char.IsHighSurrogate(text[maxChars - 1]) ? maxChars - 1 : maxChars;
+            return text.Substring(0, length);
+        }
+
+        private static string GetBodyPreview(
+            ReadOnlyMemory<byte> body,
+            IReadOnlyDictionary<string, string> headers,
+            bool isBinary,
+            bool isTruncated,
+            int originalSize,
+            int maxChars,
+            out bool isCapped)
+        {
+            // A UTF-16 unit takes at most 3 UTF-8 bytes, so this prefix holds at least maxChars complete units.
+            // The 3 extra bytes keep a sequence cut at the end of the prefix out of the shown part.
+            var prefixBytes = maxChars * 3L + 3L;
+            if (body.Length <= prefixBytes || isBinary || MonitorBinaryContent.IsLikelyBinaryPayload(body, headers))
+            {
+                return CapText(
+                    GetBodyAsString(body, headers, isBinary, isTruncated, originalSize),
+                    maxChars,
+                    out isCapped);
+            }
+
+            return CapText(Utf8NoThrow.GetString(body.Span.Slice(0, (int)prefixBytes)), maxChars, out isCapped);
+        }
+
+        private static string GetRedactedBodyAsString(
+            ReadOnlyMemory<byte> body,
+            IReadOnlyDictionary<string, string> headers,
+            bool isBinary,
+            bool isTruncated,
+            int originalSize)
+        {
+            if (MonitorBodyRedaction.TryRedact(body, headers, isTruncated, int.MaxValue, out var redacted))
+            {
+                body = redacted;
+                isBinary = false;
+            }
+
+            return GetBodyAsString(body, headers, isBinary, isTruncated, originalSize);
+        }
+
         private static IReadOnlyDictionary<string, string> CopyHeaders(
             IReadOnlyDictionary<string, string> headers)
         {
