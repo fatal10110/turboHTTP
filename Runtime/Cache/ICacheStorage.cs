@@ -73,7 +73,12 @@ namespace TurboHTTP.Cache
     /// which is how an unsafe method finds every variant to invalidate (RFC 9111 section 4.4). It changes that entry
     /// only with <see cref="TryReplaceAsync"/>. With a storage that does not implement this interface the last writer
     /// wins, so use one interceptor per storage there. A storage that evicts the list while it still holds listed
-    /// variants hides them from interceptors that have not seen them.</para>
+    /// variants hides them from interceptors that have not seen them (<see cref="MemoryCacheStorage"/> evicts the
+    /// variants first).</para>
+    /// <para><b>Requests in flight:</b> interceptors that use the same storage object also share the time of the last
+    /// invalidation of each URL, in memory and bounded, so a response to a request that an unsafe method through another
+    /// interceptor overtook is not stored. Interceptors in different processes, or with a wrapper object each around one
+    /// storage, do not share it.</para>
     /// <para>A storage that wraps another one should implement this interface when the wrapped one does. The interface is
     /// looked for once, when a <see cref="CacheInterceptor"/> is constructed.</para>
     /// </remarks>

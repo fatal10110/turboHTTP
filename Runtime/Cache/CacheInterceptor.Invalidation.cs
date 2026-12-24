@@ -10,7 +10,7 @@ namespace TurboHTTP.Cache
     // what the application learns another way (a push message, a logout).
     public sealed partial class CacheInterceptor
     {
-        // Stands for every partition of a target in _invalidatedAtUtc. A partition token is hex, so no base key has it.
+        // Stands for every partition of a target in CacheInvalidationTimes. A partition token is hex, so no base key has it.
         private const string AllPartitionsToken = "*";
 
         // Marks an invalidation mutation whose caller wants storage failures reported.
@@ -30,8 +30,9 @@ namespace TurboHTTP.Cache
         /// <para>
         /// With a <see cref="CachePolicy.PartitionKeyProvider"/> this covers every partition. A storage cannot be searched
         /// by URI, so a response of a partition this interceptor does not track at the time of the call is not used any
-        /// more but may stay in the storage until that partition requests the URI again. Only this interceptor knows
-        /// that: another one on the same storage, for example after a restart, can still use the response.
+        /// more but may stay in the storage until that partition requests the URI again. Only this interceptor and those
+        /// sharing its <see cref="ICacheMetadataStorage"/> object at that time know that: another one on the same storage,
+        /// for example after a restart, can still use the response.
         /// <see cref="ClearAsync"/> removes those responses too.
         /// </para>
         /// </remarks>
@@ -80,7 +81,7 @@ namespace TurboHTTP.Cache
             if (cancellationToken.IsCancellationRequested)
                 return Task.FromCanceled(cancellationToken);
 
-            RecordInvalidationOfEverything(GetUtcNow());
+            _invalidations.RecordEverything(GetUtcNow());
 
             // Exclusive among the mutations: it waits for all queued before it, and every later one waits for it.
             var completion = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -141,7 +142,8 @@ namespace TurboHTTP.Cache
 
             // Before the scan: a store of a partition it misses starts later, finds this mark and is dropped. An entry the
             // scan misses (its bucket was evicted, or was never loaded after a restart) is refused at its next lookup.
-            RecordAllPartitionsInvalidation(targetKey, invalidatedAtUtc);
+            _invalidations.RecordAllPartitions(
+                PartitionKeyPrefix + AllPartitionsToken + " " + targetKey, invalidatedAtUtc);
             foreach (var baseKey in FindPartitionedBaseKeys(targetKey))
                 QueueBaseKeyInvalidation(baseKey, invalidatedAtUtc, invalidations, reportFailures: true);
         }
@@ -180,7 +182,7 @@ namespace TurboHTTP.Cache
         }
 
         // The key under which InvalidateAsync records a target for all partitions, or null for an unpartitioned base key.
-        private static string BuildAllPartitionsKey(string baseKey)
+        internal static string BuildAllPartitionsKey(string baseKey)
         {
             if (!baseKey.StartsWith(PartitionKeyPrefix, StringComparison.Ordinal))
                 return null;
@@ -188,52 +190,11 @@ namespace TurboHTTP.Cache
             return PartitionKeyPrefix + AllPartitionsToken + baseKey.Substring(baseKey.IndexOf(' '));
         }
 
-        private void RecordAllPartitionsInvalidation(string targetKey, DateTime invalidatedAtUtc)
-        {
-            lock (_invalidationLock)
-            {
-                RecordInvalidation(PartitionKeyPrefix + AllPartitionsToken + " " + targetKey, invalidatedAtUtc);
-                if (_latestAllPartitionsInvalidationUtc < invalidatedAtUtc)
-                    _latestAllPartitionsInvalidationUtc = invalidatedAtUtc;
-            }
-        }
-
-        // Whether InvalidateAsync covered this stored entry of a partition. An entry received in the clock tick of the
-        // call counts as older, as in PrecedesInvalidation. Unpartitioned entries need no check: their keys are known, so
-        // InvalidateAsync removes them itself.
+        // Whether InvalidateAsync covered this stored entry of a partition. Unpartitioned entries need no check: their keys
+        // are known, so InvalidateAsync removes them itself.
         private bool IsInvalidatedInAllPartitions(string baseKey, CacheEntry entry)
         {
-            if (_policy.PartitionKeyProvider == null)
-                return false;
-
-            lock (_invalidationLock)
-            {
-                // No mark is later than this one, so a usable entry normally ends here without building a key.
-                if (_latestAllPartitionsInvalidationUtc == DateTime.MinValue
-                    || entry.CachedAtUtc > _latestAllPartitionsInvalidationUtc)
-                {
-                    return false;
-                }
-
-                var allPartitionsKey = BuildAllPartitionsKey(baseKey);
-                if (allPartitionsKey == null)
-                    return false;
-
-                return (_allPartitionsFloorUtc != DateTime.MinValue && entry.CachedAtUtc <= _allPartitionsFloorUtc)
-                       || (_invalidatedAtUtc.TryGetValue(allPartitionsKey, out var invalidatedAtUtc)
-                           && entry.CachedAtUtc <= invalidatedAtUtc);
-            }
-        }
-
-        private void RecordInvalidationOfEverything(DateTime invalidatedAtUtc)
-        {
-            lock (_invalidationLock)
-            {
-                if (_latestInvalidationUtc < invalidatedAtUtc)
-                    _latestInvalidationUtc = invalidatedAtUtc;
-
-                ClearInvalidationTableUnsafe();
-            }
+            return _policy.PartitionKeyProvider != null && _invalidations.CoversAllPartitions(baseKey, entry.CachedAtUtc);
         }
 
         private static async Task WaitForCallerAsync(Task work, CancellationToken cancellationToken)

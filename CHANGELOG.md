@@ -225,7 +225,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `MemoryCacheStorage` implements it.
 - `ICacheMetadataStorage` (`GetMetadataAsync`, `TryReplaceAsync`), `CacheEntry.WithoutBody` and
   `CacheEntry.IsMetadataOnly`: an `ICacheStorage` answers cache decisions without loading bodies and can be shared by
-  several `CacheInterceptor` instances. `MemoryCacheStorage` implements it.
+  several `CacheInterceptor` instances. `MemoryCacheStorage` implements it. An unsafe method through one of them also
+  covers the responses the others are about to store.
 - `JsonWebSocketSerializer<T>(Func<T, string> serialize, Func<string, T> deserialize)`: a serializer of its own
   instead of the registered one.
 - `UHttpClient.WebSocketBridge(...)` (string or `Uri`, with or without a configure callback) connects like
