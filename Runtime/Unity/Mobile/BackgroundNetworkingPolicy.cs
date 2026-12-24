@@ -91,15 +91,19 @@ namespace TurboHTTP.Unity.Mobile
         public bool QueueOnAppPause { get; set; } = true;
 
         /// <summary>
-        /// Kept for compatibility; it has no effect. A request whose body cannot be read twice (a
-        /// non-seekable stream) is never queued, whatever this is set to, because the queue needs a
-        /// detached copy of the body: such a request is counted in
-        /// <see cref="BackgroundNetworkingInterceptor.Dropped"/> instead.
+        /// Obsolete: it has no effect and will be removed in a future breaking release. Whether a
+        /// request can be queued depends on its body, not on the policy: a request whose
+        /// <see cref="TurboHTTP.Core.UHttpRequestBody.Replayability"/> is
+        /// <see cref="TurboHTTP.Core.RequestBodyReplayability.NonReplayable"/> (a non-seekable stream)
+        /// is never queued, whatever this is set to, because the queue needs a detached copy of the
+        /// body. It is counted in <see cref="BackgroundNetworkingInterceptor.Dropped"/> instead.
         /// </summary>
+        [Obsolete("Has no effect: a request is queued only when its body can be read twice (UHttpRequestBody.Replayability), whatever this is set to. Remove the assignment; the property will be removed in a future breaking release.")]
         public bool RequireReplayableBodyForQueue { get; set; } = true;
 
         public BackgroundNetworkingPolicy Clone()
         {
+#pragma warning disable CS0618 // a clone keeps every property, the obsolete one included (#1488)
             return new BackgroundNetworkingPolicy
             {
                 Enable = Enable,
@@ -108,6 +112,7 @@ namespace TurboHTTP.Unity.Mobile
                 QueueOnAppPause = QueueOnAppPause,
                 RequireReplayableBodyForQueue = RequireReplayableBodyForQueue
             };
+#pragma warning restore CS0618
         }
     }
 }

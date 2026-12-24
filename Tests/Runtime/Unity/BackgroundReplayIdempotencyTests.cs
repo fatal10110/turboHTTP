@@ -16,8 +16,7 @@ namespace TurboHTTP.Tests.UnityModule
     /// What background replay may queue. A request cancelled in flight may already have been applied
     /// by the server, so a non-idempotent method is queued only on a per-request opt-in and every
     /// queued copy reports that the original may have reached the server (RFC 9110 section 9.2.2,
-    /// #986). A body that cannot be copied is dropped, never an exception out of the expiry handler,
-    /// whatever <see cref="BackgroundNetworkingPolicy.RequireReplayableBodyForQueue"/> says (#987).
+    /// #986). A body that cannot be copied is dropped, never an exception out of the expiry handler (#987).
     /// </summary>
     [TestFixture]
     public class BackgroundReplayIdempotencyTests
@@ -43,7 +42,7 @@ namespace TurboHTTP.Tests.UnityModule
         {
             AssertAsync.Run(async () =>
             {
-                using var interceptor = CreateInterceptor(requireReplayableBody: true);
+                using var interceptor = CreateInterceptor();
                 var raised = 0;
                 interceptor.RequestQueued += (s, e) => raised++;
                 using var request = new UHttpRequest(ParseMethod(method), new Uri(Target))
@@ -69,7 +68,7 @@ namespace TurboHTTP.Tests.UnityModule
         {
             AssertAsync.Run(async () =>
             {
-                using var interceptor = CreateInterceptor(requireReplayableBody: true);
+                using var interceptor = CreateInterceptor();
                 using var request = new UHttpRequest(HttpMethod.POST, new Uri(Target))
                     .WithBody(Encoding.UTF8.GetBytes("{\"item\":1}"))
                     .WithNonIdempotentBackgroundReplay();
@@ -95,7 +94,7 @@ namespace TurboHTTP.Tests.UnityModule
         {
             AssertAsync.Run(async () =>
             {
-                using var interceptor = CreateInterceptor(requireReplayableBody: true);
+                using var interceptor = CreateInterceptor();
                 using var request = new UHttpRequest(ParseMethod(method), new Uri(Target));
                 if (method == "PUT")
                     request.WithBody(Encoding.UTF8.GetBytes("state"));
@@ -113,11 +112,11 @@ namespace TurboHTTP.Tests.UnityModule
 
         [TestCase("POST")]
         [TestCase("PUT")]
-        public void StreamBody_OptionFalse_IsDropped_WithoutEscapingException(string method)
+        public void StreamBody_IsDropped_WithoutEscapingException(string method)
         {
             AssertAsync.Run(async () =>
             {
-                using var interceptor = CreateInterceptor(requireReplayableBody: false);
+                using var interceptor = CreateInterceptor();
                 using var stream = new NonSeekableStream(Encoding.UTF8.GetBytes("upload"));
                 using var request = new UHttpRequest(ParseMethod(method), new Uri(Target))
                     .WithStreamBody(stream, contentLength: 6, leaveOpen: true)
@@ -138,7 +137,7 @@ namespace TurboHTTP.Tests.UnityModule
         {
             AssertAsync.Run(async () =>
             {
-                using var interceptor = CreateInterceptor(requireReplayableBody: true);
+                using var interceptor = CreateInterceptor();
                 using var request = UHttpRequest.CreateDerived(
                     HttpMethod.PUT,
                     new Uri(Target),
@@ -164,14 +163,13 @@ namespace TurboHTTP.Tests.UnityModule
             Assert.Throws<ArgumentNullException>(() => BackgroundRequestBuilderExtensions.BackgroundReplayMayHaveReachedServer(null));
         }
 
-        private static BackgroundNetworkingInterceptor CreateInterceptor(bool requireReplayableBody)
+        private static BackgroundNetworkingInterceptor CreateInterceptor()
         {
             return new BackgroundNetworkingInterceptor(
                 new BackgroundNetworkingPolicy
                 {
                     Enable = true,
-                    QueueOnAppPause = true,
-                    RequireReplayableBodyForQueue = requireReplayableBody
+                    QueueOnAppPause = true
                 },
                 new BackgroundExpiryUnqueuedFaultTests.ExpiredScopeBridge());
         }
