@@ -98,9 +98,13 @@ namespace TurboHTTP.Tests.Performance
             Assert.IsTrue(tasks.All(task => !task.IsCompleted), "the work waits for the dispatcher");
             Assert.AreEqual(4, MainThreadDispatcher.GetMetrics().Queue.TotalQueueDepth);
 
-            BecomeReady().DrainQueueWithinFrameBudget();
+            // A frame stops once its time budget is spent, on a cold start after an item or two, so drain several frames.
+            var dispatcher = BecomeReady();
+            for (var frame = 0; frame < 100 && ran < 4; frame++)
+                dispatcher.DrainQueueWithinFrameBudget();
 
             Assert.AreEqual(4, ran);
+            Assert.AreEqual(0, MainThreadDispatcher.GetMetrics().Queue.TotalQueueDepth);
             Assert.IsTrue(Task.WhenAll(tasks).Wait(TimeSpan.FromSeconds(10)));
         }
 
