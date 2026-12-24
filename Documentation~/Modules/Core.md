@@ -152,6 +152,8 @@ while (await bounded.Body.ReadAsync(chunk, 0, chunk.Length, cts.Token) > 0)
 
 To bound idle reads yourself instead of using the option, keep a second `CancellationTokenSource` linked to the overall one and call `CancelAfter` on it before each read; re-arming the overall source itself would replace the overall limit.
 
+A streaming response has the same status helpers as a buffered one. `IsSuccessStatusCode` and `EnsureSuccessStatusCode()` check the status; `EnsureSuccessStatusCode()` neither reads nor disposes the body, so after it throws you can still read the error body and you still dispose the response. `Request` is the request behind the response. `ElapsedTime` covers the body: it grows until the body has been read to its end (or `Body` or the response is disposed before that), so read it right after the send for the time to the headers. For a response without content it is final at the headers.
+
 Body ownership in short: whoever holds a `UHttpResponse` or `UHttpStreamingResponse` disposes it exactly once; extension methods such as `AsJson<T>()` read from the response and leave the disposal to you.
 
 ## Errors

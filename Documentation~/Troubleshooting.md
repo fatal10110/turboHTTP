@@ -19,7 +19,7 @@ Common issues and solutions for TurboHTTP.
 
 ### SSL/TLS Handshake Failures
 
-**Symptom:** `UHttpErrorType.CertificateError` (the certificate was rejected), or a non-retryable `UHttpErrorType.Unknown` whose message names the TLS failure (for example a protocol version or cipher suite the server and client do not share, or a fatal TLS alert). `InvalidRequest` with a TLS message means the selected TLS backend is not in the build (for example `TlsBackend.BouncyCastle` without the BouncyCastle module).
+**Symptom:** `UHttpErrorType.CertificateError` (the certificate was rejected), or a non-retryable `UHttpErrorType.TlsError` whose message names the TLS failure (for example a protocol version or cipher suite the server and client do not share, or a fatal TLS alert). `InvalidRequest` with a TLS message means the selected TLS backend is not in the build (for example `TlsBackend.BouncyCastle` without the BouncyCastle module).
 
 **Solutions:**
 1.  **HTTPS vs HTTP:** Ensure you aren't trying to speak HTTPS to an HTTP port (or vice versa).

@@ -106,7 +106,7 @@ TurboHTTP applies its own policy instead, before it resolves or connects any add
   `http://` proxy (CONNECT and `Proxy-Authorization` travel unencrypted even for an `https://` or
   `wss://` target).
 - **The switch:** `UHttpClientOptions.AllowCleartext` for HTTP and
-  `WebSocketConnectionOptions.AllowCleartext` for WebSocket (the `client.WebSocket(...)` extension
+  `WebSocketConnectionOptions.AllowCleartext` for WebSocket (the `client.WebSocket(...)` and `client.WebSocketBridge(...)` extensions
   copies the client's value, and applies the client's proxy, so the leg to an `http://` proxy needs it). It defaults to `CleartextTrafficPolicy.DefaultAllowCleartext`:
   **`false` on iOS and Android players**, `true` in the Editor and on desktop.
 - **Platform policy:** when the switch is `true`, an installed `CleartextTrafficPolicy.PlatformPolicy`
@@ -224,7 +224,7 @@ disposed, not when the request is dequeued. The WorkManager behaviour needs devi
 2. Call `options.UseBackgroundNetworking()` on the client options.
 
 #### Replaying queued requests
-Only requests that are safe to send again are queued: an idempotent method (GET, HEAD, PUT, DELETE, OPTIONS) whose body can be read twice. The expired original may already have reached the server, so a POST or PATCH is queued only when you mark it with `request.WithNonIdempotentBackgroundReplay()` and the server side is safe for a repeat (for example an idempotency key). A request dequeued for replay reports `request.BackgroundReplayMayHaveReachedServer()`, which is always `true` today. A request with a stream body is never queued and is counted in `BackgroundNetworkingInterceptor.Dropped`; `BackgroundNetworkingPolicy.RequireReplayableBodyForQueue` has no effect.
+Only requests that are safe to send again are queued: an idempotent method (GET, HEAD, PUT, DELETE, OPTIONS) whose body can be read twice. The expired original may already have reached the server, so a POST or PATCH is queued only when you mark it with `request.WithNonIdempotentBackgroundReplay()` and the server side is safe for a repeat (for example an idempotency key). A request dequeued for replay reports `request.BackgroundReplayMayHaveReachedServer()`, which is always `true` today. A request with a stream body is never queued and is counted in `BackgroundNetworkingInterceptor.Dropped`; `BackgroundNetworkingPolicy.RequireReplayableBodyForQueue` is obsolete: it has no effect, so remove the assignment.
 
 TurboHTTP does not replay the queue by itself. When a request expires and is queued it fails with
 `BackgroundRequestQueuedException`, and the interceptor raises `RequestQueued` (on a thread-pool

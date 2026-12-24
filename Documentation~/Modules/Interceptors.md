@@ -222,6 +222,7 @@ options.Interceptors.Add(new CacheInterceptor(new CachePolicy
 *   **`InvalidateOnUnsafeMethods`**: a successful POST, PUT, PATCH or DELETE invalidates the cached entry for its URL. Default `true`.
 *   **`Storage`**: an `ICacheStorage`; defaults to an in-memory `MemoryCacheStorage` (100 entries, 10 MB). The interceptor copies the policy when it is constructed, so later changes to the policy object do not affect it. The default storage a policy creates is owned by the first interceptor built from that policy and is disposed with it.
 *   **`AddXCacheHeader`**: add an `X-Cache` header (`HIT`, `STALE`, `REVALIDATED`, or `MISS` for the `504` answer to `only-if-cached`) to a response the cache answers. Default `true`; set it to `false` to turn the header off. An `X-Cache` the stored response already carries, from the origin or a CDN, is preserved and never replaced.
+*   **`AddCacheStatusHeader`**: append an RFC 9211 `Cache-Status` member to each response that passes the cache (see Provenance). Default `false`; independent of `AddXCacheHeader`.
 *   **`PartitionKeyProvider`**: a `Func<UHttpRequest, string>` that returns the cache partition of a request, for example the signed-in user's or account's id. Default `null`: every request shares one partition. The partition is part of the cache key (RFC 9111 section 2), so a response stored for one partition is never returned to another. A `null` or empty result selects the shared partition. An unsafe request (POST, PUT, PATCH, DELETE) invalidates the target in its own partition and in the shared one only; other partitions' entries stay until they expire, are replaced or the storage is cleared. The delegate runs once per cacheable or unsafe request on the calling thread: keep it fast and thread-safe.
 
 When one `CacheInterceptor` or one storage serves several identities (users, accounts, tenants) on the same device, set `PartitionKeyProvider`, or call the interceptor's `ClearAsync` when the identity changes (for example on logout). Without it, responses a cache may store for several users share one entry per URL and `Vary` combination.
@@ -257,6 +258,14 @@ With a `PartitionKeyProvider`, `InvalidateAsync` covers every partition. A stora
 
 **Provenance.** Whatever `AddXCacheHeader` says, a response the cache answers itself records its provenance (`HIT`, `STALE`, `REVALIDATED` or `MISS`) in the request context under `CacheInterceptor.ProvenanceStateKey`: read it with `context.GetState<string>(CacheInterceptor.ProvenanceStateKey)` in an interceptor placed outside the cache. The key is absent for a response that came from the network.
 
+With `AddCacheStatusHeader = true`, each response that passes the cache also gets a `Cache-Status` member named `TurboHTTP` (RFC 9211), appended after the members an origin or CDN already sent; read the whole list with `Headers.GetCombined("Cache-Status")`:
+
+*   `TurboHTTP; hit; ttl=60`: served from the cache without contacting the server. `ttl` is the remaining freshness in seconds, negative for a stale response (served while revalidating, or accepted by the request's `max-stale`); it is left out when the entry has no expiry.
+*   `TurboHTTP; fwd=stale; fwd-status=304` (or `fwd=request`): the server validated the stored response, which was then served.
+*   `TurboHTTP; fwd=` and a reason: the response came from the server. `miss` (no usable stored response), `stale` (the stored response needed validation), `request` (the request's `Cache-Control` or `Pragma` refused a fresh stored response), `method` (the method is not cacheable) or `bypass` (the cache is off or does not handle such requests, for example with `Range`).
+
+The `504` answer to `only-if-cached` gets no member. The member never contains the cache key or any part of the URL, is not stored with the response, and `X-Cache` is unchanged.
+
 **HTTP dates.** `Expires` and `Date` must be RFC 9110 HTTP-dates (IMF-fixdate, RFC 850 or asctime form). A value in any other format, such as `2030-01-01`, is invalid. An invalid `Expires` is treated as already expired, so the response is stale, and an invalid `Date` is replaced by the time the response was received (RFC 9110 section 6.6.1; RFC 9111 section 5.3).
 
 **Clock.** Freshness and `Age` use the later of the wall clock and a monotonic clock measured from when this process stored the entry, so moving the device clock back neither extends an entry's freshness nor lowers its `Age`.
@@ -267,6 +276,8 @@ With a `PartitionKeyProvider`, `InvalidateAsync` covers every partition. A stora
 
 A storage that does not keep bodies above a size may also implement `ICacheStorageLimits` (`long MaxEntryBodyBytes`; `long.MaxValue` when it has no limit, never negative; read once, when the interceptor is constructed). The interceptor applies the smaller of it and `CachePolicy.MaxCacheableResponseBodyBytes` (default 8 MiB). When the storage's limit is the smaller one, a storable response above it reaches you without being copied for the cache, and the stored responses it supersedes are removed. `MemoryCacheStorage` implements it; a storage that wraps another one should report the limit of the wrapped one.
 
+A storage may also implement `ICacheMetadataStorage`: `GetMetadataAsync` returns an entry without its body (`CacheEntry.WithoutBody(bodyLength)`, which sets `IsMetadataOnly`), and `TryReplaceAsync(key, expected, replacement)` replaces or removes an entry only while the stored one still equals `expected` (same `CachedAtUtc`, `ETag` and body bytes), as one atomic step. The interceptor then decides freshness, revalidation and removal on metadata and reads a body with `GetAsync` only to serve or freshen an entry. Several `CacheInterceptor` instances can share one storage only if it implements this interface: without it the last writer wins and `Vary` variants can be lost, so use one interceptor per storage. The interface is looked for once, when the interceptor is constructed, and a wrapping storage should implement it when the wrapped one does. `MemoryCacheStorage` implements it.
+
 There is no default TTL: an entry lives exactly as long as the response's own freshness allows. Lifetimes (`max-age`, `s-maxage`, `stale-while-revalidate`, `Age`) larger than 2147483648 seconds (about 68 years) are treated as 2147483648 seconds (RFC 9111 section 1.2.2).
 
 ## Auth, logging and metrics
@@ -275,7 +286,7 @@ There is no default TTL: an entry lives exactly as long as the response's own fr
 
 `AuthInterceptor` sends its token only over `https` or to a loopback host unless `AuthInterceptorOptions.AllowCleartext` is `true`; the samples in this documentation use `https` URLs for that reason.
 
-`LoggingInterceptor` writes request and response lines to a callback you provide. `Authorization`, `Cookie` and similar headers are redacted unless you turn `redactSensitiveHeaders` off. What it writes is sanitized: control characters in body previews, error text and header values are escaped (`\r`, `\n`, `\x1b`, ...), so a peer cannot forge log lines or terminal escape sequences. With `logBody: true` a body preview is the first 500 bytes. A binary body (a binary content type or a NUL byte in the preview) is shown as `<binary N bytes>` instead. Bodies are still not redacted: leave `logBody` off wherever bodies can carry secrets.
+`LoggingInterceptor` writes request and response lines to a callback you provide. `Authorization`, `Cookie` and similar headers are redacted (`RedactionPolicy.Default`). To write header values unredacted, pass a policy that names no header, for example `redactionPolicy: new RedactionPolicy(Array.Empty<string>())`; the constructor with `redactSensitiveHeaders` is obsolete. What it writes is sanitized: control characters in body previews, error text and header values are escaped (`\r`, `\n`, `\x1b`, ...), so a peer cannot forge log lines or terminal escape sequences. With `logBody: true` a body preview is the first 500 bytes. A binary body (a binary content type or a NUL byte in the preview) is shown as `<binary N bytes>` instead. Bodies are still not redacted: leave `logBody` off wherever bodies can carry secrets.
 
 <!-- snippet: with UHttpClientOptions options = new UHttpClientOptions(); -->
 ```csharp
@@ -319,7 +330,19 @@ Read the counters through `metrics.Metrics.Snapshot()`, not the `HttpMetrics` fi
 
 `HttpMetrics.RequestsByHost` tracks at most 100 hosts by name (`HttpMetrics.MaxTrackedHosts`); requests to later hosts are counted under the key `"(other)"` (`HttpMetrics.OtherHostsKey`), so the dictionary stays bounded however many hosts are requested. `Reset()` clears both.
 
-`MonitorInterceptor` feeds the Editor HTTP Monitor window. Its static hooks:
+`MonitorInterceptor` captures requests and responses. `new MonitorInterceptor()` uses the shared store behind the static `MonitorInterceptor` members, which the Editor HTTP Monitor window shows. To capture one client with its own settings, pass it a `MonitorCaptureStore`:
+
+<!-- snippet: with UHttpClientOptions options = new UHttpClientOptions(); -->
+```csharp
+using TurboHTTP.Observability;
+
+var store = new MonitorCaptureStore { MaxTotalCaptureBytes = 8 * 1024 * 1024 };
+options.Interceptors.Add(new MonitorInterceptor(store));
+```
+
+A store has its own settings (redaction on by default), history (`GetHistorySnapshot`, `OnRequestCaptured`) and byte budget, so the memory bound of the process is the sum over its stores. It captures while `CaptureEnabled` is `true` (the default), with no window attached. The window does not show a client that captures only into its own store. A store also has its own `DiagnosticLogger` and `HeaderValueTransform`, and the 30-second throttle of capture-failure messages is per store.
+
+The two static hooks below apply to the shared store only; the note on capture budgets holds for every store:
 
 *   `MonitorInterceptor.DiagnosticLogger`: receives throttled capture-failure messages. While it is unset, they reach the TurboHTTP diagnostics sink (`UHttpDiagnostics.SetSink`, a Unity console warning by default). Messages carry exception type names only, never exception text, which can hold URLs or header values.
 *   `MonitorInterceptor.HeaderValueTransform`: runs after `RedactionPolicy` and receives the already redacted value, so it can mask further but never reveal a masked value.
@@ -362,7 +385,7 @@ using (await limiter.AcquireLeaseAsync("api.example.com", ct))
 }
 ```
 
-`ConcurrencyLimiter.Release(string)` is obsolete: use `AcquireLeaseAsync`. It is kept for compatibility and does nothing without a held permit, but it is keyed by host, so an extra call frees a permit another caller holds. `RequestQueue<T>` hands out items that were queued before a graceful `Shutdown`, and an `Enqueue` that races a `Shutdown` throws.
+`ConcurrencyLimiter.Release(string)` is obsolete: use `AcquireLeaseAsync`. It is kept for compatibility and does nothing without a held permit, but it is keyed by host, so an extra call frees a permit another caller holds. `AcquireAsync` is obsolete too: it returns nothing that ties the permit to the call. `RequestQueue<T>` hands out items that were queued before a graceful `Shutdown`, and an `Enqueue` that races a `Shutdown` throws.
 
 ## Redirect-adjacent interceptors
 

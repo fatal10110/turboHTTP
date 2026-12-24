@@ -26,7 +26,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exception; `DEBUG` alone no longer captures stack traces or throws on a double `Dispose`.
 - `PoolHealthReporter` reports `ByteArrayPool` only.
 - The Observability `link.xml` no longer preserves `StackTrace` and `StackFrame`.
-- `ConcurrencyLimiter.Release(string)` is obsolete: hold a permit with `AcquireLeaseAsync`.
+- `ConcurrencyLimiter.Release(string)` and `AcquireAsync` are obsolete: hold a permit with `AcquireLeaseAsync`.
+- TLS negotiation and platform failures are the new, non-retryable `UHttpErrorType.TlsError`. HTTP: code that
+  matched `Unknown` for them now sees `TlsError`. WebSocket: their `WebSocketException.HttpError.Type` is
+  `TlsError` instead of `InvalidRequest`, and `WebSocketException.Error` is still `HandshakeFailed`. A `switch`
+  over `UHttpErrorType` without a `default` case needs one for the new value. Certificate failures and a
+  missing TLS backend keep their types. See `Documentation~/MigrationGuide.md`, "Upgrading TurboHTTP".
+- `BackgroundNetworkingPolicy.RequireReplayableBodyForQueue` is obsolete: it has no effect, so remove the
+  assignment.
+- `CookieJar.StoreFromSetCookieHeaders` and `GetCookieHeader` with `utcNowOverride` are obsolete and will be
+  removed in v1.2: call the overloads without it (#1457).
+- The `LoggingInterceptor` constructor with `redactSensitiveHeaders` is obsolete and will be removed in v1.2:
+  omit `redactSensitiveHeaders: true`, and replace `false` with
+  `redactionPolicy: new RedactionPolicy(Array.Empty<string>())`. A bare `default` literal as the fifth and last
+  positional argument, `(sink, level, true, true, default)`, meant `false` and is now a null policy, so headers
+  are redacted.
+- `DownloadToPersistentDataAsync` and `DownloadToTempCacheAsync` stream the body to disk and fail an integrity
+  check with a `UHttpException` (`UHttpChecksumException` for a SHA-256 mismatch) instead of the
+  `InvalidOperationException` of 1.1.1. `PathSafety.WriteAtomicAsync` still throws `InvalidOperationException`.
 - The `FollowRedirects` warning appears only when `FollowRedirects = true` is set explicitly without a
   `RedirectInterceptor`. A default client returns 3xx responses without logging.
 - `CacheInterceptor` honors a request `max-stale`: it serves a stale stored response marked `X-Cache: STALE`
@@ -153,6 +170,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   registers what it needs itself.
 - `PluginContext.RegisterInterceptor(IHttpInterceptor, InterceptorPlacement)` and `InterceptorPlacement`.
 - `ConcurrencyLimiter.AcquireLeaseAsync(string, CancellationToken)`.
+- `UHttpErrorType.TlsError`.
+- `MonitorCaptureStore` and the `MonitorInterceptor(MonitorCaptureStore)` constructor: a client captures with its
+  own settings, history and byte budget.
+- `UHttpStreamingResponse.IsSuccessStatusCode`, `EnsureSuccessStatusCode()`, `Request` and `ElapsedTime`.
+- `DownloadOptions.ResumeKey`: `FileDownloader` resumes a partial after its URL changed, for example a signed URL.
+- `UHttpChecksumException`, the base of `ChecksumMismatchException`: one `catch` handles a checksum mismatch of
+  `FileDownloader` and of the Unity download helpers.
+- `UnityAtomicWriteOptions.IntegrityStreamValidator`: a custom integrity check that reads the payload as a stream.
 - `CachePolicy.AddXCacheHeader` and `CacheInterceptor.ProvenanceStateKey`.
 - `CachePolicy.AddCacheStatusHeader` (default `false`) appends an RFC 9211 `Cache-Status` member to each response
   that passes the cache. `X-Cache` is unchanged and still on by default.
@@ -256,7 +281,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rejected like any other host without an A-label form.
 - A leased or stream body that an interceptor put on the final redirect hop is released when the send ends.
 - `WithFileBody` fails the send instead of sending an empty body when an empty file has grown. An empty file is
-  now opened at the send, so a missing or unreadable one fails too.
+  now opened at the send, so a missing or unreadable one fails too. This also holds for a redirect hop.
+- `AudioClipHandler.GetOptions()` reports the temp-file values in use, also after a direct
+  `UnityTempFileManager.Shared.Configure`.
 - A failed `SaveRecordings` keeps the previous recording file.
 
 ## [1.1.1] - 2026-12-14

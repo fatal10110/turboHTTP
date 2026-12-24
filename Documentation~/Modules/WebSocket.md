@@ -39,6 +39,16 @@ IWebSocketClient ws = await httpClient.WebSocket("wss://echo.websocket.events");
 ws.OnMessage += message => Debug.Log(message.Text);
 ```
 
+`client.WebSocketBridge(url)` connects the same way (a string or a `Uri`, with or without the configure callback shown below) and returns `Task<UnityWebSocketBridge>`. Use it when you need a member that only the bridge has, such as `OnMessageDropped` or `ReceiveAsCoroutine`:
+
+<!-- snippet: with UHttpClient httpClient = null; -->
+```csharp
+using TurboHTTP.Unity.WebSocket;
+
+UnityWebSocketBridge bridge = await httpClient.WebSocketBridge("wss://echo.websocket.events");
+bridge.OnMessageDropped += () => Debug.LogWarning("A WebSocket message was dropped");
+```
+
 What the connection inherits from `UHttpClientOptions`, and nothing else:
 
 - `TlsBackend` and `AllowCleartext`.
@@ -342,6 +352,7 @@ is rethrown.
 A failed connect reports its cause in `WebSocketException.Error` and in `HttpError.Type`, as HTTP requests
 do: `Timeout` (the handshake or connect timeout expired; `UHttpErrorType.Timeout`), `CertificateError`
 (the server certificate was rejected; `UHttpErrorType.CertificateError`), `DnsResolutionFailed`,
+`HandshakeFailed` without a status code (TLS negotiation or platform failure; `UHttpErrorType.TlsError`),
 `InvalidRequest` (for example an invalid custom header or a missing TLS backend), and `HandshakeFailed` with the server's
 status in `HandshakeStatusCode` and `HttpError.StatusCode`. `IsRetryable()` follows the HTTP error model.
 A failed proxy CONNECT (`ProxyTunnelFailed`) also carries the proxy's `HttpError.StatusCode` and a redacted copy of its reply headers in `HttpError.ResponseHeaders`; `IsRetryable()` is then true only for 500, 502, 503 and 504 (the same rule applies to a handshake rejection), and a 4xx from the proxy other than 408 and 429 stops `ResilientWebSocketClient` reconnects (as a 4xx handshake rejection does; 408 and 429 do not). A CONNECT 407 body over 64 KB is not drained: the authenticated CONNECT goes out on a new proxy connection.
@@ -372,7 +383,7 @@ A provider that accepts every certificate, for example one written for local tes
 
 For `wss://` the failure types follow the HTTP client: only a certificate verdict is
 `WebSocketError.CertificateError`. TLS negotiation and platform failures are
-`WebSocketError.HandshakeFailed` without a status code. A TLS backend the build lacks, or
+`WebSocketError.HandshakeFailed` without a status code, with `HttpError.Type` `UHttpErrorType.TlsError`. A TLS backend the build lacks, or
 `TlsBackend.BouncyCastle` on Linux (where BouncyCastle is unavailable), fails with
 `WebSocketError.InvalidRequest` before the client connects. `ResilientWebSocketClient` does not reconnect
 on any of these. See [Transport](Transport.md#tls-failures) and PlatformNotes.
