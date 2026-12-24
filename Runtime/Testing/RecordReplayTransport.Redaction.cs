@@ -293,6 +293,8 @@ namespace TurboHTTP.Testing
             return codings;
         }
 
+        // Decodes into pooled segments and then into one array of the exact size, which the caller owns: two copies of
+        // the decoded body at most (#1846). The segments and the chunk go back to the pool on every path.
         private static bool TryDecodeContentCoding(
             byte[] input,
             string coding,
@@ -312,6 +314,7 @@ namespace TurboHTTP.Testing
                 return false;
             }
 
+            byte[] chunk = null;
             try
             {
                 using var source = new MemoryStream(input ?? Array.Empty<byte>(), writable: false);
@@ -322,10 +325,10 @@ namespace TurboHTTP.Testing
                 using Stream inflater = isGzip
                     ? new GZipStream(source, CompressionMode.Decompress)
                     : new DeflateStream(source, CompressionMode.Decompress);
-                using var output = new MemoryStream();
-                var buffer = new byte[DrainChunkBytes];
+                using var output = new SegmentedBuffer();
+                chunk = ByteArrayPool.Rent(DrainChunkBytes);
                 int read;
-                while ((read = inflater.Read(buffer, 0, buffer.Length)) > 0)
+                while ((read = inflater.Read(chunk, 0, DrainChunkBytes)) > 0)
                 {
                     if (output.Length + read > maxBytes)
                     {
@@ -335,7 +338,7 @@ namespace TurboHTTP.Testing
                         return false;
                     }
 
-                    output.Write(buffer, 0, read);
+                    output.Write(chunk.AsSpan(0, read));
                 }
 
                 decoded = output.ToArray();
@@ -345,6 +348,10 @@ namespace TurboHTTP.Testing
             {
                 failure = "the " + coding + " body could not be decoded for redaction (" + ex.GetType().Name + ").";
                 return false;
+            }
+            finally
+            {
+                ByteArrayPool.Return(chunk);
             }
         }
 

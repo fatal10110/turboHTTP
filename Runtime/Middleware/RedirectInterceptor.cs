@@ -279,7 +279,14 @@ namespace TurboHTTP.Middleware
             headers.Remove("Host");
 
             if (followUp.DropsBody)
+            {
                 RemoveBodyHeaders(headers);
+
+                // The trailers go with the body, and so does the Trailer field written for them (RFC 9110
+                // sections 6.6.2 and 15.4 step 2). Without trailers the field is the caller's own and stays.
+                if (source.Content?.TrailerProvider != null)
+                    headers.Remove("Trailer");
+            }
 
             if (crossOrigin)
             {
@@ -433,8 +440,9 @@ namespace TurboHTTP.Middleware
             if (content == null || dropsBody)
                 return false;
 
-            // An empty file may have grown since the last hop: only its own body object can check that (#1781).
-            if (content.IsEmpty && !content.ChecksSourceWhenEmpty)
+            // An empty body is shared only for what its own object holds: the check of an empty file, which may
+            // have grown since the last hop (#1781), and the trailers (#1819).
+            if (content.IsEmpty && !content.ChecksSourceWhenEmpty && content.TrailerProvider == null)
                 return false;
 
             if (content.Replayability == RequestBodyReplayability.NonReplayable)
