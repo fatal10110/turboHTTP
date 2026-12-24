@@ -14,7 +14,7 @@ namespace TurboHTTP.Tests.UnityModule
     /// run in <see cref="UnityStressSuiteTests"/>; every budget prints a metric line
     /// (<see cref="ReliabilityBudgets"/>).
     /// </summary>
-    public class UnityPerformanceBudgetTests
+    public partial class UnityPerformanceBudgetTests
     {
         [Test]
         public void DispatcherBudget_GuardsQueueDepthAgainstConfiguredCap()
