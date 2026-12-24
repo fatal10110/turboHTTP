@@ -9,6 +9,7 @@
 #   UNITY_PATH=<Unity 2022.3 editor binary> \
 #     Tools~/unity/run-device-tests.sh [--stripping Low|High] [--arch arm64|armv7|x86_64] [--serial <adb serial>]
 #       [--skip-build] [--filter <regex>] [--category <name>] [--integration] [--suspend-cycles]
+#       [--with-unitask[=local]]
 #
 # Without --serial, one device must be attached (adb devices) and Unity deploys to it. With --serial (a phone
 # beside an emulator, or several emulators), Unity only builds the APK and exits, and the script installs and
@@ -35,6 +36,10 @@
 # when no READY was seen. The player is resumed on every way out (Ctrl-C included), and a timer on the device resumes
 # it 60 s after bg should adb be lost: no STOP is sent before the device confirmed that timer. With a hung adb the
 # resume is tried for about a minute, then the command that resumes the player is printed.
+# --with-unitask (#1644) builds the UniTask adapters and their tests into the player, from the pinned commit
+# (Tools~/ci/unitask_pin.py; =local for an editor host without git, as run-tests.sh). The run exits 2 when the project
+# resolved another commit (that APK is removed) and 4 when no UniTask adapter test ran. Such an APK is kept apart from
+# the one without UniTask: pass the flag again with --skip-build.
 # A player of an earlier run still running its tests on the device is never replaced: the script exits 2 before
 # it touches the device (stop it with adb shell am force-stop com.turbohttp.devicetests). With --serial, a launch
 # that starts no process (a parental-control or other lock screen holding the focus) exits 2 naming the
@@ -47,7 +52,7 @@
 # stall it saves a native thread dump and the host load next to the device log. A stall flag does not change the exit
 # code: rerun the run instead of counting it.
 # Exit codes as run-tests.sh: 0 pass, 1 failures, 2 setup error, 3 Unity unavailable, 4 skip or total gate (an unfiltered
-# run is held to the Player-Android entries of Tools~/unity/skip-baseline.txt, #341, #903), 5 WSL interop unavailable
+# run is held to the Player-Android entries of Tools~/unity/skip-baseline.txt, #341, #903; or the UniTask gate above), 5 WSL interop unavailable
 # (from WSL: cmd.exe, adb.exe or Unity.exe did not start through about two minutes of retries, wsl-interop.sh, #355),
 # 6 run stopped by one of the bounds above: not a test result.
 set -euo pipefail
@@ -57,6 +62,8 @@ repo="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$repo/Tools~/unity/wsl-interop.sh"
 # shellcheck source=Tools~/unity/android-adb.sh
 . "$repo/Tools~/unity/android-adb.sh"
+# shellcheck source=Tools~/unity/unitask-project.sh
+. "$repo/Tools~/unity/unitask-project.sh"
 # Seconds between the device-side wait's checks and between the launch checks (the tool tests set both to 0).
 device_poll_s="${device_poll_s:-20}"
 launch_poll_s="${launch_poll_s:-2}"
@@ -67,7 +74,7 @@ shell_timeout_s="${TURBOHTTP_DEVICE_SHELL_TIMEOUT_S:-30}"
 start_wait_s="${TURBOHTTP_DEVICE_START_WAIT_S:-600}"
 heartbeat_wait_s="${TURBOHTTP_DEVICE_HEARTBEAT_WAIT_S:-600}"
 baseline_key=Player-Android; filter=""; category=""; integration=0; stripping=High; arch=arm64; serial=""; skip_build=0
-suspend=0
+suspend=0; unitask=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --stripping) stripping="$2"; shift 2 ;;
@@ -78,7 +85,9 @@ while [ $# -gt 0 ]; do
     --category) category="$2"; shift 2 ;;
     --integration) integration=1; shift ;;
     --suspend-cycles) suspend=1; shift ;;
-    *) echo "usage: $0 [--stripping Low|High] [--arch arm64|armv7|x86_64] [--serial id [--skip-build] [--suspend-cycles]] [--filter regex] [--category name] [--integration]" >&2; exit 2 ;;
+    --with-unitask) unitask=git; shift ;;
+    --with-unitask=local) unitask=local; shift ;;
+    *) echo "usage: $0 [--stripping Low|High] [--arch arm64|armv7|x86_64] [--serial id [--skip-build] [--suspend-cycles]] [--filter regex] [--category name] [--integration] [--with-unitask[=local]]" >&2; exit 2 ;;
   esac
 done
 case "$stripping" in Low|High) ;; *) echo "run-device-tests: --stripping Low|High" >&2; exit 2 ;; esac
@@ -192,6 +201,8 @@ m["dependencies"].setdefault("com.unity.test-framework", "1.1.33")
 m["testables"] = sorted(set(m.get("testables", [])) | {"com.turbohttp.complete"})
 json.dump(m, open(path, "w"), indent=2)
 PY
+# com.cysharp.unitask only for --with-unitask (#1644); removed otherwise, so a later build never compiles it.
+unitask_install run-device-tests "$unitask" "$proj/Packages/manifest.json"
 # BouncyCastle is opt-in (TURBOHTTP_BOUNCYCASTLE, #196); the TLS suites need it compiled, so the
 # test project defines it for the Android group in its Player settings.
 # TURBOHTTP_INTEGRATION_TESTS (#263) is defined only for --integration / --category ExternalNetwork runs
@@ -483,7 +494,10 @@ tag="$stripping-$arch-api${sdk:-unknown}${serial:+-$(printf '%s' "$serial" | tr 
 xml="$cache/results-Android-$tag-$ts.xml"; log="$cache/unity-Android-$tag-$ts.log"
 apk=""
 if [ -n "$serial" ]; then
-  apk="$cache/device-tests-$stripping-$arch.apk"
+  # A UniTask APK has the pin in its name: --skip-build never reuses one without UniTask or of another commit.
+  apk_unitask=""
+  if [ "$unitask" != 0 ]; then apk_unitask="-unitask-$(python3 "$repo/Tools~/ci/unitask_pin.py" sha)"; fi
+  apk="$cache/device-tests-$stripping-$arch$apk_unitask.apk"
   if [ "$skip_build" = 0 ]; then rm -f "$apk"
   elif [ ! -s "$apk" ]; then echo "run-device-tests: --skip-build: no $apk from an earlier --serial build" >&2; exit 2; fi
 fi
@@ -920,6 +934,8 @@ if [ "$skip_build" = 0 ]; then
   wsl_unity_launch run-device-tests "$log" "$unity" "${args[@]}"
   code="$unity_code"
   if [ -z "$serial" ]; then stop_devlog_loop; fi
+  # Before the install: a player built with another UniTask commit proves nothing, and --skip-build must not find it.
+  unitask_check_lock run-device-tests "$proj" "$log" || { if [ -n "$apk" ]; then rm -f "$apk"; fi; exit 2; }
 fi
 
 # --serial: Unity only built the APK; install it on the chosen device and launch it. The test player runs
@@ -1201,6 +1217,10 @@ set +e
 # A player skips more platform-scoped [env] tests than the host editor: its own baseline key (#341).
 python3 "$repo/Tools~/unity/summarize_results.py" "$xml" "$baseline_key" "$is_filtered" "$repo/Tools~/unity/skip-baseline.txt"
 gate=$?
+# --with-unitask: as run-tests.sh, a run in which no UniTask adapter test ran proves nothing.
+if [ "$unitask" != 0 ] && ! python3 "$repo/Tools~/ci/unitask_pin.py" check-results "$xml" && [ "$gate" = 0 ]; then
+  gate=4
+fi
 set -e
 echo "run-device-tests: results $xml, log $log"
 if [ "$code" != 0 ] || [ "$suspend_missed" != 0 ]; then exit 1; fi

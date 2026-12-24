@@ -1,9 +1,12 @@
 # shellcheck shell=bash
 # The throwaway Unity project of a test-player build, shared by build-ios-test-player.sh (#99) and
-# build-linux-test-player.sh (#1524). Sourced, not run, after wsl-interop.sh. The caller sets repo, unity and
-# integration (0 or 1).
+# build-linux-test-player.sh (#1524). Sourced, not run, after wsl-interop.sh. The caller sets repo, unity,
+# integration (0 or 1) and unitask (0, git or local; unitask-project.sh, sourced here).
 # The caller's variables, and wsl-interop.sh's wsl_localappdata and unity_code:
 # shellcheck disable=SC2154
+
+# shellcheck source=Tools~/unity/unitask-project.sh
+. "$repo/Tools~/unity/unitask-project.sh"
 
 # Succeeds when the editor in $unity has the playback engine folder $1 (a platform build support module).
 # Windows and Linux: <Editor>/Data/PlaybackEngines; macOS Hub: <version>/PlaybackEngines next to Unity.app
@@ -59,6 +62,7 @@ m["dependencies"].setdefault("com.unity.test-framework", "1.1.33")
 m["testables"] = sorted(set(m.get("testables", [])) | {"com.turbohttp.complete"})
 json.dump(m, open(path, "w"), indent=2)
 PY
+  unitask_install "$script" "$unitask" "$proj/Packages/manifest.json"
   # TURBOHTTP_BOUNCYCASTLE for the build target group ($group in ProjectSettings) so the TLS suites compile;
   # TURBOHTTP_INTEGRATION_TESTS only for --integration runs (#263).
   optional_define=""
