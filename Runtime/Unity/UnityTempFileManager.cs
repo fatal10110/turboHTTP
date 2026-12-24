@@ -1,9 +1,9 @@
 #pragma warning disable UAL0010, UAL0013 // Unity 6.7 domain-reload analyzer (#1327)
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
@@ -102,7 +102,8 @@ namespace TurboHTTP.Unity
         private SemaphoreSlim _ioLimiter;
 
         private bool _deleteWorkerRunning;
-        private int _startupSweepCompleted;
+        private int _startupSweepStarted;
+        private Task _startupSweep = Task.CompletedTask;
 
         // This session's subdirectory of the root (#1005); guarded by _gate. Its owner marker is
         // written on the first reservation, before any file of the session exists.
@@ -120,30 +121,35 @@ namespace TurboHTTP.Unity
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetStaticState()
         {
-            var shared = Shared;
-            lock (shared._gate)
+            Shared.Reset();
+        }
+
+        // Starts a new session. A startup sweep of the previous one may still run (Enter Play Mode
+        // without a domain reload); it re-reads the session name, so it keeps the new session's files.
+        internal void Reset()
+        {
+            lock (_gate)
             {
-                shared._activeFiles.Clear();
-                shared._deleteQueue.Clear();
-                shared._options = new UnityTempFileManagerOptions();
-                shared._deleteWorkerRunning = false;
-                shared._sessionName = NewSessionName();
-                shared._sessionOwnerWritten = false;
-                Interlocked.Exchange(ref shared._startupSweepCompleted, 0);
-                Interlocked.Exchange(ref shared._created, 0);
-                Interlocked.Exchange(ref shared._deleted, 0);
-                Interlocked.Exchange(ref shared._startupSweepDeleted, 0);
-                Interlocked.Exchange(ref shared._cleanupRetries, 0);
-                Interlocked.Exchange(ref shared._cleanupFailures, 0);
+                _activeFiles.Clear();
+                _deleteQueue.Clear();
+                _options = new UnityTempFileManagerOptions();
+                _deleteWorkerRunning = false;
+                _sessionName = NewSessionName();
+                _sessionOwnerWritten = false;
+                Interlocked.Exchange(ref _startupSweepStarted, 0);
+                Interlocked.Exchange(ref _created, 0);
+                Interlocked.Exchange(ref _deleted, 0);
+                Interlocked.Exchange(ref _startupSweepDeleted, 0);
+                Interlocked.Exchange(ref _cleanupRetries, 0);
+                Interlocked.Exchange(ref _cleanupFailures, 0);
 
                 // Never disposed: a write from before the reset may still hold or wait on it (#1006).
-                shared._ioLimiter = new SemaphoreSlim(
-                    shared._options.MaxConcurrentIo,
-                    shared._options.MaxConcurrentIo);
+                _ioLimiter = new SemaphoreSlim(_options.MaxConcurrentIo, _options.MaxConcurrentIo);
             }
         }
 
-        private UnityTempFileManager()
+        // Internal for tests that need an instance of their own; the package uses Shared.
+        internal UnityTempFileManager()
         {
             _ioLimiter = new SemaphoreSlim(_options.MaxConcurrentIo, _options.MaxConcurrentIo);
         }
@@ -188,34 +194,52 @@ namespace TurboHTTP.Unity
         }
 
         /// <summary>
-        /// Removes temp files left by sessions whose owner process is gone (a crashed or killed
-        /// instance, or an earlier session of this process). Files of another running instance of the
-        /// same app, which shares the temp root, are kept. Runs once per session.
+        /// Starts the removal of temp files left by sessions whose owner process is gone (a crashed or
+        /// killed instance, or an earlier session of this process). Files of the current session and of
+        /// another running instance of the same app, which shares the temp root, are kept. Runs once
+        /// per session, on the thread pool: this method returns before the files are deleted, and
+        /// <see cref="UnityTempFileManagerMetrics.StartupSweepDeleted"/> is updated when the sweep ends.
         /// </summary>
         public void EnsureStartupSweep()
         {
-            if (Interlocked.Exchange(ref _startupSweepCompleted, 1) != 0)
+            if (Interlocked.Exchange(ref _startupSweepStarted, 1) != 0)
                 return;
 
-            var root = GetRootPath();
-            if (!Directory.Exists(root))
-                return;
+            _ = StartSweep(GetRootPath(), ProbeOwnerProcess);
+        }
 
+        /// <summary>The last started startup sweep; never faults. For tests.</summary>
+        internal Task StartupSweep => Volatile.Read(ref _startupSweep);
+
+        // All file I/O and process probing of the sweep happens on the pool thread (#952).
+        internal Task StartSweep(string root, Func<TempSessionOwner, TempSessionOwnerState> probe)
+        {
+            var sessionName = SessionName;
+            var sweep = Task.Run(() => RunSweep(root, sessionName, probe));
+            Volatile.Write(ref _startupSweep, sweep);
+            return sweep;
+        }
+
+        private void RunSweep(
+            string root,
+            string startedBySession,
+            Func<TempSessionOwner, TempSessionOwnerState> probe)
+        {
             try
             {
-                string sessionName;
-                lock (_gate)
-                {
-                    sessionName = _sessionName;
-                }
-
                 var current = ReadCurrentProcessOwner();
                 var nowUtc = DateTime.UtcNow;
                 var deleted = SweepStaleSessions(
                     root,
-                    sessionName,
-                    ownerFile => IsSessionOwnerGone(ownerFile, current, ProbeOwnerProcess, nowUtc));
-                Interlocked.Add(ref _startupSweepDeleted, deleted);
+                    IsCurrentSession,
+                    ownerFile => IsSessionOwnerGone(ownerFile, current, probe, nowUtc));
+
+                lock (_gate)
+                {
+                    // A reset in between cleared the metrics for the next session.
+                    if (IsCurrentSession(startedBySession))
+                        Interlocked.Add(ref _startupSweepDeleted, deleted);
+                }
             }
             catch (Exception ex)
             {
@@ -224,10 +248,19 @@ namespace TurboHTTP.Unity
             }
         }
 
+        private bool IsCurrentSession(string sessionName)
+        {
+            return string.Equals(sessionName, SessionName, StringComparison.Ordinal);
+        }
+
         public bool TryReservePath(string extension, out string path)
         {
             EnsureStartupSweep();
+            return TryReservePath(GetRootPath(), extension, out path);
+        }
 
+        internal bool TryReservePath(string root, string extension, out string path)
+        {
             if (string.IsNullOrWhiteSpace(extension))
                 extension = ".bin";
             if (!extension.StartsWith(".", StringComparison.Ordinal))
@@ -241,7 +274,6 @@ namespace TurboHTTP.Unity
                     return false;
                 }
 
-                var root = GetRootPath();
                 EnsureSessionOwnerLocked(root);
 
                 var token = Guid.NewGuid().ToString("N");
@@ -255,9 +287,21 @@ namespace TurboHTTP.Unity
             }
         }
 
-        public async Task WriteBytesAsync(
+        public Task WriteBytesAsync(
             string path,
             ReadOnlyMemory<byte> payload,
+            CancellationToken cancellationToken)
+        {
+            return WriteBytesAsync(path, new ReadOnlySequence<byte>(payload), cancellationToken);
+        }
+
+        /// <summary>
+        /// Writes <paramref name="payload"/> segment by segment, without copying it into one array
+        /// (#954). Its memory must stay valid until the returned task completes.
+        /// </summary>
+        internal async Task WriteBytesAsync(
+            string path,
+            ReadOnlySequence<byte> payload,
             CancellationToken cancellationToken)
         {
             if (string.IsNullOrWhiteSpace(path))
@@ -275,30 +319,25 @@ namespace TurboHTTP.Unity
 
                 using (var file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
                 {
-                    if (!payload.IsEmpty)
-                    {
-                        if (MemoryMarshal.TryGetArray(payload, out var segment) && segment.Array != null)
-                        {
-                            await file.WriteAsync(
-                                    segment.Array,
-                                    segment.Offset,
-                                    segment.Count,
-                                    cancellationToken)
-                                .ConfigureAwait(false);
-                        }
-                        else
-                        {
-                            var copy = payload.ToArray();
-                            await file.WriteAsync(copy, 0, copy.Length, cancellationToken).ConfigureAwait(false);
-                        }
-                    }
-
+                    await WriteSegmentsAsync(file, payload, cancellationToken).ConfigureAwait(false);
                     file.Flush();
                 }
             }
             finally
             {
                 limiter.Release();
+            }
+        }
+
+        internal static async Task WriteSegmentsAsync(
+            Stream destination,
+            ReadOnlySequence<byte> payload,
+            CancellationToken cancellationToken)
+        {
+            foreach (var segment in payload)
+            {
+                if (!segment.IsEmpty)
+                    await destination.WriteAsync(segment, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -473,8 +512,14 @@ namespace TurboHTTP.Unity
         // process and is written before root/session-<id>/ exists. A session whose owner is gone is
         // deleted with its marker; a session directory without a marker is the leftover of an
         // interrupted cleanup; files of the earlier layout (root/<shard>/) are deleted as before.
+        // isOwnSession is asked right before each deletion, because the sweep runs beside reservations
+        // and a static reset can start another session meanwhile (#952). A session is current before
+        // its marker or directory exists, and its name is never reused, so a "no" cannot go stale.
         // Returns the number of temp files deleted.
-        internal static int SweepStaleSessions(string root, string ownSessionName, Func<string, bool> isOwnerGone)
+        internal static int SweepStaleSessions(
+            string root,
+            Func<string, bool> isOwnSession,
+            Func<string, bool> isOwnerGone)
         {
             if (!Directory.Exists(root))
                 return 0;
@@ -491,7 +536,7 @@ namespace TurboHTTP.Unity
                 }
 
                 var sessionName = name.Substring(0, name.Length - OwnerMarkerSuffix.Length);
-                if (string.Equals(sessionName, ownSessionName, StringComparison.Ordinal) ||
+                if (isOwnSession(sessionName) ||
                     !isOwnerGone(markers[i]))
                 {
                     continue;
@@ -507,7 +552,7 @@ namespace TurboHTTP.Unity
                 var name = Path.GetFileName(directories[i]);
                 if (name.StartsWith(SessionPrefix, StringComparison.Ordinal))
                 {
-                    if (!string.Equals(name, ownSessionName, StringComparison.Ordinal) &&
+                    if (!isOwnSession(name) &&
                         !File.Exists(OwnerMarkerPath(root, name)))
                     {
                         TryDeleteSessionDirectory(directories[i], ref deleted);
