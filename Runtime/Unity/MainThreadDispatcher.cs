@@ -109,6 +109,9 @@ namespace TurboHTTP.Unity
 
         private static MainThreadDispatcher _instance;
         private static SynchronizationContext _unitySynchronizationContext;
+
+        // Validated settings snapshot (#971). Replaced, never mutated, once published: written with
+        // Volatile.Write under LifecycleLock, read without a lock on any thread through SettingsSnapshot.
         private static MainThreadDispatcherSettings _settings = new MainThreadDispatcherSettings();
         private static readonly MainThreadWorkQueue WorkQueue = new MainThreadWorkQueue(_settings);
 
@@ -142,6 +145,9 @@ namespace TurboHTTP.Unity
         private static MainThreadDispatcherLifecycleState State =>
             (MainThreadDispatcherLifecycleState)Volatile.Read(ref _state);
 
+        // The published settings themselves, not a copy: read only, and never handed to a caller.
+        private static MainThreadDispatcherSettings SettingsSnapshot => Volatile.Read(ref _settings);
+
         /// <summary>
         /// Returns the singleton dispatcher instance.
         /// </summary>
@@ -159,7 +165,7 @@ namespace TurboHTTP.Unity
         {
             lock (LifecycleLock)
             {
-                return _settings.Clone();
+                return SettingsSnapshot.Clone();
             }
         }
 
@@ -175,7 +181,7 @@ namespace TurboHTTP.Unity
 
             lock (LifecycleLock)
             {
-                _settings = clone;
+                Volatile.Write(ref _settings, clone);
                 WorkQueue.Reconfigure(clone);
             }
         }
@@ -258,10 +264,11 @@ namespace TurboHTTP.Unity
 
             // Configure settings belong to the Play session that set them: with Enter Play Mode without a
             // domain reload the next session starts from the defaults, like the other Unity options (#964).
+            var defaults = new MainThreadDispatcherSettings();
             lock (LifecycleLock)
             {
-                _settings = new MainThreadDispatcherSettings();
-                WorkQueue.Reconfigure(_settings);
+                Volatile.Write(ref _settings, defaults);
+                WorkQueue.Reconfigure(defaults);
             }
 
             WorkQueue.Reset();
@@ -499,8 +506,7 @@ namespace TurboHTTP.Unity
 
             // Inline main-thread work touches neither the queue nor the instance, so it runs in every
             // lifecycle state; only queued work is rejected after quit or reload (#967).
-            var settings = GetSettings();
-            if (settings.AllowInlineExecutionOnMainThread && IsMainThread())
+            if (SettingsSnapshot.AllowInlineExecutionOnMainThread && IsMainThread())
             {
                 try
                 {
@@ -654,8 +660,7 @@ namespace TurboHTTP.Unity
             if (initFailure != null)
                 return Task.FromException<T>(initFailure);
 
-            var settings = GetSettings();
-            if (settings.AllowInlineExecutionOnMainThread && IsMainThread())
+            if (SettingsSnapshot.AllowInlineExecutionOnMainThread && IsMainThread())
             {
                 try
                 {
@@ -694,8 +699,7 @@ namespace TurboHTTP.Unity
             if (initFailure != null)
                 return Task.FromException<T>(initFailure);
 
-            var settings = GetSettings();
-            if (settings.AllowInlineExecutionOnMainThread && IsMainThread())
+            if (SettingsSnapshot.AllowInlineExecutionOnMainThread && IsMainThread())
             {
                 try
                 {
@@ -1276,12 +1280,13 @@ namespace TurboHTTP.Unity
             _instance.DrainQueueWithinFrameBudget();
         }
 
-        private void DrainQueueWithinFrameBudget()
+        // An idle frame allocates nothing and takes only the queue's own lock (#971). Internal for tests.
+        internal void DrainQueueWithinFrameBudget()
         {
             if (!ReferenceEquals(_instance, this))
                 return;
 
-            var settings = GetSettings();
+            var settings = SettingsSnapshot;
             var maxItems = settings.MaxItemsPerFrame;
             var budgetTicks = (long)Math.Max(1d, settings.MaxWorkTimeMs * Stopwatch.Frequency / 1000d);
 
@@ -1350,17 +1355,11 @@ namespace TurboHTTP.Unity
             if (State != MainThreadDispatcherLifecycleState.Ready)
                 return;
 
-            MainThreadDispatcherSettings settings;
-            lock (LifecycleLock)
-            {
-                settings = _settings.Clone();
-            }
-
             var dropped = WorkQueue.DropUserWork(
                 new MainThreadDispatchRejectedException(
                     MainThreadDispatchRejectionReason.LowMemory,
                     "MainThreadDispatcher dropped queued user work due to low-memory pressure."),
-                settings.LowMemoryDropCount);
+                SettingsSnapshot.LowMemoryDropCount);
 
             if (dropped > 0)
             {

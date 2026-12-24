@@ -214,6 +214,7 @@ namespace TurboHTTP.Unity
 
         /// <summary>
         /// Converts response bytes into an AudioClip by decoding through managed decoder or Unity's audio loader fallback.
+        /// The response must not be disposed before the returned task completes: its body is read until then.
         /// </summary>
         public static async Task<AudioClip> AsAudioClipAsync(
             this UHttpResponse response,
@@ -405,7 +406,7 @@ namespace TurboHTTP.Unity
             try
             {
                 await UnityTempFileManager.Shared
-                    .WriteBytesAsync(tempPath, GetBodyMemory(response.Body), cancellationToken)
+                    .WriteBytesAsync(tempPath, response.Body, cancellationToken)
                     .ConfigureAwait(false);
 
                 return await LoadAudioClipFromFileAsync(
