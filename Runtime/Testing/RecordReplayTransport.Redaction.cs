@@ -255,21 +255,27 @@ namespace TurboHTTP.Testing
 
         // The redacted body as a new array, or null when redaction changes nothing. Fails closed: a JSON, form or
         // multipart body that cannot be parsed, or whose redacted form cannot be serialized, is replaced by the
-        // placeholder instead of being stored raw (#93, #1368).
-        private byte[] RedactBody(RedactableBodyKind kind, ReadOnlyMemory<byte> body, string contentType)
+        // placeholder instead of being stored raw (#93, #1368); replaced then says so.
+        private byte[] RedactBody(
+            RedactableBodyKind kind,
+            ReadOnlyMemory<byte> body,
+            string contentType,
+            out bool replaced)
         {
+            replaced = false;
             if (body.IsEmpty)
                 return null;
 
             switch (kind)
             {
                 case RedactableBodyKind.Json:
-                    return RedactJsonBody(body);
+                    return RedactJsonBody(body, out replaced);
                 case RedactableBodyKind.FormUrlEncoded:
-                    return RedactFormBody(body);
+                    return RedactFormBody(body, out replaced);
                 case RedactableBodyKind.MultipartFormData:
-                    return RedactMultipartBody(body, contentType);
+                    return RedactMultipartBody(body, contentType, out replaced);
                 case RedactableBodyKind.Unredactable:
+                    replaced = true;
                     return RedactUnparseableBody("JSON, form or multipart", "Content-Type names several media types");
                 default:
                     return null;
@@ -279,7 +285,8 @@ namespace TurboHTTP.Testing
         // The request body as it is recorded and hashed for the match key; Record and Replay both use this, so they
         // agree (#1861). A body that needs no redaction is returned as is, not copied. A body that cannot be redacted
         // is recorded as the placeholder and is not compared: hashing the placeholder would give all such bodies one
-        // key without saying so. changed: the result is not the body the request carries, but memory of its own.
+        // key without saying so. Only an uncoded body whose one media type is JSON, form or multipart is compared by
+        // the placeholder when it cannot be parsed, because version-2 recordings match on that hash. changed: the result is not the body the request carries, but memory of its own.
         private ReadOnlyMemory<byte> PrepareRequestBody(
             ReadOnlyMemory<byte> body,
             HttpHeaders headers,
@@ -296,10 +303,13 @@ namespace TurboHTTP.Testing
             if (kind == RedactableBodyKind.None)
                 return body;
 
-            compared = kind != RedactableBodyKind.Unredactable;
+            var replaced = true;
             var redacted = failure != null
                 ? RedactUnparseableBody("content-coded", failure)
-                : RedactBody(kind, content, contentType);
+                : RedactBody(kind, content, contentType, out replaced);
+            // contentType is null when the content, not a media type, made this a JSON body.
+            compared = !replaced ||
+                       (kind != RedactableBodyKind.Unredactable && codings == null && contentType != null);
             changed = codings != null || redacted != null;
             return redacted ?? content;
         }
@@ -333,7 +343,7 @@ namespace TurboHTTP.Testing
                 return false;
             }
 
-            storedBody = RedactBody(kind, content, contentType) ?? ToExactByteArray(content);
+            storedBody = RedactBody(kind, content, contentType, out _) ?? ToExactByteArray(content);
             if (codings != null && kind != RedactableBodyKind.None)
                 storedHeaders.Remove("Content-Encoding");
 
@@ -569,8 +579,9 @@ namespace TurboHTTP.Testing
             }
         }
 
-        private byte[] RedactJsonBody(ReadOnlyMemory<byte> body)
+        private byte[] RedactJsonBody(ReadOnlyMemory<byte> body, out bool replaced)
         {
+            replaced = false;
             if (_redactionPolicy.JsonBodyFieldNameCount == 0)
                 return null;
 
@@ -579,12 +590,16 @@ namespace TurboHTTP.Testing
                 // Through the bridge: without TurboHTTP.JSON a recording cannot be saved, and the body is not kept.
                 var placeholder = Utf8.GetBytes(SerializeJson(_redactionPolicy.RedactedValue));
                 if (!JsonBodyRedactor.TryRedact(body, _redactionPolicy, placeholder, out var redacted))
+                {
+                    replaced = true;
                     return RedactUnparseableBody("JSON", "not a JSON text within the parser's limits");
+                }
 
                 return redacted;
             }
             catch (Exception ex)
             {
+                replaced = true;
                 return RedactUnparseableBody("JSON", ex.GetType().Name);
             }
         }
@@ -592,8 +607,9 @@ namespace TurboHTTP.Testing
         // application/x-www-form-urlencoded: names are percent- and '+'-decoded before matching; the
         // value of a sensitive field is replaced and every other byte is kept as recorded. The bytes are walked twice,
         // to measure and to write, so the result is the only copy (#1791).
-        private byte[] RedactFormBody(ReadOnlyMemory<byte> body)
+        private byte[] RedactFormBody(ReadOnlyMemory<byte> body, out bool replaced)
         {
+            replaced = false;
             // Nothing to redact: keep the body as is, as BodyNeedsRedaction (and so the replay key) assumes. Even a
             // body that is not UTF-8 is not replaced by the placeholder then.
             if (_redactionPolicy.JsonBodyFieldNameCount == 0 && _redactionPolicy.QueryParameterNameCount == 0)
@@ -614,6 +630,7 @@ namespace TurboHTTP.Testing
             }
             catch (Exception ex)
             {
+                replaced = true;
                 return RedactUnparseableBody("form", ex.GetType().Name);
             }
         }
@@ -707,8 +724,9 @@ namespace TurboHTTP.Testing
         // multipart/form-data (RFC 7578): a part whose Content-Disposition name is a sensitive form field has
         // its content replaced; every other byte is kept. A body the bounded parser rejects (no boundary,
         // no close delimiter, a part without a name, too many parts) is kept only as the placeholder.
-        private byte[] RedactMultipartBody(ReadOnlyMemory<byte> body, string contentType)
+        private byte[] RedactMultipartBody(ReadOnlyMemory<byte> body, string contentType, out bool replaced)
         {
+            replaced = false;
             if (_redactionPolicy.JsonBodyFieldNameCount == 0 && _redactionPolicy.QueryParameterNameCount == 0)
                 return null;
 
@@ -724,6 +742,7 @@ namespace TurboHTTP.Testing
                 case MultipartFormRedaction.Outcome.Unchanged:
                     return null;
                 default:
+                    replaced = true;
                     return RedactUnparseableBody("multipart/form-data", "malformed, truncated or over the part limits");
             }
         }

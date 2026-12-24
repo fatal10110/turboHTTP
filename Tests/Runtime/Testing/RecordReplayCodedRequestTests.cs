@@ -115,6 +115,26 @@ namespace TurboHTTP.Tests.Testing
             AssertNotCompared(body, "gzip", "the gzip body could not be decoded");
         }
 
+        // Decoded, but not JSON: the reason differs from a coding that fails, the outcome does not.
+        [Test]
+        public void DecodedBody_ThatCannotBeParsed_IsNotCompared()
+        {
+            var body = Encode("gzip", Utf8("{\"access_token\":\"" + Secret + "\""));
+            _recording.Record(Json("gzip", body));
+
+            AssertNotCompared(body, "gzip", "JSON body could not be parsed");
+        }
+
+        // Version-2 recordings match an uncoded, typed body like this on the hash of the placeholder.
+        [Test]
+        public void UncodedTypedBody_ThatCannotBeParsed_IsComparedAsThePlaceholder()
+        {
+            _recording.Record(Post(Utf8("{\"access_token\":\"" + Secret + "\""), ("Content-Type", JsonType)));
+
+            Assert.AreEqual(_recording.Hmac(Utf8("[REDACTED]")), _recording.ReadEntries()[0].RequestBodyHash);
+            _recording.AssertHoldsNo(Secret);
+        }
+
         // The body is not parsed, so its coding does not matter: stored and hashed as sent, as before.
         [Test]
         public void CodedBody_OfAnotherType_IsStoredAsSent([Values("gzip", "br")] string coding)

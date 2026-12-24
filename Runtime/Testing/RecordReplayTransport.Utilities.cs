@@ -73,7 +73,8 @@ namespace TurboHTTP.Testing
         private const string BodyNotComparedNote =
             "The request body was not compared (body-not-compared): it is a non-replayable stream, which cannot be " +
             "read without consuming what is sent, or a JSON, form or multipart body that would be hashed unredacted, " +
-            "because it is stream-backed, has a content coding that cannot be decoded or names several media types. " +
+            "because it is stream-backed, has a content coding that cannot be decoded, names several media types, or " +
+            "cannot be parsed and has a content coding or no media type. " +
             "Send it as an in-memory body, uncoded or gzip/deflate-coded within MaxRecordBytes, with one " +
             "Content-Type to have it compared.";
 

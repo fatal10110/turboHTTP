@@ -100,6 +100,35 @@ namespace TurboHTTP.Tests.Testing
             Assert.IsEmpty(_recording.Logs);
         }
 
+        // The placeholder of a body that only looks like JSON is not hashed: all such bodies would share a key, and
+        // replay would answer one with the response of another without a word.
+        [Test]
+        public void UnparseableJsonShape_WithoutAMediaType_IsNotCompared(
+            [Values(null, "json")] string contentType,
+            [Values(null, "gzip", "deflate")] string coding)
+        {
+            _recording.Record(
+                (UnparseablePost("first", contentType, coding), Response.Text("first")),
+                (UnparseablePost("second", contentType, coding), Response.Text("second")));
+
+            _recording.AssertHoldsNo(Secret);
+            foreach (var entry in _recording.ReadEntries())
+            {
+                Assert.AreEqual(Placeholder, Encoding.UTF8.GetString(entry.RequestBody));
+                Assert.AreEqual("body-not-compared", entry.RequestBodyHash);
+                StringAssert.EndsWith("|body-not-compared", entry.RequestKey);
+            }
+
+            Assert.That(_recording.Logs, Has.Some.Contains("JSON body could not be parsed"));
+            Assert.That(_recording.Logs, Has.Some.Contains("cannot be parsed and has a content coding or no media type"));
+
+            var miss = UnparseablePost("first", contentType, coding);
+            miss.Headers.Set("Accept", "text/plain");
+            StringAssert.Contains(
+                "cannot be parsed and has a content coding or no media type", _recording.Replay(miss).Error);
+            _recording.AssertHoldsNo(Secret);
+        }
+
         // The start of a byte order mark is not one, and no JSON starts with it.
         [Test]
         public void CutByteOrderMark_IsNotTakenForJson([Values(1, 2)] int bomBytes)
@@ -229,6 +258,15 @@ namespace TurboHTTP.Tests.Testing
         }
 
         private static string Json(string secret) => "{\"id\":7,\"access_token\":\"" + secret + "\"}";
+
+        private static UHttpRequest UnparseablePost(string id, string contentType, string coding)
+        {
+            var body = Utf8("[INFO] " + id + " " + Secret);
+            return Post(
+                coding == null ? body : Encode(coding, body),
+                ("Content-Type", contentType),
+                ("Content-Encoding", coding));
+        }
 
         // One byte per read, so that the JSON probe crosses read boundaries.
         private static UHttpRequest StreamPost(byte[] body, string coding)
