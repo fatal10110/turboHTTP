@@ -36,6 +36,11 @@ enum
 };
 
 // PlatformVerifierRunner.MaxPathLength (11) with headroom; the C# side enforces the real bound.
+// Differs from macOS (#1683): a built path of 12 to 16 certificates leaves the bridge and is rejected by
+// AppleTrustVerifier.ReadPath, a longer one is kTurboTrustBridgeError; MacSecTrustVerifier.ReadPath rejects
+// both at 11. It also caps the input chain, which MacSecTrustVerifier does not: ServerCertificateVerifier
+// has already rejected more than 10 on both platforms. Neither use can accept a chain SecTrust rejects: the
+// path is read only after a trusted evaluation, and a chain or path over the cap is rejected, not truncated.
 static const CFIndex kTurboTrustMaxCertificates = 16;
 // Largest certificate accepted in either direction.
 static const int32_t kTurboTrustMaxCertificateBytes = 64 * 1024;
@@ -210,6 +215,11 @@ namespace
             return kTurboTrustBridgeError;
         }
 
+        // No SecTrustSetAnchorCertificates here, unlike the test-anchor block of MacSecTrustVerifier.cs
+        // (#1683): the bridge ships in players and has no test seam (#924), so it always evaluates against
+        // the system trust store and cannot accept a root the platform does not trust. Test builds with
+        // registered anchors use X509Chain on iOS and do not call the bridge (ServerCertificateVerifier.Verify).
+
         // Guarded like SecTrustCopyCertificateChain: below iOS 12 the weak-linked symbol is NULL, and
         // the deprecated SecTrustEvaluate is not used as a fallback; the chain is rejected (#921).
         CFErrorRef errorRef = NULL;
@@ -238,6 +248,10 @@ extern "C" int32_t TurboHttp_SecTrustEvaluate(const uint8_t* chainBytes, const i
     *outPathLength = 0;
     *outStatus = 0;
 
+    // An empty chain or host is a bridge error here and Invalid with its own detail in
+    // MacSecTrustVerifier.Evaluate (#1683). Both report CertificateVerificationStatus.Invalid and return
+    // before SecTrust runs, so neither can accept a chain. A second line of defence: the C# callers
+    // (ServerCertificateVerifier.Verify, PlatformVerifierRunner.Run) reject both inputs first.
     if (chainBytes == NULL || lengths == NULL || count <= 0 || count > kTurboTrustMaxCertificates
         || host == NULL || host[0] == '\0')
         return kTurboTrustBridgeError;
