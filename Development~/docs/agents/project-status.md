@@ -32,7 +32,7 @@ phase's entries with `ls Development~/docs/implementation-journal | grep phase<N
 | 22c HTTP/2 through CONNECT | Editor-validated, device validation pending | h2 inside CONNECT tunnels is default-off (`Http2Options.EnableHttp2ThroughConnectTunnels`, #103); device validation pending (#103/#99) |
 | 22d HTTP/2 proxy leg + proxy-aware H2 pooling | planned (clean-break proxy refactor allowed) | plan fixes #125, then #126–#129 (v2.0) |
 | 23 API config, 24 content handlers, 25 gRPC | planned | #121, #122–#124, #132 |
-| 26 Native TLS backend (AWS-LC), replacing BouncyCastle | proposed: design in `phases/phase-26-native-tls-backend.md`, revision 2 after independent review; owner decisions D0–D10 open | #429; only the 26.0 spike (#428 numbers, binary sizes) is proposed for approval now; implementation issues are filed after the design is approved |
+| 26 Native TLS backend (AWS-LC), replacing BouncyCastle | proposed: design in `phases/phase-26-native-tls-backend.md`, revision 3 after two rounds of independent review; owner decisions D0–D12 open | #429; only the 26.0 spike (#428 numbers, binary sizes) is proposed for approval now; implementation issues are filed after the design is approved |
 
 Phase 13 has no plan document.
 
