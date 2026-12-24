@@ -38,6 +38,7 @@ namespace TurboHTTP.Core
                 new TaskCompletionSource<UHttpStreamingResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             private readonly CancellationToken _cancellationToken;
+            private readonly RequestContext _context;
             private UHttpRequest _request;
 
             internal StreamingResponseCaptureHandler(
@@ -47,7 +48,7 @@ namespace TurboHTTP.Core
             {
                 _cancellationToken = cancellationToken;
                 _request = request;
-                _ = context ?? throw new ArgumentNullException(nameof(context));
+                _context = context ?? throw new ArgumentNullException(nameof(context));
             }
 
             internal Task<UHttpStreamingResponse> ResponseTask => _tcs.Task;
@@ -79,7 +80,9 @@ namespace TurboHTTP.Core
                         response = new UHttpStreamingResponse(
                             (HttpStatusCode)statusCode,
                             headers,
-                            body);
+                            body,
+                            _request,
+                            _context);
 
                         if (_request.IsClientOwned)
                         {
