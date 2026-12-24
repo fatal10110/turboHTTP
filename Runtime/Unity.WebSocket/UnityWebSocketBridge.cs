@@ -32,10 +32,10 @@ namespace TurboHTTP.Unity.WebSocket
         // throttled by time, not by delivery resuming (#90).
         private const long DefaultDropWarningIntervalSeconds = 10;
 
-        // Pre-subscription buffer (#606): a bridge returned by UHttpClient.WebSocket(...) is already connected,
-        // so messages that arrive before the caller's first OnMessage subscription are held here, bounded like
-        // the client's own receive queue (WebSocketConstants.DefaultReceiveQueueCapacity / MaxBytes) with
-        // drop-oldest. An empty buffer always admits one message.
+        // Pre-subscription buffer (#606): a bridge returned by UHttpClient.WebSocket(...) or WebSocketBridge(...)
+        // is already connected, so messages that arrive before the caller's first OnMessage subscription are held
+        // here, bounded like the client's own receive queue (WebSocketConstants.DefaultReceiveQueueCapacity /
+        // MaxBytes) with drop-oldest. An empty buffer always admits one message.
         internal const int MaxPendingMessages = 100;
         internal const long MaxPendingBytes = 8L * 1024 * 1024;
 
@@ -59,7 +59,7 @@ namespace TurboHTTP.Unity.WebSocket
         /// disposes it. With <see cref="WebSocketConnectionOptions.DeliverPooledMessages"/> the bridge disposes it
         /// when the handlers returned or threw, and its data is valid only until then.
         /// A message received while no handler is subscribed is disposed, except on a bridge
-        /// returned by <c>UHttpClient.WebSocket(...)</c>: that bridge is already connected when the caller gets
+        /// returned by <c>UHttpClient.WebSocket(...)</c> or <c>WebSocketBridge(...)</c>: that bridge is already connected when the caller gets
         /// it, so it holds the messages received before the first subscription (at most 100 messages or 8 MB,
         /// oldest dropped first with <see cref="OnMessageDropped"/>) and delivers them, in order, to the first
         /// subscriber. The hold ends at the first subscription, at the first pull receive
