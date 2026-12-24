@@ -13,7 +13,7 @@ cloud agent containers).
 | Shadow build: every runtime/editor/sample asmdef compiled by the .NET SDK for the Editor, iOS and Android define sets, with Roslyn analyzers and banned APIs (`Tools~/ci/BannedSymbols.txt`), warnings ratcheted by `Tools~/ci/analyzer-baseline.txt`; the `Tests/` asmdefs compiled against Unity's own NUnit (compile errors only, #297); with `--full` also the compile-only `editor-opt-in` variant, which rebuilds everything with `TURBOHTTP_INTEGRATION_TESTS` and `TURBOHTTP_USE_SYSTEM_TEXT_JSON` (#898), and the compile-only `editor-defaults` and `android-defaults` variants, which rebuild without the package's opt-in `TURBOHTTP_BOUNCYCASTLE` and `TURBOHTTP_BACKGROUND_NETWORKING` that every other variant sets, as most projects compile (#870) (compile errors only) | `"Tools~/ci/check.sh"` (editor) / `--full` (all) | `lint` | yes |
 | Fuzz corpus replay: every committed seed of every target in `Tools~/fuzz/corpus` against the shadow-built DLLs; a crash or hang fails (#880) | `"Tools~/ci/check.sh" --full` (or `"Tools~/fuzz/run.sh"`) | `lint` | yes |
 | Coverage-guided fuzzing (SharpFuzz + libFuzzer, one job per target) on PRs touching the parsers, weekly and on demand (#112) | `"Tools~/fuzz/run.sh" --driver libfuzzer` | `fuzz` (path-filtered, so it cannot be required) | no; advisory, findings become issues (#880) |
-| actionlint, shellcheck, Python tool tests, issue-seed validation | `"Tools~/ci/check.sh" --full` | `lint` | yes |
+| actionlint, shellcheck, Python tool tests (`Tools~/ci/run_tool_tests.py`, several files at a time), issue-seed validation | `"Tools~/ci/check.sh" --full` | `lint` | yes |
 | Unity Test Runner, EditMode + PlayMode (Unity 2022.3.62f3); skip baseline and minimum totals `Tools~/unity/skip-baseline.txt` (#903) | `"Tools~/unity/run-tests.sh" --platform EditMode\|PlayMode [--filter X]` (full runs only in the host editor) | none: CI has no Unity license (#188) | no; host-editor gate, `testing.md` "Host-editor gates" |
 | Internet-facing tests (`ExternalNetwork`, incl. the `TURBOHTTP_INTEGRATION_TESTS` blocks, #263) | `"Tools~/unity/run-tests.sh" --platform PlayMode --category ExternalNetwork` | none | no; host-editor gate |
 | PlayMode suite in a Windows x86_64 standalone test player, Mono or IL2CPP (#404) | `"Tools~/unity/run-tests.sh" --platform StandaloneWindows64 --backend Mono\|IL2CPP [--filter X]` | Windows editor (from WSL); IL2CPP: Windows IL2CPP module and Visual Studio C++ toolchain | no; release-candidate matrix, `testing.md` "Host-editor gates" item 8 |
@@ -42,8 +42,8 @@ runs with the skip baseline, the `ExternalNetwork` run, player builds) are run b
 editor shadow variant, compiles every `Tests/Runtime` file that mentions none of `UnityEngine`,
 `UnityEditor` or `UnityTest` into `Tools~/unit-tests/TurboHTTP.UnitTests.csproj` (NuGet NUnit 3.14, assembly
 name `TurboHTTP.Tests.Runtime` for the `InternalsVisibleTo` grants) and runs `dotnet test` without the
-`ExternalNetwork` category. On failure the job uploads the TRX file (`unit-test-results`). Selection,
-exclusions and local use: `testing.md`, "Unity-free unit job".
+`ExternalNetwork` category. CI splits it into two jobs (`--shard http2|rest`). On failure a job uploads its TRX
+file (`unit-test-results-<shard>`). Selection, exclusions and local use: `testing.md`, "Unity-free unit job".
 
 Why a shadow build: Unity compiles the package itself, but CI and agents need compiler errors
 and analyzers without a Unity install or license. `Tools~/ci/shadow_build.py` generates one

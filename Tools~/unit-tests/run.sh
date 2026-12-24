@@ -5,6 +5,10 @@
 #   Tools~/unit-tests/run.sh                         shadow build, harness build, every selected test
 #   Tools~/unit-tests/run.sh --filter <expr>         only tests matching a dotnet test filter, e.g. 'FullyQualifiedName~CookieJar'
 #   Tools~/unit-tests/run.sh --no-shadow-build       reuse the existing .build/shadow DLLs
+#   Tools~/unit-tests/run.sh --shard http2|rest      one half of the run, as the CI jobs split it
+#
+# Shards: http2 is the HTTP/2 transport namespace (about half of the test time); rest is its exact complement plus
+# the shipped-build project, so a new test always runs in one of the two.
 #
 # Two projects run. TurboHTTP.UnitTests.csproj: the selected tests, against the package as a test build compiles it
 # (UNITY_INCLUDE_TESTS). Shipped/TurboHTTP.ShippedBuildTests.csproj: the few tests that hold only for the package as
@@ -21,13 +25,25 @@ cd "$(dirname "$0")/../.."
 
 filter="TestCategory!=ExternalNetwork"
 shadow=1
+shard=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --filter) filter="($2)&$filter"; shift 2 || { echo "run.sh: --filter takes an expression" >&2; exit 2; } ;;
     --no-shadow-build) shadow=0; shift ;;
-    *) echo "usage: $0 [--filter <expr>] [--no-shadow-build]" >&2; exit 2 ;;
+    --shard) shard="${2:-}"; shift 2 || { echo "run.sh: --shard takes http2 or rest" >&2; exit 2; } ;;
+    *) echo "usage: $0 [--filter <expr>] [--no-shadow-build] [--shard http2|rest]" >&2; exit 2 ;;
   esac
 done
+http2_tests="TurboHTTP.Tests.Transport.Http2."
+projects=("Tools~/unit-tests/TurboHTTP.UnitTests.csproj")
+shipped=1
+case "$shard" in
+  "") ;;
+  http2) filter="$filter&FullyQualifiedName~$http2_tests"; shipped=0 ;;
+  rest) filter="$filter&FullyQualifiedName!~$http2_tests" ;;
+  *) echo "run.sh: --shard takes http2 or rest" >&2; exit 2 ;;
+esac
+if [ "$shipped" = 1 ]; then projects+=("Tools~/unit-tests/Shipped/TurboHTTP.ShippedBuildTests.csproj"); fi
 
 while IFS= read -r line; do
   case "$line" in ''|'#'*) continue ;; esac
@@ -42,11 +58,10 @@ fi
 if [ "$shadow" = 1 ] || [ ! -f .build/shadow/editor/bin/Debug/netstandard2.1/TurboHTTP.Transport.dll ]; then
   python3 "Tools~/ci/shadow_build.py" --variant editor --no-tests --test-define
 fi
-if [ "$shadow" = 1 ] || [ ! -f .build/shadow/android-release/bin/Debug/netstandard2.1/TurboHTTP.Transport.dll ]; then
+if [ "$shipped" = 1 ] && { [ "$shadow" = 1 ] || [ ! -f .build/shadow/android-release/bin/Debug/netstandard2.1/TurboHTTP.Transport.dll ]; }; then
   python3 "Tools~/ci/shadow_build.py" --variant android-release --no-tests
 fi
 
-projects=("Tools~/unit-tests/TurboHTTP.UnitTests.csproj" "Tools~/unit-tests/Shipped/TurboHTTP.ShippedBuildTests.csproj")
 results="$PWD/.build/unit/results"
 rm -rf "$results"
 # The harness finds UnityEngine.dll where the shadow build does (#1425): UNITY_DLLS, else the Managed folder next to
