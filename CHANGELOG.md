@@ -27,11 +27,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `PoolHealthReporter` reports `ByteArrayPool` only.
 - The Observability `link.xml` no longer preserves `StackTrace` and `StackFrame`.
 - `ConcurrencyLimiter.Release(string)` and `AcquireAsync` are obsolete: hold a permit with `AcquireLeaseAsync`.
-- TLS negotiation and platform failures are the new, non-retryable `UHttpErrorType.TlsError`. HTTP: code that
-  matched `Unknown` for them now sees `TlsError`. WebSocket: their `WebSocketException.HttpError.Type` is
-  `TlsError` instead of `InvalidRequest`, and `WebSocketException.Error` is still `HandshakeFailed`. A `switch`
-  over `UHttpErrorType` without a `default` case needs one for the new value. Certificate failures and a
-  missing TLS backend keep their types. See `Documentation~/MigrationGuide.md`, "Upgrading TurboHTTP".
+- TLS negotiation and platform failures are the new, non-retryable `UHttpErrorType.TlsError`. In 1.1.1 a
+  negotiation failure was `CertificateError` over HTTP and `WebSocketError.CertificateError` over `wss://`; its
+  `WebSocketException.Error` is now `HandshakeFailed`. A runtime that cannot run the handshake was
+  `CertificateError`, `NetworkError` or `Unknown` (WebSocket: `CertificateError` or `ConnectionClosed`). A missing
+  TLS backend was `Unknown` (WebSocket: `ConnectionClosed`), BouncyCastle on Linux failed as `CertificateError`,
+  and both are now `InvalidRequest`. Builds of `main` after 1.1.1 reported negotiation and platform failures as
+  `Unknown` (WebSocket: `HandshakeFailed` with `HttpError.Type` `InvalidRequest`). Certificate verdicts stay
+  `CertificateError`. A `switch` over `UHttpErrorType` without a `default` case needs one for the new value. See
+  `Documentation~/MigrationGuide.md`, "Upgrading TurboHTTP".
 - `BackgroundNetworkingPolicy.RequireReplayableBodyForQueue` is obsolete: it has no effect, so remove the
   assignment.
 - `CookieJar.StoreFromSetCookieHeaders` and `GetCookieHeader` with `utcNowOverride` are obsolete and will be
