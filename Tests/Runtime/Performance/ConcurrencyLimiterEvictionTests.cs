@@ -5,10 +5,6 @@ using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.RateLimit;
 
-// These tests cover the obsolete AcquireAsync/Release(string) pair on purpose; the lease API is
-// covered by ConcurrencyPublicLeaseTests (#509).
-#pragma warning disable CS0618
-
 namespace TurboHTTP.Tests.Performance
 {
     /// <summary>
@@ -26,27 +22,26 @@ namespace TurboHTTP.Tests.Performance
             {
                 using var limiter = new ConcurrencyLimiter(maxConnectionsPerHost: 1, maxTotalConnections: 4096);
 
-                await limiter.AcquireAsync("victim");
-                var waiter = limiter.AcquireAsync("victim");
+                var holder = await limiter.AcquireLeaseAsync("victim");
+                var waiter = limiter.AcquireLeaseAsync("victim");
                 Assert.IsFalse(waiter.IsCompleted, "second acquire must wait for the held permit");
 
                 for (int i = 0; i < ChurnHosts; i++)
                 {
-                    await limiter.AcquireAsync($"churn-{i}");
-                    limiter.Release($"churn-{i}");
+                    (await limiter.AcquireLeaseAsync($"churn-{i}")).Dispose();
                 }
 
                 // The waiter is still queued on the original semaphore, not on a fresh one.
                 Assert.IsFalse(waiter.IsCompleted, "eviction created a second semaphore for a pinned host");
-                var third = limiter.AcquireAsync("victim");
+                var third = limiter.AcquireLeaseAsync("victim");
                 Assert.IsFalse(third.IsCompleted, "per-host limit of 1 exceeded after churn");
 
-                limiter.Release("victim");
-                await waiter;
+                holder.Dispose();
+                var second = await waiter;
                 Assert.IsFalse(third.IsCompleted);
-                limiter.Release("victim");
-                await third;
-                Assert.DoesNotThrow(() => limiter.Release("victim"));
+                second.Dispose();
+                var last = await third;
+                Assert.DoesNotThrow(() => last.Dispose());
 
                 Assert.LessOrEqual(limiter.HostEntryCount, ConcurrencyLimiter.MaxHostSemaphoreEntries);
             });
@@ -59,10 +54,10 @@ namespace TurboHTTP.Tests.Performance
             {
                 using var limiter = new ConcurrencyLimiter(maxConnectionsPerHost: 1, maxTotalConnections: 4096);
 
-                await limiter.AcquireAsync("victim");
+                var holder = await limiter.AcquireLeaseAsync("victim");
                 using (var cts = new CancellationTokenSource())
                 {
-                    var waiter = limiter.AcquireAsync("victim", cts.Token);
+                    var waiter = limiter.AcquireLeaseAsync("victim", cts.Token);
                     cts.Cancel();
                     try
                     {
@@ -74,23 +69,21 @@ namespace TurboHTTP.Tests.Performance
                     }
                 }
 
-                limiter.Release("victim");
+                holder.Dispose();
 
                 for (int i = 0; i < ChurnHosts; i++)
                 {
-                    await limiter.AcquireAsync($"churn-{i}");
-                    limiter.Release($"churn-{i}");
+                    (await limiter.AcquireLeaseAsync($"churn-{i}")).Dispose();
                 }
 
                 Assert.LessOrEqual(limiter.HostEntryCount, ConcurrencyLimiter.MaxHostSemaphoreEntries);
 
                 // A fresh entry for the evicted host still enforces the limit.
-                await limiter.AcquireAsync("victim");
-                var blocked = limiter.AcquireAsync("victim");
+                var fresh = await limiter.AcquireLeaseAsync("victim");
+                var blocked = limiter.AcquireLeaseAsync("victim");
                 Assert.IsFalse(blocked.IsCompleted);
-                limiter.Release("victim");
-                await blocked;
-                limiter.Release("victim");
+                fresh.Dispose();
+                (await blocked).Dispose();
             });
         }
 
@@ -115,8 +108,7 @@ namespace TurboHTTP.Tests.Performance
                     {
                         for (int j = 0; j < 400; j++)
                         {
-                            await limiter.AcquireAsync(hotHosts[hostIndex]).ConfigureAwait(false);
-                            try
+                            using (await limiter.AcquireLeaseAsync(hotHosts[hostIndex]).ConfigureAwait(false))
                             {
                                 int now = Interlocked.Increment(ref inFlight[hostIndex]);
                                 if (now > perHost)
@@ -124,10 +116,6 @@ namespace TurboHTTP.Tests.Performance
 
                                 await Task.Yield();
                                 Interlocked.Decrement(ref inFlight[hostIndex]);
-                            }
-                            finally
-                            {
-                                limiter.Release(hotHosts[hostIndex]);
                             }
                         }
                     }));
@@ -140,9 +128,8 @@ namespace TurboHTTP.Tests.Performance
                     {
                         for (int j = 0; j < ChurnHosts; j++)
                         {
-                            var host = $"churn-{worker}-{j}";
-                            await limiter.AcquireAsync(host).ConfigureAwait(false);
-                            limiter.Release(host);
+                            var lease = await limiter.AcquireLeaseAsync($"churn-{worker}-{j}").ConfigureAwait(false);
+                            lease.Dispose();
                         }
                     }));
                 }

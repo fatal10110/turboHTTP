@@ -303,6 +303,9 @@ namespace TurboHTTP.Cache
 
         private readonly CachePolicy _policy;
         private readonly bool _ownsStorage;
+        // The storage's optional interface, or null: then every read returns whole entries and the variant record is
+        // rewritten without a comparison (#1346).
+        private readonly ICacheMetadataStorage _metadataStorage;
         // The storage's own body limit when it is smaller than the policy's, else long.MaxValue (#1725).
         private readonly long _maxStorageBodyBytes;
         private readonly object _indexLock = new object();
@@ -399,6 +402,9 @@ namespace TurboHTTP.Cache
             // write of this bucket failed (#462): the record may miss a variant the bucket lists, so an index-only
             // eviction removes the bucket's variants instead of leaving them untracked (#1593).
             public bool RecordStale;
+            // Vary storage keys a lookup found missing from storage while a shared record may still list them, or null.
+            // Never in StorageKeys too. Only with ICacheMetadataStorage; at most _maxVariantsPerBaseKey (#1346).
+            public HashSet<string> MissingKeys;
         }
 
         private sealed class PendingMutationState
@@ -638,6 +644,7 @@ namespace TurboHTTP.Cache
 
             _maxStorageBodyBytes = ResolveMaxStorageBodyBytes(snapshot);
             _policy = snapshot;
+            _metadataStorage = snapshot.Storage as ICacheMetadataStorage;
             _ownsStorage = policy.TryClaimCreatedStorage(snapshot.Storage) || ownsStorage;
 
             _backgroundWorkToken = _backgroundWorkCancellation.Token;
@@ -724,11 +731,18 @@ namespace TurboHTTP.Cache
                 // RFC 9111 section 5.2.1.7: only-if-cached never contacts the network; a request without a usable
                 // stored response gets a 504 instead (#474).
                 var onlyIfCached = requestCacheControl.OnlyIfCached;
-                // RFC 9111 sections 5.2.1.1 and 5.2.1.3: max-age and min-fresh exclude stale responses, so the
-                // stale-while-revalidate answer is not taken for them (#474).
-                var requestLimitsFreshness = requestCacheControl.MaxAge.HasValue || requestCacheControl.MinFresh.HasValue;
                 var baseKey = BuildBaseKey(request.Method, request.Uri, ResolvePartitionToken(request));
                 var lookup = await TryLookupAsync(request, baseKey, cancellationToken).ConfigureAwait(false);
+                // The decisions below need no body; one that serves the entry does (#1346). They run again on the complete
+                // entry, which is another one when the stored entry was replaced since the lookup, or a miss when it is gone.
+                if (lookup.Entry != null
+                    && lookup.Entry.IsMetadataOnly
+                    && !forceRevalidation
+                    && SelectReuse(lookup.Entry, requestCacheControl, GetEntryNowUtc(lookup.Entry)) != StoredReuse.None)
+                {
+                    lookup = await LoadCompleteEntryAsync(baseKey, lookup, cancellationToken).ConfigureAwait(false);
+                }
+
                 var forwardReason = ForwardedMiss;
                 if (lookup.Entry != null)
                 {
@@ -752,7 +766,8 @@ namespace TurboHTTP.Cache
                     }
                     else
                     {
-                        if (isFresh && SatisfiesRequestFreshness(lookup.Entry, requestCacheControl, nowUtc))
+                        var reuse = SelectReuse(lookup.Entry, requestCacheControl, nowUtc);
+                        if (reuse == StoredReuse.Fresh)
                         {
                             context.RecordEvent("CacheHit", new Dictionary<string, object>
                             {
@@ -768,10 +783,7 @@ namespace TurboHTTP.Cache
                             return;
                         }
 
-                        if (!onlyIfCached
-                            && !requestLimitsFreshness
-                            && _policy.EnableRevalidation
-                            && lookup.Entry.IsStaleWhileRevalidate(nowUtc))
+                        if (reuse == StoredReuse.StaleWhileRevalidate)
                         {
                             context.RecordEvent("CacheHit", new Dictionary<string, object>
                             {
@@ -809,7 +821,7 @@ namespace TurboHTTP.Cache
                         // RFC 9111 section 5.2.1.2 (#1490): the request accepts this stale entry, so it is served as it
                         // is, without a revalidation, whatever EnableRevalidation says; with only-if-cached it answers
                         // instead of the 504. A request no-cache never gets here (forceRevalidation).
-                        if (!isFresh && AcceptsStaleEntry(lookup.Entry, requestCacheControl, nowUtc))
+                        if (reuse == StoredReuse.MaxStale)
                         {
                             context.RecordEvent("CacheHit", new Dictionary<string, object>
                             {
@@ -1205,7 +1217,7 @@ namespace TurboHTTP.Cache
                 CacheEntry entry;
                 try
                 {
-                    entry = await _policy.Storage.GetAsync(storageKey, cancellationToken).ConfigureAwait(false);
+                    entry = await ReadMetadataAsync(storageKey, cancellationToken).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
                 {
@@ -1218,7 +1230,7 @@ namespace TurboHTTP.Cache
 
                 if (entry == null)
                 {
-                    UnregisterStoredVariant(baseKey, storageKey);
+                    UnregisterStoredVariant(baseKey, storageKey, foundMissing: true);
                     continue;
                 }
 
@@ -1232,6 +1244,46 @@ namespace TurboHTTP.Cache
                 if (selected.Entry == null || IsMoreRecent(entry, selected.Entry))
                     selected = new CacheLookupResult(entry, storageKey);
             }
+        }
+
+        // The entry of storageKey for a decision, without its body when the storage can leave it out (#1346).
+        private Task<CacheEntry> ReadMetadataAsync(string storageKey, CancellationToken cancellationToken)
+        {
+            return _metadataStorage != null
+                ? _metadataStorage.GetMetadataAsync(storageKey, cancellationToken)
+                : _policy.Storage.GetAsync(storageKey, cancellationToken);
+        }
+
+        // The complete entry stored now under the key of a metadata-only lookup (#1346): the looked-up entry, a newer one
+        // that replaced it, or default when there is none to use. The metadata read before is dropped, so a body is never
+        // paired with the fields of another entry. The key holds the request's Vary values, so whatever is stored under it
+        // still matches the request (RFC 9111 section 4.1); its freshness is for the caller to decide again. As in the
+        // lookup, a storage fault is a miss.
+        private async Task<CacheLookupResult> LoadCompleteEntryAsync(
+            string baseKey,
+            CacheLookupResult lookup,
+            CancellationToken cancellationToken)
+        {
+            CacheEntry entry;
+            try
+            {
+                entry = await _policy.Storage.GetAsync(lookup.StorageKey, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
+            {
+                TurboDiagnostics.Log("[TurboHTTP][Cache] Body read failed; treating as a miss", ex);
+                return default;
+            }
+
+            if (entry == null)
+            {
+                UnregisterStoredVariant(baseKey, lookup.StorageKey, foundMissing: true);
+                return default;
+            }
+
+            return entry.IsMetadataOnly || IsInvalidatedInAllPartitions(baseKey, entry)
+                ? default
+                : new CacheLookupResult(entry, lookup.StorageKey);
         }
 
         // RFC 9111 section 4.1: "most recent" as determined by the Date header field; the receive time breaks a tie
@@ -1664,6 +1716,36 @@ namespace TurboHTTP.Cache
             context.SetState(ProvenanceStateKey, provenance);
             if (_policy.AddXCacheHeader && !headers.Contains("X-Cache"))
                 headers.Set("X-Cache", provenance);
+        }
+
+        // How a stored entry answers a request without a validation first.
+        private enum StoredReuse
+        {
+            None,
+            Fresh,
+            StaleWhileRevalidate,
+            MaxStale
+        }
+
+        // For a request without no-cache. Reads only the entry's metadata.
+        private StoredReuse SelectReuse(CacheEntry entry, in CacheControlDirectives requestCacheControl, DateTime nowUtc)
+        {
+            var isFresh = entry.IsFresh(nowUtc);
+            if (isFresh && SatisfiesRequestFreshness(entry, requestCacheControl, nowUtc))
+                return StoredReuse.Fresh;
+
+            // RFC 9111 sections 5.2.1.1 and 5.2.1.3: max-age and min-fresh exclude stale responses, so the
+            // stale-while-revalidate answer is not taken for them (#474); only-if-cached allows no revalidation.
+            if (!requestCacheControl.OnlyIfCached
+                && !requestCacheControl.MaxAge.HasValue
+                && !requestCacheControl.MinFresh.HasValue
+                && _policy.EnableRevalidation
+                && entry.IsStaleWhileRevalidate(nowUtc))
+            {
+                return StoredReuse.StaleWhileRevalidate;
+            }
+
+            return !isFresh && AcceptsStaleEntry(entry, requestCacheControl, nowUtc) ? StoredReuse.MaxStale : StoredReuse.None;
         }
 
         // RFC 9111 sections 5.2.1.1 and 5.2.1.3 (#474): a fresh entry still answers only a request whose max-age admits
@@ -2117,23 +2199,40 @@ namespace TurboHTTP.Cache
             CancellationToken cancellationToken)
         {
             // Before the admission check, so the bound counts the variants stored before a restart (#470).
-            var recordSynced = await EnsureVariantRecordLoadedAsync(baseKey, cancellationToken).ConfigureAwait(false);
+            var shared = CreateSharedRecord();
+            var recordSynced = await EnsureVariantRecordLoadedAsync(baseKey, shared, cancellationToken).ConfigureAwait(false);
             if (!ShouldStoreVariant(baseKey, prepared.Signature, prepared.Entry.Key))
                 return;
 
             await _policy.Storage
                 .SetAsync(prepared.Entry.Key, prepared.Entry, cancellationToken)
                 .ConfigureAwait(false);
+            shared?.MarkStored(baseKey, prepared);
             var evictedVariant = RegisterStoredVariant(
                 baseKey, prepared.Signature, prepared.Entry.Key, recordSynced, out var recreated);
             if (evictedVariant != null)
-                await RemoveEvictedVariantAsync(evictedVariant).ConfigureAwait(false);
+                await RemoveEvictedVariantAsync(evictedVariant, shared).ConfigureAwait(false);
 
-            var supersededRemoved = await RemoveSupersededVariantsAsync(baseKey, prepared.Signature).ConfigureAwait(false);
+            var supersededRemoved = await RemoveSupersededVariantsAsync(baseKey, prepared.Signature, shared).ConfigureAwait(false);
 
             // Rewritten on every Vary store, not only when the list changes, so an LRU store keeps the record at
             // least as recent as the variant it lists. A re-created bucket (#1387) replaces the record too: the
             // variants the old record lists are queued for removal.
+            if (shared != null)
+            {
+                if ((prepared.Signature.Length != 0 || evictedVariant != null || supersededRemoved)
+                    && !await ReplaceSharedRecordAsync(baseKey, shared).ConfigureAwait(false)
+                    && prepared.Signature.Length != 0
+                    // Another interceptor over this storage could not find the variant to invalidate it (RFC 9111
+                    // section 4.4), so it is not kept.
+                    && await TryRemoveSharedVariantAsync(prepared.Entry.Key, shared).ConfigureAwait(false))
+                {
+                    UnregisterStoredVariant(baseKey, prepared.Entry.Key);
+                }
+
+                return;
+            }
+
             if (recordSynced && (prepared.Signature.Length != 0 || evictedVariant != null || recreated || supersededRemoved))
                 await WriteVariantRecordAsync(baseKey).ConfigureAwait(false);
         }
@@ -2144,15 +2243,17 @@ namespace TurboHTTP.Cache
             PreparedCacheEntry prepared,
             CancellationToken cancellationToken)
         {
-            var recordSynced = await EnsureVariantRecordLoadedAsync(baseKey, cancellationToken).ConfigureAwait(false);
+            var shared = CreateSharedRecord();
+            var recordSynced = await EnsureVariantRecordLoadedAsync(baseKey, shared, cancellationToken).ConfigureAwait(false);
             if (!ShouldStoreVariant(baseKey, prepared.Signature, prepared.Entry.Key))
                 return;
 
             await _policy.Storage.RemoveAsync(prepared.Entry.Key, cancellationToken).ConfigureAwait(false);
+            shared?.MarkRemoved(prepared.Entry.Key);
             UnregisterStoredVariant(baseKey, prepared.Entry.Key);
-            var supersededRemoved = await RemoveSupersededVariantsAsync(baseKey, prepared.Signature).ConfigureAwait(false);
-            if (recordSynced && (prepared.Signature.Length != 0 || supersededRemoved))
-                await WriteVariantRecordAsync(baseKey).ConfigureAwait(false);
+            var supersededRemoved = await RemoveSupersededVariantsAsync(baseKey, prepared.Signature, shared).ConfigureAwait(false);
+            if (prepared.Signature.Length != 0 || supersededRemoved)
+                await UpdateVariantRecordAsync(baseKey, shared, recordSynced).ConfigureAwait(false);
         }
 
         // RFC 9111 section 4.1 (#479): a response stored with one Vary signature supersedes the stored responses of
@@ -2161,7 +2262,7 @@ namespace TurboHTTP.Cache
         // by unsafe-method invalidation); the lookup then still prefers the most recent response. Like the variant
         // record write, only interceptor disposal cancels it, so a caller's cancellation after SetAsync never leaves
         // the record behind the index.
-        private async Task<bool> RemoveSupersededVariantsAsync(string baseKey, string signature)
+        private async Task<bool> RemoveSupersededVariantsAsync(string baseKey, string signature, SharedVariantRecord shared)
         {
             var superseded = GetOtherSignatureStorageKeys(baseKey, signature);
             if (superseded == null)
@@ -2180,6 +2281,7 @@ namespace TurboHTTP.Cache
                     continue;
                 }
 
+                shared?.MarkRemoved(superseded[i]);
                 UnregisterStoredVariant(baseKey, superseded[i]);
                 removed = true;
             }
@@ -2191,9 +2293,11 @@ namespace TurboHTTP.Cache
         // reachable by its signature but invisible to unsafe-method invalidation (RFC 9111 section 4.4),
         // so the caller's token (the request token on the 304 merge path) must not cancel it after
         // SetAsync. Only interceptor disposal does.
-        private Task RemoveEvictedVariantAsync(string evictedVariant)
+        private Task RemoveEvictedVariantAsync(string evictedVariant, SharedVariantRecord shared)
         {
-            return _policy.Storage.RemoveAsync(evictedVariant, _backgroundWorkToken);
+            return shared != null
+                ? TryRemoveSharedVariantAsync(evictedVariant, shared)
+                : _policy.Storage.RemoveAsync(evictedVariant, _backgroundWorkToken);
         }
 
         private async Task ReplaceStoredEntryIfCurrentCoreAsync(
@@ -2203,7 +2307,7 @@ namespace TurboHTTP.Cache
             CacheEntry existingEntry,
             CancellationToken cancellationToken)
         {
-            var current = await _policy.Storage.GetAsync(existingStorageKey, cancellationToken).ConfigureAwait(false);
+            var current = await ReadMetadataAsync(existingStorageKey, cancellationToken).ConfigureAwait(false);
             if (!IsSameStoredEntry(current, existingEntry))
                 return;
 
@@ -2227,7 +2331,7 @@ namespace TurboHTTP.Cache
             CancellationToken cancellationToken)
         {
             // A missing entry is still unregistered (and its record updated); only a different entry is kept.
-            var current = await _policy.Storage.GetAsync(storageKey, cancellationToken).ConfigureAwait(false);
+            var current = await ReadMetadataAsync(storageKey, cancellationToken).ConfigureAwait(false);
             if (current != null && !IsSameStoredEntry(current, expectedEntry))
                 return;
 
@@ -2244,7 +2348,7 @@ namespace TurboHTTP.Cache
                    && current.ExpiresAtUtc == expected.ExpiresAtUtc
                    && string.Equals(current.ETag, expected.ETag, StringComparison.Ordinal)
                    && string.Equals(current.LastModified, expected.LastModified, StringComparison.Ordinal)
-                   && current.Body.Length == expected.Body.Length;
+                   && current.BodyLength == expected.BodyLength;
         }
 
         private async Task RemoveStoredEntryCoreAsync(
@@ -2252,11 +2356,13 @@ namespace TurboHTTP.Cache
             string storageKey,
             CancellationToken cancellationToken)
         {
-            var recordSynced = await EnsureVariantRecordLoadedAsync(baseKey, cancellationToken).ConfigureAwait(false);
+            var shared = CreateSharedRecord();
+            var recordSynced = await EnsureVariantRecordLoadedAsync(baseKey, shared, cancellationToken).ConfigureAwait(false);
             await _policy.Storage.RemoveAsync(storageKey, cancellationToken).ConfigureAwait(false);
+            shared?.MarkRemoved(storageKey);
             UnregisterStoredVariant(baseKey, storageKey);
-            if (recordSynced && !string.Equals(storageKey, BuildStorageKey(baseKey, string.Empty), StringComparison.Ordinal))
-                await WriteVariantRecordAsync(baseKey).ConfigureAwait(false);
+            if (!string.Equals(storageKey, BuildStorageKey(baseKey, string.Empty), StringComparison.Ordinal))
+                await UpdateVariantRecordAsync(baseKey, shared, recordSynced).ConfigureAwait(false);
         }
 
         // Caller cancellation propagates; every other storage fault is best-effort on the foreground path (#462).
@@ -2296,6 +2402,14 @@ namespace TurboHTTP.Cache
             foreach (var key in TakeStorageKeys(baseKey))
                 keys.Add(key);
 
+            if (_metadataStorage != null)
+            {
+                failure = await InvalidateSharedVariantsAsync(baseKey, keys, cancellationToken).ConfigureAwait(false);
+                if (reportFailures)
+                    failure?.Throw();
+                return;
+            }
+
             // The persisted record lists the variants a fresh or partial index does not know (#470). Read even
             // when the bucket is synced: it is the authority after a restart, and invalidation is rare.
             var recordKey = BuildVariantRecordKey(baseKey);
@@ -2324,8 +2438,19 @@ namespace TurboHTTP.Cache
             if (removeRecord)
                 removals.Add(recordKey);
 
-            // Every key is attempted: one failed removal must not leave the remaining variants stored (#462).
-            foreach (var key in removals)
+            var removalFailure = await RemoveInvalidatedKeysAsync(removals, cancellationToken).ConfigureAwait(false);
+            if (reportFailures)
+                (failure ?? removalFailure)?.Throw();
+        }
+
+        // Every key is attempted: one failed removal must not leave the remaining variants stored (#462). Returns the
+        // first failure, or null.
+        private async Task<ExceptionDispatchInfo> RemoveInvalidatedKeysAsync(
+            IEnumerable<string> storageKeys,
+            CancellationToken cancellationToken)
+        {
+            ExceptionDispatchInfo failure = null;
+            foreach (var key in storageKeys)
             {
                 try
                 {
@@ -2338,8 +2463,7 @@ namespace TurboHTTP.Cache
                 }
             }
 
-            if (reportFailures)
-                failure?.Throw();
+            return failure;
         }
 
         private Task QueueMutationAsync(
