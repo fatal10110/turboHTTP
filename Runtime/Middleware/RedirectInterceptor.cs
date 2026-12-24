@@ -430,7 +430,11 @@ namespace TurboHTTP.Middleware
         private static bool SharesBody(UHttpRequest source, HttpStatusCode statusCode, bool dropsBody)
         {
             var content = source.Content;
-            if (content == null || content.IsEmpty || dropsBody)
+            if (content == null || dropsBody)
+                return false;
+
+            // An empty file may have grown since the last hop: only its own body object can check that (#1781).
+            if (content.IsEmpty && !content.ChecksSourceWhenEmpty)
                 return false;
 
             if (content.Replayability == RequestBodyReplayability.NonReplayable)
