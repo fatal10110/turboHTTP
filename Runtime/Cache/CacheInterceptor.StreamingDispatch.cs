@@ -360,7 +360,7 @@ namespace TurboHTTP.Cache
                 if (statusCode == 304)
                 {
                     return _owner.CompleteNotModifiedRevalidationAsync(
-                        _inner,
+                        CacheStatusHandler.ForNotModified(_inner),
                         _request,
                         Volatile.Read(ref _effectiveRequest),
                         context,

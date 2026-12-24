@@ -40,6 +40,7 @@ public sealed class TurboHTTP.Cache.CachePolicy
   public System.Func<TurboHTTP.Core.UHttpRequest, string> PartitionKeyProvider { get; set; }
   public System.TimeSpan HeuristicFreshnessLifetime { get; set; }
   public TurboHTTP.Cache.ICacheStorage Storage { get; set; }
+  public bool AddCacheStatusHeader { get; set; }
   public bool AddXCacheHeader { get; set; }
   public bool AllowCacheForAuthorizedRequests { get; set; }
   public bool AllowPrivateResponses { get; set; }

@@ -54,6 +54,7 @@ namespace TurboHTTP.Cache
             Storage = source.Storage;
             PartitionKeyProvider = source.PartitionKeyProvider;
             AddXCacheHeader = source.AddXCacheHeader;
+            AddCacheStatusHeader = source.AddCacheStatusHeader;
             _variantIndexCapacity = source._variantIndexCapacity;
         }
 
@@ -163,6 +164,33 @@ namespace TurboHTTP.Cache
         /// context under <see cref="CacheInterceptor.ProvenanceStateKey"/>, whatever this property says.
         /// </summary>
         public bool AddXCacheHeader { get; set; } = true;
+        /// <summary>
+        /// Gets or sets whether each response that passes the cache gets a <c>Cache-Status</c> member (RFC 9211) that says
+        /// how the cache handled the request. Default false. It is independent of <see cref="AddXCacheHeader"/>.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// The member is appended after the ones the response already carries (an origin's or a CDN's), which are never
+        /// changed; read the whole list with <c>Headers.GetCombined("Cache-Status")</c>. It is one of:
+        /// </para>
+        /// <list type="bullet">
+        /// <item><description><c>TurboHTTP; hit; ttl=60</c>: served from the cache without contacting the server.
+        /// <c>ttl</c> is the remaining freshness lifetime in seconds, negative for a stale response (served while
+        /// revalidating in the background, or accepted by the request's <c>max-stale</c>).</description></item>
+        /// <item><description><c>TurboHTTP; fwd=stale; fwd-status=304</c>: the server validated the stored response, which
+        /// was then served.</description></item>
+        /// <item><description><c>TurboHTTP; fwd=reason</c>: the response came from the server. The reason is
+        /// <c>miss</c> (no usable stored response), <c>stale</c> (the stored response needed validation),
+        /// <c>request</c> (the request's <c>Cache-Control</c> or <c>Pragma</c> refused a fresh stored response),
+        /// <c>method</c> (the method is not cacheable) or <c>bypass</c> (the cache is off or does not handle such
+        /// requests, for example with <c>Range</c>).</description></item>
+        /// </list>
+        /// <para>
+        /// The <c>504</c> answer to <c>only-if-cached</c> gets no member: it is not based on a stored response. The member
+        /// never contains the cache key or any part of the URL.
+        /// </para>
+        /// </remarks>
+        public bool AddCacheStatusHeader { get; set; }
         /// <summary>
         /// Gets or sets a delegate that returns the cache partition of a request, for example the signed-in user's or
         /// account's id. Default null: every request shares one partition.
@@ -683,7 +711,11 @@ namespace TurboHTTP.Cache
                     || IsRangeRequest(request.Headers)
                     || HasForeignHostHeader(request))
                 {
-                    await next(request, handler, context, cancellationToken).ConfigureAwait(false);
+                    await next(
+                        request,
+                        ReportForwarded(handler, GetUncachedForwardReason(request.Method)),
+                        context,
+                        cancellationToken).ConfigureAwait(false);
                     return;
                 }
 
@@ -697,16 +729,19 @@ namespace TurboHTTP.Cache
                 var requestLimitsFreshness = requestCacheControl.MaxAge.HasValue || requestCacheControl.MinFresh.HasValue;
                 var baseKey = BuildBaseKey(request.Method, request.Uri, ResolvePartitionToken(request));
                 var lookup = await TryLookupAsync(request, baseKey, cancellationToken).ConfigureAwait(false);
+                var forwardReason = ForwardedMiss;
                 if (lookup.Entry != null)
                 {
                     var nowUtc = GetEntryNowUtc(lookup.Entry);
+                    var isFresh = lookup.Entry.IsFresh(nowUtc);
+                    forwardReason = isFresh ? ForwardedRequest : ForwardedStale;
                     if (forceRevalidation)
                     {
                         if (!onlyIfCached && _policy.EnableRevalidation && lookup.Entry.CanRevalidate())
                         {
                             await RevalidateAsync(
                                 request,
-                                handler,
+                                ReportForwarded(handler, forwardReason),
                                 context,
                                 next,
                                 cancellationToken,
@@ -717,14 +752,19 @@ namespace TurboHTTP.Cache
                     }
                     else
                     {
-                        var isFresh = lookup.Entry.IsFresh(nowUtc);
                         if (isFresh && SatisfiesRequestFreshness(lookup.Entry, requestCacheControl, nowUtc))
                         {
                             context.RecordEvent("CacheHit", new Dictionary<string, object>
                             {
                                 { "key", BuildEventKey(baseKey) }
                             });
-                            await ServeCachedEntryAsync(handler, lookup.Entry, request, context, "HIT").ConfigureAwait(false);
+                            await ServeCachedEntryAsync(
+                                handler,
+                                lookup.Entry,
+                                request,
+                                context,
+                                "HIT",
+                                cacheStatusMember: FormatHitMember(lookup.Entry, nowUtc)).ConfigureAwait(false);
                             return;
                         }
 
@@ -746,7 +786,13 @@ namespace TurboHTTP.Cache
                                 : null;
                             try
                             {
-                                await ServeCachedEntryAsync(handler, lookup.Entry, request, context, "STALE").ConfigureAwait(false);
+                                await ServeCachedEntryAsync(
+                                    handler,
+                                    lookup.Entry,
+                                    request,
+                                    context,
+                                    "STALE",
+                                    cacheStatusMember: FormatHitMember(lookup.Entry, nowUtc)).ConfigureAwait(false);
                             }
                             catch
                             {
@@ -769,7 +815,13 @@ namespace TurboHTTP.Cache
                             {
                                 { "key", BuildEventKey(baseKey) }
                             });
-                            await ServeCachedEntryAsync(handler, lookup.Entry, request, context, "STALE").ConfigureAwait(false);
+                            await ServeCachedEntryAsync(
+                                handler,
+                                lookup.Entry,
+                                request,
+                                context,
+                                "STALE",
+                                cacheStatusMember: FormatHitMember(lookup.Entry, nowUtc)).ConfigureAwait(false);
                             return;
                         }
 
@@ -777,7 +829,7 @@ namespace TurboHTTP.Cache
                         {
                             await RevalidateAsync(
                                 request,
-                                handler,
+                                ReportForwarded(handler, forwardReason),
                                 context,
                                 next,
                                 cancellationToken,
@@ -809,7 +861,7 @@ namespace TurboHTTP.Cache
 
                 await next(
                     request,
-                    new CacheStoringHandler(handler, this, request, baseKey),
+                    new CacheStoringHandler(ReportForwarded(handler, forwardReason), this, request, baseKey),
                     context,
                     cancellationToken).ConfigureAwait(false);
             };
@@ -822,6 +874,7 @@ namespace TurboHTTP.Cache
             DispatchFunc next,
             CancellationToken cancellationToken)
         {
+            handler = ReportForwarded(handler, GetUncachedForwardReason(request.Method));
             if (!_policy.InvalidateOnUnsafeMethods)
                 return next(request, handler, context, cancellationToken);
 
@@ -1557,13 +1610,18 @@ namespace TurboHTTP.Cache
             UHttpRequest request,
             RequestContext context,
             string provenance,
-            IReadOnlyList<string> responseSetCookies = null)
+            IReadOnlyList<string> responseSetCookies = null,
+            string cacheStatusMember = null)
         {
             // The one header copy of a hit (#488): the entry may be the storage's own instance and is never changed.
             var headers = entry.Headers.Clone();
             var ageSeconds = ComputeCurrentAgeSeconds(entry, GetEntryNowUtc(entry));
             headers.Set("Age", ageSeconds.ToString(CultureInfo.InvariantCulture));
             ReportProvenance(headers, context, provenance);
+            // RFC 9211 section 2: after the members the stored response carries. A validated entry has none here: its
+            // request went forward, so CacheStatusHandler adds the member.
+            if (cacheStatusMember != null)
+                headers.Add(CacheStatusFieldName, cacheStatusMember);
 
             // A revalidating 304's own Set-Cookie belongs to this response only (never merged into storage when the
             // policy refuses Set-Cookie responses).
