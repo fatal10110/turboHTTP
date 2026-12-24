@@ -6,7 +6,11 @@
 #
 #   UNITY_PATH=<Unity 2022.3 editor binary> \
 #     Tools~/unity/build-linux-test-player.sh [--out <dir>] [--filter <regex>] [--category <name>] [--integration]
+#       [--with-unitask[=local]]
 #
+# --with-unitask (#1644) builds the UniTask adapters and their tests into the player, from the pinned commit
+# (Tools~/ci/unitask_pin.py; =local for an editor host without git, as run-tests.sh). The build fails when the project
+# resolved another commit, and run-linux-player-tests.sh then fails (4) when no UniTask adapter test ran.
 # The editor needs Linux Build Support (Mono). From WSL it may be a Windows Unity.exe, which builds under
 # %LOCALAPPDATA%\turbohttp; --out is always a path of this shell. --out (default ~/.cache/turbohttp/linux-test-player)
 # receives TurboHttpTests.x86_64 and its data folder; an earlier player of that name there is removed before the
@@ -23,14 +27,16 @@ repo="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$repo/Tools~/unity/wsl-interop.sh"
 # shellcheck source=Tools~/unity/test-player-project.sh
 . "$repo/Tools~/unity/test-player-project.sh"
-out_dir=""; filter=""; category=""; integration=0
-usage() { echo "usage: $0 [--out dir] [--filter regex] [--category name] [--integration]" >&2; exit 2; }
+out_dir=""; filter=""; category=""; integration=0; unitask=0
+usage() { echo "usage: $0 [--out dir] [--filter regex] [--category name] [--integration] [--with-unitask[=local]]" >&2; exit 2; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --out) [ $# -ge 2 ] || usage; out_dir="$2"; shift 2 ;;
     --filter) [ $# -ge 2 ] || usage; filter="$2"; shift 2 ;;
     --category) [ $# -ge 2 ] || usage; category="$2"; shift 2 ;;
     --integration) integration=1; shift ;;
+    --with-unitask) unitask=git; shift ;;
+    --with-unitask=local) unitask=local; shift ;;
     *) usage ;;
   esac
 done
@@ -57,7 +63,7 @@ name=TurboHttpTests.x86_64
 out_dir="${out_dir:-${XDG_CACHE_HOME:-$HOME/.cache}/turbohttp/linux-test-player}"
 mkdir -p "$out_dir" || { echo "build-linux-test-player: cannot create $out_dir" >&2; exit 2; }
 out_dir="$(cd "$out_dir" && pwd)"
-rm -rf "${out_dir:?}/$name" "$out_dir/${name%.x86_64}_Data" "$stage"
+rm -rf "${out_dir:?}/$name" "$out_dir/${name%.x86_64}_Data" "$out_dir/turbohttp-unitask" "$stage"
 
 test_player_project build-linux-test-player "$proj" "$pkg" Standalone "$cache/linux-create.log"
 
@@ -143,6 +149,8 @@ echo "build-linux-test-player: building -> $stage (log $log)"
 wsl_unity_launch build-linux-test-player "$log" "$unity" "${args[@]}"
 code="$unity_code"
 grep -E "TURBOHTTP_LINUX_BUILD|error CS[0-9]+|Build Finished, Result|BuildFailedException" "$log" | head -20 || true
+# Before the build check: a resolution failure also fails the build, and this names it.
+unitask_check_lock build-linux-test-player "$proj" "$log" || exit 2
 # All three, as build-ios-test-player.sh: a build that fails after writing part of the player is not a player.
 if [ "$code" != 0 ] || ! grep -qF "Build Finished, Result: Success" "$log" || [ ! -f "$stage/$name" ] \
     || [ ! -d "$stage/${name%.x86_64}_Data" ]; then
@@ -159,6 +167,7 @@ if grep -qs '^gc-max-time-slice=' "$stage/${name%.x86_64}_Data/boot.config"; the
   exit 2
 fi
 
+unitask_mark_player "$stage"
 # A partial copy must not be run: without the binary run-linux-player-tests.sh refuses the folder.
 if ! cp -R "$stage/." "$out_dir/" || ! chmod +x "$out_dir/$name"; then
   rm -f "${out_dir:?}/$name"
