@@ -24,7 +24,7 @@
   "overrideReferences": false,
   "precompiledReferences": [],
   "autoReferenced": true,
-  "defineConstraints": [],
+  "defineConstraints": ["!TURBOHTTP_NO_BOOTSTRAP"],
   "versionDefines": [],
   "noEngineReferences": false
 }
