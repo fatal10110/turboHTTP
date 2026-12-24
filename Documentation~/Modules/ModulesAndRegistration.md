@@ -127,11 +127,12 @@ The Phase 18a features in this table (`Metrics`, `WebSocketHealthMonitor`, `Json
 | Type | Members worth knowing |
 | --- | --- |
 | `DecoderRegistry` | `Initialize`, `BootstrapDefaults`, `RegisterImageDecoder`, `RegisterAudioDecoder`, `GetRoutingPolicy` (`DecoderRoutingPolicy`: `EnableManagedImageDecode`, `EnableManagedAudioDecode`, `MaxImageDecodeConcurrency`, `MaxAudioDecodeConcurrency`; set the limits with the builder's `SetMaxImageDecodeConcurrency` and `SetMaxAudioDecodeConcurrency`, which bound the managed decodes inside the decode scheduler or audio limiter slot), custom decoders resolve before the built-in ones, `TryResolveImageDecoder`, `TryResolveAudioDecoder`, `WarmupImageDecodersAsync`, `WarmupAudioDecodersAsync`. |
+| `MonitorCaptureStore` | Capture settings, history and byte budget of its own for `new MonitorInterceptor(store)`: `CaptureEnabled`, `RedactionPolicy`, `HeaderValueTransform`, `DiagnosticLogger`, `MaxCaptureSizeBytes`, `MaxTotalCaptureBytes`, `HistoryCapacity`, `GetHistorySnapshot`, `OnRequestCaptured`, `ClearHistory`. |
 | `RedactionPolicy` | `Default`, `None`, `DefaultSensitiveHeaderNames`, `WithSensitiveHeaders`, `WithoutSensitiveHeaders`, `WithQueryValueRedaction`, `IsSensitiveHeader`, `RedactHeaderValue`, `RedactUrl`. `LoggingInterceptor` and `MonitorInterceptor` take one. |
 
 ## HTTP Monitor
 
-The Editor-only monitor shows requests sent by clients created in Play Mode, including clients built on a thread-pool thread. Open it from **Window > TurboHTTP > HTTP Monitor**. It needs no scripting define. Create your `UHttpClient` in `Awake` or `Start` (see [Troubleshooting](../Troubleshooting.md)).
+The Editor-only monitor shows requests sent by clients created in Play Mode, including clients built on a thread-pool thread. Open it from **Window > TurboHTTP > HTTP Monitor**. It needs no scripting define. A client configured with only its own `MonitorCaptureStore` does not appear in the window ([Interceptors](Interceptors.md#auth-logging-and-metrics)). Create your `UHttpClient` in `Awake` or `Start` (see [Troubleshooting](../Troubleshooting.md)).
 
 Settings live under **Edit > Preferences > TurboHTTP**:
 
