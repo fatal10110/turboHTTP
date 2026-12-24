@@ -11,7 +11,7 @@ namespace TurboHTTP.Tests.Transport.Tls
     /// <summary>
     /// #909: what one new BouncyCastle connection allocates. The inner stream swallows the ClientHello and ends,
     /// so the reading is the client alone (streams, engine, key shares), without a server in the process.
-    /// Compiled for .NET only, where <c>GC.GetTotalAllocatedBytes</c> is exact across threads.
+    /// Compiled for .NET only, where <see cref="FlowAllocations"/> is exact across threads (#1854).
     /// </summary>
     [TestFixture]
     public class BouncyCastleConnectionAllocationTests
@@ -33,14 +33,15 @@ namespace TurboHTTP.Tests.Transport.Tls
             var provider = BouncyCastleStreamHarness.GetProvider();
             AssertAsync.Run(async () =>
             {
+                var flow = FlowAllocations.Start();
                 await ConnectAsync(provider, Connections); // warm: statics, JIT, pool
 
                 var rounds = new AllocationRounds();
                 for (int round = 0; round < Rounds; round++)
                 {
-                    long start = GC.GetTotalAllocatedBytes(precise: true);
+                    long start = flow.Read();
                     await ConnectAsync(provider, Connections);
-                    rounds.AddRound(GC.GetTotalAllocatedBytes(precise: true) - start, Connections);
+                    rounds.AddRound(flow.Read() - start, Connections);
                 }
 
                 TestContext.WriteLine($"[#909] bytes per new connection: {rounds.BytesPerUnit}, {rounds.Describe()}");

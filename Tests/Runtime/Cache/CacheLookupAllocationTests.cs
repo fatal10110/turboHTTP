@@ -93,6 +93,7 @@ namespace TurboHTTP.Tests.Cache
             var smallest = long.MaxValue;
             AssertAsync.Run(async () =>
             {
+                var flow = FlowAllocations.Start(); // the store runs on the thread pool (#1854)
                 // #1733: a store that finished before the interceptor checked it takes a cheaper path (no
                 // background-work tracking), so every run holds its store until the response callback has returned.
                 using var storage = new HeldSetStorage();
@@ -110,14 +111,14 @@ namespace TurboHTTP.Tests.Cache
                     var consumer = new CacheStorePathConsumer { Record = false };
                     storage.Hold();
 
-                    var start = GC.GetTotalAllocatedBytes(precise: true);
+                    var start = flow.Read();
                     var handler = new CacheStoringHandler(consumer, cache, request, BaseKey);
                     handler.OnRequestStart(request, context);
                     await handler.OnResponseStartAsync(200, headers, body, context);
                     var inFlight = cache.PendingMutationCount;
                     storage.Release();
                     CacheStorePathConsumer.WaitForStores(cache);
-                    var allocated = GC.GetTotalAllocatedBytes(precise: true) - start;
+                    var allocated = flow.Read() - start;
 
                     Assert.AreEqual(1, inFlight, "The store was not held until the response callback returned.");
                     if (run >= 10)
