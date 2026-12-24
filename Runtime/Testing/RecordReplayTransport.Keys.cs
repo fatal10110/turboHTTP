@@ -22,7 +22,7 @@ namespace TurboHTTP.Testing
                 bodyRedacted = !body.IsEmpty && BodyNeedsRedaction(kind) &&
                                (kind != RedactableBodyKind.Unknown ||
                                 GetContentCodings(headers) != null ||
-                                LooksLikeJson(body.Span));
+                                ClassifyUntypedBody(body.Span) != RedactableBodyKind.None);
                 return ComputeBodyHash(body, _keySalt);
             }
 
