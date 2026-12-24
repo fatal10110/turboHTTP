@@ -311,6 +311,10 @@ public enum TurboHTTP.Core.TransportCapabilities : int
 public static class TurboHTTP.Core.TransportDispatchHelper
   public static System.Threading.Tasks.Task<TurboHTTP.Core.UHttpResponse> CollectResponseAsync(TurboHTTP.Core.DispatchFunc dispatch, TurboHTTP.Core.UHttpRequest request, TurboHTTP.Core.RequestContext context, System.Threading.CancellationToken cancellationToken = default)
   public static System.Threading.Tasks.Task<TurboHTTP.Core.UHttpResponse> CollectResponseAsync(TurboHTTP.Core.IHttpTransport transport, TurboHTTP.Core.UHttpRequest request, TurboHTTP.Core.RequestContext context, System.Threading.CancellationToken cancellationToken = default)
+public class TurboHTTP.Core.UHttpChecksumException : TurboHTTP.Core.UHttpException
+  public string Actual { get; }
+  public string Algorithm { get; }
+  public string Expected { get; }
 public sealed class TurboHTTP.Core.UHttpClient : System.IAsyncDisposable, System.IDisposable
   public .ctor(TurboHTTP.Core.UHttpClientOptions options = default)
   public System.Collections.Generic.IReadOnlyList<TurboHTTP.Core.PluginDescriptor> GetRegisteredPlugins()

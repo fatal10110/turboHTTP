@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
+using TurboHTTP.Core.Internal;
 using UnityEngine;
 
 namespace TurboHTTP.Unity
@@ -25,9 +26,25 @@ namespace TurboHTTP.Unity
         /// Return false to reject the write. It receives the whole payload, so the streaming download
         /// helpers read the downloaded file back into memory to call it, bounded by
         /// <c>UHttpClientOptions.MaxBufferedResponseBodySize</c>; prefer
-        /// <see cref="ExpectedSha256Hex"/>, which is verified while streaming.
+        /// <see cref="ExpectedSha256Hex"/>, which is verified while streaming, or
+        /// <see cref="IntegrityStreamValidator"/>, which has no such limit.
         /// </summary>
         public Func<ReadOnlyMemory<byte>, bool> IntegrityValidator { get; set; }
+
+        /// <summary>
+        /// Optional additional integrity check that reads the payload as a stream, so a custom check of a
+        /// large download (a signature, a container format) never holds it all in memory. Return false to
+        /// reject the write.
+        /// <para>The stream is read-only, seekable, positioned at the start and valid only until the
+        /// returned task completes; the caller of this delegate disposes it. The streaming download helpers
+        /// pass the complete temporary file, before it is moved to the destination;
+        /// <see cref="PathSafety.WriteAtomicAsync(string, ReadOnlyMemory{byte}, UnityAtomicWriteOptions, CancellationToken)"/>
+        /// passes the payload, before anything is written. The token is the write's own. An exception fails
+        /// the write and leaves the destination untouched, like a rejection. It runs after
+        /// <see cref="ExpectedSha256Hex"/> matched and before <see cref="IntegrityValidator"/>, possibly on
+        /// a thread-pool thread: do not use the Unity API in it.</para>
+        /// </summary>
+        public Func<Stream, CancellationToken, Task<bool>> IntegrityStreamValidator { get; set; }
 
         /// <summary>
         /// When true, fail instead of falling back to the non-atomic replacement when the platform's
@@ -183,7 +200,8 @@ namespace TurboHTTP.Unity
         /// written, since the temp sibling would otherwise be staged in that directory's parent.
         /// </summary>
         /// <remarks>
-        /// <see cref="UnityAtomicWriteOptions.ExpectedSha256Hex"/> and
+        /// <see cref="UnityAtomicWriteOptions.ExpectedSha256Hex"/>,
+        /// <see cref="UnityAtomicWriteOptions.IntegrityStreamValidator"/> and
         /// <see cref="UnityAtomicWriteOptions.IntegrityValidator"/> run before anything is written, so a
         /// rejected payload never reaches the disk. Stale <c>&lt;name&gt;.tmp-&lt;id&gt;</c> siblings
         /// left by an earlier write that did not finish (a killed process) are removed first. The
@@ -214,7 +232,7 @@ namespace TurboHTTP.Unity
             fileOps ??= AtomicFileOps.Default;
 
             // Verify before the first byte is written (#992): rejected bytes never land on disk.
-            ValidateIntegrity(payload, options);
+            await ValidateIntegrityAsync(payload, options, cancellationToken).ConfigureAwait(false);
 
             EnsureDirectoryForFile(finalPath);
             SweepStaleSiblings(finalPath, TempMarker);
@@ -247,8 +265,10 @@ namespace TurboHTTP.Unity
         /// verifies <see cref="UnityAtomicWriteOptions.ExpectedSha256Hex"/> incrementally while
         /// writing, and promotes the temp file only when every check passed (#1003). The temp file is
         /// deleted on mismatch, failure and cancellation; the destination is then untouched.
-        /// Integrity failures are <see cref="UHttpException"/> with <see cref="UHttpErrorType.Unknown"/>,
-        /// the same base and error type as the Files module's checksum exception.
+        /// A SHA-256 mismatch is a <see cref="UHttpChecksumException"/>, the base of the Files module's
+        /// checksum exception; a rejecting validator is a <see cref="UHttpException"/> with
+        /// <see cref="UHttpErrorType.Unknown"/>.
+        /// <see cref="UnityAtomicWriteOptions.IntegrityStreamValidator"/> reads the temp file as a stream.
         /// <see cref="UnityAtomicWriteOptions.IntegrityValidator"/> takes the whole payload, so when
         /// it is set the written temp file is read back into memory, bounded by
         /// <paramref name="maxValidatorPayloadBytes"/> (0 = unlimited).
@@ -296,12 +316,21 @@ namespace TurboHTTP.Unity
                         var actual = ToHex(sha256.GetHashAndReset());
                         if (!string.Equals(actual, NormalizeHex(expectedSha256), StringComparison.Ordinal))
                         {
-                            throw new UHttpException(new UHttpError(
-                                UHttpErrorType.Unknown,
-                                "Integrity verification failed: SHA256 checksum mismatch. Expected: " +
-                                expectedSha256.Trim() + ", Actual: " + actual));
+                            throw new UHttpChecksumException("SHA256", expectedSha256.Trim(), actual);
                         }
                     }
+                }
+
+                if (options.IntegrityStreamValidator != null &&
+                    !await RunStreamValidatorOnTempFileAsync(
+                            tempPath,
+                            options.IntegrityStreamValidator,
+                            cancellationToken)
+                        .ConfigureAwait(false))
+                {
+                    throw new UHttpException(new UHttpError(
+                        UHttpErrorType.Unknown,
+                        "Integrity verification failed: custom integrity stream validator rejected payload."));
                 }
 
                 if (options.IntegrityValidator != null)
@@ -380,9 +409,10 @@ namespace TurboHTTP.Unity
                    !relative.StartsWith(".." + Path.AltDirectorySeparatorChar, StringComparison.Ordinal);
         }
 
-        private static void ValidateIntegrity(
+        private static async Task ValidateIntegrityAsync(
             ReadOnlyMemory<byte> payload,
-            UnityAtomicWriteOptions options)
+            UnityAtomicWriteOptions options,
+            CancellationToken cancellationToken)
         {
             if (!string.IsNullOrWhiteSpace(options.ExpectedSha256Hex))
             {
@@ -397,10 +427,43 @@ namespace TurboHTTP.Unity
                 }
             }
 
+            if (options.IntegrityStreamValidator != null)
+            {
+                var segment = MemoryMarshal.TryGetArray(payload, out var array) && array.Array != null
+                    ? array
+                    : new ArraySegment<byte>(payload.ToArray());
+                using (var stream = new MemoryStream(segment.Array, segment.Offset, segment.Count, writable: false))
+                {
+                    if (!await options.IntegrityStreamValidator(stream, cancellationToken).ConfigureAwait(false))
+                    {
+                        throw new InvalidOperationException(
+                            "Integrity verification failed: custom integrity stream validator rejected payload.");
+                    }
+                }
+            }
+
             if (options.IntegrityValidator != null && !options.IntegrityValidator(payload))
             {
                 throw new InvalidOperationException(
                     "Integrity verification failed: custom integrity validator rejected payload.");
+            }
+        }
+
+        private static async Task<bool> RunStreamValidatorOnTempFileAsync(
+            string tempPath,
+            Func<Stream, CancellationToken, Task<bool>> validator,
+            CancellationToken cancellationToken)
+        {
+            // Closed before the promotion: an open handle would make the rename fail on Windows.
+            using (var file = new FileStream(
+                tempPath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read,
+                StreamingFileWriter.TransferBufferSize,
+                FileOptions.Asynchronous | FileOptions.SequentialScan))
+            {
+                return await validator(file, cancellationToken).ConfigureAwait(false);
             }
         }
 
