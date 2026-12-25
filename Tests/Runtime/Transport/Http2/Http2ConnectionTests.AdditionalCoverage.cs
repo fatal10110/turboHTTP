@@ -199,7 +199,8 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 var firstData = await serverCodec.ReadFrameAsync(negotiatedMaxFrameSize, cts.Token);
                 Assert.AreEqual(Http2FrameType.Data, firstData.Type);
-                Assert.AreEqual((int)maxFrameSize, firstData.Length);
+                // The largest payload that fills whole TLS records with its header (#1704).
+                Assert.AreEqual((int)maxFrameSize - Http2Constants.FrameHeaderSize, firstData.Length);
 
                 int total = firstData.Length;
                 bool endStream = firstData.HasFlag(Http2FrameFlags.EndStream);

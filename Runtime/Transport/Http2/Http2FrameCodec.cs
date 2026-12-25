@@ -97,6 +97,18 @@ namespace TurboHTTP.Transport.Http2
         // 5.1), so a slice fills one record.
         internal const int WriteProgressSliceBytes = 16384;
 
+        /// <summary>
+        /// The largest payload up to <paramref name="maxPayloadBytes"/> whose frame, header included, fills
+        /// whole TLS records; <paramref name="maxPayloadBytes"/> itself when that is less than one record.
+        /// </summary>
+        internal static int GetRecordFillingPayloadSize(int maxPayloadBytes)
+        {
+            int records = (maxPayloadBytes + Http2Constants.FrameHeaderSize) / WriteProgressSliceBytes;
+            return records == 0
+                ? maxPayloadBytes
+                : records * WriteProgressSliceBytes - Http2Constants.FrameHeaderSize;
+        }
+
         // Http2MonotonicClock timestamp of the last progress of the frame write in flight (set before
         // each slice and flush write), 0 while no frame write is in flight. Written by
         // the single writer (serialized by the connection's _writeLock), read by the connection's
@@ -282,7 +294,9 @@ namespace TurboHTTP.Transport.Http2
                 payload.Span.Slice(0, offset).CopyTo(buffer.AsSpan(Http2Constants.FrameHeaderSize));
 
                 MarkWriteProgress();
-                await _stream.WriteAsync(buffer, 0, Http2Constants.FrameHeaderSize + offset, ct)
+                // The Memory overload: the byte[] one costs a Task per pending write on a SAEA stream (#1814).
+                await _stream.WriteAsync(
+                        new ReadOnlyMemory<byte>(buffer, 0, Http2Constants.FrameHeaderSize + offset), ct)
                     .ConfigureAwait(false);
 
                 while (offset < payload.Length)
@@ -327,8 +341,8 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         public async Task WritePrefaceAsync(CancellationToken ct)
         {
-            await _stream.WriteAsync(Http2Constants.ConnectionPreface, 0,
-                Http2Constants.ConnectionPreface.Length, ct).ConfigureAwait(false);
+            await _stream.WriteAsync(new ReadOnlyMemory<byte>(Http2Constants.ConnectionPreface), ct)
+                .ConfigureAwait(false);
             await _stream.FlushAsync(ct).ConfigureAwait(false);
         }
     }

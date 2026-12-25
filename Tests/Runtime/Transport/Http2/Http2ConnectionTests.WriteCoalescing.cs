@@ -159,6 +159,8 @@ namespace TurboHTTP.Tests.Transport.Http2
             {
                 const int raisedFrameSize = 32768;
                 const int bodyLength = 20000;
+                // The old value, 16384, less the frame header: the frame fills one TLS record (#1704).
+                const int firstLength = 16384 - FrameHeaderBytes;
                 using var cts = new CancellationTokenSource(10000);
                 var (conn, serverStream, gate) = await CreateGatedConnectionAsync(cts.Token);
                 var serverCodec = new Http2FrameCodec(serverStream);
@@ -177,13 +179,13 @@ namespace TurboHTTP.Tests.Transport.Http2
                 AssertFrame(headers, Http2FrameType.Headers, headers.StreamId);
                 var first = await serverCodec.ReadFrameAsync(raisedFrameSize, cts.Token);
                 AssertFrame(first, Http2FrameType.Data, headers.StreamId);
-                Assert.AreEqual(16384, first.Length);
+                Assert.AreEqual(firstLength, first.Length);
                 var ack = await serverCodec.ReadFrameAsync(raisedFrameSize, cts.Token);
                 AssertFrame(ack, Http2FrameType.Settings, 0);
                 Assert.IsTrue(ack.HasFlag(Http2FrameFlags.Ack));
                 var last = await serverCodec.ReadFrameAsync(raisedFrameSize, cts.Token);
                 AssertFrame(last, Http2FrameType.Data, headers.StreamId);
-                Assert.AreEqual(bodyLength - 16384, last.Length);
+                Assert.AreEqual(bodyLength - firstLength, last.Length);
                 Assert.IsTrue(last.HasFlag(Http2FrameFlags.EndStream));
 
                 await RespondOkAsync(serverCodec, headers.StreamId, cts.Token);
