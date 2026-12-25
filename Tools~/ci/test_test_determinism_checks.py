@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of the swallowedassert (#893) and delayassert (#895) invariants in check_repo.py."""
+"""Tests of the swallowedassert (#893), delayassert (#895) and logassert (#1721) invariants in check_repo.py."""
 import os
 import sys
 import unittest
@@ -42,6 +42,15 @@ class SwallowedAssertTests(unittest.TestCase):
 
     def test_assert_in_strings_and_comments_is_ignored(self):
         self.assertEqual([], swallowed('try { Log("Assert.Fail("); /* Assert.That( */ } catch (Exception) { }'))
+
+
+class LogAssertTests(unittest.TestCase):
+    def test_call_is_flagged_on_its_line(self):
+        self.assertEqual([3], check_repo.heartbeat_log_asserts(wrap("LogAssert.NoUnexpectedReceived();")))
+
+    def test_comment_string_and_expect_pass(self):
+        self.assertEqual([], check_repo.heartbeat_log_asserts(wrap(
+            '// LogAssert.NoUnexpectedReceived\nLog("NoUnexpectedReceived");\nLogAssert.Expect(t, m);')))
 
 
 class DelayAssertTests(unittest.TestCase):

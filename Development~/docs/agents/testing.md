@@ -31,6 +31,10 @@ in `tooling.md`.
   under test inside the test and assert on your own copy.
 - Deterministic only: no wall-clock sleeps as synchronization, tolerances on scheduler-dependent
   counts (a storm test asserting ≥250 saw 249). Use `CancelAfter`, completion sources, virtual time.
+- "No error was logged" in `Tests/Runtime` is asserted with `ErrorLogRecorder` (`includeWarnings: true`
+  when a warning must fail too), never `LogAssert.NoUnexpectedReceived`: that also fails on a `[Log]`
+  line, such as the device runner's heartbeat (#1721; `check_repo.py logassert`). `LogAssert.Expect`
+  stays fine, and a test that waits for a log from another thread waits on the recorder.
 - Unity 2022.3's NUnit profile:
   - no `async Task` test methods ("Method has non-void return value"): write `void` tests that wrap
     the body in `AssertAsync.Run(...)`;
