@@ -11,6 +11,7 @@ using System.Threading.Tasks;
 using TurboHTTP.Core;
 using TurboHTTP.Core.Internal;
 using TurboHTTP.Transport.Connection;
+using TurboHTTP.Transport.Internal;
 using TurboHTTP.Transport.Tls;
 
 namespace TurboHTTP.Transport.Tcp
@@ -467,6 +468,13 @@ namespace TurboHTTP.Transport.Tcp
             return "proxy|" + BuildConnectionKey(host, port, secure);
         }
 
+        // The key strings of (host, port, secure), each built once instead of per acquire (#823). The second pair
+        // element carries only the secure flag, as its port.
+        private readonly EndpointPairKeyCache _connectionKeys = new EndpointPairKeyCache(
+            static (host, port, _, secure) => BuildConnectionKey(host, port, secure != 0));
+        private readonly EndpointPairKeyCache _proxyEndpointPermitKeys = new EndpointPairKeyCache(
+            static (host, port, _, secure) => BuildProxyEndpointPermitKey(host, port, secure != 0));
+
         private readonly int _maxConnectionsPerHost;
         private readonly int _maxConnectionsPerProxy;
         private readonly TimeSpan _connectionIdleTimeout;
@@ -857,12 +865,12 @@ namespace TurboHTTP.Transport.Tcp
             var hasOverride = !string.IsNullOrEmpty(poolKeyOverride);
             var poolKey = hasOverride
                 ? poolKeyOverride
-                : BuildConnectionKey(host, port, secure);
+                : _connectionKeys.Get(host, port, null, secure ? 1 : 0);
             var semaphoreKey = hasOverride && !string.IsNullOrEmpty(permitKeyOverride)
                 ? permitKeyOverride
                 : poolKey;
             var endpointPermitKey = hasOverride
-                ? BuildProxyEndpointPermitKey(host, port, secure)
+                ? _proxyEndpointPermitKeys.Get(host, port, null, secure ? 1 : 0)
                 : null;
 
             EvictSemaphoresIfNeeded(semaphoreKey);
