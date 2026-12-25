@@ -778,9 +778,12 @@ stop_devlog_loop() {
 
 # The suspend driver (--suspend-cycles, #1312; header). A cycle that is interrupted or loses adb still resumes the
 # player: suspend_pid holds its pid from before the kill -STOP until a kill -CONT is confirmed, and the EXIT trap
-# sends that. suspend_settle_s, suspend_tries, suspend_stop_s, suspend_cont_s and suspend_resume_wait_s are the tool
-# tests' knobs.
+# sends that. From the kill -STOP to the last kill -CONT try this shell expands no command or process substitution:
+# bash 5.2 can skip the EXIT trap, or fail to parse the signal's trap, for a signal that arrives during one (#1889).
+# So suspend_state reads adb's answer through the file suspend_out and leaves its result in suspend_now.
+# suspend_settle_s, suspend_tries, suspend_stop_s, suspend_cont_s and suspend_resume_wait_s are the tool tests' knobs.
 suspend_pid=""; suspend_seen=""; suspend_dump=""; suspend_asked=0; suspend_frozen=0; suspend_guards=0
+suspend_now=""; suspend_out="$devlog.suspend"
 suspend_settle_s="${suspend_settle_s:-1}"; suspend_tries="${suspend_tries:-10}"
 suspend_resume_wait_s="${suspend_resume_wait_s:-300}"
 # The driver's own adb calls are tried once, as shell_answers, and bounded by 10 s or a shorter
@@ -834,13 +837,16 @@ player_pid() {
     sleep "$launch_poll_s"
   done
 }
-# One look at process $1: its /proc state letter (T: stopped), "gone" without the process, nothing when unknown.
+# One look at process $1, into suspend_now: its /proc state letter (T: stopped), "gone" without the process, empty
+# when unknown.
 suspend_state() {
-  local out
-  out="$(suspend_adb shell "run-as $pkg_id cat /proc/$1/stat 2>&1; true")" || return 0
+  local out=""
+  suspend_now=""
+  suspend_adb shell "run-as $pkg_id cat /proc/$1/stat 2>&1; true" >"$suspend_out" || return 0
+  IFS= read -r -d '' out <"$suspend_out" || true  # status 1 at the end of the file, with out set
   case "$out" in
-    "$1 ("*") "*) out="${out##*) }"; echo "${out%% *}" ;;
-    *"/proc/$1/stat: No such file"*) echo gone ;;
+    "$1 ("*") "*) out="${out##*) }"; suspend_now="${out%% *}" ;;
+    *"/proc/$1/stat: No such file"*) suspend_now=gone ;;
   esac
 }
 # Sends signal $1 (STOP or CONT) to process $2 until its state shows it arrived: an adb or WSL interop error can
@@ -851,7 +857,8 @@ suspend_signal() {
   end=$((SECONDS + limit))
   for ((try = 0; try < suspend_tries && SECONDS < end; try++)); do
     suspend_adb shell "run-as $pkg_id kill -$1 $2" >/dev/null || true
-    case "$1:$(suspend_state "$2")" in
+    suspend_state "$2"
+    case "$1:$suspend_now" in
       STOP:T) return 0 ;;
       STOP:gone) return 1 ;;
       CONT:T | *:) ;;
@@ -891,6 +898,7 @@ suspend_abort() {
   # hung adb call.
   trap : INT TERM HUP PIPE
   suspend_thaw
+  rm -f "$suspend_out"
 }
 # One cycle ($1: "c/n", $2: seconds in the background). Fails when the driver must not go on: no player to stop, one
 # it could not resume, or one whose test is over.
@@ -910,7 +918,8 @@ suspend_cycle() {
       sleep "$2"
       end=$((SECONDS + suspend_stop_s))
       for ((try = 0; try < suspend_tries && SECONDS < end; try++)); do
-        state="$(suspend_state "$pid")"
+        suspend_state "$pid"
+        state="$suspend_now"
         [ -z "$state" ] || break
         sleep "$launch_poll_s"
       done
@@ -927,7 +936,7 @@ suspend_cycle() {
   suspend_thaw || return 1
   # Starting a player that ended or died would run its tests again, over this run's results.
   suspend_refresh
-  if suspend_over || [ "$(suspend_state "$pid")" = gone ]; then return 1; fi
+  if suspend_over || { suspend_state "$pid"; [ "$suspend_now" = gone ]; }; then return 1; fi
   suspend_send shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER \
     -n "$pkg_id/com.unity3d.player.UnityPlayerActivity" || true
 }
