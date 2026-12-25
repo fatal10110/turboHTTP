@@ -192,10 +192,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   affected.
 - `JsonUtilitySerializer`: when an element of a top-level JSON array repeats a member name, `JsonUtility` decides
   which value is kept, as it already did for a single object. 1.1.1 kept the last value in arrays (#1904).
-- Fewer allocations per request: an HTTP/1.1 request runs on one token source and one timer, the connection pool
-  and HTTP/2 no longer format a key string per request, common mixed-case HTTP/2 header names are lowercased
-  without a new string, and an idle HTTP/2 connection no longer runs its maintenance and keep-alive timers
-  (measured on .NET).
+- Fewer allocations for idempotent HTTP/1.1 requests on a reused connection, proxied ones included (one token
+  source and one timer, no pool key string per request), and for HTTP/2 requests with common mixed-case header
+  names, which are lowercased without a new string. An idle HTTP/2 connection no longer runs its maintenance and
+  keep-alive timers (measured on .NET).
 
 ### Added
 - `Http2Options.Enabled` (default `true`) keeps a client on HTTP/1.1. A server that answers
@@ -374,6 +374,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   caller.
 - HTTP/2: cancelling a request during its upload, after the response started, always ends the request at once. It
   could wait for the response handler when a frame write or a body read was in progress.
+- HTTP/2: a request whose body can be sent only once goes to another connection when its connection refuses it
+  before it gets a stream (for example a GOAWAY while it waits for a free one) or does not answer the reuse PING.
+  1.1.1 failed it with `NetworkError`.
 
 ## [1.1.1] - 2026-12-14
 
