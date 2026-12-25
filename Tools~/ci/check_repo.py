@@ -30,6 +30,11 @@ Checks (all on git-tracked files):
             throws: IL2CPP (Unity 2021.3) emits the clauses of such a try as nested C++ try blocks, so an
             exception thrown or rethrown by an earlier clause is caught by a later clause of the same try (#320).
             A clause whose body awaits is exempt (the compiler runs its body after the try)
+  cecilconst  no C# that reaches a player declares a `const` of a constructed generic or array type (only null fits
+            one): the Mono.Cecil of Unity 2022.3 cannot read such a local constant from the portable PDB, so UnityLinker
+            crashes and no IL2CPP player builds (#1898). The Editor and CI do not run the linker. Fields are rejected
+            too: they are harmless, but a text check cannot tell them from locals. Not seen: a generic type behind a
+            `using` alias, or named inside its own generic class without type arguments
   swallowedassert  no test try block that asserts is followed by a catch (Exception) or bare catch that drops what
             it caught: NUnit's AssertionException is an Exception, so such a catch turns a failing assertion into a
             pass (#893). A clause with a `when` filter, a throw, an assertion, or a use of the caught variable passes
@@ -52,7 +57,7 @@ Checks (all on git-tracked files):
   namespace  every namespace in Runtime/ and Editor/ C# is its owning assembly's name or a child of it
             (architecture.md "Namespaces are TurboHTTP.<Module>"), except the reasoned NAMESPACE_EXCEPTIONS (#809)
 
-Usage: Tools~/ci/check_repo.py [meta|asmdef|json|unitynunit|ignores|reflect|il2cppfilter|swallowedassert|delayassert|coreapi|native|docs|namespace ...]   (default: all)
+Usage: Tools~/ci/check_repo.py [meta|asmdef|json|unitynunit|ignores|reflect|il2cppfilter|cecilconst|swallowedassert|delayassert|coreapi|native|docs|namespace ...]   (default: all)
 """
 import collections
 import json
@@ -633,6 +638,32 @@ def check_il2cpp_filters(files):
             errors.append(f"il2cppfilter: {f}:{line}: `{clause}` throws, but its try has a `when` filter and a "
                           "later catch clause, which catches that exception under IL2CPP (#320); use one catch "
                           "clause (dispatch with if) or fold the pass-through into the next clause's filter")
+    return errors
+
+
+_CONST_DECLARATION = re.compile(r"\bconst\s+([^=;{}]+?)\s*\b(\w+)\s*=")
+
+
+def cecil_const_hazards(src):
+    """(line, type, name) of every const declaration of a constructed generic or array type."""
+    if not _CONST_DECLARATION.search(src):
+        return []
+    return [(src.count("\n", 0, m.start()) + 1, " ".join(m.group(1).split()), m.group(2))
+            for m in _CONST_DECLARATION.finditer(_blank_cs_literals(src)) if re.search(r"[<\[]", m.group(1))]
+
+
+def check_cecil_consts(files):
+    errors = []
+    for f in files:
+        # Vendored code is included: a re-vendor that brings one in breaks the player build as well.
+        if not (f.startswith(("Runtime/", "Tests/", "Samples~/")) and f.endswith(".cs")) or f.startswith("Tests/Editor/"):
+            continue
+        path = os.path.join(ROOT, f)
+        if not os.path.exists(path):
+            continue
+        for line, const_type, name in cecil_const_hazards(open(path, encoding="utf-8-sig").read()):
+            errors.append(f"cecilconst: {f}:{line}: `const {const_type} {name}` crashes UnityLinker, so no IL2CPP player "
+                          "builds (#1898); use an ordinary local, or cast null where it is passed")
     return errors
 
 
@@ -1269,12 +1300,13 @@ def check_namespaces(files):
 
 
 def main():
-    wanted = sys.argv[1:] or ["meta", "asmdef", "json", "unitynunit", "ignores", "reflect", "il2cppfilter",
+    wanted = sys.argv[1:] or ["meta", "asmdef", "json", "unitynunit", "ignores", "reflect", "il2cppfilter", "cecilconst",
                               "swallowedassert", "delayassert", "coreapi", "native", "docs", "namespace"]
     files = tracked()
     checks = {"meta": check_meta, "asmdef": check_asmdef, "json": check_json, "unitynunit": check_unity_nunit,
               "ignores": check_ignores,
               "reflect": check_reflect, "il2cppfilter": check_il2cpp_filters,
+              "cecilconst": check_cecil_consts,
               "swallowedassert": check_swallowed_assertions, "delayassert": check_delay_then_assert, "coreapi": check_core_api, "native": check_native, "docs": check_docs,
               "namespace": check_namespaces}
     errors = []
