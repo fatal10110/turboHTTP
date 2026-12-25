@@ -1963,16 +1963,17 @@ namespace TurboHTTP.Middleware
             return true;
         }
 
+        /// <summary>
+        /// Now plus a positive number of seconds, or the last representable time when that does not fit. The
+        /// range is checked first and in whole ticks: <see cref="DateTime.AddSeconds"/> takes a double, and not
+        /// every IL2CPP target throws for one that is out of range (#1718).
+        /// </summary>
         private static DateTime AddSecondsClamped(DateTime utcNow, long seconds)
         {
-            try
-            {
-                return utcNow.AddSeconds(seconds);
-            }
-            catch (ArgumentOutOfRangeException)
-            {
-                return DateTime.SpecifyKind(DateTime.MaxValue, DateTimeKind.Utc);
-            }
+            long secondsLeft = (DateTime.MaxValue.Ticks - utcNow.Ticks) / TimeSpan.TicksPerSecond;
+            return seconds > secondsLeft
+                ? DateTime.SpecifyKind(DateTime.MaxValue, DateTimeKind.Utc)
+                : utcNow.AddTicks(seconds * TimeSpan.TicksPerSecond);
         }
 
         private void ThrowIfDisposed()

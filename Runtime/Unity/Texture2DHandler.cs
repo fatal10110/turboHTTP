@@ -2,6 +2,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -709,7 +710,8 @@ namespace TurboHTTP.Unity
 
             var contentLengthHeader = response.Headers?.Get("Content-Length");
             if (!string.IsNullOrWhiteSpace(contentLengthHeader) &&
-                long.TryParse(contentLengthHeader, out var contentLength) &&
+                // 1*DIGIT (RFC 9110 section 8.6), whatever the signs of the current culture are.
+                long.TryParse(contentLengthHeader, NumberStyles.None, CultureInfo.InvariantCulture, out var contentLength) &&
                 contentLength > maxSource.Value)
             {
                 throw new InvalidOperationException(
