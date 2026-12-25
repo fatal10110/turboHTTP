@@ -129,7 +129,8 @@ namespace TurboHTTP.Observability
         /// While the policy <see cref="Observability.RedactionPolicy.IsEnabled"/>, sensitive fields of JSON and
         /// <c>application/x-www-form-urlencoded</c> bodies (passwords, tokens, client secrets; the RecordReplay
         /// field list) are replaced too, and a JSON or form body that cannot be parsed (truncated, malformed,
-        /// still content-coded) is kept only as the placeholder.
+        /// still content-coded) is kept only as the placeholder. So is a body of any kind, an image for example,
+        /// that names no media type and still carries a content coding (#1891).
         /// Default <see cref="Observability.RedactionPolicy.Default"/>; setting <c>null</c> restores it.
         /// Opt out explicitly with <see cref="Observability.RedactionPolicy.None"/>.
         /// </summary>

@@ -174,22 +174,20 @@ namespace TurboHTTP.Observability
                 }
             }
 
-            var isCoded = HasContentCoding(GetHeader(headers, "Content-Encoding"));
             if (mediaTypes == 0)
             {
-                if (isCoded)
+                if (HasContentCoding(GetHeader(headers, "Content-Encoding")))
                     return BodyKind.Unredactable;
 
-                kind = LooksLikeJson(body) ? BodyKind.Json
+                return LooksLikeJson(body) ? BodyKind.Json
                     : UntypedFormProbe.Matches(body, IsSensitiveFormFieldPredicate) ? BodyKind.FormUrlEncoded
                     : BodyKind.None;
-                redactable = kind != BodyKind.None;
             }
 
             if (!redactable)
                 return BodyKind.None;
 
-            if (mediaTypes > 1 || isCoded)
+            if (mediaTypes > 1 || HasContentCoding(GetHeader(headers, "Content-Encoding")))
                 return BodyKind.Unredactable;
 
             return kind;
