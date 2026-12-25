@@ -12,6 +12,7 @@ FAKE_NO_READY=1 a test that never asks.
 """
 import os
 import pathlib
+import re
 import signal
 import subprocess
 import time
@@ -219,10 +220,17 @@ class SuspendCycleTests(unittest.TestCase):
         proc, alive, stopped = self.start_suspend(signum, FAKE_BG="120")
         self.wait_until(proc, "stopped the player", stopped)
         os.killpg(proc.pid, signum)
-        out = self.finish(proc, alive)
-        self.assertEqual(proc.returncode, code, out)
-        self.assertEqual(self.process_state(), "S", out)
-        self.assertEqual(self.calls("adb")[-2:][0], CONT, "the trap resumes the player, then checks it")
+        self.assert_resumed(proc, self.finish(proc, alive), code)
+
+    def assert_resumed(self, proc, out, code):
+        """The script ended with code and left the player running. An interrupted state read outlives the signal (its
+        timeout has a process group of its own) and may log its call at any later point."""
+        adb = self.calls("adb")
+        seen = "\n".join([out, "adb calls:", *adb])
+        self.assertEqual(proc.returncode, code, seen)
+        self.assertEqual(self.process_state(), "S", seen)
+        self.assertIn(STOP, adb, seen)
+        self.assertIn(CONT, adb[len(adb) - adb[::-1].index(STOP):], f"no CONT after the last STOP\n{seen}")
 
     def test_ctrl_c_while_stopped_resumes_the_player(self):
         self.interrupt(signal.SIGINT, 130)
@@ -232,6 +240,46 @@ class SuspendCycleTests(unittest.TestCase):
 
     def test_termination_while_stopped_resumes_the_player(self):
         self.interrupt(signal.SIGTERM, 143)
+
+    # bash 5.2 skips the EXIT trap, or cannot parse the signal's trap, when the signal is pending or arrives while it
+    # expands a command substitution (#1889).
+
+    def test_a_hangup_pending_at_the_next_command_resumes_the_player(self):
+        # The xtrace prompt, expanded by a substitution of its own, hangs the script up as it traces its first command
+        # after the STOP, before it expands that command's words.
+        self.bash_env('''
+signal_once() {  # $1: BASH_SUBSHELL in the prompt's substitution, 1 for a command of the script's own shell
+  [ "$1" = 1 ] && [ ! -e "$FAKE_WSL.signalled" ] && [ "$(cat "$FAKE_WSL.pstate" 2>/dev/null)" = T ] || return 0
+  : > "$FAKE_WSL.signalled"; kill -HUP "$$"
+}
+PS4='$(signal_once $BASH_SUBSHELL)+ '
+''')
+        proc, alive, _ = self.start_suspend(signal.SIGHUP, BASH_ENV=str(self.root / "bashenv"))
+        out = self.finish(proc, alive)
+        self.assertTrue(pathlib.Path(f"{self.state}.signalled").exists(), out)
+        self.assert_resumed(proc, out, 129)
+
+    def test_no_command_substitution_runs_while_the_player_may_be_stopped(self):
+        # A signal at any other instant of a substitution cannot be timed: none may run while suspend_pid is set.
+        # xtrace repeats the "+" of its prompt for a command of a substitution.
+        self.bash_env("PS4='+ '\n")
+        result, out = self.run_suspend(BASH_ENV=str(self.root / "bashenv"))
+        self.assertEqual(result.returncode, 0, out)
+        stopped, windows, substituted = False, 0, []
+        for line in result.stderr.splitlines():
+            if re.fullmatch(r"\++ suspend_pid=26650", line):
+                stopped, windows = True, windows + 1
+            elif re.fullmatch(r"\++ suspend_pid=", line):
+                stopped = False
+            elif stopped and line.startswith("++"):
+                substituted.append(line)
+        self.assertEqual((windows, stopped), (2, False), "one window for each cycle")
+        self.assertEqual(substituted, [])
+
+    def bash_env(self, body):
+        """Makes body and set -x the start of the script, and of none of the bash processes around it."""
+        (self.root / "bashenv").write_text(
+            'if [ "${0##*/}" = run-device-tests.sh ]; then\n' + body + "set -x\nfi\n")
 
     def test_adb_lost_while_stopped_leaves_the_timer_and_names_the_command(self):
         result, out = self.run_suspend(FAKE_LOSE_ADB_ON_STOP="1", suspend_tries="2",
