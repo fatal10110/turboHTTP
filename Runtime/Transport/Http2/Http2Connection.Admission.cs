@@ -24,6 +24,35 @@ namespace TurboHTTP.Transport.Http2
         internal int QueuedAdmissionCount => Volatile.Read(ref _admissionWaiterCount);
 
         /// <summary>
+        /// Streams in <see cref="_activeStreams"/>, without the bucket locks its <c>Count</c> takes (#684). A
+        /// stream that is just being removed may still count, so its slot is free a moment later, never early.
+        /// The read is a full fence: a drain or a reservation that announced itself first either sees a
+        /// concurrent removal here or is seen by it in <see cref="OnActiveStreamRemoved"/>.
+        /// </summary>
+        internal int OpenStreamCount => Interlocked.CompareExchange(ref _openStreamCount, 0, 0);
+
+        /// <summary>The only insert into <see cref="_activeStreams"/>, under _streamCreateLock.</summary>
+        private void AddActiveStreamLocked(int streamId, Http2Stream stream)
+        {
+            Interlocked.Increment(ref _openStreamCount);
+            _activeStreams[streamId] = stream;
+        }
+
+        /// <summary>
+        /// Removes whatever stream is registered under <paramref name="streamId"/> and uncounts it. True for the
+        /// one caller that removed it, which then calls <see cref="OnActiveStreamRemoved"/> or, when it stops the
+        /// connection, handles the waiters and the drain itself.
+        /// </summary>
+        private bool TryTakeActiveStream(int streamId, out Http2Stream stream)
+        {
+            if (!_activeStreams.TryRemove(streamId, out stream))
+                return false;
+
+            Interlocked.Decrement(ref _openStreamCount);
+            return true;
+        }
+
+        /// <summary>
         /// True when a new request would get a stream slot at once: nobody is queued and open streams
         /// plus reserved slots are below the peer's limit. A snapshot: Http2ConnectionManager uses it to
         /// decide whether another connection to the origin is worth opening.
@@ -84,7 +113,7 @@ namespace TurboHTTP.Transport.Http2
         {
             lock (_streamCreateLock)
             {
-                if (!_activeStreams.TryRemove(streamId, out stream))
+                if (!TryTakeActiveStream(streamId, out stream))
                     return false;
 
                 MarkHttp11RequiredLocked();
@@ -112,7 +141,7 @@ namespace TurboHTTP.Transport.Http2
 
         private int FreeStreamSlotsLocked()
         {
-            long free = (long)PeerMaxConcurrentStreamsLocked - _activeStreams.Count - _pendingAdmissions;
+            long free = (long)PeerMaxConcurrentStreamsLocked - OpenStreamCount - _pendingAdmissions;
             return free <= 0 ? 0 : free >= int.MaxValue ? int.MaxValue : (int)free;
         }
 
@@ -245,7 +274,7 @@ namespace TurboHTTP.Transport.Http2
         private void TryCompleteDrain(bool inline)
         {
             if (!IsDraining ||
-                !_activeStreams.IsEmpty ||
+                OpenStreamCount != 0 ||
                 Volatile.Read(ref _pendingAdmissions) != 0 ||
                 Interlocked.CompareExchange(ref _drainCloseStarted, 1, 0) != 0)
             {

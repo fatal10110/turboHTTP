@@ -104,6 +104,7 @@ namespace TurboHTTP.Transport.Http2
                 return false;
             }
 
+            Interlocked.Decrement(ref _openStreamCount);
             OnActiveStreamRemoved();
             Volatile.Read(ref TestHookAfterActiveStreamRemoved)?.Invoke(streamId);
             return true;
@@ -137,7 +138,7 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         private bool TryRemoveActiveStream(int streamId, out Http2Stream stream)
         {
-            if (!_activeStreams.TryRemove(streamId, out stream))
+            if (!TryTakeActiveStream(streamId, out stream))
                 return false;
 
             OnActiveStreamRemoved();
@@ -242,8 +243,9 @@ namespace TurboHTTP.Transport.Http2
 
         internal void TrackRecentlyResetStream(int streamId)
         {
-            long nowTick = Http2MonotonicClock.GetTimestamp();
+            long nowTick = _timerClock();
             _recentlyResetStreams[streamId] = nowTick;
+            StartMaintenance(); // after the entry: maintenance runs until it is pruned
 
             if (_recentlyResetStreams.Count > RecentlyResetStreamHardLimit)
                 TrimRecentlyResetStreams(nowTick, enforceHardLimit: true);
@@ -423,16 +425,18 @@ namespace TurboHTTP.Transport.Http2
             return Interlocked.Read(ref _connectionBufferedBytes) <= _maxConnectionBufferedBytes;
         }
 
-        private async Task MaintenanceLoopAsync(CancellationToken ct)
+        private async Task MaintenanceLoopAsync()
         {
+            // Not disposed yet: disposal waits for this task (CollectBackgroundTasks).
+            var ct = _cts.Token;
             try
             {
                 while (!ct.IsCancellationRequested)
                 {
-                    await Task.Delay(_maintenanceInterval, ct).ConfigureAwait(false);
+                    await _timerDelay(_maintenanceInterval, ct).ConfigureAwait(false);
                     CleanupRecentlyResetStreams();
                     ScanForStalledStreams();
-                    if (FailConnectionIfSendStalled())
+                    if (FailConnectionIfSendStalled() || TryStopMaintenance())
                         return;
                 }
             }
@@ -444,7 +448,7 @@ namespace TurboHTTP.Transport.Http2
             }
         }
 
-        private void ScanForStalledStreams() => ScanForStalledStreams(Http2MonotonicClock.GetTimestamp());
+        private void ScanForStalledStreams() => ScanForStalledStreams(_timerClock());
 
         /// <summary>
         /// Aborts every streamed body whose reader has not consumed buffered data for the stall timeout
@@ -499,7 +503,7 @@ namespace TurboHTTP.Transport.Http2
         private bool FailConnectionIfSendStalled()
         {
             long stallTimeoutMs = _stallTimeoutMs;
-            if (!_codec.IsWriteStalled(Http2MonotonicClock.GetTimestamp(), stallTimeoutMs))
+            if (!_codec.IsWriteStalled(_timerClock(), stallTimeoutMs))
                 return false;
 
             var error = new UHttpException(new UHttpError(
@@ -512,7 +516,7 @@ namespace TurboHTTP.Transport.Http2
 
         private void CleanupRecentlyResetStreams()
         {
-            TrimRecentlyResetStreams(Http2MonotonicClock.GetTimestamp(), enforceHardLimit: false);
+            TrimRecentlyResetStreams(_timerClock(), enforceHardLimit: false);
         }
 
         private void TrimRecentlyResetStreams(long nowTick, bool enforceHardLimit)
@@ -574,7 +578,7 @@ namespace TurboHTTP.Transport.Http2
             var streamError = new Http2RetryableRequestException(failure, requestNotProcessed: false);
             foreach (var kvp in _activeStreams)
             {
-                if (_activeStreams.TryRemove(kvp.Key, out var stream))
+                if (TryTakeActiveStream(kvp.Key, out var stream))
                     FailStreamUnderLease(kvp.Key, stream, GetOverLimitError(kvp.Key) ?? streamError);
             }
 
@@ -646,14 +650,18 @@ namespace TurboHTTP.Transport.Http2
         private Task CollectBackgroundTasks()
         {
             var tasks = new List<Task>(4);
-            if (_readLoopTask != null)
-                tasks.Add(_readLoopTask);
-            if (_settingsAckTask != null)
-                tasks.Add(_settingsAckTask);
-            if (_keepAliveTask != null)
-                tasks.Add(_keepAliveTask);
-            if (_maintenanceTask != null)
-                tasks.Add(_maintenanceTask);
+            // Under the lock the timer loops start and stop under. _cts is cancelled, so none starts after this.
+            lock (_streamCreateLock)
+            {
+                if (_readLoopTask != null)
+                    tasks.Add(_readLoopTask);
+                if (_settingsAckTask != null)
+                    tasks.Add(_settingsAckTask);
+                if (_keepAliveTask != null)
+                    tasks.Add(_keepAliveTask);
+                if (_maintenanceTask != null)
+                    tasks.Add(_maintenanceTask);
+            }
 
             return tasks.Count == 0
                 ? Task.CompletedTask

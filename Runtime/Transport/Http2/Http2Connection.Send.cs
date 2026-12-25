@@ -84,7 +84,7 @@ namespace TurboHTTP.Transport.Http2
         {
             try
             {
-                await _codec.WriteFrameAsync(type, flags, streamId, payload, _cts.Token, flush)
+                await WatchForStall(_codec.WriteFrameAsync(type, flags, streamId, payload, _cts.Token, flush))
                     .ConfigureAwait(false);
             }
             catch (Exception ex)
@@ -92,6 +92,19 @@ namespace TurboHTTP.Transport.Http2
                 FailConnectionAfterWriteError(ex);
                 throw;
             }
+        }
+
+        /// <summary>
+        /// Returns <paramref name="write"/>, a frame write that just started, after making sure maintenance runs
+        /// while it is pending: the send-stall bound (<see cref="FailConnectionIfSendStalled"/>) also covers a
+        /// control frame written while no stream is open. With a stream open maintenance runs already, and it
+        /// does not stop while a write is in flight (<see cref="TryStopMaintenance"/>).
+        /// </summary>
+        private Task WatchForStall(Task write)
+        {
+            if (!write.IsCompleted && OpenStreamCount == 0)
+                StartMaintenance();
+            return write;
         }
 
         private void FailConnectionAfterWriteError(Exception ex)

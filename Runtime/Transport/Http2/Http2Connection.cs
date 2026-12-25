@@ -56,6 +56,9 @@ namespace TurboHTTP.Transport.Http2
         // Stream management
         private readonly ConcurrentDictionary<int, Http2Stream> _activeStreams
             = new ConcurrentDictionary<int, Http2Stream>();
+        // Entries in _activeStreams (OpenStreamCount), Interlocked: raised before a stream is added and lowered
+        // after it was removed, by the caller that removed it, so it is never below the table's own count.
+        private int _openStreamCount;
         private readonly object _streamCreateLock = new object();
         private int _nextStreamId = 1;
 
@@ -125,6 +128,7 @@ namespace TurboHTTP.Transport.Http2
         // Lifecycle
         private Task _readLoopTask;
         private Task _settingsAckTask;
+        // The timer loops (Http2Connection.Timers.cs), null while they are stopped. Guarded by _streamCreateLock.
         private Task _keepAliveTask;
         private Task _maintenanceTask;
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
@@ -312,6 +316,8 @@ namespace TurboHTTP.Transport.Http2
             _maintenanceInterval = testTuning?.MaintenanceIntervalMilliseconds > 0
                 ? TimeSpan.FromMilliseconds(testTuning.MaintenanceIntervalMilliseconds)
                 : DefaultMaintenanceInterval;
+            _timerDelay = testTuning?.TimerDelay ?? s_systemDelay;
+            _timerClock = testTuning?.TimerClock ?? s_systemClock;
             _pingInterval = options.PingInterval;
             _pingTimeout = options.PingTimeout;
             _reuseProbeIdleTicks = Http2MonotonicClock.ToTimestampTicks(options.ReuseProbeIdleThreshold);
@@ -363,6 +369,12 @@ namespace TurboHTTP.Transport.Http2
             internal int StallTimeoutMilliseconds { get; set; }
             internal int MaintenanceIntervalMilliseconds { get; set; }
             internal int SettingsAckTimeoutMilliseconds { get; set; }
+
+            /// <summary>Replaces <c>Task.Delay</c> in the maintenance and keep-alive loops (a virtual clock).</summary>
+            internal Func<TimeSpan, CancellationToken, Task> TimerDelay { get; set; }
+
+            /// <summary>The <see cref="Http2MonotonicClock"/> timestamp maintenance works with.</summary>
+            internal Func<long> TimerClock { get; set; }
         }
 
         /// <summary>
@@ -404,17 +416,12 @@ namespace TurboHTTP.Transport.Http2
 
             // 3. Start the background tasks, all owned by the connection (CollectBackgroundTasks). Under the
             // monitor FailAllStreams takes: a read loop that fails at once disposes the connection only after
-            // every task is recorded. None of them ends with ct, the request that dialed the connection.
+            // every task is recorded. None of them ends with ct, the request that dialed the connection. The
+            // maintenance and keep-alive loops start with the first stream (StartStreamTimersLocked).
             lock (_streamCreateLock)
             {
                 _readLoopTask = Task.Run(() => ReadLoopAsync(connectionToken), CancellationToken.None);
                 _settingsAckTask = Task.Run(WatchSettingsAckAsync, CancellationToken.None);
-
-                // PING liveness while streams are open (RFC 9113 Section 6.7); TimeSpan.Zero disables it.
-                if (_pingInterval > TimeSpan.Zero)
-                    _keepAliveTask = Task.Run(() => KeepAliveLoopAsync(connectionToken), CancellationToken.None);
-
-                _maintenanceTask = Task.Run(() => MaintenanceLoopAsync(connectionToken), CancellationToken.None);
             }
         }
 
@@ -540,7 +547,7 @@ namespace TurboHTTP.Transport.Http2
                         // The slot was reserved against the limit in force then; a SETTINGS frame applied
                         // since may have lowered it (RFC 9113 Section 5.1.2). Opening the stream anyway
                         // would exceed the peer's limit, so the request is refused unsent (replayable).
-                        if (_activeStreams.Count >= PeerMaxConcurrentStreamsLocked)
+                        if (OpenStreamCount >= PeerMaxConcurrentStreamsLocked)
                             throw CreateLimitLoweredException();
 
                         streamId = AllocateNextStreamId();
@@ -554,9 +561,10 @@ namespace TurboHTTP.Transport.Http2
                             _remoteSettings.InitialWindowSize,
                             _localSettings.InitialWindowSize,
                             this);
-                        _activeStreams[streamId] = stream;
+                        AddActiveStreamLocked(streamId, stream);
                         _pendingAdmissions--;
                         slotReserved = false;
+                        StartStreamTimersLocked();
                     }
 
                     if (shouldWaitForExpectContinue)

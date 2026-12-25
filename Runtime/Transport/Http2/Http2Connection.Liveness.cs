@@ -68,13 +68,18 @@ namespace TurboHTTP.Transport.Http2
                 "HTTP/2 SETTINGS ACK timeout")));
         }
 
-        private async Task KeepAliveLoopAsync(CancellationToken ct)
+        private async Task KeepAliveLoopAsync()
         {
+            // Not disposed yet: disposal waits for this task (CollectBackgroundTasks).
+            var ct = _cts.Token;
             try
             {
                 while (!ct.IsCancellationRequested)
                 {
-                    await Task.Delay(_pingInterval, ct).ConfigureAwait(false);
+                    await _timerDelay(_pingInterval, ct).ConfigureAwait(false);
+                    if (TryStopKeepAlive())
+                        return;
+
                     if (await RunLivenessCycleAsync(ct).ConfigureAwait(false) == LivenessCycleResult.TimedOut)
                         return;
                 }
@@ -101,7 +106,7 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         internal async Task<LivenessCycleResult> RunLivenessCycleAsync(CancellationToken ct)
         {
-            if (_activeStreams.IsEmpty || !IsAlive)
+            if (OpenStreamCount == 0 || !IsAlive)
                 return LivenessCycleResult.Idle;
 
             return await AwaitProbeAsync(GetOrStartProbe(), ct).ConfigureAwait(false);
