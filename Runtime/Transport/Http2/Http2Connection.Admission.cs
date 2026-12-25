@@ -72,6 +72,27 @@ namespace TurboHTTP.Transport.Http2
             _http11Required = true;
         }
 
+        /// <summary>
+        /// Takes a stream the peer reset with HTTP_1_1_REQUIRED out of the active map and marks the connection
+        /// in one step under _streamCreateLock, so the freed slot never admits a request (#1887): waiters are
+        /// refused as not sent, and so is an admitted request that has no stream yet (DispatchAsync checks
+        /// under the same lock). False, with nothing marked, when another path removed the stream first. The
+        /// caller fails the stream, then calls <see cref="TryCompleteDrain"/>; <see cref="OnActiveStreamRemoved"/>
+        /// is not used because it would start the close before that.
+        /// </summary>
+        internal bool TryRemoveHttp11RequiredStream(int streamId, out Http2Stream stream)
+        {
+            lock (_streamCreateLock)
+            {
+                if (!_activeStreams.TryRemove(streamId, out stream))
+                    return false;
+
+                MarkHttp11RequiredLocked();
+                PumpAdmissionWaitersLocked();
+                return true;
+            }
+        }
+
         private static UHttpException CreateLimitLoweredException()
         {
             return new Http2RetryableRequestException(
@@ -200,8 +221,9 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// Called by every path that removed a stream from <see cref="_activeStreams"/>: frees its slot
-        /// for a waiter and closes a draining connection once nothing is left on it.
+        /// Called by every path that removed a stream from <see cref="_activeStreams"/>, except those that stop
+        /// the connection and refuse its waiters themselves (GOAWAY, HTTP_1_1_REQUIRED, failure): frees its
+        /// slot for a waiter and closes a draining connection once nothing is left on it.
         /// </summary>
         private void OnActiveStreamRemoved()
         {
