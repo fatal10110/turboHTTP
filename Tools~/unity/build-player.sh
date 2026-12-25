@@ -63,7 +63,12 @@
 # as root (adb root: emulator google_apis images), else through run-as (a debuggable APK; the smoke is not one),
 # else the cached-apps freezer when it is on (API 31+; the system freezes the cached app after its debounce, so
 # TURBOHTTP_SMOKE_SUSPEND_S must be at least twice freeze_debounce_timeout plus a margin: 30 s for a 10 s debounce).
-# Without --suspend the row is SKIP. CI never builds players (no Unity license, #188, #100): this script, run in a host editor, is
+# Without --suspend the row is SKIP. A Ctrl-C, hangup, termination or failed step while the script holds the process
+# stopped sends kill -CONT on the way out (#1896). Before the player starts, curl (curl.exe from WSL) must get
+# small.txt from the h2 row server, else it is a setup error, exit 2 (#1914; on Android only for a loopback URL, which
+# adb reverse serves from this host; TURBOHTTP_H2_PROBE_S, default 10 s, bounds one try). When an h2 row fails, the
+# connection lines of the server this script started (did a ClientHello arrive?) are printed and kept beside the
+# player log. CI never builds players (no Unity license, #188, #100): this script, run in a host editor, is
 # the player-build gate (testing.md, "Host-editor gates"). TURBOHTTP_SMOKE_WAIT_S (default 300 s, 600 s with
 # --suspend, 900 s with --network) also bounds the Windows player run.
 #
@@ -181,7 +186,7 @@ h2_port=""
 # PASS, with --bouncycastle reports bc=present, with --network has a PASS row per TLS provider built in, and with
 # --suspend has the ws-suspend-resume PASS row.
 check_smoke_log() {
-  local plog="$1" marker row rows=tls-sslstream
+  local plog="$1" marker row rows=tls-sslstream h2_missing=0
   grep -E "TURBOHTTP_SMOKE ROW " "$plog" 2>/dev/null | sed 's/.*TURBOHTTP_SMOKE ROW/  TURBOHTTP_SMOKE ROW/' || true
   marker="$(grep -m1 -E "TURBOHTTP_SMOKE (PASS|FAIL)" "$plog" 2>/dev/null | sed 's/.*TURBOHTTP_SMOKE/TURBOHTTP_SMOKE/' || true)"
   echo "build-player: ${marker:-no TURBOHTTP_SMOKE marker}"
@@ -200,14 +205,19 @@ check_smoke_log() {
       [ "$bouncycastle" = 1 ] && rows="$rows $row-bouncycastle"
     done
     for row in $rows; do
-      grep -qE "TURBOHTTP_SMOKE ROW $row PASS" "$plog" 2>/dev/null ||
-        { echo "build-player: FAIL --network: no 'TURBOHTTP_SMOKE ROW $row PASS'"; fail=1; }
+      grep -qE "TURBOHTTP_SMOKE ROW $row PASS" "$plog" 2>/dev/null || {
+        echo "build-player: FAIL --network: no 'TURBOHTTP_SMOKE ROW $row PASS'"; fail=1
+        case "$row" in h2-*) h2_missing=1 ;; esac
+      }
       case "$row" in
         h2-*-bouncycastle)
           grep -qE "TURBOHTTP_SMOKE ROW $row PASS .*protocol=h2( |$)" "$plog" 2>/dev/null ||
             { echo "build-player: FAIL --network: $row did not run over HTTP/2"; fail=1; } ;;
       esac
     done
+    if [ -n "$h2_url" ] && { [ "$h2_missing" = 1 ] || grep -qE "TURBOHTTP_SMOKE ROW h2-[^ ]+ FAIL" "$plog" 2>/dev/null; }; then
+      h2_server_log "${plog%.*}-h2-server.log"
+    fi
   fi
   if [ "$suspend" = 1 ]; then
     row="$(grep -m1 -E "TURBOHTTP_SMOKE ROW ws-suspend-resume PASS" "$plog" 2>/dev/null || true)"
@@ -239,6 +249,19 @@ check_smoke_log() {
 h2_rows="h2-download h2-upload h2-concurrent h2-stream-cancel"
 h2_url="${TURBOHTTP_H2_ROWS_URL:-}"; h2_root="${TURBOHTTP_H2_ROWS_ROOT:-}"; h2_root_b64=""; h2_pid=""; h2_log=""
 h2_stop() { if [ -n "$h2_pid" ]; then kill "$h2_pid" 2>/dev/null || true; fi; }
+# #1896: suspend_pid holds the player's pid from before a kill -STOP until a kill -CONT is confirmed (--suspend).
+suspend_pid=""; suspend_out=""
+# shellcheck disable=SC2317,SC2329  # called by the EXIT trap
+smoke_exit() {
+  set +e
+  # A second Ctrl-C must not leave the player stopped. A handler that does nothing, not '': an ignored signal stays
+  # ignored in the children.
+  trap : INT TERM HUP PIPE
+  if [ -n "$suspend_pid" ]; then suspend_resume; fi
+  if [ -n "$suspend_out" ]; then rm -f "$suspend_out"; fi
+  h2_stop
+}
+trap smoke_exit EXIT
 # The rows need a server a built-in provider can trust: a given URL, or the started one (test root) with
 # --bouncycastle. Otherwise (the plain --network TLS run, #450) they are not run.
 h2_on=0
@@ -250,8 +273,51 @@ if [ "$h2_on" = 1 ] && [ -z "$h2_url" ]; then
   h2_log="$(mktemp "${TMPDIR:-/tmp}/turbohttp-h2-serve.XXXXXX")"
   "$repo/Tools~/h2-interop/run.sh" --serve 0 >"$h2_log" 2>&1 &
   h2_pid=$!
-  trap h2_stop EXIT
 fi
+# True when the row server URL is on this host's loopback; sets h2_hostport.
+h2_loopback() {
+  h2_hostport="${h2_url#https://}"; h2_hostport="${h2_hostport%%/*}"
+  case "$h2_hostport" in 127.0.0.1:*|localhost:*) return 0 ;; esac
+  return 1
+}
+# Prints the connection lines of the started server's log (Tools~/h2-interop, #1914), keeping a copy as $1 when given.
+h2_server_log() {
+  local kept="$h2_log"
+  if [ -z "$h2_log" ]; then
+    echo "build-player: the HTTP/2 row server's own output has its 'h2-server:' connection lines (ClientHello received or not)"
+    return 0
+  fi
+  if [ -n "${1:-}" ] && cp "$h2_log" "$1" 2>/dev/null; then kept="$1"; fi
+  echo "build-player: HTTP/2 row server connections (server log: $kept):"
+  grep '^h2-server: ' "$h2_log" | tail -n 40 | sed 's/^/  /' || true
+}
+# #1914: a row server the player cannot reach is a setup error, not failed rows. Asked from the player's side: with
+# curl.exe from WSL, so the request crosses the Windows loopback forwarding as the player's and adb reverse's do. -k:
+# this asks only whether the server answers; its certificate is what the rows check.
+h2_check_server() {
+  local curl=curl tries=0 outages=0 rc answer
+  if [ "$win" = 1 ]; then curl=curl.exe; fi
+  command -v "$curl" >/dev/null 2>&1 || {
+    echo "build-player: no $curl: the HTTP/2 row server is not checked before the player starts" >&2; return 0; }
+  while :; do
+    rc=0
+    answer="$("$curl" -sS -f -k --noproxy '*' --max-time "${TURBOHTTP_H2_PROBE_S:-10}" "${h2_url%/}/small.txt" 2>&1 >/dev/null)" || rc=$?
+    if [ "$rc" = 0 ]; then echo "build-player: the HTTP/2 row server answers $curl"; return 0; fi
+    if [ "$win" = 1 ] && ! wsl_interop_up; then
+      outages=$((outages + 1))
+      [ "$outages" -lt "$wsl_tries" ] || wsl_interop_unavailable build-player "curl.exe did not start (HTTP/2 row server check)"
+      wsl_backoff "$outages"
+      continue
+    fi
+    tries=$((tries + 1))
+    [ "$tries" -lt 3 ] || break
+    sleep "$wsl_poll_s"
+  done
+  echo "build-player: setup error: the HTTP/2 row server does not answer at $h2_url ($curl exit $rc: ${answer//$'\r'/});" \
+    "the player was not started" >&2
+  h2_server_log >&2
+  exit 2
+}
 h2_prepared=0
 h2_prepare() {
   { [ "$network" = 1 ] && [ "$h2_prepared" = 0 ]; } || return 0
@@ -291,6 +357,8 @@ print(base64.b64encode(data).decode("ascii"))
 ' "$h2_root")" || { echo "build-player: TURBOHTTP_H2_ROWS_ROOT '$h2_root' is not a PEM or DER certificate" >&2; exit 2; }
   fi
   echo "build-player: HTTP/2 rows against $h2_url (test root: ${h2_root:-none, a publicly trusted server})"
+  # An Android device connects to any other URL itself, so this host's answer would say nothing about it.
+  if [ "$target" != android-il2cpp ] || h2_loopback; then h2_check_server; fi
 }
 
 if [ "$run" = 1 ]; then
@@ -426,10 +494,57 @@ if [ "$run" = 1 ]; then
       case "$line" in *[[:space:]]"$pkg_id") read -r _ pid _ <<<"$line"; echo "$pid"; return 0 ;; esac
     done <<<"$out"
   }
+  # #1896: from kill -STOP until a kill -CONT is confirmed the player may be stopped: suspend_pid holds its pid, and
+  # the EXIT trap resumes it. While it is set this shell expands no command or process substitution, as bash 5.2 can
+  # skip the EXIT trap, or fail to parse a signal's trap, for a signal that arrives during one (#1889). So these calls
+  # do not go through adbr, and adb's answer is read through the file suspend_out. Each call is bounded by 10 s and
+  # tried wsl_tries times: adbr's bound of 120 s would leave the player stopped for long.
+  suspend_call=()
+  if command -v timeout >/dev/null 2>&1; then suspend_call=(timeout 10); fi
+  suspend_adb() { ${suspend_call[@]+"${suspend_call[@]}"} "$adb_exe" ${adb_target[@]+"${adb_target[@]}"} "$@" </dev/null 2>/dev/null; }
+  # wsl_interop_up without its command substitution.
+  suspend_interop_up() {
+    local answer=""
+    wsl_cmd 'echo wsl-interop-ok' >"$suspend_out" || true
+    IFS= read -r -d '' answer <"$suspend_out" || true
+    [[ $answer == *wsl-interop-ok* ]]
+  }
+  # Before the try after try $1: the back-off during an interop outage, else wsl_poll_s (as adbr).
+  suspend_pause() {
+    if [ "$win" = 1 ] && ! suspend_interop_up; then wsl_backoff "$1"; else sleep "$wsl_poll_s"; fi
+  }
+  # Sends kill -CONT until /proc shows the player running or gone: an adb or WSL interop error can drop a call without
+  # a sign (#1312). Clears suspend_pid on success; else names the command that resumes the player and returns 1.
+  suspend_resume() {
+    local try stat as=""
+    [ "$freeze_method" != run-as ] || as="run-as $pkg_id "
+    for ((try = 1; try <= wsl_tries; try++)); do
+      suspend_adb "${freeze_cmd[@]}" -CONT "$suspend_pid" >/dev/null || true
+      stat=""
+      if suspend_adb shell "${as}cat /proc/$suspend_pid/stat 2>&1; true" >"$suspend_out"; then
+        IFS= read -r -d '' stat <"$suspend_out" || true  # status 1 at the end of the file, with stat set
+      fi
+      case "$stat" in
+        "$suspend_pid ("*") T "*) ;;
+        "$suspend_pid ("*") "* | *"/proc/$suspend_pid/stat: No such file"*) suspend_pid=""; return 0 ;;
+      esac
+      [ "$try" = "$wsl_tries" ] || suspend_pause "$try"
+    done
+    echo "build-player: --suspend: could not resume $pkg_id (pid $suspend_pid); resume it with" \
+      "adb ${serial:+-s $serial }shell ${as}kill -CONT $suspend_pid" >&2
+    return 1
+  }
+  # Exits for adb step $1, which failed while the player may be stopped (the EXIT trap resumes it): 5 for an interop
+  # outage, else 2.
+  suspend_failed() {
+    local rc=1
+    if [ "$win" = 1 ] && ! suspend_interop_up; then rc="$wsl_interop_exit"; fi
+    adb_failed "$rc" "$1"
+  }
   # Freezes the backgrounded smoke (sets freeze_pid and freeze_t0); the freezer method leaves it to the system.
   freeze_pid=""; freeze_t0=0
   suspend_freeze() {
-    local rc=0
+    local rc=0 try
     if [ "$freeze_method" = freezer ]; then frozen_s="<=$suspend_s"; return 0; fi
     # Let Unity see the pause first (OnApplicationPause(true) runs on its main thread after onPause).
     sleep 1
@@ -440,22 +555,35 @@ if [ "$run" = 1 ]; then
       adbr shell am force-stop "$pkg_id" >/dev/null || true
       exit 2
     fi
-    adbr "${freeze_cmd[@]}" -STOP "$freeze_pid" >/dev/null || adb_failed "$?" "kill -STOP $freeze_pid ($freeze_method)"
-    freeze_t0="$(date +%s)"
+    suspend_out="$logcat.suspend"
+    suspend_pid="$freeze_pid"  # before the STOP: a call that reports a failure may have stopped it
+    try=1
+    until suspend_adb "${freeze_cmd[@]}" -STOP "$freeze_pid" >/dev/null; do
+      [ "$try" -lt "$wsl_tries" ] || suspend_failed "kill -STOP $freeze_pid ($freeze_method)"
+      suspend_pause "$try"
+      try=$((try + 1))
+    done
+    freeze_t0=$SECONDS
     echo "build-player: --suspend: froze $pkg_id (pid $freeze_pid, kill -STOP, $freeze_method) for $suspend_s s"
   }
   # Thaws it before the launcher intent (sets frozen_s, the seconds between kill -STOP and kill -CONT).
   suspend_thaw() {
     [ "$freeze_method" != freezer ] || return 0
-    adbr "${freeze_cmd[@]}" -CONT "$freeze_pid" >/dev/null || adb_failed "$?" "kill -CONT $freeze_pid ($freeze_method)"
-    frozen_s=$(( $(date +%s) - freeze_t0 ))
+    suspend_resume || suspend_failed "kill -CONT $freeze_pid ($freeze_method)"
+    frozen_s=$((SECONDS - freeze_t0))
     echo "build-player: --suspend: thawed $pkg_id (pid $freeze_pid, kill -CONT) after $frozen_s s frozen"
   }
   # Installs APK $1, launches it, waits for the aggregate marker, keeps logcat in $2 and checks it (fail=1).
   android_run() {
     local apk_file="$1" logcat="$2" rc out deadline gone=0 suspended=0 extra=()
     adbr install -r "$(topath "$apk_file")" >/dev/null || adb_failed "$?" "install -r $apk_file"
-    if [ "$suspend" = 1 ]; then suspend_choose_freeze; fi
+    if [ "$suspend" = 1 ]; then
+      # Without these traps bash may go on after a Ctrl-C that the foreground command handled by exiting.
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
+      trap 'exit 129' HUP
+      suspend_choose_freeze
+    fi
     adbr shell am force-stop "$pkg_id" >/dev/null || adb_failed "$?" "am force-stop"
     adbr shell input keyevent KEYCODE_WAKEUP >/dev/null || adb_failed "$?" "input keyevent KEYCODE_WAKEUP"
     adbr shell wm dismiss-keyguard >/dev/null || true
@@ -471,12 +599,10 @@ if [ "$run" = 1 ]; then
       [ -n "$h2_url" ] && extra+=(--es turbohttp_smoke_h2_url "$h2_url")
       [ -n "$h2_root_b64" ] && extra+=(--es turbohttp_smoke_h2_root "$h2_root_b64")
       # A loopback row server is the host's: adb reverse maps the device's port to it.
-      local hostport="${h2_url#https://}"; hostport="${hostport%%/*}"
-      case "$hostport" in
-        127.0.0.1:*|localhost:*)
-          h2_port="${hostport##*:}"
-          adbr reverse "tcp:$h2_port" "tcp:$h2_port" >/dev/null || adb_failed "$?" "reverse tcp:$h2_port" ;;
-      esac
+      if h2_loopback; then
+        h2_port="${h2_hostport##*:}"
+        adbr reverse "tcp:$h2_port" "tcp:$h2_port" >/dev/null || adb_failed "$?" "reverse tcp:$h2_port"
+      fi
     fi
     [ "$suspend" = 1 ] && extra+=(--es turbohttp_smoke_suspend 1)
     out="$(adbr shell am start -W -n "$pkg_id/com.unity3d.player.UnityPlayerActivity" ${extra[@]+"${extra[@]}"})" ||

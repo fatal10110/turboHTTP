@@ -8,7 +8,8 @@
 //   serve <dir> [port]                                 Kestrel on 127.0.0.1 (h2 and HTTP/1.1 over TLS, the generated files)
 //                                                      until SIGINT/SIGTERM, for the Unity HTTP/2-over-TLS rows (#885,
 //                                                      Tests/Runtime/Integration/Http2TlsBackendRowTests.cs); prints
-//                                                      TURBOHTTP_H2_ROWS_URL and TURBOHTTP_H2_ROWS_ROOT
+//                                                      TURBOHTTP_H2_ROWS_URL and TURBOHTTP_H2_ROWS_ROOT, and one
+//                                                      "h2-server:" line per connection event (ConnectionLog.cs, #1914)
 //   soak <dir> [--duration <s>] [--connections <n>] [--streams <n>] [--body-bytes <n>] [--socket-buffer <bytes>]
 //                                                      the bidirectional soak against in-process Kestrel with small
 //                                                      socket buffers (#1343, BidirectionalSoak.cs); minutes long,
@@ -91,7 +92,9 @@ namespace TurboHTTP.Tools.H2Interop
             });
             try
             {
-                await using var host = await KestrelHost.StartAsync(dir, port, allowHttp1: true).ConfigureAwait(false);
+                await using var host = await KestrelHost.StartAsync(dir, port, allowHttp1: true, connectionLog: line =>
+                    Console.WriteLine("h2-server: " + DateTime.UtcNow.ToString("HH:mm:ss.fff'Z' ", CultureInfo.InvariantCulture) + line))
+                    .ConfigureAwait(false);
                 Console.WriteLine("TURBOHTTP_H2_ROWS_URL=https://127.0.0.1:" + host.Port.ToString(CultureInfo.InvariantCulture));
                 Console.WriteLine("TURBOHTTP_H2_ROWS_ROOT=" + Path.Combine(dir, TurboHTTP.Tools.TlsInterop.TestPki.RootFile));
                 Console.WriteLine("serving until SIGINT (Ctrl+C) or SIGTERM");
