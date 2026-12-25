@@ -158,7 +158,7 @@ namespace TurboHTTP.Tests.Testing
             inner.EnqueueResponse(HttpStatusCode.NoContent);
             inner.EnqueueError(new UHttpError(
                 UHttpErrorType.NetworkError,
-                "reset: \"peer\"\r\n\ttab \u0001 \u20ac \ud83d\ude00 lone \ud83d end"));
+                "reset: \"peer\"\r\n\ttab \u0001 \u20ac \ud83d\ude00 lone " + new string((char)0xD83D, 1) + " end"));
             inner.EnqueueError(new UHttpError(
                 UHttpErrorType.HttpError, "bad gateway", statusCode: HttpStatusCode.BadGateway));
 

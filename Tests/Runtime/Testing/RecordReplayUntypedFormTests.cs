@@ -133,8 +133,20 @@ namespace TurboHTTP.Tests.Testing
 
         [TestCase("a=1&b=2")]
         [TestCase("The password=x is wrong")]
-        [TestCase("password=x\0")]
         public void ReplayableStreamOther_WithoutContentType_IsStillCompared(string text)
+        {
+            AssertStreamBodyIsCompared(text);
+        }
+
+        // Not a [TestCase] argument: an IL2CPP player drops a NUL at the end of an attribute string. A literal in a
+        // method body keeps it (#1514, #1906).
+        [Test]
+        public void ReplayableStreamWithTrailingNul_WithoutContentType_IsStillCompared()
+        {
+            AssertStreamBodyIsCompared("password=x" + (char)0);
+        }
+
+        private void AssertStreamBodyIsCompared(string text)
         {
             _recording.Record(StreamPost(Utf8(text)));
 

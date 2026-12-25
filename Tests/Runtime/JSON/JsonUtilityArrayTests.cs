@@ -339,7 +339,9 @@ namespace TurboHTTP.Tests.JSON
 
         private static readonly string[] Spaces = { "", "", "", " ", "\t", "\r\n" };
 
-        private const string MutationAlphabet = "[]{},:\"\\ueE+-.0123456789 \n\0ntfals\uFEFF\u00A0\uD83D";
+        // The lone surrogate is built at run time: a string literal does not keep it in an IL2CPP player (#1906).
+        private static readonly string MutationAlphabet =
+            "[]{},:\"\\ueE+-.0123456789 \n\0ntfals\uFEFF\u00A0" + new string((char)0xD83D, 1);
 
         private static void AppendValue(StringBuilder text, Random random, int depth)
         {
