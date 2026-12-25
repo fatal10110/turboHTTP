@@ -14,7 +14,7 @@ namespace TurboHTTP.Transport.Http2
     /// active Http2Connections per origin (one by default, RFC 9113 Section 9.1); another opens only
     /// when every connection of the origin is saturated. Thread-safe. A cold origin is dialed once: the
     /// first request claims the dial
-    /// (<see cref="ClaimOrJoinColdDial(string, int, out ColdDialClaim)"/>) and the
+    /// (<see cref="ClaimOrJoinColdDial(RouteKey, out ColdDialClaim)"/>) and the
     /// others await it instead of each opening a TCP+TLS connection (#736; through a CONNECT proxy, one
     /// tunnel per origin and proxy, #1180); the per-key init lock only serializes the HTTP/2
     /// connection preface of connections that were dialed anyway.
@@ -26,18 +26,15 @@ namespace TurboHTTP.Transport.Http2
 
         private readonly int _maxConnectionsPerOrigin;
 
-        // The tunnel keys by origin and proxy, so a request on a warm tunnel builds none (#834).
-        private readonly EndpointPairKeyCache _tunnelKeys = new EndpointPairKeyCache(BuildTunnelKey);
-
         // Per key, an immutable array replaced by compare-and-swap (TryUpdate / ICollection.Remove compare
         // the array by reference), so removal stays instance-exact and the read path takes no lock.
-        private readonly ConcurrentDictionary<string, Http2Connection[]> _connections
-            = new ConcurrentDictionary<string, Http2Connection[]>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<RouteKey, Http2Connection[]> _connections
+            = new ConcurrentDictionary<RouteKey, Http2Connection[]>(RouteKey.Comparer.Instance);
 
         // Never disposed (#718): SemaphoreSlim.Dispose neither completes async waiters nor tolerates the
         // holder's later Release. Dispose only drops them; the lifetime token wakes their waiters.
-        private readonly ConcurrentDictionary<string, SemaphoreSlim> _initLocks
-            = new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<RouteKey, SemaphoreSlim> _initLocks
+            = new ConcurrentDictionary<RouteKey, SemaphoreSlim>(RouteKey.Comparer.Instance);
 
         // Cancelled first by Dispose: fails the init-lock waits and the InitializeAsync calls in flight
         // (#718). Never disposed itself, so an init racing Dispose can still link to its token.
@@ -53,30 +50,30 @@ namespace TurboHTTP.Transport.Http2
         // origin. TryAdd is the atomic claim: only its winner gets null from GetIfExists, every other
         // request queues on the least-queued connection, so a burst opens one extra TCP+TLS handshake at
         // a time instead of one per request. Removed instance-exact by ReleaseExtraDial.
-        private readonly ConcurrentDictionary<string, ExtraDialClaim> _extraDials
-            = new ConcurrentDictionary<string, ExtraDialClaim>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<RouteKey, ExtraDialClaim> _extraDials
+            = new ConcurrentDictionary<RouteKey, ExtraDialClaim>(RouteKey.Comparer.Instance);
 
         // Per key, the pending dial of the first request to a cold origin (no connection accepts streams,
         // #736). TryAdd is the atomic claim: its winner dials, every later request for the key awaits the
         // claim's completion instead of dialing its own TCP+TLS connection (RFC 9113 Section 9.1), then
         // looks for a connection again (HTTP/2 published) or dials itself (the dial failed or negotiated
         // another protocol). Removed instance-exact by CompleteColdDial; completed by Dispose too.
-        private readonly ConcurrentDictionary<string, ColdDialClaim> _coldDials
-            = new ConcurrentDictionary<string, ColdDialClaim>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<RouteKey, ColdDialClaim> _coldDials
+            = new ConcurrentDictionary<RouteKey, ColdDialClaim>(RouteKey.Comparer.Instance);
 
         // Keys whose last cold dial negotiated another protocol than h2 (HTTP/1.1 ALPN): their requests
         // skip the cold-dial gate, so an HTTP/1.1 origin keeps dialing in parallel. A publish for the key
         // removes it; the set is cleared once it holds MaxRememberedNonHttp2Origins keys.
-        private readonly ConcurrentDictionary<string, byte> _nonHttp2Origins
-            = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<RouteKey, byte> _nonHttp2Origins
+            = new ConcurrentDictionary<RouteKey, byte>(RouteKey.Comparer.Instance);
 
         private const int MaxRememberedNonHttp2Origins = 256;
 
-        // Origins ("host:port", whatever proxy the connection used) that answered HTTP_1_1_REQUIRED
+        // Origins (RouteKey.Origin, whatever proxy the connection used) that answered HTTP_1_1_REQUIRED
         // (RFC 9113 Section 7, #707): the transport uses HTTP/1.1 for them while they are remembered.
         // Guarded by lock (_http11Origins); cleared when a new origin finds it full. The count is written
-        // under the lock and read with Volatile.Read, so the request path builds no key while it is 0.
-        private readonly HashSet<string> _http11Origins = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // under the lock and read with Volatile.Read, so the request path takes no lock while it is 0.
+        private readonly HashSet<RouteKey> _http11Origins = new HashSet<RouteKey>(RouteKey.Comparer.Instance);
         private int _http11OriginCount;
 
         internal const int MaxRememberedHttp11Origins = 256;
@@ -95,22 +92,22 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// True when this origin answered HTTP_1_1_REQUIRED on a connection of this manager, direct or through
-        /// a proxy (#707): the caller neither looks for an HTTP/2 connection nor offers <c>h2</c>.
+        /// True when the origin of <paramref name="route"/> answered HTTP_1_1_REQUIRED on a connection of this
+        /// manager, direct or through a proxy (#707): the caller neither looks for an HTTP/2 connection nor
+        /// offers <c>h2</c>.
         /// </summary>
-        internal bool RequiresHttp11(string originHost, int originPort)
+        internal bool RequiresHttp11(RouteKey route)
         {
             if (Volatile.Read(ref _http11OriginCount) == 0)
                 return false;
 
-            string origin = $"{originHost}:{originPort}";
             lock (_http11Origins)
-                return _http11Origins.Contains(origin);
+                return _http11Origins.Contains(route.Origin);
         }
 
-        internal void RememberHttp11Required(string originHost, int originPort)
+        internal void RememberHttp11Required(RouteKey route)
         {
-            string origin = $"{originHost}:{originPort}";
+            var origin = route.Origin;
             lock (_http11Origins)
             {
                 if (_http11Origins.Count >= MaxRememberedHttp11Origins && !_http11Origins.Contains(origin))
@@ -121,58 +118,39 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// Get an existing alive h2 connection for this host:port, or null. Never claims an extra dial:
+        /// Get an existing alive h2 connection for this route, or null. Never claims an extra dial:
         /// null also when every connection is saturated and fewer than
         /// <see cref="Http2Options.MaxConnectionsPerOrigin"/> are open. Fast path — no async.
         /// </summary>
-        public Http2Connection GetIfExists(string host, int port)
+        public Http2Connection GetIfExists(RouteKey route)
         {
             if (Volatile.Read(ref _disposed) != 0)
                 return null;
 
-            var connection = SelectConnection($"{host}:{port}", out bool openAnother);
+            var connection = SelectConnection(route, out bool openAnother);
             return openAnother ? null : connection;
         }
 
         /// <summary>
-        /// The connection a new request for this host:port should use, or null when the caller has to
+        /// The connection a new request for this route should use, or null when the caller has to
         /// dial. When every connection is saturated and fewer than
         /// <see cref="Http2Options.MaxConnectionsPerOrigin"/> are open, only one caller at a time gets
         /// null together with <paramref name="extraDial"/>; it owns the claim and returns it through
         /// <see cref="ReleaseExtraDial"/> once its dial ended (published, lost, failed or cancelled).
         /// The others get the least-queued connection. Fast path — no async.
         /// </summary>
-        public Http2Connection GetIfExists(string host, int port, out ExtraDialClaim extraDial)
-        {
-            return GetForRequest($"{host}:{port}", out extraDial);
-        }
-
-        /// <summary>
-        /// As <see cref="GetIfExists(string, int, out ExtraDialClaim)"/>, for an origin reached through a
-        /// CONNECT proxy tunnel.
-        /// </summary>
-        public Http2Connection GetIfExists(
-            string originHost,
-            int originPort,
-            string proxyHost,
-            int proxyPort,
-            out ExtraDialClaim extraDial)
-        {
-            return GetForRequest(_tunnelKeys.Get(originHost, originPort, proxyHost, proxyPort), out extraDial);
-        }
-
-        private Http2Connection GetForRequest(string key, out ExtraDialClaim extraDial)
+        public Http2Connection GetIfExists(RouteKey route, out ExtraDialClaim extraDial)
         {
             extraDial = null;
             if (Volatile.Read(ref _disposed) != 0)
                 return null;
 
-            var connection = SelectConnection(key, out bool openAnother);
-            if (!openAnother || _extraDials.ContainsKey(key))
+            var connection = SelectConnection(route, out bool openAnother);
+            if (!openAnother || _extraDials.ContainsKey(route))
                 return connection;
 
-            var claim = new ExtraDialClaim(key);
-            if (!_extraDials.TryAdd(key, claim))
+            var claim = new ExtraDialClaim(route);
+            if (!_extraDials.TryAdd(route, claim))
                 return connection;
 
             extraDial = claim;
@@ -189,8 +167,8 @@ namespace TurboHTTP.Transport.Http2
             extraDial = null;
             if (claim != null)
             {
-                ((ICollection<KeyValuePair<string, ExtraDialClaim>>)_extraDials).Remove(
-                    new KeyValuePair<string, ExtraDialClaim>(claim.Key, claim));
+                ((ICollection<KeyValuePair<RouteKey, ExtraDialClaim>>)_extraDials).Remove(
+                    new KeyValuePair<RouteKey, ExtraDialClaim>(claim.Key, claim));
             }
         }
 
@@ -209,42 +187,25 @@ namespace TurboHTTP.Transport.Http2
             return SelectConnection(claim.Key, out _);
         }
 
-        /// <summary>True when a connection for this host:port accepts new streams (saturated or not).</summary>
-        internal bool HasConnection(string host, int port)
+        /// <summary>True when a connection for this route accepts new streams (saturated or not).</summary>
+        internal bool HasConnection(RouteKey route)
         {
-            return GetAcceptingConnection(host, port) != null;
+            return GetAcceptingConnection(route) != null;
         }
 
         /// <summary>
-        /// The connection a request for this host:port can still queue on after its own dial failed (the
+        /// The connection a request for this route can still queue on after its own dial failed (the
         /// least-queued one that accepts streams, saturated or not), or null when none is left.
         /// </summary>
-        internal Http2Connection GetAcceptingConnection(string host, int port)
+        internal Http2Connection GetAcceptingConnection(RouteKey route)
         {
-            return GetAcceptingConnection($"{host}:{port}");
+            return Volatile.Read(ref _disposed) == 0 ? SelectConnection(route, out _) : null;
         }
 
         /// <summary>
-        /// Tunnel-keyed <see cref="GetAcceptingConnection(string, int)"/>: the connection through this
-        /// proxy to this origin a request can still queue on after its own tunnel failed, or null.
-        /// </summary>
-        internal Http2Connection GetAcceptingConnection(
-            string originHost,
-            int originPort,
-            string proxyHost,
-            int proxyPort)
-        {
-            return GetAcceptingConnection(_tunnelKeys.Get(originHost, originPort, proxyHost, proxyPort));
-        }
-
-        private Http2Connection GetAcceptingConnection(string key)
-        {
-            return Volatile.Read(ref _disposed) == 0 ? SelectConnection(key, out _) : null;
-        }
-
-        /// <summary>
-        /// For a request that found no connection for this host:port and holds no extra-dial claim, i.e.
-        /// the origin is cold (#736). Returns null with <paramref name="coldDial"/> set when the caller is
+        /// For a request that found no connection for this route and holds no extra-dial claim, i.e.
+        /// the route is cold (#736; for a tunnel the caller establishes the CONNECT tunnel, #1180). Returns
+        /// null with <paramref name="coldDial"/> set when the caller is
         /// the first and dials: it owns the claim and completes it through <see cref="CompleteColdDial"/>
         /// on every path. Returns null without a claim when the origin last negotiated another protocol
         /// than h2 (an HTTP/1.1 origin dials in parallel) or the manager is disposed: the caller dials.
@@ -253,44 +214,22 @@ namespace TurboHTTP.Transport.Http2
         /// (the dial yielded HTTP/2, or its owner was cancelled), false when it should dial itself (the
         /// dial failed or negotiated another protocol). Fast path — no async.
         /// </summary>
-        public Task<bool> ClaimOrJoinColdDial(string host, int port, out ColdDialClaim coldDial)
-        {
-            return ClaimOrJoinColdDial($"{host}:{port}", out coldDial);
-        }
-
-        /// <summary>
-        /// Tunnel-keyed <see cref="ClaimOrJoinColdDial(string, int, out ColdDialClaim)"/> (#1180): the
-        /// first cold request for this origin through this proxy establishes the CONNECT tunnel, the
-        /// others await it. Same contract; the claim is completed through <see cref="CompleteColdDial"/>.
-        /// </summary>
-        public Task<bool> ClaimOrJoinColdDial(
-            string originHost,
-            int originPort,
-            string proxyHost,
-            int proxyPort,
-            out ColdDialClaim coldDial)
-        {
-            return ClaimOrJoinColdDial(
-                _tunnelKeys.Get(originHost, originPort, proxyHost, proxyPort),
-                out coldDial);
-        }
-
-        private Task<bool> ClaimOrJoinColdDial(string key, out ColdDialClaim coldDial)
+        public Task<bool> ClaimOrJoinColdDial(RouteKey route, out ColdDialClaim coldDial)
         {
             coldDial = null;
             if (Volatile.Read(ref _disposed) != 0)
                 return null;
 
-            if (_nonHttp2Origins.ContainsKey(key))
+            if (_nonHttp2Origins.ContainsKey(route))
                 return null;
 
             while (true)
             {
-                if (_coldDials.TryGetValue(key, out var pending))
+                if (_coldDials.TryGetValue(route, out var pending))
                     return pending.Completion;
 
-                var claim = new ColdDialClaim(key);
-                if (!_coldDials.TryAdd(key, claim))
+                var claim = new ColdDialClaim(route);
+                if (!_coldDials.TryAdd(route, claim))
                     continue;
 
                 // Dispose may have completed the pending dials before this TryAdd: never leave a claim
@@ -318,8 +257,8 @@ namespace TurboHTTP.Transport.Http2
             if (claim == null)
                 return;
 
-            ((ICollection<KeyValuePair<string, ColdDialClaim>>)_coldDials).Remove(
-                new KeyValuePair<string, ColdDialClaim>(claim.Key, claim));
+            ((ICollection<KeyValuePair<RouteKey, ColdDialClaim>>)_coldDials).Remove(
+                new KeyValuePair<RouteKey, ColdDialClaim>(claim.Key, claim));
 
             if (outcome == ColdDialOutcome.NotHttp2 && Volatile.Read(ref _disposed) == 0)
             {
@@ -333,7 +272,7 @@ namespace TurboHTTP.Transport.Http2
 
         /// <summary>
         /// Awaits a pending cold dial returned by
-        /// <see cref="ClaimOrJoinColdDial(string, int, out ColdDialClaim)"/>; throws
+        /// <see cref="ClaimOrJoinColdDial(RouteKey, out ColdDialClaim)"/>; throws
         /// <see cref="OperationCanceledException"/> as soon as <paramref name="ct"/> fires (the request
         /// timeout is enforced by transport cancellation). The cancellation registration is released on
         /// every path; the pending dial itself never faults.
@@ -354,15 +293,6 @@ namespace TurboHTTP.Transport.Http2
             return await pendingDial.ConfigureAwait(false);
         }
 
-        internal bool HasConnection(
-            string originHost,
-            int originPort,
-            string proxyHost,
-            int proxyPort)
-        {
-            return GetAcceptingConnection(originHost, originPort, proxyHost, proxyPort) != null;
-        }
-
         /// <summary>
         /// The connection a new request for <paramref name="key"/> should use, or null when none accepts
         /// new streams. With one connection allowed, the first that accepts streams. Otherwise the first
@@ -371,7 +301,7 @@ namespace TurboHTTP.Transport.Http2
         /// longer accept streams are evicted on the way, so stale entries do not accumulate in long-idle
         /// sessions (a failed one is disposed, a GOAWAY'd one keeps draining its in-flight streams).
         /// </summary>
-        private Http2Connection SelectConnection(string key, out bool openAnother)
+        private Http2Connection SelectConnection(RouteKey key, out bool openAnother)
         {
             openAnother = false;
             if (!_connections.TryGetValue(key, out var snapshot))
@@ -406,14 +336,14 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// Get or create an h2 connection for this host:port.
+        /// Get or create an h2 connection for this route, direct or through a CONNECT proxy tunnel.
+        /// <paramref name="tlsStream"/> is already TLS-wrapped with h2 negotiated; this call owns it on every path.
         /// If one exists and is alive, return it (disposes the caller's tlsStream) once its peer acknowledged
         /// our SETTINGS. Otherwise, or when that connection fails first, create a new one using the provided
         /// tlsStream; that one is returned before its peer answered (#714).
         /// Prevents thundering herd via per-key locking.
         /// </summary>
-        public ValueTask<Http2Connection> GetOrCreateAsync(
-            string host, int port, Stream tlsStream, CancellationToken ct)
+        public ValueTask<Http2Connection> GetOrCreateAsync(RouteKey route, Stream tlsStream, CancellationToken ct)
         {
             if (Volatile.Read(ref _disposed) != 0)
             {
@@ -421,48 +351,15 @@ namespace TurboHTTP.Transport.Http2
                 return DisposedResult();
             }
 
-            string key = $"{host}:{port}";
-
             // Fast path: an existing connection that can take the request and has answered our preface
-            var existing = SelectConnection(key, out bool openAnother);
+            var existing = SelectConnection(route, out bool openAnother);
             if (existing != null && !openAnother && existing.SettingsAcknowledged.IsCompleted)
             {
                 tlsStream.Dispose();
                 return new ValueTask<Http2Connection>(existing);
             }
 
-            return GetOrCreateCoreAsync(key, host, port, tlsStream, ct);
-        }
-
-        /// <summary>
-        /// Get or create an h2 connection for this origin through a CONNECT proxy tunnel.
-        /// The provided stream must already be TLS-wrapped with h2 ALPN negotiated.
-        /// </summary>
-        public ValueTask<Http2Connection> GetOrCreateAsync(
-            string originHost,
-            int originPort,
-            string proxyHost,
-            int proxyPort,
-            Stream tlsStream,
-            CancellationToken ct)
-        {
-            if (Volatile.Read(ref _disposed) != 0)
-            {
-                tlsStream?.Dispose();
-                return DisposedResult();
-            }
-
-            string key = _tunnelKeys.Get(originHost, originPort, proxyHost, proxyPort);
-
-            // Fast path: an existing connection that can take the request and has answered our preface
-            var existing = SelectConnection(key, out bool openAnother);
-            if (existing != null && !openAnother && existing.SettingsAcknowledged.IsCompleted)
-            {
-                tlsStream.Dispose();
-                return new ValueTask<Http2Connection>(existing);
-            }
-
-            return GetOrCreateCoreAsync(key, originHost, originPort, tlsStream, ct);
+            return new ValueTask<Http2Connection>(GetOrCreateSlowAsync(route, tlsStream, ct));
         }
 
         // A faulted ValueTask, never a synchronous throw, like every other failure of GetOrCreateAsync (#718).
@@ -478,25 +375,8 @@ namespace TurboHTTP.Transport.Http2
                 "The HTTP/2 connection manager was disposed while the connection was being established.",
                 inner));
 
-        private ValueTask<Http2Connection> GetOrCreateCoreAsync(
-            string key,
-            string host,
-            int port,
-            Stream tlsStream,
-            CancellationToken ct)
-        {
-            return new ValueTask<Http2Connection>(GetOrCreateSlowAsync(
-                key,
-                host,
-                port,
-                tlsStream,
-                ct));
-        }
-
         private async Task<Http2Connection> GetOrCreateSlowAsync(
-            string key,
-            string host,
-            int port,
+            RouteKey key,
             Stream tlsStream,
             CancellationToken ct)
         {
@@ -544,7 +424,7 @@ namespace TurboHTTP.Transport.Http2
                         _options,
                         _streamingOptions);
                     tlsStream = null;
-                    newConnection.Http11RequiredCallback = () => RememberHttp11Required(host, port);
+                    newConnection.Http11RequiredCallback = () => RememberHttp11Required(key);
 
                     await newConnection.InitializeAsync(initToken).ConfigureAwait(false);
                     newConnection.ManagerKey = key;
@@ -626,7 +506,7 @@ namespace TurboHTTP.Transport.Http2
         /// Appends <paramref name="connection"/> to the entry for <paramref name="key"/> unless that would
         /// exceed <see cref="Http2Options.MaxConnectionsPerOrigin"/> connections accepting new streams.
         /// </summary>
-        private bool TryPublish(string key, Http2Connection connection)
+        private bool TryPublish(RouteKey key, Http2Connection connection)
         {
             while (true)
             {
@@ -666,8 +546,7 @@ namespace TurboHTTP.Transport.Http2
             if (connection == null || connection.AcceptsNewStreams)
                 return;
 
-            string key = connection.ManagerKey;
-            if (key != null)
+            if (connection.ManagerKey is RouteKey key)
                 RemoveExactAndRetire(key, connection);
             else if (!connection.IsAlive)
                 connection.Dispose();
@@ -711,26 +590,11 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// The key of a tunneled HTTP/2 connection: <c>originHost:originPort|via|[cred@]proxyHost:proxyPort</c>.
-        /// The transport passes the proxy host of every tunnel overload as
-        /// <see cref="TurboHTTP.Transport.Proxy.ProxyConnector.BuildTunnelProxyKeyHost"/>, so the key carries the proxy
-        /// credential discriminator and a tunnel is never shared across proxy credentials (#835).
-        /// </summary>
-        private static string BuildTunnelKey(
-            string originHost,
-            int originPort,
-            string proxyHost,
-            int proxyPort)
-        {
-            return $"{originHost}:{originPort}|via|{proxyHost}:{proxyPort}";
-        }
-
-        /// <summary>
         /// Removes <paramref name="connection"/> only while it is still in the entry for
         /// <paramref name="key"/>, then disposes it, or, when it is draining after GOAWAY, leaves it to
         /// close itself once its in-flight streams are done.
         /// </summary>
-        private void RemoveExactAndRetire(string key, Http2Connection connection)
+        private void RemoveExactAndRetire(RouteKey key, Http2Connection connection)
         {
             if (!TryRemoveExact(key, connection))
                 return;
@@ -761,7 +625,7 @@ namespace TurboHTTP.Transport.Http2
         /// Removes exactly <paramref name="connection"/> from the entry for <paramref name="key"/>; false
         /// when another caller removed it first. Only one caller can win, so it is retired once.
         /// </summary>
-        private bool TryRemoveExact(string key, Http2Connection connection)
+        private bool TryRemoveExact(RouteKey key, Http2Connection connection)
         {
             while (true)
             {
@@ -783,8 +647,8 @@ namespace TurboHTTP.Transport.Http2
 
                 if (current.Length == 1)
                 {
-                    var entry = new KeyValuePair<string, Http2Connection[]>(key, current);
-                    if (((ICollection<KeyValuePair<string, Http2Connection[]>>)_connections).Remove(entry))
+                    var entry = new KeyValuePair<RouteKey, Http2Connection[]>(key, current);
+                    if (((ICollection<KeyValuePair<RouteKey, Http2Connection[]>>)_connections).Remove(entry))
                         return true;
 
                     continue;
@@ -800,16 +664,16 @@ namespace TurboHTTP.Transport.Http2
 
         /// <summary>
         /// The right to dial one extra connection for a saturated origin; see
-        /// <see cref="GetIfExists(string, int, out ExtraDialClaim)"/>.
+        /// <see cref="GetIfExists(RouteKey, out ExtraDialClaim)"/>.
         /// </summary>
         internal sealed class ExtraDialClaim
         {
-            internal ExtraDialClaim(string key)
+            internal ExtraDialClaim(RouteKey key)
             {
                 Key = key;
             }
 
-            internal string Key { get; }
+            internal RouteKey Key { get; }
         }
 
         /// <summary>How the dial of a <see cref="ColdDialClaim"/> ended.</summary>
@@ -830,19 +694,19 @@ namespace TurboHTTP.Transport.Http2
 
         /// <summary>
         /// The right to dial the first connection of a cold origin (or tunnel key); see
-        /// <see cref="ClaimOrJoinColdDial(string, int, out ColdDialClaim)"/>.
+        /// <see cref="ClaimOrJoinColdDial(RouteKey, out ColdDialClaim)"/>.
         /// </summary>
         internal sealed class ColdDialClaim
         {
             private readonly TaskCompletionSource<bool> _completion =
                 new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-            internal ColdDialClaim(string key)
+            internal ColdDialClaim(RouteKey key)
             {
                 Key = key;
             }
 
-            internal string Key { get; }
+            internal RouteKey Key { get; }
 
             /// <summary>True: look for a connection again; false: dial yourself.</summary>
             internal Task<bool> Completion => _completion.Task;

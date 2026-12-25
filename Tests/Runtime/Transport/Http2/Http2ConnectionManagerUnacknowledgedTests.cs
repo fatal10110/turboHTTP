@@ -8,6 +8,7 @@ using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Tests.Transport.Http2.Helpers;
 using TurboHTTP.Transport.Http2;
+using TurboHTTP.Transport.Internal;
 
 namespace TurboHTTP.Tests.Transport.Http2
 {
@@ -83,7 +84,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         {
             var field = typeof(Http2ConnectionManager).GetField("_initLocks", BindingFlags.NonPublic | BindingFlags.Instance);
             Assert.IsNotNull(field);
-            ((ConcurrentDictionary<string, SemaphoreSlim>)field.GetValue(manager)).Clear();
+            ((ConcurrentDictionary<RouteKey, SemaphoreSlim>)field.GetValue(manager)).Clear();
         }
 
         private static async Task AnswerPrefaceAsync(Stream server, CancellationToken ct)

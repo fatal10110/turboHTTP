@@ -9,6 +9,7 @@ using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Tests.Transport.Http2.Helpers;
 using TurboHTTP.Transport.Http2;
+using TurboHTTP.Transport.Internal;
 
 namespace TurboHTTP.Tests.Transport.Http2
 {
@@ -42,7 +43,7 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 var second = await CreateConnectionAsync(manager, cts.Token);
                 Assert.AreNotSame(first.Connection, second.Connection);
-                Assert.AreEqual(2, GetConnections(manager, Host + ":" + Port).Length);
+                Assert.AreEqual(2, GetConnections(manager, RouteKey.Direct(Host, Port)).Length);
 
                 var secondStream = await OpenStreamAsync(second, cts.Token);
 
@@ -56,7 +57,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var spare = new TestDuplexStream();
                 var reused = await manager.GetOrCreateAsync(Host, Port, spare.ClientStream, cts.Token);
                 Assert.IsTrue(reused == first.Connection || reused == second.Connection);
-                Assert.AreEqual(2, GetConnections(manager, Host + ":" + Port).Length);
+                Assert.AreEqual(2, GetConnections(manager, RouteKey.Direct(Host, Port)).Length);
                 Assert.AreEqual(0, await spare.ServerStream.ReadAsync(new byte[1], 0, 1, cts.Token),
                     "the extra dial must be closed unused");
 
@@ -97,7 +98,7 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 Assert.AreNotSame(first.Connection, connectionA);
                 Assert.AreSame(connectionA, connectionB);
-                Assert.AreEqual(2, GetConnections(manager, Host + ":" + Port).Length);
+                Assert.AreEqual(2, GetConnections(manager, RouteKey.Direct(Host, Port)).Length);
                 Assert.AreEqual(0, await duplexB.ServerStream.ReadAsync(new byte[1], 0, 1, cts.Token));
 
                 await CompleteAsync(first, firstStream, cts.Token);
@@ -163,7 +164,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var spare = new TestDuplexStream();
                 var reused = await manager.GetOrCreateAsync(Host, Port, spare.ClientStream, cts.Token);
                 Assert.AreSame(first.Connection, reused);
-                Assert.AreEqual(1, GetConnections(manager, Host + ":" + Port).Length);
+                Assert.AreEqual(1, GetConnections(manager, RouteKey.Direct(Host, Port)).Length);
 
                 await CompleteAsync(first, firstStream, cts.Token);
             });
@@ -287,14 +288,14 @@ namespace TurboHTTP.Tests.Transport.Http2
             Assert.AreEqual(System.Net.HttpStatusCode.OK, response.StatusCode);
         }
 
-        private static Http2Connection[] GetConnections(Http2ConnectionManager manager, string key)
+        private static Http2Connection[] GetConnections(Http2ConnectionManager manager, RouteKey key)
         {
             var field = typeof(Http2ConnectionManager).GetField(
                 "_connections",
                 BindingFlags.NonPublic | BindingFlags.Instance);
             Assert.IsNotNull(field);
 
-            var connections = (ConcurrentDictionary<string, Http2Connection[]>)field.GetValue(manager);
+            var connections = (ConcurrentDictionary<RouteKey, Http2Connection[]>)field.GetValue(manager);
             return connections.TryGetValue(key, out var set) ? set : Array.Empty<Http2Connection>();
         }
     }

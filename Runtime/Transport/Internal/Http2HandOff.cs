@@ -25,9 +25,8 @@ namespace TurboHTTP.Transport.Internal
 
         /// <summary>
         /// Publishes the connection of <paramref name="lease"/> as an HTTP/2 connection for
-        /// <paramref name="host"/>:<paramref name="port"/> (through
-        /// <paramref name="proxyHost"/>:<paramref name="proxyPort"/> when the proxy host is set) and
-        /// returns the connection the request is sent on: the published one, an existing one the
+        /// <paramref name="route"/> (an origin, direct or through a CONNECT tunnel) and returns the
+        /// connection the request is sent on: the published one, an existing one the
         /// manager returned instead, or, when the preface could not be written (the server's answer is not
         /// awaited, #714) and the request was not cancelled, the fallback of
         /// <see cref="FallBackAfterFailedDial"/> once <paramref name="request"/> may join it
@@ -45,10 +44,7 @@ namespace TurboHTTP.Transport.Internal
         internal async Task<Http2Connection> PublishAsync(
             ConnectionLease lease,
             bool holdPermitUntilPublished,
-            string host,
-            int port,
-            string proxyHost,
-            int proxyPort,
+            RouteKey route,
             Http2ConnectionManager.ExtraDialClaim extraDial,
             Http2ConnectionManager.ColdDialClaim coldDial,
             UHttpRequest request,
@@ -62,23 +58,14 @@ namespace TurboHTTP.Transport.Internal
                 {
                     try
                     {
-                        context.RecordEvent(proxyHost == null ? "TransportH2Init" : "TransportProxyH2Init");
+                        context.RecordEvent(route.IsTunnel ? "TransportProxyH2Init" : "TransportH2Init");
                         if (holdPermitUntilPublished)
                             lease.DetachConnection();
                         else
                             lease.TransferOwnership();
 
-                        var stream = lease.Connection.Stream;
-                        if (proxyHost == null)
-                        {
-                            connection = await _manager.GetOrCreateAsync(host, port, stream, ct)
-                                .ConfigureAwait(false);
-                        }
-                        else
-                        {
-                            connection = await _manager.GetOrCreateAsync(host, port, proxyHost, proxyPort, stream, ct)
-                                .ConfigureAwait(false);
-                        }
+                        connection = await _manager.GetOrCreateAsync(route, lease.Connection.Stream, ct)
+                            .ConfigureAwait(false);
                     }
                     finally
                     {
@@ -88,9 +75,8 @@ namespace TurboHTTP.Transport.Internal
                 catch
                 {
                     connection = FallBackAfterFailedDial(
-                        ref extraDial, ref coldDial, host, port, secure: true, context, ct, proxyHost, proxyPort);
-                    connection = await JoinFallbackAsync(
-                            connection, host, port, request, context, ct, proxyHost, proxyPort)
+                        ref extraDial, ref coldDial, route, secure: true, context, ct);
+                    connection = await JoinFallbackAsync(connection, route, request, context, ct)
                         .ConfigureAwait(false);
                     if (connection == null)
                         throw;
@@ -109,11 +95,11 @@ namespace TurboHTTP.Transport.Internal
         }
 
         /// <summary>
-        /// A direct dial, or with <paramref name="proxyHost"/> a CONNECT tunnel through that proxy
-        /// (#1180), or the HTTP/2 preface on it failed. Completes the cold-dial claim, so the requests
+        /// The dial of <paramref name="route"/> (a direct connection, or a CONNECT tunnel, #1180), or the
+        /// HTTP/2 preface on it failed. Completes the cold-dial claim, so the requests
         /// awaiting it dial themselves (or claim again after a cancellation), then, unless this request
-        /// was cancelled or timed out, falls back to an HTTP/2 connection for the same key (origin, or
-        /// origin through that proxy) another request published meanwhile (#736, #1180), or for an extra
+        /// was cancelled or timed out, falls back to an HTTP/2 connection for the same route
+        /// another request published meanwhile (#736, #1180), or for an extra
         /// dial to the connection it would have queued on (#238). The fallback is a connection the
         /// platform already validated, never this failed one. Null when there is none: the caller
         /// rethrows the dial failure. The caller passes the result through <see cref="JoinFallbackAsync"/>
@@ -122,13 +108,10 @@ namespace TurboHTTP.Transport.Internal
         internal Http2Connection FallBackAfterFailedDial(
             ref Http2ConnectionManager.ExtraDialClaim extraDial,
             ref Http2ConnectionManager.ColdDialClaim coldDial,
-            string host,
-            int port,
+            RouteKey route,
             bool secure,
             RequestContext context,
-            CancellationToken ct,
-            string proxyHost = null,
-            int proxyPort = 0)
+            CancellationToken ct)
         {
             _manager.CompleteColdDial(ref coldDial, FailedColdDialOutcome(ct));
             if (extraDial != null)
@@ -137,7 +120,7 @@ namespace TurboHTTP.Transport.Internal
             if (!secure || ct.IsCancellationRequested)
                 return null;
 
-            var fallback = GetAcceptingConnection(host, port, proxyHost, proxyPort);
+            var fallback = GetAcceptingConnection(route);
             if (fallback != null)
                 context.RecordEvent("TransportH2DialFallback");
 
@@ -147,21 +130,18 @@ namespace TurboHTTP.Transport.Internal
         /// <summary>
         /// Waits until <paramref name="request"/> may be sent on <paramref name="fallback"/>, a connection
         /// another request dialed (<see cref="WaitToJoinAsync"/>); when that one fails first, goes on with the
-        /// next one for the key. Returns null when none is left (or <paramref name="fallback"/> is null).
+        /// next one for the route. Returns null when none is left (or <paramref name="fallback"/> is null).
         /// </summary>
         internal async Task<Http2Connection> JoinFallbackAsync(
             Http2Connection fallback,
-            string host,
-            int port,
+            RouteKey route,
             UHttpRequest request,
             RequestContext context,
-            CancellationToken ct,
-            string proxyHost = null,
-            int proxyPort = 0)
+            CancellationToken ct)
         {
             // Ends: a connection that failed no longer accepts streams, so it is never selected again.
             while (fallback != null && !await WaitToJoinAsync(fallback, request, context, ct).ConfigureAwait(false))
-                fallback = GetAcceptingConnection(host, port, proxyHost, proxyPort);
+                fallback = GetAcceptingConnection(route);
 
             return fallback;
         }
@@ -195,13 +175,8 @@ namespace TurboHTTP.Transport.Internal
 
         private static readonly Task<bool> s_joinNow = Task.FromResult(true);
 
-        /// <summary>A connection for the key that still accepts streams, or null (null proxy host: direct).</summary>
-        internal Http2Connection GetAcceptingConnection(string host, int port, string proxyHost, int proxyPort)
-        {
-            return proxyHost == null
-                ? _manager.GetAcceptingConnection(host, port)
-                : _manager.GetAcceptingConnection(host, port, proxyHost, proxyPort);
-        }
+        /// <summary>A connection for the route that still accepts streams, or null.</summary>
+        internal Http2Connection GetAcceptingConnection(RouteKey route) => _manager.GetAcceptingConnection(route);
 
         internal static Http2ConnectionManager.ColdDialOutcome FailedColdDialOutcome(CancellationToken ct)
         {
