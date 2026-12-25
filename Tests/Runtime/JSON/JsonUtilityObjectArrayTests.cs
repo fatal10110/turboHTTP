@@ -91,9 +91,9 @@ namespace TurboHTTP.Tests.JSON
             Assert.AreEqual("\u00E9\u20AC\uD83D\uDE00", items[3].name);
         }
 
-        // The engine used to get each element rewritten by LiteJson (2 for 2.0, 1000 for 1e3, only the last of a
-        // repeated name) and now gets the original text. These two tests hold the results of the rewritten text;
-        // a failure means that the engine reads the original differently, so callers see a change (#942).
+        // The engine used to get each element rewritten by LiteJson (2 for 2.0, 1000 for 1e3) and now gets the
+        // original text. This test holds the results of the rewritten text; a failure means that the engine
+        // reads the original differently, so callers see a change (#942).
         [Test]
         public void IntegerFields_ReadFractionAndExponentForms()
         {
@@ -107,17 +107,26 @@ namespace TurboHTTP.Tests.JSON
             Assert.AreEqual(2L, items[1].big);
         }
 
+        // JsonUtility decides which value of a repeated name is kept (RFC 8259 section 4 leaves it open), and an
+        // array element must not differ from the same object read alone (#1904). The one literal is the value
+        // that the host run of 2026-12-25 recorded on every target; the rewritten text of 1.1.1 gave 2.
         [Test]
-        public void RepeatedNames_KeepTheLastValue()
+        public void RepeatedNames_ReadLikeTheSameObjectAlone()
         {
-            Item[] items = Serializer.Deserialize<Item[]>(
-                "[{\"id\":1,\"name\":\"first\",\"scores\":[1,2],\"owner\":{\"email\":\"first\"},"
-                + "\"id\":2,\"name\":\"last\",\"scores\":[3],\"owner\":{\"email\":\"last\"}}]");
+            const string repeated =
+                "{\"id\":1,\"name\":\"first\",\"scores\":[1,2],\"owner\":{\"email\":\"first\"},"
+                + "\"id\":2,\"name\":\"last\",\"scores\":[3],\"owner\":{\"email\":\"last\"}}";
+            string json = "[" + repeated + "]";
 
-            Assert.AreEqual(2, items[0].id);
-            Assert.AreEqual("last", items[0].name);
-            Assert.AreEqual(new[] { 3 }, items[0].scores);
-            Assert.AreEqual("last", items[0].owner.email);
+            Item alone = Serializer.Deserialize<Item>(repeated);
+            Item element = Serializer.Deserialize<Item[]>(json)[0];
+            Item fromBytes = Serializer.Deserialize<Item[]>(
+                new ReadOnlySequence<byte>(Encoding.UTF8.GetBytes(json)))[0];
+
+            string expected = Serializer.Serialize(alone);
+            Assert.AreEqual(expected, Serializer.Serialize(element));
+            Assert.AreEqual(expected, Serializer.Serialize(fromBytes));
+            Assert.AreEqual(1, element.id);
         }
 
         [Test]
