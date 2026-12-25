@@ -10,6 +10,11 @@ namespace TurboHTTP.Unity
 {
     public sealed partial class MainThreadDispatcher
     {
+        // Test seam: called when the dispatcher object is about to be created and when a worker thread requests it,
+        // on the thread that does so, so a test can record that thread's stack (#1908). Null outside tests. It may
+        // run under LifecycleLock, so it must not wait for another thread.
+        internal static Action<string> CreationObserver;
+
         private static MainThreadDispatcher EnsureInstanceReady()
         {
             var instance = _instance;
@@ -30,6 +35,8 @@ namespace TurboHTTP.Unity
                         "from a worker thread. Use Enqueue or an Execute*Async method there, or " +
                         "access MainThreadDispatcher.Instance from the Unity main thread first.");
                 }
+
+                Volatile.Read(ref CreationObserver)?.Invoke("created");
 
                 // After an unexpected destroy (#967) the queue was closed by FailAll; re-open it for the
                 // new instance. Work a worker thread queued as the first use (#965) stays queued. Terminal
@@ -114,6 +121,7 @@ namespace TurboHTTP.Unity
                 _workerCreationRequest = request;
             }
 
+            Volatile.Read(ref CreationObserver)?.Invoke("requested by a worker thread");
             context.Post(CreateForWorkerCallback, request);
             return true;
         }
