@@ -155,7 +155,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `auth`, `X-Amz-Signature`, `X-Amz-Credential`, `X-Amz-Security-Token`, `X-Goog-Signature` and
   `X-Goog-Credential`. Names match ignoring case and `_`, `-`, `.` and spaces. A JSON, form or multipart body
   that cannot be redacted (for example malformed, content-coded, or truncated JSON or multipart) is stored as
-  `[REDACTED]` as a whole, and so is a content-coded body without a media type, an image for example. To see raw
+  `[REDACTED]` as a whole, and so is a content-coded body without a media type, an image for example. Plain text,
+  XML and other bodies are not redacted. To see raw
   bodies, set `MonitorInterceptor.RedactionPolicy = RedactionPolicy.None` (`MonitorCaptureStore.RedactionPolicy`
   for a store of your own) or turn off **Redact Captured Secrets** under Preferences > TurboHTTP; this also
   turns off header and URL redaction at capture. Bodies in exports and in the copy buttons are redacted even
