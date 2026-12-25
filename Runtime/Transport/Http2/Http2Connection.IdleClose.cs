@@ -7,10 +7,11 @@ namespace TurboHTTP.Transport.Http2
     internal partial class Http2Connection
     {
         // Idle close (#717): a connection without open streams closes itself with GOAWAY (RFC 9113 Sections 6.8
-        // and 9.1) once it was idle for the pool's ConnectionIdleTimeout. The maintenance loop hands over to
-        // IdleCloseLoopAsync when it finds the connection idle, so an idle connection holds one timer for the
-        // whole wait and no tick (#690). A wait that ends early, because streams ran meanwhile, waits for the rest;
-        // one that finds an open stream ends the loop, and the maintenance loop starts it again.
+        // and 9.1) once it was idle for the pool's ConnectionIdleTimeout. The maintenance loop starts
+        // IdleCloseLoopAsync at the first tick without an open stream, whether or not it goes on itself for a
+        // recently reset stream or a frame write. The wait is one timer and no tick (#690). A wait that ends
+        // early, because streams ran meanwhile, waits for the rest; one that finds an open stream ends the loop,
+        // and the maintenance loop starts it again.
         // The close is decided under _streamCreateLock, where requests reserve their slots: a request either holds
         // a slot, which keeps the connection, or is refused unsent and goes to another connection.
         private readonly long _connectionIdleTicks; // Http2MonotonicClock ticks; 0: never closed for being idle
@@ -31,9 +32,10 @@ namespace TurboHTTP.Transport.Http2
                 Interlocked.Exchange(ref _idleSinceTimestamp, _timerClock());
         }
 
+        /// <summary>Starts the idle-close loop, unless it runs or would end at once (no more requests taken).</summary>
         private void StartIdleCloseLocked()
         {
-            if (_connectionIdleTicks != 0 && _idleCloseTask == null && !_cts.IsCancellationRequested)
+            if (_connectionIdleTicks != 0 && _idleCloseTask == null && AcceptsNewStreamsCore())
                 _idleCloseTask = Task.Run(IdleCloseLoopAsync, CancellationToken.None);
         }
 

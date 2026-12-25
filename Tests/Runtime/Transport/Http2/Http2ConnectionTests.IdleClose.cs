@@ -98,6 +98,39 @@ namespace TurboHTTP.Tests.Transport.Http2
             });
         }
 
+        /// <summary>The reset entry keeps the maintenance loop for the stall timeout, but not the connection.</summary>
+        [Test]
+        public void IdleClose_CancelledRequest_ClosesAtTheTimeout_WhileItsResetIsRemembered()
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var cts = new CancellationTokenSource(10000);
+                using var requestCts = new CancellationTokenSource();
+                var (conn, serverCodec, clock) = await CreateIdleClosingConnectionAsync(cts.Token);
+                Assert.Greater(conn.StallTimeoutMilliseconds, IdleCloseTimeout.TotalMilliseconds);
+
+                var request = SendForOrderTestAsync(conn, HttpMethod.GET, "/cancelled", requestCts.Token);
+                int streamId = (await ReadHeadersFrameAsync(serverCodec, cts.Token)).StreamId;
+                requestCts.Cancel();
+                var reset = await serverCodec.ReadFrameAsync(16384, cts.Token);
+                Assert.AreEqual(Http2FrameType.RstStream, reset.Type);
+                await TestHelpers.AssertThrowsInstanceOfAsync<Exception>(() => request);
+
+                await WaitForConditionAsync(() => clock.Pending(MaintenanceInterval) == 1, cts.Token);
+                clock.Advance(MaintenanceInterval);
+                await WaitForConditionAsync(() => clock.PendingDelays == 2, cts.Token); // the next tick, the idle wait
+                clock.Advance(IdleCloseTimeout - MaintenanceInterval - OneSecond);
+                Assert.IsTrue(conn.AcceptsNewStreams, "closed before the timeout");
+                Assert.IsTrue(conn.IsRecentlyResetStream(streamId));
+
+                clock.Advance(OneSecond);
+                var goAway = await serverCodec.ReadFrameAsync(16384, cts.Token);
+                Assert.AreEqual(Http2FrameType.GoAway, goAway.Type);
+                await WaitForConditionAsync(() => !conn.IsAlive, cts.Token);
+                Assert.IsTrue(conn.IsRecentlyResetStream(streamId), "closed only after the entry was pruned");
+            });
+        }
+
         /// <summary>A peer limit of 0 leaves the connection without streams while a request waits on it.</summary>
         [Test]
         public void IdleClose_RequestWaitingForASlot_KeepsTheConnection()
