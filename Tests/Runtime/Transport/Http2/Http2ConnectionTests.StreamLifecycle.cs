@@ -380,8 +380,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 // instead is woken by that END_STREAM and abandons the upload with RST_STREAM(NO_ERROR)
                 // (RFC 9113 Section 8.1, #710), racing the late frame below. A writer that is mid-write is
                 // not woken, and the stream error's RST_STREAM waits for the write lock behind it.
-                var dataHeld = gate.BlockWrite(
-                    count => count == FrameHeaderBytes + Http2FrameCodec.WriteProgressSliceBytes);
+                var dataHeld = gate.BlockWrite(count => count == Http2FrameCodec.WriteProgressSliceBytes);
                 var removed = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
                 conn.TestHookAfterActiveStreamRemoved = id => removed.TrySetResult(id);
 

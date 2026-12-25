@@ -542,13 +542,7 @@ namespace TurboHTTP.Transport.Http2
                     if (stream.IsRequestBodyAborted)
                         break;
 
-                    int available = Math.Min(
-                        Interlocked.CompareExchange(ref _connectionSendWindow, 0, 0),
-                        SendableStreamWindow(stream));
-                    available = Math.Min(available, Volatile.Read(ref _sendMaxFrameSize));
-                    available = Math.Min(available, body.Length - offset);
-
-                    if (available <= 0)
+                    if (GetDataPayloadSize(stream, body.Length - offset) <= 0)
                     {
                         await WaitForSendWindowAsync(streamId, stream, ct).ConfigureAwait(false);
                         continue;
@@ -567,12 +561,7 @@ namespace TurboHTTP.Transport.Http2
                     if (stream.IsRequestBodyAborted)
                         break;
 
-                    int connWindow = Interlocked.CompareExchange(ref _connectionSendWindow, 0, 0);
-                    int streamWindow = SendableStreamWindow(stream);
-                    int actualAvailable = Math.Min(connWindow, streamWindow);
-                    actualAvailable = Math.Min(actualAvailable, Volatile.Read(ref _sendMaxFrameSize));
-                    actualAvailable = Math.Min(actualAvailable, body.Length - offset);
-
+                    int actualAvailable = GetDataPayloadSize(stream, body.Length - offset);
                     if (actualAvailable <= 0)
                     {
                         writeLockHeld = false;
@@ -620,6 +609,34 @@ namespace TurboHTTP.Transport.Http2
             }
 
             return totalBytesSent;
+        }
+
+        /// <summary>
+        /// The payload size of the next DATA frame, 0 or less while a send window is closed (RFC 9113 Section
+        /// 6.9.1). What fits the peer's MAX_FRAME_SIZE goes in one frame; of more, the frame takes only what
+        /// fills whole TLS records with its header, or the 9 bytes of the header would cost a record of their
+        /// own per frame (#1704).
+        /// </summary>
+        private int GetDataPayloadSize(Http2Stream stream, int bodyBytesLeft)
+        {
+            int sendable = Math.Min(
+                Interlocked.CompareExchange(ref _connectionSendWindow, 0, 0),
+                SendableStreamWindow(stream));
+            sendable = Math.Min(sendable, bodyBytesLeft);
+            int maxFrameSize = Volatile.Read(ref _sendMaxFrameSize);
+            return sendable <= maxFrameSize ? sendable : Http2FrameCodec.GetRecordFillingPayloadSize(maxFrameSize);
+        }
+
+        /// <summary>
+        /// How much of a streamed body to read at once into a buffer of <paramref name="bufferBytes"/> while
+        /// more follows: whole record-filling DATA frames (<see cref="GetDataPayloadSize"/>), so a read does not
+        /// end in a small tail frame. The whole buffer when it is smaller than one such frame.
+        /// </summary>
+        private int GetStreamedReadSize(int bufferBytes)
+        {
+            int payload = Http2FrameCodec.GetRecordFillingPayloadSize(
+                Math.Min(bufferBytes, Volatile.Read(ref _sendMaxFrameSize)));
+            return bufferBytes - bufferBytes % payload;
         }
 
         /// <summary>
@@ -671,7 +688,7 @@ namespace TurboHTTP.Transport.Http2
                             buffer = ByteArrayPool.Rent(_streamingSendBufferBytes);
 
                         int bytesToRead = remaining.Value > buffer.Length
-                            ? buffer.Length
+                            ? GetStreamedReadSize(buffer.Length)
                             : (int)remaining.Value;
                         int bytesRead;
                         try
@@ -729,7 +746,7 @@ namespace TurboHTTP.Transport.Http2
                     try
                     {
                         bytesRead = await session.ReadAsync(
-                                new Memory<byte>(buffer, 0, buffer.Length),
+                                new Memory<byte>(buffer, 0, GetStreamedReadSize(buffer.Length)),
                                 ct)
                             .ConfigureAwait(false);
                     }

@@ -1,8 +1,8 @@
 using System;
-using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
+using TurboHTTP.Tests.Transport.Http2.Helpers;
 using TurboHTTP.Tests.Transport.Tls;
 using TurboHTTP.Transport.Http2;
 
@@ -42,7 +42,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 // After the server: loading the test certificate registers the test trust anchor.
                 var provider = BouncyCastleLoopbackServer.GetProviderOrFail();
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-                var recorder = new WriteRecorder(await BouncyCastleLoopbackServer.ConnectAsync(server.Port));
+                var recorder = new TlsRecordRecorder(await BouncyCastleLoopbackServer.ConnectAsync(server.Port));
                 var tls = await provider.WrapAsync(recorder, "localhost", Array.Empty<string>(), cts.Token);
                 using var secure = tls.SecureStream;
                 recorder.StartRecording();
@@ -50,103 +50,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await new Http2FrameCodec(secure).WriteFrameAsync(
                     (Http2FrameType)frameType, Http2FrameFlags.None, 1, new byte[payloadLength], cts.Token);
 
-                Assert.AreEqual(expectedRecords, CountApplicationDataRecords(recorder.StopRecording()));
+                Assert.AreEqual(expectedRecords, recorder.StopRecordingAndCountRecords());
             });
-        }
-
-        private static int CountApplicationDataRecords(byte[] ciphertext)
-        {
-            const int recordHeaderBytes = 5;
-            const byte applicationData = 23;
-            int records = 0;
-            int offset = 0;
-            while (offset < ciphertext.Length)
-            {
-                Assert.AreEqual(applicationData, ciphertext[offset], "only application data follows the handshake");
-                offset += recordHeaderBytes + ((ciphertext[offset + 3] << 8) | ciphertext[offset + 4]);
-                records++;
-            }
-
-            Assert.AreEqual(ciphertext.Length, offset, "the capture ends at a record boundary");
-            return records;
-        }
-
-        /// <summary>Forwards to the inner stream and, while recording, keeps a copy of the bytes written.</summary>
-        private sealed class WriteRecorder : Stream
-        {
-            private readonly Stream _inner;
-            private readonly object _gate = new object();
-            private MemoryStream _recorded;
-
-            internal WriteRecorder(Stream inner) => _inner = inner;
-
-            internal void StartRecording()
-            {
-                lock (_gate)
-                    _recorded = new MemoryStream();
-            }
-
-            internal byte[] StopRecording()
-            {
-                lock (_gate)
-                {
-                    var bytes = _recorded.ToArray();
-                    _recorded = null;
-                    return bytes;
-                }
-            }
-
-            public override bool CanRead => true;
-            public override bool CanSeek => false;
-            public override bool CanWrite => true;
-            public override long Length => throw new NotSupportedException();
-
-            public override long Position
-            {
-                get => throw new NotSupportedException();
-                set => throw new NotSupportedException();
-            }
-
-            public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
-
-            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) =>
-                _inner.ReadAsync(buffer, offset, count, ct);
-
-            public override void Write(byte[] buffer, int offset, int count)
-            {
-                Record(new ReadOnlySpan<byte>(buffer, offset, count));
-                _inner.Write(buffer, offset, count);
-            }
-
-            public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken ct)
-            {
-                Record(new ReadOnlySpan<byte>(buffer, offset, count));
-                return _inner.WriteAsync(buffer, offset, count, ct);
-            }
-
-            public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default)
-            {
-                Record(buffer.Span);
-                return _inner.WriteAsync(buffer, ct);
-            }
-
-            public override void Flush() => _inner.Flush();
-            public override Task FlushAsync(CancellationToken ct) => _inner.FlushAsync(ct);
-            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-            public override void SetLength(long value) => throw new NotSupportedException();
-
-            protected override void Dispose(bool disposing)
-            {
-                if (disposing)
-                    _inner.Dispose();
-                base.Dispose(disposing);
-            }
-
-            private void Record(ReadOnlySpan<byte> bytes)
-            {
-                lock (_gate)
-                    _recorded?.Write(bytes);
-            }
         }
     }
 }

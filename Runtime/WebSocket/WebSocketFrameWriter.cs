@@ -262,7 +262,9 @@ namespace TurboHTTP.WebSocket
                 {
                     payload.Slice(offset, chunk).CopyTo(new Memory<byte>(buffer, start, chunk));
                     ApplyMaskInPlace(buffer, start, chunk, maskKey, offset);
-                    await stream.WriteAsync(buffer, 0, start + chunk, ct).ConfigureAwait(false);
+                    // The Memory overload: the byte[] one costs a Task per pending write on a SAEA stream (#1814).
+                    await stream.WriteAsync(new ReadOnlyMemory<byte>(buffer, 0, start + chunk), ct)
+                        .ConfigureAwait(false);
 
                     start = 0;
                     offset += chunk;
