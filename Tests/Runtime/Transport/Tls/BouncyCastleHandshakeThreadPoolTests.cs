@@ -14,8 +14,8 @@ namespace TurboHTTP.Tests.Transport.Tls
 {
     /// <summary>
     /// #169: the BouncyCastle handshake (and later I/O) never blocks a thread on the inner stream.
-    /// Over <see cref="SaeaStream"/> a synchronous Read/Write is sync-over-async that needs a
-    /// second pool thread to complete; with the pool clamped, blocking handshakes stall.
+    /// A synchronous Read/Write there would hold a pool thread while a second one completes it, so with the
+    /// pool clamped blocking handshakes stall; <see cref="SocketChannelStream"/> has none (#841).
     /// #910: disposing the stream (its close_notify) never writes synchronously either.
     /// </summary>
     // ThreadPool limits are process-global; Unity's runner executes tests serially.
@@ -177,7 +177,7 @@ namespace TurboHTTP.Tests.Transport.Tls
             sockets.Add(socket);
             await socket.ConnectAsync(IPAddress.Loopback, port).ConfigureAwait(false);
 
-            var spy = new SyncIoSpyStream(new SaeaStream(new SaeaSocketChannel(socket)));
+            var spy = new SyncIoSpyStream(new SocketChannelStream(new SaeaSocketChannel(socket)));
             spies.Add(spy);
 
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(50));

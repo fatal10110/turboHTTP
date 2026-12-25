@@ -37,8 +37,8 @@ namespace TurboHTTP.Tests.Transport
                 // 100 bytes: the pool rents at least 128, so a receive sized by the rented array
                 // would take more than the destination holds.
                 using Stream stream = pollSelect
-                    ? new PollSelectStream(new PollSelectSocketChannel(pair.Client))
-                    : new SaeaStream(new SaeaSocketChannel(pair.Client));
+                    ? new SocketChannelStream(new PollSelectSocketChannel(pair.Client))
+                    : new SocketChannelStream(new SaeaSocketChannel(pair.Client));
                 using var destination = new NonArrayMemory(100);
 
                 var received = new List<byte>(payload.Length);

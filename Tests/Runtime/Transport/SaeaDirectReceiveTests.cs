@@ -37,7 +37,7 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync();
-                using var stream = new SaeaStream(new SaeaSocketChannel(pair.Client));
+                using var stream = new SocketChannelStream(new SaeaSocketChannel(pair.Client));
                 var payload = Payload(2 * PooledBufferSize);
                 pair.Server.Send(payload);
                 await AbandonedSocketIoTests.WaitUntilAsync(
@@ -62,7 +62,7 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync();
-                using var stream = new SaeaStream(new SaeaSocketChannel(pair.Client));
+                using var stream = new SocketChannelStream(new SaeaSocketChannel(pair.Client));
                 var target = new byte[64];
 
                 var first = stream.ReadAsync(target.AsMemory(), CancellationToken.None);
