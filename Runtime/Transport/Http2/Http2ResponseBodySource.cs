@@ -308,7 +308,9 @@ namespace TurboHTTP.Transport.Http2
 
         // Not async, and awaited once in ReadAsync: a second await expression there adds 32 bytes to a state
         // machine that unoptimized (development) builds allocate on every read (#1518).
-        private ValueTask<SingleReaderChannel<Http2ResponseBodyChunk>.ReadResult> ReadNextChunkAsync(CancellationToken ct) =>
+        // Internal for tests: this is where a read learns that the body ended, and that must be a result without an
+        // item, not an exception (#722). Mono and IL2CPP cannot report an exception that was caught (#1912).
+        internal ValueTask<SingleReaderChannel<Http2ResponseBodyChunk>.ReadResult> ReadNextChunkAsync(CancellationToken ct) =>
             _idleReadTimeoutMs > 0 ? ReadNextChunkWithIdleTimeoutAsync(ct) : _queue.ReadAsync(ct);
 
         /// <summary>

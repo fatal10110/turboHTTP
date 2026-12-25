@@ -13,6 +13,8 @@ namespace TurboHTTP.Tests.Transport.Http2
     /// <summary>
     /// #722: the end of an HTTP/2 response body is a read result, not an exception that is thrown and caught
     /// inside the transport. A failed body still reports its error to the reader.
+    /// Two checks: the step that waits for the next chunk returns the end as a result (every runtime), and no
+    /// exception is raised at all (only where the runtime raises FirstChanceException: .NET, not Mono or IL2CPP).
     /// </summary>
     [TestFixture]
     public sealed class Http2ResponseBodyEndOfBodyTests
@@ -29,6 +31,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 using var thrown = FirstChanceRecorder.Start();
                 var buffer = new byte[8];
                 Assert.AreEqual(3, await body.Source.ReadAsync(buffer, CancellationToken.None));
+                await AssertEndIsAResultAsync(body.Source.ReadNextChunkAsync(CancellationToken.None).AsTask());
                 Assert.AreEqual(0, await body.Source.ReadAsync(buffer, CancellationToken.None));
                 Assert.AreEqual(0, await body.Source.ReadAsync(buffer, CancellationToken.None), "the end repeats");
                 thrown.AssertNone();
@@ -49,6 +52,14 @@ namespace TurboHTTP.Tests.Transport.Http2
                 body.Source.Complete();
 
                 Assert.AreEqual(0, await pending);
+
+                using var second = new Http2ResponseBodyFixture(idleTimeoutMs);
+                var next = second.Source.ReadNextChunkAsync(CancellationToken.None).AsTask();
+                Assert.IsFalse(next.IsCompleted, "the wait for a chunk of an empty open body is pending");
+
+                second.Source.Complete();
+
+                await AssertEndIsAResultAsync(next);
                 thrown.AssertNone();
             });
         }
@@ -232,6 +243,11 @@ namespace TurboHTTP.Tests.Transport.Http2
         private static Task<int> Read(Http2ResponseBodyFixture body, CancellationToken ct = default) =>
             body.Source.ReadAsync(new byte[8], ct).AsTask();
 
+        // Awaiting rethrows what the wait ended with, so an end that is reported as an exception fails here.
+        private static async Task AssertEndIsAResultAsync(
+            Task<SingleReaderChannel<Http2ResponseBodyChunk>.ReadResult> next) =>
+            Assert.IsFalse((await next).TryGetItem(out _), "the end of the body holds no chunk");
+
         private static async Task EndAsync(Http2ResponseBodyFixture body, BodyEnd end)
         {
             if (end == BodyEnd.Complete)
@@ -254,7 +270,8 @@ namespace TurboHTTP.Tests.Transport.Http2
 
         /// <summary>
         /// Records every exception thrown in the async flow that started it, on any thread: the reader's
-        /// continuations carry the flow, other tests and pool work do not.
+        /// continuations carry the flow, other tests and pool work do not. Mono and IL2CPP do not raise the event:
+        /// there it records nothing, and <see cref="AssertEndIsAResultAsync"/> is the check (#1912).
         /// </summary>
         private sealed class FirstChanceRecorder : IDisposable
         {
@@ -275,13 +292,13 @@ namespace TurboHTTP.Tests.Transport.Http2
                 {
                 }
 
-                // A runtime that does not raise the event would make every assertion pass.
-                if (!recorder._thrown.TryDequeue(out _))
-                {
-                    recorder.Dispose();
-                    TestRequirements.IgnoreEnvironment("This runtime does not raise AppDomain.FirstChanceException.");
-                }
-
+                var raised = recorder._thrown.TryDequeue(out _);
+#if NETCOREAPP
+                Assert.IsTrue(raised, "FirstChanceException was not raised for the probe");
+#else
+                if (!raised)
+                    TestContext.WriteLine("[#1912] no FirstChanceException on this runtime; only the read result is checked");
+#endif
                 return recorder;
             }
 
