@@ -48,6 +48,9 @@ namespace TurboHTTP.Retry
         /// <remarks>
         /// From the second attempt on, the attempt number is in the context state <c>RetryAttempt</c> and in the
         /// <c>attempt</c> data of a <c>RetryAttempt</c> timeline event; the first attempt records neither.
+        /// <c>RetryExhausted</c> is in the timeline before the last attempt's error or response reaches the caller.
+        /// <c>RetrySucceeded</c> is recorded when the dispatch ends: before a buffered response is returned, but
+        /// possibly after a streamed one is.
         /// </remarks>
         /// <param name="next">The next pipeline stage.</param>
         /// <returns>The retrying dispatch delegate.</returns>
@@ -82,18 +85,14 @@ namespace TurboHTTP.Retry
                     if (isLastAttempt)
                     {
                         // Never the first attempt: zero retries returned above.
-                        var terminalObserver = new RetryTerminalObserverHandler(handler, _policy);
+                        // It records RetryExhausted itself, before the caller sees the failure.
+                        var terminalObserver = new RetryTerminalObserverHandler(handler, _policy, context, attempt);
                         await next(request, terminalObserver, context, cancellationToken).ConfigureAwait(false);
-                        if (attempt > 1)
+                        if (terminalObserver.WasCommitted &&
+                            !terminalObserver.WasRetryableFailure &&
+                            !terminalObserver.DeliveredError)
                         {
-                            if (terminalObserver.WasRetryableFailure)
-                            {
-                                RecordAttemptCountEvent(context, "RetryExhausted", attempt);
-                            }
-                            else if (terminalObserver.WasCommitted && !terminalObserver.DeliveredError)
-                            {
-                                RecordAttemptCountEvent(context, "RetrySucceeded", attempt);
-                            }
+                            RecordAttemptCountEvent(context, "RetrySucceeded", attempt);
                         }
 
                         return;
@@ -183,15 +182,25 @@ namespace TurboHTTP.Retry
             });
         }
 
+        // Observes the last allowed attempt. The handler callback may resume the caller on another thread, so
+        // RetryExhausted goes into the timeline before the callback is forwarded (#1723).
         private sealed class RetryTerminalObserverHandler : IHttpHandler
         {
             private readonly IHttpHandler _inner;
             private readonly RetryPolicy _policy;
+            private readonly RequestContext _context;
+            private readonly int _attempt;
 
-            internal RetryTerminalObserverHandler(IHttpHandler inner, RetryPolicy policy)
+            internal RetryTerminalObserverHandler(
+                IHttpHandler inner,
+                RetryPolicy policy,
+                RequestContext context,
+                int attempt)
             {
                 _inner = inner ?? throw new ArgumentNullException(nameof(inner));
                 _policy = policy ?? throw new ArgumentNullException(nameof(policy));
+                _context = context;
+                _attempt = attempt;
             }
 
             internal bool WasRetryableFailure { get; private set; }
@@ -210,15 +219,27 @@ namespace TurboHTTP.Retry
                 RequestContext context)
             {
                 WasCommitted = true;
-                WasRetryableFailure |= _policy.IsRetryableStatus(statusCode);
+                if (_policy.IsRetryableStatus(statusCode))
+                    ReportExhausted();
                 return _inner.OnResponseStartAsync(statusCode, headers, body, context);
             }
 
             public void OnResponseError(UHttpException error, RequestContext context)
             {
                 DeliveredError = true;
-                WasRetryableFailure |= _policy.IsRetryableError(error);
+                if (_policy.IsRetryableError(error))
+                    ReportExhausted();
                 _inner.OnResponseError(error, context);
+            }
+
+            // Once per attempt: an error can follow a response start that already reported it.
+            private void ReportExhausted()
+            {
+                if (WasRetryableFailure)
+                    return;
+
+                WasRetryableFailure = true;
+                RecordAttemptCountEvent(_context, "RetryExhausted", _attempt);
             }
         }
     }
