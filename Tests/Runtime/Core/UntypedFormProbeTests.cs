@@ -64,7 +64,8 @@ namespace TurboHTTP.Tests.Core
             AssertForm(false, Encoding.UTF8.GetBytes(body));
         }
 
-        // Built at run time: an IL2CPP player drops a NUL at the end of an attribute string (#1906).
+        // Not a [TestCase] argument: an IL2CPP player drops a NUL at the end of an attribute string. A literal in a
+        // method body keeps it (#1514, #1906).
         [Test]
         public void BodyWithTrailingNul_IsNotRecognised()
         {

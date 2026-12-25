@@ -45,10 +45,12 @@ Checks (all on git-tracked files):
             delay or the line above it
   playerdata  no test data that an IL2CPP player changes (#1514, #1906): no string literal with a lone surrogate
             (the player does not keep it; write `new string((char)0xD800, 1)`) in code that reaches a player, and no
-            [TestCase]/[Values] string under Tests/ that ends in a NUL (the player drops it; build the string at run
-            time). A NUL before another character survives. Not seen: a surrogate or NUL that reaches the attribute
-            through a named constant or is written unescaped. Not checked: a TestCaseSource method that stripping
-            removes, which text alone cannot tell from one it keeps
+            [TestCase]/[Values] string under Tests/ that ends in a NUL (the player drops it; move the string out of the
+            attribute, where a literal keeps it). A NUL before another character survives. Not seen: a constant char
+            concatenated to a string (`"x" + (char)0xD800`, `"x" + '\\uD800'`), which the compiler folds into a literal
+            with the surrogate; a surrogate or NUL that reaches the attribute through a named constant or is written
+            unescaped. Not checked: a TestCaseSource method that stripping removes, which text alone cannot tell from
+            one it keeps
   native    every DllImport("__Internal") resolves to a native plugin under Plugins/, and on each player
             platform the plugin importer (platforms + define constraints) includes the plugin exactly when
             the managed #if guard compiles its callers (#176): a caller without the plugin fails the
@@ -733,7 +735,7 @@ def check_player_data(files):
                               "player; use new string((char)0xD800, 1) (#1906)")
             elif f.startswith("Tests/"):
                 errors.append(f"playerdata: {f}:{line}: an IL2CPP player drops the NUL at the end of an attribute "
-                              "string; build the string at run time, \"...\" + (char)0 (#1906)")
+                              "string; move it into the method body or a static readonly source field (#1906)")
     return errors
 
 

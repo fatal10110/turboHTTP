@@ -73,10 +73,11 @@ in `tooling.md`.
   letting it fail.
 - Three kinds of test data do not survive an IL2CPP build, so the test fails only there, or passes
   without testing its case (#1514, #1906):
-  - a NUL at the end of an attribute string is dropped: build the string at run time, `"x" + (char)0`
-    (in the test or in a `static readonly` source field);
-  - a lone surrogate in a string literal is not kept: `new string((char)0xD800, 1)`
-    (`check_repo.py playerdata` finds these two);
+  - a NUL at the end of an attribute string is dropped: move the string out of the attribute, into a
+    method body or a `static readonly` source field (a literal there keeps its NUL);
+  - a lone surrogate in a string literal is not kept: get it from a call, `new string((char)0xD800, 1)`.
+    `"x" + (char)0xD800` and `"x" + '\uD800'` do not work: the compiler folds each into one literal.
+    `check_repo.py playerdata` finds the NUL in an attribute and the surrogate written in a literal;
   - managed stripping at High removed `TestCaseSource` methods that only `nameof` named, in
     `TurboHTTP.Tests.PublicApi` (NUnit says "No arguments were provided"): use `[TestCase]` values
     there, or `[Preserve]` the method. Nothing checks this one.
