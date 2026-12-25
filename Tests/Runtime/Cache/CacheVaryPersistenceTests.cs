@@ -68,7 +68,7 @@ namespace TurboHTTP.Tests.Cache
                 await DrainAndDisposeAsync(first);
 
                 var second = new CacheInterceptor(new CachePolicy { Storage = storage });
-                var nextTick = SetClock(second);
+                var nextTick = SetClock(second, out _);
                 var secondPipeline = new TestInterceptorPipeline(new[] { second }, transport);
 
                 var post = await SendAsync(secondPipeline, HttpMethod.POST, acceptEncoding: null);
@@ -108,6 +108,7 @@ namespace TurboHTTP.Tests.Cache
                 await DrainAndDisposeAsync(second);
 
                 var third = new CacheInterceptor(new CachePolicy { Storage = storage });
+                var nextTick = SetClock(third, out var clock);
                 var thirdPipeline = new TestInterceptorPipeline(new[] { third }, transport);
                 var gzip = await SendAsync(thirdPipeline, HttpMethod.GET, "gzip");
                 Assert.AreEqual("HIT", gzip.Headers.Get("X-Cache"));
@@ -115,13 +116,15 @@ namespace TurboHTTP.Tests.Cache
 
                 var post = await SendAsync(thirdPipeline, HttpMethod.POST, acceptEncoding: null);
                 Assert.AreEqual(HttpStatusCode.Created, post.StatusCode);
+                nextTick();
                 await DrainAndDisposeAsync(third);
 
-                var fourth = new CacheInterceptor(new CachePolicy { Storage = storage });
+                var fourth = new CacheInterceptor(new CachePolicy { Storage = storage }) { UtcNowProvider = clock };
                 var fourthPipeline = new TestInterceptorPipeline(new[] { fourth }, transport);
                 // The br store re-registers the Vary signature, so a surviving pre-POST gzip entry would be found next.
                 Assert.AreEqual("v4:br", await SendGetAsync(fourthPipeline, "br"));
                 await DrainAsync(fourth);
+                Assert.AreEqual("HIT", (await SendAsync(fourthPipeline, HttpMethod.GET, "br")).Headers.Get("X-Cache"), "Not stored.");
                 var gzipAfterPost = await SendAsync(fourthPipeline, HttpMethod.GET, "gzip");
                 Assert.AreNotEqual("HIT", gzipAfterPost.Headers.Get("X-Cache"), "The pre-restart variant escaped invalidation.");
                 Assert.AreEqual("v5:gzip", gzipAfterPost.GetBodyAsString());
@@ -152,7 +155,7 @@ namespace TurboHTTP.Tests.Cache
                 Assert.Greater(storage.RecordReadFaults, 0, "No record read fault was injected.");
 
                 var third = new CacheInterceptor(new CachePolicy { Storage = storage });
-                var nextTick = SetClock(third);
+                var nextTick = SetClock(third, out _);
                 var thirdPipeline = new TestInterceptorPipeline(new[] { third }, transport);
                 var post = await SendAsync(thirdPipeline, HttpMethod.POST, acceptEncoding: null);
                 Assert.AreEqual(HttpStatusCode.Created, post.StatusCode);
@@ -284,13 +287,14 @@ namespace TurboHTTP.Tests.Cache
             return pipeline.ExecuteAsync(request, new RequestContext(request));
         }
 
-        // Sets the interceptor's clock and returns the step that moves it one tick. A GET stamped in the clock tick of an
-        // invalidation is not stored (RFC 9111 section 4.4), and then the Vary signature is not registered again, so the
-        // checks for a surviving pre-POST variant would pass without looking for it.
-        private static Action SetClock(CacheInterceptor interceptor)
+        // Sets the interceptor's clock, also returned as "clock" for a later interceptor, and returns the step that moves
+        // it one tick. A GET stamped in the clock tick of an invalidation is not stored (RFC 9111 section 4.4), and then
+        // the Vary signature is not registered again, so the checks for a surviving pre-POST variant would not look for it.
+        private static Action SetClock(CacheInterceptor interceptor, out Func<DateTime> clock)
         {
             var nowUtc = DateTime.UtcNow;
-            interceptor.UtcNowProvider = () => nowUtc;
+            clock = () => nowUtc;
+            interceptor.UtcNowProvider = clock;
             return () => nowUtc = nowUtc.AddTicks(1);
         }
 
