@@ -186,6 +186,32 @@ namespace TurboHTTP.Tests.Performance
             Assert.AreEqual(0, _context.Posted.Count);
         }
 
+        // LazyStartupTests reports an unexpected creation through this seam (#1908), and checks there that it also
+        // sees the creation itself, which needs the engine.
+        [Test]
+        public void CreationObserver_SeesTheWorkersRequestOnce_OnTheWorkersStack()
+        {
+            var seen = new List<string>();
+            MainThreadDispatcher.CreationObserver = what => seen.Add(what + "\n" + Environment.StackTrace);
+            try
+            {
+                MainThreadDispatcher.PrepareWorkerFirstUse();
+                OnWorker(() =>
+                {
+                    MainThreadDispatcher.Enqueue(() => { });
+                    MainThreadDispatcher.Enqueue(() => { });
+                });
+
+                Assert.AreEqual(1, seen.Count, "the one request is reported, not every use");
+                StringAssert.StartsWith("requested by a worker thread", seen[0]);
+                StringAssert.Contains(nameof(MainThreadDispatcher.Enqueue), seen[0]);
+            }
+            finally
+            {
+                MainThreadDispatcher.CreationObserver = null;
+            }
+        }
+
         [TestCase("texture")]
         [TestCase("sprite")]
         [TestCase("bridge")]
