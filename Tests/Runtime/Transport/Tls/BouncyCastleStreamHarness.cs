@@ -45,7 +45,7 @@ namespace TurboHTTP.Tests.Transport.Tls
             return tls.SecureStream;
         }
 
-        /// <summary>A SAEA channel connected to the loopback port; a <see cref="SaeaStream"/> over it owns the socket.</summary>
+        /// <summary>A SAEA channel connected to the loopback port; a <see cref="SocketChannelStream"/> over it owns the socket.</summary>
         public static async Task<SaeaSocketChannel> ConnectSaeaAsync(int port)
         {
             var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);

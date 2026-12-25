@@ -6,27 +6,26 @@ using System.Threading.Tasks;
 namespace TurboHTTP.Transport.Tcp
 {
     /// <summary>
-    /// A <see cref="Stream"/> adapter over <see cref="SaeaSocketChannel"/> that exposes
-    /// the SAEA send/receive hot paths as a standard readable/writable stream.
+    /// The <see cref="Stream"/> over an <see cref="ISocketChannel"/>, for every socket mode that has one. It owns
+    /// the channel and disposes it.
     /// </summary>
     /// <remarks>
-    /// <para>
-    /// This adapter is intentionally thin. It owns the underlying
-    /// <see cref="SaeaSocketChannel"/> and disposes it when the stream is disposed.
-    /// </para>
-    /// <para>
-    /// Seek and length operations are not supported (not meaningful for a socket stream).
-    /// </para>
+    /// Asynchronous only: the synchronous <c>Read</c> and <c>Write</c> throw <see cref="NotSupportedException"/>.
+    /// They could only block a thread on the channel's asynchronous operation, whose completion may need another
+    /// one. No pipeline component calls them; the handshake and every read and write of both TLS providers use
+    /// the asynchronous overloads.
     /// </remarks>
-    internal sealed class SaeaStream : Stream
+    internal sealed class SocketChannelStream : Stream
     {
-        private readonly SaeaSocketChannel _channel;
-        // volatile: CanRead/CanWrite are read from arbitrary threads (e.g., SslStream internal
-        // machinery). Volatile ensures they observe the disposed state without a data race on
-        // ARM64 IL2CPP (store-release / load-acquire semantics).
+        private const string AsyncOnly =
+            "This connection's socket mode supports asynchronous I/O only. Use ReadAsync and WriteAsync.";
+
+        private readonly ISocketChannel _channel;
+        // volatile: CanRead/CanWrite are read from arbitrary threads (e.g. SslStream internals), and must see
+        // the disposed state on ARM64 IL2CPP.
         private volatile bool _disposed;
 
-        public SaeaStream(SaeaSocketChannel channel)
+        public SocketChannelStream(ISocketChannel channel)
         {
             _channel = channel ?? throw new ArgumentNullException(nameof(channel));
         }
@@ -43,16 +42,14 @@ namespace TurboHTTP.Transport.Tcp
             set => throw new NotSupportedException();
         }
 
-        // ── Read ───────────────────────────────────────────────────────────────
-
-        public override int Read(byte[] buffer, int offset, int count)
-            => ReadAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
+        // ── Read and write ─────────────────────────────────────────────────────
+        // Not async: the channel's ValueTask is returned as it is, so the adapter allocates nothing (#845).
 
         public override Task<int> ReadAsync(
             byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         {
             ThrowIfDisposed();
-            return _channel.ReceiveAsync(buffer, offset, count, cancellationToken).AsTask();
+            return _channel.ReceiveAsync(new Memory<byte>(buffer, offset, count), cancellationToken).AsTask();
         }
 
         public override ValueTask<int> ReadAsync(
@@ -61,11 +58,6 @@ namespace TurboHTTP.Transport.Tcp
             ThrowIfDisposed();
             return _channel.ReceiveAsync(buffer, cancellationToken);
         }
-
-        // ── Write ──────────────────────────────────────────────────────────────
-
-        public override void Write(byte[] buffer, int offset, int count)
-            => WriteAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
 
         public override Task WriteAsync(
             byte[] buffer, int offset, int count, CancellationToken cancellationToken)
@@ -81,18 +73,20 @@ namespace TurboHTTP.Transport.Tcp
             return _channel.SendAsync(buffer, cancellationToken);
         }
 
-        // ── Unsupported ────────────────────────────────────────────────────────
-
-        public override long Seek(long offset, SeekOrigin origin)
-            => throw new NotSupportedException("SaeaStream does not support seeking.");
-
-        public override void SetLength(long value)
-            => throw new NotSupportedException("SaeaStream does not support SetLength.");
-
+        // Nothing is buffered here, so both flushes have nothing to do.
         public override void Flush() { }
 
-        public override Task FlushAsync(CancellationToken cancellationToken)
-            => Task.CompletedTask;
+        public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        // ── Unsupported ────────────────────────────────────────────────────────
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException(AsyncOnly);
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException(AsyncOnly);
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
 
         // ── Disposal ───────────────────────────────────────────────────────────
 
@@ -105,12 +99,10 @@ namespace TurboHTTP.Transport.Tcp
             base.Dispose(disposing);
         }
 
-        // ── Helpers ────────────────────────────────────────────────────────────
-
         private void ThrowIfDisposed()
         {
             if (_disposed)
-                throw new ObjectDisposedException(nameof(SaeaStream));
+                throw new ObjectDisposedException(nameof(SocketChannelStream));
         }
     }
 }

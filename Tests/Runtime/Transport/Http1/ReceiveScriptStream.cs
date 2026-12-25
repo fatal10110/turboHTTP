@@ -8,8 +8,8 @@ using System.Threading.Tasks.Sources;
 namespace TurboHTTP.Tests.Transport.Http1
 {
     /// <summary>
-    /// A connection stream shaped like the socket streams under the HTTP/1.1 reader (SaeaStream,
-    /// PollSelectStream): the <see cref="Memory{T}"/> overload is backed by a reusable
+    /// A connection stream shaped like the socket streams under the HTTP/1.1 reader
+    /// (SocketChannelStream): the <see cref="Memory{T}"/> overload is backed by a reusable
     /// <see cref="IValueTaskSource{TResult}"/> and allocates nothing, the array overload is that one plus
     /// <c>AsTask()</c>. Serves a fixed payload, as much per read as was asked for. A read completes at once,
     /// or, with <see cref="Pend"/>, when the test calls <see cref="CompleteRead"/> (inline, on its thread).

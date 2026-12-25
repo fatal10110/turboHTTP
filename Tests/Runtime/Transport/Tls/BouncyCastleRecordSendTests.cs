@@ -26,7 +26,7 @@ namespace TurboHTTP.Tests.Transport.Tls
             BouncyCastleStreamHarness.RunWithServer(BouncyCastleStreamHarness.Drain, async (provider, port) =>
             {
                 var channel = await BouncyCastleStreamHarness.ConnectSaeaAsync(port);
-                using var secure = await BouncyCastleStreamHarness.HandshakeAsync(provider, new SaeaStream(channel));
+                using var secure = await BouncyCastleStreamHarness.HandshakeAsync(provider, new SocketChannelStream(channel));
 
                 int sends = 0;
                 channel.TestHookSendResult = () => Interlocked.Increment(ref sends);
@@ -47,7 +47,7 @@ namespace TurboHTTP.Tests.Transport.Tls
             BouncyCastleStreamHarness.RunWithServer(BouncyCastleStreamHarness.Drain, async (provider, port) =>
             {
                 var channel = await BouncyCastleStreamHarness.ConnectSaeaAsync(port);
-                using var secure = await BouncyCastleStreamHarness.HandshakeAsync(provider, new SaeaStream(channel));
+                using var secure = await BouncyCastleStreamHarness.HandshakeAsync(provider, new SocketChannelStream(channel));
 
                 int sends = 0;
                 channel.TestHookSendResult = () => Interlocked.Increment(ref sends);

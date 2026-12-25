@@ -42,7 +42,7 @@ namespace TurboHTTP.Tests.Transport.Http1
         public void Loop384_TwoSilentIdle_MaxTwoPerHost_200x() =>
             RunLoop("two-silent", silentConnections: 2, maxPerHost: 2, expectedAccepts: 3);
 
-        // #1184: the same loops in SAEA mode. The pool builds every connection as a SaeaStream over a
+        // #1184: the same loops in SAEA mode. The pool builds every connection as a SocketChannelStream over a
         // SaeaSocketChannel and the injected idle connections are built the same way, so the abandoned
         // read goes through the SAEA descriptor hold of #455 instead of HoldingNetworkStream (#405).
         [Test, Explicit("200 iterations, about 45 s; device and simulator validation of the SAEA hold (#1184)")]
@@ -279,7 +279,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             // The stream the pool itself builds for the mode (TcpConnectionPool's stream switch):
             // NetworkStream mode uses HoldingNetworkStream (#448; a plain NetworkStream would release
             // the descriptor at once when the watchdog abandons its read, bypassing #405), SAEA mode a
-            // SaeaStream over a SaeaSocketChannel, whose descriptor hold is #455 (#1184).
+            // SocketChannelStream over a SaeaSocketChannel, whose descriptor hold is #455 (#1184).
             Stream stream;
             switch (socketIoMode)
             {
@@ -287,7 +287,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                     stream = new HoldingNetworkStream(tcp.Client);
                     break;
                 case SocketIoMode.Saea:
-                    stream = new SaeaStream(new SaeaSocketChannel(tcp.Client));
+                    stream = new SocketChannelStream(new SaeaSocketChannel(tcp.Client));
                     break;
                 default:
                     tcp.Dispose();
