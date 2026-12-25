@@ -179,6 +179,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   writes (measured on .NET).
 - `RecordReplayTransport` records a content-coded JSON, form or multipart response with fewer copies of it in
   memory.
+- HTTP/2 connections without open streams close with GOAWAY after `ConnectionPoolOptions.ConnectionIdleTimeout`,
+  and the next request opens a new one (#717).
+- On iOS and Android players `Http2Options.ReuseProbeIdleThreshold` now defaults to 15 seconds; set
+  `TimeSpan.Zero` to turn the probe off. Device validation is pending (#717).
+- HTTP/2 uploads size DATA frames to fill whole TLS records: 16375 bytes of payload at the default
+  MAX_FRAME_SIZE instead of 16384, so a large upload over BouncyCastle needs about half the TLS records at that
+  size.
+- With `SocketIoMode.Saea` or `SocketIoMode.PollSelect`, the synchronous `Read` and `Write` of a connection leased
+  from `TcpConnectionPool` throw `NotSupportedException` instead of blocking a thread on the asynchronous
+  operation. Use `ReadAsync` and `WriteAsync`. Requests, WebSockets and the default `NetworkStream` mode are not
+  affected.
+- `JsonUtilitySerializer`: when an element of a top-level JSON array repeats a member name, `JsonUtility` decides
+  which value is kept, as it already did for a single object. 1.1.1 kept the last value in arrays (#1904).
+- Fewer allocations per request: an HTTP/1.1 request runs on one token source and one timer, the connection pool
+  and HTTP/2 no longer format a key string per request, common mixed-case HTTP/2 header names are lowercased
+  without a new string, and an idle HTTP/2 connection no longer runs its maintenance and keep-alive timers
+  (measured on .NET).
 
 ### Added
 - `Http2Options.Enabled` (default `true`) keeps a client on HTTP/1.1. A server that answers
@@ -345,6 +362,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A form body with a sensitive field and without a media type is now redacted by recordings, the HTTP Monitor and
   the error-body copy in `UHttpError.ResponseBody`. A recording made before may hold the secret, and a schema
   version 2 one with such a request body no longer matches strictly: record it again.
+- Proxy bypass rules: a port or CIDR prefix length written with a plus sign (`example.com:+443`, `10.0.0.0/+8`)
+  matches in every region. Where the culture's plus sign is not a plain `+` (for example `he-IL`), such a rule
+  did not match (#1903).
+- `Texture2DHandler`: the source size limit reads `Content-Length` as digits only (RFC 9110 section 8.6). A
+  signed value is ignored in every region, and the received body is still measured against the limit.
+- `CookieJar`: a very large `Max-Age` is compared with the time left before the last representable date, instead
+  of relying on an exception that a 32-bit ARM IL2CPP player did not raise, which dropped the cookie. The fix has
+  not been run on ARMv7 (#1718).
+- `RetryExhausted` is recorded in the request timeline before the last attempt's error or response reaches the
+  caller.
+- HTTP/2: cancelling a request during its upload, after the response started, always ends the request at once. It
+  could wait for the response handler when a frame write or a body read was in progress.
 
 ## [1.1.1] - 2026-12-14
 
