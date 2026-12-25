@@ -56,13 +56,20 @@ namespace TurboHTTP.Tests.Core
         [TestCase("<a>1&password=x</a>")]
         [TestCase("{\"q\":\"a=1&password=x\"}")]
         [TestCase("[\"a=1&password=x\"]")]
-        [TestCase("password=x\0")]
         [TestCase("\u0001&password=x")]
         [TestCase("password=x\u007F")]
         [TestCase("QUJDRA==")]
         public void OtherBody_IsNotRecognised(string body)
         {
             AssertForm(false, Encoding.UTF8.GetBytes(body));
+        }
+
+        // Not a [TestCase] argument: an IL2CPP player drops a NUL at the end of an attribute string. A literal in a
+        // method body keeps it (#1514, #1906).
+        [Test]
+        public void BodyWithTrailingNul_IsNotRecognised()
+        {
+            AssertForm(false, Encoding.UTF8.GetBytes("password=x" + (char)0));
         }
 
         // An attacker cannot make the probe keep more than MaxNameBytes, nor hide a name by padding it.

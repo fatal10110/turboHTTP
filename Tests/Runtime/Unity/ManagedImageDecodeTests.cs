@@ -17,7 +17,7 @@ namespace TurboHTTP.Tests.UnityModule
     /// </summary>
     public class ManagedImageDecodeTests
     {
-        private const int MaxFrames = 300;
+        private const float WaitBoundSeconds = 30f;
 
         // Not an image: a fallback to LoadImage cannot produce the decoder's pixels.
         private static readonly byte[] EncodedBytes = { 0x01, 0x02, 0x03, 0x04 };
@@ -36,6 +36,7 @@ namespace TurboHTTP.Tests.UnityModule
 
         private static IEnumerator AssertManagedDecode(bool mipMaps)
         {
+            using var logged = new ErrorLogRecorder(includeWarnings: true);
             _ = MainThreadDispatcher.Instance;
             yield return null;
 
@@ -50,7 +51,8 @@ namespace TurboHTTP.Tests.UnityModule
                 new TextureOptions { MipMaps = mipMaps, Readable = true });
 
             var task = Texture2DHandler.DecodeAsync(decoder, "image/x-test", decodeInput, CancellationToken.None);
-            for (var frame = 0; frame < MaxFrames && !task.IsCompleted; frame++)
+            var deadline = Time.realtimeSinceStartup + WaitBoundSeconds;
+            while (!task.IsCompleted && Time.realtimeSinceStartup < deadline)
                 yield return null;
 
             Texture2D texture = null;
@@ -75,7 +77,7 @@ namespace TurboHTTP.Tests.UnityModule
                     Assert.AreEqual(pixels[i * 4 + 3], actual[i].a, "a of pixel " + i);
                 }
 
-                LogAssert.NoUnexpectedReceived();
+                logged.AssertNone("a successful managed decode logs no warning or error");
             }
             finally
             {

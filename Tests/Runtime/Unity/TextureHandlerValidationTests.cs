@@ -1,5 +1,6 @@
 #pragma warning disable CS0618 // exercises the obsolete TextureOptions members, which keep their behavior (#997)
 using System;
+using System.Collections;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
@@ -9,6 +10,7 @@ using TurboHTTP.Testing;
 using TurboHTTP.Unity;
 using TurboHTTP.Unity.Decoders;
 using UnityEngine;
+using UnityEngine.TestTools;
 
 namespace TurboHTTP.Tests.UnityModule
 {
@@ -84,9 +86,14 @@ namespace TurboHTTP.Tests.UnityModule
         // #995: the payload is a valid 2x2 PNG, so a LoadImage fallback would succeed; the managed
         // decoder reports 4x4 against MaxPixels = 4. The call must fail with the limit error and never
         // fall back.
-        [Test]
-        public void ManagedDecode_DecodedImageOverMaxPixels_FailsWithoutLoadImageFallback()
+        [UnityTest]
+        public IEnumerator ManagedDecode_DecodedImageOverMaxPixels_FailsWithoutLoadImageFallback()
         {
+            // A LoadImage fallback would finish on the main thread, so the dispatcher must be there for a
+            // regression to complete the task and fail the assertions below.
+            _ = MainThreadDispatcher.Instance;
+            yield return null;
+
             var png = CreatePngBytes(2, 2);
             var response = CreateResponse(png, "image/png");
             var decodeInput = Texture2DHandler.PrepareDecodeInput(
@@ -100,8 +107,14 @@ namespace TurboHTTP.Tests.UnityModule
                 decodeInput,
                 CancellationToken.None);
 
+            // The managed decode runs on a thread-pool thread (#961, #1909).
+            var deadline = Time.realtimeSinceStartup + (float)Bound.TotalSeconds;
+            while (!task.IsCompleted && Time.realtimeSinceStartup < deadline)
+                yield return null;
+
             try
             {
+                Assert.IsTrue(task.IsCompleted, "the decode ended within " + Bound.TotalSeconds + " s");
                 Assert.AreEqual(1, decoder.Calls, "the managed decoder ran");
                 Assert.IsTrue(task.IsFaulted, "the limit violation fails the call; status was " + task.Status);
                 var limit = task.Exception.GetBaseException();

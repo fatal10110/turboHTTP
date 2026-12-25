@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using NUnit.Framework;
 using TurboHTTP.Core;
 
@@ -8,10 +9,40 @@ namespace TurboHTTP.Tests.Core
     /// <summary>
     /// #565, #812: the matches of every rule form, malformed ones included. The table was recorded on the
     /// matcher that parsed the rule text on every call; the parsed-once rules must decide the same.
+    /// The whole table runs under two cultures and must give the same results (#1903).
     /// </summary>
-    [TestFixture]
+    [TestFixture("")]
+    [TestFixture("he-IL")]
     public class ProxyBypassRuleTableTests
     {
+        private readonly CultureInfo _culture;
+        private CultureInfo _previousCulture;
+
+        public ProxyBypassRuleTableTests(string culture)
+        {
+            _culture = new CultureInfo(culture);
+            if (culture.Length > 0)
+            {
+                // The he-IL signs start with a left-to-right mark in ICU data. Set here, because the data a
+                // runtime carries differs: with an ASCII sign the culture would not affect the parse.
+                _culture.NumberFormat.PositiveSign = "\u200E+";
+                _culture.NumberFormat.NegativeSign = "\u200E-";
+            }
+        }
+
+        [SetUp]
+        public void SetCulture()
+        {
+            _previousCulture = CultureInfo.CurrentCulture;
+            CultureInfo.CurrentCulture = _culture;
+        }
+
+        [TearDown]
+        public void RestoreCulture()
+        {
+            CultureInfo.CurrentCulture = _previousCulture;
+        }
+
         // Exact names.
         [TestCase("example.com", "example.com", 443, true)]
         [TestCase("example.com", "EXAMPLE.com", 443, true)]
@@ -56,6 +87,8 @@ namespace TurboHTTP.Tests.Core
         [TestCase("0.0.0.0/0", "::1", 443, false)]
         [TestCase("10.0.0.0/8:443", "10.1.2.3", 443, true)]
         [TestCase("10.0.0.0/8:443", "10.1.2.3", 80, false)]
+        [TestCase("10.0.0.0/+8", "10.1.2.3", 443, true)]
+        [TestCase("10.0.0.0/+8", "11.1.2.3", 443, false)]
         [TestCase("10.0.0.0/33", "10.0.0.0", 443, false)]
         [TestCase("10.0.0.0/-1", "10.0.0.0", 443, false)]
         [TestCase("10.0.0.0/x", "10.0.0.0", 443, false)]
@@ -69,6 +102,7 @@ namespace TurboHTTP.Tests.Core
         [TestCase("[::1]", "::1", 80, true)]
         [TestCase("[::1]:80", "::1", 80, true)]
         [TestCase("[::1]:80", "::1", 443, false)]
+        [TestCase("[::1]:+80", "::1", 80, true)]
         [TestCase("[::1]:x", "::1", 80, false)]
         [TestCase("[::1", "::1", 80, false)]
         [TestCase("[]", "::1", 80, false)]

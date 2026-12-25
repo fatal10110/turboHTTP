@@ -31,6 +31,7 @@ namespace TurboHTTP.Tests.UnityModule
         [Test]
         public void ApplyLegacySchedulerOptions_SecondRequestWithDifferentValues_WarnsThatItIsNotApplied()
         {
+            using var logged = new ErrorLogRecorder(includeWarnings: true);
             LogAssert.Expect(LogType.Warning, new Regex("legacy scheduler controls"));
             Texture2DHandler.ApplyLegacySchedulerOptions(new TextureOptions { MaxConcurrentDecodes = 3 });
             Assert.AreEqual(3, TextureDecodeScheduler.Shared.GetOptions().MaxConcurrentDecodes, "the first request seeds the scheduler");
@@ -41,12 +42,13 @@ namespace TurboHTTP.Tests.UnityModule
             Texture2DHandler.ApplyLegacySchedulerOptions(new TextureOptions { MaxConcurrentDecodes = 5 });
 
             Assert.AreEqual(3, TextureDecodeScheduler.Shared.GetOptions().MaxConcurrentDecodes, "behavior is kept: first caller wins");
-            LogAssert.NoUnexpectedReceived();
+            AssertOnlyTheTwoExpectedWarnings(logged);
         }
 
         [Test]
         public void ApplyLegacySchedulerOptions_SameIgnoredValuesRepeated_WarnsOnce()
         {
+            using var logged = new ErrorLogRecorder(includeWarnings: true);
             LogAssert.Expect(LogType.Warning, new Regex("legacy scheduler controls"));
             Texture2DHandler.ApplyLegacySchedulerOptions(new TextureOptions { MaxConcurrentDecodes = 3 });
 
@@ -57,7 +59,14 @@ namespace TurboHTTP.Tests.UnityModule
             // Equal to the active configuration: applied already, nothing to warn about.
             Texture2DHandler.ApplyLegacySchedulerOptions(new TextureOptions { MaxConcurrentDecodes = 3 });
 
-            LogAssert.NoUnexpectedReceived();
+            AssertOnlyTheTwoExpectedWarnings(logged);
+        }
+
+        // Both tests expect the seeding warning and one "not applied" warning; a third message is the defect.
+        private static void AssertOnlyTheTwoExpectedWarnings(ErrorLogRecorder logged)
+        {
+            var messages = logged.Errors;
+            Assert.AreEqual(2, messages.Count, "no other warning or error: " + string.Join(" | ", messages));
         }
     }
 }

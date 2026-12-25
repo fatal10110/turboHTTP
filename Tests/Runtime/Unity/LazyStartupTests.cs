@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Net;
 using System.Reflection;
 using System.Threading;
@@ -25,6 +26,7 @@ namespace TurboHTTP.Tests.UnityModule
         private const string HostName = "[TurboHTTP MainThreadDispatcher]";
         private const string HookTypeName = "PlayerLoopDispatchMarker";
         private const int FrameBound = 30;
+        private const float PoolBoundSeconds = 30f;
 
         [UnityTest]
         public IEnumerator Startup_CreatesNothing_UntilAWorkerUsesTheDispatcher()
@@ -32,28 +34,76 @@ namespace TurboHTTP.Tests.UnityModule
             var oldHost = MainThreadDispatcher.Instance.gameObject;
             yield return null;
 
+            using var creations = new CreationLog();
             try
             {
-                ReplayStartup(oldHost);
+                EndSession(oldHost);
                 oldHost = null;
-                AssertNothingCreated("right after startup");
+                yield return null;
+
+                StartSession();
+                AssertNothingCreated("right after startup", creations);
 
                 for (var i = 0; i < 3; i++)
                     yield return null;
-                AssertNothingCreated("some frames later");
+                AssertNothingCreated("some frames later", creations);
 
                 var ranOnMainThread = false;
-                var work = Task.Run(() => MainThreadDispatcher.ExecuteAsync(
-                    () => { ranOnMainThread = MainThreadDispatcher.IsMainThread(); }));
+                Task work = null;
+                var handOver = Task.Run(() =>
+                {
+                    work = MainThreadDispatcher.ExecuteAsync(
+                        () => { ranOnMainThread = MainThreadDispatcher.IsMainThread(); });
+                });
+                var poolBound = Time.realtimeSinceStartup + PoolBoundSeconds;
+                while (!handOver.IsCompleted && Time.realtimeSinceStartup < poolBound)
+                    yield return null;
+                Assert.AreEqual(TaskStatus.RanToCompletion, handOver.Status, "the pool ran the worker");
+
                 for (var i = 0; i < FrameBound && !work.IsCompleted; i++)
                     yield return null;
 
-                Assert.AreEqual(TaskStatus.RanToCompletion, work.Status, work.Exception?.ToString());
+                Assert.AreEqual(TaskStatus.RanToCompletion, work.Status, Describe(work, creations));
+                Assert.AreEqual(2, creations.Count, "the worker's request, then the creation:" + creations);
                 Assert.IsTrue(ranOnMainThread, "the worker's work ran on the main thread");
                 Assert.AreEqual(MainThreadDispatcherLifecycleState.Ready, MainThreadDispatcher.LifecycleState);
                 Assert.IsNotNull(GameObject.Find(HostName));
                 Assert.IsTrue(ContainsHook(PlayerLoop.GetCurrentPlayerLoop()));
                 Assert.AreEqual(1, DispatcherLowMemoryHandlers());
+            }
+            finally
+            {
+                RestoreLiveDispatcher(oldHost);
+            }
+        }
+
+        /// <summary>
+        /// Why the other tests replay the startup over two frames (#1908): PlayerLoop.SetPlayerLoop takes effect from
+        /// the next full iteration (Unity documentation), so a hook removed inside a frame still runs in that frame.
+        /// In a replay within one frame it finds the reset state and recovers from it as from a destroyed dispatcher
+        /// (#1356). The real reset is a SubsystemRegistration hook, not code inside a frame. A failure here means that
+        /// something else created the dispatcher in #1908; the message lists what did.
+        /// </summary>
+        [UnityTest]
+        public IEnumerator StartupReplayedWithinOneFrame_IsUndoneByTheRemovedHook()
+        {
+            var oldHost = MainThreadDispatcher.Instance.gameObject;
+            yield return null;
+
+            using var creations = new CreationLog();
+            try
+            {
+                EndSession(oldHost);
+                oldHost = null;
+                StartSession();
+                AssertNothingCreated("right after startup", creations);
+
+                yield return null;
+                Assert.AreEqual(
+                    MainThreadDispatcherLifecycleState.Ready, MainThreadDispatcher.LifecycleState,
+                    "the removed hook ran in the frame that removed it");
+                Assert.AreEqual(1, creations.Count, creations.ToString());
+                StringAssert.Contains("PlayerLoopDispatch", creations.ToString(), "the hook created the dispatcher");
             }
             finally
             {
@@ -68,11 +118,14 @@ namespace TurboHTTP.Tests.UnityModule
             var original = SynchronizationContext.Current;
             try
             {
+                EndSession(oldHost);
+                oldHost = null;
+                yield return null;
+
                 try
                 {
                     SynchronizationContext.SetSynchronizationContext(new SynchronizationContext());
-                    ReplayStartup(oldHost);
-                    oldHost = null;
+                    StartSession();
                 }
                 finally
                 {
@@ -104,30 +157,43 @@ namespace TurboHTTP.Tests.UnityModule
                 new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/clip.wav")));
             yield return null;
 
+            using var creations = new CreationLog();
             try
             {
-                ReplayStartup(oldHost);
+                EndSession(oldHost);
                 oldHost = null;
-                AssertNothingCreated("right after startup");
+                yield return null;
+
+                StartSession();
+                AssertNothingCreated("right after startup", creations);
 
                 Task load;
-                Task work;
+                Task work = null;
+                Task handOver;
                 try
                 {
                     SynchronizationContext.SetSynchronizationContext(new SynchronizationContext());
                     load = Start(feature, client, response);
                     Assert.AreEqual(
                         MainThreadDispatcherLifecycleState.Ready, MainThreadDispatcher.LifecycleState, feature);
-                    work = Task.Run(() => MainThreadDispatcher.ExecuteAsync(() => { }));
+                    handOver = Task.Run(() => { work = MainThreadDispatcher.ExecuteAsync(() => { }); });
                 }
                 finally
                 {
                     SynchronizationContext.SetSynchronizationContext(original);
                 }
 
+                // How soon the pool runs the worker is not counted in frames, which can be very short in a player
+                // without graphics; how soon the dispatcher runs the queued work is (#1908).
+                var poolBound = Time.realtimeSinceStartup + PoolBoundSeconds;
+                while (!handOver.IsCompleted && Time.realtimeSinceStartup < poolBound)
+                    yield return null;
+                Assert.AreEqual(TaskStatus.RanToCompletion, handOver.Status, "the pool ran the worker");
+
                 for (var i = 0; i < FrameBound && !work.IsCompleted; i++)
                     yield return null;
-                Assert.AreEqual(TaskStatus.RanToCompletion, work.Status, "a worker's dispatch runs");
+                Assert.AreEqual(TaskStatus.RanToCompletion, work.Status,
+                    "a worker's dispatch runs: " + Describe(work, creations));
 
                 // The empty or invalid body fails the load; it must end either way.
                 var bound = Time.realtimeSinceStartup + 30f;
@@ -160,20 +226,36 @@ namespace TurboHTTP.Tests.UnityModule
             }
         }
 
-        // Shutdown, destroy, reset, bootstrap: Enter Play Mode without a domain reload.
-        private static void ReplayStartup(GameObject oldHost)
+        // EndSession, a frame, StartSession: Enter Play Mode without a domain reload. The reset takes the hook out
+        // of the PlayerLoop, but the frame in progress may still run it, which must find a terminal state, as after
+        // a real Play Mode exit: an uninitialized one it would recover from (#1908).
+        private static void EndSession(GameObject oldHost)
         {
-            MainThreadDispatcher.BeginShutdown(
-                "lazy startup test: simulated Play Mode exit", MainThreadDispatcherLifecycleState.Reloading);
+            const string reason = "lazy startup test: simulated Play Mode exit";
+            MainThreadDispatcher.BeginShutdown(reason, MainThreadDispatcherLifecycleState.Reloading);
             UnityEngine.Object.DestroyImmediate(oldHost);
+            MainThreadDispatcher.ResetStaticState();
+            Assert.IsFalse(ContainsHook(PlayerLoop.GetCurrentPlayerLoop()), "the reset removes the PlayerLoop system");
+            MainThreadDispatcher.BeginShutdown(reason, MainThreadDispatcherLifecycleState.Reloading);
+        }
+
+        private static void StartSession()
+        {
             MainThreadDispatcher.ResetStaticState();
             MainThreadDispatcher.BootstrapBeforeSceneLoad();
         }
 
-        private static void AssertNothingCreated(string when)
+        private static string Describe(Task work, CreationLog creations)
+        {
+            return $"dispatcher {MainThreadDispatcher.LifecycleState}, " +
+                   $"{MainThreadDispatcher.GetMetrics().Queue.TotalQueueDepth} queued, {work.Exception}{creations}";
+        }
+
+        private static void AssertNothingCreated(string when, CreationLog creations)
         {
             Assert.AreEqual(
-                MainThreadDispatcherLifecycleState.Uninitialized, MainThreadDispatcher.LifecycleState, when);
+                MainThreadDispatcherLifecycleState.Uninitialized, MainThreadDispatcher.LifecycleState,
+                when + creations);
             Assert.IsNull(GameObject.Find(HostName), "dispatcher object " + when);
             Assert.IsFalse(ContainsHook(PlayerLoop.GetCurrentPlayerLoop()), "PlayerLoop system " + when);
             Assert.AreEqual(0, DispatcherLowMemoryHandlers(), "lowMemory subscription " + when);
@@ -217,6 +299,50 @@ namespace TurboHTTP.Tests.UnityModule
             }
 
             return false;
+        }
+
+        // Records who creates the dispatcher while it is open, for the failure message (#1908).
+        private sealed class CreationLog : IDisposable
+        {
+            private readonly List<string> _entries = new List<string>();
+
+            public CreationLog()
+            {
+                MainThreadDispatcher.CreationObserver = Record;
+            }
+
+            public int Count
+            {
+                get
+                {
+                    lock (_entries)
+                        return _entries.Count;
+                }
+            }
+
+            public void Dispose()
+            {
+                MainThreadDispatcher.CreationObserver = null;
+            }
+
+            public override string ToString()
+            {
+                lock (_entries)
+                {
+                    return _entries.Count == 0
+                        ? "\nno creation recorded"
+                        : "\n" + string.Join("\n", _entries);
+                }
+            }
+
+            // Runs on the thread that creates or requests the dispatcher.
+            private void Record(string what)
+            {
+                var entry = "dispatcher " + what + ", thread " + Thread.CurrentThread.ManagedThreadId + ":\n" +
+                            Environment.StackTrace;
+                lock (_entries)
+                    _entries.Add(entry);
+            }
         }
     }
 }

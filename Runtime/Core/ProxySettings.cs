@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
@@ -371,14 +372,14 @@ namespace TurboHTTP.Core
                 // "[v6]" or "[v6]:port" (RFC 3986 Section 3.2.2 brackets).
                 var close = rule.IndexOf(']');
                 if (close > 1 && close == lastColon - 1 && lastColon < rule.Length - 1 &&
-                    int.TryParse(rule.Substring(lastColon + 1), out var bracketedPort))
+                    TryParseNumber(rule.Substring(lastColon + 1), out var bracketedPort))
                 {
                     hostPart = rule.Substring(0, close + 1);
                     rulePort = bracketedPort;
                 }
             }
             else if (lastColon > 0 && lastColon < rule.Length - 1 && rule.IndexOf(':') == lastColon &&
-                     int.TryParse(rule.Substring(lastColon + 1), out var parsedPort))
+                     TryParseNumber(rule.Substring(lastColon + 1), out var parsedPort))
             {
                 // One ':' only: "name:port". Two or more are a bare IPv6 literal or CIDR, which has
                 // no port ("::1" is not host ":" with port 1).
@@ -449,12 +450,19 @@ namespace TurboHTTP.Core
             return WireHost.ToALabel(hostPart);
         }
 
+        // A port or prefix length. The invariant culture, so that a rule means the same in every region: some
+        // cultures have another plus sign (#1903).
+        private static bool TryParseNumber(string text, out int number)
+        {
+            return int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out number);
+        }
+
         private static ProxyBypassRule ParseCidr(string cidr, int? port)
         {
             var slash = cidr.IndexOf('/');
             if (slash <= 0 || slash >= cidr.Length - 1 ||
                 !IPAddress.TryParse(cidr.Substring(0, slash), out var network) ||
-                !int.TryParse(cidr.Substring(slash + 1), out var bits) ||
+                !TryParseNumber(cidr.Substring(slash + 1), out var bits) ||
                 bits < 0)
             {
                 return new ProxyBypassRule(RuleKind.Never, port);

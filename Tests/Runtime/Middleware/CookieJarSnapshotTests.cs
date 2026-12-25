@@ -220,7 +220,7 @@ namespace TurboHTTP.Tests.Middleware
                 ["empty path"] = Entry(path: ""),
                 ["relative path"] = Entry(path: "x"),
                 ["path with attribute"] = Entry(path: "/; Domain=com"),
-                ["URI path with lone surrogate"] = Entry(path: "/\ud800;x"),
+                ["URI path with lone surrogate"] = Entry(path: "/" + new string((char)0xD800, 1) + ";x"),
                 ["path with CRLF"] = Entry(path: "/\r\nx"),
                 ["oversized path with query"] = Entry(path: "/" + new string('p', CookieJar.MaxAttributeValueLength) + "?q"),
                 ["__Secure- without Secure"] = Entry(name: "__Secure-sid"),

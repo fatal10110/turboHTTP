@@ -31,6 +31,10 @@ in `tooling.md`.
   under test inside the test and assert on your own copy.
 - Deterministic only: no wall-clock sleeps as synchronization, tolerances on scheduler-dependent
   counts (a storm test asserting ≥250 saw 249). Use `CancelAfter`, completion sources, virtual time.
+- "No error was logged" in `Tests/Runtime` is asserted with `ErrorLogRecorder` (`includeWarnings: true`
+  when a warning must fail too), never `LogAssert.NoUnexpectedReceived`: that also fails on a `[Log]`
+  line, such as the device runner's heartbeat (#1721; `check_repo.py logassert`). `LogAssert.Expect`
+  stays fine, and a test that waits for a log from another thread waits on the recorder.
 - Unity 2022.3's NUnit profile:
   - no `async Task` test methods ("Method has non-void return value"): write `void` tests that wrap
     the body in `AssertAsync.Run(...)`;
@@ -67,11 +71,20 @@ in `tooling.md`.
   test fails only on iOS and Android players, and CI does not catch it: the default is true everywhere else.
 - Player-safe test data (#321): write files under `TestTempPath.Root` or `TestTempPath.NewDirectory`
   (`Tests/Runtime/Support/TestTempPath.cs`), never `Path.GetTempPath()`, which is the unwritable
-  `/data/local/tmp` in an Android player. Build NUL-containing strings at run time
-  (`TestCaseSource`): IL2CPP truncates attribute strings at a NUL. A member a test reaches by
+  `/data/local/tmp` in an Android player. A member a test reaches by
   reflection needs `[Preserve]` in its runtime assembly (a `link.xml` under `Tests/` is not read).
   Gate a test on a platform with `TestRequirements.IgnoreEnvironment` (`[env]` prefix), never by
   letting it fail.
+- Three kinds of test data do not survive an IL2CPP build, so the test fails only there, or passes
+  without testing its case (#1514, #1906):
+  - a NUL at the end of an attribute string is dropped: move the string out of the attribute, into a
+    method body or a `static readonly` source field (a literal there keeps its NUL);
+  - a lone surrogate in a string literal is not kept: get it from a call, `new string((char)0xD800, 1)`.
+    `"x" + (char)0xD800` and `"x" + '\uD800'` do not work: the compiler folds each into one literal.
+    `check_repo.py playerdata` finds the NUL in an attribute and the surrogate written in a literal;
+  - managed stripping at High removed `TestCaseSource` methods that only `nameof` named, in
+    `TurboHTTP.Tests.PublicApi` (NUnit says "No arguments were provided"): use `[TestCase]` values
+    there, or `[Preserve]` the method. Nothing checks this one.
 - `AssertAsync.Run`/`ThrowsAsync` wait for the body with a bound (`AssertAsync.DefaultBound`,
   5 minutes; overloads take a shorter one) and fail with `AssertAsyncTimeoutException`, so a hung
   body fails one test instead of freezing the player run (#330). Direct
