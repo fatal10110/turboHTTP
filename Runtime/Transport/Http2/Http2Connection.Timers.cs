@@ -7,9 +7,10 @@ namespace TurboHTTP.Transport.Http2
     internal partial class Http2Connection
     {
         // The maintenance loop (MaintenanceLoopAsync) and the keep-alive loop (KeepAliveLoopAsync) run only while
-        // they have work, so an idle connection holds no timer and allocates nothing (#690). Work starts a loop;
-        // a loop that finds no work at a tick ends. A connection that goes idle and busy again between two ticks
-        // keeps its loop, so sequential requests do not start one each.
+        // they have work, so an idle connection does not tick and allocates nothing (#690): the one timer it holds
+        // is the wait for its idle close (Http2Connection.IdleClose.cs), which the maintenance loop starts when it
+        // ends. Work starts a loop; a loop that finds no work at a tick ends. A connection that goes idle and busy
+        // again between two ticks keeps its loop, so sequential requests do not start one each.
         // Both decisions are made under _streamCreateLock: work is recorded first, then the start takes the
         // lock, so it either finds a loop that will see the work at its next tick or starts a new one. A loop is
         // recorded in its field before the lock is released, and none starts once _cts is cancelled, so
@@ -74,6 +75,7 @@ namespace TurboHTTP.Transport.Http2
                     return false;
 
                 _maintenanceTask = null;
+                StartIdleCloseLocked();
                 return true;
             }
         }

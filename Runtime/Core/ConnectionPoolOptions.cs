@@ -87,9 +87,10 @@ namespace TurboHTTP.Core
         }
 
         /// <summary>
-        /// How long idle connections remain pooled before being closed. Defaults to 45 seconds on
-        /// iOS/Android players and 2 minutes in the Editor and on desktop: mobile NATs drop idle
-        /// connections sooner.
+        /// How long idle connections remain open before being closed. An HTTP/2 connection is idle while it
+        /// has no open stream; it is closed with GOAWAY (RFC 9113 Section 6.8), up to 5 seconds late when the
+        /// timeout is shorter than that. Defaults to 45 seconds on iOS/Android players and 2 minutes in the
+        /// Editor and on desktop: mobile NATs drop idle connections sooner.
         /// </summary>
         public TimeSpan ConnectionIdleTimeout
         {

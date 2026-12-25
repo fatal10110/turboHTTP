@@ -21,12 +21,14 @@ namespace TurboHTTP.Core
         private const int RecommendedConcurrency = 8;
         private const int RecommendedConnectionsPerHost = 8;
         private const int RecommendedIdleSeconds = MobileConnectionIdleTimeoutSeconds;
+        private const int RecommendedReuseProbeIdleSeconds = MobileReuseProbeIdleThresholdSeconds;
 #else
         // Desktop/Editor: standard stable connection assumption; higher concurrency allowed.
         private const int RecommendedTimeoutSeconds = 30;
         private const int RecommendedConcurrency = 16;
         private const int RecommendedConnectionsPerHost = 16;
         private const int RecommendedIdleSeconds = DesktopConnectionIdleTimeoutSeconds;
+        private const int RecommendedReuseProbeIdleSeconds = 0;
 #endif
 
         /// <summary>Pooled-connection idle timeout on iOS/Android players: 45 s (#47).</summary>
@@ -38,6 +40,14 @@ namespace TurboHTTP.Core
 
         /// <summary>Pooled-connection idle timeout in the Editor and on desktop: 120 s.</summary>
         internal const int DesktopConnectionIdleTimeoutSeconds = 120;
+
+        /// <summary>HTTP/2 idle-reuse probe threshold on iOS/Android players: 15 s (#717).</summary>
+        /// <remarks>
+        /// Below <see cref="MobileConnectionIdleTimeoutSeconds"/>, after which the connection is closed anyway:
+        /// a connection lost to a network change while it was idle is found by one PING before a request uses
+        /// it. Requests less than 15 s apart send no PING.
+        /// </remarks>
+        internal const int MobileReuseProbeIdleThresholdSeconds = 15;
 
         /// <summary>Default time a reused HTTP/1.1 connection may stay silent after the request (#47).</summary>
         internal static TimeSpan DefaultReusedConnectionFirstByteTimeout => TimeSpan.FromSeconds(DefaultReusedConnectionFirstByteTimeoutSeconds);
@@ -73,6 +83,13 @@ namespace TurboHTTP.Core
         /// the Editor and on desktop. The default of <c>ConnectionPoolOptions.ConnectionIdleTimeout</c>.
         /// </summary>
         public static TimeSpan RecommendedConnectionIdleTimeout => TimeSpan.FromSeconds(RecommendedIdleSeconds);
+
+        /// <summary>
+        /// Recommended idle time after which an HTTP/2 connection is probed with a PING before reuse: 15 s on
+        /// iOS/Android players, zero (off) in the Editor and on desktop. The default of
+        /// <see cref="Http2Options.ReuseProbeIdleThreshold"/>.
+        /// </summary>
+        public static TimeSpan RecommendedReuseProbeIdleThreshold => TimeSpan.FromSeconds(RecommendedReuseProbeIdleSeconds);
 
         /// <summary>
         /// Indicates whether the registered transport reports HTTP/2 negotiation support

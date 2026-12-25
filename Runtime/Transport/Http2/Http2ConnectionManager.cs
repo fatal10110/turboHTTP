@@ -23,6 +23,7 @@ namespace TurboHTTP.Transport.Http2
     {
         private readonly Http2Options _options;
         private readonly StreamingOptions _streamingOptions;
+        private readonly TimeSpan _connectionIdleTimeout;
 
         private readonly int _maxConnectionsPerOrigin;
 
@@ -45,6 +46,9 @@ namespace TurboHTTP.Transport.Http2
 
         /// <summary>Test seam: runs when GetOrCreateAsync starts to wait for another connection's SETTINGS ACK.</summary>
         internal Action WaitingForAcknowledgementForTest { get; set; }
+
+        /// <summary>Test seam: the tuning (a virtual clock) of the connections created from here on.</summary>
+        internal Http2Connection.TestTuning ConnectionTuningForTest { get; set; }
 
         // Per key, the claim of the one request that currently dials an extra connection for a saturated
         // origin. TryAdd is the atomic claim: only its winner gets null from GetIfExists, every other
@@ -84,8 +88,16 @@ namespace TurboHTTP.Transport.Http2
             = new ConcurrentDictionary<Http2Connection, byte>();
         private int _disposed;
 
-        public Http2ConnectionManager(Http2Options options, StreamingOptions streamingOptions)
+        /// <summary>
+        /// A connection without open streams closes itself after <paramref name="connectionIdleTimeout"/> and
+        /// leaves the manager (#717); zero, the default, keeps idle connections.
+        /// </summary>
+        public Http2ConnectionManager(
+            Http2Options options,
+            StreamingOptions streamingOptions,
+            TimeSpan connectionIdleTimeout = default)
         {
+            _connectionIdleTimeout = connectionIdleTimeout;
             _options = options ?? throw new ArgumentNullException(nameof(options));
             _streamingOptions = streamingOptions ?? throw new ArgumentNullException(nameof(streamingOptions));
             _maxConnectionsPerOrigin = Math.Max(1, options.MaxConnectionsPerOrigin);
@@ -422,8 +434,11 @@ namespace TurboHTTP.Transport.Http2
                     newConnection = new Http2Connection(
                         tlsStream,
                         _options,
-                        _streamingOptions);
+                        _streamingOptions,
+                        ConnectionTuningForTest,
+                        _connectionIdleTimeout);
                     tlsStream = null;
+                    newConnection.IdleClosedCallback = EvictIfUnusable;
                     newConnection.Http11RequiredCallback = () => RememberHttp11Required(key);
 
                     await newConnection.InitializeAsync(initToken).ConfigureAwait(false);
@@ -537,8 +552,8 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// Evicts <paramref name="connection"/> after a failed dispatch when it no longer accepts new
-        /// streams. Instance-exact: a newer connection published under the same key is never touched.
+        /// Evicts <paramref name="connection"/>, after a failed dispatch or its idle close, when it no longer
+        /// accepts new streams. Instance-exact: a newer connection published under the same key is never touched.
         /// A connection that still works (the failure was stream-scoped, RFC 9113 Section 5.4.2) stays.
         /// </summary>
         internal void EvictIfUnusable(Http2Connection connection)

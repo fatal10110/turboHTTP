@@ -131,13 +131,17 @@ namespace TurboHTTP.Tests.Transport.Http2
         }
 
         [Test]
-        public void IdleReuseProbe_DefaultOptions_IdleConnectionSendsNoPing()
+        public void IdleReuseProbe_ThresholdZero_IdleConnectionSendsNoPing()
         {
             AssertAsync.Run(async () =>
             {
                 using var cts = new CancellationTokenSource(10000);
-                var options = new Http2Options { PingInterval = TimeSpan.Zero };
-                Assert.AreEqual(TimeSpan.Zero, options.ReuseProbeIdleThreshold, "off by default");
+                // Set, not defaulted: iOS/Android players turn the probe on by default (#717).
+                var options = new Http2Options
+                {
+                    PingInterval = TimeSpan.Zero,
+                    ReuseProbeIdleThreshold = TimeSpan.Zero
+                };
                 var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token, options);
                 var serverCodec = new Http2FrameCodec(serverStream);
                 conn.BackdateInboundActivityForTest(TimeSpan.FromDays(1));

@@ -10,11 +10,16 @@ namespace TurboHTTP.Transport.Http2
     /// </summary>
     internal sealed class Http2RetryableRequestException : UHttpException
     {
-        internal Http2RetryableRequestException(UHttpError error, bool requestNotProcessed, bool http11Required = false)
+        internal Http2RetryableRequestException(
+            UHttpError error,
+            bool requestNotProcessed,
+            bool http11Required = false,
+            bool requestBodyUnused = false)
             : base(error)
         {
             RequestNotProcessed = requestNotProcessed;
             Http11Required = http11Required;
+            RequestBodyUnused = requestBodyUnused;
         }
 
         /// <summary>
@@ -30,5 +35,11 @@ namespace TurboHTTP.Transport.Http2
         /// connection failed before the response started; only idempotent requests may be replayed.
         /// </summary>
         internal bool RequestNotProcessed { get; }
+
+        /// <summary>
+        /// True when the connection refused the request before anything opened its body: even a body that can be
+        /// sent only once is still whole, so the replay does not need a replayable one (#717).
+        /// </summary>
+        internal bool RequestBodyUnused { get; }
     }
 }
