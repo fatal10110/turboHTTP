@@ -84,6 +84,7 @@ namespace TurboHTTP.Tests.Core
                     using var transport = new RawSocketTransport();
                     using var request = new UHttpRequest(
                         HttpMethod.GET, new Uri("http://127.0.0.1:" + port + "/hang"), timeout: Own);
+                    TestHelpers.AllowLoopbackCleartext(request);
 
                     await AssertTimedOutAsync(Send(transport, request), "Request timed out after 0.05s");
                 }

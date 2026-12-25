@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Threading;
 using NUnit.Framework;
 using TurboHTTP.Core;
@@ -106,17 +105,15 @@ namespace TurboHTTP.Tests.PublicApi
             Assert.AreEqual(TimeSpan.FromSeconds(9), request.Timeout);
         }
 
-        private static IEnumerable<TimeSpan> OutOfRangeTimeouts()
+        // Ticks in [TestCase], not a TestCaseSource method: managed stripping at High removes a source method
+        // of this assembly that only nameof names (#1906).
+        [TestCase(0L)]
+        [TestCase(-TimeSpan.TicksPerSecond)]
+        [TestCase((int.MaxValue + 1L) * TimeSpan.TicksPerMillisecond)]
+        [TestCase(long.MaxValue)] // TimeSpan.MaxValue
+        public void CreateDerivedWithTimeout_RejectsWhatWithTimeoutRejects(long timeoutTicks)
         {
-            yield return TimeSpan.Zero;
-            yield return TimeSpan.FromSeconds(-1);
-            yield return TimeSpan.FromMilliseconds((double)int.MaxValue + 1);
-            yield return TimeSpan.MaxValue;
-        }
-
-        [TestCaseSource(nameof(OutOfRangeTimeouts))]
-        public void CreateDerivedWithTimeout_RejectsWhatWithTimeoutRejects(TimeSpan timeout)
-        {
+            var timeout = TimeSpan.FromTicks(timeoutTicks);
             using var request = new UHttpRequest(HttpMethod.GET, new Uri(PublicApiClient.Url));
 
             var error = Assert.Throws<ArgumentOutOfRangeException>(() => request.CreateDerived(timeout));
