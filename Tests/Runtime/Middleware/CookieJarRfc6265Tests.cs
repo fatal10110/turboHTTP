@@ -1,12 +1,16 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Middleware;
 using TurboHTTP.Testing;
+using TurboHTTP.Tests.Transport;
 
 namespace TurboHTTP.Tests.Middleware
 {
@@ -292,6 +296,67 @@ namespace TurboHTTP.Tests.Middleware
             Store(jar, "https://example.com/", "sid=1; Path=/; Max-Age=60; Max-Age=99999999999999999999999", T0);
 
             Assert.AreEqual("sid=1", Header(jar, "https://example.com/", T0.AddYears(100)));
+        }
+
+        // #1718: now is 10.5 s before the last representable time, so ten seconds fit and eleven do not.
+        [TestCase("1", 1L)]
+        [TestCase("10", 10L)]
+        [TestCase("11", null)]
+        [TestCase("9223372036854775807", null)]
+        public void MaxAge_AtTheEndOfTheDateRange_IsExactWhileItFits(string maxAge, long? expectedSeconds)
+        {
+            var now = DateTime.SpecifyKind(DateTime.MaxValue, DateTimeKind.Utc).AddTicks(-105 * TimeSpan.TicksPerSecond / 10);
+            var jar = _clock.NewJar();
+            Store(jar, "https://example.com/", "sid=1; Path=/; Max-Age=" + maxAge, now);
+
+            var expires = jar.CreateSnapshot().Single().ExpiresAtUtc;
+
+            Assert.IsTrue(expires.HasValue);
+            Assert.AreEqual(DateTimeKind.Utc, expires.Value.Kind);
+            Assert.AreEqual(
+                expectedSeconds.HasValue ? now.AddTicks(expectedSeconds.Value * TimeSpan.TicksPerSecond) : DateTime.MaxValue,
+                expires.Value);
+        }
+
+        // #1718: the range is checked before the addition. A runtime that converts an out-of-range double
+        // to a small long throws nothing, so an exception must not decide whether the value fits.
+        [Test]
+        public void OverflowingMaxAge_SaturatesWithoutThrowing()
+        {
+            var jar = _clock.NewJar();
+            int thread = Environment.CurrentManagedThreadId;
+            var thrown = new List<string>();
+            EventHandler<FirstChanceExceptionEventArgs> record = (_, e) =>
+            {
+                if (Environment.CurrentManagedThreadId == thread)
+                    thrown.Add(e.Exception.GetType().Name);
+            };
+
+            AppDomain.CurrentDomain.FirstChanceException += record;
+            try
+            {
+                try
+                {
+                    throw new InvalidOperationException("probe");
+                }
+                catch (InvalidOperationException)
+                {
+                }
+
+                // A runtime that does not raise the event would make the assertion pass.
+                if (thrown.Count == 0)
+                    TestRequirements.IgnoreEnvironment("This runtime does not raise AppDomain.FirstChanceException.");
+                thrown.Clear();
+
+                Store(jar, "https://example.com/", "sid=1; Path=/; Max-Age=99999999999999999999999", T0);
+            }
+            finally
+            {
+                AppDomain.CurrentDomain.FirstChanceException -= record;
+            }
+
+            Assert.IsEmpty(thrown);
+            Assert.AreEqual(1, jar.Count);
         }
 
         [Test]
