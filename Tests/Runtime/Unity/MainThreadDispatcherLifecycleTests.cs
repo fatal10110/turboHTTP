@@ -13,16 +13,13 @@ namespace TurboHTTP.Tests.UnityModule
     /// <summary>
     /// Dispatcher recovery: the queue keeps draining after <see cref="PlayerLoop.SetPlayerLoop"/>
     /// replaces the loop without the dispatcher hook (#966), and an unexpected destroy of the
-    /// dispatcher object is not terminal (#967). Frame waits are bounded so a regression fails
-    /// instead of hanging; the bound is far above the one or two frames the fixed code needs.
+    /// dispatcher object is not terminal (#967). Waits for queued work are bounded in time, not in
+    /// frames: headless player frames are so short that a worker may not have run after many of them (#1723).
     /// </summary>
     public class MainThreadDispatcherLifecycleTests
     {
         private const string HookTypeName = "PlayerLoopDispatchMarker";
-        private const int FrameBound = 10;
-
-        // MainThreadDispatcher.PlayerLoopCheckIntervalFrames (private).
-        private const int HookCheckIntervalFrames = 30;
+        private const float WaitBoundSeconds = 30f;
 
         [UnityTest]
         public IEnumerator PlayerLoopReplaced_WorkerDispatchStillCompletes_AndHookIsReinstalled()
@@ -48,18 +45,15 @@ namespace TurboHTTP.Tests.UnityModule
                 yield return new WaitUntil(() => enqueue.IsCompleted);
                 Assert.AreEqual(TaskStatus.RanToCompletion, enqueue.Status, enqueue.Exception?.ToString());
 
-                for (var i = 0; i < FrameBound && !work.IsCompleted; i++)
-                    yield return null;
+                yield return WaitWithinBound(() => work.IsCompleted);
 
                 Assert.AreEqual(TaskStatus.RanToCompletion, work.Status,
                     "worker-dispatched work drains after the PlayerLoop was replaced");
                 Assert.AreEqual(1, Volatile.Read(ref ran));
 
-                // The reinstall check runs at most once per PlayerLoopCheckIntervalFrames, and an
-                // earlier test may have left the next check up to that many frames away.
-                for (var i = 0; i < HookCheckIntervalFrames + FrameBound &&
-                                !ContainsHook(PlayerLoop.GetCurrentPlayerLoop()); i++)
-                    yield return null;
+                // The reinstall check runs at most once per MainThreadDispatcher.PlayerLoopCheckIntervalFrames,
+                // and an earlier test may have left the next check up to that many frames away.
+                yield return WaitWithinBound(() => ContainsHook(PlayerLoop.GetCurrentPlayerLoop()));
                 Assert.IsTrue(ContainsHook(PlayerLoop.GetCurrentPlayerLoop()),
                     "the dispatcher reinstalls its hook into the replaced loop");
             }
@@ -99,8 +93,7 @@ namespace TurboHTTP.Tests.UnityModule
                 Assert.IsNotNull(MainThreadDispatcher.Instance);
                 Assert.AreNotSame(old, MainThreadDispatcher.Instance);
 
-                for (var i = 0; i < FrameBound && !after.IsCompleted; i++)
-                    yield return null;
+                yield return WaitWithinBound(() => after.IsCompleted);
                 Assert.AreEqual(TaskStatus.RanToCompletion, after.Status, after.Exception?.ToString());
 
                 var fromWorker = Task.Run(() => MainThreadDispatcher.ExecuteAsync(() => { Interlocked.Increment(ref ran); }));
@@ -158,6 +151,14 @@ namespace TurboHTTP.Tests.UnityModule
                 MainThreadDispatcher.Configure(defaults);
                 RestoreLiveDispatcher(oldHost);
             }
+        }
+
+        // Ends when the condition holds or the bound passes; the caller asserts which.
+        private static IEnumerator WaitWithinBound(Func<bool> condition)
+        {
+            var deadline = Time.realtimeSinceStartup + WaitBoundSeconds;
+            while (!condition() && Time.realtimeSinceStartup < deadline)
+                yield return null;
         }
 
         private static void RestoreLiveDispatcher(GameObject oldHost)

@@ -19,6 +19,7 @@ namespace TurboHTTP.Tests.UnityModule
     public class UnityWebSocketReceiveCoroutineTests
     {
         private const int MaxFrames = 300;
+        private const float WaitBoundSeconds = 30f;
 
         [UnityTest]
         public IEnumerator StopCoroutine_ThenDispose_CancelsPendingReceive()
@@ -185,15 +186,19 @@ namespace TurboHTTP.Tests.UnityModule
                 yield return null;
 
                 LogAssert.Expect(LogType.Exception, new Regex(@"receive failed \(951 log\)"));
+                using var logged = new ErrorLogRecorder(includeWarnings: true);
                 Assert.IsTrue(fake.FailReceive(
                     new WebSocketException(WebSocketError.ConnectionClosed, "receive failed (951 log)")));
 
-                for (int frame = 0; frame < MaxFrames && !handle.IsDisposed; frame++)
-                    yield return null;
+                var deadline = Time.realtimeSinceStartup + WaitBoundSeconds;
+                yield return new WaitUntil(() =>
+                    (handle.IsDisposed && logged.Errors.Count != 0) || Time.realtimeSinceStartup > deadline);
 
                 Assert.IsTrue(handle.IsDisposed, "The failed receive ends the coroutine.");
                 Assert.IsFalse(handle.MoveNext());
-                LogAssert.NoUnexpectedReceived();
+                Assert.AreEqual(1, logged.Errors.Count,
+                    "the failure is logged once and nothing else: " + string.Join(" | ", logged.Errors));
+                StringAssert.Contains("receive failed (951 log)", logged.Errors[0]);
             }
             finally
             {
@@ -219,15 +224,16 @@ namespace TurboHTTP.Tests.UnityModule
                 yield return null;
 
                 var failure = new WebSocketException(WebSocketError.ConnectionClosed, "receive failed (951 callback)");
+                using var logged = new ErrorLogRecorder(includeWarnings: true);
                 Assert.IsTrue(fake.FailReceive(failure));
 
-                for (int frame = 0; frame < MaxFrames && errors.Count == 0; frame++)
-                    yield return null;
+                var deadline = Time.realtimeSinceStartup + WaitBoundSeconds;
+                yield return new WaitUntil(() => errors.Count != 0 || Time.realtimeSinceStartup > deadline);
 
                 Assert.AreEqual(1, errors.Count, "onError is called once.");
                 Assert.AreSame(failure, errors[0]);
                 Assert.IsTrue(handle.IsDisposed, "The failed receive ends the coroutine.");
-                LogAssert.NoUnexpectedReceived();
+                logged.AssertNone("the failure goes to onError only");
             }
             finally
             {

@@ -21,7 +21,7 @@ namespace TurboHTTP.Tests.UnityModule
     /// </summary>
     public class UnityWebSocketClientOptionsTests
     {
-        private const int MaxFrames = 300;
+        private const float WaitBoundSeconds = 30f;
 
         private GameObject _go;
         private UnityWebSocketClient _component;
@@ -208,8 +208,11 @@ namespace TurboHTTP.Tests.UnityModule
             yield return WaitFor(() => connect.IsCompleted);
 
             LogAssert.Expect(LogType.Exception, new Regex("listener failed \\(test\\)"));
+            using var logged = new ErrorLogRecorder();
             _clients[0].EmitClosed(WebSocketCloseCode.NormalClosure, "server done");
             yield return WaitFor(() => _closed.Count >= 2);
+            // The listener's exception is logged from a task continuation, which can run after OnClosed (#1720).
+            yield return WaitFor(() => logged.Errors.Exists(error => error.Contains("listener failed (test)")));
             yield return null;
             CollectionAssert.AreEqual(new[] { "event 1000", "1000:server done" }, _closed);
         }
@@ -244,10 +247,11 @@ namespace TurboHTTP.Tests.UnityModule
 
         private static IEnumerator WaitFor(Func<bool> condition)
         {
-            for (int frame = 0; frame < MaxFrames && !condition(); frame++)
+            var deadline = Time.realtimeSinceStartup + WaitBoundSeconds;
+            while (!condition() && Time.realtimeSinceStartup < deadline)
                 yield return null;
 
-            Assert.IsTrue(condition(), "Condition not reached within " + MaxFrames + " frames.");
+            Assert.IsTrue(condition(), "Condition not reached within " + WaitBoundSeconds + " s.");
         }
     }
 }
