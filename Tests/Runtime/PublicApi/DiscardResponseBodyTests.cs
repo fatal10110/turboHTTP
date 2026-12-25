@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -96,17 +95,15 @@ namespace TurboHTTP.Tests.PublicApi
             Assert.AreEqual(1, body.DisposeCount);
         }
 
-        private static IEnumerable<TimeSpan> OutOfRangeTimeouts()
+        // Ticks in [TestCase], not a TestCaseSource method: managed stripping at High removes a source method
+        // of this assembly that only nameof names (#1906).
+        [TestCase(0L)]
+        [TestCase(-TimeSpan.TicksPerMillisecond)] // Timeout.InfiniteTimeSpan
+        [TestCase((int.MaxValue + 1L) * TimeSpan.TicksPerMillisecond)]
+        [TestCase(long.MaxValue)] // TimeSpan.MaxValue
+        public void TimeoutOutOfRange_ThrowsBeforeTheBodyIsTouched(long timeoutTicks)
         {
-            yield return TimeSpan.Zero;
-            yield return Timeout.InfiniteTimeSpan;
-            yield return TimeSpan.FromMilliseconds((double)int.MaxValue + 1);
-            yield return TimeSpan.MaxValue;
-        }
-
-        [TestCaseSource(nameof(OutOfRangeTimeouts))]
-        public void TimeoutOutOfRange_ThrowsBeforeTheBodyIsTouched(TimeSpan timeout)
-        {
+            var timeout = TimeSpan.FromTicks(timeoutTicks);
             var body = new ProbeResponseBody(10);
 
             var error = AssertAsync.ThrowsAsync<ArgumentOutOfRangeException>(

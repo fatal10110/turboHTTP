@@ -43,6 +43,12 @@ Checks (all on git-tracked files):
             TestWait.UntilAsync, or drive the next deterministic step. A measurement window or a must-not-happen
             window with no observable event says so in a `// delay-ok: <reason>` comment on the line of the
             delay or the line above it
+  playerdata  no test data that an IL2CPP player changes (#1514, #1906): no string literal with a lone surrogate
+            (the player does not keep it; write `new string((char)0xD800, 1)`) in code that reaches a player, and no
+            [TestCase]/[Values] string under Tests/ that ends in a NUL (the player drops it; build the string at run
+            time). A NUL before another character survives. Not seen: a surrogate or NUL that reaches the attribute
+            through a named constant or is written unescaped. Not checked: a TestCaseSource method that stripping
+            removes, which text alone cannot tell from one it keeps
   native    every DllImport("__Internal") resolves to a native plugin under Plugins/, and on each player
             platform the plugin importer (platforms + define constraints) includes the plugin exactly when
             the managed #if guard compiles its callers (#176): a caller without the plugin fails the
@@ -57,7 +63,7 @@ Checks (all on git-tracked files):
   namespace  every namespace in Runtime/ and Editor/ C# is its owning assembly's name or a child of it
             (architecture.md "Namespaces are TurboHTTP.<Module>"), except the reasoned NAMESPACE_EXCEPTIONS (#809)
 
-Usage: Tools~/ci/check_repo.py [meta|asmdef|json|unitynunit|ignores|reflect|il2cppfilter|cecilconst|swallowedassert|delayassert|coreapi|native|docs|namespace ...]   (default: all)
+Usage: Tools~/ci/check_repo.py [meta|asmdef|json|unitynunit|ignores|reflect|il2cppfilter|cecilconst|playerdata|swallowedassert|delayassert|coreapi|native|docs|namespace ...]   (default: all)
 """
 import collections
 import json
@@ -508,9 +514,10 @@ def check_reflect(files):
 _PLAIN_CS = re.compile(r"""[^/"'@$]+""")
 
 
-def _blank_cs_literals(src):
+def _blank_cs_literals(src, literals=None):
     """Blanks comments, string and char literals (keeping newlines and offsets) so brace matching and
-    keyword searches only see code."""
+    keyword searches only see code. `literals` collects (offset, content) of every string literal that has
+    escapes (not the verbatim ones)."""
     out, i, n = [], 0, len(src)
     while i < n:
         plain = _PLAIN_CS.match(src, i)
@@ -556,6 +563,8 @@ def _blank_cs_literals(src):
                 elif src[j] == '"' and not depth:
                     break
                 j += 1
+            if literals is not None:
+                literals.append((i, src[i + (2 if interpolated else 1):j]))
             out.append(" " * (j + 1 - i))
             i = j + 1
             continue
@@ -664,6 +673,67 @@ def check_cecil_consts(files):
         for line, const_type, name in cecil_const_hazards(open(path, encoding="utf-8-sig").read()):
             errors.append(f"cecilconst: {f}:{line}: `const {const_type} {name}` crashes UnityLinker, so no IL2CPP player "
                           "builds (#1898); use an ordinary local, or cast null where it is passed")
+    return errors
+
+
+_CS_ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|x([0-9a-fA-F]{1,4})|(.))|([^\\])", re.S)
+# Only a source with one of these escapes can hold a lone surrogate or a NUL, so only those are tokenized.
+_PLAYER_DATA_PREFILTER = re.compile(r"\\(?:0|u0000|x0|u[dD][89a-fA-F]|x[dD][89a-fA-F]|U0000[dD])")
+_TEST_DATA_ATTRIBUTE = re.compile(r"[\[,]\s*(?:NUnit\.Framework\.)?(?:TestCase|Values)(?:Attribute)?\s*\(")
+
+
+def _string_code_points(content):
+    """The values of a regular string literal's content; other simple escapes keep their letter."""
+    for u, big_u, x, simple, plain in _CS_ESCAPE.findall(content):
+        digits = u or big_u or x
+        yield int(digits, 16) if digits else 0 if simple == "0" else ord(simple or plain)
+
+
+def _has_lone_surrogate(points):
+    high = False
+    for p in points:
+        if high != (0xDC00 <= p <= 0xDFFF):
+            return True
+        high = 0xD800 <= p <= 0xDBFF
+    return high
+
+
+def player_data_hazards(src):
+    """(line, kind) of every string literal an IL2CPP player changes: "surrogate" for a lone surrogate anywhere,
+    "nul" for a [TestCase]/[Values] string that ends in a NUL."""
+    if not _PLAYER_DATA_PREFILTER.search(src):
+        return []
+    literals = []
+    code = _blank_cs_literals(src, literals)
+    attributes = [(m.end(), _closing(code, m.end() - 1, "(", ")")) for m in _TEST_DATA_ATTRIBUTE.finditer(code)]
+    hazards = []
+    for offset, content in literals:
+        points = list(_string_code_points(content))
+        line = src.count("\n", 0, offset) + 1
+        if _has_lone_surrogate(points):
+            hazards.append((line, "surrogate"))
+        if points and points[-1] == 0 and any(start <= offset < end for start, end in attributes):
+            hazards.append((line, "nul"))
+    return hazards
+
+
+def check_player_data(files):
+    errors = []
+    for f in files:
+        # Editor tests never run in a player; the vendored code cannot be edited.
+        if not (f.startswith(("Runtime/", "Tests/", "Samples~/")) and f.endswith(".cs")) \
+                or f.startswith(("Tests/Editor/", "Runtime/Transport/BouncyCastle/Lib/")):
+            continue
+        path = os.path.join(ROOT, f)
+        if not os.path.exists(path):
+            continue
+        for line, kind in player_data_hazards(open(path, encoding="utf-8-sig").read()):
+            if kind == "surrogate":
+                errors.append(f"playerdata: {f}:{line}: a string literal does not keep a lone surrogate in an IL2CPP "
+                              "player; use new string((char)0xD800, 1) (#1906)")
+            elif f.startswith("Tests/"):
+                errors.append(f"playerdata: {f}:{line}: an IL2CPP player drops the NUL at the end of an attribute "
+                              "string; build the string at run time, \"...\" + (char)0 (#1906)")
     return errors
 
 
@@ -1301,12 +1371,13 @@ def check_namespaces(files):
 
 def main():
     wanted = sys.argv[1:] or ["meta", "asmdef", "json", "unitynunit", "ignores", "reflect", "il2cppfilter", "cecilconst",
-                              "swallowedassert", "delayassert", "coreapi", "native", "docs", "namespace"]
+                              "playerdata", "swallowedassert", "delayassert", "coreapi", "native", "docs", "namespace"]
     files = tracked()
     checks = {"meta": check_meta, "asmdef": check_asmdef, "json": check_json, "unitynunit": check_unity_nunit,
               "ignores": check_ignores,
               "reflect": check_reflect, "il2cppfilter": check_il2cpp_filters,
               "cecilconst": check_cecil_consts,
+              "playerdata": check_player_data,
               "swallowedassert": check_swallowed_assertions, "delayassert": check_delay_then_assert, "coreapi": check_core_api, "native": check_native, "docs": check_docs,
               "namespace": check_namespaces}
     errors = []

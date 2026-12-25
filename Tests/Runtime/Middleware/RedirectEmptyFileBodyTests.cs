@@ -72,6 +72,7 @@ namespace TurboHTTP.Tests.Middleware
                     using (var transport = new RawSocketTransport())
                     using (var request = new UHttpRequest(HttpMethod.POST, new Uri("http://127.0.0.1:" + port + "/")))
                     {
+                        TestHelpers.AllowLoopbackCleartext(request);
                         request.WithFileBody(_path);
                         var pipeline = new TestInterceptorPipeline(
                             new IHttpInterceptor[] { new RedirectInterceptor() }, transport);

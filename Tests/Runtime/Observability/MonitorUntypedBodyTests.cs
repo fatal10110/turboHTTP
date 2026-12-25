@@ -131,11 +131,17 @@ namespace TurboHTTP.Tests.Observability
         [TestCase("json", "a=1&b=2")]
         [TestCase(null, "The password=x is wrong")]
         [TestCase(null, "\u0001&password=x")]
-        [TestCase(null, "password=x\0")]
         [TestCase("text/plain", "password=x")]
         public void OtherBody_IsKept(string contentType, string body)
         {
             Assert.IsNull(Redact(body, contentType));
+        }
+
+        // Built at run time: an IL2CPP player drops a NUL at the end of an attribute string (#1906).
+        [Test]
+        public void BodyWithTrailingNul_IsKept()
+        {
+            Assert.IsNull(Redact("password=x" + (char)0, contentType: null));
         }
 
         // Null when the body is kept as it is.

@@ -38,7 +38,9 @@ namespace TurboHTTP.Tests.WebSocket
             using var connection = new WebSocketConnection();
 
             AssertFaulted<ArgumentNullException>(connection.SendTextAsync((string)null, CancellationToken.None));
-            AssertFaulted<ArgumentException>(connection.SendTextAsync("\uD800", CancellationToken.None));
+            // A lone high surrogate, built at run time: a string literal does not keep it in an IL2CPP player (#1906).
+            var loneSurrogate = new string((char)0xD800, 1);
+            AssertFaulted<ArgumentException>(connection.SendTextAsync(loneSurrogate, CancellationToken.None));
         }
 
         [Test]

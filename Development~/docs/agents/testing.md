@@ -67,11 +67,19 @@ in `tooling.md`.
   test fails only on iOS and Android players, and CI does not catch it: the default is true everywhere else.
 - Player-safe test data (#321): write files under `TestTempPath.Root` or `TestTempPath.NewDirectory`
   (`Tests/Runtime/Support/TestTempPath.cs`), never `Path.GetTempPath()`, which is the unwritable
-  `/data/local/tmp` in an Android player. Build NUL-containing strings at run time
-  (`TestCaseSource`): IL2CPP truncates attribute strings at a NUL. A member a test reaches by
+  `/data/local/tmp` in an Android player. A member a test reaches by
   reflection needs `[Preserve]` in its runtime assembly (a `link.xml` under `Tests/` is not read).
   Gate a test on a platform with `TestRequirements.IgnoreEnvironment` (`[env]` prefix), never by
   letting it fail.
+- Three kinds of test data do not survive an IL2CPP build, so the test fails only there, or passes
+  without testing its case (#1514, #1906):
+  - a NUL at the end of an attribute string is dropped: build the string at run time, `"x" + (char)0`
+    (in the test or in a `static readonly` source field);
+  - a lone surrogate in a string literal is not kept: `new string((char)0xD800, 1)`
+    (`check_repo.py playerdata` finds these two);
+  - managed stripping at High removed `TestCaseSource` methods that only `nameof` named, in
+    `TurboHTTP.Tests.PublicApi` (NUnit says "No arguments were provided"): use `[TestCase]` values
+    there, or `[Preserve]` the method. Nothing checks this one.
 - `AssertAsync.Run`/`ThrowsAsync` wait for the body with a bound (`AssertAsync.DefaultBound`,
   5 minutes; overloads take a shorter one) and fail with `AssertAsyncTimeoutException`, so a hung
   body fails one test instead of freezing the player run (#330). Direct
