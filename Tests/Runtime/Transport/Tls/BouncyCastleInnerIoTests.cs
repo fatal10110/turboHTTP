@@ -9,7 +9,7 @@ namespace TurboHTTP.Tests.Transport.Tls
 {
     /// <summary>
     /// #911: the handshake and every async read and write reach the inner stream through its Memory overloads,
-    /// so an inner stream that returns a pooled ValueTask (SaeaStream) is not wrapped in a Task per operation.
+    /// so an inner stream that returns a pooled ValueTask (SocketChannelStream) is not wrapped in a Task per operation.
     /// </summary>
     [TestFixture]
     public class BouncyCastleInnerIoTests

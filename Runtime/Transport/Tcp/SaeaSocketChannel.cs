@@ -57,7 +57,7 @@ namespace TurboHTTP.Transport.Tcp
     /// socket and its first receive dispatched to the stale job.
     /// </para>
     /// </remarks>
-    internal sealed class SaeaSocketChannel : IDisposable
+    internal sealed class SaeaSocketChannel : ISocketChannel
     {
         /// <summary>Minimum size of the pinned receive buffer.</summary>
         private const int ReceiveBufferSize = 16 * 1024;
@@ -560,6 +560,9 @@ namespace TurboHTTP.Transport.Tcp
 
         // ── Disposal ──────────────────────────────────────────────────────────
 
+        /// <summary><see cref="Dispose"/>, which never blocks: the socket is closed when the last operation ends.</summary>
+        public void BeginDispose() => Dispose();
+
         public void Dispose()
         {
             if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0)
@@ -684,19 +687,8 @@ namespace TurboHTTP.Transport.Tcp
 
         // ── Helpers ───────────────────────────────────────────────────────────
 
-        /// <summary>
-        /// Why an operation cannot start, or null. Cancellation wins over disposal: an already-cancelled
-        /// token surfaces as <see cref="OperationCanceledException"/> even when that cancellation disposed
-        /// the socket (#170).
-        /// </summary>
-        private Exception CancelledOrDisposed(CancellationToken ct)
-        {
-            if (ct.IsCancellationRequested)
-                return new OperationCanceledException(ct);
-            return Volatile.Read(ref _disposed) != 0
-                ? new ObjectDisposedException(nameof(SaeaSocketChannel))
-                : null;
-        }
+        private Exception CancelledOrDisposed(CancellationToken ct) =>
+            SocketChannelCancellation.Refusal(Volatile.Read(ref _disposed) != 0, nameof(SaeaSocketChannel), ct);
 
         private static Exception ConcurrentCall(string method) =>
             new InvalidOperationException($"SaeaSocketChannel does not support concurrent {method} calls.");

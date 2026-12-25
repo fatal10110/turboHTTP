@@ -55,7 +55,7 @@ namespace TurboHTTP.Transport.Tcp
     /// written (#838).
     /// </para>
     /// <para>
-    /// <b>Concurrency contract:</b> At most one concurrent <see cref="ReceiveAsync"/> and at
+    /// <b>Concurrency contract:</b> At most one concurrent receive and at
     /// most one concurrent <see cref="SendAsync"/> at a time. A second concurrent call to the
     /// same direction throws <see cref="InvalidOperationException"/>.
     /// </para>
@@ -85,7 +85,7 @@ namespace TurboHTTP.Transport.Tcp
     /// (a continuation of a completed operation runs inline there) never waits for itself (#840).
     /// </para>
     /// </remarks>
-    internal sealed class PollSelectSocketChannel : IDisposable
+    internal sealed class PollSelectSocketChannel : ISocketChannel
     {
         /// <summary>Size of the staging buffer for sends whose memory is not array-backed.</summary>
         private const int SendBufferSize = 16 * 1024;
@@ -106,9 +106,6 @@ namespace TurboHTTP.Transport.Tcp
         internal const int PollSliceUs = 20_000;
 
         private static int s_threadCounter;
-
-        private static readonly Action<object> s_beginDispose =
-            static state => ((PollSelectSocketChannel)state).BeginDispose();
 
         private readonly Socket _socket;
         private readonly byte[] _sendBuffer;
@@ -230,6 +227,35 @@ namespace TurboHTTP.Transport.Tcp
         // ── Public API ────────────────────────────────────────────────────────
 
         /// <summary>
+        /// Receives into <paramref name="buffer"/>: straight into its array, or through a pooled one when it has
+        /// none.
+        /// </summary>
+        /// <exception cref="InvalidOperationException">A receive is already in flight.</exception>
+        public ValueTask<int> ReceiveAsync(Memory<byte> buffer, CancellationToken ct)
+        {
+            return MemoryMarshal.TryGetArray((ReadOnlyMemory<byte>)buffer, out var segment)
+                ? ReceiveAsync(segment.Array, segment.Offset, segment.Count, ct)
+                : ReceiveThroughPooledArrayAsync(buffer, ct);
+        }
+
+        // The receive runs inside the try, so a refused one returns the array too.
+        private async ValueTask<int> ReceiveThroughPooledArrayAsync(Memory<byte> destination, CancellationToken ct)
+        {
+            byte[] array = ByteArrayPool.Rent(destination.Length);
+            try
+            {
+                // The pool may return a larger array: ask for no more than the destination holds (#842).
+                int received = await ReceiveAsync(array, 0, destination.Length, ct).ConfigureAwait(false);
+                array.AsMemory(0, received).CopyTo(destination);
+                return received;
+            }
+            finally
+            {
+                ByteArrayPool.Return(array);
+            }
+        }
+
+        /// <summary>
         /// Receives up to <paramref name="count"/> bytes straight into <paramref name="buffer"/>.
         /// Returns bytes read (0 = graceful close). Usually completes synchronously when the kernel
         /// already has data, the end of stream or an error; the caller must leave the range alone until
@@ -304,7 +330,7 @@ namespace TurboHTTP.Transport.Tcp
 
             // Cancellation begins the dispose: shut down, wake the poll thread, let it close (#846).
             TestHookBeforeRegister?.Invoke();
-            var reg = ct.Register(s_beginDispose, this);
+            var reg = SocketChannelCancellation.DisposeOnCancel(this, ct);
             return WrapWithCancellationCleanup(vt, reg, ct);
         }
 
@@ -338,8 +364,8 @@ namespace TurboHTTP.Transport.Tcp
                 {
                     TestHookSendFailing?.Invoke();
                     lock (_sendLock) { _sendBusy = false; }
-                    if (IsLostToCancellation(ex, ct))
-                        throw new OperationCanceledException("Socket I/O was cancelled.", ex, ct);
+                    if (SocketChannelCancellation.Wins(ex, ct))
+                        throw SocketChannelCancellation.Cancelled(ex, ct);
                     ThrowMapped(DisposedFailure(ex), ct);
                 }
 
@@ -364,7 +390,7 @@ namespace TurboHTTP.Transport.Tcp
                 return vt;
 
             TestHookBeforeRegister?.Invoke();
-            var reg = ct.Register(s_beginDispose, this);
+            var reg = SocketChannelCancellation.DisposeOnCancel(this, ct);
             return WrapSendWithCancellationCleanup(vt, reg, ct);
         }
 
@@ -807,7 +833,7 @@ namespace TurboHTTP.Transport.Tcp
         /// disposed, shuts the socket down so a pending poll ends at once with the descriptor still
         /// open, and wakes an idle poll thread. The poll thread closes the socket on its way out.
         /// </summary>
-        private void BeginDispose()
+        public void BeginDispose()
         {
             if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0)
                 return;
@@ -818,16 +844,12 @@ namespace TurboHTTP.Transport.Tcp
 
         // ── Helpers ───────────────────────────────────────────────────────────
 
-        /// <summary>
-        /// Cancellation wins over disposal: a token that is already cancelled surfaces as
-        /// <see cref="OperationCanceledException"/> even when that cancellation already disposed
-        /// the socket (#170).
-        /// </summary>
         private void ThrowIfCancelledOrDisposed(CancellationToken ct)
         {
-            ct.ThrowIfCancellationRequested();
-            if (Volatile.Read(ref _disposed) != 0)
-                throw new ObjectDisposedException(nameof(PollSelectSocketChannel));
+            var refusal = SocketChannelCancellation.Refusal(
+                Volatile.Read(ref _disposed) != 0, nameof(PollSelectSocketChannel), ct);
+            if (refusal != null)
+                throw refusal;
         }
 
         /// <summary>
@@ -852,7 +874,7 @@ namespace TurboHTTP.Transport.Tcp
                 return ex;
 
             return ct.IsCancellationRequested
-                ? new OperationCanceledException("Socket I/O was cancelled.", ex, ct)
+                ? SocketChannelCancellation.Cancelled(ex, ct)
                 : new OperationCanceledException("Socket I/O was cancelled (socket disposed or aborted).", ex);
         }
 
@@ -880,9 +902,9 @@ namespace TurboHTTP.Transport.Tcp
                 ThrowIfResultLostToCancellation(ct);
                 return received;
             }
-            catch (Exception ex) when (IsLostToCancellation(ex, ct))
+            catch (Exception ex) when (SocketChannelCancellation.Wins(ex, ct))
             {
-                throw new OperationCanceledException("Socket I/O was cancelled.", ex, ct);
+                throw SocketChannelCancellation.Cancelled(ex, ct);
             }
             finally { reg.Dispose(); }
         }
@@ -895,9 +917,9 @@ namespace TurboHTTP.Transport.Tcp
                 await task.ConfigureAwait(false);
                 ThrowIfResultLostToCancellation(ct);
             }
-            catch (Exception ex) when (IsLostToCancellation(ex, ct))
+            catch (Exception ex) when (SocketChannelCancellation.Wins(ex, ct))
             {
-                throw new OperationCanceledException("Socket I/O was cancelled.", ex, ct);
+                throw SocketChannelCancellation.Cancelled(ex, ct);
             }
             finally { reg.Dispose(); }
         }
@@ -909,12 +931,9 @@ namespace TurboHTTP.Transport.Tcp
         /// </summary>
         private static void ThrowIfResultLostToCancellation(CancellationToken ct)
         {
-            if (ct.IsCancellationRequested)
-                throw new OperationCanceledException("Socket I/O was cancelled.", ct);
+            if (SocketChannelCancellation.Wins(null, ct))
+                throw SocketChannelCancellation.Cancelled(null, ct);
         }
-
-        private static bool IsLostToCancellation(Exception ex, CancellationToken ct) =>
-            ct.IsCancellationRequested && !(ex is OperationCanceledException oce && oce.CancellationToken == ct);
     }
 
     // ── PollSelectSource ──────────────────────────────────────────────────────

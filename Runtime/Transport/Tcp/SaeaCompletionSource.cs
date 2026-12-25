@@ -70,8 +70,8 @@ namespace TurboHTTP.Transport.Tcp
         /// Makes the operation's token dispose <paramref name="channel"/>. The calling thread holds the
         /// claim; a token that is already cancelled disposes the channel inline.
         /// </summary>
-        internal void RegisterCancellation(SaeaSocketChannel channel)
-            => _registration = _token.Register(static state => ((SaeaSocketChannel)state).Dispose(), channel);
+        internal void RegisterCancellation(ISocketChannel channel)
+            => _registration = SocketChannelCancellation.DisposeOnCancel(channel, _token);
 
         /// <summary>True once the operation's token is cancelled. Only for the claim's holder.</summary>
         internal bool IsCancellationRequested => _token.IsCancellationRequested;
@@ -83,17 +83,13 @@ namespace TurboHTTP.Transport.Tcp
         internal bool TryClaim() => Interlocked.CompareExchange(ref _claimed, 1, 0) == 0;
 
         /// <summary>
-        /// Decides the outcome of the claimed operation and drops its token registration. Cancellation wins:
-        /// once the token is cancelled its registration disposes the channel, so the socket call throws
-        /// <see cref="ObjectDisposedException"/> or reports an abort (#170), another error lost the race to
-        /// it (#415), and so did a result (#1526). All of them become an
-        /// <see cref="OperationCanceledException"/> with that token. Returns null for a result.
+        /// Decides the outcome of the claimed operation and drops its token registration. Cancellation wins over
+        /// every failure and over a result (<see cref="SocketChannelCancellation.Wins"/>). Returns null for a result.
         /// </summary>
         internal Exception Settle(Exception failure)
         {
-            if (_token.IsCancellationRequested &&
-                !(failure is OperationCanceledException oce && oce.CancellationToken == _token))
-                failure = new OperationCanceledException("Socket I/O was cancelled.", failure, _token);
+            if (SocketChannelCancellation.Wins(failure, _token))
+                failure = SocketChannelCancellation.Cancelled(failure, _token);
 
             // Waits for a callback running on another thread, which only disposes the channel; a dispose
             // running inside the callback itself does not wait.

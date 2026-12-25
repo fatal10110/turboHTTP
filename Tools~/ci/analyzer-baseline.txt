@@ -18,13 +18,6 @@ RS0030|Runtime/Core/Pipeline/DispatchCompletion.cs|task.GetAwaiter().GetResult()
 # ResponseBodyStream.ReadSynchronously: the synchronous Stream.Read/Read(Span) bridge to ReadAsync. With a
 # SynchronizationContext or a non-default TaskScheduler current it starts the read on the thread pool first (#555).
 RS0030|Runtime/Core/ResponseBodyStream.cs|return pending.GetAwaiter().GetResult();
-# PollSelectStream/SaeaStream: synchronous Stream.Read/Write overrides. The transport's own paths are async; only the
-# synchronous Read/Write/Dispose (close_notify) of BouncyCastleTlsStream reach them, never its handshake (#169,
-# BouncyCastleHandshakeThreadPoolTests asserts no sync I/O there).
-RS0030|Runtime/Transport/Tcp/PollSelectStream.cs|=> ReadAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
-RS0030|Runtime/Transport/Tcp/PollSelectStream.cs|=> WriteAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
-RS0030|Runtime/Transport/Tcp/SaeaStream.cs|=> ReadAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
-RS0030|Runtime/Transport/Tcp/SaeaStream.cs|=> WriteAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
 # AudioClipHandler (#876): the one allowed UnityWebRequest use. It decodes an already downloaded body from a local
 # file:// temp file (AudioClipHandler.cs, new Uri(lease.Path)) with UnityWebRequestMultimedia; no HTTP request goes through it.
 RS0030|Runtime/Unity/AudioClipHandler.cs|if (request.downloadHandler is DownloadHandlerAudioClip downloadHandler)

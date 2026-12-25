@@ -27,6 +27,11 @@ namespace TurboHTTP.Transport.Tcp
         public Socket Socket { get; }
 
         /// <summary> Gets the active network or TLS stream. </summary>
+        /// <remarks>
+        /// Use the asynchronous overloads. With <see cref="SocketIoMode.Saea"/> and
+        /// <see cref="SocketIoMode.PollSelect"/> the synchronous <c>Read</c> and <c>Write</c> throw
+        /// <see cref="NotSupportedException"/>.
+        /// </remarks>
         public Stream Stream { get; internal set; }
 
         /// <summary> Gets the target hostname. </summary>
@@ -139,8 +144,8 @@ namespace TurboHTTP.Transport.Tcp
         }
 
         /// <summary>
-        /// Dispose Stream only. The base stream owns the socket (HoldingNetworkStream, SaeaStream or
-        /// PollSelectStream) and SslStream/BouncyCastle do not leave the inner stream open, so the
+        /// Dispose Stream only. The base stream owns the socket (HoldingNetworkStream or
+        /// SocketChannelStream) and SslStream/BouncyCastle do not leave the inner stream open, so the
         /// disposal chain handles everything: TLS stream -> base stream -> Socket. Nothing else
         /// disposes <see cref="Socket"/>: HoldingNetworkStream keeps the handle until a read pending at
         /// disposal ended (#384).
@@ -1359,17 +1364,17 @@ namespace TurboHTTP.Transport.Tcp
                 Nat64Cache).ConfigureAwait(false);
 
             // Build the base stream based on the configured socket I/O mode.
-            // All three streams own and close the socket when disposed (the hold of
+            // Both stream types own and close the socket when disposed (the hold of
             // HoldingNetworkStream, or channel ownership). HoldingNetworkStream releases the handle
             // only once a read pending at disposal ended (#384).
             Stream stream;
             switch (_socketIoMode)
             {
                 case SocketIoMode.Saea:
-                    stream = new SaeaStream(new SaeaSocketChannel(socket));
+                    stream = new SocketChannelStream(new SaeaSocketChannel(socket));
                     break;
                 case SocketIoMode.PollSelect:
-                    stream = new PollSelectStream(new PollSelectSocketChannel(socket));
+                    stream = new SocketChannelStream(new PollSelectSocketChannel(socket));
                     break;
                 default: // NetworkStream
                     stream = new HoldingNetworkStream(socket);

@@ -19,7 +19,7 @@ namespace TurboHTTP.Tests.Transport
             {
                 const string payload = "saea-fallback";
                 await VerifyReadIntoNonArrayMemoryAsync(
-                    socket => new SaeaStream(new SaeaSocketChannel(socket)),
+                    socket => new SocketChannelStream(new SaeaSocketChannel(socket)),
                     payload);
             });
         }
@@ -31,7 +31,7 @@ namespace TurboHTTP.Tests.Transport
             {
                 const string payload = "poll-fallback";
                 await VerifyReadIntoNonArrayMemoryAsync(
-                    socket => new PollSelectStream(new PollSelectSocketChannel(socket)),
+                    socket => new SocketChannelStream(new PollSelectSocketChannel(socket)),
                     payload);
             });
         }

@@ -121,7 +121,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 async (provider, port) =>
                 {
                     var channel = await BouncyCastleStreamHarness.ConnectSaeaAsync(port);
-                    using var secure = await BouncyCastleStreamHarness.HandshakeAsync(provider, new SaeaStream(channel));
+                    using var secure = await BouncyCastleStreamHarness.HandshakeAsync(provider, new SocketChannelStream(channel));
                     Assert.AreEqual(1, await secure.ReadAsync(new byte[SyncBytes], 0, SyncBytes));
                     section(secure);
                 });

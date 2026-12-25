@@ -111,7 +111,7 @@ namespace TurboHTTP.Tests.Transport
                 {
                     using var pair = await LoopbackPair.CreateAsync().ConfigureAwait(false);
                     var channel = new SaeaSocketChannel(pair.Client);
-                    using var stream = new SaeaStream(channel);
+                    using var stream = new SocketChannelStream(channel);
                     prepare?.Invoke(channel);
                     using var cts = new CancellationTokenSource();
                     var token = cancellable ? cts.Token : CancellationToken.None;
@@ -135,7 +135,7 @@ namespace TurboHTTP.Tests.Transport
             {
                 using var pair = await LoopbackPair.CreateAsync(bufferSize: 64 * 1024).ConfigureAwait(false);
                 var channel = new SaeaSocketChannel(pair.Client);
-                using var stream = new SaeaStream(channel);
+                using var stream = new SocketChannelStream(channel);
                 prepare?.Invoke(channel);
                 using var cts = new CancellationTokenSource();
                 var token = cancellable ? cts.Token : CancellationToken.None;
@@ -162,7 +162,7 @@ namespace TurboHTTP.Tests.Transport
         }
 
         private static async Task ReadAsync(
-            Socket peer, byte[] message, SaeaStream stream, byte[] target, CancellationToken token, int count)
+            Socket peer, byte[] message, SocketChannelStream stream, byte[] target, CancellationToken token, int count)
         {
             for (int i = 0; i < count; i++)
             {
@@ -178,7 +178,7 @@ namespace TurboHTTP.Tests.Transport
         }
 
         private static async Task WriteAsync(
-            Socket peer, byte[] sink, SaeaStream stream, byte[] message, CancellationToken token, int count)
+            Socket peer, byte[] sink, SocketChannelStream stream, byte[] message, CancellationToken token, int count)
         {
             for (int i = 0; i < count; i++)
             {

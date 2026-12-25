@@ -270,6 +270,8 @@ namespace TurboHTTP.Transport.BouncyCastle
             return last;
         }
 
+        // The synchronous Read and Write need an inner stream that has them. SocketChannelStream (SAEA and poll/select
+        // modes) has not: they throw its NotSupportedException, and the connection cannot send after such a Write.
         public override int Read(byte[] buffer, int offset, int count)
         {
             CheckBufferArguments(buffer, offset, count);
@@ -375,8 +377,8 @@ namespace TurboHTTP.Transport.BouncyCastle
         {
             if (disposing && Interlocked.Exchange(ref _disposed, 1) == 0)
             {
-                // #910: never block on the inner write (on SaeaStream/PollSelectStream a sync
-                // Write is sync-over-async). The close_notify write is started asynchronously;
+                // #910: never block on the inner write (and SocketChannelStream has no
+                // synchronous Write). The close_notify write is started asynchronously;
                 // it usually completes inline. Otherwise the hand-off owns the inner stream and
                 // disposes it when the write ends or at CloseNotifyDrainTimeout, whichever is first.
                 Task drain = StartCloseNotify();

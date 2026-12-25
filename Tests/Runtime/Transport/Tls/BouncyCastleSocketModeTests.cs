@@ -85,9 +85,9 @@ namespace TurboHTTP.Tests.Transport.Tls
             switch (mode)
             {
                 case "Saea":
-                    return new SaeaStream(new SaeaSocketChannel(socket));
+                    return new SocketChannelStream(new SaeaSocketChannel(socket));
                 case "PollSelect":
-                    return new PollSelectStream(new PollSelectSocketChannel(socket));
+                    return new SocketChannelStream(new PollSelectSocketChannel(socket));
                 default:
                     return new NetworkStream(socket, ownsSocket: false);
             }
