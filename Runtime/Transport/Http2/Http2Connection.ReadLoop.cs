@@ -1571,21 +1571,15 @@ namespace TurboHTTP.Transport.Http2
             }
 
             // Another path (a cancellation, a finished upload) may have ended the stream meanwhile.
-            if (!TryRemoveActiveStream(frame.StreamId, out stream))
+            bool removed = http11Required
+                ? TryRemoveHttp11RequiredStream(frame.StreamId, out stream)
+                : TryRemoveActiveStream(frame.StreamId, out stream);
+            if (!removed)
                 return;
-
-            if (http11Required)
-            {
-                lock (_streamCreateLock)
-                {
-                    MarkHttp11RequiredLocked();
-                    PumpAdmissionWaitersLocked();
-                }
-            }
 
             FailStreamUnderLease(frame.StreamId, stream, refusal ?? new UHttpException(error));
 
-            // The stream left before the connection was marked, so nothing else closes an idle one.
+            // TryRemoveHttp11RequiredStream leaves the close of an idle connection to this point.
             if (http11Required)
                 TryCompleteDrain(inline: true);
         }
