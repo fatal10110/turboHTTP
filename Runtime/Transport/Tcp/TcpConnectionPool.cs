@@ -478,6 +478,12 @@ namespace TurboHTTP.Transport.Tcp
         private readonly int _maxConnectionsPerHost;
         private readonly int _maxConnectionsPerProxy;
         private readonly TimeSpan _connectionIdleTimeout;
+
+        /// <summary>
+        /// <see cref="ConnectionPoolOptions.ConnectionIdleTimeout"/> of this pool; the transport's HTTP/2
+        /// connections, which leave the pool when they are created, use it too (#717).
+        /// </summary>
+        internal TimeSpan ConnectionIdleTimeout => _connectionIdleTimeout;
         private readonly TlsBackend _tlsBackend;
         // Test seam: replaces TlsProviderSelector.ResolveProvider when set (internal ctor only); also
         // reached by CONNECT tunnel handshakes through ResolveTlsProvider (#918).

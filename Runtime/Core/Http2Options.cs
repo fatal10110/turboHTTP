@@ -26,7 +26,7 @@ namespace TurboHTTP.Core
         internal const int DefaultMaxConnectionsPerOrigin = 1;
         internal static readonly TimeSpan DefaultPingInterval = TimeSpan.FromSeconds(30);
         internal static readonly TimeSpan DefaultPingTimeout = TimeSpan.FromSeconds(10);
-        internal static readonly TimeSpan DefaultReuseProbeIdleThreshold = TimeSpan.Zero;
+        internal static readonly TimeSpan DefaultReuseProbeIdleThreshold = PlatformConfig.RecommendedReuseProbeIdleThreshold;
 
         private bool _enabled = true;
         private bool _enablePush; // RFC 9113 Section 8.4: push is refused, so it is not advertised (#520)
@@ -283,14 +283,16 @@ namespace TurboHTTP.Core
         }
 
         /// <summary>
-        /// Optional PING probe before an idle connection is reused (RFC 9113 Section 6.7). When greater
+        /// PING probe before an idle connection is reused (RFC 9113 Section 6.7). When greater
         /// than zero, a request about to use a connection that has received no frame for at least this
         /// long first sends one PING and waits up to <see cref="PingTimeout"/> for the ACK (any other
         /// inbound frame in that time also proves the peer alive). Concurrent requests share one probe.
         /// Without an answer the connection is closed and the request is sent on a fresh connection
-        /// instead of failing (a request body that cannot be replayed fails with a network error).
-        /// Defaults to <see cref="TimeSpan.Zero"/>, which disables the probe: PINGs on idle connections
-        /// cost battery, and frequent PINGs may be treated as abuse by the peer (RFC 9113 Section 10.5).
+        /// instead of failing. Defaults to 15 seconds on iOS/Android players, where a network change or a
+        /// carrier NAT drops idle connections without a sign, and to <see cref="TimeSpan.Zero"/>, which
+        /// disables the probe, in the Editor and on desktop. A value set here, zero included, replaces the
+        /// platform default. The probe costs the request one round trip, and frequent PINGs may be treated as
+        /// abuse by the peer (RFC 9113 Section 10.5), so avoid very small values.
         /// </summary>
         public TimeSpan ReuseProbeIdleThreshold
         {

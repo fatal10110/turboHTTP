@@ -164,7 +164,7 @@ namespace TurboHTTP.Transport
             // connections being created (the manager hands its options to every new connection) nor
             // races their reads. Every HTTP/2 setting below is read from this copy.
             var h2Options = http2Options.Clone();
-            _h2Manager = new Http2ConnectionManager(h2Options, _streamingOptions);
+            _h2Manager = new Http2ConnectionManager(h2Options, _streamingOptions, _pool.ConnectionIdleTimeout);
             _http2Enabled = h2Options.Enabled;
             // Also true once the origin requires HTTP/1.1 (#707): the caller looks again and dials for it.
             _h2UsableAfterPermitWait = (h, p) =>
@@ -347,7 +347,8 @@ namespace TurboHTTP.Transport
         /// failure before the response started only for idempotent methods (RFC 9110 Section 9.2.2) and
         /// once. A failure with HTTP_1_1_REQUIRED (#707) follows the same method rule whatever
         /// <paramref name="attempt"/> is: its replay goes over HTTP/1.1, so it cannot fail that way again.
-        /// All need a body that can be sent again.
+        /// All need a body that can be sent again, or one the refused attempt never opened (a request that met a
+        /// connection closing after its idle timeout is never lost, #717).
         /// </summary>
         internal static bool ShouldRetryH2Request(
             Http2RetryableRequestException failure,
@@ -357,7 +358,8 @@ namespace TurboHTTP.Transport
         {
             if (failure == null ||
                 ct.IsCancellationRequested ||
-                request.Content.Replayability == RequestBodyReplayability.NonReplayable)
+                (!failure.RequestBodyUnused &&
+                 request.Content.Replayability == RequestBodyReplayability.NonReplayable))
             {
                 return false;
             }

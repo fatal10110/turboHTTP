@@ -33,6 +33,14 @@ namespace TurboHTTP.Transport.Http2
         /// <summary>The timestamp ticks of a duration, rounded up: 0 only for zero or less.</summary>
         internal static long ToTimestampTicks(TimeSpan duration) => ToTimestampTicks(duration.TotalMilliseconds);
 
+        /// <summary>
+        /// The delay that covers <paramref name="timestampTicks"/> in whole milliseconds, rounded up: at least 1
+        /// and at most what <c>Task.Delay</c> takes, so a longer wait needs another look.
+        /// </summary>
+        internal static TimeSpan ToDelay(long timestampTicks) =>
+            TimeSpan.FromMilliseconds(Math.Min(int.MaxValue,
+                Math.Max(1, Math.Ceiling(timestampTicks / TimestampTicksPerMillisecond))));
+
         private static long ToTimestampTicks(double milliseconds)
         {
             if (milliseconds <= 0)

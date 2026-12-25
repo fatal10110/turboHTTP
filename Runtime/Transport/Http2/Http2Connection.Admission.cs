@@ -48,8 +48,18 @@ namespace TurboHTTP.Transport.Http2
             if (!_activeStreams.TryRemove(streamId, out stream))
                 return false;
 
-            Interlocked.Decrement(ref _openStreamCount);
+            UncountActiveStream();
             return true;
+        }
+
+        /// <summary>
+        /// The only decrement of the count, after a stream left <see cref="_activeStreams"/>. The idle period
+        /// starts first, so whoever sees no open stream also sees when the last one ended (#717).
+        /// </summary>
+        private void UncountActiveStream()
+        {
+            RecordIdleSince();
+            Interlocked.Decrement(ref _openStreamCount);
         }
 
         /// <summary>
@@ -71,12 +81,15 @@ namespace TurboHTTP.Transport.Http2
         private bool IsDraining => _goawayReceived || _streamIdsExhausted || _http11Required;
 
         private bool AcceptsNewStreamsCore() =>
-            !_goawayReceived && !_streamIdsExhausted && !_http11Required && !_cts.IsCancellationRequested;
+            !_goawayReceived && !_streamIdsExhausted && !_http11Required && !_idleTimedOut &&
+            !_cts.IsCancellationRequested;
 
-        private UHttpException CreateNotAcceptingException()
+        private UHttpException CreateNotAcceptingException(bool requestBodyUnused)
         {
             string reason;
-            if (_cts.IsCancellationRequested)
+            if (_idleTimedOut)
+                reason = "HTTP/2 connection was closed after its idle timeout";
+            else if (_cts.IsCancellationRequested)
                 reason = "HTTP/2 connection is closed";
             else if (_goawayReceived)
                 reason = $"HTTP/2 connection received GOAWAY (error={(Http2ErrorCode)Volatile.Read(ref _goawayErrorCode)})";
@@ -88,7 +101,8 @@ namespace TurboHTTP.Transport.Http2
             return new Http2RetryableRequestException(
                 new UHttpError(UHttpErrorType.NetworkError, reason + "; the request was not sent"),
                 requestNotProcessed: true,
-                http11Required: _http11Required);
+                http11Required: _http11Required,
+                requestBodyUnused: requestBodyUnused);
         }
 
         /// <summary>
@@ -157,7 +171,7 @@ namespace TurboHTTP.Transport.Http2
             lock (_streamCreateLock)
             {
                 if (!AcceptsNewStreamsCore())
-                    throw CreateNotAcceptingException();
+                    throw CreateNotAcceptingException(requestBodyUnused: true);
 
                 // Count first, then read the open-stream count: a concurrent removal either is seen by
                 // FreeStreamSlotsLocked or sees the count in OnActiveStreamRemoved (no lost wakeup).
@@ -195,7 +209,7 @@ namespace TurboHTTP.Transport.Http2
             }
 
             if (!admitted)
-                throw CreateNotAcceptingException();
+                throw CreateNotAcceptingException(requestBodyUnused: true);
         }
 
         private void CancelAdmissionWaiter(LinkedListNode<TaskCompletionSource<bool>> node, CancellationToken ct)

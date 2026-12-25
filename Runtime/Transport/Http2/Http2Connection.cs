@@ -228,13 +228,14 @@ namespace TurboHTTP.Transport.Http2
             !_readLoopTask.IsCompleted;
 
         /// <summary>
-        /// True when new requests may be dispatched here: alive, no GOAWAY or HTTP_1_1_REQUIRED received and
-        /// stream ids left.
+        /// True when new requests may be dispatched here: alive, no GOAWAY or HTTP_1_1_REQUIRED received,
+        /// stream ids left and not closing after its idle timeout.
         /// </summary>
         public bool AcceptsNewStreams =>
             !_goawayReceived &&
             !_streamIdsExhausted &&
             !_http11Required &&
+            !_idleTimedOut &&
             IsAlive;
 
         /// <summary>
@@ -268,13 +269,15 @@ namespace TurboHTTP.Transport.Http2
         /// <summary>
         /// Creates a connection over <paramref name="stream"/>, which it owns from here on.
         /// <paramref name="testTuning"/> replaces internal limits and timers in tests only; the
-        /// transport always passes null.
+        /// transport always passes null. A connection without open streams closes itself after
+        /// <paramref name="connectionIdleTimeout"/> (#717); zero, the default, never does.
         /// </summary>
         public Http2Connection(
             Stream stream,
             Http2Options options,
             StreamingOptions streamingOptions,
-            TestTuning testTuning = null)
+            TestTuning testTuning = null,
+            TimeSpan connectionIdleTimeout = default)
         {
             if (options == null)
             {
@@ -318,6 +321,7 @@ namespace TurboHTTP.Transport.Http2
                 : DefaultMaintenanceInterval;
             _timerDelay = testTuning?.TimerDelay ?? s_systemDelay;
             _timerClock = testTuning?.TimerClock ?? s_systemClock;
+            _connectionIdleTicks = Http2MonotonicClock.ToTimestampTicks(connectionIdleTimeout);
             _pingInterval = options.PingInterval;
             _pingTimeout = options.PingTimeout;
             _reuseProbeIdleTicks = Http2MonotonicClock.ToTimestampTicks(options.ReuseProbeIdleThreshold);
@@ -417,9 +421,13 @@ namespace TurboHTTP.Transport.Http2
             // 3. Start the background tasks, all owned by the connection (CollectBackgroundTasks). Under the
             // monitor FailAllStreams takes: a read loop that fails at once disposes the connection only after
             // every task is recorded. None of them ends with ct, the request that dialed the connection. The
-            // maintenance and keep-alive loops start with the first stream (StartStreamTimersLocked).
+            // maintenance and keep-alive loops start with the first stream (StartStreamTimersLocked); with an idle
+            // timeout the maintenance loop starts here, so a connection that never gets a stream is closed too.
+            RecordIdleSince();
             lock (_streamCreateLock)
             {
+                if (_connectionIdleTicks != 0)
+                    StartMaintenanceLocked();
                 _readLoopTask = Task.Run(() => ReadLoopAsync(connectionToken), CancellationToken.None);
                 _settingsAckTask = Task.Run(WatchSettingsAckAsync, CancellationToken.None);
             }
@@ -541,8 +549,9 @@ namespace TurboHTTP.Transport.Http2
                     {
                         // GOAWAY is applied under this monitor: a stream is either refused here (never
                         // sent, so retryable for any method) or registered before HandleGoAwayFrame scans.
+                        // An idle close never gets here: the reserved slot keeps the connection.
                         if (!AcceptsNewStreamsCore())
-                            throw CreateNotAcceptingException();
+                            throw CreateNotAcceptingException(requestBodyUnused: false);
 
                         // The slot was reserved against the limit in force then; a SETTINGS frame applied
                         // since may have lowered it (RFC 9113 Section 5.1.2). Opening the stream anyway

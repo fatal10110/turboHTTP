@@ -39,14 +39,16 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Http2Options options = null,
                 StreamingOptions streamingOptions = null,
                 Func<Stream, Stream> wrapClientStream = null,
-                Http2Connection.TestTuning testTuning = null)
+                Http2Connection.TestTuning testTuning = null,
+                TimeSpan connectionIdleTimeout = default)
         {
             var duplex = CreateDuplex();
             var conn = new Http2Connection(
                 wrapClientStream != null ? wrapClientStream(duplex.ClientStream) : duplex.ClientStream,
                 options ?? new Http2Options(),
                 streamingOptions ?? new StreamingOptions(),
-                testTuning);
+                testTuning,
+                connectionIdleTimeout);
             var scope = _connectionScopes.Track(new Http2ConnectionScope(conn, duplex));
 
             var serverCodec = new Http2FrameCodec(duplex.ServerStream);

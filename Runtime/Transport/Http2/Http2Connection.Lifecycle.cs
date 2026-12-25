@@ -24,7 +24,7 @@ namespace TurboHTTP.Transport.Http2
                 {
                     // Not sent: the request may be replayed on a fresh connection (RFC 9113 Section 5.1.1).
                     _streamIdsExhausted = true;
-                    throw CreateNotAcceptingException();
+                    throw CreateNotAcceptingException(requestBodyUnused: false);
                 }
 
                 int next = current + 2;
@@ -104,7 +104,7 @@ namespace TurboHTTP.Transport.Http2
                 return false;
             }
 
-            Interlocked.Decrement(ref _openStreamCount);
+            UncountActiveStream();
             OnActiveStreamRemoved();
             Volatile.Read(ref TestHookAfterActiveStreamRemoved)?.Invoke(streamId);
             return true;
@@ -649,7 +649,7 @@ namespace TurboHTTP.Transport.Http2
 
         private Task CollectBackgroundTasks()
         {
-            var tasks = new List<Task>(4);
+            var tasks = new List<Task>(5);
             // Under the lock the timer loops start and stop under. _cts is cancelled, so none starts after this.
             lock (_streamCreateLock)
             {
@@ -661,6 +661,8 @@ namespace TurboHTTP.Transport.Http2
                     tasks.Add(_keepAliveTask);
                 if (_maintenanceTask != null)
                     tasks.Add(_maintenanceTask);
+                if (_idleCloseTask != null)
+                    tasks.Add(_idleCloseTask);
             }
 
             return tasks.Count == 0

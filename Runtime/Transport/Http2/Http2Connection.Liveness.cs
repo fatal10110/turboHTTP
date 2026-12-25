@@ -26,7 +26,8 @@ namespace TurboHTTP.Transport.Http2
         private int _inboundFrameCount;
         private Task<LivenessCycleResult> _activeProbe; // Interlocked / Volatile
 
-        // Idle-reuse probe (Http2Options.ReuseProbeIdleThreshold, off when 0). Stopwatch ticks, written
+        // Idle-reuse probe (Http2Options.ReuseProbeIdleThreshold: on by default on iOS/Android players only, #717;
+        // off when 0). Stopwatch ticks, written
         // by the read loop on every inbound frame while the probe is enabled; a long, so Interlocked only.
         private readonly long _reuseProbeIdleTicks;
         private long _lastInboundTimestamp;
@@ -138,7 +139,8 @@ namespace TurboHTTP.Transport.Http2
                     new UHttpError(
                         UHttpErrorType.NetworkError,
                         "HTTP/2 idle connection did not answer its reuse PING; the request was not sent"),
-                    requestNotProcessed: true);
+                    requestNotProcessed: true,
+                    requestBodyUnused: true);
             }
         }
 

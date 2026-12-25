@@ -21,6 +21,16 @@ namespace TurboHTTP.Tests.Transport.Http2.Helpers
         /// <summary>Delays requested so far: one that does not grow means no loop runs, on any thread.</summary>
         internal int DelaysStarted => Volatile.Read(ref _delaysStarted);
 
+        /// <summary>Delays not due yet, whatever their length.</summary>
+        internal int PendingDelays
+        {
+            get
+            {
+                lock (_gate)
+                    return _pending.Count;
+            }
+        }
+
         /// <summary>
         /// Limits that run on this clock. The stall timeout is far longer than what a test advances before it
         /// means to pass it: a frame write is stamped with real time, so one that is in flight at a tick looks as
