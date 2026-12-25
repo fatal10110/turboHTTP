@@ -551,11 +551,10 @@ namespace TurboHTTP.Transport
             var timeout = context.GetEffectiveTimeout(request);
             bool enforceTimeout = IsTimerTimeout(timeout);
 
-            // 1. Create timeout enforcement (the transport lifetime is linked in: Dispose cancels it, #858)
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetimeCts.Token);
-            if (enforceTimeout)
-                timeoutCts.CancelAfter(timeout);
-            var ct = timeoutCts.Token;
+            // 1. Create timeout enforcement (the transport lifetime is linked in: Dispose cancels it, #858). One
+            // source and one timer for the whole request, the first-byte bound included (#823).
+            using var deadline = new RequestDeadline(
+                enforceTimeout ? timeout : Timeout.InfiniteTimeSpan, cancellationToken, _lifetimeCts.Token);
 
             // 2. Validate URI and extract connection params
             if (!request.Uri.IsAbsoluteUri)
@@ -657,7 +656,7 @@ namespace TurboHTTP.Transport
                             secure,
                             proxy,
                             allowHttp2,
-                            timeoutCts,
+                            deadline,
                             cancellationToken)
                         .ConfigureAwait(false);
                     return;
@@ -665,7 +664,7 @@ namespace TurboHTTP.Transport
                 catch (Exception ex) when (
                     ex is ExpectationFailedRetrySignal ||
                     (Volatile.Read(ref _disposed) == 0 &&
-                     ShouldRetryH2Request(FindH2Retryable(ex), dispatchRequest, h2Attempt, ct)))
+                     ShouldRetryH2Request(FindH2Retryable(ex), dispatchRequest, h2Attempt, deadline.Token)))
                 {
                     if (ex is ExpectationFailedRetrySignal)
                     {
@@ -697,10 +696,10 @@ namespace TurboHTTP.Transport
             bool secure,
             ProxySettings proxy,
             bool allowHttp2,
-            CancellationTokenSource timeoutCts,
+            RequestDeadline deadline,
             CancellationToken cancellationToken)
         {
-            var ct = timeoutCts.Token;
+            var ct = deadline.Token; // up to the HTTP/1.1 dispatch, whose stale retry may renew it
             try
             {
                 if (proxy != null)
@@ -713,7 +712,7 @@ namespace TurboHTTP.Transport
                         secure,
                         proxy,
                         allowHttp2,
-                        ct,
+                        deadline,
                         cancellationToken).ConfigureAwait(false);
                     return;
                 }
@@ -840,7 +839,7 @@ namespace TurboHTTP.Transport
                             request,
                             handler,
                             context,
-                            ct,
+                            deadline,
                             cancellationToken)
                         .ConfigureAwait(false);
                 }
@@ -848,7 +847,7 @@ namespace TurboHTTP.Transport
                 {
                     lease?.Dispose();
                     _h2Manager.ReleaseExtraDial(ref extraDial);
-                    _h2Manager.CompleteColdDial(ref coldDial, Http2HandOff.FailedColdDialOutcome(ct));
+                    _h2Manager.CompleteColdDial(ref coldDial, Http2HandOff.FailedColdDialOutcome(deadline.Token));
                 }
             }
             catch (Exception ex)
@@ -862,7 +861,7 @@ namespace TurboHTTP.Transport
                             ex,
                             request,
                             context,
-                            timeoutCts,
+                            deadline.Source,
                             cancellationToken,
                             transportDisposed: _lifetimeCts.IsCancellationRequested))
                     .Throw();
@@ -991,9 +990,10 @@ namespace TurboHTTP.Transport
             bool secure,
             ProxySettings proxy,
             bool allowHttp2,
-            CancellationToken ct,
+            RequestDeadline deadline,
             CancellationToken callerToken)
         {
+            var ct = deadline.Token; // up to the HTTP/1.1 dispatch, whose stale retry may renew it
             if (proxy?.Address == null)
             {
                 throw new UHttpException(new UHttpError(
@@ -1013,7 +1013,7 @@ namespace TurboHTTP.Transport
                 // Forwarded connections pool apart from direct connections to the proxy host and are
                 // shared by every origin; each origin counts against its own per-host permit and all
                 // count against the proxy endpoint cap shared with tunnels (#1504).
-                var forwardPoolKey = ProxyConnector.BuildForwardProxyPoolKey(proxyHost, proxyPort);
+                var forwardPoolKey = _proxyConnector.GetForwardProxyPoolKey(proxyHost, proxyPort);
 
                 // RFC 9110 section 11.7.1 / RFC 7617: the forwarded request goes out without
                 // credentials; Basic answers a Basic 407 challenge once, and only when the body can
@@ -1045,7 +1045,7 @@ namespace TurboHTTP.Transport
                         request,
                         handler,
                         context,
-                        ct,
+                        deadline,
                         callerToken,
                         interceptBasicProxyChallenge: answerBasicChallenge)
                     .ConfigureAwait(false);
@@ -1073,7 +1073,7 @@ namespace TurboHTTP.Transport
                         request,
                         handler,
                         context,
-                        ct,
+                        deadline,
                         callerToken)
                     .ConfigureAwait(false);
 
@@ -1219,7 +1219,7 @@ namespace TurboHTTP.Transport
                         request,
                         handler,
                         context,
-                        ct,
+                        deadline,
                         callerToken,
                         preparedLease,
                         offerHttp2: offerHttp2)
@@ -1229,7 +1229,7 @@ namespace TurboHTTP.Transport
             {
                 lease?.Dispose();
                 _h2Manager.ReleaseExtraDial(ref extraDial);
-                _h2Manager.CompleteColdDial(ref coldDial, Http2HandOff.FailedColdDialOutcome(ct));
+                _h2Manager.CompleteColdDial(ref coldDial, Http2HandOff.FailedColdDialOutcome(deadline.Token));
             }
         }
 
@@ -1333,7 +1333,7 @@ namespace TurboHTTP.Transport
         /// (<see cref="Http11RetryRoute.Hop"/>, #834). With <paramref name="offerHttp2"/> false (a forwarded
         /// request, or #707) a new tunnel offers only <c>http/1.1</c>.
         /// </summary>
-        private async Task<LeaseDispatchResult> DispatchProxyHttp11WithRetryAsync(
+        private Task<LeaseDispatchResult> DispatchProxyHttp11WithRetryAsync(
             string proxyHost,
             int proxyPort,
             string poolKeyOverride,
@@ -1345,7 +1345,7 @@ namespace TurboHTTP.Transport
             UHttpRequest request,
             IHttpHandler handler,
             RequestContext context,
-            CancellationToken ct,
+            RequestDeadline deadline,
             CancellationToken callerToken,
             ConnectionLease preparedLease = null,
             bool interceptBasicProxyChallenge = false,
@@ -1361,22 +1361,32 @@ namespace TurboHTTP.Transport
                 proxy,
                 proxyAuthorization,
                 offerHttp2);
-            var lease = preparedLease ?? await route.AcquirePreparedProxyLeaseAsync(
+            // Not awaited here: nothing follows the dispatch (#823).
+            return preparedLease != null
+                ? DispatchHttp11WithStaleRetryAsync(
+                    route, preparedLease, request, handler, context, deadline, callerToken, interceptBasicProxyChallenge)
+                : AcquireThenDispatchProxyHttp11Async(
+                    route, request, handler, context, deadline, callerToken, interceptBasicProxyChallenge);
+        }
+
+        private async Task<LeaseDispatchResult> AcquireThenDispatchProxyHttp11Async(
+            Http11RetryRoute route,
+            UHttpRequest request,
+            IHttpHandler handler,
+            RequestContext context,
+            RequestDeadline deadline,
+            CancellationToken callerToken,
+            bool interceptBasicProxyChallenge)
+        {
+            var lease = await route.AcquirePreparedProxyLeaseAsync(
                     _proxyConnector,
                     skipIdle: false,
                     context,
-                    ct)
+                    deadline.Token)
                 .ConfigureAwait(false);
 
             return await DispatchHttp11WithStaleRetryAsync(
-                    route,
-                    lease,
-                    request,
-                    handler,
-                    context,
-                    ct,
-                    callerToken,
-                    interceptBasicProxyChallenge)
+                    route, lease, request, handler, context, deadline, callerToken, interceptBasicProxyChallenge)
                 .ConfigureAwait(false);
         }
 
@@ -1398,7 +1408,7 @@ namespace TurboHTTP.Transport
             UHttpRequest request,
             IHttpHandler handler,
             RequestContext context,
-            CancellationToken ct,
+            RequestDeadline deadline,
             CancellationToken callerToken,
             bool interceptBasicProxyChallenge = false)
         {
@@ -1413,7 +1423,7 @@ namespace TurboHTTP.Transport
                         handler,
                         context,
                         writeState,
-                        ct,
+                        deadline,
                         callerToken,
                         interceptBasicProxyChallenge,
                         _staleRetryPolicy.GetFirstByteTimeout(lease.Connection.IsReused, request))
@@ -1432,7 +1442,7 @@ namespace TurboHTTP.Transport
                     lease != null && lease.Connection.IsReused,
                     request,
                     writeState,
-                    ct)) != Http11AttemptFailure.Rethrow)
+                    deadline.Token)) != Http11AttemptFailure.Rethrow)
             {
                 if (failure == Http11AttemptFailure.CommittedNonReplayableBody)
                     throw Http11StaleRetryPolicy.CreateCommittedNonReplayableBodyFailure(ex);
@@ -1444,6 +1454,12 @@ namespace TurboHTTP.Transport
             {
                 lease?.Dispose();
             }
+
+            // The first-byte bound cancelled the request's token to end the silent read: the retry gets a new
+            // one under the same deadline (#823).
+            if (deadline.FirstByteExpired)
+                deadline.RenewAfterFirstByteExpiry();
+            var ct = deadline.Token;
 
             context.RecordEvent("TransportRetryStale");
             context.RecordEvent(route.ViaProxyConnection ? "TransportProxyConnecting" : "TransportConnecting");
@@ -1482,7 +1498,7 @@ namespace TurboHTTP.Transport
                         handler,
                         context,
                         new Http11RequestWriteState(),
-                        ct,
+                        deadline,
                         callerToken,
                         interceptBasicProxyChallenge)
                     .ConfigureAwait(false);
@@ -1608,20 +1624,23 @@ namespace TurboHTTP.Transport
             IHttpHandler handler,
             RequestContext context,
             Http11RequestWriteState requestWriteState,
-            CancellationToken ct,
+            RequestDeadline deadline,
             CancellationToken callerToken,
             bool interceptBasicProxyChallenge = false,
             TimeSpan firstByteTimeout = default)
         {
+            var ct = deadline.Token;
             ParsedResponseHead parsedHead;
             using (ConnectionCancellation.RegisterDisposeOnCancel(lease.Connection, ct))
             {
                 try
                 {
-                    parsedHead = await SendOnLeaseAsync(lease, request, hop, context, requestWriteState, ct, firstByteTimeout)
+                    parsedHead = await SendOnLeaseAsync(lease, request, hop, context, requestWriteState, deadline, firstByteTimeout)
                         .ConfigureAwait(false);
                 }
-                catch (Exception ex) when (ConnectionCancellation.IsFailureFromCancellation(ex, ct))
+                // An expired first-byte bound cancels ct too, but it is a silent connection, not a cancellation.
+                catch (Exception ex) when (
+                    ConnectionCancellation.IsFailureFromCancellation(ex, ct) && !deadline.FirstByteExpired)
                 {
                     throw new OperationCanceledException("HTTP/1.1 response header read was cancelled.", ex, ct);
                 }
@@ -1795,7 +1814,7 @@ namespace TurboHTTP.Transport
             ProxyHop hop,
             RequestContext context,
             Http11RequestWriteState requestWriteState,
-            CancellationToken ct,
+            RequestDeadline deadline,
             TimeSpan firstByteTimeout = default)
         {
             var stream = lease.Connection.Stream;
@@ -1812,10 +1831,11 @@ namespace TurboHTTP.Transport
                     lease,
                     lease.Connection.Socket,
                     earlyResponseOverTls: lease.Connection.IsSecure,
-                    hop),
+                    hop,
+                    deadline),
                 context,
                 requestWriteState,
-                ct);
+                deadline.Token);
         }
 
         /// <summary>

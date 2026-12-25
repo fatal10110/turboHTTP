@@ -16,8 +16,8 @@ namespace TurboHTTP.Tests.Transport.Http1
 {
     /// <summary>
     /// The HTTP/1.1 path reuses the request's token source: a buffered body read makes no second linked source
-    /// for the caller token the request token already covers (#642), and the first-byte watchdog's one source
-    /// never reports the caller's cancel as a silent connection (#674).
+    /// for the caller token the request token already covers (#642), and the first-byte watchdog, which
+    /// borrows that source and its timer (#823), never reports the caller's cancel as a silent connection (#674).
     /// </summary>
     [TestFixture]
     public class RequestTokenSourceReuseTests
@@ -181,6 +181,8 @@ namespace TurboHTTP.Tests.Transport.Http1
                 using var caller = new CancellationTokenSource();
                 var stream = new Http11ExchangeTests.ScriptedDuplexStream();
                 using var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.test/"));
+                using var deadline = new RequestDeadline(
+                    Timeout.InfiniteTimeSpan, caller.Token, CancellationToken.None);
 
                 var exchange = Http11Exchange.SendAsync(
                     stream,
@@ -190,10 +192,11 @@ namespace TurboHTTP.Tests.Transport.Http1
                         new StreamingOptions(),
                         NeverFires,
                         static state => ((Http11ExchangeTests.ScriptedDuplexStream)state).AbortFromCallback(state),
-                        stream),
+                        stream,
+                        deadline: deadline),
                     null,
                     new Http11RequestWriteState(),
-                    caller.Token);
+                    deadline.Token);
                 // The stream completes every write synchronously, so the exchange is at the watchdog's wait.
                 StringAssert.StartsWith("GET / HTTP/1.1", stream.WrittenText);
                 Assert.IsFalse(exchange.IsCompleted);

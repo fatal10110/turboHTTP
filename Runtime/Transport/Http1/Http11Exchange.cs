@@ -23,7 +23,7 @@ namespace TurboHTTP.Transport.Http1
         /// <param name="streamingOptions">Request body buffers, <see cref="StreamingOptions.ExpectContinueTimeoutMs"/> and the response head limits; must not be null.</param>
         /// <param name="firstByteTimeout">
         /// The reused-connection first-byte watchdog (#47); zero, negative or
-        /// <see cref="Timeout.InfiniteTimeSpan"/> = not armed.
+        /// <see cref="Timeout.InfiniteTimeSpan"/> = not armed. An armed one needs <paramref name="deadline"/>.
         /// </param>
         /// <param name="abortConnection">
         /// Closes the connection so a pending read ends (Mono and IL2CPP ignore a read token once the
@@ -40,6 +40,10 @@ namespace TurboHTTP.Transport.Http1
         /// (<see cref="Http11TlsEarlyResponseRead"/>, #1470).
         /// </param>
         /// <param name="hop">The proxy hop the request head is written for (#834); the default is a direct request.</param>
+        /// <param name="deadline">
+        /// Owns the token the exchange runs with; the first-byte watchdog borrows its timer (#823). Null when no
+        /// watchdog is armed.
+        /// </param>
         internal Http11ExchangeOptions(
             StreamingOptions streamingOptions,
             TimeSpan firstByteTimeout = default,
@@ -47,7 +51,8 @@ namespace TurboHTTP.Transport.Http1
             object connectionState = null,
             Socket earlyResponseSocket = null,
             bool earlyResponseOverTls = false,
-            ProxyHop hop = default)
+            ProxyHop hop = default,
+            RequestDeadline deadline = null)
         {
             StreamingOptions = streamingOptions ?? throw new ArgumentNullException(nameof(streamingOptions));
             FirstByteTimeout = firstByteTimeout;
@@ -56,6 +61,9 @@ namespace TurboHTTP.Transport.Http1
             EarlyResponseSocket = earlyResponseSocket;
             EarlyResponseOverTls = earlyResponseOverTls;
             Hop = hop;
+            Deadline = deadline;
+            if (IsFirstByteWatchdogArmed && deadline == null)
+                throw new ArgumentNullException(nameof(deadline), "The first-byte watchdog needs the request's deadline.");
         }
 
         internal StreamingOptions StreamingOptions { get; }
@@ -65,6 +73,7 @@ namespace TurboHTTP.Transport.Http1
         internal Socket EarlyResponseSocket { get; }
         internal bool EarlyResponseOverTls { get; }
         internal ProxyHop Hop { get; }
+        internal RequestDeadline Deadline { get; }
 
         internal bool IsFirstByteWatchdogArmed =>
             FirstByteTimeout > TimeSpan.Zero && FirstByteTimeout != Timeout.InfiniteTimeSpan;
@@ -232,15 +241,16 @@ namespace TurboHTTP.Transport.Http1
         }
 
         /// <summary>
-        /// Waits for the first response byte on a reused connection (#47). Mono and IL2CPP ignore a
-        /// read token once the read is pending, so expiry closes the connection
-        /// (<see cref="Http11ExchangeOptions.AbortConnection"/>) and surfaces as an
-        /// <see cref="IOException"/>, which the stale-connection retry treats like a connection the
-        /// server closed while idle. The head read the watchdog abandoned keeps the old socket's
+        /// Waits for the first response byte on a reused connection (#47). Expiry cancels
+        /// <paramref name="ct"/>, the token of <see cref="Http11ExchangeOptions.Deadline"/>: that ends the wait
+        /// even on Mono and IL2CPP, where the socket read ignores its token once it is pending. The connection is
+        /// then closed (<see cref="Http11ExchangeOptions.AbortConnection"/>) and the expiry surfaces as an
+        /// <see cref="IOException"/>, which the stale-connection retry treats like a connection the server
+        /// closed while idle. The abandoned head read keeps the old socket's
         /// descriptor open until it ended (HoldingNetworkStream, #384), so the retry socket cannot reuse
         /// its number while IL2CPP's selector still holds the read's job; the read is also recorded by
         /// the race (AbandonedSocketIo), which delays the retry socket by at most its settle bound.
-        /// Caller cancellation and the request timeout keep their own handling.
+        /// Caller cancellation, transport dispose and the request timeout keep their own handling.
         /// </summary>
         private static async Task AwaitFirstResponseByteAsync(
             Stream stream,
@@ -249,41 +259,37 @@ namespace TurboHTTP.Transport.Http1
             Task earlyFirstByteRead,
             CancellationToken ct)
         {
-            var firstByteTimeout = options.FirstByteTimeout;
-            // One source for both causes (#674): cancelled while ct is not means the timer fired.
-            using var watchdog = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            watchdog.CancelAfter(firstByteTimeout);
-            Exception silentFailure = null;
+            var deadline = options.Deadline;
+            Exception failure = null;
+            deadline.BeginFirstByteWait(options.FirstByteTimeout);
             try
             {
-                using (watchdog.Token.Register(FirstByteAbort.OnWatchdogCancelled, new FirstByteAbort(stream, options, ct)))
-                {
-                    // false = EOF: ParseHeadAsync then reports the ClosedBeforeStatusLine stale case.
-                    // A head read the TLS early-response check already started owns the first-byte read
-                    // (#1470): the watchdog waits for its first plaintext byte, not for its final head
-                    // (an interim 1xx proves the peer alive). It was started with the caller's token, so
-                    // only the abort ends it.
-                    await (earlyFirstByteRead ?? reader.EnsureBufferedAsync(watchdog.Token)).ConfigureAwait(false);
-                }
+                // false = EOF: ParseHeadAsync then reports the ClosedBeforeStatusLine stale case.
+                // A head read the TLS early-response check already started owns the first-byte read
+                // (#1470): the watchdog waits for its first plaintext byte, not for its final head
+                // (an interim 1xx proves the peer alive).
+                await (earlyFirstByteRead ?? reader.EnsureBufferedAsync(ct)).ConfigureAwait(false);
             }
-            catch (Exception ex) when (watchdog.IsCancellationRequested && !ct.IsCancellationRequested)
+            catch (Exception ex)
             {
-                silentFailure = ex;
+                failure = ex; // judged below, once the wait ended: the bound may expire until then
             }
 
-            if (silentFailure != null)
+            if (deadline.EndFirstByteWait())
             {
-                ct.ThrowIfCancellationRequested();
-                throw new IOException(
-                    "Reused connection sent no response byte within " +
-                    firstByteTimeout.TotalMilliseconds.ToString(System.Globalization.CultureInfo.InvariantCulture) + " ms.",
-                    silentFailure);
+                if (failure != null)
+                    ExceptionDispatchInfo.Capture(failure).Throw();
+                return;
             }
 
-            // The watchdog may have fired (and closed the connection) just after the first byte.
-            if (watchdog.IsCancellationRequested && !ct.IsCancellationRequested)
-                throw new IOException(
-                    "Reused connection was closed by the first-byte timeout.");
+            // The bound expired, possibly just after the first byte. A cancel or a dispose that came as well wins.
+            if (deadline.IsCancelledByCallerOrTransport)
+                throw new OperationCanceledException(ct);
+            AbortConnection(stream, options);
+            throw new IOException(
+                "Reused connection sent no response byte within " +
+                options.FirstByteTimeout.TotalMilliseconds.ToString(System.Globalization.CultureInfo.InvariantCulture) + " ms.",
+                failure);
         }
 
         private static async Task<ParsedResponseHead> SendWithExpectContinueAsync(
@@ -483,32 +489,6 @@ namespace TurboHTTP.Transport.Http1
                 options.AbortConnection(options.ConnectionState);
             else
                 DisposeStream(stream);
-        }
-
-        /// <summary>
-        /// Closes the connection when the first-byte watchdog's timer fires. The watchdog's source is also
-        /// cancelled by the caller's token; the connection is then left to the caller's own handling
-        /// (the dispatch disposes it, <see cref="ConnectionCancellation.RegisterDisposeOnCancel"/>).
-        /// </summary>
-        private sealed class FirstByteAbort
-        {
-            internal static readonly Action<object> OnWatchdogCancelled = static state =>
-            {
-                var self = (FirstByteAbort)state;
-                if (!self._callerToken.IsCancellationRequested)
-                    self._abort(self._abortState);
-            };
-
-            private readonly Action<object> _abort;
-            private readonly object _abortState;
-            private readonly CancellationToken _callerToken;
-
-            internal FirstByteAbort(Stream stream, Http11ExchangeOptions options, CancellationToken callerToken)
-            {
-                _abort = options.AbortConnection ?? DisposeStream;
-                _abortState = options.AbortConnection != null ? options.ConnectionState : stream;
-                _callerToken = callerToken;
-            }
         }
 
         /// <summary>
