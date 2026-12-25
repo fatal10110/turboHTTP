@@ -10,7 +10,7 @@
 # counted on any target (#1235): it is opt-in by design, e.g. the two #384 ReusedConnectionFirstByteTimeoutTests
 # Loop384_*_200x stress loops (#455), which run only when a filter selects them.
 #
-# PlayMode 15, all platform limits of the Windows host editor (Unity 2022.3.62f3, Mono):
+# PlayMode 16, all platform limits of the Windows host editor (Unity 2022.3.62f3, Mono):
 #   1 SslStreamServerNameTests.SslStream_ClientHello_IpLiteral_SendsNoServerName("127.0.0.1")
 #   2 SslStreamServerNameTests.SslStream_ClientHello_IpLiteral_SendsNoServerName("[::1]")
 #     [env] UnityTls SslStream sends an IP literal as server_name (known limitation, #46)
@@ -31,16 +31,23 @@
 #   14    MultipartStreamingBodyTests.FileFromDisk_ThroughASymbolicLink_SendsTheTargetContent
 #   15    FileRequestBodySizeChangeTests.SymbolicLink_SendsTheWholeTargetFile
 #         14-15: [env] creating a symbolic link on Windows, as 4-11
+#   16    CookieJarRfc6265Tests.OverflowingMaxAge_SaturatesWithoutThrowing
+#         [env] Mono and IL2CPP do not raise AppDomain.FirstChanceException, which the test needs to see a caught
+#         exception; CI runs it on .NET, and the TryParseMaxAge cases check the parsed values on every target
 # Raised from 3 to 13 (#1519, #1643): 4-13 are tests added since the baseline was recorded that cannot run on
 # Windows, not tests that stopped running. The number is derived from the 2026-12-21 run (main 9be530c3: 10
 # counted), minus the two #1263 upload cases compiled for .NET only since #1663, plus the five LinkRace tests that
 # failed instead of skipping there (#1643); the next host run confirms it.
 # Raised from 13 to 15 (#1519): 14 (#1735) and 15 (#1770) are new tests added after the 2026-12-22/23 run (13
-# counted) that use the same link helper, not tests that stopped running; the next host run confirms it.
+# counted) that use the same link helper, not tests that stopped running; the 2026-12-25 run confirmed both.
+# Raised from 15 to 16 (#1912): 16 (#1919) is a new test added after the 2026-12-25 run (main fb8fa732), not a test
+# that stopped running. That run counted 18: 1-15 and three Http2ResponseBodyEndOfBodyTests cases, which skipped for
+# the reason of 16. Those three now check the read result instead, run on every target and are not in the number; the
+# next host run confirms 16.
 # Lowered from 4 to 3: SoakShortTests.Http11_MixedWorkloadWithInFlightCancel_EveryCancelledRequestEnds
 # runs again since the head read no longer waits for the platform read after cancellation (#293).
 #
-# Player-Android 19, IL2CPP player on Android (API 29 x86_64 emulator, Stripping High, #341):
+# Player-Android 20, IL2CPP player on Android (API 29 x86_64 emulator, Stripping High, #341):
 #   1-2  SslStreamServerNameTests.SslStream_ClientHello_IpLiteral_SendsNoServerName("127.0.0.1", "[::1]")
 #        [env] UnityTls sends an IP literal as server_name (#46)
 #   3    VerificationFailClosedTests.Linux_ProductionConfiguration_RejectsWithNoVerifier  [env] Linux only
@@ -62,6 +69,7 @@
 #        [env] exclusive port binding is only guaranteed on Windows (#1259)
 #   19   Http2LongFieldAtomicityTests.Http2Sources_AccessNoLongFieldThroughVolatile
 #        [env] scans the Runtime/Transport/Http2 sources, which are not on the device (#719)
+#   20   CookieJarRfc6265Tests.OverflowingMaxAge_SaturatesWithoutThrowing  [env] PlayMode item 16, same reason
 # Checked for #365 on main e0a5bf7 (API 29 x86_64 emulator, Stripping High, 2026-11-04): 2628 cases, 16 skipped,
 # exactly 1-16. The 5 "unobserved faulted task" cases that skip on iOS (below) run and pass on Android.
 # Raised from 16 to 17 (#881): 17 is a new test that checks the committed baseline JSON, not a test that
@@ -71,6 +79,9 @@
 # Raised from 18 to 19 (#1519): 19 is a new test that reads the package sources at the path they were compiled from,
 # not a test that stopped running; the host editor runs it. The 2026-12-22/23 runs counted 20 on every device: 1-19
 # and the UnityTempRootTests default-platform test, which now runs on Android too (it checks getCacheDir there).
+# Raised from 19 to 20 (#1912): 20 (#1919) is a new test added after the 2026-12-25 emulator runs, not a test that
+# stopped running. Those runs counted 22 on every API level: 1-19 and the three Http2ResponseBodyEndOfBodyTests cases
+# that no longer skip; the next emulator run confirms 20.
 #
 # Player-StandaloneOSX 15, IL2CPP player (Stripping High) on an M2 Mac, macOS 26.7.1, main 86bf65f + #1279, 2026-11-23
 # (run-tests.sh --platform StandaloneOSX); the Mono player (Stripping Disabled) skipped items 1-8 only:
@@ -83,7 +94,7 @@
 #   9-15 the 7 "fault is observed" tests (abandoned read/write/handshake, WaitAsync)  [env] IL2CPP reports no
 #        known unobserved faulted task, as on iOS and Android
 #
-# Player-StandaloneWindows64 17, Mono and IL2CPP test players on the Windows host (Unity 2022.3.62f3, #1219):
+# Player-StandaloneWindows64 18, Mono and IL2CPP test players on the Windows host (Unity 2022.3.62f3, #1219):
 #   1-2  SslStreamServerNameTests.SslStream_ClientHello_IpLiteral_SendsNoServerName("127.0.0.1", "[::1]")
 #        [env] UnityTls sends an IP literal as server_name (#46)
 #   3    VerificationFailClosedTests.Linux_ProductionConfiguration_RejectsWithNoVerifier  [env] Linux only
@@ -91,12 +102,16 @@
 #   5    Phase19AllocationGateTests.CommittedBaselines_LeaveNoRoomForA4KiBPerOperationRegression
 #        [env] baseline JSON is read from Tests/Benchmarks, which a player does not ship
 #   6-17 the twelve symlink and file name limit tests, PlayMode items 4-15 above, for the same reasons
+#   18   CookieJarRfc6265Tests.OverflowingMaxAge_SaturatesWithoutThrowing  [env] PlayMode item 16, same reason
 # The Player-Android items 4-15 (desktop verifier, test-anchor chains, Windows file locking) run and pass here.
 # Raised from 5 to 15 (#1519, #1643): 6-15 are tests added since the baseline was recorded that cannot run on
 # Windows, not tests that stopped running. Derived from the 2026-12-21 run (both backends: 12 counted), minus the
 # two #1263 upload cases (#1663), plus the five LinkRace tests (#1643); the next host run confirms it.
 # Raised from 15 to 17 (#1519): PlayMode items 14-15, new tests added after the 2026-12-22/23 run (15 counted), not
-# tests that stopped running; the next Win64 player run confirms it.
+# tests that stopped running; the 2026-12-25 runs confirmed both.
+# Raised from 17 to 18 (#1912): 18 (#1919) is a new test added after the 2026-12-25 runs, not a test that stopped
+# running. Those runs counted 20 on both backends: 1-17 and the three Http2ResponseBodyEndOfBodyTests cases that no
+# longer skip; the next Win64 player run confirms 18.
 #
 # Player-iOS 23: read by run-ios-player.sh for a Unity 6 project;
 # recorded from iOS simulator run 7 (#99: main 2ec74e2, iOS 26.4, Unity 6000.3.26f1, IL2CPP High), all 21
@@ -132,9 +147,9 @@
 # [env] Windows only), a new test, not a test that stopped running.
 # <run target> <max skipped>
 EditMode 0
-PlayMode 15
-Player-Android 19
-Player-StandaloneWindows64 17
+PlayMode 16
+Player-Android 20
+Player-StandaloneWindows64 18
 Player-StandaloneOSX 15
 Player-iOS 23
 Player-iOS-2021.3 35
@@ -142,23 +157,26 @@ Player-iOS-2021.3 35
 # Minimum test cases in an unfiltered run, per run target (#903): summarize_results.py fails an unfiltered run that
 # ran fewer (exit 4) and prints the shortfall, so a fixture that is deleted or compiled out on a target cannot pass
 # with its skips gone too. Any run in which no test ran fails as well, filtered or not. Each number is the total of
-# a complete unfiltered run; raise it when a periodic host-editor or device run reports more (note it in that
-# run's record), and lower it only with the removed tests and the reason in the PR.
-#   EditMode 133       periodic host-editor run, main 9be530c3, 2026-12-21, Unity 2022.3.62f3, Mono
-#   PlayMode 7615      the same run. Its total still counts the two #1263 upload cases that Unity no longer
-#                        compiles (#1663); tests added since replace them
-#   Player-Android 3798  API 23 and API 33 x86_64 emulators, Stripping High, main 00bff45, 2026-11-24
+# a complete unfiltered run or just below it; raise it when a periodic host-editor or device run reports more (note it
+# in that run's record), and lower it only with the removed tests and the reason in the PR.
+#   EditMode 160       161 in the 2026-12-25 host-editor run, main fb8fa732, Unity 2022.3.62f3, Mono
+#   PlayMode 10100     10101 in the same run
+#   Player-Android 10070  10076 on the API 23, 26, 29, 33 and 36 x86_64 emulators, Stripping High, f4a658c3 (fb8fa732
+#                        plus the fix for #1898), 2026-12-25
 #   Player-StandaloneOSX 3654  macOS Mono and IL2CPP players, main 86bf65f + #1279, 2026-11-23, Unity 2021.3.45f2
-#   Player-StandaloneWindows64 7611  Win64 Mono and IL2CPP (Stripping High) players, the 2026-12-21 run above
+#   Player-StandaloneWindows64 10040  Win64 players, 2026-12-25: 10041 on IL2CPP (Stripping High, f4a658c3), 10047 on
+#                        Mono (fb8fa732); both backends share the number, so it follows the lower one
+#   These four were raised from 133, 7898, 7894 and 7894 (#1912): the suite grew, and the old numbers would have
+#   passed a run that lost over 2000 tests (EditMode: 28).
 #   Player-iOS-2021.3 3612  run-ios-player.sh (#99), main 0065546, iPhone 17 Pro simulator (iOS 26.4, x86_64
 #                        under Rosetta) and an iPhone 13 Pro Max (iOS 27.0.1, arm64; 3615 there), IL2CPP High,
 #                        2026-11-22, Unity 2021.3.45f2 (predates the tests main added since)
 # Player-iOS has no entry yet (no complete unfiltered Unity 6 run of it is recorded), so an unfiltered run of it
 # fails until its total is recorded here.
 # min-total <run target> <min cases>
-min-total EditMode 133
-min-total PlayMode 7898
-min-total Player-Android 7894
-min-total Player-StandaloneWindows64 7894
+min-total EditMode 160
+min-total PlayMode 10100
+min-total Player-Android 10070
+min-total Player-StandaloneWindows64 10040
 min-total Player-StandaloneOSX 3654
 min-total Player-iOS-2021.3 3612
