@@ -130,7 +130,7 @@ namespace TurboHTTP.Tests.Core
         {
             var strict = new UTF8Encoding(false, true);
             var bytes = new byte[] { 0x61, 0x62, 0x63, 0xFF, 0x64 };
-            var active = ByteArrayPool.GetDiagnostics().ActiveCount;
+            var held = RentedNotReturned();
             using var response = Create(bytes, 2, 4);
 
             var expected = Assert.Throws<DecoderFallbackException>(() => strict.GetString(bytes));
@@ -139,12 +139,23 @@ namespace TurboHTTP.Tests.Core
             Assert.AreEqual(expected.Index, actual.Index);
             Assert.AreEqual(expected.Message, actual.Message);
             CollectionAssert.AreEqual(expected.BytesUnknown, actual.BytesUnknown);
-            Assert.AreEqual(active, ByteArrayPool.GetDiagnostics().ActiveCount, "pooled buffer returned on failure");
+            Assert.AreEqual(held, RentedNotReturned(), "pooled buffer returned on failure");
+        }
+
+        [Test]
+        public void BufferAbandonedElsewhereDuringADecode_DoesNotFailTheDecode()
+        {
+            // What the finalizer of a dropped response does, at a point where the test can rely on it (#1910).
+            var encoding = new AbandoningEncoding(ByteArrayPool.Rent(16));
+
+            AssertSameAsOnePiece(encoding, Encoding.UTF8.GetBytes(MixedText), 2);
+
+            Assert.IsTrue(encoding.Abandoned);
         }
 
         private static void AssertSameAsOnePiece(Encoding encoding, byte[] bytes, params int[] cuts)
         {
-            var active = ByteArrayPool.GetDiagnostics().ActiveCount;
+            var held = RentedNotReturned();
             using var response = Create(bytes, cuts);
 
             var expected = Outcome(() => encoding.GetString(bytes, 0, bytes.Length));
@@ -159,7 +170,16 @@ namespace TurboHTTP.Tests.Core
 
             if (encoding == Encoding.UTF8)
                 Assert.IsTrue(string.Equals(expected, response.GetBodyAsString(), StringComparison.Ordinal), "parameterless overload");
-            Assert.AreEqual(active, ByteArrayPool.GetDiagnostics().ActiveCount, "pooled buffers returned");
+            Assert.AreEqual(held, RentedNotReturned(), "pooled buffers returned");
+        }
+
+        // The pool is shared. Its ActiveCount also subtracts abandoned arrays, and a finalizer abandons those of a
+        // response an earlier test dropped (#582) whenever the GC gets to it, during a decode here too (#1910). A decode
+        // only rents and returns, so those two counts are the ones it can change.
+        private static long RentedNotReturned()
+        {
+            var pool = ByteArrayPool.GetDiagnostics();
+            return pool.RentCount - pool.ReturnCount;
         }
 
         private static string Outcome(Func<string> decode)
@@ -220,6 +240,23 @@ namespace TurboHTTP.Tests.Core
                 null,
                 TimeSpan.Zero,
                 new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/")));
+
+        /// <summary>Abandons <c>other</c>, an array the decode never held, on the first whole-array decode.</summary>
+        private sealed class AbandoningEncoding : UTF8Encoding
+        {
+            private byte[] _other;
+
+            internal AbandoningEncoding(byte[] other) => _other = other;
+
+            internal bool Abandoned => _other == null;
+
+            public override string GetString(byte[] bytes, int index, int count)
+            {
+                ByteArrayPool.Abandon(_other);
+                _other = null;
+                return base.GetString(bytes, index, count);
+            }
+        }
 
         /// <summary>
         /// Two bytes per character and no <c>GetDecoder</c> override, so the base decoder drops the half character at
