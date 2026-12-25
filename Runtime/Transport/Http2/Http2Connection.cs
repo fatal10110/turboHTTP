@@ -673,6 +673,12 @@ namespace TurboHTTP.Transport.Http2
                         requestEndStreamSent = stream.IsLocalClosed;
                         if (!requestEndStreamSent)
                         {
+                            // A cancellation aborts the upload before the uploader sees the token (a write or a
+                            // body read was in progress): it leaves as a cancellation, as from the window wait.
+                            // Awaiting the completion instead would wait for a handler nothing ends (#1911). The
+                            // token is cancelled before Http2Stream.Cancel runs, so no such abort is missed.
+                            ct.ThrowIfCancellationRequested();
+
                             // Stopped without END_STREAM: the stream must still end on the wire.
                             requestEndStreamSent = true;
                             await ResetStreamIfActiveAsync(streamId, stream, Http2ErrorCode.Cancel)

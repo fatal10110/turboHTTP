@@ -257,7 +257,10 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await WithWatchdog(headersHeld, cts.Token);
 
                 conn.Dispose();
-                await WaitUntilAsync(() => ReadIntField(conn, "_resourcesDisposed") == 1, cts.Token);
+                // Not _resourcesDisposed: it is set before the release is requested, so a write released in between
+                // ends without a request to serve, and the disposing thread returns the buffer later (#1723).
+                await TestWait.UntilAsync(() => ReadIntField(conn, "_encoderReleaseState") == 1,
+                    "the dispose did not request the encoder release");
                 Assert.IsNotNull(ReadEncoderBuffer(conn),
                     "the encoder buffer was returned while a request still writes the block encoded into it");
 
@@ -272,9 +275,10 @@ namespace TurboHTTP.Tests.Transport.Http2
                     // Expected: the connection was disposed.
                 }
 
-                // The holder released the encoder when it released the write lock.
+                // The holder releases the encoder when it releases the write lock.
+                await TestWait.UntilAsync(() => ReadIntField(conn, "_encoderReleaseState") == 2,
+                    "the last write-lock holder did not release the encoder");
                 Assert.IsNull(ReadEncoderBuffer(conn), "the last write-lock holder returns the encoder buffer");
-                Assert.AreEqual(2, ReadIntField(conn, "_encoderReleaseState"));
                 Assert.LessOrEqual(ByteArrayPool.GetDiagnostics().ActiveCount, activeBaseline,
                     "pooled buffers outstanding after disposing a connection mid-dispatch");
             });

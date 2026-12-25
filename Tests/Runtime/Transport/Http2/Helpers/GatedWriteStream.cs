@@ -20,6 +20,7 @@ namespace TurboHTTP.Tests.Transport.Http2.Helpers
         private TaskCompletionSource<bool> _blocked;
         private TaskCompletionSource<bool> _release;
         private bool _holdUntilReleased;
+        private bool _holdAfterWrite;
         private long _bytesRead;
         private long _readWaitThreshold;
         private TaskCompletionSource<bool> _readWaiter;
@@ -47,9 +48,26 @@ namespace TurboHTTP.Tests.Transport.Http2.Helpers
             {
                 _blockPredicate = predicate ?? throw new ArgumentNullException(nameof(predicate));
                 _holdUntilReleased = holdUntilReleased;
+                _holdAfterWrite = false;
                 _blocked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 _release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 return _blocked.Task;
+            }
+        }
+
+        /// <summary>
+        /// Holds the return of the first subsequent write for which <paramref name="predicate"/> returns true,
+        /// after its bytes reached the peer: the peer can answer the frame while its writer is still inside the
+        /// call. Only <see cref="Release"/> or the disposal of this stream ends the hold. Returns a task that
+        /// completes once the bytes were written.
+        /// </summary>
+        public Task HoldAfterWrite(Func<int, bool> predicate)
+        {
+            lock (_gate)
+            {
+                var held = BlockWrite(predicate, holdUntilReleased: false);
+                _holdAfterWrite = true;
+                return held;
             }
         }
 
@@ -155,6 +173,7 @@ namespace TurboHTTP.Tests.Transport.Http2.Helpers
         private async ValueTask WriteGatedAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
         {
             TaskCompletionSource<bool> release = null;
+            TaskCompletionSource<bool> written = null;
             bool holdUntilReleased = false;
             lock (_gate)
             {
@@ -163,8 +182,19 @@ namespace TurboHTTP.Tests.Transport.Http2.Helpers
                     _blockPredicate = null;
                     release = _release;
                     holdUntilReleased = _holdUntilReleased;
-                    _blocked.TrySetResult(true);
+                    if (_holdAfterWrite)
+                        written = _blocked;
+                    else
+                        _blocked.TrySetResult(true);
                 }
+            }
+
+            if (written != null)
+            {
+                await _inner.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
+                written.TrySetResult(true);
+                await release.Task.ConfigureAwait(false);
+                return;
             }
 
             if (release != null && holdUntilReleased)

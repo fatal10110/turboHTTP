@@ -5,6 +5,7 @@ using System.Linq;
 using System.Net;
 using System.Reflection;
 using System.Text;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -641,11 +642,12 @@ namespace TurboHTTP.Tests.Transport.Http2
             return (int)field.GetValue(conn);
         }
 
-        private static async Task AssertCancelledAsync(Task task, CancellationToken watchdog)
+        private static async Task AssertCancelledAsync(
+            Task task, CancellationToken watchdog, string step = null, [CallerLineNumber] int line = 0)
         {
             try
             {
-                await WithWatchdog(task, watchdog);
+                await WithWatchdog(task, watchdog, step, line);
             }
             catch (OperationCanceledException) when (!watchdog.IsCancellationRequested)
             {
@@ -655,13 +657,18 @@ namespace TurboHTTP.Tests.Transport.Http2
             Assert.Fail("Expected the cancelled request to fail with OperationCanceledException.");
         }
 
-        private static async Task WithWatchdog(Task task, CancellationToken watchdog)
+        /// <summary>
+        /// Awaits <paramref name="task"/> until the watchdog token fires; the failure then names the await that
+        /// hung (<paramref name="step"/>, else the caller's line), because a player's stack trace has no lines (#1911).
+        /// </summary>
+        private static async Task WithWatchdog(
+            Task task, CancellationToken watchdog, string step = null, [CallerLineNumber] int line = 0)
         {
             var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             using (watchdog.Register(() => cancelled.TrySetResult(true)))
             {
                 if (await Task.WhenAny(task, cancelled.Task) != task)
-                    Assert.Fail("Test watchdog expired.");
+                    Assert.Fail($"Test watchdog expired while waiting for: {step ?? "the await"} (line {line}).");
             }
 
             await task;
