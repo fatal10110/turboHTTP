@@ -104,7 +104,7 @@ namespace TurboHTTP.Tests.WebSocket
         [Test]
         public void InvalidArguments_ThrowSynchronously_FromBothHelpers()
         {
-            const Action<WebSocketConnectionOptions> NoConfigure = null;
+            Action<WebSocketConnectionOptions> noConfigure = null;
             var relative = new Uri("/relative", UriKind.Relative);
 
             AssertThrows<ArgumentNullException>("client", () => UnityWebSocketExtensions.WebSocketBridge(null, TestUri));
@@ -113,8 +113,8 @@ namespace TurboHTTP.Tests.WebSocket
             AssertThrows<ArgumentException>("url", () => _http.WebSocketBridge("not a url", _ => { }));
             AssertThrows<ArgumentNullException>("uri", () => _http.WebSocketBridge((Uri)null));
             AssertThrows<ArgumentException>("uri", () => _http.WebSocketBridge(relative));
-            AssertThrows<ArgumentNullException>("configure", () => _http.WebSocketBridge(TestUri, NoConfigure));
-            AssertThrows<ArgumentNullException>("configure", () => _http.WebSocketBridge(Url, NoConfigure));
+            AssertThrows<ArgumentNullException>("configure", () => _http.WebSocketBridge(TestUri, noConfigure));
+            AssertThrows<ArgumentNullException>("configure", () => _http.WebSocketBridge(Url, noConfigure));
 
             AssertThrows<ArgumentNullException>("client", () => UnityWebSocketExtensions.WebSocket(null, TestUri));
             AssertThrows<ArgumentNullException>("client", () => UnityWebSocketExtensions.WebSocket(null, Url));
@@ -122,8 +122,8 @@ namespace TurboHTTP.Tests.WebSocket
             AssertThrows<ArgumentException>("url", () => _http.WebSocket("not a url", _ => { }));
             AssertThrows<ArgumentNullException>("uri", () => _http.WebSocket((Uri)null));
             AssertThrows<ArgumentException>("uri", () => _http.WebSocket(relative));
-            AssertThrows<ArgumentNullException>("configure", () => _http.WebSocket(TestUri, NoConfigure));
-            AssertThrows<ArgumentNullException>("configure", () => _http.WebSocket(Url, NoConfigure));
+            AssertThrows<ArgumentNullException>("configure", () => _http.WebSocket(TestUri, noConfigure));
+            AssertThrows<ArgumentNullException>("configure", () => _http.WebSocket(Url, noConfigure));
 
             Assert.IsNull(_peer, "nothing may connect");
         }
