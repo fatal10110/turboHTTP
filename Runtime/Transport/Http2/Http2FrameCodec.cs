@@ -131,6 +131,9 @@ namespace TurboHTTP.Transport.Http2
                    Http2MonotonicClock.HasElapsedMilliseconds(lastProgress, nowTimestamp, timeoutMilliseconds);
         }
 
+        /// <summary>True while a frame write is in flight. Safe to call from any thread.</summary>
+        internal bool IsWriteInFlight => Interlocked.Read(ref _writeProgressTimestamp) != 0;
+
         private void MarkWriteProgress()
         {
             long now = Http2MonotonicClock.GetTimestamp();

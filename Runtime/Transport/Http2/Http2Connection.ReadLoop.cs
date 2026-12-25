@@ -1410,7 +1410,7 @@ namespace TurboHTTP.Transport.Http2
                     requestNotProcessed: true,
                     http11Required: _http11Required);
                 RecordPeerRefusalUnderLease(kvp.Key, kvp.Value, refusal);
-                if (_activeStreams.TryRemove(kvp.Key, out var stream))
+                if (TryTakeActiveStream(kvp.Key, out var stream))
                 {
                     unprocessed ??= new List<(int, Http2Stream, Http2RetryableRequestException)>();
                     unprocessed.Add((kvp.Key, stream, refusal));
