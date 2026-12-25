@@ -147,6 +147,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `MainThreadDispatcher`, its PlayerLoop system and its low-memory subscription are created on first use, not
   at startup. `MainThreadDispatcher.Instance` read on a worker thread before the first use throws.
 - Old audio temp files are swept from the first audio use, not at startup, on a background thread.
+- The HTTP Monitor redacts sensitive fields of request and response bodies, which 1.1.1 kept unredacted. This is
+  on by default (`RedactionPolicy.Default`) and changes only the monitor's copy. In JSON bodies the values of
+  `password`, `token`, `access_token`, `refresh_token`, `id_token`, `client_secret`, `code`, `code_verifier`,
+  `authorization`, `apiKey`, `secret` and `cookie` become `[REDACTED]`. In `application/x-www-form-urlencoded`
+  and `multipart/form-data` bodies the same applies to these names and to `api_key`, `key`, `signature`, `sig`,
+  `auth`, `X-Amz-Signature`, `X-Amz-Credential`, `X-Amz-Security-Token`, `X-Goog-Signature` and
+  `X-Goog-Credential`. Names match ignoring case and `_`, `-`, `.` and spaces. A JSON, form or multipart body
+  that cannot be redacted (for example malformed, content-coded, or truncated JSON or multipart) is stored as
+  `[REDACTED]` as a whole, and so is a content-coded body without a media type, an image for example. Plain text,
+  XML and other bodies are not redacted. To see raw
+  bodies, set `MonitorInterceptor.RedactionPolicy = RedactionPolicy.None` (`MonitorCaptureStore.RedactionPolicy`
+  for a store of your own) or turn off **Redact Captured Secrets** under Preferences > TurboHTTP; this also
+  turns off header and URL redaction at capture. Bodies in exports and in the copy buttons are redacted even
+  then. The field names cannot be configured. Replaying a capture with a redacted body warns that the
+  placeholder is sent.
 - The HTTP Monitor registration is compiled only in the Editor: `ObservabilityModuleRegistration.EnsureRegistered()`
   does nothing in a player.
 - The HTTP Monitor details panel shows at most 16,000 characters per text; "Copy full body" and "Copy full
@@ -177,6 +192,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `PluginContext.RegisterInterceptor(IHttpInterceptor, InterceptorPlacement)` and `InterceptorPlacement`.
 - `ConcurrencyLimiter.AcquireLeaseAsync(string, CancellationToken)`.
 - `UHttpErrorType.TlsError`.
+- `StreamingOptions.StreamingResponseIdleTimeoutMs` (default 0, off): a read of a streamed response body that
+  waits this long with no body byte arriving fails with `UHttpException` (`Timeout`), and the HTTP/1.1
+  connection is closed or the HTTP/2 stream is reset.
+- `UHttpError.ResponseBody`: `GetJsonAsync`, `PostJsonAsync`, `PutJsonAsync`, `PatchJsonAsync` and
+  `DeleteJsonAsync` keep a copy of a non-2xx response body on the exception they throw. The copy is redacted and
+  cut to 4096 characters; a body that cannot be redacted safely is only `[REDACTED]`.
+- `UHttpRequest.AddHeaders(HttpHeaders)` adds fields and keeps the ones the request already has; `WithHeaders`
+  still replaces the whole set.
 - `MonitorCaptureStore` and the `MonitorInterceptor(MonitorCaptureStore)` constructor: a client captures with its
   own settings, history and byte budget.
 - `UHttpStreamingResponse.IsSuccessStatusCode`, `EnsureSuccessStatusCode()`, `Request` and `ElapsedTime`.
@@ -238,6 +261,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `PooledBuffer<T>.Memory` throws `ObjectDisposedException` after `Dispose` in release builds.
+- The Editor preferences no longer overwrite the `MonitorInterceptor` settings on every Play Mode change. Each
+  is written after a domain reload and when that preference changes, so a value set by application code (for
+  example in a `BeforeSceneLoad` initializer) is kept, and **Redact Captured Secrets** never replaces a custom
+  `RedactionPolicy`.
 - A final non-2xx response during an HTTP/1.1 upload now stops the body over TLS and for large buffered
   bodies, not only for streamed cleartext bodies. Connections to HTTP/1.0 peers are closed after each
   response.
