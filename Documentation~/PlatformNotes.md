@@ -22,7 +22,8 @@ TurboHTTP automatically allows the runtime platform to determine optimal default
 | :--- | :--- | :--- |
 | **Request Timeout** | 30 seconds | 45 seconds |
 | **Connections per host** (`ConnectionPoolOptions.MaxConnectionsPerHost`) | 16 | 8 |
-| **Pooled connection idle timeout** (`ConnectionPoolOptions.ConnectionIdleTimeout`) | 120 seconds | 45 seconds (needs device validation, #99) |
+| **Pooled connection idle timeout** (`ConnectionPoolOptions.ConnectionIdleTimeout`; HTTP/1.1 and HTTP/2) | 120 seconds | 45 seconds (needs device validation, #99) |
+| **HTTP/2 reuse probe** (`Http2Options.ReuseProbeIdleThreshold`) | off | 15 seconds (needs device validation, #717) |
 | **Reused-connection first-byte timeout** (`ConnectionPoolOptions.ReusedConnectionFirstByteTimeout`) | 10 seconds | 10 seconds |
 | **TCP keepalive** (`SO_KEEPALIVE`) | on, OS probe timing (Unity's .NET profile exposes no timing options) | on, OS probe timing (needs device validation, #99) |
 | **TLS Provider** | SslStream (an explicit `TlsBackend.BouncyCastle` verifies chains with crypt32 on Windows and SecTrust on macOS; unsupported on Linux, where selecting it fails before connecting with a non-retryable `InvalidRequest`) | SslStream (Auto never falls back to BouncyCastle; define `TURBOHTTP_BOUNCYCASTLE` and select `TlsBackend.BouncyCastle` explicitly to use it; on devices it verifies chains with SecTrust / the Android trust manager; device validation pending) |
@@ -181,8 +182,9 @@ App Store submission requires IPv6 support. TurboHTTP uses standard C# sockets w
 #### Target architecture: ARM64 only
 v1.0 supports Android on ARM64 (`arm64-v8a`) only. ARMv7 (`armeabi-v7a`, 32-bit) is not supported in
 this release (#1257). The test suite has run once as a 32-bit process on one ARM64 phone (2026-12-22,
-Unity 2022.3, IL2CPP). It found one failure specific to 32-bit: a cookie with a very large `Max-Age` is
-dropped (#1718). No 32-bit-only device has been tested. In **Player Settings > Other Settings > Target
+Unity 2022.3, IL2CPP). It found one failure specific to 32-bit: a cookie with a very large `Max-Age` was
+dropped. The code no longer relies on the exception that was missing there, but the fix has not been run on
+ARMv7 (#1718). No 32-bit-only device has been tested. In **Player Settings > Other Settings > Target
 Architectures**, select **ARM64** and clear **ARMv7** (a new Unity project may have ARMv7 selected).
 
 #### Background Networking (experimental, opt-in)

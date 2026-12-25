@@ -251,7 +251,10 @@ Every JSON helper (`AsJson<T>`, `TryAsJson`, `WithJsonBody`, `GetJsonAsync`/`Pos
   as `double`. A `decimal` or `decimal?` target always reads its number exactly, whatever this setting.
   `JsonUtilitySerializer` ignores a leading byte order mark, rejects JSON nested deeper than 64 levels with
   `JsonSerializationException`, and throws `JsonSerializationException` on serialize when a `float` or
-  `double` field is NaN or infinite (JSON has no such numbers). Avoid `[SerializeReference]` fields in DTOs
+  `double` field is NaN or infinite (JSON has no such numbers). When an object of a custom type repeats a
+  member name, `JsonUtility` decides which value is kept, for a single object and for an element of a top-level
+  array alike. RFC 8259 leaves the result open, so do not depend on it. `LiteJsonSerializer`, which also reads
+  the built-in shapes, keeps the last value. Avoid `[SerializeReference]` fields in DTOs
   you read from untrusted servers: the JSON chooses the concrete type that field is created with.
 - **Without TurboHTTP.Complete** (left out with `TURBOHTTP_NO_BOOTSTRAP` or removed, which also removes
   `JsonUtilitySerializer`; or after `JsonSerializer.ResetToDefault()`) the default is
