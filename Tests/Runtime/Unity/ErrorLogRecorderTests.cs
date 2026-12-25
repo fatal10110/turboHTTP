@@ -40,6 +40,19 @@ namespace TurboHTTP.Tests.UnityModule
             Assert.AreEqual(5, errors.ObservedCount);
         }
 
+        // #1721: the tests that assert "no warning either" keep that with includeWarnings.
+        [Test]
+        public void IncludeWarnings_RecordsWarningsToo_LogIsStillNot()
+        {
+            using var recorded = new ErrorLogRecorder(includeWarnings: true);
+
+            recorded.OnLog("info", string.Empty, LogType.Log);
+            recorded.OnLog("warn", string.Empty, LogType.Warning);
+            recorded.OnLog("err", string.Empty, LogType.Error);
+
+            CollectionAssert.AreEqual(new[] { "Warning: warn", "Error: err" }, recorded.Errors);
+        }
+
         [Test]
         public void Disposed_StopsRecording()
         {

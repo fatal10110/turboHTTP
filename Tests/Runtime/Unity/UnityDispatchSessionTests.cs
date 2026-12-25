@@ -40,6 +40,7 @@ namespace TurboHTTP.Tests.UnityModule
             yield return null;
 
             var defaults = MainThreadDispatcher.GetSettings();
+            using var logged = new ErrorLogRecorder(includeWarnings: true);
             try
             {
                 MainThreadDispatcher.BeginShutdown(
@@ -62,7 +63,7 @@ namespace TurboHTTP.Tests.UnityModule
 
                 yield return null;
                 Assert.AreEqual(0, ran, "work rejected by the shutdown never runs");
-                LogAssert.NoUnexpectedReceived();
+                logged.AssertNone("a shutdown rejects work without a warning or error");
             }
             finally
             {

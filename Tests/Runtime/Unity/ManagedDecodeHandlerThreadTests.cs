@@ -42,6 +42,7 @@ namespace TurboHTTP.Tests.UnityModule
         [UnityTest]
         public IEnumerator AsAudioClipAsync_FromTheMainThread_DecodesOnAPoolThread()
         {
+            using var logged = new ErrorLogRecorder(includeWarnings: true);
             _ = MainThreadDispatcher.Instance;
             yield return null;
 
@@ -74,7 +75,7 @@ namespace TurboHTTP.Tests.UnityModule
                     Assert.IsTrue(decoder.RanOnPoolThread, "the decoder ran on the main thread");
                     Assert.AreEqual(2, clip.samples);
                     Assert.AreEqual(44100, clip.frequency);
-                    LogAssert.NoUnexpectedReceived();
+                    logged.AssertNone("a threaded audio load logs no warning or error");
                 }
                 finally
                 {

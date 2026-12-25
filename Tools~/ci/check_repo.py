@@ -43,6 +43,8 @@ Checks (all on git-tracked files):
             TestWait.UntilAsync, or drive the next deterministic step. A measurement window or a must-not-happen
             window with no observable event says so in a `// delay-ok: <reason>` comment on the line of the
             delay or the line above it
+  logassert  no test under Tests/Runtime names LogAssert.NoUnexpectedReceived (#1721): it also fails on a [Log]
+            line from another thread, such as the device runner's heartbeat; use ErrorLogRecorder
   playerdata  no test data that an IL2CPP player changes (#1514, #1906): no string literal with a lone surrogate
             (the player does not keep it; write `new string((char)0xD800, 1)`) in code that reaches a player, and no
             [TestCase]/[Values] string under Tests/ that ends in a NUL (the player drops it; move the string out of the
@@ -65,7 +67,7 @@ Checks (all on git-tracked files):
   namespace  every namespace in Runtime/ and Editor/ C# is its owning assembly's name or a child of it
             (architecture.md "Namespaces are TurboHTTP.<Module>"), except the reasoned NAMESPACE_EXCEPTIONS (#809)
 
-Usage: Tools~/ci/check_repo.py [meta|asmdef|json|unitynunit|ignores|reflect|il2cppfilter|cecilconst|playerdata|swallowedassert|delayassert|coreapi|native|docs|namespace ...]   (default: all)
+Usage: Tools~/ci/check_repo.py [meta|asmdef|json|unitynunit|ignores|reflect|il2cppfilter|cecilconst|playerdata|swallowedassert|delayassert|logassert|coreapi|native|docs|namespace ...]   (default: all)
 """
 import collections
 import json
@@ -855,6 +857,24 @@ def delays_then_assert(src):
     return found
 
 
+def heartbeat_log_asserts(src):
+    """Lines that name LogAssert.NoUnexpectedReceived in code (not in a comment or string)."""
+    code = _blank_cs_literals(src)
+    return [code.count("\n", 0, m.start()) + 1 for m in re.finditer(r"\bNoUnexpectedReceived\b", code)]
+
+
+def check_log_assert(files):
+    errors = []
+    for f in files:
+        if not (f.startswith("Tests/Runtime/") and f.endswith(".cs")) or not os.path.exists(os.path.join(ROOT, f)):
+            continue
+        for line in heartbeat_log_asserts(open(os.path.join(ROOT, f), encoding="utf-8-sig").read()):
+            errors.append(f"logassert: {f}:{line}: LogAssert.NoUnexpectedReceived also fails on a [Log] line, such "
+                          "as the device runner's heartbeat (#1721); assert with ErrorLogRecorder "
+                          "(includeWarnings: true when a warning must fail the test too)")
+    return errors
+
+
 def check_delay_then_assert(files):
     errors = []
     for f in files:
@@ -1373,14 +1393,14 @@ def check_namespaces(files):
 
 def main():
     wanted = sys.argv[1:] or ["meta", "asmdef", "json", "unitynunit", "ignores", "reflect", "il2cppfilter", "cecilconst",
-                              "playerdata", "swallowedassert", "delayassert", "coreapi", "native", "docs", "namespace"]
+                              "playerdata", "swallowedassert", "delayassert", "logassert", "coreapi", "native", "docs", "namespace"]
     files = tracked()
     checks = {"meta": check_meta, "asmdef": check_asmdef, "json": check_json, "unitynunit": check_unity_nunit,
               "ignores": check_ignores,
               "reflect": check_reflect, "il2cppfilter": check_il2cpp_filters,
               "cecilconst": check_cecil_consts,
               "playerdata": check_player_data,
-              "swallowedassert": check_swallowed_assertions, "delayassert": check_delay_then_assert, "coreapi": check_core_api, "native": check_native, "docs": check_docs,
+              "swallowedassert": check_swallowed_assertions, "delayassert": check_delay_then_assert, "logassert": check_log_assert, "coreapi": check_core_api, "native": check_native, "docs": check_docs,
               "namespace": check_namespaces}
     errors = []
     for w in wanted:
