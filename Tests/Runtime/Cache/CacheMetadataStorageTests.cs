@@ -105,15 +105,21 @@ namespace TurboHTTP.Tests.Cache
             var origin = new ProbeOrigin { CacheControl = "max-age=0", NotModified = true };
             using var cache = origin.CreateCache(storage);
             using var other = origin.CreateCache(storage);
+            var nextTick = SetOneClock(cache, other);
             await origin.GetAsync(cache, "gzip");
+            string storedVersion = null;
             storage.BeforeBodyRead = async () =>
             {
                 await origin.SendAsync(other, HttpMethod.POST);
-                Assert.AreEqual("v2:gzip", await origin.GetAsync(other, "gzip"));
+                nextTick();
+                await origin.GetAsync(other, "gzip");
+                // Checked below: the cache would take a failure thrown in here for a body read fault.
+                storedVersion = (await storage.GetMetadataAsync(storage.LastStoredKey))?.Headers.Get("X-Version");
             };
 
             // The 304 validated v1, which is gone: v2 is not what it selected (RFC 9111 section 4.3.4).
             Assert.AreEqual("v3:gzip", await origin.GetAsync(cache, "gzip"));
+            Assert.AreEqual("2", storedVersion, "v1 was only removed, not replaced by v2.");
         });
 
         [Test]
@@ -145,18 +151,14 @@ namespace TurboHTTP.Tests.Cache
         {
             var storage = new ProbeCacheStorage();
             var origin = new ProbeOrigin();
-            // A request stamped in the clock tick of an invalidation counts as sent before it, and its response is not
-            // stored (RFC 9111 section 4.4). The tests set the clock, so the GET after the POST is later on any platform.
-            var nowUtc = DateTime.UtcNow;
             using var cache = origin.CreateCache(storage);
             using var other = origin.CreateCache(storage);
-            cache.UtcNowProvider = () => nowUtc;
-            other.UtcNowProvider = () => nowUtc;
+            var nextTick = SetOneClock(cache, other);
             await origin.GetAsync(cache, "gzip");
             storage.BeforeBodyRead = async () =>
             {
                 await origin.SendAsync(other, HttpMethod.POST);
-                nowUtc = nowUtc.AddTicks(1);
+                nextTick();
                 await origin.GetAsync(other, "gzip");
             };
 
@@ -170,18 +172,14 @@ namespace TurboHTTP.Tests.Cache
         {
             var storage = new ProbeCacheStorage();
             var origin = new ProbeOrigin { NotModified = true };
-            // A request stamped in the clock tick of an invalidation counts as sent before it, and its response is not
-            // stored (RFC 9111 section 4.4). The tests set the clock, so the GET after the POST is later on any platform.
-            var nowUtc = DateTime.UtcNow;
             using var cache = origin.CreateCache(storage);
             using var other = origin.CreateCache(storage);
-            cache.UtcNowProvider = () => nowUtc;
-            other.UtcNowProvider = () => nowUtc;
+            var nextTick = SetOneClock(cache, other);
             await origin.GetAsync(cache, "gzip");
             storage.BeforeBodyRead = async () =>
             {
                 await origin.SendAsync(other, HttpMethod.POST);
-                nowUtc = nowUtc.AddTicks(1);
+                nextTick();
                 origin.CacheControl = "max-age=0";
                 await origin.GetAsync(other, "gzip");
             };
@@ -248,6 +246,17 @@ namespace TurboHTTP.Tests.Cache
             await AssertThrowsArgumentAsync(() => storage.TryReplaceAsync("key", null, metadata));
             Assert.AreEqual(0, await storage.GetCountAsync());
         });
+
+        // Sets one clock for the caches and returns the step that moves it one tick. A request stamped in the clock tick
+        // of an invalidation counts as sent before it, and its response is not stored (RFC 9111 section 4.4), so a GET
+        // that must be stored after a POST needs that step: the platform's clock may not have moved by itself.
+        private static Action SetOneClock(params CacheInterceptor[] caches)
+        {
+            var nowUtc = DateTime.UtcNow;
+            foreach (var cache in caches)
+                cache.UtcNowProvider = () => nowUtc;
+            return () => nowUtc = nowUtc.AddTicks(1);
+        }
 
         private static async Task AssertThrowsArgumentAsync(Func<Task> action)
         {

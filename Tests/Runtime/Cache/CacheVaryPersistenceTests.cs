@@ -68,16 +68,19 @@ namespace TurboHTTP.Tests.Cache
                 await DrainAndDisposeAsync(first);
 
                 var second = new CacheInterceptor(new CachePolicy { Storage = storage });
+                var nextTick = SetClock(second);
                 var secondPipeline = new TestInterceptorPipeline(new[] { second }, transport);
 
                 var post = await SendAsync(secondPipeline, HttpMethod.POST, acceptEncoding: null);
                 Assert.AreEqual(HttpStatusCode.Created, post.StatusCode);
+                nextTick();
 
                 // The first GET re-registers the Vary signature; the second must still not find the pre-POST "br" entry.
                 var gzip = await SendAsync(secondPipeline, HttpMethod.GET, "gzip");
                 Assert.AreNotEqual("HIT", gzip.Headers.Get("X-Cache"));
                 Assert.AreEqual("v4:gzip", gzip.GetBodyAsString());
                 await DrainAsync(second);
+                Assert.AreEqual("HIT", (await SendAsync(secondPipeline, HttpMethod.GET, "gzip")).Headers.Get("X-Cache"), "Not stored.");
 
                 var br = await SendAsync(secondPipeline, HttpMethod.GET, "br");
                 Assert.AreNotEqual("HIT", br.Headers.Get("X-Cache"), "A pre-POST variant was served after invalidation.");
@@ -149,13 +152,16 @@ namespace TurboHTTP.Tests.Cache
                 Assert.Greater(storage.RecordReadFaults, 0, "No record read fault was injected.");
 
                 var third = new CacheInterceptor(new CachePolicy { Storage = storage });
+                var nextTick = SetClock(third);
                 var thirdPipeline = new TestInterceptorPipeline(new[] { third }, transport);
                 var post = await SendAsync(thirdPipeline, HttpMethod.POST, acceptEncoding: null);
                 Assert.AreEqual(HttpStatusCode.Created, post.StatusCode);
+                nextTick();
 
                 // The br store re-registers the Vary signature, so a surviving pre-POST gzip entry would be found next.
                 Assert.AreEqual("v4:br", await SendGetAsync(thirdPipeline, "br"));
                 await DrainAsync(third);
+                Assert.AreEqual("HIT", (await SendAsync(thirdPipeline, HttpMethod.GET, "br")).Headers.Get("X-Cache"), "Not stored.");
                 var gzip = await SendAsync(thirdPipeline, HttpMethod.GET, "gzip");
                 Assert.AreNotEqual("HIT", gzip.Headers.Get("X-Cache"), "The record lost gzip, so it escaped invalidation.");
                 Assert.AreEqual("v5:gzip", gzip.GetBodyAsString());
@@ -276,6 +282,16 @@ namespace TurboHTTP.Tests.Cache
             if (acceptEncoding != null)
                 request.Headers.Set("Accept-Encoding", acceptEncoding);
             return pipeline.ExecuteAsync(request, new RequestContext(request));
+        }
+
+        // Sets the interceptor's clock and returns the step that moves it one tick. A GET stamped in the clock tick of an
+        // invalidation is not stored (RFC 9111 section 4.4), and then the Vary signature is not registered again, so the
+        // checks for a surviving pre-POST variant would pass without looking for it.
+        private static Action SetClock(CacheInterceptor interceptor)
+        {
+            var nowUtc = DateTime.UtcNow;
+            interceptor.UtcNowProvider = () => nowUtc;
+            return () => nowUtc = nowUtc.AddTicks(1);
         }
 
         // Stores run as background mutations; the next interceptor must see them in storage.
