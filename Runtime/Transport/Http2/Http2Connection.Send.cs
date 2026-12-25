@@ -867,7 +867,7 @@ namespace TurboHTTP.Transport.Http2
                 if (TrailerFieldValidator.IsOmittedRequestTrailer(name, withheldTrailers))
                     continue;
 
-                var lowerName = ToLowerAsciiHeaderName(name);
+                var lowerName = Http2FieldNames.ToLower(name);
                 var values = field.Values;
                 for (int i = 0; i < values.Count; i++)
                 {

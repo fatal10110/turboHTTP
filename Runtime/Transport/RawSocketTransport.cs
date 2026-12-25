@@ -167,7 +167,11 @@ namespace TurboHTTP.Transport
             _h2Manager = new Http2ConnectionManager(h2Options, _streamingOptions);
             _http2Enabled = h2Options.Enabled;
             // Also true once the origin requires HTTP/1.1 (#707): the caller looks again and dials for it.
-            _h2UsableAfterPermitWait = (h, p) => _h2Manager.RequiresHttp11(h, p) || _h2Manager.GetIfExists(h, p) != null;
+            _h2UsableAfterPermitWait = (h, p) =>
+            {
+                var origin = RouteKey.Direct(h, p);
+                return _h2Manager.RequiresHttp11(origin) || _h2Manager.GetIfExists(origin) != null;
+            };
             _h2HandOff = new Http2HandOff(_h2Manager);
             // EnableHttp2ThroughConnectTunnels (#103) is fixed here; read-only afterwards.
             // The pool owns the TLS backend for direct and tunnelled handshakes alike (#918).
@@ -649,8 +653,7 @@ namespace TurboHTTP.Transport
                             dispatchRequest,
                             handler,
                             context,
-                            dialHost,
-                            port,
+                            RouteKey.Direct(dialHost, port),
                             secure,
                             proxy,
                             allowHttp2,
@@ -690,8 +693,7 @@ namespace TurboHTTP.Transport
             UHttpRequest request,
             IHttpHandler handler,
             RequestContext context,
-            string host,
-            int port,
+            RouteKey route,
             bool secure,
             ProxySettings proxy,
             bool allowHttp2,
@@ -707,8 +709,7 @@ namespace TurboHTTP.Transport
                         request,
                         handler,
                         context,
-                        host,
-                        port,
+                        route,
                         secure,
                         proxy,
                         allowHttp2,
@@ -735,13 +736,13 @@ namespace TurboHTTP.Transport
                     while (true)
                     {
                         // Decided again on every pass: the origin may have required HTTP/1.1 meanwhile (#707).
-                        offerHttp2 = allowHttp2 && !_h2Manager.RequiresHttp11(host, port);
+                        offerHttp2 = allowHttp2 && !_h2Manager.RequiresHttp11(route);
 
                         // 4a. HTTP/2 fast path (TLS only), checked again after awaiting another request's
                         // dial and after a permit wait that an HTTP/2 publish made unnecessary.
                         if (offerHttp2)
                         {
-                            var h2Conn = _h2Manager.GetIfExists(host, port, out extraDial);
+                            var h2Conn = _h2Manager.GetIfExists(route, out extraDial);
                             if (h2Conn != null)
                             {
                                 if (!await Http2HandOff.WaitToJoinAsync(h2Conn, request, context, ct).ConfigureAwait(false))
@@ -760,7 +761,7 @@ namespace TurboHTTP.Transport
                             // awaited dial did not yield HTTP/2 dials itself instead of awaiting again.
                             if (extraDial == null && !dialOwn)
                             {
-                                var pendingDial = _h2Manager.ClaimOrJoinColdDial(host, port, out coldDial);
+                                var pendingDial = _h2Manager.ClaimOrJoinColdDial(route, out coldDial);
                                 if (pendingDial != null)
                                 {
                                     context.RecordEvent("TransportH2AwaitDial");
@@ -777,13 +778,13 @@ namespace TurboHTTP.Transport
                         try
                         {
                             lease = await _pool.GetConnectionOrSkipAsync(
-                                    host, port, secure, offerHttp2 ? _h2UsableAfterPermitWait : null, ct, offerHttp2)
+                                    route.Host, route.Port, secure, offerHttp2 ? _h2UsableAfterPermitWait : null, ct, offerHttp2)
                                 .ConfigureAwait(false);
                         }
                         catch
                         {
-                            dialFallback = _h2HandOff.FallBackAfterFailedDial(ref extraDial, ref coldDial, host, port, offerHttp2, context, ct);
-                            dialFallback = await _h2HandOff.JoinFallbackAsync(dialFallback, host, port, request, context, ct)
+                            dialFallback = _h2HandOff.FallBackAfterFailedDial(ref extraDial, ref coldDial, route, offerHttp2, context, ct);
+                            dialFallback = await _h2HandOff.JoinFallbackAsync(dialFallback, route, request, context, ct)
                                 .ConfigureAwait(false);
                             if (dialFallback == null)
                                 throw;
@@ -815,10 +816,7 @@ namespace TurboHTTP.Transport
                         await HandOffToHttp2Async(
                                 Take(ref lease),
                                 holdPermitUntilPublished: true,
-                                host,
-                                port,
-                                proxyKeyHost: null,
-                                proxyPort: 0,
+                                route,
                                 Take(ref extraDial),
                                 Take(ref coldDial),
                                 request,
@@ -837,7 +835,7 @@ namespace TurboHTTP.Transport
                     var h1Lease = lease;
                     lease = null; // the stale-retry routine owns it now
                     await DispatchHttp11WithStaleRetryAsync(
-                            Http11RetryRoute.Direct(host, port, secure, offerHttp2),
+                            Http11RetryRoute.Direct(route.Host, route.Port, secure, offerHttp2),
                             h1Lease,
                             request,
                             handler,
@@ -983,13 +981,13 @@ namespace TurboHTTP.Transport
 
         /// <summary>
         /// Sends a request through an HTTP proxy (forward for HTTP, CONNECT tunnel for HTTPS).
+        /// <paramref name="route"/> names the origin; the tunnel path adds the proxy to it.
         /// </summary>
         private async Task DispatchViaProxyAsync(
             UHttpRequest request,
             IHttpHandler handler,
             RequestContext context,
-            string host,
-            int port,
+            RouteKey route,
             bool secure,
             ProxySettings proxy,
             bool allowHttp2,
@@ -1040,8 +1038,8 @@ namespace TurboHTTP.Transport
                         proxyPort,
                         forwardPoolKey,
                         establishTunnel: false,
-                        targetHost: host,
-                        targetPort: port,
+                        targetHost: route.Host,
+                        targetPort: route.Port,
                         proxy,
                         preemptiveBasic ? ProxyConnector.BuildProxyAuthorization(proxy) : null,
                         request,
@@ -1068,8 +1066,8 @@ namespace TurboHTTP.Transport
                         proxyPort,
                         forwardPoolKey,
                         establishTunnel: false,
-                        targetHost: host,
-                        targetPort: port,
+                        targetHost: route.Host,
+                        targetPort: route.Port,
                         proxy,
                         ProxyConnector.BuildProxyAuthorization(proxy),
                         request,
@@ -1087,9 +1085,11 @@ namespace TurboHTTP.Transport
 
             // Both tunnel keys (pool and HTTP/2) carry the credential discriminator, so a tunnel is
             // reused only with the proxy credentials it was authenticated with (#835). proxyHost stays
-            // the dial target; tunnelKeyHost is only ever a key.
-            var tunnelKeyHost = _proxyConnector.GetTunnelProxyKeyHost(proxyHost, proxy);
-            var tunnelPoolKey = _proxyConnector.GetConnectTunnelPoolKey(tunnelKeyHost, proxyPort, host, port);
+            // the dial target; route.ProxyKeyHost is only ever a key.
+            route = RouteKey.Tunnel(
+                route.Host, route.Port, _proxyConnector.GetTunnelProxyKeyHost(proxyHost, proxy), proxyPort);
+            var tunnelPoolKey = _proxyConnector.GetConnectTunnelPoolKey(
+                route.ProxyKeyHost, proxyPort, route.Host, route.Port);
             // extraDial: this request opens the one extra tunnel of a saturated tunneled origin (#238).
             // coldDial: this request establishes the first tunnel of a cold tunnel key and the others
             // await it (#1180, as #736 on the direct path). Both are released as soon as the tunnel
@@ -1107,12 +1107,12 @@ namespace TurboHTTP.Transport
                     // origin may have required HTTP/1.1 meanwhile (#707).
                     offerHttp2 = allowHttp2 &&
                         _proxyConnector.Http2ThroughConnectTunnels &&
-                        !_h2Manager.RequiresHttp11(host, port);
+                        !_h2Manager.RequiresHttp11(route);
                     if (!offerHttp2)
                         break;
 
                     // HTTP/2 fast path, checked again after awaiting another request's tunnel.
-                    var existingH2 = _h2Manager.GetIfExists(host, port, tunnelKeyHost, proxyPort, out extraDial);
+                    var existingH2 = _h2Manager.GetIfExists(route, out extraDial);
                     if (existingH2 != null)
                     {
                         if (!await Http2HandOff.WaitToJoinAsync(existingH2, request, context, ct).ConfigureAwait(false))
@@ -1140,7 +1140,7 @@ namespace TurboHTTP.Transport
                     if (extraDial != null || dialOwn)
                         break;
 
-                    var pendingDial = _h2Manager.ClaimOrJoinColdDial(host, port, tunnelKeyHost, proxyPort, out coldDial);
+                    var pendingDial = _h2Manager.ClaimOrJoinColdDial(route, out coldDial);
                     if (pendingDial == null)
                         break;
 
@@ -1158,8 +1158,8 @@ namespace TurboHTTP.Transport
                             proxyPort,
                             tunnelPoolKey,
                             establishTunnel: true,
-                            host,
-                            port,
+                            route.Host,
+                            route.Port,
                             proxy,
                             context,
                             ct,
@@ -1169,9 +1169,8 @@ namespace TurboHTTP.Transport
                 catch
                 {
                     dialFallback = _h2HandOff.FallBackAfterFailedDial(
-                        ref extraDial, ref coldDial, host, port, secure: offerHttp2, context, ct, tunnelKeyHost, proxyPort);
-                    dialFallback = await _h2HandOff.JoinFallbackAsync(
-                            dialFallback, host, port, request, context, ct, tunnelKeyHost, proxyPort)
+                        ref extraDial, ref coldDial, route, secure: offerHttp2, context, ct);
+                    dialFallback = await _h2HandOff.JoinFallbackAsync(dialFallback, route, request, context, ct)
                         .ConfigureAwait(false);
                     if (dialFallback == null)
                         throw;
@@ -1191,10 +1190,7 @@ namespace TurboHTTP.Transport
                     await HandOffToHttp2Async(
                             Take(ref lease),
                             holdPermitUntilPublished: false,
-                            host,
-                            port,
-                            tunnelKeyHost,
-                            proxyPort,
+                            route,
                             Take(ref extraDial),
                             Take(ref coldDial),
                             request,
@@ -1216,8 +1212,8 @@ namespace TurboHTTP.Transport
                         proxyPort,
                         tunnelPoolKey,
                         establishTunnel: true,
-                        host,
-                        port,
+                        route.Host,
+                        route.Port,
                         proxy,
                         proxyAuthorization: null,
                         request,
@@ -1242,8 +1238,6 @@ namespace TurboHTTP.Transport
         /// which negotiated h2: the one hand-off of a direct dial and a CONNECT tunnel, first attempt and
         /// stale retry alike (<see cref="Http2HandOff.PublishAsync"/>, #826). Owns
         /// <paramref name="lease"/> and both claims from the call on; the stale retry passes none.
-        /// <paramref name="proxyKeyHost"/> is null for a direct dial, else
-        /// <see cref="ProxyConnector.BuildTunnelProxyKeyHost"/> (a key only, never dialed, #835).
         /// <para>
         /// The request goes out before the server has answered the preface (#714). A connection that fails
         /// before the server's SETTINGS (closed at once, not HTTP/2) is still a failed dial: the request moves
@@ -1254,10 +1248,7 @@ namespace TurboHTTP.Transport
         private async Task HandOffToHttp2Async(
             ConnectionLease lease,
             bool holdPermitUntilPublished,
-            string host,
-            int port,
-            string proxyKeyHost,
-            int proxyPort,
+            RouteKey route,
             Http2ConnectionManager.ExtraDialClaim extraDial,
             Http2ConnectionManager.ColdDialClaim coldDial,
             UHttpRequest request,
@@ -1267,15 +1258,11 @@ namespace TurboHTTP.Transport
             CancellationToken callerToken)
         {
             bool hasFallback = extraDial != null;
-            bool inTunnel = proxyKeyHost != null;
             var dialedStream = lease.Connection.Stream;
             var connection = await _h2HandOff.PublishAsync(
                     lease,
                     holdPermitUntilPublished,
-                    host,
-                    port,
-                    proxyKeyHost,
-                    proxyPort,
+                    route,
                     extraDial,
                     coldDial,
                     request,
@@ -1290,7 +1277,7 @@ namespace TurboHTTP.Transport
                 if (hasFallback)
                     await Http2HandOff.WaitToJoinAsync(connection, request, context, ct).ConfigureAwait(false);
 
-                await DispatchOnH2ConnectionAsync(connection, request, inTunnel, handler, context, ct, callerToken)
+                await DispatchOnH2ConnectionAsync(connection, request, route.IsTunnel, handler, context, ct, callerToken)
                     .ConfigureAwait(false);
                 return;
             }
@@ -1309,19 +1296,16 @@ namespace TurboHTTP.Transport
             if (failure.RequestNotProcessed || ShouldRetryH2Request(failure, request, attempt: 0, ct))
             {
                 var fallback = await _h2HandOff.JoinFallbackAsync(
-                        _h2HandOff.GetAcceptingConnection(host, port, proxyKeyHost, proxyPort),
-                        host,
-                        port,
+                        _h2HandOff.GetAcceptingConnection(route),
+                        route,
                         request,
                         context,
-                        ct,
-                        proxyKeyHost,
-                        proxyPort)
+                        ct)
                     .ConfigureAwait(false);
                 if (fallback != null)
                 {
                     context.RecordEvent(hasFallback ? "TransportH2ExtraDialFallback" : "TransportH2DialFallback");
-                    await DispatchOnH2ConnectionAsync(fallback, request, inTunnel, handler, context, ct, callerToken)
+                    await DispatchOnH2ConnectionAsync(fallback, request, route.IsTunnel, handler, context, ct, callerToken)
                         .ConfigureAwait(false);
                     return;
                 }
@@ -1477,10 +1461,7 @@ namespace TurboHTTP.Transport
                     await HandOffToHttp2Async(
                             Take(ref freshLease),
                             holdPermitUntilPublished: !route.ViaProxyConnection,
-                            route.Host,
-                            route.Port,
-                            _proxyConnector.GetTunnelProxyKeyHost(route.ProxyHost, route.Proxy),
-                            route.ProxyPort,
+                            route.BuildHttp2RouteKey(_proxyConnector),
                             extraDial: null,
                             coldDial: null,
                             request,
@@ -1864,7 +1845,7 @@ namespace TurboHTTP.Transport
 
         internal bool HasHttp2Connection(string host, int port)
         {
-            return _h2Manager != null && _h2Manager.HasConnection(host, port);
+            return _h2Manager != null && _h2Manager.HasConnection(RouteKey.Direct(host, port));
         }
 
         internal bool HasHttp2Connection(
@@ -1874,7 +1855,7 @@ namespace TurboHTTP.Transport
             int proxyPort)
         {
             return _h2Manager != null &&
-                _h2Manager.HasConnection(originHost, originPort, proxyHost, proxyPort);
+                _h2Manager.HasConnection(RouteKey.Tunnel(originHost, originPort, proxyHost, proxyPort));
         }
 
         /// <summary>

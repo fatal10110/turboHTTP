@@ -252,8 +252,8 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         internal bool RunsOver(Stream stream) => ReferenceEquals(_stream, stream);
 
-        /// <summary>The <see cref="Http2ConnectionManager"/> key this connection was published under.</summary>
-        internal string ManagerKey { get; set; }
+        /// <summary>The <see cref="Http2ConnectionManager"/> key this connection was published under, or null.</summary>
+        internal RouteKey? ManagerKey { get; set; }
 
         /// <summary>
         /// Runs on the read loop when the peer sends HTTP_1_1_REQUIRED, before any request observes it
@@ -599,7 +599,7 @@ namespace TurboHTTP.Transport.Http2
                             continue;
                         }
 
-                        var lowerName = ToLowerAsciiHeaderName(name);
+                        var lowerName = Http2FieldNames.ToLower(name);
                         for (int i = 0; i < values.Count; i++)
                             _headerListScratch.Add((lowerName, values[i]));
                     }
@@ -932,30 +932,6 @@ namespace TurboHTTP.Transport.Http2
             // keeps its claim, and the body is not sent.
             stream.SignalExpectContinueContinue();
             return await expectContinueTask.ConfigureAwait(false);
-        }
-
-        private static string ToLowerAsciiHeaderName(string value)
-        {
-            if (string.IsNullOrEmpty(value))
-                return string.Empty;
-
-            for (int i = 0; i < value.Length; i++)
-            {
-                char c = value[i];
-                if (c >= 'A' && c <= 'Z')
-                {
-                    return string.Create(value.Length, value, static (destination, source) =>
-                    {
-                        for (int j = 0; j < source.Length; j++)
-                        {
-                            char ch = source[j];
-                            destination[j] = ch >= 'A' && ch <= 'Z' ? (char)(ch | 0x20) : ch;
-                        }
-                    });
-                }
-            }
-
-            return value;
         }
 
         private static void AppendRequestTrailerDeclarationHeader(

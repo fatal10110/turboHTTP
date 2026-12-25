@@ -10,6 +10,7 @@ using TurboHTTP.Core;
 using TurboHTTP.Tests;
 using TurboHTTP.Tests.Transport.Http2.Helpers;
 using TurboHTTP.Transport.Http2;
+using TurboHTTP.Transport.Internal;
 
 namespace TurboHTTP.Tests.Transport.Http2
 {
@@ -44,11 +45,11 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.AreSame(direct, manager.GetIfExists(OriginHost, OriginPort));
                 Assert.AreSame(tunnel, manager.GetIfExists(OriginHost, OriginPort, ProxyAHost, ProxyAPort));
                 // The connection keeps no host/port of its own (#1531): its identity is the manager key.
-                Assert.AreEqual($"{OriginHost}:{OriginPort}|via|{ProxyAHost}:{ProxyAPort}", tunnel.ManagerKey);
+                Assert.AreEqual(RouteKey.Tunnel(OriginHost, OriginPort, ProxyAHost, ProxyAPort), tunnel.ManagerKey);
 
                 var keys = GetConnectionKeys(manager);
-                CollectionAssert.Contains(keys, $"{OriginHost}:{OriginPort}");
-                CollectionAssert.Contains(keys, $"{OriginHost}:{OriginPort}|via|{ProxyAHost}:{ProxyAPort}");
+                CollectionAssert.Contains(keys, RouteKey.Direct(OriginHost, OriginPort));
+                CollectionAssert.Contains(keys, RouteKey.Tunnel(OriginHost, OriginPort, ProxyAHost, ProxyAPort));
             });
         }
 
@@ -332,8 +333,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.AreSame(first, manager.GetIfExists(OriginHost, OriginPort, ProxyAHost, ProxyAPort));
                 Assert.AreEqual(1, secondStream.DisposeCallCount);
 
-                var tunnelKey = $"{OriginHost}:{OriginPort}|via|{ProxyAHost}:{ProxyAPort}";
-                Assert.AreEqual(1, GetConnectionKeys(manager).Count(k => k == tunnelKey));
+                var tunnelKey = RouteKey.Tunnel(OriginHost, OriginPort, ProxyAHost, ProxyAPort);
+                Assert.AreEqual(1, GetConnectionKeys(manager).Count(k => k.Equals(tunnelKey)));
             });
         }
 
@@ -483,14 +484,14 @@ namespace TurboHTTP.Tests.Transport.Http2
             }
         }
 
-        private static string[] GetConnectionKeys(Http2ConnectionManager manager)
+        private static RouteKey[] GetConnectionKeys(Http2ConnectionManager manager)
         {
             var field = typeof(Http2ConnectionManager).GetField(
                 "_connections",
                 BindingFlags.NonPublic | BindingFlags.Instance);
             Assert.IsNotNull(field);
 
-            var connections = (ConcurrentDictionary<string, Http2Connection[]>)field.GetValue(manager);
+            var connections = (ConcurrentDictionary<RouteKey, Http2Connection[]>)field.GetValue(manager);
             return connections.Keys.ToArray();
         }
 

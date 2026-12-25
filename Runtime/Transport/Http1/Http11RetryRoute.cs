@@ -1,6 +1,7 @@
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
+using TurboHTTP.Transport.Internal;
 using TurboHTTP.Transport.Proxy;
 using TurboHTTP.Transport.Tcp;
 using TurboHTTP.Transport.Tls;
@@ -140,6 +141,18 @@ namespace TurboHTTP.Transport.Http1
             }
 
             return pool.GetNewConnectionAsync(Host, Port, Secure, ct, OfferHttp2);
+        }
+
+        /// <summary>
+        /// The key a connection acquired on this route is published under when it negotiated HTTP/2. Built for
+        /// the retry, not kept from the first attempt: the new tunnel authenticates with the credentials
+        /// <see cref="Proxy"/> has now, and a tunnel is never shared across proxy credentials (#835).
+        /// </summary>
+        public RouteKey BuildHttp2RouteKey(ProxyConnector proxyConnector)
+        {
+            return ViaProxyConnection
+                ? RouteKey.Tunnel(Host, Port, proxyConnector.GetTunnelProxyKeyHost(ProxyHost, Proxy), ProxyPort)
+                : RouteKey.Direct(Host, Port);
         }
 
         /// <summary>

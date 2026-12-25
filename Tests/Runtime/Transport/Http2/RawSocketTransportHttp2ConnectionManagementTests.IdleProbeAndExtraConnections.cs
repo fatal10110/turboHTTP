@@ -10,6 +10,7 @@ using TurboHTTP.Core;
 using TurboHTTP.Tests.Transport.Http2.Helpers;
 using TurboHTTP.Transport;
 using TurboHTTP.Transport.Http2;
+using TurboHTTP.Transport.Internal;
 using TurboHTTP.Transport.Tcp;
 
 namespace TurboHTTP.Tests.Transport.Http2
@@ -255,8 +256,8 @@ namespace TurboHTTP.Tests.Transport.Http2
         {
             var field = typeof(Http2ConnectionManager).GetField("_connections", BindingFlags.NonPublic | BindingFlags.Instance);
             Assert.IsNotNull(field);
-            var connections = (ConcurrentDictionary<string, Http2Connection[]>)field.GetValue(GetManager(harness));
-            return connections.TryGetValue(Host + ":" + Port, out var set) ? set : Array.Empty<Http2Connection>();
+            var connections = (ConcurrentDictionary<RouteKey, Http2Connection[]>)field.GetValue(GetManager(harness));
+            return connections.TryGetValue(RouteKey.Direct(Host, Port), out var set) ? set : Array.Empty<Http2Connection>();
         }
 
         // Requests go out before the server's SETTINGS (#714): only now is its MAX_CONCURRENT_STREAMS in force.
