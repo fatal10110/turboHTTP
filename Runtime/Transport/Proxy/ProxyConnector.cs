@@ -53,6 +53,12 @@ namespace TurboHTTP.Transport.Proxy
         // #834: the tunnel pool keys by proxy and origin, so a request on a warm tunnel builds none.
         private readonly EndpointPairKeyCache _tunnelPoolKeys = new EndpointPairKeyCache(BuildConnectTunnelPoolKey);
 
+        // #823: the same for forwarded requests: the pool key of a proxy (the second endpoint is unused) and the
+        // permit key of a proxy and an origin.
+        private readonly EndpointPairKeyCache _forwardPoolKeys = new EndpointPairKeyCache(
+            static (proxyHost, proxyPort, _, _) => BuildForwardProxyPoolKey(proxyHost, proxyPort));
+        private readonly EndpointPairKeyCache _forwardPermitKeys = new EndpointPairKeyCache(BuildForwardProxyPermitKey);
+
         // #834: the last credentialed proxy's key host. Immutable once published; written and read with
         // Volatile, so concurrent requests at worst build it twice.
         private CredentialedKeyHost _lastKeyHost;
@@ -118,6 +124,10 @@ namespace TurboHTTP.Transport.Proxy
         {
             return "forward|" + TcpConnectionPool.BuildConnectionKey(proxyHost, proxyPort, false);
         }
+
+        /// <summary><see cref="BuildForwardProxyPoolKey"/>, built once per proxy (#823).</summary>
+        internal string GetForwardProxyPoolKey(string proxyHost, int proxyPort) =>
+            _forwardPoolKeys.Get(proxyHost, proxyPort, null, 0);
 
         /// <summary>
         /// The per-host permit key of a forwarded <c>http://</c> request (#1504):
@@ -341,7 +351,7 @@ namespace TurboHTTP.Transport.Proxy
             // A forwarded request counts against its origin's permit, not the pool key shared by all
             // origins (#1504); a tunnel's pool key already is origin x proxy.
             var permitKey = !establishTunnel && !string.IsNullOrEmpty(poolKeyOverride) && !string.IsNullOrEmpty(targetHost)
-                ? BuildForwardProxyPermitKey(proxyHost, proxyPort, targetHost, targetPort)
+                ? _forwardPermitKeys.Get(proxyHost, proxyPort, targetHost, targetPort)
                 : null;
 
             ConnectionLease lease = null;

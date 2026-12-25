@@ -270,7 +270,7 @@ namespace TurboHTTP.Tests.Transport.Http1
         }
 
         /// <summary>Answers every request head with the same response; every operation completes synchronously.</summary>
-        private sealed class RepeatingResponseStream : Stream
+        internal sealed class RepeatingResponseStream : Stream
         {
             private static readonly byte[] Response = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
             private int _position = Response.Length;
@@ -322,7 +322,7 @@ namespace TurboHTTP.Tests.Transport.Http1
         }
 
         /// <summary>A connected socket for the pool's idle check; no byte ever travels on it.</summary>
-        private sealed class SocketPair : IDisposable
+        internal sealed class SocketPair : IDisposable
         {
             private readonly TcpClient _client;
             private readonly TcpClient _server;

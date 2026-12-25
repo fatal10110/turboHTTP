@@ -305,7 +305,7 @@ namespace TurboHTTP.Tests.Transport.Http1
         private static UHttpRequest Post() =>
             new UHttpRequest(HttpMethod.POST, new Uri("http://example.test/upload")).WithBody(Body);
 
-        private static Task<ParsedResponseHead> SendAsync(
+        private static async Task<ParsedResponseHead> SendAsync(
             ScriptedDuplexStream stream,
             UHttpRequest request,
             Http11RequestWriteState writeState,
@@ -314,19 +314,22 @@ namespace TurboHTTP.Tests.Transport.Http1
             TimeSpan firstByteTimeout = default,
             bool useAbortCallback = true)
         {
+            using var deadline = new RequestDeadline(
+                Timeout.InfiniteTimeSpan, CancellationToken.None, CancellationToken.None);
             var options = new Http11ExchangeOptions(
                 new StreamingOptions { ExpectContinueTimeoutMs = expectContinueTimeoutMs },
                 firstByteTimeout,
                 useAbortCallback ? static state => ((ScriptedDuplexStream)state).AbortFromCallback(state) : null,
-                useAbortCallback ? stream : null);
-            return Http11Exchange.SendAsync(
+                useAbortCallback ? stream : null,
+                deadline: deadline);
+            return await Http11Exchange.SendAsync(
                 stream,
                 new BufferedStreamReader(stream),
                 request,
                 options,
                 context ?? new RequestContext(request),
                 writeState,
-                CancellationToken.None);
+                deadline.Token);
         }
 
         private static async Task<Exception> CatchAsync(Task<ParsedResponseHead> pending)

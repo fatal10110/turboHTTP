@@ -14,6 +14,7 @@ using TurboHTTP.Core;
 using TurboHTTP.Tests.Transport.Tls;
 using TurboHTTP.Transport;
 using TurboHTTP.Transport.Http1;
+using TurboHTTP.Transport.Internal;
 using TurboHTTP.Transport.Tcp;
 
 namespace TurboHTTP.Tests.Transport.Http1
@@ -246,6 +247,9 @@ namespace TurboHTTP.Tests.Transport.Http1
                 stream.Body = body;
                 var writeState = new Http11RequestWriteState();
 
+                using var deadline = new RequestDeadline(
+                    Timeout.InfiniteTimeSpan, CancellationToken.None, CancellationToken.None);
+
                 // A reused connection: the first-byte watchdog is armed; its abort only records the call.
                 using var head = await Http11Exchange.SendAsync(
                     stream,
@@ -257,10 +261,11 @@ namespace TurboHTTP.Tests.Transport.Http1
                         _ => watchdogAborted.TrySetResult(true),
                         connectionState: null,
                         earlyResponseSocket: client,
-                        earlyResponseOverTls: true),
+                        earlyResponseOverTls: true,
+                        deadline: deadline),
                     new RequestContext(request),
                     writeState,
-                    CancellationToken.None);
+                    deadline.Token);
 
                 Assert.AreEqual((int)HttpStatusCode.OK, head.StatusCode);
                 Assert.IsFalse(watchdogAborted.Task.IsCompleted, "the interim response was the reused connection's first byte");
