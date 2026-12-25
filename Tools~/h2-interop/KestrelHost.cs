@@ -57,8 +57,10 @@ namespace TurboHTTP.Tools.H2Interop
         /// Turns off Kestrel's minimum request/response data rates, so a client that stops reading or sending is
         /// caught by the client's own timers, not by the server tearing the connection down first.
         /// </param>
+        /// <param name="connectionLog">When set: gets each connection's lines (<see cref="ConnectionLog"/>, #1914).</param>
         public static async Task<KestrelHost> StartAsync(
-            string dir, int port = 0, bool allowHttp1 = false, int socketBufferBytes = 0, bool noDataRateLimits = false)
+            string dir, int port = 0, bool allowHttp1 = false, int socketBufferBytes = 0, bool noDataRateLimits = false,
+            Action<string> connectionLog = null)
         {
             using var pem = X509Certificate2.CreateFromPemFile(TestPki.Leaf(dir, "valid"), Path.Combine(dir, TestPki.KeyFile));
             var certificate = new X509Certificate2(pem.Export(X509ContentType.Pkcs12));
@@ -104,7 +106,10 @@ namespace TurboHTTP.Tools.H2Interop
                         });
                     }
 
-                    listen.UseHttps(certificate);
+                    if (connectionLog == null)
+                        listen.UseHttps(certificate);
+                    else
+                        ConnectionLog.UseLoggedHttps(listen, certificate, connectionLog);
                 });
             });
 

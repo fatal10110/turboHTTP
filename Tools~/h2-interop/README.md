@@ -92,6 +92,19 @@ TURBOHTTP_H2_ROWS_URL=https://127.0.0.1:<port>
 TURBOHTTP_H2_ROWS_ROOT=<repo>/.build/h2-interop/serve/root.pem
 ```
 
+It also logs every connection, so a client whose TLS handshake timed out shows how far it got here (#1914):
+
+```text
+h2-server: <UTC time> connection <n> accepted from <address>
+h2-server: <UTC time> connection <n> ClientHello received
+h2-server: <UTC time> connection <n> TLS handshake completed
+h2-server: <UTC time> connection <n> closed [before the TLS handshake completed]
+h2-server: <UTC time> connection <n> closed before a ClientHello arrived (<bytes> bytes received)
+```
+
+No `accepted` line means the connection never reached the server (a port forwarder took it). `build-player.sh` prints
+these lines when an HTTP/2 row of the player smoke fails; the kestrel interop row `serve-connection-log` covers them.
+
 `Tests/Runtime/Integration/Http2TlsBackendRowTests.cs` (`[Category("ExternalNetwork")]`, compiled with
 `TURBOHTTP_INTEGRATION_TESTS`) reads them and runs the interop cases on a Unity runtime per TLS backend: 2 MiB
 download, 1 MiB echoed upload, 100 concurrent streams and a streaming read cancelled mid-body followed by a second

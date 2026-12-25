@@ -47,12 +47,13 @@ namespace TurboHTTP.Tests.Transport.Http2
                 // RFC 9113 Section 8.1: the response starts while the upload is still blocked.
                 await serverCodec.WriteFrameAsync(
                     BuildResponseHeadersFrame(headers.StreamId, 200, endStream: false), cts.Token);
-                var body = await WithWatchdogResult(handler.BodyTask, cts.Token);
+                var body = await WithWatchdogResult(handler.BodyTask, cts.Token, "OnResponseStartAsync");
 
                 // The request is cancelled: the dispatch leaves without awaiting the completion and
-                // releases its reference.
+                // releases its reference. Where the uploader is at that moment is not fixed here; each place is
+                // driven by hand in Http2ConnectionTests.CancelledUpload.cs (#1911).
                 requestCts.Cancel();
-                await AssertCancelledAsync(dispatch, cts.Token);
+                await AssertCancelledAsync(dispatch, cts.Token, "the cancelled dispatch to end");
                 await ReadFrameMatchingAsync(serverCodec,
                     f => f.Type == Http2FrameType.RstStream && f.StreamId == headers.StreamId, cts.Token);
 
@@ -77,7 +78,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await serverCodec.WriteFrameAsync(
                     BuildResponseHeadersFrame(nextHeaders.StreamId, 200, endStream: false), cts.Token);
                 await serverCodec.WriteFrameAsync(BuildDataFrame(nextHeaders.StreamId, "ok", endStream: true), cts.Token);
-                using (var response = await WithWatchdogResult(next, cts.Token))
+                using (var response = await WithWatchdogResult(next, cts.Token, "the next request's response"))
                     Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
 
                 Assert.IsTrue(conn.IsAlive);

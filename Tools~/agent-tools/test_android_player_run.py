@@ -7,6 +7,12 @@ for), logcat -d (which prints <state>.logcat, the player's log lines) and input 
 <state>.logcat.resume to that log once: what a backgrounded player logs after it resumes). --apk runs a prepared
 APK without a build.
 
+kill -STOP/-CONT change the player's state (<state>.pstate) that `cat /proc/4242/stat` answers. FAKE_STOP_FAILS=1 loses
+the STOP's answer (it arrived, the call fails), FAKE_STOP_HANGS_UP=1 sends SIGHUP to the script (its pid in
+<state>.script.pid) during the STOP call, FAKE_CONT_DROPS loses that many CONT calls without a sign. A stub curl
+(curl.exe from WSL) is the #1914 check of the h2 row server: it answers unless FAKE_H2_DOWN=1, and logs to
+<state>.curl.calls.
+
 #1281, the --suspend freeze: `adb root` restarts adbd as root unless FAKE_ADB_ROOT=deny (a production build's
 refusal, exit 0 as adb does); `shell id` answers uid=0 once it did (or with <state>.adb.root present); `run-as <pkg>
 id` answers the app's uid with FAKE_ADB_RUNAS, else "package not debuggable"; `dumpsys activity settings` reports
@@ -32,6 +38,17 @@ case "$*" in
     if [ "${FAKE_ADB_ROOT:-allow}" = deny ]; then printf 'adbd cannot run as root in production builds\r\n'
     else touch "$FAKE_WSL.adb.root"; printf 'restarting adbd as root\r\n'; fi ;;
   wait-for-device) ;;
+  *"kill -STOP "*)
+    echo T > "$FAKE_WSL.pstate"
+    if [ -n "${FAKE_STOP_HANGS_UP:-}" ]; then
+      while [ ! -s "$FAKE_WSL.script.pid" ]; do PATH=/usr/bin:/bin sleep 0.02; done
+      kill -HUP "$(cat "$FAKE_WSL.script.pid")"
+    fi
+    [ -z "${FAKE_STOP_FAILS:-}" ] || exit 1 ;;
+  *"kill -CONT "*)
+    n=$(($(cat "$FAKE_WSL.cont.count" 2>/dev/null || echo 0) + 1)); echo "$n" > "$FAKE_WSL.cont.count"
+    [ "$n" -le "${FAKE_CONT_DROPS:-0}" ] || echo S > "$FAKE_WSL.pstate" ;;
+  *"cat /proc/4242/stat"*) printf '4242 (.playersmoke) %s 1133 1133 0 0\r\n' "$(cat "$FAKE_WSL.pstate" 2>/dev/null || echo S)" ;;
   *"run-as "*" id"*)
     if [ -n "${FAKE_ADB_RUNAS:-}" ]; then printf 'uid=10123(u0_a123) gid=10123(u0_a123)\r\n'
     else printf 'run-as: package not debuggable: com.turbohttp.playersmoke\r\n'; fi ;;
@@ -51,6 +68,12 @@ case "$*" in
     [ -n "${FAKE_ADB_GONE:-}" ] || printf 'u0_a1  4242  1 0 0 S com.turbohttp.playersmoke\r\n'
     case "$*" in *"echo turbohttp-ps-end"*) printf 'turbohttp-ps-end\r\n' ;; esac ;;
 esac
+"""
+
+CURL = r"""#!/usr/bin/env bash
+echo "$*" >> "$FAKE_WSL.curl.calls"
+[ -z "${FAKE_H2_DOWN:-}" ] || { echo 'curl: (28) Operation timed out' >&2; exit 28; }
+printf 'hello over h2\n'
 """
 
 UNITY_LINE = "11-08 10:00:00.000  4242  4260 I Unity   : "
@@ -107,6 +130,7 @@ class AndroidPlayerRunTests(unittest.TestCase):
         self.apk.write_bytes(b"PK fake apk")
         # #1281: --suspend needs a freeze of 5 s or more; the fake sleep returns at once and logs the seconds.
         self.write_exe(self.root / "bin" / "sleep", '#!/usr/bin/env bash\necho "$*" >> "$FAKE_WSL.sleep.calls"\n')
+        self.write_exe(self.root / "bin" / "curl.exe", CURL)
         self.env.update(TURBOHTTP_SMOKE_POLL_S="0", TURBOHTTP_SMOKE_WAIT_S="20", TURBOHTTP_SMOKE_SUSPEND_S="10")
         for name in ("TURBOHTTP_H2_ROWS_URL", "TURBOHTTP_H2_ROWS_ROOT"):
             self.env.pop(name, None)
