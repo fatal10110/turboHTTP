@@ -145,12 +145,18 @@ namespace TurboHTTP.Tests.Cache
         {
             var storage = new ProbeCacheStorage();
             var origin = new ProbeOrigin();
+            // A request stamped in the clock tick of an invalidation counts as sent before it, and its response is not
+            // stored (RFC 9111 section 4.4). The tests set the clock, so the GET after the POST is later on any platform.
+            var nowUtc = DateTime.UtcNow;
             using var cache = origin.CreateCache(storage);
             using var other = origin.CreateCache(storage);
+            cache.UtcNowProvider = () => nowUtc;
+            other.UtcNowProvider = () => nowUtc;
             await origin.GetAsync(cache, "gzip");
             storage.BeforeBodyRead = async () =>
             {
                 await origin.SendAsync(other, HttpMethod.POST);
+                nowUtc = nowUtc.AddTicks(1);
                 await origin.GetAsync(other, "gzip");
             };
 
@@ -164,12 +170,18 @@ namespace TurboHTTP.Tests.Cache
         {
             var storage = new ProbeCacheStorage();
             var origin = new ProbeOrigin { NotModified = true };
+            // A request stamped in the clock tick of an invalidation counts as sent before it, and its response is not
+            // stored (RFC 9111 section 4.4). The tests set the clock, so the GET after the POST is later on any platform.
+            var nowUtc = DateTime.UtcNow;
             using var cache = origin.CreateCache(storage);
             using var other = origin.CreateCache(storage);
+            cache.UtcNowProvider = () => nowUtc;
+            other.UtcNowProvider = () => nowUtc;
             await origin.GetAsync(cache, "gzip");
             storage.BeforeBodyRead = async () =>
             {
                 await origin.SendAsync(other, HttpMethod.POST);
+                nowUtc = nowUtc.AddTicks(1);
                 origin.CacheControl = "max-age=0";
                 await origin.GetAsync(other, "gzip");
             };
