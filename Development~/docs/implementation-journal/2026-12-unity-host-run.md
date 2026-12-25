@@ -329,3 +329,129 @@ Not run:
 - **ARMv7 smoke and ARMv7 Stripping Low (#1257):** `build-player.sh` has no ARMv7 target.
 - **UniTask on a player (#1644):** `run-tests.sh --with-unitask` covers the Editor only.
 - **The FileDownloader disk-sync trace (#1628).**
+
+## 2026-12-25: Editor, Windows, Linux and Android emulators (main fb8fa732)
+
+At fb8fa732 no IL2CPP test player can be built: UnityLinker crashes on a `const` local of a generic type in the test
+assembly (#1898). The IL2CPP suites therefore ran from f4a658c3, which is fb8fa732 plus the one-line fix. The same fix is on
+`main` as #1902 (b5eefaf2). Everything else ran from fb8fa732. One Unity process at a time. Android suites are Stripping High.
+
+**No phone suite finished.** The phone was offline and then had to be disconnected, so no phone result certifies anything.
+
+| Run | Commit | Total | Passed | Failed | Skipped | Skip gate |
+| --- | --- | --- | --- | --- | --- | --- |
+| EditMode | fb8fa732 | 161 | 161 | 0 | 0 | pass |
+| PlayMode | fb8fa732 | 10101 | 10070 | 8 | 23 | **fail**: 18 counted, baseline 15 |
+| ExternalNetwork (Editor) | fb8fa732 | 55 | 40 | 0 | 15 | filtered |
+| UniTask adapters (Editor) | fb8fa732 | 15 | 15 | 0 | 0 | filtered |
+| #1812 filter (Editor) | fb8fa732 | 271 | 271 | 0 | 0 | filtered |
+| Win64 Mono test player | fb8fa732 | 10047 | 10015 | 7 | 25 | **fail**: 20, baseline 17 |
+| Win64 IL2CPP test player (High) | f4a658c3 | 10041 | 10002 | 14 | 25 | **fail**: 20, baseline 17 |
+| Linux Mono test player (WSL2, incremental GC off), run 1 | fb8fa732 | 10047 | 10006 | 6 | 35 | no baseline |
+| Linux Mono, run 2 | fb8fa732 | 10047 | 10007 | 5 | 35 | no baseline |
+| Linux Mono, run 3 | fb8fa732 | 10047 | 10006 | 6 | 35 | no baseline |
+| Emulator API 23 | f4a658c3 | 10076 | 10036 | 13 | 27 | **fail**: 22, baseline 19 |
+| Emulator API 26 | f4a658c3 | 10076 | 10038 | 11 | 27 | **fail**: 22 |
+| Emulator API 29 | f4a658c3 | 10076 | 10036 | 13 | 27 | **fail**: 22 |
+| Emulator API 33 | f4a658c3 | 10076 | 10037 | 12 | 27 | **fail**: 22 |
+| Emulator API 36 | f4a658c3 | 10076 | 10036 | 13 | 27 | **fail**: 22 |
+| Phone, arm64 High | f4a658c3 | - | - | - | - | stopped partway, no result |
+
+No emulator level shows a stall.
+
+Failures, by issue. All but #1324 and #1720 are new. The causes marked "likely" were not proven.
+
+| Issue | Tests | Where |
+| --- | --- | --- |
+| #1903 | `Rule_Decides("example.com:+443")`: the port is parsed with the current culture | Editor, Win64 (both) |
+| #1904 | `RepeatedNames_KeepTheLastValue`: the first value is kept since #1805 | everywhere |
+| #1905 | `FreshHit_EntryReplaced_*`, `FreshHit_ReplacedByAStaleEntry_*`; likely the Windows clock tick | Editor, Win64 (both) |
+| #1906 | 6 tests whose data does not survive an IL2CPP build (likely) | Win64 IL2CPP, all emulators |
+| #1907 | 3 socket tests without the cleartext opt-in | all emulators |
+| #1908 | `Startup_CreatesNothing_UntilAWorkerUsesTheDispatcher`; cause unknown | everywhere |
+| #1908 | `FeatureStartedOnTheMainThread_CreatesTheDispatcher_*("clip")` | Linux run 1 only |
+| #1909 | `ManagedDecode_DecodedImageOverMaxPixels_*` does not wait for the decode (likely) | everywhere but API 26 |
+| #1910 | the pooled buffer check in `UHttpResponseSegmentedBodyStringTests` | Editor, Win64 (both), Linux 3 of 3, API 23 and 36 |
+| #1911 | `HandlerFailsAfterCancelledUploadAndDisposedBody_*` hit its 15 s watchdog; cause unknown | API 29 |
+| #1913 | `StreamLifecycle_StreamingResponseHeadersFirst_*`: stream still counted as active (likely a test race) | Linux run 3 only |
+| #1912 | skip gate: 3 new `[env]` skips everywhere, 2 more on Windows | PlayMode, Win64, all emulators |
+| #1324 | interceptor dispose order | Win64 IL2CPP |
+| #1720 | `OnClosed_IsRaised_WhenAnOnDisconnectedEventListenerThrows` | Editor 3 of 3, Linux 3 of 3 |
+
+Two filtered Editor reruns of the failing fixtures (172 tests each) gave the same 6 failures. `FreshHit_EntryReplaced_*` and
+the pooled buffer check passed there.
+
+Targeted issues:
+- **#1519:** the eight link tests pass on all five emulator levels and on Linux. The skip gate still fails, now from #1912.
+- **#1486:** the owner probe passes on all five emulator levels, Win64 IL2CPP and Linux Mono.
+- **#1812:** on each emulator level (IL2CPP) 267 pass, 0 fail and 4 are opt-in skips. The Editor run does not exercise the
+  zero-byte wait, because Windows keeps the pooled buffer.
+- **#1300:** the API 23 heartbeat is readable: 36 samples, no stall.
+- **#1524:** the Linux player came from `build-linux-test-player.sh`. In three
+  runs of one launch each it reports `incrementalGc=False`, reaches the `finished` marker and exits on its own, with no
+  crash.
+- **#1701:** `SAMPLES_FRESH=1 run-samples.sh` passes all six samples. Sample 06 logs `Final status: ServiceUnavailable`, then
+  `Slow endpoint: Timeout after all attempts`. The same two lines appear in a Win64 IL2CPP player (Stripping
+  High) built from the imported sample with a throwaway build script (not committed), and the player exits with code 0.
+- **#1718, #1719, #1721 to #1724:** no failure on the finished Android and Windows suites. #1718 and #1719 were
+  seen on the phone only, so this says nothing about them. The tests of #1722 and #1723 passed in all three Linux runs,
+  except for #1908.
+- **#1312 (also #1314) and #1644:** not run, they need the phone.
+
+ExternalNetwork: 13 of the 15 skips are the usual ones. The other two are `TlsPublicHostTests` over SslStream whose badssl.com
+hosts did not answer. In a rerun the expired certificate was rejected as it should be; `wrong.host` timed out in all three
+attempts over SslStream and passes over BouncyCastle and Auto.
+
+Allocation gates, all pass (bytes per DATA frame or read, observed / budget):
+
+| Target | HTTP/2 uploads | HTTP/2 reads |
+| --- | --- | --- |
+| Win64 Mono | 434 / 448 | 208 / 400 |
+| Win64 IL2CPP | 482 to 483 / 488 | 217 / 416 |
+| Linux Mono | 432 to 433 / 448 | 207 / 400 |
+| Android x86_64, all levels | 482 to 483 / 488 | 217 / 416 |
+
+Reads fell from 386 to 404 on 2026-12-22. IL2CPP uploads rose from 474 or 475, which leaves 5 bytes of the budget.
+
+`platform_matrix.py --fresh --gate` over the day's ten full-suite files (Linux run 1) exits 1. The certification metrics pass on
+every row.
+- **pass:** editor-editmode.
+- **fail:** editor-playmode, standalone-windows, standalone-linux and android-il2cpp-x86_64-emulator, from the failures above.
+- **needs-device-validation:** android-il2cpp-arm64, standalone-macos and ios-il2cpp.
+- **policy-disabled:** webgl.
+
+Player smoke, from fb8fa732 (the test assembly is not in these players, so #1898 does not affect them):
+
+| Player | Result (rows PASS / SKIP) | h2 rows: download / upload / 100 streams / cancel, ms |
+| --- | --- | --- |
+| win64-mono | PASS, 7 / 12 | - |
+| win64-mono, `--stripping High --network` | PASS, 8 / 11 | - |
+| win64-il2cpp | PASS, 7 / 12 | - |
+| win64-il2cpp, `--bouncycastle --network` | PASS on the rerun, 13 / 6 (below) | 302 / 207 / 62 / 331 |
+| API 33 emulator, `--bouncycastle --network --suspend` | PASS, 15 / 4 | 678 / 508 / 305 / 862 |
+| API 33 emulator, `--background` | PASS, 8 / 11 | - |
+| Phone, `--network` | **incomplete**: 8 offline rows PASS, `tls-sslstream` FAIL, no DNS | - |
+| Phone, `--bouncycastle --network` | **incomplete**: h2 and offline rows PASS, both TLS rows FAIL, no DNS | 1277 / 835 / 199 / 1219 |
+
+`ws-suspend-resume` on API 33: a real process freeze of 11 s, `background=11.4s max-ping-gap=12.1s`, ping in flight at the
+pause, `resume-signal=yes`.
+
+The first run of `win64-il2cpp --bouncycastle --network` failed: the TLS handshake of `h2-download-bouncycastle` with the
+local row server timed out after 30 s, and the next three HTTP/2 rows passed (#1914). The full rerun passed, and so did 20 of 20
+launches of the same player with a new server each. Ten more launches did not start, because the WSL interop link was down.
+The Windows-to-WSL loopback is the likely cause, not proven.
+
+Not run:
+- **iOS and macOS:** no Mac on this host.
+- **Wi-Fi to cellular (#1284):** the phone has no mobile service.
+- **Phone:** the suites (arm64 High and Low, ARMv7), UniTask on a player (#1644), the #1812 filter, the suspend cycles (#1312) and
+  the network rows of both smokes.
+- **ARMv7 smoke (#1257):** `build-player.sh` has no ARMv7 target.
+
+### Reported from a cloud session, not run on this host (main 8581005b)
+
+Linux x86_64, .NET 8. Recorded as reported.
+- **Autobahn:** 517 of 517 cases ran, 0 FAILED: 433 OK, 72 UNIMPLEMENTED (13.3 to 13.6, by design), 9 NON-STRICT,
+  3 INFORMATIONAL. Run in 13 case groups with a fresh server each, after a single full run died when `wstest` ran out of memory.
+- **Soak:** 1 h, seed 114, 8 workers, 5 profiles: 57,690 operations, 0 failures. Heap grew 1.99 MiB (limit 10). No pooled buffer or
+  connection was left after dispose.
