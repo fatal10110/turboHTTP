@@ -47,6 +47,13 @@ namespace TurboHTTP.JSON
     /// <c>[Serializable]</c> wrapper class.
     /// </para>
     /// <para>
+    /// <b>Repeated names.</b> When an object of a custom type repeats a member name,
+    /// <see cref="JsonUtility"/> decides which value is kept. This holds for a single object and for an
+    /// element of a top-level array alike: both reach the engine with their original text, and
+    /// repeated names are not detected. RFC 8259 section 4 leaves the result open, so do not depend on it.
+    /// The built-in shapes are read by <see cref="LiteJsonSerializer"/>, which keeps the last value.
+    /// </para>
+    /// <para>
     /// <b>Limits.</b> Before <see cref="JsonUtility.FromJson(string, Type)"/> one leading byte-order mark
     /// (U+FEFF) is removed (RFC 8259 section 8.1) and the text is scanned for its nesting depth: more than 64
     /// levels of objects and arrays (the limit of <see cref="LiteJsonSerializer"/>, RFC 8259 section 9) throws
