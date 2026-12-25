@@ -125,6 +125,11 @@ namespace TurboHTTP.Tools.H2Interop
                     rows.Add((full, ct => run(target, ct)));
                 }
 
+                // Not a client row: the connection log `serve` prints for the player smoke (#1914).
+                const string serveLog = "interop/kestrel/serve-connection-log";
+                if (server == "kestrel" && (filter == null || serveLog.Contains(filter, StringComparison.Ordinal)))
+                    rows.Add((serveLog, ct => ConnectionLog.RowAsync(dir, ct)));
+
                 return await Program.RunRowsAsync(rows, KnownFailures).ConfigureAwait(false);
             }
             catch (Exception ex)
