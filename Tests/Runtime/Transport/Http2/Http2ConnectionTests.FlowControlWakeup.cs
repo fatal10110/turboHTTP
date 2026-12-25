@@ -517,9 +517,10 @@ namespace TurboHTTP.Tests.Transport.Http2
             return received;
         }
 
-        private static async Task<T> WithWatchdogResult<T>(Task<T> task, CancellationToken watchdog)
+        private static async Task<T> WithWatchdogResult<T>(
+            Task<T> task, CancellationToken watchdog, string step = null, [CallerLineNumber] int line = 0)
         {
-            await WithWatchdog(task, watchdog);
+            await WithWatchdog(task, watchdog, step, line);
             return await task;
         }
 

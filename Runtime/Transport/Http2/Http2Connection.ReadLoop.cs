@@ -368,8 +368,9 @@ namespace TurboHTTP.Transport.Http2
                         return;
                     }
 
-                    // Leave the active map before the body completes: a reader that saw the end then never
-                    // finds the stream still registered.
+                    // Leave the active map before the body completes: when the request side is already closed, a
+                    // reader that saw the end never finds the stream still registered. While the uploader is
+                    // still inside its END_STREAM write, it removes the stream afterwards (OnRequestEndStreamSent).
                     _remoteEndedStreams.Record(frame.StreamId);
                     bool closedBoth = stream.MarkRemoteClosed(out bool resetNoError);
                     bool removed = closedBoth && RemoveActiveStream(frame.StreamId, stream);

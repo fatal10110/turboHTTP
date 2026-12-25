@@ -24,5 +24,10 @@ namespace TurboHTTP.Tests.Transport.Http2
         // A fresh schedule per connection: the sizes depend only on the fixture, not on earlier tests.
         private protected override TestDuplexStream CreateDuplex() =>
             new TestDuplexStream(clientReads: Http2FrameCodecSplitReadTests.Create(_schedule));
+
+        // 100 MiB in one-byte reads held the main thread of a phone for one to two minutes, which the device runs
+        // flag as a stall (#1724). 4 MiB still needs several refills of the connection receive window (1 MiB); the
+        // base fixture reads the 100 MiB.
+        private protected override long LargeStreamedResponseBytes => (4L * 1024 * 1024) + 1;
     }
 }

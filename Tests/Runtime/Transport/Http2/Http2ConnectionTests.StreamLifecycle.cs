@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Net;
 using System.Text;
@@ -49,7 +50,10 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await serverCodec.WriteFrameAsync(BuildDataFrame(headers.StreamId, "done", endStream: true), cts.Token);
                 await using var response = await WithWatchdogResult(responseTask, cts.Token);
                 Assert.AreEqual("done", await ReadAllTextAsync(response, cts.Token));
-                Assert.AreEqual(0, GetActiveStreams(conn).Count, "the stream closed in both directions");
+
+                // The request side closes last here when the uploader has not returned from its END_STREAM write
+                // yet; it then removes the stream (#1913, Http2ConnectionTests.StreamRemovalOrder.cs).
+                await AssertStreamsRemovedAsync(conn, "the stream closed in both directions");
                 Assert.IsTrue(conn.IsAlive);
                 conn.Dispose();
             });
@@ -88,7 +92,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var response = await WithWatchdogResult(responseTask, cts.Token);
                 Assert.AreEqual(HttpStatusCode.Accepted, response.StatusCode);
                 await AssertNoFrameWithinAsync(serverCodec, TimeSpan.FromMilliseconds(100));
-                Assert.AreEqual(0, GetActiveStreams(conn).Count, "the stream closed in both directions");
+                await AssertStreamsRemovedAsync(conn, "the stream closed in both directions");
                 Assert.IsTrue(conn.IsAlive);
                 conn.Dispose();
             });
@@ -504,15 +508,21 @@ namespace TurboHTTP.Tests.Transport.Http2
 
         // --- #147: streamed bodies have no size cap ---
 
+        /// <summary>
+        /// Size of the streamed response below. More than the former 100 MiB cap (#147) here; the split-read
+        /// fixtures send less (#1724).
+        /// </summary>
+        private protected virtual long LargeStreamedResponseBytes => (100L * 1024 * 1024) + 1;
+
         [Test]
-        public void StreamLifecycle_StreamingResponseMoreThan100MB_ReadsToEndWithDefaultOptions()
+        public void StreamLifecycle_LargeStreamingResponse_ReadsToEndWithDefaultOptions()
         {
             // Bounded by progress, not by a wall-clock total (#1272): a slow emulator needs minutes
             // for 100 MiB, so the watchdog fires only when no body bytes arrive for a minute (a stall,
             // a flow-control deadlock), and the outer bound is a last resort well above that.
             AssertAsync.Run(async () =>
             {
-                const long total = (100L * 1024 * 1024) + 1;
+                long total = LargeStreamedResponseBytes;
                 using var watchdog = new ProgressWatchdog(TimeSpan.FromSeconds(60));
                 var (conn, serverStream, _) = await CreateInitializedConnectionAsync(watchdog.Token);
                 var serverCodec = new Http2FrameCodec(serverStream);
@@ -632,6 +642,30 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await serverCodec.WriteFrameAsync(BuildDataFrame(frame.StreamId, path, endStream: true), ct);
                 if (path == "/final")
                     return;
+            }
+        }
+
+        /// <summary>
+        /// Waits, bounded, until the connection holds no stream (#1913). A stream closed by its request's
+        /// END_STREAM is removed by the uploader after that write returned, which a test that read the frame
+        /// and the whole response does not observe. On expiry the failure tells what the stream still waits for.
+        /// </summary>
+        private static async Task AssertStreamsRemovedAsync(Http2Connection conn, string because)
+        {
+            var active = GetActiveStreams(conn);
+            var elapsed = Stopwatch.StartNew();
+            while (!active.IsEmpty)
+            {
+                if (elapsed.ElapsedMilliseconds > TestWait.DefaultTimeoutMs)
+                {
+                    var states = active.Select(entry =>
+                        $"stream {entry.Key}: request side closed {entry.Value.IsLocalClosed}, " +
+                        $"response side closed {entry.Value.IsRemoteClosed}");
+                    Assert.Fail($"{because}, but it is still active after {TestWait.DefaultTimeoutMs} ms: " +
+                                string.Join("; ", states));
+                }
+
+                await Task.Delay(1);
             }
         }
 
