@@ -54,6 +54,12 @@ namespace TurboHTTP.WebSocket.Transport
         }
 
         /// <summary>
+        /// Test seam (#854): replaces the TCP connect to one address inside the Happy Eyeballs race. Set before
+        /// the first connect.
+        /// </summary>
+        internal Func<IPAddress, int, CancellationToken, Task<Socket>> SocketConnectHook { get; set; }
+
+        /// <summary>
         /// Explicitly registers this transport as the default WebSocket transport factory.
         /// Not needed in normal usage: TurboHTTP's startup bootstrap (TurboHTTP.Complete) calls it
         /// at <c>RuntimeInitializeLoadType.SubsystemRegistration</c>. Call it at startup when that
@@ -141,13 +147,18 @@ namespace TurboHTTP.WebSocket.Transport
                 Socket socket;
                 try
                 {
-                    // An IPv4 literal without an IPv4 route retries through NAT64 synthesis (#167).
-                    socket = await Nat64AddressSynthesizer.ConnectWithLiteralFallbackAsync(
+                    // The dialer of the HTTP pool (#854), without the pool's shared lookups and NAT64 cache. An
+                    // expired ConnectTimeout stays a TimeoutException, which WebSocketConnection maps.
+                    socket = await ConnectionDialer.ConnectAsync(
                         connectHost,
                         addresses,
-                        candidates => ConnectSocketAsync(candidates, connectPort, options.ConnectTimeout, ct),
+                        connectPort,
+                        options.ConnectTimeout,
+                        _happyEyeballsOptions,
                         name => ResolveDnsAsync(name, options.DnsTimeoutMs, _dnsResolver, ct),
-                        ct).ConfigureAwait(false);
+                        timeoutError: null,
+                        ct,
+                        connector: SocketConnectHook).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (
                     IsFailureFromCancellation(ex, ct) ||
@@ -165,7 +176,8 @@ namespace TurboHTTP.WebSocket.Transport
                 }
 
                 // The stream owns the socket; it keeps the handle until a read pending at disposal ended (#384).
-                Stream stream = new HoldingNetworkStream(socket);
+                // SocketIoMode is an option of the HTTP pool only.
+                var stream = ConnectionDialer.CreateBaseStream(socket, SocketIoMode.NetworkStream);
 
                 // #226 (same pattern as #162 in RawSocketTransport): Mono/IL2CPP NetworkStream ignores the
                 // token once a read is pending, so a proxy that never answers CONNECT or a server that
@@ -379,80 +391,30 @@ namespace TurboHTTP.WebSocket.Transport
             return requested != TlsBackend.Auto ? requested : transportBackend;
         }
 
-        private async Task<Socket> ConnectSocketAsync(
-            IPAddress[] addresses,
-            int port,
-            TimeSpan connectTimeout,
-            CancellationToken ct)
-        {
-            try
-            {
-                return await HappyEyeballsConnector.ConnectAsync(
-                    addresses,
-                    port,
-                    connectTimeout,
-                    _happyEyeballsOptions,
-                    ct).ConfigureAwait(false);
-            }
-            catch (AggregateException aggregate) when (aggregate.InnerExceptions.Count > 0)
-            {
-                throw aggregate.InnerExceptions[0];
-            }
-        }
-
         /// <summary>
         /// Resolves <paramref name="host"/> within <paramref name="timeoutMs"/>. The timeout runs on a token linked to
         /// <paramref name="ct"/> that is cancelled as soon as the race ends, so a lookup that wins leaves no timer
         /// behind (#1092). Test seam: <paramref name="delay"/> replaces <see cref="Task.Delay(int, CancellationToken)"/>
         /// (null keeps it).
         /// </summary>
-        internal static async Task<IPAddress[]> ResolveDnsAsync(
+        internal static Task<IPAddress[]> ResolveDnsAsync(
             string host,
             int timeoutMs,
             Func<string, Task<IPAddress[]>> resolver,
             CancellationToken ct,
-            Func<int, CancellationToken, Task> delay = null)
+            Func<int, CancellationToken, Task> delay = null) =>
+            ConnectionDialer.ResolveAsync(
+                host, timeoutMs, resolver ?? SystemDnsResolver, DnsTimeoutError, ct, delay: delay);
+
+        // #1139: a DNS failure, not a dropped connection nor the connect timeout.
+        private static readonly Func<int, Exception> DnsTimeoutError = timeoutMs =>
         {
-            // Localhost names are loopback without asking the resolver (RFC 6761 section 6.3, #322).
-            if (LocalhostNames.IsLocalhostName(host))
-                return LocalhostNames.GetLoopbackAddresses();
+            var message = "DNS resolution timed out after " + timeoutMs + "ms.";
+            return new WebSocketException(
+                WebSocketError.DnsResolutionFailed, message, new TimeoutException(message));
+        };
 
-            var dnsTask = resolver != null ? resolver(host) : Dns.GetHostAddressesAsync(host);
-
-            Task completed;
-            Task timeoutTask;
-            using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
-            {
-                timeoutTask = delay != null ? delay(timeoutMs, timeoutCts.Token) : Task.Delay(timeoutMs, timeoutCts.Token);
-                try
-                {
-                    completed = await Task.WhenAny(dnsTask, timeoutTask).ConfigureAwait(false);
-                }
-                finally
-                {
-                    // Cancelling, not only disposing, stops the delay's timer.
-                    timeoutCts.Cancel();
-                }
-            }
-
-            if (completed == timeoutTask)
-            {
-                _ = dnsTask.ContinueWith(
-                    static t => { _ = t.Exception; },
-                    CancellationToken.None,
-                    TaskContinuationOptions.NotOnRanToCompletion,
-                    TaskScheduler.Default);
-
-                ct.ThrowIfCancellationRequested();
-                // #1139: a DNS failure, not a dropped connection nor the connect timeout.
-                throw new WebSocketException(
-                    WebSocketError.DnsResolutionFailed,
-                    "DNS resolution timed out after " + timeoutMs + "ms.",
-                    new TimeoutException("DNS resolution timed out after " + timeoutMs + "ms."));
-            }
-
-            return await dnsTask.ConfigureAwait(false);
-        }
+        private static readonly Func<string, Task<IPAddress[]>> SystemDnsResolver = Dns.GetHostAddressesAsync;
 
         /// <summary>The lookup host (#368), shared with the connection's cleartext check (<see cref="WebSocketCleartextGuard.GetLookupHost"/>).</summary>
         internal static string GetLookupHost(Uri uri, string wireHost) =>

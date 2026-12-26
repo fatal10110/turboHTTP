@@ -107,13 +107,11 @@ namespace TurboHTTP.Tests.Transport
 
             var ex = AssertAsync.ThrowsAsync<UHttpException>(async () =>
             {
-                using var _ = await TcpConnectionPool.ConnectWithDeadlineAsync(
-                    new[] { IPAddress.Parse("198.51.100.1") },
-                    443,
-                    TimeSpan.FromMilliseconds(200),
-                    new HappyEyeballsOptions(),
-                    watchdog.Token,
-                    dialer.DialAsync);
+                using var pool = new TcpConnectionPool(connectTimeout: TimeSpan.FromMilliseconds(200))
+                {
+                    SocketConnectHook = dialer.DialAsync
+                };
+                using var _ = await pool.GetConnectionAsync("198.51.100.1", 443, secure: false, watchdog.Token);
             });
 
             Assert.AreEqual(UHttpErrorType.Timeout, ex.HttpError.Type);
