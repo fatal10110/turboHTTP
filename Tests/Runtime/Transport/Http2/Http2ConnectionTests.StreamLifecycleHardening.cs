@@ -267,9 +267,9 @@ namespace TurboHTTP.Tests.Transport.Http2
         private static long ReadConnectionBufferedBytes(Http2Connection conn)
         {
             var field = typeof(Http2Connection).GetField(
-                "_connectionBufferedBytes", BindingFlags.Instance | BindingFlags.NonPublic);
+                "_receiveWindow", BindingFlags.Instance | BindingFlags.NonPublic);
             Assert.IsNotNull(field);
-            return (long)field.GetValue(conn);
+            return ((Http2ReceiveWindow)field.GetValue(conn)).BufferedBytes;
         }
 
         private static async Task ReadBodyToEndAsync(IResponseBodySource body, CancellationToken ct)

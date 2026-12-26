@@ -812,9 +812,10 @@ namespace TurboHTTP.Tests.Transport.Http2
                     BuildResponseHeadersFrame(streamId, 200), cts.Token);
 
                 var recvWindowField = typeof(Http2Connection).GetField(
-                    "_connectionRecvWindow", BindingFlags.Instance | BindingFlags.NonPublic);
+                    "_receiveWindow", BindingFlags.Instance | BindingFlags.NonPublic);
                 Assert.IsNotNull(recvWindowField);
-                recvWindowField.SetValue(conn, 32);
+                var recvWindow = (Http2ReceiveWindow)recvWindowField.GetValue(conn);
+                recvWindow.Debit(recvWindow.Available - 32);
 
                 await serverCodec.WriteFrameAsync(new Http2Frame
                 {

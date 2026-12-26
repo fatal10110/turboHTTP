@@ -294,7 +294,7 @@ namespace TurboHTTP.Transport.Http2
                 return;
 
             // Connection-level buffering follows HTTP/2 flow-controlled bytes, not payload bytes.
-            Interlocked.Add(ref _connectionBufferedBytes, flowControlledBytes);
+            _receiveWindow.OnBuffered(flowControlledBytes);
         }
 
         internal void OnResponseBytesConsumed(int flowControlledBytes)
@@ -302,7 +302,7 @@ namespace TurboHTTP.Transport.Http2
             if (flowControlledBytes <= 0)
                 return;
 
-            Interlocked.Add(ref _connectionBufferedBytes, -flowControlledBytes);
+            _receiveWindow.OnFreed(flowControlledBytes);
             ScheduleConnectionWindowUpdate();
         }
 
@@ -311,7 +311,7 @@ namespace TurboHTTP.Transport.Http2
             if (flowControlledBytes <= 0)
                 return;
 
-            Interlocked.Add(ref _connectionBufferedBytes, -flowControlledBytes);
+            _receiveWindow.OnFreed(flowControlledBytes);
             ScheduleConnectionWindowUpdate();
         }
 
@@ -388,45 +388,18 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// Queues a connection WINDOW_UPDATE once the receive window fell below half its target and the
-        /// buffered bytes are within MaxConnectionBufferedBytes. Never waits (#686): called by the read
-        /// loop and by body consumers. The credit is applied before the frame is queued (RFC 9113
-        /// Section 6.9: once it is on the wire the read loop must already count the DATA it allows); a
-        /// queued frame is dropped only when the connection fails, which never uses the window again.
-        /// Throws <see cref="Http2ProtocolException"/> (ENHANCE_YOUR_CALM) when the control-frame queue
-        /// is full.
+        /// Queues a connection WINDOW_UPDATE when one is due (<see cref="Http2ReceiveWindow.TryQueueUpdate"/>) and
+        /// starts its write. Never waits (#686): called by the read loop and by body consumers. Throws
+        /// <see cref="Http2ProtocolException"/> (ENHANCE_YOUR_CALM) when the control-frame queue is full.
         /// </summary>
         private void QueueConnectionWindowUpdateIfNeeded()
         {
-            if (!ShouldScheduleConnectionWindowUpdate())
-                return;
-
-            bool queued = false;
-            lock (_connectionRecvWindowUpdateGate)
-            {
-                int currentWindow = Interlocked.CompareExchange(ref _connectionRecvWindow, 0, 0);
-                if (currentWindow >= _connectionRecvWindowTarget / 2)
-                    return;
-
-                // The read loop can continue decrementing the receive window between the optimistic
-                // read above and this serialized update. That may slightly over-advertise capacity,
-                // but aggregate buffering remains bounded by MaxConnectionBufferedBytes and the gate
-                // prevents overlapping WINDOW_UPDATE decisions from compounding the race.
-                if (Interlocked.Read(ref _connectionBufferedBytes) > _maxConnectionBufferedBytes)
-                    return;
-
-                int increment = _connectionRecvWindowTarget - currentWindow;
-                if (increment <= 0)
-                    return;
-
-                Interlocked.Add(ref _connectionRecvWindow, increment);
-                queued = EnqueueControlFrame(CreateWindowUpdateFrame(0, increment));
-            }
-
-            // Outside the gate: a drain that starts here may write synchronously.
-            if (queued)
+            if (_receiveWindow.TryQueueUpdate())
                 TryStartControlFrameDrain();
         }
+
+        bool Http2ReceiveWindow.IHost.EnqueueConnectionWindowUpdate(int increment) =>
+            EnqueueControlFrame(CreateWindowUpdateFrame(0, increment));
 
         /// <summary>
         /// Body consumers: queues the connection WINDOW_UPDATE that freed buffer space allows. Runs on the
@@ -449,15 +422,6 @@ namespace TurboHTTP.Transport.Http2
             {
                 FailAllStreams(ex);
             }
-        }
-
-        private bool ShouldScheduleConnectionWindowUpdate()
-        {
-            int currentWindow = Interlocked.CompareExchange(ref _connectionRecvWindow, 0, 0);
-            if (currentWindow >= _connectionRecvWindowTarget / 2)
-                return false;
-
-            return Interlocked.Read(ref _connectionBufferedBytes) <= _maxConnectionBufferedBytes;
         }
 
         private async Task MaintenanceLoopAsync()

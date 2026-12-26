@@ -18,12 +18,12 @@ namespace TurboHTTP.Transport.Http2
     /// background frame reading/dispatch, flow control, stream multiplexing, and shutdown.
     /// RFC 9113 Sections 3.4, 4, 5, 6, 8.
     /// </summary>
-    internal partial class Http2Connection : IDisposable
+    internal partial class Http2Connection :
+        IDisposable,
+        Http2ReceiveWindow.IHost,
+        Http2AdmissionQueue.IHost,
+        Http2LivenessProbe.IHost
     {
-        // Floor of the connection-level receive window target (#679): the window the connection tops
-        // itself up to is derived from InitialWindowSize and MaxConnectionBufferedBytes, never below this
-        // unless the connection buffer is smaller.
-        internal const int DefaultConnectionReceiveWindowTargetBytes = 1024 * 1024;
         private const int RecentlyResetStreamSoftLimit = 512;
         private const int RecentlyResetStreamHardLimit = 1024;
         private static readonly TimeSpan DefaultMaintenanceInterval = TimeSpan.FromSeconds(5);
@@ -94,16 +94,13 @@ namespace TurboHTTP.Transport.Http2
 
         // Flow control
         private int _connectionSendWindow = Http2Constants.DefaultInitialWindowSize;
-        private int _connectionRecvWindow = Http2Constants.DefaultInitialWindowSize;
+        // The connection-level receive window and the bytes buffered against it (any thread).
+        private readonly Http2ReceiveWindow _receiveWindow;
         // Send-window waiters (RFC 9113 Section 6.9, 6.9.2): one broadcast signal per connection, created
         // lazily by the first sender that blocks. Every event that can let a blocked sender continue
         // completes and clears it (WakeSendWindowWaiters); each waiter then re-checks its own windows,
         // stream completion and cancellation. Accessed only through Volatile/Interlocked.
         private TaskCompletionSource<bool> _sendWindowSignal;
-        // Serializes the connection WINDOW_UPDATE decision (window check, credit, enqueue). Held only for
-        // synchronous work, never across an await (QueueConnectionWindowUpdateIfNeeded).
-        private readonly object _connectionRecvWindowUpdateGate = new object();
-        private long _connectionBufferedBytes;
 
         // Write serialization
         private readonly SemaphoreSlim _writeLock = new SemaphoreSlim(1, 1);
@@ -177,8 +174,6 @@ namespace TurboHTTP.Transport.Http2
 
         private readonly int _perStreamReceiveBufferBytes;
         private readonly int _streamingSendBufferBytes;
-        private readonly int _maxConnectionBufferedBytes;
-        private readonly int _connectionRecvWindowTarget;
         // A stream WINDOW_UPDATE is sent once this much consumed DATA is unadvertised (#725): half the stream
         // window, at least 1. Less than that is always outstanding, so a peer whose DATA was all consumed
         // still has at least half its window (all of it for a window of 1) and never waits for the rest.
@@ -196,10 +191,10 @@ namespace TurboHTTP.Transport.Http2
 
         internal int PerStreamReceiveBufferBytes => _perStreamReceiveBufferBytes;
         internal int StreamingSendBufferBytes => _streamingSendBufferBytes;
-        internal int MaxConnectionBufferedBytes => _maxConnectionBufferedBytes;
+        internal int MaxConnectionBufferedBytes => _receiveWindow.MaxBufferedBytes;
 
         /// <summary>The connection-level receive window the connection tops itself up to (#679).</summary>
-        internal int ConnectionReceiveWindowTarget => _connectionRecvWindowTarget;
+        internal int ConnectionReceiveWindowTarget => _receiveWindow.Target;
         internal long StallTimeoutMilliseconds => _stallTimeoutMs;
 
         /// <summary><see cref="StreamingOptions.StreamingResponseIdleTimeoutMs"/> of this connection (0: off, #1227).</summary>
@@ -278,6 +273,7 @@ namespace TurboHTTP.Transport.Http2
             _stream = stream ?? throw new ArgumentNullException(nameof(stream));
             _codec = new Http2FrameCodec(stream, Http2FrameCodec.ConnectionReadBufferBytes);
             _activeStreams = new Http2ActiveStreams(this);
+            _admissions = new Http2AdmissionQueue(_streamCreateLock, this);
             _hpackEncoder = new HpackEncoder();
             // Hard limit on one header block, encoded (buffered) and decoded: the larger of
             // MaxDecodedHeaderBytes and the advertised MaxHeaderListSize, so every list within the advertised
@@ -290,20 +286,20 @@ namespace TurboHTTP.Transport.Http2
             _schemeHeader = "https";
             _localSettings = new Http2Settings(options);
             _streamingSendBufferBytes = streamingOptions.DefaultStreamingSendBufferBytes;
-            _maxConnectionBufferedBytes = testTuning?.MaxConnectionBufferedBytes > 0
+            int maxConnectionBufferedBytes = testTuning?.MaxConnectionBufferedBytes > 0
                 ? testTuning.MaxConnectionBufferedBytes
                 : streamingOptions.MaxConnectionBufferedBytes;
             _streamWindowUpdateThreshold = Math.Max(1, _localSettings.InitialWindowSize / 2);
-            _connectionRecvWindowTarget = DeriveConnectionReceiveWindowTarget(
-                _localSettings.InitialWindowSize, _maxConnectionBufferedBytes);
+            _receiveWindow = new Http2ReceiveWindow(
+                _localSettings.InitialWindowSize, maxConnectionBufferedBytes, this);
             _perStreamReceiveBufferBytes = testTuning?.PerStreamReceiveBufferBytes > 0
                 ? testTuning.PerStreamReceiveBufferBytes
                 : DerivePerStreamReceiveBufferBytes(
                     streamingOptions.DefaultHttp2PerStreamReceiveBufferBytes,
                     _localSettings.InitialWindowSize,
                     _localSettings.MaxFrameSize,
-                    _maxConnectionBufferedBytes,
-                    _connectionRecvWindowTarget);
+                    maxConnectionBufferedBytes,
+                    _receiveWindow.Target);
             _expectContinueTimeoutMs = streamingOptions.ExpectContinueTimeoutMs;
             _streamingResponseIdleTimeoutMs = streamingOptions.StreamingResponseIdleTimeoutMs;
             _stallTimeoutMs = testTuning?.StallTimeoutMilliseconds > 0
@@ -316,24 +312,11 @@ namespace TurboHTTP.Transport.Http2
             _timerClock = testTuning?.TimerClock ?? s_systemClock;
             _connectionIdleTicks = Http2MonotonicClock.ToTimestampTicks(connectionIdleTimeout);
             _pingInterval = options.PingInterval;
-            _pingTimeout = options.PingTimeout;
-            _reuseProbeIdleTicks = Http2MonotonicClock.ToTimestampTicks(options.ReuseProbeIdleThreshold);
-            _lastInboundTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
+            _liveness = new Http2LivenessProbe(options.PingTimeout, options.ReuseProbeIdleThreshold, this);
             _settingsAckTimeout = testTuning?.SettingsAckTimeoutMilliseconds > 0
                 ? TimeSpan.FromMilliseconds(testTuning.SettingsAckTimeoutMilliseconds)
                 : DefaultSettingsAckTimeout;
         }
-
-        /// <summary>
-        /// The connection-level receive window target (#679): max(65535, min(maxConnectionBufferedBytes,
-        /// max(1 MiB, initialWindowSize))). It is at least the protocol's initial window (RFC 9113
-        /// Section 6.9.2), grows with the stream window so one stream can use its whole window, and never
-        /// exceeds the connection buffer budget.
-        /// </summary>
-        internal static int DeriveConnectionReceiveWindowTarget(int initialWindowSize, int maxConnectionBufferedBytes) =>
-            Math.Max(
-                Http2Constants.DefaultInitialWindowSize,
-                Math.Min(maxConnectionBufferedBytes, Math.Max(DefaultConnectionReceiveWindowTargetBytes, initialWindowSize)));
 
         /// <summary>
         /// The per-stream receive buffer capacity (#679): the preferred size raised to the stream window and
@@ -503,8 +486,8 @@ namespace TurboHTTP.Transport.Http2
                 // Optional PING before reusing an idle connection (Http2Options.ReuseProbeIdleThreshold):
                 // a dead one fails here, unsent, as not-processed, so the transport replays the request
                 // on a fresh connection.
-                if (_reuseProbeIdleTicks != 0 && IsIdleBeyondReuseProbeThreshold())
-                    await ProbeIdleConnectionBeforeReuseAsync(ct).ConfigureAwait(false);
+                if (_liveness.IsDueBeforeReuse)
+                    await _liveness.ProbeBeforeReuseAsync(ct).ConfigureAwait(false);
 
                 await AcquireStreamSlotAsync(ct).ConfigureAwait(false);
                 slotReserved = true;
@@ -564,7 +547,7 @@ namespace TurboHTTP.Transport.Http2
                             _localSettings.InitialWindowSize,
                             this);
                         AddActiveStreamLocked(streamId, stream);
-                        _pendingAdmissions--;
+                        _admissions.EndReservationLocked();
                         slotReserved = false;
                         StartStreamTimersLocked();
                     }

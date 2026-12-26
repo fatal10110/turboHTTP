@@ -29,7 +29,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     cts.Token,
                     streamingOptions: new StreamingOptions { ExpectContinueTimeoutMs = 30000 });
                 var serverCodec = new Http2FrameCodec(serverStream);
-                int windowBefore = ReadConnectionField<int>(conn, "_connectionRecvWindow");
+                int windowBefore = ReadConnectionField<Http2ReceiveWindow>(conn, "_receiveWindow").Available;
 
                 var handler = new CallbackCounter();
                 var request = CreateExpectContinueUpload();
@@ -69,8 +69,8 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 // Both ends agree: the 4 DATA bytes left the window once, only WINDOW_UPDATE gave credit back.
                 Assert.AreEqual(
-                    windowBefore - 4 + advertised, ReadConnectionField<int>(conn, "_connectionRecvWindow"));
-                Assert.AreEqual(0L, ReadConnectionField<long>(conn, "_connectionBufferedBytes"));
+                    windowBefore - 4 + advertised, ReadConnectionField<Http2ReceiveWindow>(conn, "_receiveWindow").Available);
+                Assert.AreEqual(0L, ReadConnectionField<Http2ReceiveWindow>(conn, "_receiveWindow").BufferedBytes);
                 Assert.AreEqual(0, GetActiveStreams(conn).Count);
                 Assert.AreEqual(0, handler.Count, "the handler never sees the 417");
                 Assert.IsTrue(conn.AcceptsNewStreams);

@@ -1,4 +1,3 @@
-#pragma warning disable UAL0010, UAL0013 // Unity 6.7 domain-reload analyzer (#1327)
 using System;
 using System.Collections.Generic;
 using System.Threading;
@@ -9,42 +8,13 @@ namespace TurboHTTP.Transport.Http2
 {
     internal partial class Http2Connection
     {
-        // Stream admission (RFC 9113 Section 5.1.2): a request reserves a slot under the peer's
-        // SETTINGS_MAX_CONCURRENT_STREAMS before it opens a stream. A slot is free when open streams plus
-        // reserved slots are below the current limit, which SETTINGS may lower or raise at any time
-        // (Section 6.5.2), so this is a counter plus a FIFO waiter list rather than a SemaphoreSlim.
-        // _admissionWaiters and _pendingAdmissions are guarded by _streamCreateLock. _admissionWaiterCount
-        // mirrors the list length (plus a tentative entry during a reservation) through Interlocked, so a
-        // stream removal only takes the lock when someone waits.
-        private readonly LinkedList<AdmissionWaiter> _admissionWaiters = new LinkedList<AdmissionWaiter>();
-        private int _pendingAdmissions;
-        private int _admissionWaiterCount;
-
-        private static readonly Action<object> s_cancelAdmissionWaiter = static state =>
-        {
-            var node = (LinkedListNode<AdmissionWaiter>)state;
-            node.Value.Connection.CancelAdmissionWaiter(node);
-        };
-
-        /// <summary>
-        /// A queued request. It carries what its cancellation needs, so the callback is static and its state is
-        /// the waiter's list node (#1929).
-        /// </summary>
-        private sealed class AdmissionWaiter : TaskCompletionSource<bool>
-        {
-            public readonly Http2Connection Connection;
-            public readonly CancellationToken Token;
-
-            public AdmissionWaiter(Http2Connection connection, CancellationToken token)
-                : base(TaskCreationOptions.RunContinuationsAsynchronously)
-            {
-                Connection = connection;
-                Token = token;
-            }
-        }
+        // Whether this connection takes a new stream, and what follows when it stops doing so. Requests that need a
+        // slot under the peer's limit reserve it or wait in the queue, which works under _streamCreateLock like
+        // the GOAWAY, drain and SETTINGS state read here.
+        private readonly Http2AdmissionQueue _admissions;
 
         /// <summary>Requests waiting for a stream slot (connection selection, tests and diagnostics).</summary>
-        internal int QueuedAdmissionCount => Volatile.Read(ref _admissionWaiterCount);
+        internal int QueuedAdmissionCount => _admissions.QueuedCount;
 
         /// <summary>
         /// Streams in <see cref="_activeStreams"/>, without the bucket locks its <c>Count</c> takes (#684). A
@@ -53,6 +23,8 @@ namespace TurboHTTP.Transport.Http2
         /// concurrent removal here or is seen by it in <see cref="OnActiveStreamRemoved"/>.
         /// </summary>
         internal int OpenStreamCount => Interlocked.CompareExchange(ref _openStreamCount, 0, 0);
+
+        int Http2AdmissionQueue.IHost.OpenStreamCount => OpenStreamCount;
 
         /// <summary>The only insert into <see cref="_activeStreams"/>, under _streamCreateLock.</summary>
         private void AddActiveStreamLocked(int streamId, Http2Stream stream)
@@ -95,7 +67,7 @@ namespace TurboHTTP.Transport.Http2
             get
             {
                 lock (_streamCreateLock)
-                    return _admissionWaiters.Count == 0 && FreeStreamSlotsLocked() > 0;
+                    return _admissions.HasFreeSlotLocked(_sendMaxConcurrentStreams);
             }
         }
 
@@ -173,12 +145,6 @@ namespace TurboHTTP.Transport.Http2
         // (Section 5.1.2). 100 is the smallest limit Section 6.5.2 recommends, so a burst rarely exceeds it.
         internal const int MaxConcurrentStreamsBeforeServerSettings = 100;
 
-        private int FreeStreamSlotsLocked()
-        {
-            long free = (long)_sendMaxConcurrentStreams - OpenStreamCount - _pendingAdmissions;
-            return free <= 0 ? 0 : free >= int.MaxValue ? int.MaxValue : (int)free;
-        }
-
         /// <summary>
         /// Reserves a stream slot, waiting in FIFO order while the peer's limit is reached. The caller
         /// owns the reservation and either registers a stream under _streamCreateLock (consuming it) or
@@ -187,41 +153,25 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         private ValueTask AcquireStreamSlotAsync(CancellationToken ct)
         {
-            LinkedListNode<AdmissionWaiter> node;
+            LinkedListNode<Http2AdmissionQueue.Waiter> node;
             lock (_streamCreateLock)
             {
                 if (!AcceptsNewStreamsCore())
                     throw CreateNotAcceptingException(requestBodyUnused: true);
 
-                // Count first, then read the open-stream count: a concurrent removal either is seen by
-                // FreeStreamSlotsLocked or sees the count in OnActiveStreamRemoved (no lost wakeup).
-                Interlocked.Increment(ref _admissionWaiterCount);
-                if (_admissionWaiters.Count == 0 && FreeStreamSlotsLocked() > 0)
-                {
-                    Interlocked.Decrement(ref _admissionWaiterCount);
-                    _pendingAdmissions++;
-                    return default;
-                }
-
-                if (ct.IsCancellationRequested)
-                {
-                    Interlocked.Decrement(ref _admissionWaiterCount);
-                    ct.ThrowIfCancellationRequested();
-                }
-
-                node = _admissionWaiters.AddLast(new AdmissionWaiter(this, ct));
+                node = _admissions.ReserveOrEnqueueLocked(_sendMaxConcurrentStreams, ct);
             }
 
-            return new ValueTask(WaitForStreamSlotAsync(node));
+            return node == null ? default : new ValueTask(WaitForStreamSlotAsync(node));
         }
 
-        private async Task WaitForStreamSlotAsync(LinkedListNode<AdmissionWaiter> node)
+        private async Task WaitForStreamSlotAsync(LinkedListNode<Http2AdmissionQueue.Waiter> node)
         {
             bool admitted;
-            using (node.Value.Token.Register(s_cancelAdmissionWaiter, node, useSynchronizationContext: false))
+            using (Http2AdmissionQueue.RegisterCancellation(node))
             {
                 // Completed by PumpAdmissionWaitersLocked (true: slot reserved for us; false: refused)
-                // or cancelled by CancelAdmissionWaiter, exactly one of them.
+                // or cancelled by the token, exactly one of them.
                 admitted = await node.Value.Task.ConfigureAwait(false);
             }
 
@@ -229,51 +179,18 @@ namespace TurboHTTP.Transport.Http2
                 throw CreateNotAcceptingException(requestBodyUnused: true);
         }
 
-        private void CancelAdmissionWaiter(LinkedListNode<AdmissionWaiter> node)
-        {
-            lock (_streamCreateLock)
-            {
-                if (node.List == null)
-                    return; // already admitted or refused
-
-                _admissionWaiters.Remove(node);
-                Interlocked.Decrement(ref _admissionWaiterCount);
-            }
-
-            node.Value.TrySetCanceled(node.Value.Token);
-        }
-
         /// <summary>
         /// Admits waiters while slots are free, or refuses all of them once the connection stops accepting
-        /// streams (GOAWAY, failure, dispose). Continuations run asynchronously, never under the lock.
+        /// streams (GOAWAY, failure, dispose).
         /// </summary>
-        private void PumpAdmissionWaitersLocked()
-        {
-            if (_admissionWaiters.First == null)
-                return;
-
-            bool accepting = AcceptsNewStreamsCore();
-            int free = accepting ? FreeStreamSlotsLocked() : 0;
-            while (_admissionWaiters.First != null && (!accepting || free > 0))
-            {
-                var node = _admissionWaiters.First;
-                _admissionWaiters.RemoveFirst();
-                Interlocked.Decrement(ref _admissionWaiterCount);
-                if (accepting)
-                {
-                    _pendingAdmissions++;
-                    free--;
-                }
-
-                node.Value.TrySetResult(accepting);
-            }
-        }
+        private void PumpAdmissionWaitersLocked() =>
+            _admissions.PumpLocked(AcceptsNewStreamsCore(), _sendMaxConcurrentStreams);
 
         private void ReleaseReservedStreamSlot()
         {
             lock (_streamCreateLock)
             {
-                _pendingAdmissions--;
+                _admissions.EndReservationLocked();
                 PumpAdmissionWaitersLocked();
             }
 
@@ -287,7 +204,7 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         private void OnActiveStreamRemoved()
         {
-            if (Interlocked.CompareExchange(ref _admissionWaiterCount, 0, 0) != 0)
+            if (_admissions.HasWaiters)
             {
                 lock (_streamCreateLock)
                     PumpAdmissionWaitersLocked();
@@ -306,7 +223,7 @@ namespace TurboHTTP.Transport.Http2
         {
             if (!IsDraining ||
                 OpenStreamCount != 0 ||
-                Volatile.Read(ref _pendingAdmissions) != 0 ||
+                _admissions.ReservedCount != 0 ||
                 Interlocked.CompareExchange(ref _drainCloseStarted, 1, 0) != 0)
             {
                 return;

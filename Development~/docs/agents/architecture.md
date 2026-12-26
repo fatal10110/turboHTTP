@@ -90,9 +90,20 @@ recorded in the PR and in this table.
   and the fallback rules are in `platform.md`.
 - HTTP/1.1: `Http11RequestSerializer`, `Http11ResponseParser`, `Http11ResponseBodySource`; framing
   headers are transport-owned; CR/LF/token validation at serialization.
-- HTTP/2: `Http2ConnectionManager` → `Http2Connection` (partial classes: `.ReadLoop`, `.Send`,
-  `.Lifecycle`), `HpackEncoder`/`HpackDecoder`, pooled `Http2Stream`. One read loop owns inbound
-  frames; `_writeLock` serializes outbound frames.
+- HTTP/2: `Http2ConnectionManager` → `Http2Connection`, `HpackEncoder`/`HpackDecoder`, pooled `Http2Stream`.
+  `Http2Connection` routes frames and owns the stream and connection state changes. One read loop owns inbound
+  frames; `_writeLock` serializes outbound frames; `_streamCreateLock` orders stream creation with SETTINGS,
+  GOAWAY, drain, idle close and the timer loops. Partial classes: `.ReadLoop` (inbound frames), `.Send`
+  (DATA, the control-frame queue), `.Admission` (accepting and counting streams, drain), `.Liveness` (when to
+  PING, SETTINGS ACK deadline), `.Timers` and `.IdleClose` (loops that run only while they have work),
+  `.Lifecycle` (resets, stream credit, stall scan, failure, dispose). Its parts hold their own state and state
+  the owner of each field; those that call back do it through a nested `IHost` interface, so each is tested
+  without a connection:
+  - `Http2HeaderBlockAssembler`: a field block split over CONTINUATION frames; read loop only.
+  - `Http2ResponseHeadValidator` over `ResponseHeadValidator` (shared with HTTP/1.1): stateless.
+  - `Http2ReceiveWindow`: the connection receive window and buffered bytes; `Interlocked`, credit under its own gate.
+  - `Http2AdmissionQueue`: slots under the peer's stream limit; guarded by the connection's `_streamCreateLock`.
+  - `Http2LivenessProbe`: the PING in flight and its verdict; `Interlocked`/`Volatile`.
 - Proxies: CONNECT tunnels keyed origin × proxy, the proxy host carrying a credential discriminator:
   pool key `tunnel|[cred@]proxyHost:proxyPort:|targetHost:targetPort:s`, HTTP/2 manager key
   `RouteKey.Tunnel(originHost, originPort, [cred@]proxyHost, proxyPort)` (`RouteKey.Direct(host, port)`
