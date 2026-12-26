@@ -48,7 +48,8 @@ namespace TurboHTTP.Tests.Transport
 
                 AssertAsync.Run(async () =>
                 {
-                    using var pool = new TcpConnectionPool(_ => provider, TlsBackend.SslStream);
+                    using var pool = new TcpConnectionPool(
+                        new TcpConnectionPoolSeams(tlsProviderResolver: _ => provider), tlsBackend: TlsBackend.SslStream);
                     using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
                     for (int i = 0; i < 2; i++)
                     {

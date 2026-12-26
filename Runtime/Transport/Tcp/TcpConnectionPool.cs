@@ -484,10 +484,8 @@ namespace TurboHTTP.Transport.Tcp
         /// </summary>
         internal TimeSpan ConnectionIdleTimeout => _connectionIdleTimeout;
         private readonly TlsBackend _tlsBackend;
-        // Test seam: replaces TlsProviderSelector.ResolveProvider when set (internal ctor only); also
-        // reached by CONNECT tunnel handshakes through ResolveTlsProvider (#918).
+        // TcpConnectionPoolSeams: null in production.
         private readonly Func<TlsBackend, ITlsProvider> _tlsProviderResolver;
-        // Test seam: replaces Dns.GetHostAddressesAsync when set (internal ctor only, #378).
         private readonly Func<string, Task<IPAddress[]>> _dnsResolver;
         private readonly int _dnsTimeoutMs;
         private readonly TimeSpan _connectTimeout;
@@ -648,7 +646,36 @@ namespace TurboHTTP.Transport.Tcp
             SocketIoMode socketIoMode = SocketIoMode.NetworkStream,
             TimeSpan? connectTimeout = null,
             TimeSpan? reusedConnectionFirstByteTimeout = null)
+            : this(
+                TcpConnectionPoolSeams.Default,
+                maxConnectionsPerHost,
+                connectionIdleTimeout,
+                tlsBackend,
+                dnsTimeout,
+                happyEyeballsOptions,
+                socketIoMode,
+                connectTimeout,
+                reusedConnectionFirstByteTimeout)
         {
+        }
+
+        /// <summary>
+        /// The one constructor every other one chains to: the public arguments, and
+        /// <paramref name="seams"/>, what a test replaces (#1958); null replaces nothing.
+        /// </summary>
+        internal TcpConnectionPool(
+            TcpConnectionPoolSeams seams,
+            int maxConnectionsPerHost = 6,
+            TimeSpan? connectionIdleTimeout = null,
+            TlsBackend tlsBackend = TlsBackend.Auto,
+            TimeSpan? dnsTimeout = null,
+            HappyEyeballsOptions happyEyeballsOptions = null,
+            SocketIoMode socketIoMode = SocketIoMode.NetworkStream,
+            TimeSpan? connectTimeout = null,
+            TimeSpan? reusedConnectionFirstByteTimeout = null)
+        {
+            seams ??= TcpConnectionPoolSeams.Default;
+
             if (maxConnectionsPerHost <= 0)
                 throw new ArgumentOutOfRangeException(nameof(maxConnectionsPerHost), "Must be greater than 0");
             if (connectionIdleTimeout.HasValue && connectionIdleTimeout.Value <= TimeSpan.Zero)
@@ -677,7 +704,10 @@ namespace TurboHTTP.Transport.Tcp
             }
 
             _maxConnectionsPerHost = maxConnectionsPerHost;
-            _maxConnectionsPerProxy = Math.Max(DefaultMaxConnectionsPerProxy, maxConnectionsPerHost);
+            _maxConnectionsPerProxy = seams.MaxConnectionsPerProxy
+                ?? Math.Max(DefaultMaxConnectionsPerProxy, maxConnectionsPerHost);
+            _tlsProviderResolver = seams.TlsProviderResolver;
+            _dnsResolver = seams.DnsResolver;
             _connectionIdleTimeout = connectionIdleTimeout ?? PlatformConfig.RecommendedConnectionIdleTimeout;
             ReusedConnectionFirstByteTimeout = reusedConnectionFirstByteTimeout ?? PlatformConfig.DefaultReusedConnectionFirstByteTimeout;
             _tlsBackend = tlsBackend;
@@ -698,52 +728,6 @@ namespace TurboHTTP.Transport.Tcp
             _weakSelf = new WeakReference<TcpConnectionPool>(this);
 
             SaeaPlatformDetection.LogSelectedMode(_socketIoMode);
-        }
-
-        /// <summary>
-        /// Test-only constructor (#851): sets the proxy endpoint cap, which the public constructor derives
-        /// from <see cref="DefaultMaxConnectionsPerProxy"/>.
-        /// </summary>
-        internal TcpConnectionPool(
-            int maxConnectionsPerHost,
-            int maxConnectionsPerProxy,
-            TlsBackend tlsBackend = TlsBackend.Auto)
-            : this(maxConnectionsPerHost: maxConnectionsPerHost, tlsBackend: tlsBackend)
-        {
-            if (maxConnectionsPerProxy <= 0)
-                throw new ArgumentOutOfRangeException(nameof(maxConnectionsPerProxy), "Must be greater than 0");
-            _maxConnectionsPerProxy = maxConnectionsPerProxy;
-        }
-
-        /// <summary>
-        /// Test-only constructor: resolves the TLS provider through
-        /// <paramref name="tlsProviderResolver"/> instead of <see cref="TlsProviderSelector"/>.
-        /// </summary>
-        internal TcpConnectionPool(
-            Func<TlsBackend, ITlsProvider> tlsProviderResolver,
-            TlsBackend tlsBackend = TlsBackend.Auto,
-            int maxConnectionsPerHost = 6)
-            : this(maxConnectionsPerHost: maxConnectionsPerHost, tlsBackend: tlsBackend)
-        {
-            _tlsProviderResolver = tlsProviderResolver
-                ?? throw new ArgumentNullException(nameof(tlsProviderResolver));
-        }
-
-        /// <summary>
-        /// Test-only constructor: <paramref name="dnsResolver"/> replaces
-        /// <see cref="Dns.GetHostAddressesAsync(string)"/> (the DNS timeout still applies). Localhost
-        /// names never reach it (RFC 6761 Section 6.3). A non-null <paramref name="tlsProviderResolver"/>
-        /// replaces <see cref="TlsProviderSelector"/> as in the TLS test-only constructor.
-        /// </summary>
-        internal TcpConnectionPool(
-            TlsBackend tlsBackend,
-            TimeSpan? dnsTimeout,
-            Func<string, Task<IPAddress[]>> dnsResolver,
-            Func<TlsBackend, ITlsProvider> tlsProviderResolver = null)
-            : this(tlsBackend: tlsBackend, dnsTimeout: dnsTimeout)
-        {
-            _dnsResolver = dnsResolver ?? throw new ArgumentNullException(nameof(dnsResolver));
-            _tlsProviderResolver = tlsProviderResolver;
         }
 
         /// <summary>

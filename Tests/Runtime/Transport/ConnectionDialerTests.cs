@@ -85,7 +85,8 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void Pool_DnsTimeout_IsUHttpTimeout()
         {
-            using var pool = new TcpConnectionPool(TlsBackend.Auto, TimeSpan.FromSeconds(7), NeverResolve)
+            using var pool = new TcpConnectionPool(
+                new TcpConnectionPoolSeams(dnsResolver: NeverResolve), dnsTimeout: TimeSpan.FromSeconds(7))
             {
                 DnsTimeoutDelayHook = (timeoutMs, token) => Task.CompletedTask
             };
@@ -212,7 +213,7 @@ namespace TurboHTTP.Tests.Transport
             }
 
             using var pool = new TcpConnectionPool(
-                TlsBackend.Auto, Guard, name => Task.FromResult(TwoAddresses))
+                new TcpConnectionPoolSeams(dnsResolver: name => Task.FromResult(TwoAddresses)), dnsTimeout: Guard)
             {
                 SocketConnectHook = connector
             };

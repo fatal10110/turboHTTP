@@ -91,7 +91,11 @@ namespace TurboHTTP.Tests.Transport
             public int SynthesizedAttempts => Volatile.Read(ref _synthesizedAttempts);
 
             public TcpConnectionPool CreatePool() =>
-                new TcpConnectionPool(TlsBackend.Auto, TimeSpan.FromSeconds(30), Resolve) { SocketConnectHook = ConnectAsync };
+                new TcpConnectionPool(
+                    new TcpConnectionPoolSeams(dnsResolver: Resolve), dnsTimeout: TimeSpan.FromSeconds(30))
+                {
+                    SocketConnectHook = ConnectAsync
+                };
 
             public async Task DialAsync(TcpConnectionPool pool)
             {

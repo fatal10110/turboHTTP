@@ -171,7 +171,8 @@ namespace TurboHTTP.Tests.Transport.Tls
                 var provider = new ThrowingTlsProvider(handshakeFailure);
                 using var client = new UHttpClient(new UHttpClientOptions
                 {
-                    Transport = new RawSocketTransport(new TcpConnectionPool(_ => provider)),
+                    Transport = new RawSocketTransport(new TcpConnectionPool(
+                        new TcpConnectionPoolSeams(tlsProviderResolver: _ => provider))),
                     DisposeTransport = true
                 });
 

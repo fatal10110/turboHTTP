@@ -332,7 +332,9 @@ namespace TurboHTTP.Tests.Transport.Http2
                 _listener.Start();
                 _port = ((IPEndPoint)_listener.LocalEndpoint).Port;
                 _ = AcceptLoopAsync(); // ends when Dispose stops the listener
-                _pool = new TcpConnectionPool(_ => new OfferRecordingTlsProvider(this), TlsBackend.SslStream);
+                _pool = new TcpConnectionPool(
+                    new TcpConnectionPoolSeams(tlsProviderResolver: _ => new OfferRecordingTlsProvider(this)),
+                    tlsBackend: TlsBackend.SslStream);
                 _transport = new RawSocketTransport(_pool, TlsBackend.SslStream, options);
             }
 
