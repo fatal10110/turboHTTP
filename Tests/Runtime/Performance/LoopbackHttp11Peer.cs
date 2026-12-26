@@ -228,9 +228,11 @@ namespace TurboHTTP.Tests.Performance
             }
             catch (ObjectDisposedException)
             {
+                // Dispose closed the stream under this thread.
             }
             catch (SocketException)
             {
+                // The connection was reset.
             }
             catch (InvalidOperationException)
             {
