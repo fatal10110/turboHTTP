@@ -22,8 +22,11 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync();
-                var channel = new SaeaSocketChannel(pair.Client);
-                channel.SimulateStuckReceiveForTest(drainTimeoutMs: 100);
+                using var stuck = new StuckReceive();
+                // The platform's own close order, with a short bound for either.
+                var channel = new SaeaSocketChannel(pair.Client, new SocketChannelOptions(
+                    holdTimeout: TimeSpan.FromMilliseconds(100), disposeDrainTimeoutMs: 100, observer: stuck.Hooks));
+                stuck.Start(channel);
                 long leakedBefore = SaeaSocketChannel.BuffersLeakedOnDispose;
 
                 TurboDiagnostics.SetSink(null);
@@ -159,25 +162,25 @@ namespace TurboHTTP.Tests.Transport
         {
             private readonly SaeaSocketChannel _saea;
             private readonly PollSelectSocketChannel _poll;
+            private readonly SocketChannelHooks _hooks;
 
-            private ChannelUnderTest(SaeaSocketChannel saea, PollSelectSocketChannel poll)
+            private ChannelUnderTest(SaeaSocketChannel saea, PollSelectSocketChannel poll, SocketChannelHooks hooks)
             {
                 _saea = saea;
                 _poll = poll;
+                _hooks = hooks;
             }
 
             public static ChannelUnderTest Create(Socket socket, bool pollSelect)
             {
+                var hooks = new SocketChannelHooks();
+                var options = new SocketChannelOptions(observer: hooks);
                 return pollSelect
-                    ? new ChannelUnderTest(null, new PollSelectSocketChannel(socket))
-                    : new ChannelUnderTest(new SaeaSocketChannel(socket), null);
+                    ? new ChannelUnderTest(null, new PollSelectSocketChannel(socket, options), hooks)
+                    : new ChannelUnderTest(new SaeaSocketChannel(socket, options), null, hooks);
             }
 
-            public void SetHook(Action hook)
-            {
-                if (_saea != null) _saea.TestHookBeforeRegister = hook;
-                else _poll.TestHookBeforeRegister = hook;
-            }
+            public void SetHook(Action hook) => _hooks.BeforeRegister = hook;
 
             public Task ReceiveAsync(byte[] buffer, CancellationToken ct)
             {

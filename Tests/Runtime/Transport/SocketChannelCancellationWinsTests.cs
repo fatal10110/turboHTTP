@@ -30,13 +30,14 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync();
-                var channel = new PollSelectSocketChannel(pair.Client);
+                var hooks = new SocketChannelHooks();
+                var channel = new PollSelectSocketChannel(pair.Client, new SocketChannelOptions(observer: hooks));
                 using var cts = new CancellationTokenSource();
                 try
                 {
                     // The cancellation's teardown, frozen half way: the socket is shut down, not closed.
                     pair.Client.Shutdown(SocketShutdown.Send);
-                    channel.TestHookSendFailing = () => cts.Cancel();
+                    hooks.SendFailing = () => cts.Cancel();
 
                     // Memory that is not array-backed skips the inline attempt, so the poll thread
                     // makes the send call and meets the shut-down socket (WSAESHUTDOWN / EPIPE).
@@ -62,14 +63,15 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync();
-                var channel = new PollSelectSocketChannel(pair.Client);
+                var hooks = new SocketChannelHooks();
+                var channel = new PollSelectSocketChannel(pair.Client, new SocketChannelOptions(observer: hooks));
                 using var cts = new CancellationTokenSource();
                 try
                 {
                     // The socket is shut down, not closed (as by another operation's cancellation on
                     // the same token), and the token is cancelled while the inline send fails.
                     pair.Client.Shutdown(SocketShutdown.Send);
-                    channel.TestHookSendFailing = () => cts.Cancel();
+                    hooks.SendFailing = () => cts.Cancel();
 
                     // Array-backed memory: the caller's thread makes the send call (inline attempt),
                     // and its failure is thrown from SendAsync itself; the async lambda captures it.
@@ -94,12 +96,13 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync();
-                var channel = new PollSelectSocketChannel(pair.Client);
+                var hooks = new SocketChannelHooks();
+                var channel = new PollSelectSocketChannel(pair.Client, new SocketChannelOptions(observer: hooks));
                 using var cts = new CancellationTokenSource();
                 try
                 {
                     int failures = 0;
-                    channel.TestHookReceiveFailing = () =>
+                    hooks.ReceiveFailing = () =>
                     {
                         Interlocked.Increment(ref failures);
                         cts.Cancel();
@@ -134,11 +137,12 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync();
-                var channel = new SaeaSocketChannel(pair.Client);
+                var hooks = new SocketChannelHooks();
+                var channel = new SaeaSocketChannel(pair.Client, new SocketChannelOptions(observer: hooks));
                 using var cts = new CancellationTokenSource();
                 try
                 {
-                    channel.TestHookReceiveCompletionMarked = _ => cts.Cancel();
+                    hooks.ReceiveCompletionMarked = _ => cts.Cancel();
                     var receive = channel.ReceiveAsync(new byte[16], 0, 16, cts.Token).AsTask();
                     Assert.IsFalse(receive.IsCompleted, "nothing was sent: the receive is pending");
 
@@ -176,14 +180,15 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync();
-                var channel = new PollSelectSocketChannel(pair.Client);
+                var hooks = new SocketChannelHooks();
+                var channel = new PollSelectSocketChannel(pair.Client, new SocketChannelOptions(observer: hooks));
                 using var cts = new CancellationTokenSource();
                 try
                 {
                     // Runs on the poll thread once its receive read the peer's bytes (or end of
                     // stream) and before it completes the receive: the registration begins the
                     // dispose inline, and the receive is still completed with that result (#1616).
-                    channel.TestHookReceiveServiced = () => cts.Cancel();
+                    hooks.ReceiveServiced = () => cts.Cancel();
                     var buffer = new byte[16];
                     var receive = channel.ReceiveAsync(buffer, 0, buffer.Length, cts.Token).AsTask();
                     Assert.IsFalse(receive.IsCompleted, "nothing was sent: the receive is pending");
@@ -213,13 +218,14 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync();
-                var channel = new PollSelectSocketChannel(pair.Client);
+                var hooks = new SocketChannelHooks();
+                var channel = new PollSelectSocketChannel(pair.Client, new SocketChannelOptions(observer: hooks));
                 using var cts = new CancellationTokenSource();
                 try
                 {
                     // Runs on the poll thread once the queued send wrote its last byte and before it
                     // completes the send: the registration begins the dispose inline (#1616).
-                    channel.TestHookSendServiced = () => cts.Cancel();
+                    hooks.SendServiced = () => cts.Cancel();
 
                     // Not array-backed: the send is queued for the poll thread instead of sent inline.
                     using var payload = new NonArrayMemory(16);

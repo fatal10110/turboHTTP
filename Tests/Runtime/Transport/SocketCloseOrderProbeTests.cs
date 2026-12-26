@@ -186,8 +186,8 @@ namespace TurboHTTP.Tests.Transport
         {
             TestContext.WriteLine(
                 $"PROBE #843 os={SaeaPlatformDetection.CurrentOs} runtime={SaeaPlatformDetection.CurrentRuntime} " +
-                $"closeFirst={SaeaPlatformDetection.CloseAbortsPendingIo} holdsPendingIo={SocketHandleHold.HoldsPendingIo} " +
-                $"shutdownBeforeClose={SaeaSocketChannel.ShutdownBeforeClose} {outcome}");
+                $"closeFirst={SaeaPlatformDetection.CloseAbortsPendingIo} holdsPendingIo={SocketChannelOptions.Default.ShutdownBeforeClose} " +
+                $"shutdownBeforeClose={SocketChannelOptions.Default.ShutdownBeforeClose} {outcome}");
         }
 
         private static string ApiName(int api) => api == Saea ? "SAEA" : "BeginReceive";

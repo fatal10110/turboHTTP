@@ -123,7 +123,9 @@ namespace TurboHTTP.Transport.Tcp
         // Interlocked: BuffersOwned until the first of the poll thread's exit (return) or a timed-out
         // Dispose (abandon) settles the send buffer; exactly one of them does.
         private int _bufferState;
-        private int _joinTimeoutMs = DisposeJoinTimeoutMs;
+        private readonly int _joinTimeoutMs;
+        // Null in production (#844). Set before the poll thread starts.
+        private readonly ISocketChannelObserver _observer;
         private long _pollIterations;
 
         // ── Per-direction state ───────────────────────────────────────────────
@@ -146,9 +148,14 @@ namespace TurboHTTP.Transport.Tcp
         private bool _sendPending; // the remainder is queued for the poll thread
         private bool _sendServicing; // the poll thread is reading the queued send's memory (#1466)
 
-        public PollSelectSocketChannel(Socket socket)
+        /// <param name="socket">The connected socket; the channel owns and closes it.</param>
+        /// <param name="options">Null for <see cref="SocketChannelOptions.Default"/>.</param>
+        public PollSelectSocketChannel(Socket socket, SocketChannelOptions options = null)
         {
             _socket = socket ?? throw new ArgumentNullException(nameof(socket));
+            options ??= SocketChannelOptions.Default;
+            _joinTimeoutMs = options.DisposeJoinTimeoutMs;
+            _observer = options.Observer;
             _socket.Blocking = false; // Required for non-blocking Poll-based I/O.
 
             _sendBuffer = ByteArrayPool.Rent(SendBufferSize);
@@ -162,67 +169,13 @@ namespace TurboHTTP.Transport.Tcp
             _pollThread.Start();
         }
 
-        /// <summary>Poll-loop iterations so far (test hook for the idle-CPU bound, #38).</summary>
+        /// <summary>Poll-loop iterations so far (tests read it for the idle-CPU bound, #38).</summary>
         internal long PollIterations => Interlocked.Read(ref _pollIterations);
-
-        /// <summary>
-        /// Test hook: runs right before the cancellation callback is registered, so a test can
-        /// cancel the token there and make the registration run inline (#170).
-        /// </summary>
-        internal Action TestHookBeforeRegister { get; set; }
-
-        /// <summary>
-        /// Test hook: runs when a send failed, before the failure completes it, so a test can cancel
-        /// the send's token in between (#415). It runs on the caller's thread for the inline attempt
-        /// and on the poll thread for a queued send.
-        /// </summary>
-        internal Action TestHookSendFailing { get; set; }
-
-        /// <summary>Test hook: as <see cref="TestHookSendFailing"/>, for a receive.</summary>
-        internal Action TestHookReceiveFailing { get; set; }
-
-        /// <summary>
-        /// Test hook: runs on the poll thread once it left its loop, right before it closes the
-        /// socket, so a test can observe the close order (#846) or hold the thread past the dispose
-        /// bound (#840).
-        /// </summary>
-        internal Action TestHookBeforeClose { get; set; }
-
-        /// <summary>
-        /// Test hook: runs right before each native receive, so a test can dispose, cancel or drain
-        /// the socket there (#838): on the caller's thread for the inline attempt, on the poll thread
-        /// for a queued receive it took for servicing.
-        /// </summary>
-        internal Action TestHookReceiveServicing { get; set; }
-
-        /// <summary>
-        /// Test hook: runs on the poll thread once a queued receive read its bytes from the socket,
-        /// before it completes the receive, so a test can dispose or cancel in between (#839).
-        /// </summary>
-        internal Action TestHookReceiveServiced { get; set; }
-
-        /// <summary>Test hook: as <see cref="TestHookReceiveServiced"/>, once a queued send wrote its last byte.</summary>
-        internal Action TestHookSendServiced { get; set; }
-
-        /// <summary>
-        /// Test hook: runs on the poll thread once it took a queued send for servicing, right before
-        /// it reads the caller's memory, so a test can fail the send in between (#1466).
-        /// </summary>
-        internal Action TestHookSendServicing { get; set; }
-
-        /// <summary>
-        /// Test hook: runs on the caller's thread when an operation was queued as pending and
-        /// before the channel checks for a racing dispose, so a test can dispose it there (#839).
-        /// </summary>
-        internal Action TestHookBeforePublish { get; set; }
 
         /// <summary>
         /// <see cref="BuffersOwned"/>, <see cref="BuffersReturned"/> or <see cref="BuffersAbandoned"/>.
         /// </summary>
         internal int BufferState => Volatile.Read(ref _bufferState);
-
-        /// <summary>Test hook: the bound of <see cref="Dispose"/>'s wait for the poll thread.</summary>
-        internal void SetDisposeJoinTimeoutForTest(int milliseconds) => Volatile.Write(ref _joinTimeoutMs, milliseconds);
 
         // ── Public API ────────────────────────────────────────────────────────
 
@@ -287,7 +240,7 @@ namespace TurboHTTP.Transport.Tcp
                 }
                 catch (Exception ex)
                 {
-                    TestHookReceiveFailing?.Invoke();
+                    _observer?.ReceiveFailing();
                     failure = MapException(DisposedFailure(ex), default);
                     done = true;
                 }
@@ -329,7 +282,7 @@ namespace TurboHTTP.Transport.Tcp
                 return vt;
 
             // Cancellation begins the dispose: shut down, wake the poll thread, let it close (#846).
-            TestHookBeforeRegister?.Invoke();
+            _observer?.BeforeRegister();
             var reg = SocketChannelCancellation.DisposeOnCancel(this, ct);
             return WrapWithCancellationCleanup(vt, reg, ct);
         }
@@ -362,7 +315,7 @@ namespace TurboHTTP.Transport.Tcp
                 }
                 catch (Exception ex)
                 {
-                    TestHookSendFailing?.Invoke();
+                    _observer?.SendFailing();
                     lock (_sendLock) { _sendBusy = false; }
                     if (SocketChannelCancellation.Wins(ex, ct))
                         throw SocketChannelCancellation.Cancelled(ex, ct);
@@ -389,7 +342,7 @@ namespace TurboHTTP.Transport.Tcp
             if (!ct.CanBeCanceled)
                 return vt;
 
-            TestHookBeforeRegister?.Invoke();
+            _observer?.BeforeRegister();
             var reg = SocketChannelCancellation.DisposeOnCancel(this, ct);
             return WrapSendWithCancellationCleanup(vt, reg, ct);
         }
@@ -480,7 +433,7 @@ namespace TurboHTTP.Transport.Tcp
             // Also covers a loop that died of an exception: later operations fail instead of hanging.
             Interlocked.Exchange(ref _disposed, 1);
 
-            TestHookBeforeClose?.Invoke();
+            _observer?.BeforeClose();
             try { _socket.Dispose(); } catch { }
 
             if (Interlocked.CompareExchange(ref _bufferState, BuffersReturned, BuffersOwned) == BuffersOwned)
@@ -519,7 +472,7 @@ namespace TurboHTTP.Transport.Tcp
                     return;
                 }
 
-                TestHookReceiveServiced?.Invoke();
+                _observer?.ReceiveServiced();
             }
             catch (Exception ex)
             {
@@ -559,7 +512,7 @@ namespace TurboHTTP.Transport.Tcp
         /// </summary>
         private bool TryReceive(byte[] buffer, int offset, int count, out int received)
         {
-            TestHookReceiveServicing?.Invoke();
+            _observer?.ReceiveServicing();
 
             received = _socket.Receive(buffer, offset, count, SocketFlags.None, out var rawErr);
             // A raw errno (EAGAIN unmapped on an IL2CPP player, #1290) must still read as WouldBlock.
@@ -608,7 +561,7 @@ namespace TurboHTTP.Transport.Tcp
             int total;
             try
             {
-                TestHookSendServicing?.Invoke();
+                _observer?.SendServicing();
                 total = SendAvailable(data, offset, allowCopy: true);
             }
             catch (Exception ex)
@@ -633,7 +586,7 @@ namespace TurboHTTP.Transport.Tcp
 
             lock (_sendLock) { _sendServicing = false; }
 
-            TestHookSendServiced?.Invoke();
+            _observer?.SendServiced();
 
             // Claim the send under the guard AbortPendingOperations uses: a dispose may have failed it
             // since the read ended, and then its source is already complete (#839).
@@ -712,7 +665,7 @@ namespace TurboHTTP.Transport.Tcp
 
         private void FailRecv(Exception ex)
         {
-            TestHookReceiveFailing?.Invoke();
+            _observer?.ReceiveFailing();
 
             PollSelectSource src;
             lock (_recvLock)
@@ -726,7 +679,7 @@ namespace TurboHTTP.Transport.Tcp
 
         private void FailSend(Exception ex)
         {
-            TestHookSendFailing?.Invoke();
+            _observer?.SendFailing();
 
             PollSelectSource src;
             lock (_sendLock)
@@ -784,7 +737,7 @@ namespace TurboHTTP.Transport.Tcp
 
         private void PublishWork()
         {
-            TestHookBeforePublish?.Invoke();
+            _observer?.BeforePublish();
             _workSignal.Set();
 
             // Dispose raced the publish: the poll thread may already be gone, so fail the
@@ -813,7 +766,7 @@ namespace TurboHTTP.Transport.Tcp
             if (Thread.CurrentThread == _pollThread)
                 return;
 
-            if (_pollThread.Join(Volatile.Read(ref _joinTimeoutMs)))
+            if (_pollThread.Join(_joinTimeoutMs))
                 return; // the exit path closed the socket and returned the send buffer
 
             // Pathological (e.g. the thread was not scheduled within the bound): close here, and
