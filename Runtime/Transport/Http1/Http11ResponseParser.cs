@@ -40,7 +40,7 @@ namespace TurboHTTP.Transport.Http1
         /// True for a 1xx head another head follows. 101 is final: the connection changes protocol
         /// after it (RFC 9110 Section 15.2.2).
         /// </summary>
-        internal bool IsInterim => StatusCode >= 100 && StatusCode < 200 && StatusCode != 101;
+        internal bool IsInterim => ResponseHeadValidator.IsInterim(StatusCode, ResponseFieldProtocol.Http11);
 
         public HttpHeaders Headers { get; internal set; }
 
@@ -185,8 +185,9 @@ namespace TurboHTTP.Transport.Http1
         internal static int CountInterimResponse(int interim1xxCount, StreamingOptions options)
         {
             interim1xxCount++;
-            if (interim1xxCount > (options?.MaxHttp11InterimResponses ?? StreamingOptions.DefaultMaxHttp11InterimResponses))
-                throw Http11ResponseException.LimitExceeded("Too many 1xx interim responses");
+            int limit = options?.MaxHttp11InterimResponses ?? StreamingOptions.DefaultMaxHttp11InterimResponses;
+            if (!ResponseHeadValidator.IsInterimCountAccepted(interim1xxCount, limit, out var overLimit))
+                throw Http11ResponseException.LimitExceeded(overLimit);
 
             return interim1xxCount;
         }
@@ -351,21 +352,11 @@ namespace TurboHTTP.Transport.Http1
             bool hasContentLength = headers.Get("Content-Length") != null;
             bool isFaulty = hasTransferEncoding && (isHttp10 || hasContentLength);
 
-            if (requestMethod == HttpMethod.HEAD ||
-                statusCode == 101 ||
-                (statusCode >= 100 && statusCode < 200) ||
-                statusCode == 204 ||
-                statusCode == 304)
-            {
+            if (ResponseHeadValidator.HasNoContent(requestMethod, statusCode))
                 return new BodyFraming(Http11ResponseBodyKind.Empty, isFaulty);
-            }
 
             if (!hasTransferEncoding)
-            {
-                return TryGetValidatedContentLength(headers, out var length)
-                    ? new BodyFraming(Http11ResponseBodyKind.ContentLength, isFaulty, length)
-                    : new BodyFraming(Http11ResponseBodyKind.ReadToEnd, isFaulty);
-            }
+                return FrameByContentLength(headers, isFaulty);
 
             var transferCoding = ClassifyTransferEncoding(transferEncodingValues);
             if (isHttp10 && transferCoding == TransferCodingKind.IdentityOnly)
@@ -383,9 +374,7 @@ namespace TurboHTTP.Transport.Http1
                 case TransferCodingKind.IdentityOnly:
                     // "identity" (RFC 2616, no transformation) is treated as absent; the
                     // connection still closes afterwards when Content-Length was also sent.
-                    return TryGetValidatedContentLength(headers, out var identityLength)
-                        ? new BodyFraming(Http11ResponseBodyKind.ContentLength, isFaulty, identityLength)
-                        : new BodyFraming(Http11ResponseBodyKind.ReadToEnd, isFaulty);
+                    return FrameByContentLength(headers, isFaulty);
 
                 case TransferCodingKind.Chunked:
                     // RFC 9112 Section 6.3 item 3: Transfer-Encoding overrides Content-Length.
@@ -434,25 +423,21 @@ namespace TurboHTTP.Transport.Http1
             return chunkedCount == 1 ? TransferCodingKind.Chunked : TransferCodingKind.IdentityOnly;
         }
 
-        // The one Content-Length rule of this parser, the CONNECT reply reader and the WebSocket
-        // handshake error body (#1376): every member of every line, identical values are one length
-        // (RFC 9110 Section 8.6), anything else is unrecoverable framing (RFC 9112 Section 6.3 rule 5).
-        private static bool TryGetValidatedContentLength(HttpHeaders headers, out long contentLength)
+        // RFC 9112 Section 6.3 items 5 to 8: a valid Content-Length delimits the body, an invalid one is
+        // unrecoverable framing, and without one the body ends with the connection. No size cap here: the head
+        // also frames streamed bodies, which never accumulate. A buffered response is capped where it is
+        // collected (MaxBufferedResponseBodySize).
+        private static BodyFraming FrameByContentLength(HttpHeaders headers, bool isFaulty)
         {
-            switch (HttpFieldList.ParseContentLength(headers.GetFieldValues("Content-Length"), out contentLength))
+            if (!ResponseHeadValidator.TryGetContentLength(
+                    headers, ResponseFieldProtocol.Http11, out long? length, out var reason))
             {
-                case ContentLengthParseResult.Absent:
-                    contentLength = 0;
-                    return false;
-                case ContentLengthParseResult.Valid:
-                    // No size cap here: the head also frames streamed bodies, which never accumulate. A
-                    // buffered response is capped where it is collected (MaxBufferedResponseBodySize).
-                    return true;
-                case ContentLengthParseResult.Conflicting:
-                    throw Http11ResponseException.Malformed("Conflicting Content-Length values");
-                default:
-                    throw Http11ResponseException.Malformed("Invalid Content-Length value");
+                throw Http11ResponseException.Malformed(reason);
             }
+
+            return length.HasValue
+                ? new BodyFraming(Http11ResponseBodyKind.ContentLength, isFaulty, length)
+                : new BodyFraming(Http11ResponseBodyKind.ReadToEnd, isFaulty);
         }
 
         private static bool IsKeepAlive(bool isHttp10, HttpHeaders headers)

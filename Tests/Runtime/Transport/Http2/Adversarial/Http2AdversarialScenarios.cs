@@ -92,7 +92,7 @@ namespace TurboHTTP.Tests.Transport.Http2.Adversarial
             var request = s.GetAsync("/flood", ct);
             int id = await s.NextRequestAsync(ct);
             await s.WriteFrameAsync(Http2FrameType.Headers, Http2FrameFlags.None, id, new HpackBlock().Status(200).ToArray(), ct);
-            for (int i = 0; i <= Http2Connection.MaxContinuationFramesPerHeaderBlock; i++)
+            for (int i = 0; i <= Http2HeaderBlockAssembler.MaxContinuationFrames; i++)
                 await s.WriteFrameAsync(Http2FrameType.Continuation, Http2FrameFlags.None, id, Array.Empty<byte>(), ct);
 
             var goaway = await s.ExpectGoAwayAsync(ct);

@@ -344,7 +344,7 @@ namespace TurboHTTP.Transport.Http2
             // content whatever its content-length says, so any DATA byte makes it malformed.
             Interlocked.Exchange(
                 ref _expectedResponseBodyLength,
-                IsNoContentResponse(_request.Method, statusCode) ? 0 : contentLength ?? -1);
+                ResponseHeadValidator.HasNoContent(_request.Method, statusCode) ? 0 : contentLength ?? -1);
             var bodySource = new Http2ResponseBodySource(_connection, this, contentLength, endStream);
 
             // Published before the outcome is claimed (#728): a Fail or Cancel that loses the claim
@@ -377,17 +377,6 @@ namespace TurboHTTP.Transport.Http2
             Interlocked.Increment(ref _lifetimeRefCount);
             ThreadPool.QueueUserWorkItem(s_invokeResponseStart, this);
             return true;
-        }
-
-        /// <summary>
-        /// RFC 9110 Section 6.4.1: responses to HEAD and 204/304 responses have no content, so their
-        /// content-length is not compared with the DATA payload; any DATA byte is malformed instead
-        /// (RFC 9113 Section 8.1.1).
-        /// </summary>
-        internal static bool IsNoContentResponse(HttpMethod method, int statusCode)
-        {
-            return method == HttpMethod.HEAD || statusCode == 204 || statusCode == 304 ||
-                   (statusCode >= 100 && statusCode < 200);
         }
 
         /// <summary>Records that END_STREAM was sent. Returns true when this closed both directions.</summary>

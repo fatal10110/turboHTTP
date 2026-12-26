@@ -204,7 +204,7 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 if (zeroLengthFrames)
                 {
-                    for (int i = 0; i <= Http2Connection.MaxContinuationFramesPerHeaderBlock; i++)
+                    for (int i = 0; i <= Http2HeaderBlockAssembler.MaxContinuationFrames; i++)
                         await WriteContinuationAsync(serverCodec, headers.StreamId, Array.Empty<byte>(), cts.Token);
                 }
                 else
@@ -369,9 +369,10 @@ namespace TurboHTTP.Tests.Transport.Http2
 
         private static object GetConnectionHeaderBlockBuffer(Http2Connection conn)
         {
-            return typeof(Http2Connection)
-                .GetField("_headerBlockBuffer", BindingFlags.Instance | BindingFlags.NonPublic)
+            var assembler = (Http2HeaderBlockAssembler)typeof(Http2Connection)
+                .GetField("_headerBlock", BindingFlags.Instance | BindingFlags.NonPublic)
                 .GetValue(conn);
+            return assembler.Bytes;
         }
     }
 }

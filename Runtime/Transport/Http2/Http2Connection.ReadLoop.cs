@@ -1,12 +1,10 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
 using TurboHTTP.Core.Internal;
-using TurboHTTP.Transport.Http1;
 using TurboHTTP.Transport.Internal;
 
 namespace TurboHTTP.Transport.Http2
@@ -71,11 +69,7 @@ namespace TurboHTTP.Transport.Http2
                             _serverPrefaceReceived = true;
                         }
 
-                        if (_continuationStreamId != 0 && frame.Type != Http2FrameType.Continuation)
-                        {
-                            throw new Http2ProtocolException(Http2ErrorCode.ProtocolError,
-                                $"Expected CONTINUATION for stream {_continuationStreamId}, got {frame.Type}");
-                        }
+                        _headerBlock.ThrowIfInterruptedBy(frame.Type);
 
                         ThrowIfFrameOnIdleStream(frame);
 
@@ -137,7 +131,7 @@ namespace TurboHTTP.Transport.Http2
             }
             finally
             {
-                ReleaseHeaderBlockBuffer();
+                _headerBlock.Release();
                 _codec.ReleaseReadBuffer();
             }
         }
@@ -580,57 +574,32 @@ namespace TurboHTTP.Transport.Http2
                 return;
             }
 
-            if (length > HeaderBlockByteLimit)
-                throw HeaderBlockTooLarge(frame.StreamId, isPushPromise, length);
-
-            EnsureHeaderBlockCapacity(length);
-            if (length > 0)
-                Buffer.BlockCopy(frame.Payload, offset, _headerBlockBuffer, 0, length);
-            _headerBlockLength = length;
-            _headerBlockContinuationCount = 0;
-            _headerBlockEndStream = endStream;
-            _headerBlockIsPushPromise = isPushPromise;
-            _continuationStreamId = frame.StreamId;
+            if (!_headerBlock.TryBegin(
+                    frame, offset, length, endStream, isPushPromise, _inboundMaxFrameSize, out var overLimit))
+            {
+                throw OverLimitHeaderBlock(frame.StreamId, isPushPromise, Http2ErrorCode.EnhanceYourCalm, overLimit);
+            }
         }
 
         private void HandleContinuationFrame(Http2Frame frame)
         {
-            if (_continuationStreamId == 0)
-                throw new Http2ProtocolException(Http2ErrorCode.ProtocolError,
-                    "Unexpected CONTINUATION frame");
-
-            if (_continuationStreamId != frame.StreamId)
-                throw new Http2ProtocolException(Http2ErrorCode.ProtocolError,
-                    $"CONTINUATION for wrong stream (expected {_continuationStreamId}, got {frame.StreamId})");
-
-            // RFC 9113 Section 10.5.1: bound the frame count (zero-length frames included) and the
-            // accumulated bytes before buffering anything.
-            if (++_headerBlockContinuationCount > ContinuationFrameLimit)
-                throw OverLimitHeaderBlock(frame.StreamId, _headerBlockIsPushPromise, Http2ErrorCode.EnhanceYourCalm,
-                    $"Header block exceeds {ContinuationFrameLimit} CONTINUATION frames");
-
-            int newLength = _headerBlockLength + frame.Length;
-            if (newLength > HeaderBlockByteLimit)
-                throw HeaderBlockTooLarge(frame.StreamId, _headerBlockIsPushPromise, newLength);
-
-            EnsureHeaderBlockCapacity(newLength);
-            if (frame.Length > 0)
-                Buffer.BlockCopy(frame.Payload, 0, _headerBlockBuffer, _headerBlockLength, frame.Length);
-            _headerBlockLength = newLength;
-
-            if (frame.HasFlag(Http2FrameFlags.EndHeaders))
+            if (!_headerBlock.TryAppend(frame, _inboundMaxFrameSize, out var overLimit))
             {
-                int streamId = _continuationStreamId;
-                _continuationStreamId = 0;
-                try
-                {
-                    CompleteHeaderBlock(streamId, _headerBlockBuffer, 0, _headerBlockLength,
-                        _headerBlockEndStream, _headerBlockIsPushPromise);
-                }
-                finally
-                {
-                    ReleaseHeaderBlockBuffer();
-                }
+                throw OverLimitHeaderBlock(
+                    frame.StreamId, _headerBlock.IsPushPromise, Http2ErrorCode.EnhanceYourCalm, overLimit);
+            }
+
+            if (!frame.HasFlag(Http2FrameFlags.EndHeaders))
+                return;
+
+            try
+            {
+                CompleteHeaderBlock(frame.StreamId, _headerBlock.Bytes, 0, _headerBlock.Length,
+                    _headerBlock.EndStream, _headerBlock.IsPushPromise);
+            }
+            finally
+            {
+                _headerBlock.Release();
             }
         }
 
@@ -693,20 +662,6 @@ namespace TurboHTTP.Transport.Http2
             }
         }
 
-        // Encoded block cap: the hard header block limit (at least the advertised header list size),
-        // never below one full frame so a single-frame block that is accepted is also accepted when split.
-        // Huffman codes can expand a field past its list size (RFC 7541 Appendix B); such a block is a
-        // connection error, which RFC 9113 Section 10.5.1 allows.
-        private int HeaderBlockByteLimit => Math.Max(_inboundMaxFrameSize, _maxHeaderBlockBytes);
-
-        // CONTINUATION count cap: 128, or more when the byte limit needs more full-size frames.
-        private int ContinuationFrameLimit =>
-            Math.Max(MaxContinuationFramesPerHeaderBlock, HeaderBlockByteLimit / _inboundMaxFrameSize + 1);
-
-        private Http2ProtocolException HeaderBlockTooLarge(int streamId, bool isPushPromise, int length) =>
-            OverLimitHeaderBlock(streamId, isPushPromise, Http2ErrorCode.EnhanceYourCalm,
-                $"Header block of {length} bytes exceeds limit {HeaderBlockByteLimit}");
-
         // The response whose header or trailer block went over the hard limit (#1754). Written at most once, by
         // the read loop, just before the connection error that ends it; the error is published last.
         private int _overLimitStreamId;
@@ -742,336 +697,113 @@ namespace TurboHTTP.Transport.Http2
             return error != null && _overLimitStreamId == streamId ? error : null;
         }
 
-        private void EnsureHeaderBlockCapacity(int required)
-        {
-            var current = _headerBlockBuffer;
-            if (current != null && current.Length >= required)
-                return;
-
-            int grown = Math.Min(HeaderBlockByteLimit, Math.Max(4096, (current?.Length ?? 0) * 2));
-            var next = ByteArrayPool.Rent(Math.Max(required, grown));
-            if (current != null)
-            {
-                Buffer.BlockCopy(current, 0, next, 0, _headerBlockLength);
-                ByteArrayPool.Return(current);
-            }
-
-            _headerBlockBuffer = next;
-        }
-
-        private void ReleaseHeaderBlockBuffer()
-        {
-            var buffer = _headerBlockBuffer;
-            _headerBlockBuffer = null;
-            _headerBlockLength = 0;
-            _headerBlockContinuationCount = 0;
-            _headerBlockEndStream = false;
-            _headerBlockIsPushPromise = false;
-            if (buffer != null)
-                ByteArrayPool.Return(buffer);
-        }
-
-        /// <summary>Longest peer field-name prefix an error message echoes.</summary>
-        private const int MaxEchoedFieldNameLength = 32;
-
         /// <summary>
-        /// Renders a peer-controlled field name for an error message: at most
-        /// <see cref="MaxEchoedFieldNameLength"/> characters, each outside visible ASCII replaced by '?',
-        /// so the message carries no CR, LF or other control characters and stays bounded.
+        /// Applies the decoded field section to its stream: <see cref="Http2ResponseHeadValidator"/> decides
+        /// what the section means, the stream and connection state changes are made here.
         /// </summary>
-        internal static string DescribePeerFieldName(string name)
-        {
-            if (string.IsNullOrEmpty(name))
-                return string.Empty;
-
-            int length = Math.Min(name.Length, MaxEchoedFieldNameLength);
-            var chars = new char[length];
-            for (int i = 0; i < length; i++)
-            {
-                char c = name[i];
-                chars[i] = c > ' ' && c <= '~' ? c : '?';
-            }
-
-            var shown = new string(chars);
-            return name.Length > MaxEchoedFieldNameLength ? shown + "..." : shown;
-        }
-
-        /// <summary>
-        /// RFC 9113 Section 8.3.2 and RFC 9110 Section 15: <c>:status</c> is exactly three ASCII digits
-        /// (100-999), so a sign, whitespace, a leading zero padding ("0200") or more digits are malformed.
-        /// </summary>
-        internal static bool TryParseStatusCode(string value, out int statusCode)
-        {
-            statusCode = 0;
-            if (value == null || value.Length != 3)
-                return false;
-
-            int code = 0;
-            for (int i = 0; i < 3; i++)
-            {
-                char c = value[i];
-                if (c < '0' || c > '9')
-                    return false;
-
-                code = (code * 10) + (c - '0');
-            }
-
-            if (code < 100)
-                return false;
-
-            statusCode = code;
-            return true;
-        }
-
         private void ApplyDecodedHeaders(Http2Stream stream, bool isTrailingHeaders, bool endStream)
         {
-            var decoded = _decodedHeaderScratch;
+            Http2ResponseFault fault;
+            HttpHeaders fields;
+            int statusCode;
+            string reason;
             try
             {
-
-                // Enforce SETTINGS_MAX_HEADER_LIST_SIZE (RFC 9113 Section 6.5.2).
-                // Header list size = sum of (name length + value length + 32) for each header.
-                int headerListSize = 0;
-                foreach (var (n, v) in decoded)
-                {
-                    headerListSize += n.Length + v.Length + 32;
-                }
-                if (headerListSize > _localSettings.MaxHeaderListSize)
-                {
-                    RejectOverLimitResponse(stream, $"Response header list size {headerListSize} exceeds limit {_localSettings.MaxHeaderListSize}");
-                    return;
-                }
-
-                var responseHeaders = new HttpHeaders(decoded.Count);
-                var statusCode = 0;
-                var hasStatus = false;
-                var sawRegularField = false;
-                foreach (var (name, value) in decoded)
-                {
-                    if (name == ":status")
-                    {
-                        if (isTrailingHeaders)
-                        {
-                            RejectMalformedResponse(stream, "Unexpected :status pseudo-header in trailing headers");
-                            return;
-                        }
-
-                        // RFC 9113 Section 8.3: pseudo-header fields precede every regular field.
-                        if (sawRegularField)
-                        {
-                            RejectMalformedResponse(stream, "Pseudo-header :status after a regular header field");
-                            return;
-                        }
-
-                        // RFC 9113 Section 8.3.2: exactly one :status per response header block.
-                        if (hasStatus)
-                        {
-                            RejectMalformedResponse(stream, "Repeated :status pseudo-header");
-                            return;
-                        }
-
-                        if (!TryParseStatusCode(value, out statusCode))
-                        {
-                            // The value is peer-controlled (any octets HPACK carried): never echo it.
-                            RejectMalformedResponse(stream, "Invalid :status value");
-                            return;
-                        }
-
-                        hasStatus = true;
-                    }
-                    else if (!name.StartsWith(":", StringComparison.Ordinal))
-                    {
-                        sawRegularField = true;
-                        // RFC 9113 Section 8.2.1 / 8.2.2: malformed fields are a stream error; a
-                        // well-formed prohibited trailer is dropped (RFC 9110 Section 6.5.1).
-                        var verdict = ResponseFieldValidator.Validate(name, value, ResponseFieldProtocol.Http2,
-                            isTrailingHeaders ? ResponseFieldSection.Trailer : ResponseFieldSection.Header,
-                            out var malformed);
-                        if (verdict == ResponseFieldVerdict.Reject)
-                        {
-                            RejectMalformedResponse(stream, malformed);
-                            return;
-                        }
-
-                        if (verdict == ResponseFieldVerdict.Accept)
-                            responseHeaders.Add(name, value);
-                    }
-                    else if (isTrailingHeaders)
-                    {
-                        RejectMalformedResponse(stream, "Unexpected pseudo-header in trailing headers: " + DescribePeerFieldName(name));
-                        return;
-                    }
-                    else
-                    {
-                        RejectMalformedResponse(stream, "Unexpected pseudo-header in response headers: " + DescribePeerFieldName(name));
-                        return;
-                    }
-                }
-
-                if (!isTrailingHeaders && !hasStatus)
-                {
-                    RejectMalformedResponse(stream, "Missing :status pseudo-header in HTTP/2 response");
-                    return;
-                }
-
-                if (isTrailingHeaders)
-                {
-                    if (!endStream)
-                    {
-                        RejectMalformedResponse(stream, "Trailing HEADERS frame received without END_STREAM flag (RFC 9113 §8.1)");
-                        return;
-                    }
-
-                    // RFC 9113 Section 8.1.1: the DATA total must equal the content-length.
-                    long expectedBodyLength = stream.ExpectedResponseBodyLength;
-                    if (expectedBodyLength >= 0 && stream.ResponseBodyLength != expectedBodyLength)
-                    {
-                        RejectMalformedResponse(stream,
-                            $"DATA total {stream.ResponseBodyLength} does not match content-length {expectedBodyLength}");
-                        return;
-                    }
-
-                    stream.AppendTrailers(responseHeaders);
-                    _remoteEndedStreams.Record(stream.StreamId);
-                    bool closedBoth = stream.MarkRemoteClosed(out bool resetNoError);
-                    bool removed = closedBoth && RemoveActiveStream(stream.StreamId, stream);
-                    stream.CompleteResponseBody();
-                    if (removed && resetNoError)
-                        QueueStreamReset(stream.StreamId, Http2ErrorCode.NoError);
-                }
-                else
-                {
-                    if (statusCode >= 100 && statusCode < 200)
-                    {
-                        // RFC 9113 Section 8.1: an interim response with END_STREAM is malformed.
-                        if (endStream)
-                        {
-                            RejectMalformedResponse(stream,
-                                $"interim {statusCode} response carries END_STREAM");
-                            return;
-                        }
-
-                        // RFC 9113 Section 8.1 sets no limit on interim responses; bound them per
-                        // stream with the HTTP/1.1 limit so a peer cannot hold the stream open forever.
-                        int interimCount = stream.InterimResponseCount + 1;
-                        stream.InterimResponseCount = interimCount;
-                        if (interimCount > Http11ResponseParser.Max1xxResponses)
-                        {
-                            RejectOverLimitResponse(stream, "Too many 1xx interim responses");
-                            return;
-                        }
-
-                        if (statusCode == 100)
-                            stream.SignalExpectContinueContinue();
-
-                        return;
-                    }
-
-                    // RFC 9110 Section 8.6, RFC 9113 Section 8.1.1 (#703): an unparsable, overflowing or
-                    // conflicting content-length makes the response malformed.
-                    if (!TryGetContentLength(responseHeaders, out long? contentLength))
-                    {
-                        RejectMalformedResponse(stream, "invalid or conflicting content-length");
-                        return;
-                    }
-
-                    // RFC 9113 Section 8.1.1: a non-zero content-length with no DATA is malformed, unless
-                    // the response has no content by definition (RFC 9110 Section 6.4.1).
-                    if (endStream && contentLength.HasValue && contentLength.Value > 0 &&
-                        !Http2Stream.IsNoContentResponse(stream.Request.Method, statusCode))
-                    {
-                        RejectMalformedResponse(stream,
-                            $"content-length {contentLength.Value} but the response ended without DATA");
-                        return;
-                    }
-
-                    if (statusCode == 417 && stream.TryClaimExpectationFailedRetry())
-                    {
-                        EndStreamForExpectationFailedRetry(stream, endStream);
-                        return;
-                    }
-
-                    // A response that ends here closes the remote side before the handler sees it.
-                    if (endStream)
-                    {
-                        _remoteEndedStreams.Record(stream.StreamId);
-                        bool closedBoth = stream.MarkRemoteClosed(out bool resetNoError);
-                        if (closedBoth && RemoveActiveStream(stream.StreamId, stream) && resetNoError)
-                            QueueStreamReset(stream.StreamId, Http2ErrorCode.NoError);
-                    }
-
-                    stream.SignalExpectContinueFinalResponse();
-
-                    // False when a request cancellation or a stream failure already took the outcome
-                    // (#728): that path removed the stream and ends it on the wire, nothing is left here.
-                    _ = stream.TryStartResponse(
-                        statusCode,
-                        responseHeaders,
-                        contentLength,
-                        endStream);
-                }
+                fault = Http2ResponseHeadValidator.ReadFields(
+                    _decodedHeaderScratch,
+                    isTrailingHeaders ? ResponseFieldSection.Trailer : ResponseFieldSection.Header,
+                    _localSettings.MaxHeaderListSize,
+                    out fields,
+                    out statusCode,
+                    out reason);
             }
             finally
             {
-                decoded.Clear();
+                _decodedHeaderScratch.Clear();
             }
+
+            if (fault != Http2ResponseFault.None)
+                RejectResponseHead(stream, fault, reason);
+            else if (isTrailingHeaders)
+                ApplyTrailers(stream, fields, endStream);
+            else if (ResponseHeadValidator.IsInterim(statusCode, ResponseFieldProtocol.Http2))
+                ApplyInterimResponse(stream, statusCode, endStream);
+            else
+                ApplyFinalResponse(stream, statusCode, fields, endStream);
         }
 
-        /// <summary>
-        /// Reads the response content-length (RFC 9110 Section 8.6). Every field line and every
-        /// comma-separated element must be 1*DIGIT (optional whitespace around commas) within the
-        /// range of <see cref="long"/>, and all of them equal; otherwise returns false (malformed,
-        /// RFC 9113 Section 8.1.1). A valid repeated value is collapsed to one field line.
-        /// <paramref name="contentLength"/> is null when the field is absent.
-        /// </summary>
-        internal static bool TryGetContentLength(HttpHeaders headers, out long? contentLength)
+        private void RejectResponseHead(Http2Stream stream, Http2ResponseFault fault, string reason)
         {
-            contentLength = null;
-            var values = headers.GetFieldValues("content-length");
-            if (values.Count == 0)
-                return true;
+            if (fault == Http2ResponseFault.OverLimit)
+                RejectOverLimitResponse(stream, reason);
+            else
+                RejectMalformedResponse(stream, reason);
+        }
 
-            long length = -1;
-            bool repeated = values.Count > 1;
-            for (int v = 0; v < values.Count; v++)
+        private void ApplyTrailers(Http2Stream stream, HttpHeaders trailers, bool endStream)
+        {
+            var fault = Http2ResponseHeadValidator.CheckTrailers(
+                endStream, stream.ExpectedResponseBodyLength, stream.ResponseBodyLength, out var reason);
+            if (fault != Http2ResponseFault.None)
             {
-                string value = values[v] ?? string.Empty;
-                int i = 0;
-                while (true)
-                {
-                    while (i < value.Length && (value[i] == ' ' || value[i] == '\t'))
-                        i++;
-
-                    int start = i;
-                    long element = 0;
-                    while (i < value.Length && value[i] >= '0' && value[i] <= '9')
-                    {
-                        int digit = value[i] - '0';
-                        if (element > (long.MaxValue - digit) / 10)
-                            return false;
-                        element = element * 10 + digit;
-                        i++;
-                    }
-
-                    if (i == start || (length >= 0 && element != length))
-                        return false;
-                    length = element;
-
-                    while (i < value.Length && (value[i] == ' ' || value[i] == '\t'))
-                        i++;
-                    if (i == value.Length)
-                        break;
-                    if (value[i] != ',')
-                        return false;
-                    repeated = true;
-                    i++;
-                }
+                RejectResponseHead(stream, fault, reason);
+                return;
             }
 
-            if (repeated)
-                headers.Set("content-length", length.ToString(CultureInfo.InvariantCulture));
-            contentLength = length;
-            return true;
+            stream.AppendTrailers(trailers);
+            _remoteEndedStreams.Record(stream.StreamId);
+            bool closedBoth = stream.MarkRemoteClosed(out bool resetNoError);
+            bool removed = closedBoth && RemoveActiveStream(stream.StreamId, stream);
+            stream.CompleteResponseBody();
+            if (removed && resetNoError)
+                QueueStreamReset(stream.StreamId, Http2ErrorCode.NoError);
+        }
+
+        private void ApplyInterimResponse(Http2Stream stream, int statusCode, bool endStream)
+        {
+            int interimCount = stream.InterimResponseCount + 1;
+            stream.InterimResponseCount = interimCount;
+            var fault = Http2ResponseHeadValidator.CheckInterim(statusCode, endStream, interimCount, out var reason);
+            if (fault != Http2ResponseFault.None)
+            {
+                RejectResponseHead(stream, fault, reason);
+                return;
+            }
+
+            if (statusCode == 100)
+                stream.SignalExpectContinueContinue();
+        }
+
+        private void ApplyFinalResponse(Http2Stream stream, int statusCode, HttpHeaders headers, bool endStream)
+        {
+            var fault = Http2ResponseHeadValidator.CheckFinal(
+                stream.Request.Method, statusCode, headers, endStream, out long? contentLength, out var reason);
+            if (fault != Http2ResponseFault.None)
+            {
+                RejectResponseHead(stream, fault, reason);
+                return;
+            }
+
+            if (statusCode == 417 && stream.TryClaimExpectationFailedRetry())
+            {
+                EndStreamForExpectationFailedRetry(stream, endStream);
+                return;
+            }
+
+            // A response that ends here closes the remote side before the handler sees it.
+            if (endStream)
+            {
+                _remoteEndedStreams.Record(stream.StreamId);
+                bool closedBoth = stream.MarkRemoteClosed(out bool resetNoError);
+                if (closedBoth && RemoveActiveStream(stream.StreamId, stream) && resetNoError)
+                    QueueStreamReset(stream.StreamId, Http2ErrorCode.NoError);
+            }
+
+            stream.SignalExpectContinueFinalResponse();
+
+            // False when a request cancellation or a stream failure already took the outcome
+            // (#728): that path removed the stream and ends it on the wire, nothing is left here.
+            _ = stream.TryStartResponse(statusCode, headers, contentLength, endStream);
         }
 
         /// <summary>

@@ -237,7 +237,7 @@ namespace TurboHTTP.Core.Internal
         }
 
         /// <summary>
-        /// The one Content-Length rule of the HTTP/1.1 parser, the CONNECT reply reader and the
+        /// The one Content-Length rule of HTTP/1.1 and HTTP/2 responses, the CONNECT reply reader and the
         /// WebSocket handshake error body (#1376): every member of every field line is a decimal
         /// length (<c>1*DIGIT</c>, RFC 9110 Section 8.6) that fits in <see cref="long"/>, and they are
         /// all equal (a list of identical values is one length, RFC 9110 Section 8.6; different
