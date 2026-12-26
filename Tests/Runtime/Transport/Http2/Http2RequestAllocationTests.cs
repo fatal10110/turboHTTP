@@ -30,8 +30,9 @@ namespace TurboHTTP.Tests.Transport.Http2
         // One valid label longer: a key string built for it is over a hundred bytes larger.
         private static readonly string LongOrigin = new string('a', 60) + "." + Origin;
 
-        // 3,720 B with ten common header fields; 4,272 B while keys and lower-case names were built per request.
-        private const long RequestBudgetBytes = 4000;
+        // The measured value with ten common header fields. 3,832 B with an extra async method around the response
+        // completion (#1929); connection keys and lower-case names built per request added about 550 B (#685).
+        private const long RequestBudgetBytes = 3688;
 
         private static readonly string[] CommonHeaders =
         {

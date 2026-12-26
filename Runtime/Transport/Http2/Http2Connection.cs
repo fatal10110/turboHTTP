@@ -205,6 +205,9 @@ namespace TurboHTTP.Transport.Http2
         private readonly long _stallTimeoutMs; // set once in the constructor
         private readonly ConcurrentDictionary<int, long> _recentlyResetStreams =
             new ConcurrentDictionary<int, long>();
+        // Entries in _recentlyResetStreams (RecentlyResetStreamCount), Interlocked: raised by the caller that
+        // added an entry and lowered by the caller that removed one.
+        private int _recentlyResetStreamCount;
         private int _streamDisposed;
 
         internal int PerStreamReceiveBufferBytes => _perStreamReceiveBufferBytes;
@@ -720,8 +723,9 @@ namespace TurboHTTP.Transport.Http2
                 }
 
                 context.RecordEvent("TransportH2RequestSent");
-                await AwaitResponseCompletionOrCancellationAsync(stream)
-                    .ConfigureAwait(false);
+                // Request-scoped cancellation is owned by the stream's cancellation registration, which
+                // faults the stream and emits the best-effort RST_STREAM when the stream is still active.
+                await stream.CompletionTask.ConfigureAwait(false);
             }
             // One clause without a filter: under IL2CPP a rethrow from an earlier clause of a filtered try
             // is caught by the next clause (#320).
@@ -892,16 +896,6 @@ namespace TurboHTTP.Transport.Http2
             }
 
             return mapped;
-        }
-
-        private async Task AwaitResponseCompletionOrCancellationAsync(Http2Stream stream)
-        {
-            if (stream == null)
-                throw new ArgumentNullException(nameof(stream));
-
-            // Request-scoped cancellation is owned by the stream's cancellation registration, which
-            // faults the stream and emits the best-effort RST_STREAM when the stream is still active.
-            await stream.CompletionTask.ConfigureAwait(false);
         }
 
         /// <summary>
