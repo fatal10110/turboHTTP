@@ -66,11 +66,11 @@ namespace TurboHTTP.Tests.Transport
             var requested = new ConcurrentQueue<TlsBackend>();
             var failure = CaptureFailure(async () =>
             {
-                using var pool = new TcpConnectionPool(backend =>
+                using var pool = new TcpConnectionPool(new TcpConnectionPoolSeams(tlsProviderResolver: backend =>
                 {
                     requested.Enqueue(backend);
                     return TlsProviderSelector.GetProvider(backend);
-                });
+                }));
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
                 using var lease = await pool.GetConnectionAsync("127.0.0.1", server.Port, true, cts.Token);
             });
@@ -100,11 +100,11 @@ namespace TurboHTTP.Tests.Transport
 
                 var failure = CaptureFailure(async () =>
                 {
-                    using var pool = new TcpConnectionPool(backend =>
+                    using var pool = new TcpConnectionPool(new TcpConnectionPoolSeams(tlsProviderResolver: backend =>
                     {
                         requested.Enqueue(backend);
                         return provider;
-                    });
+                    }));
                     // Bounds the pre-fix behaviour (a BouncyCastle retry on an unanswered socket).
                     using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
                     using var lease = await pool.GetConnectionAsync("127.0.0.1", port, true, cts.Token);

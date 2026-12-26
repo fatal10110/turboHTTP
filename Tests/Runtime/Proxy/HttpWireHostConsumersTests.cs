@@ -276,7 +276,8 @@ namespace TurboHTTP.Tests.Proxy
             try
             {
                 // The resolver never answers, so the pool's DNS timeout always fires first.
-                var pool = new TcpConnectionPool(TlsBackend.Auto, TimeSpan.FromMilliseconds(50), _ => pending.Task);
+                var pool = new TcpConnectionPool(
+                    new TcpConnectionPoolSeams(dnsResolver: _ => pending.Task), dnsTimeout: TimeSpan.FromMilliseconds(50));
                 using var client = CreateClient(pool, allowCleartext: false, proxy: null);
 
                 var ex = SendAndCatch(client, "https://" + Unicode + "/");
@@ -296,14 +297,12 @@ namespace TurboHTTP.Tests.Proxy
         private static TcpConnectionPool RecordingResolver(List<string> resolved)
         {
             return new TcpConnectionPool(
-                TlsBackend.Auto,
-                dnsTimeout: null,
-                host =>
+                new TcpConnectionPoolSeams(dnsResolver: host =>
                 {
                     lock (resolved)
                         resolved.Add(host);
                     return Task.FromException<IPAddress[]>(new ResolverStopException());
-                });
+                }));
         }
 
         private static UHttpClient CreateClient(TcpConnectionPool pool, bool allowCleartext, ProxySettings proxy)

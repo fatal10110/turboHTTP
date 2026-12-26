@@ -629,7 +629,7 @@ namespace TurboHTTP.Transport.Http2
             // its I/O job keyed by the descriptor number until it ends, so no socket is created before
             // the loop ended (#375). Recorded here only: _disposed lets one caller through, and the
             // second DisposeStreamOnce in FinalizeResourceDispose runs after the loop ended.
-            AbandonedSocketIo.Track(Volatile.Read(ref _readLoopTask));
+            AbandonedSocketIo.Track(Volatile.Read(ref _readLoopTask), AbandonedSocketIo.SettleTimeoutOf(_stream));
             DisposeStreamOnce();
 
             var shutdownTasks = CollectBackgroundTasks();

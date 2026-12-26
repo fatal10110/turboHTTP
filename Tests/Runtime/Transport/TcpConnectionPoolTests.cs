@@ -277,7 +277,8 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var server = new PassiveServer();
-                using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1, maxConnectionsPerProxy: 1);
+                using var pool = new TcpConnectionPool(
+                    new TcpConnectionPoolSeams(maxConnectionsPerProxy: 1), maxConnectionsPerHost: 1);
 
                 using var lease1 = await pool.GetConnectionAsync(
                     "127.0.0.1",

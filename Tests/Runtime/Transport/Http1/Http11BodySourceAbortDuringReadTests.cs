@@ -27,8 +27,12 @@ namespace TurboHTTP.Tests.Transport.Http1
         // Guard only: the read must end long before this; it never synchronizes the test.
         private static readonly TimeSpan Guard = TimeSpan.FromSeconds(15);
 
-        // Guard only, below Guard so the settings are restored even when the wait fails.
+        // Guard only, below Guard so its own message is the one a failing wait reports.
         private static readonly TimeSpan SettleGuard = TimeSpan.FromSeconds(5);
+
+        // Far beyond SettleGuard: an entry that is never ended cannot expire within the wait. Finite, so a
+        // failing run does not hold back the sockets of later tests for good.
+        private static readonly TimeSpan LongSettle = TimeSpan.FromMinutes(1);
 
         [TestCase(false)]
         [TestCase(true)]
@@ -196,42 +200,31 @@ namespace TurboHTTP.Tests.Transport.Http1
         {
             AssertAsync.Run(async () =>
             {
-                var savedSettle = AbandonedSocketIo.SettleTimeout;
-                // Far beyond the wait below: an entry the read never ends cannot expire in time. Finite,
-                // so a failing run does not hold back the sockets of later tests for good.
-                AbandonedSocketIo.SettleTimeout = TimeSpan.FromMinutes(1);
-                try
+                var stream = new AbandonedReadStream { SettleTimeout = LongSettle };
+                using var socket = NewSocket();
+                var source = NewSource(stream, socket, Http11ResponseBodyKind.ContentLength, 100);
+                stream.OnRead = () =>
                 {
-                    var stream = new AbandonedReadStream();
-                    using var socket = NewSocket();
-                    var source = NewSource(stream, socket, Http11ResponseBodyKind.ContentLength, 100);
-                    stream.OnRead = () =>
-                    {
-                        // Abort racing the read start: Dispose abandons the read before the stream
-                        // throws on the socket Abort closed.
-                        if (abortDuringRead)
-                            source.Abort();
-                        throw new IOException("socket closed");
-                    };
+                    // Abort racing the read start: Dispose abandons the read before the stream
+                    // throws on the socket Abort closed.
+                    if (abortDuringRead)
+                        source.Abort();
+                    throw new IOException("socket closed");
+                };
 
-                    var error = await CaptureAsync(source.ReadAsync(new byte[100], CancellationToken.None).AsTask())
-                        .ConfigureAwait(false);
-                    Assert.IsNotNull(error, "the read must fail");
-                    Assert.AreEqual(1, stream.ReadCount);
+                var error = await CaptureAsync(source.ReadAsync(new byte[100], CancellationToken.None).AsTask())
+                    .ConfigureAwait(false);
+                Assert.IsNotNull(error, "the read must fail");
+                Assert.AreEqual(1, stream.ReadCount);
 
-                    source.Abort();
-                    stream.OnRead = null;
+                source.Abort();
+                stream.OnRead = null;
 
-                    // Neither the abandon Dispose began nor a later Dispose may leave an entry
-                    // that holds back new sockets.
-                    var settled = AbandonedSocketIo.WaitForSettledAsync(CancellationToken.None);
-                    var winner = await Task.WhenAny(settled, Task.Delay(SettleGuard)).ConfigureAwait(false);
-                    Assert.AreSame(settled, winner, "an abandoned body-read entry was never ended");
-                }
-                finally
-                {
-                    AbandonedSocketIo.SettleTimeout = savedSettle;
-                }
+                // Neither the abandon Dispose began nor a later Dispose may leave an entry
+                // that holds back new sockets.
+                var settled = AbandonedSocketIo.WaitForSettledAsync(CancellationToken.None, LongSettle);
+                var winner = await Task.WhenAny(settled, Task.Delay(SettleGuard)).ConfigureAwait(false);
+                Assert.AreSame(settled, winner, "an abandoned body-read entry was never ended");
             }, Guard);
         }
 
@@ -245,47 +238,36 @@ namespace TurboHTTP.Tests.Transport.Http1
         {
             AssertAsync.Run(async () =>
             {
-                var savedSettle = AbandonedSocketIo.SettleTimeout;
-                // Far beyond the wait below: the entry ends when the late read's continuation ran, not by
-                // expiring. Finite, so a failing run does not hold back the sockets of later tests for good.
-                AbandonedSocketIo.SettleTimeout = TimeSpan.FromMinutes(1);
-                try
+                var probe = new TokenCallbackProbe();
+                using (var control = new CancellationTokenSource())
                 {
-                    var probe = new TokenCallbackProbe();
-                    using (var control = new CancellationTokenSource())
-                    {
-                        probe.Mark(() => control.Token.Register(() => { }));
-                        Assert.AreEqual(1, probe.CancelAndCountRuns(control),
-                            "the probe must see a callback registered under its mark run");
-                    }
-
-                    using var cts = new CancellationTokenSource();
-                    var stream = new AbandonedReadStream();
-                    using var socket = NewSocket();
-                    var source = NewSource(stream, socket, Http11ResponseBodyKind.ContentLength, 100);
-
-                    // The read registers on the caller's token under the probe's mark.
-                    Task<int> read = null;
-                    probe.Mark(() => read = source.ReadAsync(new byte[100], cts.Token).AsTask());
-                    await stream.ReadPending.ConfigureAwait(false);
-                    source.Abort();
-                    Assert.IsInstanceOf<ObjectDisposedException>(await CaptureAsync(read).ConfigureAwait(false));
-
-                    // The platform ends the abandoned read late. Its continuation drops the registration and
-                    // then ends the abandoned-read entry, so a settled AbandonedSocketIo means it ran, inline
-                    // here (Mono) or queued (CoreCLR).
-                    stream.EndRead(0);
-                    var settled = AbandonedSocketIo.WaitForSettledAsync(CancellationToken.None);
-                    var winner = await Task.WhenAny(settled, Task.Delay(SettleGuard)).ConfigureAwait(false);
-                    Assert.AreSame(settled, winner, "the late read's continuation never ran");
-
-                    Assert.AreEqual(0, probe.CancelAndCountRuns(cts),
-                        "the abandoned read's registration on the caller's token still roots the reader");
+                    probe.Mark(() => control.Token.Register(() => { }));
+                    Assert.AreEqual(1, probe.CancelAndCountRuns(control),
+                        "the probe must see a callback registered under its mark run");
                 }
-                finally
-                {
-                    AbandonedSocketIo.SettleTimeout = savedSettle;
-                }
+
+                using var cts = new CancellationTokenSource();
+                var stream = new AbandonedReadStream { SettleTimeout = LongSettle };
+                using var socket = NewSocket();
+                var source = NewSource(stream, socket, Http11ResponseBodyKind.ContentLength, 100);
+
+                // The read registers on the caller's token under the probe's mark.
+                Task<int> read = null;
+                probe.Mark(() => read = source.ReadAsync(new byte[100], cts.Token).AsTask());
+                await stream.ReadPending.ConfigureAwait(false);
+                source.Abort();
+                Assert.IsInstanceOf<ObjectDisposedException>(await CaptureAsync(read).ConfigureAwait(false));
+
+                // The platform ends the abandoned read late. Its continuation drops the registration and
+                // then ends the abandoned-read entry, so a settled AbandonedSocketIo means it ran, inline
+                // here (Mono) or queued (CoreCLR).
+                stream.EndRead(0);
+                var settled = AbandonedSocketIo.WaitForSettledAsync(CancellationToken.None, LongSettle);
+                var winner = await Task.WhenAny(settled, Task.Delay(SettleGuard)).ConfigureAwait(false);
+                Assert.AreSame(settled, winner, "the late read's continuation never ran");
+
+                Assert.AreEqual(0, probe.CancelAndCountRuns(cts),
+                    "the abandoned read's registration on the caller's token still roots the reader");
             }, Guard);
         }
 

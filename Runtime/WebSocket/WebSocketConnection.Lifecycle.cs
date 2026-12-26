@@ -141,7 +141,8 @@ namespace TurboHTTP.WebSocket
         internal void TrackAbandonedReceiveLoop()
         {
             if (Interlocked.Exchange(ref _receiveLoopTracked, 1) == 0)
-                AbandonedSocketIo.Track(Volatile.Read(ref _receiveLoopTask));
+                AbandonedSocketIo.Track(
+                    Volatile.Read(ref _receiveLoopTask), AbandonedSocketIo.SettleTimeoutOf(TransportStream));
         }
 
         /// <summary>Entry point of the send pipeline, the receive loop and ConnectAsync to the one finalization.</summary>

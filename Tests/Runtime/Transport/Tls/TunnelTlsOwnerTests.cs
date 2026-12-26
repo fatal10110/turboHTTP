@@ -31,11 +31,11 @@ namespace TurboHTTP.Tests.Transport.Tls
             var requested = new ConcurrentQueue<TlsBackend>();
             var provider = new RecordingTlsProvider();
             using var transport = new RawSocketTransport(
-                new TcpConnectionPool(backend =>
+                new TcpConnectionPool(new TcpConnectionPoolSeams(tlsProviderResolver: backend =>
                 {
                     requested.Enqueue(backend);
                     return provider;
-                }, TlsBackend.BouncyCastle),
+                }), tlsBackend: TlsBackend.BouncyCastle),
                 TlsBackend.Auto);
 
             TlsResult result = null;
@@ -64,11 +64,11 @@ namespace TurboHTTP.Tests.Transport.Tls
                 int proxyPort = ((IPEndPoint)listener.LocalEndpoint).Port;
                 var requested = new ConcurrentQueue<TlsBackend>();
                 using var transport = new RawSocketTransport(
-                    new TcpConnectionPool(backend =>
+                    new TcpConnectionPool(new TcpConnectionPoolSeams(tlsProviderResolver: backend =>
                     {
                         requested.Enqueue(backend);
                         throw new TlsHandshakeException(TlsFailureCategory.Configuration, "backend unavailable (test seam)");
-                    }, TlsBackend.BouncyCastle),
+                    }), tlsBackend: TlsBackend.BouncyCastle),
                     TlsBackend.Auto);
                 using var client = new UHttpClient(new UHttpClientOptions
                 {

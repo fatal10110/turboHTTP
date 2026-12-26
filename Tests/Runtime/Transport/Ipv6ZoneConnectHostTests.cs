@@ -129,7 +129,7 @@ namespace TurboHTTP.Tests.Transport
                 {
                     int port = ((IPEndPoint)listener.LocalEndpoint).Port;
                     var pool = new TcpConnectionPool(
-                        TlsBackend.Auto, dnsTimeout: null, LoopbackResolverFunc(resolved), _ => tls);
+                        new TcpConnectionPoolSeams(dnsResolver: LoopbackResolverFunc(resolved), tlsProviderResolver: _ => tls));
                     using var client = CreateClient(pool, allowCleartext: false);
 
                     try
@@ -200,7 +200,7 @@ namespace TurboHTTP.Tests.Transport
 
         private static TcpConnectionPool LoopbackResolver(List<string> resolved)
         {
-            return new TcpConnectionPool(TlsBackend.Auto, dnsTimeout: null, LoopbackResolverFunc(resolved));
+            return new TcpConnectionPool(new TcpConnectionPoolSeams(dnsResolver: LoopbackResolverFunc(resolved)));
         }
 
         private static UHttpClient CreateClient(TcpConnectionPool pool, bool allowCleartext)

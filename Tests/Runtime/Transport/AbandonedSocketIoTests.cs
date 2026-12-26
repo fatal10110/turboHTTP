@@ -13,6 +13,7 @@ using TurboHTTP.Transport;
 using TurboHTTP.Transport.Connection;
 using TurboHTTP.Transport.Http1;
 using TurboHTTP.Transport.Internal;
+using TurboHTTP.Transport.Tcp;
 using TurboHTTP.WebSocket;
 
 namespace TurboHTTP.Tests.Transport
@@ -33,28 +34,17 @@ namespace TurboHTTP.Tests.Transport
         private static readonly TimeSpan Guard = TimeSpan.FromSeconds(15);
 
         // Longer than any test: only the end of the abandoned read can open the gate.
-        private static readonly TimeSpan LongSettle = TimeSpan.FromSeconds(30);
+        internal static readonly TimeSpan LongSettle = TimeSpan.FromSeconds(30);
 
         private static readonly string[] Http11 = { "http/1.1" };
-
-        private TimeSpan _savedSettle;
 
         [SetUp]
         public void SetUp()
         {
-            _savedSettle = AbandonedSocketIo.SettleTimeout;
-
             // Operations other fixtures abandoned expire within their own (default) bound.
             AssertAsync.Run(async () =>
                 await WaitUntilAsync(() => AbandonedSocketIo.PendingCount == 0, "earlier abandoned operations never settled"),
                 Guard);
-            AbandonedSocketIo.SettleTimeout = LongSettle;
-        }
-
-        [TearDown]
-        public void TearDown()
-        {
-            AbandonedSocketIo.SettleTimeout = _savedSettle;
         }
 
         [Test]
@@ -84,12 +74,12 @@ namespace TurboHTTP.Tests.Transport
                 AssertAsync.Run(async () =>
                 {
                     using var cts = new CancellationTokenSource();
-                    var wait = AbandonOnCancel.WaitAsync(operation.Task, cts.Token);
+                    var wait = AbandonOnCancel.WaitAsync(operation.Task, cts.Token, new LongSettleResource());
                     cts.Cancel();
                     Assert.IsInstanceOf<OperationCanceledException>(await CaptureAsync(wait));
                     Assert.AreEqual(1, AbandonedSocketIo.PendingCount, "the abandoned task is recorded");
 
-                    var gate = AbandonedSocketIo.WaitForSettledAsync(CancellationToken.None);
+                    var gate = AbandonedSocketIo.WaitForSettledAsync(CancellationToken.None, LongSettle);
                     Assert.IsFalse(gate.IsCompleted, "the gate opened while the abandoned task was pending");
 
                     operation.SetException(new IOException("socket disposed"));
@@ -107,7 +97,6 @@ namespace TurboHTTP.Tests.Transport
         public void AbandonedOperationNeverEnds_EntryExpiresAtTheSettleBound()
         {
             var bound = TimeSpan.FromMilliseconds(100);
-            AbandonedSocketIo.SettleTimeout = bound;
             var operation = new TaskCompletionSource<int>();
             try
             {
@@ -115,11 +104,11 @@ namespace TurboHTTP.Tests.Transport
                 {
                     long expired = AbandonedSocketIo.ExpiredCount;
                     var sinceTrack = Stopwatch.StartNew();
-                    AbandonedSocketIo.Track(operation.Task);
+                    AbandonedSocketIo.Track(operation.Task, bound);
 
                     // The platform never ends the operation (#293): the gate opens at the bound, not
                     // before it, however late this thread runs (#1291).
-                    var settled = AbandonedSocketIo.WaitForSettledAsync(CancellationToken.None);
+                    var settled = AbandonedSocketIo.WaitForSettledAsync(CancellationToken.None, bound);
                     await HoldBoundAssert.ReleasedNotBeforeTheBoundAsync(
                         sinceTrack, bound, () => settled.IsCompleted, "the settle gate of an operation that never ends");
                     await settled;
@@ -142,9 +131,9 @@ namespace TurboHTTP.Tests.Transport
             {
                 AssertAsync.Run(async () =>
                 {
-                    AbandonedSocketIo.Track(operation.Task);
+                    AbandonedSocketIo.Track(operation.Task, LongSettle);
                     using var cts = new CancellationTokenSource();
-                    var gate = AbandonedSocketIo.WaitForSettledAsync(cts.Token);
+                    var gate = AbandonedSocketIo.WaitForSettledAsync(cts.Token, LongSettle);
                     cts.Cancel();
                     Assert.IsInstanceOf<OperationCanceledException>(await CaptureAsync(gate));
                 }, Guard);
@@ -270,13 +259,15 @@ namespace TurboHTTP.Tests.Transport
         /// <summary>
         /// Runs <paramref name="abandon"/>, which must leave one read of <paramref name="stream"/>
         /// abandoned, then starts a real connect: it must not create its socket before the test ends
-        /// that read. The read is ended on every path, so no entry outlives the test. Shared with
+        /// that read. The read is ended on every path, so no entry outlives the test. The stream and the
+        /// connect both carry <see cref="LongSettle"/>, so no bound opens the gate first. Shared with
         /// <see cref="AbandonedLoopGateTests"/>.
         /// </summary>
         internal static void RunOrderingTest(AbandonedReadStream stream, Func<Task> abandon)
         {
             var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
+            stream.SettleTimeout = LongSettle;
             var readEnded = false;
             try
             {
@@ -294,7 +285,8 @@ namespace TurboHTTP.Tests.Transport
                         port,
                         Timeout.InfiniteTimeSpan,
                         new HappyEyeballsOptions(),
-                        CancellationToken.None);
+                        CancellationToken.None,
+                        ConnectWithLongSettleAsync);
 
                     await WaitUntilAsync(
                         () => AbandonedSocketIo.HasWaiters || connect.IsCompleted,
@@ -321,6 +313,13 @@ namespace TurboHTTP.Tests.Transport
                 listener.Stop();
             }
         }
+
+        /// <summary>
+        /// The production connect to one address with <see cref="LongSettle"/> as the bound of its wait for
+        /// abandoned operations; also a pool's <see cref="TcpConnectionPool.SocketConnectHook"/>.
+        /// </summary>
+        internal static Task<Socket> ConnectWithLongSettleAsync(IPAddress address, int port, CancellationToken ct) =>
+            HappyEyeballsConnector.ConnectEndpointAsync(address, port, LongSettle, ct);
 
         internal static async Task WaitUntilAsync(Func<bool> condition, string message)
         {
@@ -350,6 +349,16 @@ namespace TurboHTTP.Tests.Transport
             catch (Exception ex)
             {
                 return ex;
+            }
+        }
+
+        /// <summary>Gives a task abandoned without a stream the <see cref="LongSettle"/> bound.</summary>
+        private sealed class LongSettleResource : IDisposable, IAbandonedIoSettleTimeout
+        {
+            public TimeSpan? SettleTimeout => LongSettle;
+
+            public void Dispose()
+            {
             }
         }
 

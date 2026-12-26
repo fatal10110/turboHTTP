@@ -87,7 +87,7 @@ namespace TurboHTTP.Core.Internal
         /// </summary>
         private static void Abandon(Task task, IDisposable abandonedResource)
         {
-            AbandonedSocketIo.Track(task);
+            AbandonedSocketIo.Track(task, AbandonedSocketIo.SettleTimeoutOf(abandonedResource));
             Observe(task, abandonedResource);
         }
 
