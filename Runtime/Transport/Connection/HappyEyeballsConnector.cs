@@ -600,17 +600,48 @@ namespace TurboHTTP.Transport.Connection
             catch (NotSupportedException) { }
         }
 
-        private static async Task<Socket> ConnectEndpointAsync(
+        private static Task<Socket> ConnectEndpointAsync(
             IPAddress address,
             int port,
+            CancellationToken cancellationToken) =>
+            ConnectEndpointAsync(address, port, AbandonedSocketIo.SettleTimeout, cancellationToken);
+
+        /// <summary>
+        /// The TCP connect to one address, after waiting at most <paramref name="settleTimeout"/> for abandoned
+        /// socket operations to end. The default connector passes <see cref="AbandonedSocketIo.SettleTimeout"/>;
+        /// a test passes another bound through its connector (#1957).
+        /// </summary>
+        internal static Task<Socket> ConnectEndpointAsync(
+            IPAddress address,
+            int port,
+            TimeSpan settleTimeout,
             CancellationToken cancellationToken)
         {
             // #369: a socket abandoned with a pending read, handshake or connect may still have a job
             // in IL2CPP's I/O selector under its descriptor number; a socket created now could get
             // that number and lose its own receive. Wait (bounded, honoring the connect deadline in
             // the token) until those operations ended. One volatile read when nothing was abandoned.
-            await AbandonedSocketIo.WaitForSettledAsync(cancellationToken).ConfigureAwait(false);
+            var settled = AbandonedSocketIo.WaitForSettledAsync(cancellationToken, settleTimeout);
+            return settled.IsCompletedSuccessfully
+                ? ConnectSocketAsync(address, port, cancellationToken)
+                : ConnectOnceSettledAsync(settled, address, port, cancellationToken);
+        }
 
+        private static async Task<Socket> ConnectOnceSettledAsync(
+            Task settled,
+            IPAddress address,
+            int port,
+            CancellationToken cancellationToken)
+        {
+            await settled.ConfigureAwait(false);
+            return await ConnectSocketAsync(address, port, cancellationToken).ConfigureAwait(false);
+        }
+
+        private static async Task<Socket> ConnectSocketAsync(
+            IPAddress address,
+            int port,
+            CancellationToken cancellationToken)
+        {
             Socket socket = null;
             try
             {

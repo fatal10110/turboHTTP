@@ -26,35 +26,21 @@ namespace TurboHTTP.Tests.Transport
         // Guard only: every awaited step ends long before this; it never synchronizes a test.
         private static readonly TimeSpan Guard = TimeSpan.FromSeconds(15);
 
-        // Longer than any test: only the end of the loop's read can open the gate.
-        private static readonly TimeSpan LongSettle = TimeSpan.FromSeconds(30);
-
         private static readonly Uri WsUri = new Uri("ws://127.0.0.1/abandoned-loop");
 
         // Server preface (an empty SETTINGS frame), then the ACK of the client's SETTINGS (RFC 9113 3.4).
         private const string ServerSettings = "\0\0\0\u0004\0\0\0\0\0";
         private const string ServerSettingsAck = "\0\0\0\u0004\u0001\0\0\0\0";
 
-        private TimeSpan _savedSettle;
-
         [SetUp]
         public void SetUp()
         {
-            _savedSettle = AbandonedSocketIo.SettleTimeout;
-
             // Operations other fixtures abandoned expire within their own (default) bound.
             AssertAsync.Run(async () =>
                 await AbandonedSocketIoTests.WaitUntilAsync(
                     () => AbandonedSocketIo.PendingCount == 0,
                     "earlier abandoned operations never settled"),
                 Guard);
-            AbandonedSocketIo.SettleTimeout = LongSettle;
-        }
-
-        [TearDown]
-        public void TearDown()
-        {
-            AbandonedSocketIo.SettleTimeout = _savedSettle;
         }
 
         [Test]

@@ -27,8 +27,6 @@ namespace TurboHTTP.Tests.Transport
         // Longer than any test: only the end of the pending operation can release the handle.
         private static readonly TimeSpan LongHold = TimeSpan.FromSeconds(30);
 
-        private TimeSpan _savedSettle;
-
         // The selector-platform behavior under test, on every host (Windows does not hold).
         private static SocketChannelOptions Holding(TimeSpan holdTimeout) =>
             new SocketChannelOptions(shutdownBeforeClose: true, holdTimeout: holdTimeout);
@@ -36,17 +34,10 @@ namespace TurboHTTP.Tests.Transport
         [SetUp]
         public void SetUp()
         {
-            _savedSettle = AbandonedSocketIo.SettleTimeout;
             AssertAsync.Run(async () =>
                 await AbandonedSocketIoTests.WaitUntilAsync(
                     () => AbandonedSocketIo.PendingCount == 0, "earlier abandoned operations never settled"),
                 Guard);
-        }
-
-        [TearDown]
-        public void TearDown()
-        {
-            AbandonedSocketIo.SettleTimeout = _savedSettle;
         }
 
         [Test]
@@ -331,11 +322,10 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void AbandonedEntry_EndedByItsOperation_CountsAsSettled()
         {
-            AbandonedSocketIo.SettleTimeout = LongHold;
             long settled = AbandonedSocketIo.SettledCount;
             long expired = AbandonedSocketIo.ExpiredCount;
 
-            var entry = AbandonedSocketIo.Begin();
+            var entry = AbandonedSocketIo.Begin(LongHold);
             entry.End();
             entry.End();
 
@@ -349,12 +339,11 @@ namespace TurboHTTP.Tests.Transport
         {
             AssertAsync.Run(async () =>
             {
-                AbandonedSocketIo.SettleTimeout = TimeSpan.FromMilliseconds(50);
                 long settled = AbandonedSocketIo.SettledCount;
                 long expired = AbandonedSocketIo.ExpiredCount;
                 var operation = new TaskCompletionSource<int>();
 
-                AbandonedSocketIo.Track(operation.Task);
+                AbandonedSocketIo.Track(operation.Task, TimeSpan.FromMilliseconds(50));
                 await AbandonedSocketIoTests.WaitUntilAsync(
                     () => AbandonedSocketIo.PendingCount == 0, "the entry never expired");
 

@@ -27,23 +27,14 @@ namespace TurboHTTP.Tests.Transport.Http1
     public class ReusedConnectionRetryInterleavingTests
     {
         private static readonly TimeSpan ShortFirstByte = TimeSpan.FromMilliseconds(200);
-        private static readonly TimeSpan LongSettle = TimeSpan.FromSeconds(30);
 
         private readonly List<StuckReadStream> _stuckStreams = new List<StuckReadStream>();
-        private TimeSpan _savedSettle;
 
-        [SetUp]
-        public void SetUp()
-        {
-            _savedSettle = AbandonedSocketIo.SettleTimeout;
-        }
-
-        // The settle bound is process-wide (#369): restore it, and end every read a test left pending
-        // so its entry stops holding back the sockets of later tests.
+        // The gate is process-wide (#369): end every read a test left pending so its entry stops holding
+        // back the sockets of later tests.
         [TearDown]
         public void TearDown()
         {
-            AbandonedSocketIo.SettleTimeout = _savedSettle;
             foreach (var stream in _stuckStreams)
                 stream.EndRead();
             _stuckStreams.Clear();
@@ -84,14 +75,17 @@ namespace TurboHTTP.Tests.Transport.Http1
             {
                 using var sink = new SilentListener();
                 using var server = new OkServer();
-                var pool = new TcpConnectionPool(maxConnectionsPerHost: 1, reusedConnectionFirstByteTimeout: ShortFirstByte);
-                AbandonedSocketIo.SettleTimeout = LongSettle;
+                var pool = new TcpConnectionPool(maxConnectionsPerHost: 1, reusedConnectionFirstByteTimeout: ShortFirstByte)
+                {
+                    SocketConnectHook = AbandonedSocketIoTests.ConnectWithLongSettleAsync
+                };
                 var transport = new RawSocketTransport(pool);
                 using var client = CreateClient(transport);
 
                 // The read ends (faults) on another thread some time after its socket was disposed,
                 // as IL2CPP's I/O selector ends it.
-                var idle = await InjectIdleConnectionAsync(pool, sink, server.Port, endReadOnDispose: true);
+                var idle = await InjectIdleConnectionAsync(
+                    pool, sink, server.Port, endReadOnDispose: true, AbandonedSocketIoTests.LongSettle);
                 server.OnAccept = () => idle.ReadEnded;
 
                 // The settle bound (30 s) is longer than the request timeout: only the end of the
@@ -116,11 +110,14 @@ namespace TurboHTTP.Tests.Transport.Http1
             {
                 using var sink = new SilentListener();
                 using var server = new OkServer();
-                var pool = new TcpConnectionPool(maxConnectionsPerHost: 1, reusedConnectionFirstByteTimeout: ShortFirstByte);
-                AbandonedSocketIo.SettleTimeout = LongSettle;
+                var pool = new TcpConnectionPool(maxConnectionsPerHost: 1, reusedConnectionFirstByteTimeout: ShortFirstByte)
+                {
+                    SocketConnectHook = AbandonedSocketIoTests.ConnectWithLongSettleAsync
+                };
                 var transport = new RawSocketTransport(pool);
                 using var client = CreateClient(transport);
-                var idle = await InjectIdleConnectionAsync(pool, sink, server.Port, endReadOnDispose: false);
+                var idle = await InjectIdleConnectionAsync(
+                    pool, sink, server.Port, endReadOnDispose: false, AbandonedSocketIoTests.LongSettle);
 
                 // The read never ends and the settle bound outlasts the request: the request times
                 // out while it waits, and no retry socket was opened.
@@ -147,17 +144,19 @@ namespace TurboHTTP.Tests.Transport.Http1
 
         /// <summary>
         /// Pools a real socket connected to <paramref name="sink"/> under the server's pool key, behind
-        /// a <see cref="StuckReadStream"/>.
+        /// a <see cref="StuckReadStream"/> whose abandoned read settles at <paramref name="settleTimeout"/>
+        /// (null: the production bound).
         /// </summary>
         private async Task<StuckReadStream> InjectIdleConnectionAsync(
             TcpConnectionPool pool,
             SilentListener sink,
             int serverPort,
-            bool endReadOnDispose)
+            bool endReadOnDispose,
+            TimeSpan? settleTimeout = null)
         {
             var tcp = new TcpClient();
             await tcp.ConnectAsync(IPAddress.Loopback, sink.Port);
-            var stream = new StuckReadStream(tcp, endReadOnDispose);
+            var stream = new StuckReadStream(tcp, endReadOnDispose, settleTimeout);
             _stuckStreams.Add(stream);
             var connection = new PooledConnection(tcp.Client, stream, "127.0.0.1", serverPort, false);
 
@@ -175,7 +174,7 @@ namespace TurboHTTP.Tests.Transport.Http1
         /// <see cref="Stream.Dispose()"/>. With <c>endReadOnDispose</c> the read faults on a thread-pool
         /// thread after the stream was disposed; otherwise it never ends. Writes are counted and dropped.
         /// </summary>
-        private sealed class StuckReadStream : Stream
+        private sealed class StuckReadStream : Stream, IAbandonedIoSettleTimeout
         {
             private readonly TaskCompletionSource<int> _read =
                 new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -185,12 +184,14 @@ namespace TurboHTTP.Tests.Transport.Http1
             private int _readEnded;
             private long _bytesWritten;
 
-            public StuckReadStream(TcpClient tcp, bool endReadOnDispose)
+            public StuckReadStream(TcpClient tcp, bool endReadOnDispose, TimeSpan? settleTimeout)
             {
+                SettleTimeout = settleTimeout;
                 _tcp = tcp;
                 _endReadOnDispose = endReadOnDispose;
             }
 
+            public TimeSpan? SettleTimeout { get; }
             public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
             public bool ReadEnded => Volatile.Read(ref _readEnded) != 0;
             public long BytesWritten => Interlocked.Read(ref _bytesWritten);

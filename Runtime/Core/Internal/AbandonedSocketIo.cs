@@ -29,7 +29,7 @@ namespace TurboHTTP.Core.Internal
     /// work of racing a read that is about to end.
     /// </para>
     /// <para>
-    /// Every entry is bounded by <see cref="SettleTimeout"/>: an operation that has not ended by then
+    /// Every entry is bounded, by <see cref="SettleTimeout"/> in production: an operation that has not ended by then
     /// stops counting and the next socket is created anyway. <see cref="ExpiredCount"/> and
     /// <see cref="SettledCount"/> tell the two outcomes apart. The state is an O(1) counter; nothing
     /// here runs unless an operation was abandoned, so the connect fast path is one volatile read.
@@ -40,9 +40,6 @@ namespace TurboHTTP.Core.Internal
         private static readonly object s_settledLock = new object();
         private static readonly Action<Task, object> s_endOnCompletion = static (_, state) => ((Entry)state).End();
         private static readonly TimerCallback s_expire = static state => ((Entry)state).Expire();
-
-        // Ticks, so a 32-bit runtime never reads a torn value (Interlocked.Read/Exchange).
-        private static long s_settleTimeoutTicks = TimeSpan.FromSeconds(1).Ticks;
 
         // Interlocked: abandoned operations that neither ended nor expired.
         private static int s_pending;
@@ -59,13 +56,19 @@ namespace TurboHTTP.Core.Internal
         /// usually ends soon after its socket was shut down, but not always: IL2CPP has been seen to
         /// end it only after this bound (#384), and Mono may never end it (#293). An entry that
         /// reaches the bound stops counting (<see cref="ExpiredCount"/>); the descriptor itself stays
-        /// held by the socket stream until the operation ended. Tests set it.
+        /// held by the socket stream until the operation ended. Never changes (#1957): a test hands its own
+        /// bound to the entry (<see cref="Begin"/>, <see cref="Track"/>, <see cref="SettleTimeoutOf"/>) and
+        /// to the wait (<see cref="WaitForSettledAsync"/>).
         /// </summary>
-        internal static TimeSpan SettleTimeout
-        {
-            get => new TimeSpan(Interlocked.Read(ref s_settleTimeoutTicks));
-            set => Interlocked.Exchange(ref s_settleTimeoutTicks, value.Ticks);
-        }
+        internal static readonly TimeSpan SettleTimeout = TimeSpan.FromSeconds(1);
+
+        /// <summary>
+        /// The bound of an operation abandoned on <paramref name="resource"/>: the one it carries
+        /// (<see cref="IAbandonedIoSettleTimeout"/>, tests only), else <see cref="SettleTimeout"/>. Called only
+        /// once an operation is abandoned.
+        /// </summary>
+        internal static TimeSpan SettleTimeoutOf(object resource) =>
+            (resource as IAbandonedIoSettleTimeout)?.SettleTimeout ?? SettleTimeout;
 
         /// <summary>Abandoned operations that have neither ended nor expired.</summary>
         internal static int PendingCount => Volatile.Read(ref s_pending);
@@ -74,7 +77,7 @@ namespace TurboHTTP.Core.Internal
         internal static long SettledCount => Interlocked.Read(ref s_settledCount);
 
         /// <summary>
-        /// Abandoned operations released by <see cref="SettleTimeout"/> before they ended (process
+        /// Abandoned operations released by their settle bound before they ended (process
         /// lifetime): each one let a socket be created while the operation was still pending. Tests read it.
         /// </summary>
         internal static long ExpiredCount => Interlocked.Read(ref s_expiredCount);
@@ -91,14 +94,15 @@ namespace TurboHTTP.Core.Internal
 
         /// <summary>
         /// Records <paramref name="operation"/>, abandoned while pending, until it ends or
-        /// <see cref="SettleTimeout"/> expires. A completed operation is not recorded.
+        /// <paramref name="settleTimeout"/> (null: <see cref="SettleTimeout"/>) expires. A completed operation
+        /// is not recorded.
         /// </summary>
-        internal static void Track(Task operation)
+        internal static void Track(Task operation, TimeSpan? settleTimeout = null)
         {
             if (operation == null || operation.IsCompleted)
                 return;
 
-            var entry = Begin();
+            var entry = Begin(settleTimeout);
             _ = operation.ContinueWith(
                 s_endOnCompletion,
                 entry,
@@ -110,14 +114,14 @@ namespace TurboHTTP.Core.Internal
         /// <summary>
         /// Records one abandoned operation that has no <see cref="Task"/> (the HTTP/1.1 body read,
         /// #345). The owner calls <see cref="Entry.End"/> once the operation ended; the entry expires
-        /// on its own after <see cref="SettleTimeout"/>.
+        /// on its own after <paramref name="settleTimeout"/> (null: <see cref="SettleTimeout"/>).
         /// </summary>
-        internal static Entry Begin()
+        internal static Entry Begin(TimeSpan? settleTimeout = null)
         {
             var entry = new Entry();
             Interlocked.Increment(ref s_pending);
 
-            var bound = SettleTimeout;
+            var bound = settleTimeout ?? SettleTimeout;
             if (bound <= TimeSpan.Zero && bound != Timeout.InfiniteTimeSpan)
                 entry.Expire();
             else if (bound != Timeout.InfiniteTimeSpan)
@@ -127,22 +131,22 @@ namespace TurboHTTP.Core.Internal
         }
 
         /// <summary>
-        /// Completes once no abandoned operation is pending, at most <see cref="SettleTimeout"/>
-        /// after the call. Called right before a socket is created. Allocation-free and
+        /// Completes once no abandoned operation is pending, at most <paramref name="settleTimeout"/>
+        /// (null: <see cref="SettleTimeout"/>) after the call, whatever the bounds of the pending entries.
+        /// Called right before a socket is created. Allocation-free and
         /// synchronous when nothing was abandoned.
         /// </summary>
         /// <exception cref="OperationCanceledException"><paramref name="ct"/> fired first.</exception>
-        internal static Task WaitForSettledAsync(CancellationToken ct)
+        internal static Task WaitForSettledAsync(CancellationToken ct, TimeSpan? settleTimeout = null)
         {
             if (Volatile.Read(ref s_pending) == 0)
                 return Task.CompletedTask;
 
-            return WaitForSettledSlowAsync(ct);
+            return WaitForSettledSlowAsync(settleTimeout ?? SettleTimeout, ct);
         }
 
-        private static async Task WaitForSettledSlowAsync(CancellationToken ct)
+        private static async Task WaitForSettledSlowAsync(TimeSpan bound, CancellationToken ct)
         {
-            var bound = SettleTimeout;
             if (bound <= TimeSpan.Zero && bound != Timeout.InfiniteTimeSpan)
                 return;
 

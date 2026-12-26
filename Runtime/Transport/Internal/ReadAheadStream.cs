@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Transport.Internal
 {
@@ -15,7 +16,7 @@ namespace TurboHTTP.Transport.Internal
     /// a pooled one, so an abandoned read or a late <see cref="Stream.Dispose()"/> has nothing to return.
     /// </para>
     /// </summary>
-    internal sealed class ReadAheadStream : Stream
+    internal sealed class ReadAheadStream : Stream, IAbandonedIoSettleTimeout
     {
         private readonly Stream _inner;
         private byte[] _unread = Array.Empty<byte>();
@@ -33,6 +34,8 @@ namespace TurboHTTP.Transport.Internal
         /// inner stream, so the usual case (nothing arrived behind the reply) adds no layer to the tunnel.
         /// </summary>
         internal Stream Remaining => HasUnread ? this : _inner;
+
+        TimeSpan? IAbandonedIoSettleTimeout.SettleTimeout => AbandonedSocketIo.SettleTimeoutOf(_inner);
 
         private bool HasUnread => _unreadOffset < _unread.Length;
 
