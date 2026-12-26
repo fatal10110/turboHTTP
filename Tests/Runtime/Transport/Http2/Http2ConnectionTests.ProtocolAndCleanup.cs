@@ -752,13 +752,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 // The read loop handled the response HEADERS once it answers a later PING.
                 await Http2TestSync.ReadLoopBarrierAsync(serverCodec, cts.Token);
 
-                var activeStreamsField = typeof(Http2Connection).GetField(
-                    "_activeStreams",
-                    BindingFlags.Instance | BindingFlags.NonPublic);
-                Assert.IsNotNull(activeStreamsField);
-                var activeStreams =
-                    (System.Collections.Concurrent.ConcurrentDictionary<int, Http2Stream>)
-                    activeStreamsField.GetValue(conn);
+                var activeStreams = Http2ActiveStreamTable.Of(conn);
                 Assert.IsTrue(activeStreams.TryGetValue(streamId, out var stream));
                 var perStreamCapacityProperty = typeof(Http2Connection).GetProperty(
                     "PerStreamReceiveBufferBytes",

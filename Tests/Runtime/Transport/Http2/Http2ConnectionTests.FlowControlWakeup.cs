@@ -524,12 +524,8 @@ namespace TurboHTTP.Tests.Transport.Http2
             return await task;
         }
 
-        private static ConcurrentDictionary<int, Http2Stream> GetActiveStreams(Http2Connection conn)
-        {
-            var field = typeof(Http2Connection).GetField("_activeStreams", BindingFlags.Instance | BindingFlags.NonPublic);
-            Assert.IsNotNull(field);
-            return (ConcurrentDictionary<int, Http2Stream>)field.GetValue(conn);
-        }
+        private static ConcurrentDictionary<int, Http2Stream> GetActiveStreams(Http2Connection conn) =>
+            Http2ActiveStreamTable.Of(conn);
 
         private static void SetConnectionSendWindow(Http2Connection conn, int value)
         {
