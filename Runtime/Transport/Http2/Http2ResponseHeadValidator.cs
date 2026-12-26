@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using TurboHTTP.Core;
-using TurboHTTP.Core.Internal;
 using TurboHTTP.Transport.Http1;
 using TurboHTTP.Transport.Internal;
 
@@ -231,7 +230,7 @@ namespace TurboHTTP.Transport.Http2
                 return "Repeated :status pseudo-header";
 
             // The value is peer-controlled (any octets HPACK carried): never echo it.
-            return HttpResponseHeadReader.TryParseStatusCode(value, out statusCode)
+            return ResponseHeadValidator.TryParseStatusCode(value, out statusCode)
                 ? null
                 : "Invalid :status value";
         }

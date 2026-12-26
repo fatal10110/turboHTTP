@@ -1,3 +1,4 @@
+using System;
 using System.Globalization;
 using TurboHTTP.Core;
 using TurboHTTP.Core.Internal;
@@ -7,8 +8,7 @@ namespace TurboHTTP.Transport.Internal
     /// <summary>
     /// What a response head means, for HTTP/1.1 and HTTP/2 alike: which statuses are interim, which
     /// responses have no content, how many interim responses are accepted and what Content-Length says.
-    /// Single fields are <see cref="ResponseFieldValidator"/>'s; the status-code grammar is
-    /// <see cref="HttpResponseHeadReader.TryParseStatusCode"/>, which the status line and <c>:status</c> share.
+    /// Single fields are <see cref="ResponseFieldValidator"/>'s.
     /// Where the protocols differ on purpose the caller names its <see cref="ResponseFieldProtocol"/>.
     /// Message framing stays with each protocol: RFC 9112 Section 6.3 (Transfer-Encoding, close-delimited
     /// bodies) in <c>Http11ResponseParser.DetermineBodyKind</c>, RFC 9113 Section 8.1.1 (END_STREAM against
@@ -17,6 +17,20 @@ namespace TurboHTTP.Transport.Internal
     /// </summary>
     internal static class ResponseHeadValidator
     {
+        /// <summary>
+        /// Parses a status that is a field value (HTTP/2 <c>:status</c>, null fails) with the grammar of the
+        /// HTTP/1.1 status line, <see cref="HttpResponseHeadReader.TryParseStatusCode"/>.
+        /// <paramref name="statusCode"/> is 0 when it fails.
+        /// </summary>
+        internal static bool TryParseStatusCode(string value, out int statusCode)
+        {
+            if (HttpResponseHeadReader.TryParseStatusCode(value.AsSpan(), out statusCode))
+                return true;
+
+            statusCode = 0;
+            return false;
+        }
+
         /// <summary>
         /// True for a 1xx response another response follows (RFC 9110 Section 15.2). On HTTP/1.1, 101 is
         /// final: the connection changes protocol after it (Section 15.2.2). HTTP/2 does not support

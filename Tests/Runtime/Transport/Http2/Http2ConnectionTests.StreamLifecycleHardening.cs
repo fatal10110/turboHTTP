@@ -7,9 +7,9 @@ using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
-using TurboHTTP.Core.Internal;
 using TurboHTTP.Tests.Transport.Http2.Helpers;
 using TurboHTTP.Transport.Http2;
+using TurboHTTP.Transport.Internal;
 
 namespace TurboHTTP.Tests.Transport.Http2
 {
@@ -260,7 +260,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         [TestCase("", false, 0)]
         public void TryParseStatusCode_AcceptsExactlyThreeDigits(string value, bool expected, int expectedCode)
         {
-            Assert.AreEqual(expected, HttpResponseHeadReader.TryParseStatusCode(value, out int code));
+            Assert.AreEqual(expected, ResponseHeadValidator.TryParseStatusCode(value, out int code));
             Assert.AreEqual(expectedCode, code);
         }
 

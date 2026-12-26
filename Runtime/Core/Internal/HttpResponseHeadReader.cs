@@ -383,8 +383,8 @@ namespace TurboHTTP.Core.Internal
         /// <summary>
         /// Parses a status code (RFC 9110 Section 15): exactly three ASCII digits, 100-999, so a sign,
         /// whitespace, leading zero padding ("0200") or more digits fail. The one rule for the HTTP/1.1 status
-        /// line and the HTTP/2 <c>:status</c> value (RFC 9113 Section 8.3.2); <paramref name="statusCode"/> is 0
-        /// when it fails.
+        /// line and the HTTP/2 <c>:status</c> value (RFC 9113 Section 8.3.2). Three digits below 100 fail but
+        /// are still returned: a failed WebSocket handshake reports them.
         /// </summary>
         internal static bool TryParseStatusCode(ReadOnlySpan<char> span, out int statusCode)
         {
@@ -398,11 +398,8 @@ namespace TurboHTTP.Core.Internal
             if ((uint)c0 > 9 || (uint)c1 > 9 || (uint)c2 > 9)
                 return false;
 
-            if (c0 == 0)
-                return false;
-
             statusCode = (c0 * 100) + (c1 * 10) + c2;
-            return true;
+            return statusCode >= 100 && statusCode <= 999;
         }
 
         private static HttpResponseHeadBytes Split(byte[] buffer, int headLength, int total)

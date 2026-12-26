@@ -1,6 +1,8 @@
+using System;
 using System.Linq;
 using NUnit.Framework;
 using TurboHTTP.Core;
+using TurboHTTP.Core.Internal;
 using TurboHTTP.Transport.Internal;
 
 namespace TurboHTTP.Tests.Transport.Http1
@@ -11,6 +13,20 @@ namespace TurboHTTP.Tests.Transport.Http1
     [TestFixture]
     public sealed class ResponseHeadValidatorTests
     {
+        [Test]
+        public void StatusBelow100_FailsOnBoth_AndTheStatusLineStillNamesIt()
+        {
+            Assert.IsFalse(ResponseHeadValidator.TryParseStatusCode("099", out int status));
+            Assert.AreEqual(0, status);
+            Assert.IsFalse(ResponseHeadValidator.TryParseStatusCode(null, out _));
+
+            // A failed WebSocket handshake reports the status it could not accept.
+            Assert.IsFalse(HttpResponseHeadReader.TryParseStatusLine(
+                "HTTP/1.1 099 Low".AsSpan(), out _, out status, out _, out var error));
+            Assert.AreEqual(99, status);
+            Assert.AreEqual("Invalid HTTP status code", error);
+        }
+
         [TestCase(100, true, true)]
         [TestCase(103, true, true)]
         [TestCase(199, true, true)]
