@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using TurboHTTP.Transport.Http2;
 
 namespace TurboHTTP.Tests.Transport.Http2.Helpers
@@ -47,7 +48,25 @@ namespace TurboHTTP.Tests.Transport.Http2.Helpers
     internal sealed class Http2ConnectionScopeTracker
     {
         private readonly List<Http2ConnectionScope> _scopes = new List<Http2ConnectionScope>();
+        // Weak: the leak check must still see a dropped response's finalizer run.
+        private readonly List<WeakReference<Http2Connection>> _disposed = new List<WeakReference<Http2Connection>>();
         private readonly object _gate = new object();
+
+        /// <summary>What each connection of the last <see cref="DisposeAll"/> still holds or waits for (#1719).</summary>
+        public string DescribeDisposed()
+        {
+            var text = new StringBuilder();
+            lock (_gate)
+            {
+                foreach (var disposed in _disposed)
+                {
+                    text.Append(text.Length == 0 ? "" : "\n").Append("HTTP/2 connection: ").Append(
+                        disposed.TryGetTarget(out var connection) ? connection.DescribeReleaseStateForTest() : "collected");
+                }
+            }
+
+            return text.ToString();
+        }
 
         public Http2ConnectionScope Track(Http2ConnectionScope scope)
         {
@@ -64,6 +83,9 @@ namespace TurboHTTP.Tests.Transport.Http2.Helpers
             {
                 scopes = _scopes.ToArray();
                 _scopes.Clear();
+                _disposed.Clear();
+                foreach (var scope in scopes)
+                    _disposed.Add(new WeakReference<Http2Connection>(scope.Connection));
             }
 
             List<Exception> failures = null;

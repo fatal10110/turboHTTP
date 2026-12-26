@@ -52,7 +52,7 @@ namespace TurboHTTP.Core.Internal
     /// <c>ArrayPool&lt;byte&gt;.Shared</c> directly, or the count drifts. The counters cost one
     /// <see cref="Interlocked"/> increment per call and allocate nothing.
     /// </remarks>
-    internal static class ByteArrayPool
+    internal static partial class ByteArrayPool
     {
         private static readonly ArrayPool<byte> Pool = ArrayPool<byte>.Shared;
 
@@ -79,8 +79,10 @@ namespace TurboHTTP.Core.Internal
             if (minimumLength == 0)
                 return Array.Empty<byte>();
 
-            Interlocked.Increment(ref _rentCount);
-            return Pool.Rent(minimumLength);
+            long rentNumber = Interlocked.Increment(ref _rentCount);
+            byte[] array = Pool.Rent(minimumLength);
+            OnRented(array, rentNumber);
+            return array;
         }
 
         /// <summary>
@@ -98,6 +100,8 @@ namespace TurboHTTP.Core.Internal
             if (clearArray)
                 Interlocked.Increment(ref _clearOnReturnCount);
 
+            // Before the pool has it: the next renter may get the same array at once.
+            OnReleased(array);
             Pool.Return(array, clearArray);
         }
 
@@ -113,18 +117,36 @@ namespace TurboHTTP.Core.Internal
                 return;
 
             Interlocked.Increment(ref _abandonCount);
+            OnReleased(array);
         }
 
+        // Rent-site recording of test builds (ByteArrayPool.RentSites.cs). A build without UNITY_INCLUDE_TESTS has no
+        // implementation, so the compiler removes these calls.
+        static partial void OnRented(byte[] array, long rentNumber);
+        static partial void OnReleased(byte[] array);
+        static partial void OnCountersPartlyRead();
+
         /// <summary>
-        /// Returns a diagnostics snapshot of this pool's activity counters.
-        /// All counters are read atomically (individual fields, not as a group).
+        /// Returns a diagnostics snapshot of this pool's activity counters, taken as a group: the rent count was read
+        /// while neither the return nor the abandon count changed. Reading the rents first and the returns later
+        /// counted an array that was rented and returned in between as a return only, so
+        /// <see cref="ByteArrayPoolDiagnostics.ActiveCount"/> could be one too low, and a leak check that takes such a
+        /// baseline would report an array nobody holds.
         /// </summary>
-        public static ByteArrayPoolDiagnostics GetDiagnostics() =>
-            new ByteArrayPoolDiagnostics(
-                Interlocked.Read(ref _rentCount),
-                Interlocked.Read(ref _returnCount),
-                Interlocked.Read(ref _clearOnReturnCount),
-                Interlocked.Read(ref _abandonCount));
+        public static ByteArrayPoolDiagnostics GetDiagnostics()
+        {
+            while (true)
+            {
+                // The counters only grow (ResetDiagnostics is for isolated use), so equal reads mean no change between.
+                long returned = Interlocked.Read(ref _returnCount);
+                long abandoned = Interlocked.Read(ref _abandonCount);
+                long rented = Interlocked.Read(ref _rentCount);
+                OnCountersPartlyRead();
+                long cleared = Interlocked.Read(ref _clearOnReturnCount);
+                if (returned == Interlocked.Read(ref _returnCount) && abandoned == Interlocked.Read(ref _abandonCount))
+                    return new ByteArrayPoolDiagnostics(rented, returned, cleared, abandoned);
+            }
+        }
 
         /// <summary>
         /// Resets all diagnostic counters to zero.
