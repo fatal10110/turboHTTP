@@ -369,6 +369,7 @@ namespace TurboHTTP.Transport.Http2
             // Read before anything can fail the connection: a peer that closes at once gets it disposed, and
             // the token of a disposed source cannot be read any more.
             var connectionToken = _cts.Token;
+            TraceCallbacksOf(connectionToken);
 
             // 1. Write connection preface
             await _codec.WritePrefaceAsync(ct).ConfigureAwait(false);
@@ -404,6 +405,7 @@ namespace TurboHTTP.Transport.Http2
             {
                 if (_connectionIdleTicks != 0)
                     StartMaintenanceLocked();
+                TraceReadLoop("is queued to the thread pool");
                 _readLoopTask = Task.Run(() => ReadLoopAsync(connectionToken), CancellationToken.None);
                 _settingsAckTask = Task.Run(WatchSettingsAckAsync, CancellationToken.None);
             }

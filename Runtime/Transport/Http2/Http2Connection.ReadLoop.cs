@@ -43,7 +43,11 @@ namespace TurboHTTP.Transport.Http2
                     // _remoteSettings.MaxFrameSize is what the PEER is willing to receive.
                     Http2FrameReadLease frameLease;
                     while (!_codec.TryReadFrame(_inboundMaxFrameSize, out frameLease))
+                    {
+                        TraceReadLoop("waits for a stream read");
                         _codec.CompleteRead(await _codec.ReadMoreAsync(ct).ConfigureAwait(false));
+                        TraceReadLoop("handles what it read");
+                    }
 
                     using (frameLease)
                     {
@@ -105,6 +109,7 @@ namespace TurboHTTP.Transport.Http2
                 // of type COMPRESSION_ERROR. Send GOAWAY before failing streams.
                 var pex = new Http2ProtocolException(Http2ErrorCode.CompressionError,
                     hdex.Message);
+                TraceReadLoop("sends GOAWAY");
                 try
                 {
                     await SendGoAwayAsync(Http2ErrorCode.CompressionError).ConfigureAwait(false);
@@ -115,6 +120,7 @@ namespace TurboHTTP.Transport.Http2
             catch (Http2ProtocolException pex)
             {
                 // Send GOAWAY with the appropriate error code before failing streams
+                TraceReadLoop("sends GOAWAY");
                 try
                 {
                     await SendGoAwayAsync(pex.ErrorCode).ConfigureAwait(false);

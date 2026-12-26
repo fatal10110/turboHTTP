@@ -172,16 +172,23 @@ namespace TurboHTTP.Tests
             internal int Checks;
             internal long ElapsedMs;
             internal long LongestGapMs;
+
+            /// <summary>What the holders wait for, read once when the wait is already long; null after a short one.</summary>
+            internal string HoldersWhileWaiting;
         }
+
+        // A settle wait that takes longer than this part of its bound is about to fail or nearly did.
+        private const int DescribeHoldersAfterPart = 5;
 
         /// <summary>
         /// Polls until no counter is above <paramref name="begin"/>; returns null then, or the growth still left
         /// after <paramref name="settleTimeoutMs"/> (0: check once).
         /// </summary>
         internal static Task<string> FindLeaksSinceAsync(PoolCounters begin, int settleTimeoutMs = DefaultSettleTimeoutMs) =>
-            FindLeaksSinceAsync(begin, settleTimeoutMs, new SettleTrace());
+            FindLeaksSinceAsync(begin, settleTimeoutMs, new SettleTrace(), null);
 
-        private static async Task<string> FindLeaksSinceAsync(PoolCounters begin, int settleTimeoutMs, SettleTrace trace)
+        private static async Task<string> FindLeaksSinceAsync(
+            PoolCounters begin, int settleTimeoutMs, SettleTrace trace, Func<string> describeHolders)
         {
             var elapsed = Stopwatch.StartNew();
             while (true)
@@ -194,6 +201,8 @@ namespace TurboHTTP.Tests
                 trace.ElapsedMs = now;
                 if (growth == null || elapsed.ElapsedMilliseconds >= settleTimeoutMs)
                     return growth;
+                if (describeHolders != null && trace.HoldersWhileWaiting == null && now >= settleTimeoutMs / DescribeHoldersAfterPart)
+                    trace.HoldersWhileWaiting = $"After {now} ms of the settle wait:\n{describeHolders()}";
                 await Task.Delay(5).ConfigureAwait(false);
             }
         }
@@ -201,13 +210,14 @@ namespace TurboHTTP.Tests
         /// <summary>
         /// Null when no counter is above <paramref name="begin"/> within the settle bound, else the failure message.
         /// The verdict is final at the bound. Only then does the message look on for up to the same time, to say
-        /// whether the counters came back late or stay up (#1719), and add <paramref name="describeHolders"/>.
+        /// whether the counters came back late or stay up (#1719), and add <paramref name="describeHolders"/>: as
+        /// read during a long wait, at the verdict, and at the end when the counters are still up.
         /// </summary>
         internal static async Task<string> DescribeLeakSinceAsync(
             PoolCounters begin, int settleTimeoutMs = DefaultSettleTimeoutMs, Func<string> describeHolders = null)
         {
             var trace = new SettleTrace();
-            string growth = await FindLeaksSinceAsync(begin, settleTimeoutMs, trace).ConfigureAwait(false);
+            string growth = await FindLeaksSinceAsync(begin, settleTimeoutMs, trace, describeHolders).ConfigureAwait(false);
             if (growth == null)
                 return null;
 
@@ -215,7 +225,8 @@ namespace TurboHTTP.Tests
             string rents = PoolCounters.DescribeOutstandingRentsSince(begin);
             string holders = describeHolders?.Invoke();
             var late = new SettleTrace();
-            string left = await FindLeaksSinceAsync(begin, settleTimeoutMs, late).ConfigureAwait(false);
+            string left = await FindLeaksSinceAsync(begin, settleTimeoutMs, late, null).ConfigureAwait(false);
+            string holdersAtEnd = left == null ? null : describeHolders?.Invoke();
 
             var message = new StringBuilder("Pooled resources this test did not give back (#894): ").Append(growth)
                 .Append(". Dispose every client, transport, connection and response on every path, and return every rented buffer once (testing.md).")
@@ -227,8 +238,12 @@ namespace TurboHTTP.Tests
                 message.Append("Still there ").Append(late.ElapsedMs).Append(" ms after the verdict: ").Append(left).Append('.');
             if (rents != null)
                 message.Append('\n').Append(rents);
+            if (trace.HoldersWhileWaiting != null)
+                message.Append('\n').Append(trace.HoldersWhileWaiting);
             if (!string.IsNullOrEmpty(holders))
-                message.Append('\n').Append(holders);
+                message.Append("\nAt the verdict:\n").Append(holders);
+            if (!string.IsNullOrEmpty(holdersAtEnd))
+                message.Append("\nAt the end:\n").Append(holdersAtEnd);
             return message.ToString();
         }
 

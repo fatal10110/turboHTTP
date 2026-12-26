@@ -432,7 +432,10 @@ namespace TurboHTTP.Transport.Http2
             {
                 while (!ct.IsCancellationRequested)
                 {
-                    await _timerDelay(_maintenanceInterval, ct).ConfigureAwait(false);
+                    var delay = _timerDelay(_maintenanceInterval, ct);
+                    TraceMaintenance("waits for its delay", delay);
+                    await delay.ConfigureAwait(false);
+                    TraceMaintenance("does its work");
                     CleanupRecentlyResetStreams();
                     ScanForStalledStreams();
                     if (FailConnectionIfSendStalled() || TryStopMaintenance())
@@ -554,15 +557,7 @@ namespace TurboHTTP.Transport.Http2
 
             // Cancelling _cts makes IsAlive and AcceptsNewStreams false; queued requests are refused
             // as not sent (retryable), streams in flight fail with ex.
-            try
-            {
-                _cts.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-                // A body consumer's WINDOW_UPDATE failed after the connection finished disposing:
-                // Dispose cancelled _cts before it disposed it, so there is nothing left to cancel.
-            }
+            CancelConnection();
 
             lock (_streamCreateLock)
                 PumpAdmissionWaitersLocked();
@@ -586,6 +581,34 @@ namespace TurboHTTP.Transport.Http2
             // A failed connection is never reused, so it closes now instead of when a later request
             // evicts it (RFC 9113 Section 5.4.1: the TCP connection is closed after a connection error).
             ScheduleDisposeAfterFailure();
+        }
+
+        /// <summary>
+        /// Cancels <see cref="_cts"/> and runs the callbacks on its token, on this thread. Never throws: what the
+        /// caller does next (failing the streams, closing the transport stream, returning the pooled buffers) must
+        /// happen whatever a callback did (#1719).
+        /// </summary>
+        private void CancelConnection()
+        {
+            Exception callbackFailure = null;
+            TraceCancelBegins();
+            try
+            {
+                _cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // A body consumer's WINDOW_UPDATE failed after the connection finished disposing:
+                // Dispose cancelled _cts before it disposed it, so there is nothing left to cancel.
+            }
+            catch (AggregateException ex)
+            {
+                // A callback threw, e.g. one the transport stream registered for a pending read or write.
+                // Cancel ran all the others first. The connection already ends for a reason of its own.
+                callbackFailure = ex;
+            }
+
+            TraceCancelReturned(callbackFailure);
         }
 
         /// <summary>
@@ -620,7 +643,7 @@ namespace TurboHTTP.Transport.Http2
             if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0)
                 return;
 
-            _cts.Cancel();
+            CancelConnection();
             StartGoAwayOnDispose();
 
             FailAllStreams(new ObjectDisposedException(nameof(Http2Connection)));
@@ -728,7 +751,8 @@ namespace TurboHTTP.Transport.Http2
         /// <summary>
         /// Test builds only (#1719): what the release of the connection's pooled buffers waits for. The encoder buffer
         /// is returned once every background task ended (<see cref="CollectBackgroundTasks"/>) and
-        /// <see cref="_writeLock"/> was free. A snapshot for a failure message, not synchronized as a whole.
+        /// <see cref="_writeLock"/> was free. For a loop that has not ended: where it waits, and the state of the
+        /// task it waits for. A snapshot for a failure message, not synchronized as a whole.
         /// </summary>
         internal string DescribeReleaseStateForTest()
         {
@@ -737,11 +761,15 @@ namespace TurboHTTP.Transport.Http2
                 return $"disposed={Volatile.Read(ref _disposed)}, resources disposed={Volatile.Read(ref _resourcesDisposed)}, "
                     + $"encoder release={Volatile.Read(ref _encoderReleaseState)} (2: returned), write lock free={_writeLock.CurrentCount == 1}, "
                     + $"frame write in flight={_codec.IsWriteInFlight}, open streams={_activeStreams.Count}, "
-                    + $"tasks: read loop {Status(_readLoopTask)}, SETTINGS ACK {Status(_settingsAckTask)}, "
-                    + $"maintenance {Status(_maintenanceTask)}, keep-alive {Status(_keepAliveTask)}, idle close {Status(_idleCloseTask)}";
+                    + $"tasks: read loop {Status(_readLoopTask, _readLoopTrace)}, SETTINGS ACK {Status(_settingsAckTask)}, "
+                    + $"maintenance {Status(_maintenanceTask, _maintenanceTrace)}, keep-alive {Status(_keepAliveTask, _keepAliveTrace)}, "
+                    + $"idle close {Status(_idleCloseTask)}; {DescribeCancellationForTest()}, {_liveness.DescribeForTest()}";
             }
 
-            static string Status(Task task) => task == null ? "none" : task.Status.ToString();
+            static string Status(Task task, LoopTrace trace = null) =>
+                task == null ? "none"
+                : trace == null || task.IsCompleted ? task.Status.ToString()
+                : task.Status + " [" + trace.Describe() + "]";
         }
 #endif
 

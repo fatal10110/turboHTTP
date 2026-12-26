@@ -58,11 +58,15 @@ namespace TurboHTTP.Transport.Http2
             {
                 while (!ct.IsCancellationRequested)
                 {
-                    await _timerDelay(_pingInterval, ct).ConfigureAwait(false);
+                    var delay = _timerDelay(_pingInterval, ct);
+                    TraceKeepAlive("waits for its delay", delay);
+                    await delay.ConfigureAwait(false);
                     if (TryStopKeepAlive())
                         return;
 
-                    if (await RunLivenessCycleAsync(ct).ConfigureAwait(false) == LivenessCycleResult.TimedOut)
+                    var cycle = RunLivenessCycleAsync(ct);
+                    TraceKeepAlive("waits for its PING cycle", cycle);
+                    if (await cycle.ConfigureAwait(false) == LivenessCycleResult.TimedOut)
                         return;
                 }
             }
