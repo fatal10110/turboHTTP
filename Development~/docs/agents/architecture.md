@@ -82,9 +82,20 @@ recorded in the PR and in this table.
   Transport and WebSocket.Transport are only a secondary path; projects that exclude `TurboHTTP.Complete`
   call `RawSocketTransport.EnsureRegistered()`, `RawSocketWebSocketTransport.EnsureRegistered()` and
   `JsonModuleRegistration.EnsureRegistered()` themselves. Player-build and device checks: #100, #99.
-- `TcpConnectionPool`: per-host pooling, Happy Eyeballs, DNS/connect timeouts. `ConnectionLease` is a
+- `TcpConnectionPool`: per-host pooling of idle connections, DNS/connect timeouts. `ConnectionLease` is a
   class whose idempotent `Dispose` always releases the per-host permit.
-- Socket I/O modes (`SocketIoMode`): `NetworkStream` (default), `Saea`, `PollSelect` (#38).
+- Dialing: `ConnectionDialer` (`Transport/Connection/`) is the one dial path, used by the pool and by
+  `RawSocketWebSocketTransport` (#854): resolve under a timeout, connect with `HappyEyeballsConnector` and the
+  NAT64 literal fallback, wrap the socket in its base stream. It keeps no state: the caller passes the lookup
+  source, the NAT64 cache, the socket I/O mode and what a timeout becomes. The pool passes its shared DNS
+  lookups (#855) and its NAT64 cache (#818); the WebSocket transport passes neither and always uses
+  `NetworkStream`.
+- Socket I/O modes (`SocketIoMode`, #38): `NetworkStream` (default; `HoldingNetworkStream` with its
+  `SocketHandleHold`), `Saea` (`SaeaSocketChannel`) and `PollSelect` (`PollSelectSocketChannel`). The two
+  channels implement `ISocketChannel`, which `SocketChannelStream` makes a `Stream`; cancelling an operation
+  disposes the channel (`SocketChannelCancellation`). Close order and wait bounds are an immutable
+  `SocketChannelOptions` passed to the constructor (production: `Default`), and tests watch the channels through
+  its `ISocketChannelObserver`; do not add static switches or test hooks (#844).
 - TLS providers behind `ITlsProvider`/`TlsProviderSelector`: `SslStream` (OS-negotiated protocol,
   TLS 1.2 minimum enforced after handshake, ALPN via runtime probe) and BouncyCastle. Auto selection
   and the fallback rules are in `platform.md`.
@@ -117,6 +128,23 @@ recorded in the PR and in this table.
   of a reused HTTP/1.1 connection borrows that timer (#823); its expiry leads to a retry on a new connection
   under the same deadline, not to a timeout. Expiry of the deadline maps to `UHttpErrorType.Timeout`;
   retry treats it as retryable via `IsRetryable()`.
+
+## WebSocket
+
+- `WebSocketClient` (and `ResilientWebSocketClient` over it) drives the internal `WebSocketConnection`, which gets
+  its stream from an `IWebSocketTransport`: `RawSocketWebSocketTransport` dials with `ConnectionDialer`, then adds
+  the proxy CONNECT tunnel and TLS.
+- `WebSocketConnection` keeps the state (compare-exchange transitions), the stream, the receive loop and the
+  events. Three collaborators own the rest, each stating the owner of its fields:
+  - `WebSocketSendPipeline`: the message lock, then the frame lock, the frame writer, fragmentation and the
+    sent-frame counts.
+  - `WebSocketCloseCoordinator`: the closing handshake, the failure and abort paths, the close status and the one
+    `FinalizeClose` they all reach.
+  - `WebSocketKeepAliveMonitor`: the keep-alive Ping with its Pong deadline, the idle timeout and the activity
+    timestamps; the send and receive paths report to it, and it ends a dead connection through the coordinator.
+- The frame writer, extensions and message assembler are reference-counted (#84): whoever uses them holds a
+  reference, and the last release disposes them, so a `FinalizeClose` on another thread cannot dispose them under
+  a send or receive.
 
 ## Contracts that reviews keep catching
 
@@ -163,6 +191,11 @@ recorded in the PR and in this table.
 - `HttpMetrics`: public fields for `Interlocked`; doubles stored as `long` bits for 32-bit atomicity.
 - `ConcurrencyLimiter`: global permit before per-host permit; releases the global one if the
   per-host acquire fails.
+- HTTP/2 exchanges are pooled (`Http2StreamPool`): one object holds the stream, its response body state
+  (`Http2ExchangeBody`) and queue, and is returned once (#732). It is reached only through an
+  `Http2StreamLease`: a lookup in `Http2ActiveStreams` returns a lease, never the stream, and each response gets
+  its own `Http2ResponseBodySource` handle, which leases by rental generation, so a stale handle sees an ended
+  body instead of the next request.
 - Latin-1: `Encoding.GetEncoding(28591)` cached, with a custom fallback when IL2CPP strips it
   (`Encoding.Latin1` is .NET 5+ only).
 
