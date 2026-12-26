@@ -16,6 +16,28 @@ public sealed class TurboHTTP.RateLimit.ConcurrencyLimiter : System.IDisposable
   public int MaxQueueLength { get; }
   public int MaxTotalConnections { get; }
   public void Dispose()
+public enum TurboHTTP.RateLimit.RateLimitBehavior : int
+  Reject = 0
+  Wait = 1
+public sealed class TurboHTTP.RateLimit.RateLimitExceededException : TurboHTTP.Core.UHttpException
+  public System.Nullable<System.TimeSpan> RetryAfter { get; }
+public sealed class TurboHTTP.RateLimit.RateLimitInterceptor : System.IDisposable, TurboHTTP.Core.IHttpInterceptor
+  public .ctor(TurboHTTP.RateLimit.RateLimitPolicy policy = default)
+  public TurboHTTP.Core.DispatchFunc Wrap(TurboHTTP.Core.DispatchFunc next)
+  public const string ExemptMetadataKey = "turbohttp.ratelimit.exempt"
+  public void Dispose()
+public static class TurboHTTP.RateLimit.RateLimitOptionsExtensions
+  public static TurboHTTP.Core.UHttpClientOptions WithRateLimit(this TurboHTTP.Core.UHttpClientOptions options, TurboHTTP.RateLimit.RateLimitPolicy policy)
+  public static TurboHTTP.Core.UHttpClientOptions WithRateLimit(this TurboHTTP.Core.UHttpClientOptions options, int maxRequests, System.TimeSpan timeWindow)
+public sealed class TurboHTTP.RateLimit.RateLimitPolicy
+  public .ctor(int maxRequests = 60, System.Nullable<System.TimeSpan> timeWindow = default, bool perHost = true, TurboHTTP.RateLimit.RateLimitBehavior behaviorWhenLimited = 0, System.Nullable<System.TimeSpan> maxWaitTime = default, System.Nullable<System.TimeSpan> maxRetryAfterPause = default, System.Func<TurboHTTP.Core.UHttpRequest, string> keySelector = default)
+  public System.Func<TurboHTTP.Core.UHttpRequest, string> KeySelector { get; }
+  public System.TimeSpan MaxRetryAfterPause { get; }
+  public System.TimeSpan MaxWaitTime { get; }
+  public System.TimeSpan TimeWindow { get; }
+  public TurboHTTP.RateLimit.RateLimitBehavior BehaviorWhenLimited { get; }
+  public bool PerHost { get; }
+  public int MaxRequests { get; }
 public enum TurboHTTP.RateLimit.RequestPriority : int
   High = 0
   Low = 2

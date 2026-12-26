@@ -44,6 +44,7 @@ namespace TurboHTTP.Tests.Editor
             ["TurboHTTP.Retry"] = new[] { Tests },
             ["TurboHTTP.JSON"] = new[] { "TurboHTTP.Complete" },
             ["TurboHTTP.Testing"] = new string[0],
+            ["TurboHTTP.Parallel"] = new string[0],
         };
 
         // Not in every build: behind a define or a package, or only in the Editor. Checked when present.

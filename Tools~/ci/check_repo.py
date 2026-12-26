@@ -119,7 +119,7 @@ COMPLETE_REFS = {
     "TurboHTTP.Core", "TurboHTTP.Transport", "TurboHTTP.WebSocket", "TurboHTTP.WebSocket.Transport",
     "TurboHTTP.Unity.WebSocket", "TurboHTTP.Retry", "TurboHTTP.Cache", "TurboHTTP.Auth", "TurboHTTP.Observability",
     "TurboHTTP.Files", "TurboHTTP.Unity", "TurboHTTP.Testing", "TurboHTTP.RateLimit", "TurboHTTP.JSON",
-    "TurboHTTP.Middleware",
+    "TurboHTTP.Middleware", "TurboHTTP.Parallel",
 }
 # Who sees an assembly and when Unity compiles it (#877): name -> (autoReferenced, defineConstraints,
 # includePlatforms, excludePlatforms). PR CI has no Unity, so this mirrors Tests/Editor/ModuleAutoReferenceTests.cs
@@ -150,6 +150,7 @@ ASMDEF_EXPECTED = {
     "TurboHTTP.Middleware": (True, [], [], []),
     "TurboHTTP.PublicSuffix": (False, ["!TURBOHTTP_NO_PUBLIC_SUFFIX_LIST"], [], []),  # on by default, opt-out define (#772)
     "TurboHTTP.Observability": (True, [], [], []),
+    "TurboHTTP.Parallel": (True, [], [], []),
     "TurboHTTP.RateLimit": (True, [], [], []),
     "TurboHTTP.Retry": (True, [], [], []),
     "TurboHTTP.Testing": (False, [], [], []),
@@ -173,7 +174,7 @@ UNSAFE_ALLOWED = {"TurboHTTP.Transport"}
 # Core, Observability, Unity and the Unity/UniTask adapters use the engine and are not listed (#866).
 ENGINE_FREE = {"TurboHTTP.Transport", "TurboHTTP.SecureProtocol", "TurboHTTP.JSON", "TurboHTTP.JSON.SystemTextJson", "TurboHTTP.WebSocket", "TurboHTTP.WebSocket.Transport",
                "TurboHTTP.Auth", "TurboHTTP.Cache", "TurboHTTP.Files", "TurboHTTP.Middleware", "TurboHTTP.RateLimit",
-               "TurboHTTP.Retry", "TurboHTTP.Testing"}
+               "TurboHTTP.Parallel", "TurboHTTP.Retry", "TurboHTTP.Testing"}
 # Shipped code (Runtime/, Editor/) whose namespace is neither its owning assembly's name nor a child of it (#809).
 # Keyed by (file, namespace); each entry needs a reason, and an entry the file no longer declares is reported.
 NAMESPACE_EXCEPTIONS = {

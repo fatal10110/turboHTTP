@@ -56,6 +56,7 @@ namespace TurboHTTP.Tests.Editor
         [TestCase("Observability/TurboHTTP.Observability.asmdef")]
         [TestCase("Files/TurboHTTP.Files.asmdef")]
         [TestCase("RateLimit/TurboHTTP.RateLimit.asmdef")]
+        [TestCase("Parallel/TurboHTTP.Parallel.asmdef")]
         [TestCase("Unity/TurboHTTP.Unity.asmdef")]
         [TestCase("WebSocket/TurboHTTP.WebSocket.asmdef")]
         [TestCase("WebSocket.Transport/TurboHTTP.WebSocket.Transport.asmdef")]
