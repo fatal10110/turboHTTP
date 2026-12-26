@@ -549,19 +549,13 @@ namespace TurboHTTP.Tests.Performance
 
             public void Start(int slot, string url, byte[] upload)
             {
-                UnityWebRequest request;
-                if (upload == null)
-                {
-                    request = UnityWebRequest.Get(url);
-                }
-                else
-                {
-                    request = new UnityWebRequest(url, UnityWebRequest.kHttpVerbPOST)
+                var request = upload == null
+                    ? UnityWebRequest.Get(url)
+                    : new UnityWebRequest(url, UnityWebRequest.kHttpVerbPOST)
                     {
                         uploadHandler = new UploadHandlerRaw(upload),
                         downloadHandler = new DownloadHandlerBuffer()
                     };
-                }
 
                 request.timeout = RequestBoundSeconds;
                 try
@@ -668,6 +662,7 @@ namespace TurboHTTP.Tests.Performance
         private sealed class FrameAllocations : IDisposable
         {
             private readonly bool _valid;
+            // Not readonly: ProfilerRecorder is a mutable struct, and Dispose on a readonly field would act on a copy.
             private ProfilerRecorder _recorder;
 
             internal FrameAllocations()
@@ -845,7 +840,7 @@ namespace TurboHTTP.Tests.Performance
                     row.AllocatedBytesPerRequest.HasValue
                         ? row.AllocatedBytesPerRequest.Value.ToString("F0", CultureInfo.InvariantCulture)
                         : "n/a",
-                    row.TransferBytes * row.RequestsPerSample / (p50 / 1_000_000.0) / (1024.0 * 1024.0)));
+                    (double)row.TransferBytes * row.RequestsPerSample / (p50 / 1_000_000.0) / (1024.0 * 1024.0)));
             }
 
             internal void Compare(string what, Row turbo, Row unityWebRequest)
