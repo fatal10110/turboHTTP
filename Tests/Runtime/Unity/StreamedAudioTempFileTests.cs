@@ -114,13 +114,7 @@ namespace TurboHTTP.Tests.UnityModule
             {
                 if (source.isPlaying)
                 {
-                    var position = source.timeSamples;
-                    if (position > maxPosition)
-                    {
-                        maxPosition = position;
-                        maxPositionAt = AudioSettings.dspTime;
-                    }
-
+                    RecordSample(source.timeSamples, AudioSettings.dspTime, ref maxPosition, ref maxPositionAt);
                     return Time.realtimeSinceStartup > deadline;
                 }
 
@@ -155,6 +149,24 @@ namespace TurboHTTP.Tests.UnityModule
                 "stalled or started late, then stopped early: 1.87 s of audio clock since Play() is not the clip");
             Assert.IsFalse(PlayedToTheEnd(true, 0, 0.02, 2), "never played");
             Assert.IsFalse(PlayedToTheEnd(false, 1.98, 28, 2), "still playing at the deadline");
+
+            var position = 0;
+            var positionAt = 0d;
+            RecordSample(28000, 1.3, ref position, ref positionAt);
+            RecordSample(28000, 1.9, ref position, ref positionAt);
+            RecordSample(0, 1.95, ref position, ref positionAt);
+            Assert.AreEqual(28000, position, "the furthest position is kept");
+            Assert.AreEqual(1.9, positionAt, "a frozen position counts from the last frame that saw it");
+        }
+
+        // A frame that sees the furthest position again moves its time on, so a freeze is not counted as playback.
+        private static void RecordSample(int position, double now, ref int maxPosition, ref double maxPositionAt)
+        {
+            if (position < maxPosition)
+                return;
+
+            maxPosition = position;
+            maxPositionAt = now;
         }
 
         // The last position sampled alone cannot judge the end: one slow frame near the end leaves no sample there
