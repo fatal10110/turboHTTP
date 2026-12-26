@@ -96,6 +96,12 @@ recorded in the PR and in this table.
   disposes the channel (`SocketChannelCancellation`). Close order and wait bounds are an immutable
   `SocketChannelOptions` passed to the constructor (production: `Default`), and tests watch the channels through
   its `ISocketChannelObserver`; do not add static switches or test hooks (#844).
+- A socket operation abandoned while pending is recorded in `AbandonedSocketIo` (`Core.Internal`), which holds
+  back the next socket until it ended, for at most the readonly `SettleTimeout`. A test gives its own bound to one
+  entry through `IAbandonedIoSettleTimeout` on its stream, and to one wait as the argument of
+  `WaitForSettledAsync` (#1957).
+- `TcpConnectionPool` test seams (DNS resolver, TLS provider resolver, proxy cap) are one immutable
+  `TcpConnectionPoolSeams` passed to its internal constructor; the public constructors pass `Default` (#1958).
 - TLS providers behind `ITlsProvider`/`TlsProviderSelector`: `SslStream` (OS-negotiated protocol,
   TLS 1.2 minimum enforced after handshake, ALPN via runtime probe) and BouncyCastle. Auto selection
   and the fallback rules are in `platform.md`.
@@ -107,7 +113,9 @@ recorded in the PR and in this table.
   GOAWAY, drain, idle close and the timer loops. Partial classes: `.ReadLoop` (inbound frames), `.Send`
   (DATA, the control-frame queue), `.Admission` (accepting and counting streams, drain), `.Liveness` (when to
   PING, SETTINGS ACK deadline), `.Timers` and `.IdleClose` (loops that run only while they have work),
-  `.Lifecycle` (resets, stream credit, stall scan, failure, dispose). Its parts hold their own state and state
+  `.Lifecycle` (resets, stream credit, stall scan, failure, dispose) and `.LoopTrace` (test builds only: where
+  the background loops are, for the pool leak check). Failure and dispose cancel the connection token through
+  `CancelConnection`, which never throws, so a throwing callback cannot stop the teardown (#1719). Its parts hold their own state and state
   the owner of each field; those that call back do it through a nested `IHost` interface, so each is tested
   without a connection:
   - `Http2HeaderBlockAssembler`: a field block split over CONTINUATION frames; read loop only.
@@ -115,6 +123,15 @@ recorded in the PR and in this table.
   - `Http2ReceiveWindow`: the connection receive window and buffered bytes; `Interlocked`, credit under its own gate.
   - `Http2AdmissionQueue`: slots under the peer's stream limit; guarded by the connection's `_streamCreateLock`.
   - `Http2LivenessProbe`: the PING in flight and its verdict; `Interlocked`/`Volatile`.
+- Warm HTTP/2 path (#1956): a request that joins an open, direct connection whose SETTINGS the peer
+  acknowledged waits for its response in two transport async frames: `RawSocketTransport.DispatchAsync`, which
+  owns the `RequestDeadline`, and `Http2Connection.AwaitResponseAsync`, which ends the stream's dispatch lifetime
+  and the body hold. In between, `StartFirstAttempt` returns the connection's own task, and
+  `Http2Connection.DispatchAsync` (not `async`) sends in `SendRequestAsync`, a `ValueTask` that allocates nothing
+  when it does not wait. Dials, proxies and repeats have their own methods (`DispatchAttemptAsync`,
+  `DispatchViaProxyAsync`, `RepeatAttemptsAsync`). Keep it so: a layer that only forwards returns the inner task,
+  and a `catch` or `finally` still covers the whole asynchronous operation. `WarmRequestAllocationTests` (.NET 8
+  harness only, it does not run in Unity) holds the bytes of a warm request, HTTP/1.1 included.
 - Proxies: CONNECT tunnels keyed origin × proxy, the proxy host carrying a credential discriminator:
   pool key `tunnel|[cred@]proxyHost:proxyPort:|targetHost:targetPort:s`, HTTP/2 manager key
   `RouteKey.Tunnel(originHost, originPort, [cred@]proxyHost, proxyPort)` (`RouteKey.Direct(host, port)`
