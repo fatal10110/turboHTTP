@@ -15,7 +15,7 @@ Common issues and solutions for TurboHTTP.
 4.  **Mobile:** Mobile networks can be high latency; default timeout increases on mobile (45s), but you may need more.
 5.  **Stalled streamed body:** the request timeout ends when the response headers arrive (over HTTP/2, not before the upload of the request body has ended). Set `UHttpClientOptions.Streaming.StreamingResponseIdleTimeoutMs` to fail a streamed body whose read waits too long (`Timeout`; off by default).
 6.  **Timeout values:** a timeout must be positive up to `Int32.MaxValue` ms, or `Timeout.InfiniteTimeSpan`; zero or a larger value throws `ArgumentOutOfRangeException`.
-7.  **Waiting for a permit:** the request timeout starts in the transport, so it does not cover the wait for a `ConcurrencyInterceptor` permit, and by default that wait has no bound. A request that never starts is queued behind busy hosts: raise the limits, or build a `ConcurrencyLimiter` with `maxQueueLength` and `maxWait` so waiting fails with `LimitExceeded` or `Timeout` ([Interceptors](Modules/Interceptors.md#concurrencyinterceptor)).
+7.  **Waiting for a permit:** the request timeout starts in the transport, so it does not cover the wait for a `ConcurrencyInterceptor` permit, and by default that wait has no bound. A request that never starts is queued behind busy hosts: raise the limits, or build a `ConcurrencyLimiter` with `maxQueueLength` and `maxWait` so waiting fails with `LimitExceeded` or `Timeout` ([Interceptors](Modules/Interceptors.md#concurrencyinterceptor)). The wait of `RateLimitInterceptor` for a token (`RateLimitBehavior.Wait`) is not covered either; each attempt waits at most `maxWaitTime` and at most the request's `Timeout` ([Interceptors](Modules/Interceptors.md#ratelimitinterceptor)).
 
 ### SSL/TLS Handshake Failures
 
@@ -51,6 +51,8 @@ See [Transport](Modules/Transport.md#tls-failures) for how each TLS failure maps
 **Cause:** a buffered response is larger than `UHttpClientOptions.MaxBufferedResponseBodySize`, a body is larger than the HTTP/2 `Http2.MaxResponseBodySize` cap, a decompressed body is larger than the decompression limit, or a `ConcurrencyLimiter` queue (`MaxQueueLength`) is full (the first two were `NetworkError` before, the decompression case `Unknown`). It is not retryable: the same request would exceed the limit again. An HTTP/2 header or trailer list over `Http2.MaxHeaderListSize`, a header or trailer block over the connection's hard limit (from `Http2.MaxDecodedHeaderBytes` and `MaxHeaderListSize`), too many interim (1xx) responses, and a proxy CONNECT reply over a line, header block or interim limit fail with it too.
 
 **Solutions:** raise the limit or read the body with `SendStreamingAsync`. The HTTP/2 interim-response limit and the CONNECT limits are fixed: fix the server or proxy.
+
+**Rate limiter:** a `RateLimitExceededException` (also `LimitExceeded`) is not about a size: `RateLimitInterceptor` found no token and did not send the request. Catch it and try again after its `RetryAfter` (null with `maxRequests: 0`, which admits nothing), or use `RateLimitBehavior.Wait` so the request waits for a token, up to `maxWaitTime` ([Interceptors](Modules/Interceptors.md#ratelimitinterceptor)).
 
 ### Compressed response fails
 

@@ -166,7 +166,7 @@ Every request has a `RequestContext.Timeline` (a list of `TimelineEvent`: `Name`
 | Rate limit | `ConcurrencyAcquire`, `ConcurrencyAcquired`, `ConcurrencyReleased`, `RateLimitAcquired`, `RateLimitWaited` (`waitedMs`), `RateLimitRejected` (`retryAfterMs`, absent when no token will ever come) |
 | Unity mobile | `adaptive.applied`; with background networking `mobile.bg.acquire.start`, `mobile.bg.acquire.success`, `mobile.bg.expired`, `mobile.bg.deferred.enqueued`, `mobile.bg.release` |
 
-`RetrySucceeded` (a retried attempt got a response that is not retried, whatever its status) and `RetryAfterExceedsMaxDelay` are recorded when the dispatch ends: before a buffered response is returned, but possibly after a streamed one is. `RetrySucceeded` is not recorded when the body of a buffered response fails while it is read. `RetryExhausted` is recorded before the last attempt's error or response reaches the caller.
+`RetrySucceeded` (a retried attempt got a response whose status is not in `RetryableStatusCodes`, for example a 200 or a 404) and `RetryAfterExceedsMaxDelay` are recorded when the dispatch ends: before a buffered response is returned, but possibly after a streamed one is. `RetrySucceeded` is not recorded when the body of a buffered response fails while it is read. `RetryExhausted` (the last allowed attempt ended with a retryable error or a status in `RetryableStatusCodes`) is recorded before that attempt's error or response reaches the caller.
 
 `CacheRevalidateKept`: the answer to a validation request was outside 2xx, 404 and 410, so it is forwarded to the caller and the stored entry is kept. `CacheRevalidateValidatorMismatch`: a 304 whose `ETag` does not match the stored entry drops the entry and refetches unconditionally.
 
