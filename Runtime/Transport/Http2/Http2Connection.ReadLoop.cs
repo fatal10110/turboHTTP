@@ -49,10 +49,7 @@ namespace TurboHTTP.Transport.Http2
                     {
                         var frame = frameLease.Frame;
 
-                        // Any inbound frame proves the peer is alive (see RunLivenessCycleAsync).
-                        Interlocked.Increment(ref _inboundFrameCount);
-                        if (_reuseProbeIdleTicks != 0)
-                            RecordInboundActivity();
+                        _liveness.OnFrameReceived();
 
                         if (!_serverPrefaceReceived)
                         {
@@ -209,8 +206,7 @@ namespace TurboHTTP.Transport.Http2
             }
 
             // Validate connection-level flow control (uses full frame length including padding)
-            int connectionRecvWindow = Interlocked.CompareExchange(ref _connectionRecvWindow, 0, 0);
-            if (flowControlledLength > connectionRecvWindow)
+            if (flowControlledLength > _receiveWindow.Available)
                 throw new Http2ProtocolException(Http2ErrorCode.FlowControlError,
                     "DATA exceeds connection receive window");
 
@@ -223,7 +219,7 @@ namespace TurboHTTP.Transport.Http2
                         $"DATA received on stream {frame.StreamId} after END_STREAM");
 
                 // Post-reset DATA still counts against the connection window.
-                Interlocked.Add(ref _connectionRecvWindow, -flowControlledLength);
+                _receiveWindow.Debit(flowControlledLength);
                 QueueConnectionWindowUpdateIfNeeded();
 
                 if (!IsRecentlyResetStream(frame.StreamId))
@@ -288,7 +284,7 @@ namespace TurboHTTP.Transport.Http2
                 }
 
                 // Decrement recv windows (both connection and stream, using full frame length)
-                Interlocked.Add(ref _connectionRecvWindow, -flowControlledLength);
+                _receiveWindow.Debit(flowControlledLength);
                 stream.AdjustRecvWindowSize(-flowControlledLength);
 
                 Http2ResponseBodyEnqueueResult enqueueResult = Http2ResponseBodyEnqueueResult.Accepted;
@@ -423,7 +419,7 @@ namespace TurboHTTP.Transport.Http2
         {
             if (debit != RejectedDataDebit.None)
             {
-                Interlocked.Add(ref _connectionRecvWindow, -flowControlledLength);
+                _receiveWindow.Debit(flowControlledLength);
                 if (debit == RejectedDataDebit.ConnectionAndStream)
                     stream.AdjustRecvWindowSize(-flowControlledLength);
                 QueueConnectionWindowUpdateIfNeeded();
@@ -1084,7 +1080,7 @@ namespace TurboHTTP.Transport.Http2
 
             if (frame.HasFlag(Http2FrameFlags.Ack))
             {
-                OnPingAck(frame.Payload);
+                _liveness.OnPingAck(frame.Payload);
                 return;
             }
 

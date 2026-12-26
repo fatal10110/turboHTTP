@@ -437,7 +437,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
                 var writeLock = (SemaphoreSlim)typeof(Http2Connection).GetField("_writeLock", flags).GetValue(conn);
                 var remoteSettings = (Http2Settings)typeof(Http2Connection).GetField("_remoteSettings", flags).GetValue(conn);
-                var pendingField = typeof(Http2Connection).GetField("_pendingAdmissions", flags);
+                var admissions = (Http2AdmissionQueue)typeof(Http2Connection).GetField("_admissions", flags).GetValue(conn);
 
                 // B reserves the second slot, then waits for the write lock while the peer lowers the
                 // limit to 1 (RFC 9113 Section 5.1.2): opening B would exceed the applied limit.
@@ -447,7 +447,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 {
                     var requestB = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/b"));
                     taskB = conn.SendRequestAsync(requestB, new RequestContext(requestB), cts.Token).AsTask();
-                    await WaitForConditionAsync(() => (int)pendingField.GetValue(conn) == 1, cts.Token);
+                    await WaitForConditionAsync(() => admissions.ReservedCount == 1, cts.Token);
 
                     var payload = BuildSettingsPayload(Http2SettingId.MaxConcurrentStreams, 1);
                     await serverCodec.WriteFrameAsync(new Http2Frame
@@ -470,7 +470,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.AreSame(taskB, first, "the request must be refused, not opened over the lowered limit");
                 var refused = await TestHelpers.AssertThrowsAsync<Http2RetryableRequestException>(() => taskB);
                 Assert.IsTrue(refused.RequestNotProcessed, "an unsent request is replayable for any method");
-                Assert.AreEqual(0, (int)pendingField.GetValue(conn), "the reservation is released");
+                Assert.AreEqual(0, admissions.ReservedCount, "the reservation is released");
 
                 await serverCodec.WriteFrameAsync(BuildResponseHeadersFrame(streamA, 200, endStream: true), cts.Token);
                 using (var responseA = await taskA)

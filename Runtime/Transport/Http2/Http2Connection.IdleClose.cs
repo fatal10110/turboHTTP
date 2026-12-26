@@ -77,7 +77,7 @@ namespace TurboHTTP.Transport.Http2
                 }
 
                 // A request is about to open a stream or waits for a slot: not idle.
-                if (_pendingAdmissions != 0 || _admissionWaiters.Count != 0)
+                if (_admissions.HasRequestsLocked)
                 {
                     wait = _maintenanceInterval;
                     return true;
