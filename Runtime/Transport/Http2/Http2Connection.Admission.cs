@@ -1,4 +1,5 @@
 #pragma warning disable UAL0010, UAL0013 // Unity 6.7 domain-reload analyzer (#1327)
+using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -15,10 +16,32 @@ namespace TurboHTTP.Transport.Http2
         // _admissionWaiters and _pendingAdmissions are guarded by _streamCreateLock. _admissionWaiterCount
         // mirrors the list length (plus a tentative entry during a reservation) through Interlocked, so a
         // stream removal only takes the lock when someone waits.
-        private readonly LinkedList<TaskCompletionSource<bool>> _admissionWaiters =
-            new LinkedList<TaskCompletionSource<bool>>();
+        private readonly LinkedList<AdmissionWaiter> _admissionWaiters = new LinkedList<AdmissionWaiter>();
         private int _pendingAdmissions;
         private int _admissionWaiterCount;
+
+        private static readonly Action<object> s_cancelAdmissionWaiter = static state =>
+        {
+            var node = (LinkedListNode<AdmissionWaiter>)state;
+            node.Value.Connection.CancelAdmissionWaiter(node);
+        };
+
+        /// <summary>
+        /// A queued request. It carries what its cancellation needs, so the callback is static and its state is
+        /// the waiter's list node (#1929).
+        /// </summary>
+        private sealed class AdmissionWaiter : TaskCompletionSource<bool>
+        {
+            public readonly Http2Connection Connection;
+            public readonly CancellationToken Token;
+
+            public AdmissionWaiter(Http2Connection connection, CancellationToken token)
+                : base(TaskCreationOptions.RunContinuationsAsynchronously)
+            {
+                Connection = connection;
+                Token = token;
+            }
+        }
 
         /// <summary>Requests waiting for a stream slot (connection selection, tests and diagnostics).</summary>
         internal int QueuedAdmissionCount => Volatile.Read(ref _admissionWaiterCount);
@@ -167,7 +190,7 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         private ValueTask AcquireStreamSlotAsync(CancellationToken ct)
         {
-            LinkedListNode<TaskCompletionSource<bool>> node;
+            LinkedListNode<AdmissionWaiter> node;
             lock (_streamCreateLock)
             {
                 if (!AcceptsNewStreamsCore())
@@ -189,19 +212,16 @@ namespace TurboHTTP.Transport.Http2
                     ct.ThrowIfCancellationRequested();
                 }
 
-                node = _admissionWaiters.AddLast(
-                    new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously));
+                node = _admissionWaiters.AddLast(new AdmissionWaiter(this, ct));
             }
 
-            return new ValueTask(WaitForStreamSlotAsync(node, ct));
+            return new ValueTask(WaitForStreamSlotAsync(node));
         }
 
-        private async Task WaitForStreamSlotAsync(
-            LinkedListNode<TaskCompletionSource<bool>> node,
-            CancellationToken ct)
+        private async Task WaitForStreamSlotAsync(LinkedListNode<AdmissionWaiter> node)
         {
             bool admitted;
-            using (ct.Register(() => CancelAdmissionWaiter(node, ct), useSynchronizationContext: false))
+            using (node.Value.Token.Register(s_cancelAdmissionWaiter, node, useSynchronizationContext: false))
             {
                 // Completed by PumpAdmissionWaitersLocked (true: slot reserved for us; false: refused)
                 // or cancelled by CancelAdmissionWaiter, exactly one of them.
@@ -212,7 +232,7 @@ namespace TurboHTTP.Transport.Http2
                 throw CreateNotAcceptingException(requestBodyUnused: true);
         }
 
-        private void CancelAdmissionWaiter(LinkedListNode<TaskCompletionSource<bool>> node, CancellationToken ct)
+        private void CancelAdmissionWaiter(LinkedListNode<AdmissionWaiter> node)
         {
             lock (_streamCreateLock)
             {
@@ -223,7 +243,7 @@ namespace TurboHTTP.Transport.Http2
                 Interlocked.Decrement(ref _admissionWaiterCount);
             }
 
-            node.Value.TrySetCanceled(ct);
+            node.Value.TrySetCanceled(node.Value.Token);
         }
 
         /// <summary>

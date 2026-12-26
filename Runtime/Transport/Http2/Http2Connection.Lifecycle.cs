@@ -244,11 +244,50 @@ namespace TurboHTTP.Transport.Http2
         internal void TrackRecentlyResetStream(int streamId)
         {
             long nowTick = _timerClock();
-            _recentlyResetStreams[streamId] = nowTick;
+            RecordRecentlyResetStream(streamId, nowTick);
             StartMaintenance(); // after the entry: maintenance runs until it is pruned
 
-            if (_recentlyResetStreams.Count > RecentlyResetStreamHardLimit)
+            if (RecentlyResetStreamCount > RecentlyResetStreamHardLimit)
                 TrimRecentlyResetStreams(nowTick, enforceHardLimit: true);
+        }
+
+        /// <summary>
+        /// Entries in <see cref="_recentlyResetStreams"/>, without the bucket locks its <c>Count</c> takes
+        /// (#1932). An entry just being added may not count yet: the caller that added it checks the hard limit
+        /// after counting it, so no excess goes unnoticed.
+        /// </summary>
+        internal int RecentlyResetStreamCount => Volatile.Read(ref _recentlyResetStreamCount);
+
+        /// <summary>
+        /// The only insert into <see cref="_recentlyResetStreams"/>. An id recorded again gets the new time and is
+        /// not counted again. The indexer would not tell an update from an insert, which it becomes when a trim
+        /// removes the entry in between; here the update fails then, and the id is added and counted anew.
+        /// </summary>
+        private void RecordRecentlyResetStream(int streamId, long nowTick)
+        {
+            while (!_recentlyResetStreams.TryAdd(streamId, nowTick))
+            {
+                if (_recentlyResetStreams.TryGetValue(streamId, out long recordedTick) &&
+                    _recentlyResetStreams.TryUpdate(streamId, nowTick, recordedTick))
+                {
+                    return;
+                }
+            }
+
+            Interlocked.Increment(ref _recentlyResetStreamCount);
+        }
+
+        /// <summary>
+        /// The only removal from <see cref="_recentlyResetStreams"/>. False when the entry is gone or was recorded
+        /// again since the caller read it: the newer entry stays.
+        /// </summary>
+        internal bool RemoveRecentlyResetStream(KeyValuePair<int, long> entry)
+        {
+            if (!((ICollection<KeyValuePair<int, long>>)_recentlyResetStreams).Remove(entry))
+                return false;
+
+            Interlocked.Decrement(ref _recentlyResetStreamCount);
+            return true;
         }
 
         internal bool IsRecentlyResetStream(int streamId)
@@ -527,13 +566,13 @@ namespace TurboHTTP.Transport.Http2
                 if (!Http2MonotonicClock.HasElapsedMilliseconds(kvp.Value, nowTick, stallTimeoutMs))
                     continue;
 
-                _recentlyResetStreams.TryRemove(kvp.Key, out _);
+                RemoveRecentlyResetStream(kvp);
             }
 
             if (!enforceHardLimit)
                 return;
 
-            int currentCount = _recentlyResetStreams.Count;
+            int currentCount = RecentlyResetStreamCount;
             if (currentCount <= RecentlyResetStreamHardLimit)
                 return;
 
@@ -547,7 +586,7 @@ namespace TurboHTTP.Transport.Http2
 
             oldestEntries.Sort(static (left, right) => left.Value.CompareTo(right.Value));
             for (int i = 0; i < excess && i < oldestEntries.Count; i++)
-                _recentlyResetStreams.TryRemove(oldestEntries[i].Key, out _);
+                RemoveRecentlyResetStream(oldestEntries[i]);
         }
 
         private void FailAllStreams(Exception ex)
