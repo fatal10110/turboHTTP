@@ -85,7 +85,7 @@ namespace TurboHTTP.Tests.WebSocket
         public void CloseStatus_IsPublishedAsOneImmutableHolder()
         {
             const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
-            var type = typeof(WebSocketConnection);
+            var type = typeof(WebSocketCloseCoordinator);
 
             Assert.IsNull(type.GetField("_hasCloseStatus", flags), "A separate has-status flag can be read torn.");
             foreach (var name in new[] { "_closeStatus", "_receivedCloseStatus" })

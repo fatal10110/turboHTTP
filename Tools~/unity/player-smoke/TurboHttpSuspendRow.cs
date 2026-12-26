@@ -214,7 +214,7 @@ public static class TurboHttpSuspendRow
         return text.Replace('\n', ' ').Replace('\r', ' ');
     }
 
-    // Reads WebSocketClient._connection and WebSocketConnection's keep-alive counters (internal, #1132) by
+    // Reads WebSocketClient._connection and its WebSocketKeepAliveMonitor's counters (internal, #1132) by
     // reflection; diagnostics only, so a missing field reads "unknown" instead of failing the row.
     private static string KeepAliveCounters(WebSocketClient client)
     {
@@ -223,17 +223,19 @@ public static class TurboHttpSuspendRow
         {
             var connectionField = typeof(WebSocketClient).GetField("_connection", instance);
             var connection = connectionField?.GetValue(client);
-            var type = connectionField?.FieldType;
-            var grace = type?.GetField("_keepAlivePongGraceWaits", instance);
-            var extensions = type?.GetField("_keepAliveLivenessExtensions", instance);
+            var monitorField = connectionField?.FieldType.GetField("_keepAlive", instance);
+            var monitor = connection == null ? null : monitorField?.GetValue(connection);
+            var type = monitorField?.FieldType;
+            var grace = type?.GetField("_pongGraceWaits", instance);
+            var extensions = type?.GetField("_livenessExtensions", instance);
             var resumed = type?.GetField("s_applicationResumedTimestamp", BindingFlags.Static | BindingFlags.NonPublic);
             // The library's last resume timestamp, set by its own OnApplicationPause(false) listener: after the ready line?
             var readyAt = Interlocked.Read(ref s_readyAt);
             var signal = resumed == null ? "unknown"
                 : readyAt == 0 ? "n/a"
                 : (long)resumed.GetValue(null) >= readyAt ? "yes" : "no";
-            return "grace-waits=" + Counter(grace, connection) +
-                " liveness-extensions=" + Counter(extensions, connection) + " resume-signal=" + signal;
+            return "grace-waits=" + Counter(grace, monitor) +
+                " liveness-extensions=" + Counter(extensions, monitor) + " resume-signal=" + signal;
         }
         catch (Exception ex)
         {
@@ -241,9 +243,9 @@ public static class TurboHttpSuspendRow
         }
     }
 
-    private static string Counter(FieldInfo field, object connection)
+    private static string Counter(FieldInfo field, object monitor)
     {
-        return field == null || connection == null ? "unknown" : ((long)field.GetValue(connection)).ToString();
+        return field == null || monitor == null ? "unknown" : ((long)field.GetValue(monitor)).ToString();
     }
 
     // The client's error and close events (raised on library threads).
