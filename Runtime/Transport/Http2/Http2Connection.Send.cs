@@ -433,11 +433,13 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         private int TryTakeStreamCredit(int streamId)
         {
-            if (!TryAcquireActiveStream(streamId, out var stream))
+            if (!_activeStreams.TryLease(streamId, out var lease))
                 return 0;
 
-            try
+            // Released outside the queue lock: releasing the last reference returns the stream to the pool.
+            using (lease)
             {
+                var stream = lease.Stream;
                 if (stream.IsRemoteClosed)
                     return 0;
 
@@ -446,11 +448,6 @@ namespace TurboHTTP.Transport.Http2
                     increment = stream.TakeConsumedRecvBytes();
                 stream.AdjustRecvWindowSize(increment);
                 return increment;
-            }
-            finally
-            {
-                // Outside the queue lock: releasing the last reference returns the stream to the pool.
-                stream.ReleaseLease();
             }
         }
 

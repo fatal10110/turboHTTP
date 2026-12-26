@@ -1,7 +1,5 @@
 using System;
-using System.Collections.Concurrent;
 using System.IO;
-using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
@@ -50,9 +48,7 @@ namespace TurboHTTP.Tests.Performance
                 await connection.InitializeAsync(ct);
                 await using var response = await connection.SendStreamingRequestAsync(request, new RequestContext(request), ct);
 
-                var field = typeof(Http2Connection).GetField("_activeStreams", BindingFlags.Instance | BindingFlags.NonPublic) ??
-                    throw new InvalidOperationException("Http2Connection._activeStreams was not found.");
-                var streams = (ConcurrentDictionary<int, Http2Stream>)field.GetValue(connection);
+                var streams = Http2ActiveStreamTable.Of(connection);
                 peer.StartBody(streams[ScriptedPeer.StreamId].ResponseBodySource);
                 return await peer.Result;
             }

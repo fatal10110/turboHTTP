@@ -31,7 +31,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 using var thrown = FirstChanceRecorder.Start();
                 var buffer = new byte[8];
                 Assert.AreEqual(3, await body.Source.ReadAsync(buffer, CancellationToken.None));
-                await AssertEndIsAResultAsync(body.Source.ReadNextChunkAsync(CancellationToken.None).AsTask());
+                await AssertEndIsAResultAsync(body.ReadNextChunkAsync().AsTask());
                 Assert.AreEqual(0, await body.Source.ReadAsync(buffer, CancellationToken.None));
                 Assert.AreEqual(0, await body.Source.ReadAsync(buffer, CancellationToken.None), "the end repeats");
                 thrown.AssertNone();
@@ -54,7 +54,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.AreEqual(0, await pending);
 
                 using var second = new Http2ResponseBodyFixture(idleTimeoutMs);
-                var next = second.Source.ReadNextChunkAsync(CancellationToken.None).AsTask();
+                var next = second.ReadNextChunkAsync().AsTask();
                 Assert.IsFalse(next.IsCompleted, "the wait for a chunk of an empty open body is pending");
 
                 second.Source.Complete();

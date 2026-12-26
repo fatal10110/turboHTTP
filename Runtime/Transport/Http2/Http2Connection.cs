@@ -54,8 +54,7 @@ namespace TurboHTTP.Transport.Http2
         private readonly string _schemeHeader;
 
         // Stream management
-        private readonly ConcurrentDictionary<int, Http2Stream> _activeStreams
-            = new ConcurrentDictionary<int, Http2Stream>();
+        private readonly Http2ActiveStreams _activeStreams;
         // Entries in _activeStreams (OpenStreamCount), Interlocked: raised before a stream is added and lowered
         // after it was removed, by the caller that removed it, so it is never below the table's own count.
         private int _openStreamCount;
@@ -296,6 +295,7 @@ namespace TurboHTTP.Transport.Http2
 
             _stream = stream ?? throw new ArgumentNullException(nameof(stream));
             _codec = new Http2FrameCodec(stream, Http2FrameCodec.ConnectionReadBufferBytes);
+            _activeStreams = new Http2ActiveStreams(this);
             _hpackEncoder = new HpackEncoder();
             _maxHeaderBlockBytes = Math.Min(MaxHeaderBlockBytesCeiling,
                 Math.Max(options.MaxDecodedHeaderBytes, options.MaxHeaderListSize));
