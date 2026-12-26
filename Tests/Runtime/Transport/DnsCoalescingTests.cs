@@ -28,7 +28,8 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 var resolver = new ManualResolver();
-                using var pool = new TcpConnectionPool(TlsBackend.Auto, TimeSpan.FromSeconds(30), resolver.Resolve);
+                using var pool = new TcpConnectionPool(
+                    new TcpConnectionPoolSeams(dnsResolver: resolver.Resolve), dnsTimeout: TimeSpan.FromSeconds(30));
 
                 var first = pool.ResolveDnsAsync("dns.test", CancellationToken.None);
                 var second = pool.ResolveDnsAsync("DNS.test", CancellationToken.None);
@@ -52,7 +53,8 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 var resolver = new ManualResolver();
-                using var pool = new TcpConnectionPool(TlsBackend.Auto, TimeSpan.FromSeconds(30), resolver.Resolve);
+                using var pool = new TcpConnectionPool(
+                    new TcpConnectionPoolSeams(dnsResolver: resolver.Resolve), dnsTimeout: TimeSpan.FromSeconds(30));
 
                 var first = pool.ResolveDnsAsync("dns.test", CancellationToken.None);
                 var second = pool.ResolveDnsAsync("dns.test", CancellationToken.None);
@@ -70,7 +72,8 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 var resolver = new ManualResolver();
-                using var pool = new TcpConnectionPool(TlsBackend.Auto, TimeSpan.FromSeconds(30), resolver.Resolve);
+                using var pool = new TcpConnectionPool(
+                    new TcpConnectionPoolSeams(dnsResolver: resolver.Resolve), dnsTimeout: TimeSpan.FromSeconds(30));
                 using var cancelled = new CancellationTokenSource();
 
                 var first = pool.ResolveDnsAsync("dns.test", cancelled.Token);
@@ -93,7 +96,8 @@ namespace TurboHTTP.Tests.Transport
             {
                 var resolver = new ManualResolver();
                 var delays = new ManualDelays();
-                using var pool = new TcpConnectionPool(TlsBackend.Auto, TimeSpan.FromSeconds(30), resolver.Resolve)
+                using var pool = new TcpConnectionPool(
+                    new TcpConnectionPoolSeams(dnsResolver: resolver.Resolve), dnsTimeout: TimeSpan.FromSeconds(30))
                 {
                     DnsTimeoutDelayHook = delays.Delay
                 };
@@ -133,7 +137,8 @@ namespace TurboHTTP.Tests.Transport
             {
                 var resolver = new ManualResolver();
                 var delays = new ManualDelays();
-                using var pool = new TcpConnectionPool(TlsBackend.Auto, TimeSpan.FromSeconds(30), resolver.Resolve)
+                using var pool = new TcpConnectionPool(
+                    new TcpConnectionPoolSeams(dnsResolver: resolver.Resolve), dnsTimeout: TimeSpan.FromSeconds(30))
                 {
                     DnsTimeoutDelayHook = delays.Delay
                 };

@@ -71,7 +71,8 @@ namespace TurboHTTP.Tests.Transport.Tls
         [Test]
         public void ProxiedHandshake_PlatformFailure_IsRecorded()
         {
-            using var pool = new TcpConnectionPool(_ => PlatformFailingProvider(), TlsBackend.Auto);
+            using var pool = new TcpConnectionPool(
+                new TcpConnectionPoolSeams(tlsProviderResolver: _ => PlatformFailingProvider()));
             var connector = new ProxyConnector(pool, http2ThroughConnectTunnels: false);
             var proxyStream = new DiscardStream("HTTP/1.1 200 Connection Established\r\n\r\n");
 

@@ -290,9 +290,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
                 _ = AcceptLoopAsync(); // ends when Dispose stops the listener
                 Pool = new TcpConnectionPool(
-                    _ => new CountingTlsProvider(this),
-                    TlsBackend.SslStream,
-                    maxConnectionsPerHost);
+                    new TcpConnectionPoolSeams(tlsProviderResolver: _ => new CountingTlsProvider(this)),
+                    tlsBackend: TlsBackend.SslStream, maxConnectionsPerHost: maxConnectionsPerHost);
                 Transport = new RawSocketTransport(
                     Pool,
                     TlsBackend.SslStream,

@@ -243,7 +243,9 @@ namespace TurboHTTP.Tests.Transport.Http1
                 using var stream = new TunnelScriptStream(
                     Ascii("HTTP/1.1 200 Connection Established\r\nContent-Length: 5\r\n\r\n" + serverHello));
                 using var transport = new RawSocketTransport(
-                    new TcpConnectionPool(_ => new PassThroughTlsProvider(), TlsBackend.SslStream),
+                    new TcpConnectionPool(
+                        new TcpConnectionPoolSeams(tlsProviderResolver: _ => new PassThroughTlsProvider()),
+                        tlsBackend: TlsBackend.SslStream),
                     TlsBackend.SslStream);
 
                 var result = await transport.EstablishConnectTunnelAsync(

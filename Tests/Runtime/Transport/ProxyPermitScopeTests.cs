@@ -71,7 +71,8 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var proxy = new ListeningServer();
-                using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1, maxConnectionsPerProxy: 2);
+                using var pool = new TcpConnectionPool(
+                    new TcpConnectionPoolSeams(maxConnectionsPerProxy: 2), maxConnectionsPerHost: 1);
 
                 using var a = await AcquireTunnel(pool, proxy.Port, "a.example");
                 var pendingB = AcquireTunnel(pool, proxy.Port, "b.example");
@@ -96,7 +97,8 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var proxy = new ListeningServer();
-                using var pool = new TcpConnectionPool(maxConnectionsPerHost: 4, maxConnectionsPerProxy: 1);
+                using var pool = new TcpConnectionPool(
+                    new TcpConnectionPoolSeams(maxConnectionsPerProxy: 1), maxConnectionsPerHost: 4);
 
                 var a = await AcquireTunnel(pool, proxy.Port, "a.example");
                 a.ReturnToPool();
@@ -115,7 +117,8 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var proxy = new ListeningServer();
-                using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1, maxConnectionsPerProxy: 1);
+                using var pool = new TcpConnectionPool(
+                    new TcpConnectionPoolSeams(maxConnectionsPerProxy: 1), maxConnectionsPerHost: 1);
 
                 var a = await AcquireTunnel(pool, proxy.Port, "a.example");
                 using (var cts = new CancellationTokenSource())
@@ -151,7 +154,8 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var proxy = new ListeningServer();
-                using var pool = new TcpConnectionPool(maxConnectionsPerHost: 1, maxConnectionsPerProxy: 1);
+                using var pool = new TcpConnectionPool(
+                    new TcpConnectionPoolSeams(maxConnectionsPerProxy: 1), maxConnectionsPerHost: 1);
 
                 using var tunnel = await AcquireTunnel(pool, proxy.Port, "a.example");
 
@@ -180,7 +184,8 @@ namespace TurboHTTP.Tests.Transport
 
             Assert.AreEqual(32, TcpConnectionPool.DefaultMaxConnectionsPerProxy);
             Assert.Throws<ArgumentOutOfRangeException>(
-                () => new TcpConnectionPool(maxConnectionsPerHost: 1, maxConnectionsPerProxy: 0));
+                () => new TcpConnectionPool(
+                    new TcpConnectionPoolSeams(maxConnectionsPerProxy: 0), maxConnectionsPerHost: 1));
         }
 
         /// <summary>A loopback listener that accepts and holds connections without reading.</summary>

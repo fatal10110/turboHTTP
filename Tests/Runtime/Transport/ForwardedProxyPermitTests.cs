@@ -65,7 +65,8 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var proxy = new ForwardProxy();
-                var pool = new TcpConnectionPool(maxConnectionsPerHost: 4, maxConnectionsPerProxy: 1);
+                var pool = new TcpConnectionPool(
+                    new TcpConnectionPoolSeams(maxConnectionsPerProxy: 1), maxConnectionsPerHost: 4);
                 using var client = CreateClient(pool, proxy.Port);
                 using var cts = new CancellationTokenSource();
 

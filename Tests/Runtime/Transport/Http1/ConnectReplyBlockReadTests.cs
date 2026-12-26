@@ -174,7 +174,9 @@ namespace TurboHTTP.Tests.Transport.Http1
             if (stack == Stack.Http)
             {
                 using var transport = new RawSocketTransport(
-                    new TcpConnectionPool(_ => new PassThroughTlsProvider(), TlsBackend.SslStream),
+                    new TcpConnectionPool(
+                        new TcpConnectionPoolSeams(tlsProviderResolver: _ => new PassThroughTlsProvider()),
+                        tlsBackend: TlsBackend.SslStream),
                     TlsBackend.SslStream);
                 var settings = user == null
                     ? null

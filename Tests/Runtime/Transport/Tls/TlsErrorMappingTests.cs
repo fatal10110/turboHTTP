@@ -153,12 +153,11 @@ namespace TurboHTTP.Tests.Transport.Tls
                 int port = ((IPEndPoint)listener.LocalEndpoint).Port;
                 int resolverCalls = 0;
                 using var pool = new TcpConnectionPool(
-                    backend =>
+                    new TcpConnectionPoolSeams(tlsProviderResolver: backend =>
                     {
                         Interlocked.Increment(ref resolverCalls);
                         throw new TlsHandshakeException(TlsFailureCategory.Configuration, "backend missing");
-                    },
-                    TlsBackend.BouncyCastle);
+                    }), tlsBackend: TlsBackend.BouncyCastle);
 
                 var tls = AssertAsync.ThrowsAsync<TlsHandshakeException>(async () =>
                 {

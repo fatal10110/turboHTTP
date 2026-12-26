@@ -4,6 +4,7 @@ using System.IO;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.Tests.Transport
 {
@@ -14,7 +15,7 @@ namespace TurboHTTP.Tests.Transport
     /// <see cref="EndRead(int)"/>, <see cref="EndRead(string)"/> or <see cref="FailRead"/>. Writes succeed
     /// and are discarded.
     /// </summary>
-    internal sealed class AbandonedReadStream : Stream
+    internal sealed class AbandonedReadStream : Stream, IAbandonedIoSettleTimeout
     {
         private readonly object _gate = new object();
         private readonly Queue<byte[]> _answers = new Queue<byte[]>();
@@ -29,6 +30,12 @@ namespace TurboHTTP.Tests.Transport
             foreach (var answer in answers)
                 _answers.Enqueue(Encoding.ASCII.GetBytes(answer));
         }
+
+        /// <summary>
+        /// The settle bound of the entries that reads abandoned on this stream create (#1957); null keeps the
+        /// production bound.
+        /// </summary>
+        public TimeSpan? SettleTimeout { get; set; }
 
         /// <summary>Completes once the next pending read started.</summary>
         public Task ReadPending

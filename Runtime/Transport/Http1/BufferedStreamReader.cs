@@ -615,7 +615,7 @@ namespace TurboHTTP.Transport.Http1
 
             // Recorded before the caller sees the cancellation, so its next socket waits for this
             // read (#369). A completion that already ran left Entry.Ended: end the entry at once.
-            var entry = AbandonedSocketIo.Begin();
+            var entry = AbandonedSocketIo.Begin(AbandonedSocketIo.SettleTimeoutOf(_stream));
             if (Interlocked.CompareExchange(ref _abandonedBodyRead, entry, null) != null)
                 entry.End();
 

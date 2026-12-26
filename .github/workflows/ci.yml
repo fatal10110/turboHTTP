@@ -58,7 +58,13 @@ jobs:
       - name: Install actionlint and ripgrep
         run: |
           sudo apt-get install -y --no-install-recommends ripgrep
-          bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12 "$RUNNER_TEMP"
+          # Retries a transient 5xx or a connection failure (#1963). The script goes to a file first: bash
+          # does not report a failure inside <(...). Its own curl of the release archive has no retry and
+          # pipes into tar, so it takes the same options from a .curlrc; fail keeps an error body out of tar.
+          curl -sSfL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/download-actionlint.bash" \
+            https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash
+          printf '%s\n' fail 'retry = 5' retry-all-errors > "$RUNNER_TEMP/.curlrc"
+          CURL_HOME="$RUNNER_TEMP" bash "$RUNNER_TEMP/download-actionlint.bash" 1.7.12 "$RUNNER_TEMP"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
       - name: Check

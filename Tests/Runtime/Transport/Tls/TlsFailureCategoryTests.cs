@@ -164,7 +164,8 @@ namespace TurboHTTP.Tests.Transport.Tls
                 var failure = new TlsHandshakeException(category, "TLS handshake failed: detail " + category);
                 var provider = new ThrowingTlsProvider(failure);
 
-                var ex = SendThroughTransport(new TcpConnectionPool(_ => provider), TlsBackend.Auto, port);
+                var ex = SendThroughTransport(new TcpConnectionPool(
+                    new TcpConnectionPoolSeams(tlsProviderResolver: _ => provider)), TlsBackend.Auto, port);
 
                 Assert.AreEqual(expected, ex.HttpError.Type, ex.ToString());
                 Assert.IsFalse(ex.HttpError.IsRetryable());
