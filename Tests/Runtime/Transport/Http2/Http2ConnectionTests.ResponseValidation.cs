@@ -98,7 +98,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         [TestCase("", "")]
         public void DescribePeerFieldName_KeepsOnlyVisibleAscii(string name, string expected)
         {
-            Assert.AreEqual(expected, Http2Connection.DescribePeerFieldName(name));
+            Assert.AreEqual(expected, Http2ResponseHeadValidator.DescribePeerFieldName(name));
         }
 
         [Test]
@@ -106,13 +106,13 @@ namespace TurboHTTP.Tests.Transport.Http2
         {
             // Not a [TestCase] argument: IL2CPP drops a trailing NUL from an attribute string; a NUL in a
             // method-body literal survives (#1514, #321).
-            Assert.AreEqual(":??", Http2Connection.DescribePeerFieldName(":é" + (char)0));
+            Assert.AreEqual(":??", Http2ResponseHeadValidator.DescribePeerFieldName(":é" + (char)0));
         }
 
         [Test]
         public void DescribePeerFieldName_LongName_IsTruncated()
         {
-            string described = Http2Connection.DescribePeerFieldName(":" + new string('a', 5000));
+            string described = Http2ResponseHeadValidator.DescribePeerFieldName(":" + new string('a', 5000));
             Assert.LessOrEqual(described.Length, 40);
             StringAssert.StartsWith(":aaa", described);
             StringAssert.EndsWith("...", described);

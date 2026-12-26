@@ -154,32 +154,14 @@ namespace TurboHTTP.Transport.Http2
         private int _resourcesDisposed;
         private static readonly TimeSpan DefaultSettingsAckTimeout = TimeSpan.FromSeconds(5);
 
-        // Field-block reception (RFC 9113 Section 4.3, 6.10). Owned by the single ReadLoopAsync task:
-        // HEADERS/PUSH_PROMISE + CONTINUATION frames are contiguous on the wire, so at most one block
-        // is open per connection. It accumulates here, independent of _activeStreams, so a block for a
-        // closed, cancelled or reset stream is still HPACK-decoded and the dynamic table stays in sync.
-        // _continuationStreamId is the stream of the open block (0 = none).
-        private int _continuationStreamId;
-        private byte[] _headerBlockBuffer; // rented per multi-frame block, returned at END_HEADERS or loop exit
-        private int _headerBlockLength;
-        private int _headerBlockContinuationCount;
-        private bool _headerBlockEndStream;
-        private bool _headerBlockIsPushPromise;
-
-        // CONTINUATION flood bounds (RFC 9113 Section 10.5.1). Exceeding either is ENHANCE_YOUR_CALM.
-        // The frame-count floor is raised when the byte limit needs more full-size frames (#681).
-        internal const int MaxContinuationFramesPerHeaderBlock = 128;
+        // The field block split over CONTINUATION frames that is being received, if any, with its limits and
+        // its pooled buffer. Owned by the single ReadLoopAsync task, which releases it when it exits.
+        private readonly Http2HeaderBlockAssembler _headerBlock;
 
         // Absolute ceiling on one header block (encoded and decoded) and on the advertised
         // SETTINGS_MAX_HEADER_LIST_SIZE, whatever the options say: a peer-controlled size stays bounded
         // even when MaxHeaderListSize or MaxDecodedHeaderBytes is set to int.MaxValue (#681).
         internal const int MaxHeaderBlockBytesCeiling = 4 * 1024 * 1024;
-
-        // Hard limit on one header block, encoded (buffered) and decoded: the larger of
-        // MaxDecodedHeaderBytes and the advertised MaxHeaderListSize, so every list within the advertised
-        // size is accepted and a larger one that fits is only a stream error (#681); never above
-        // MaxHeaderBlockBytesCeiling.
-        private readonly int _maxHeaderBlockBytes;
 
         // Completed once: true by the read loop when the peer acknowledged our SETTINGS, false when the
         // connection failed or was disposed first (FailAllStreams, after _cts was cancelled).
@@ -297,9 +279,14 @@ namespace TurboHTTP.Transport.Http2
             _codec = new Http2FrameCodec(stream, Http2FrameCodec.ConnectionReadBufferBytes);
             _activeStreams = new Http2ActiveStreams(this);
             _hpackEncoder = new HpackEncoder();
-            _maxHeaderBlockBytes = Math.Min(MaxHeaderBlockBytesCeiling,
+            // Hard limit on one header block, encoded (buffered) and decoded: the larger of
+            // MaxDecodedHeaderBytes and the advertised MaxHeaderListSize, so every list within the advertised
+            // size is accepted and a larger one that fits is only a stream error (#681); never above
+            // MaxHeaderBlockBytesCeiling.
+            int maxHeaderBlockBytes = Math.Min(MaxHeaderBlockBytesCeiling,
                 Math.Max(options.MaxDecodedHeaderBytes, options.MaxHeaderListSize));
-            _hpackDecoder = new HpackDecoder(maxDecodedHeaderBytes: _maxHeaderBlockBytes);
+            _hpackDecoder = new HpackDecoder(maxDecodedHeaderBytes: maxHeaderBlockBytes);
+            _headerBlock = new Http2HeaderBlockAssembler(maxHeaderBlockBytes);
             _schemeHeader = "https";
             _localSettings = new Http2Settings(options);
             _streamingSendBufferBytes = streamingOptions.DefaultStreamingSendBufferBytes;

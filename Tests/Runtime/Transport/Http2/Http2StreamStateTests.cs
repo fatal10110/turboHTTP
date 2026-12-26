@@ -8,6 +8,7 @@ using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Tests.Transport.Http2.Helpers;
 using TurboHTTP.Transport.Http2;
+using TurboHTTP.Transport.Internal;
 
 namespace TurboHTTP.Tests.Transport.Http2
 {
@@ -351,7 +352,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                     headers.Add("content-length", value);
             }
 
-            Assert.AreEqual(valid, Http2Connection.TryGetContentLength(headers, out long? length));
+            Assert.AreEqual(valid, ResponseHeadValidator.TryGetContentLength(
+                headers, ResponseFieldProtocol.Http2, out long? length, out _));
             Assert.AreEqual(expected, length);
         }
 

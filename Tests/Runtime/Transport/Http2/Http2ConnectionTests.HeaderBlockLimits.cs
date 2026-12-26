@@ -245,7 +245,7 @@ namespace TurboHTTP.Tests.Transport.Http2
 
             if (cap == HeaderBlockCap.ContinuationCount)
             {
-                for (int i = 0; i <= Http2Connection.MaxContinuationFramesPerHeaderBlock; i++)
+                for (int i = 0; i <= Http2HeaderBlockAssembler.MaxContinuationFrames; i++)
                     await WriteContinuationAsync(codec, streamId, Array.Empty<byte>(), ct);
                 return;
             }
