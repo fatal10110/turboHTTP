@@ -27,7 +27,10 @@ namespace TurboHTTP.Core
     /// </remarks>
     public static class CleartextTrafficPolicy
     {
-#if (UNITY_IOS || UNITY_ANDROID) && !UNITY_EDITOR
+        // The second operand is for CI only (#1917): the Unity-free socket tests run once with the mobile default
+        // (Tools~/unit-tests/run.sh --mobile-cleartext). It can only turn the default off, and needs
+        // UNITY_INCLUDE_TESTS, which no release build has, so a project that sets the define ships unchanged.
+#if ((UNITY_IOS || UNITY_ANDROID) && !UNITY_EDITOR) || (UNITY_INCLUDE_TESTS && TURBOHTTP_TEST_MOBILE_CLEARTEXT)
         private const bool DefaultAllow = false;
 #else
         private const bool DefaultAllow = true;

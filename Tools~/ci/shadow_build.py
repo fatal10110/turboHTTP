@@ -41,7 +41,9 @@ Two more compile-only variants fix who sees test and harness code (#869, #924):
                    InternalsVisibleTo; Tools~/{tls-interop,h2-interop,soak,fuzz} link these DLLs, not the editor ones
   android-release  an Android player without UNITY_INCLUDE_TESTS: what a release build compiles, so a use of the
                    test trust anchors outside their #if fails here; Tools~/unit-tests/Shipped runs tests on these DLLs
---variant all (check.sh --full, CI) includes them.
+--variant all (check.sh --full, CI) includes them, and leaves out one that Tools~/unit-tests/run.sh --mobile-cleartext
+builds for itself (#1917):
+  editor-mobile-cleartext  the editor with the mobile default of AllowCleartext (TURBOHTTP_TEST_MOBILE_CLEARTEXT)
 
 Usage:
   Tools~/ci/shadow_build.py                     # editor variant
@@ -113,6 +115,9 @@ HARNESS_DEFINE = "TURBOHTTP_DEV_HARNESS"
 NO_BOOTSTRAP_DEFINE = "TURBOHTTP_NO_BOOTSTRAP"
 # Set by Unity for every assembly of the Editor and of a test player, never for a release player.
 TEST_DEFINE = "UNITY_INCLUDE_TESTS"
+# Turns the default of AllowCleartext off, as on iOS and Android players (CleartextTrafficPolicy, #1917). It has an
+# effect only together with TEST_DEFINE; only the variant below sets it, for Tools~/unit-tests/run.sh --mobile-cleartext.
+MOBILE_CLEARTEXT_DEFINE = "TURBOHTTP_TEST_MOBILE_CLEARTEXT"
 # Compile-only define variants (#898): name -> (base variant, added defines, removed defines). Every assembly
 # of the base variant is rebuilt with the changed define set into <out>/<name>; analyzers off, no doc
 # snippets, warnings outside the ratchet. Add a define here when code or tests sit behind an opt-in no
@@ -125,6 +130,7 @@ DEFINE_VARIANTS = {
     "editor-no-bootstrap": ("editor", [NO_BOOTSTRAP_DEFINE], []),
     "editor-harness": ("editor", [HARNESS_DEFINE], []),
     "android-release": ("android", [], [TEST_DEFINE]),
+    "editor-mobile-cleartext": ("editor", [MOBILE_CLEARTEXT_DEFINE], []),
 }
 # NuGet packages an opt-in define needs to compile (#898). Unity 2022.3 ships no System.Text.Json; a project
 # that defines TURBOHTTP_USE_SYSTEM_TEXT_JSON adds the DLL itself. Keep the version patched.
@@ -141,7 +147,9 @@ REQUIRED_ASSEMBLIES = {"editor": ["TurboHTTP.Tests.PublicApi", "TurboHTTP.Sample
                        "editor-opt-in": ["TurboHTTP.JSON.SystemTextJson", "TurboHTTP.Tests.JSON.SystemTextJson"],
                        # The registration calls a project without TurboHTTP.Complete makes itself (#874).
                        "editor-no-bootstrap": ["TurboHTTP.Tests.NoBootstrap"]}
-ALL_VARIANTS = list(VARIANTS) + list(DEFINE_VARIANTS)
+# Built only by the run that needs it: it differs from the editor variant in one constant, so --variant all skips it.
+ON_DEMAND_VARIANTS = ["editor-mobile-cleartext"]
+ALL_VARIANTS = [v for v in list(VARIANTS) + list(DEFINE_VARIANTS) if v not in ON_DEMAND_VARIANTS]
 
 DIAG = re.compile(r"^(?P<file>[^(\n]+?)\((?P<line>\d+),\d+\): (?P<kind>warning|error) (?P<rule>[A-Z]+\d+): (?P<msg>.*?)(?: \[[^\]]+\])?$")
 
@@ -523,7 +531,7 @@ def run_variants(variants, asmdefs, dlls, out=OUT, precompiled=None, tests=True,
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--variant", default="editor", choices=ALL_VARIANTS + ["all"])
+    ap.add_argument("--variant", default="editor", choices=ALL_VARIANTS + ON_DEMAND_VARIANTS + ["all"])
     ap.add_argument("--update-baseline", action="store_true")
     ap.add_argument("--no-tests", action="store_true",
                     help="skip the Tests/ asmdefs (for tools that only need the runtime assemblies)")

@@ -1,7 +1,10 @@
 <Project>
   <!-- Keep bin/obj out of the source tree (Tools~/unit-tests) and inside the ignored .build folder. -->
   <PropertyGroup>
-    <BaseIntermediateOutputPath>$(MSBuildThisFileDirectory)../../.build/unit/obj/</BaseIntermediateOutputPath>
-    <BaseOutputPath>$(MSBuildThisFileDirectory)../../.build/unit/bin/</BaseOutputPath>
+    <!-- The mobile-cleartext build (TurboHTTP.UnitTests.csproj) links other DLLs, so it gets its own folder. -->
+    <UnitOutput>$(MSBuildThisFileDirectory)../../.build/unit/</UnitOutput>
+    <UnitOutput Condition="'$(MobileCleartext)' == 'true'">$(MSBuildThisFileDirectory)../../.build/unit-mobile-cleartext/</UnitOutput>
+    <BaseIntermediateOutputPath>$(UnitOutput)obj/</BaseIntermediateOutputPath>
+    <BaseOutputPath>$(UnitOutput)bin/</BaseOutputPath>
   </PropertyGroup>
 </Project>

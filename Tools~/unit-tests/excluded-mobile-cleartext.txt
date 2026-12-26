@@ -1,0 +1,11 @@
+# Fixtures the mobile-cleartext run (run.sh --mobile-cleartext, #1917) leaves out, by fully qualified name; a line
+# covers every test whose name contains it. They still run in the normal unit jobs. Never list a test here because it
+# is refused: that is the defect this run finds, and the fix is the opt-in (Development~/docs/agents/testing.md).
+
+# The tests of the cleartext policy itself. They set AllowCleartext to both values and install their own platform
+# policy, so the default of the build decides nothing they check. MobileCleartext/ and the shipped-build project
+# check the default itself.
+TurboHTTP.Tests.Core.CleartextTrafficPolicyTests
+TurboHTTP.Tests.Transport.Http1.RawSocketTransportCleartextTests
+TurboHTTP.Tests.WebSocket.WebSocketCleartextPolicyTests
+TurboHTTP.Tests.WebSocket.WebSocketConnectionCleartextTests
