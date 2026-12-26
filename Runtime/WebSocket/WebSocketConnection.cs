@@ -26,15 +26,9 @@ namespace TurboHTTP.WebSocket
                 [WebSocketState.Closed] = Array.Empty<WebSocketState>()
             };
 
+        // Owns the send locks, the frame writer, fragmentation and the sent-frame counts.
+        private readonly WebSocketSendPipeline _sendPipeline;
 
-        // Frame-level lock: serialises every frame written through the shared, non-thread-safe frame writer.
-        // Data messages take it per fragment so ping/pong frames can go between fragments (RFC 6455 5.4,
-        // #86). Never disposed: a racing holder or waiter must still be able to release or acquire it (#84).
-        private readonly SemaphoreSlim _sendLock = new SemaphoreSlim(1, 1);
-
-        // Message-level lock, taken before _sendLock: one data message at a time (fragments of two messages
-        // must not interleave, RFC 6455 5.4), and the Close frame never splits a message (5.5.1).
-        private readonly SemaphoreSlim _messageLock = new SemaphoreSlim(1, 1);
         private readonly TaskCompletionSource<WebSocketCloseStatus> _remoteCloseTcs =
             new TaskCompletionSource<WebSocketCloseStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -43,18 +37,16 @@ namespace TurboHTTP.WebSocket
         private int _closeFrameSent;
         private int _finalized;
 
-        // #84: the frame writer, the extensions and the message assembler are used by the send funnel and
+        // #84: the frame writer, the extensions and the message assembler are used by the send pipeline and
         // the receive loop while FinalizeClose can run on any thread (Abort, pong timeout, a failed send).
         // The connection holds one reference until FinalizeClose; each user holds one while it works, and
         // the last release disposes them (TryAcquireResources / ReleaseResources).
         private int _resourceRefCount = 1;
-        private int _controlFramesWaiting;
 
         private Stream _stream;
         private IWebSocketTransport _transport;
         private WebSocketConnectionOptions _options;
         private WebSocketFrameReader _frameReader;
-        private WebSocketFrameWriter _frameWriter;
         private MessageAssembler _messageAssembler;
         private BoundedAsyncQueue<WebSocketMessage> _receiveQueue;
 
@@ -136,6 +128,7 @@ namespace TurboHTTP.WebSocket
         /// <summary>Creates a connection in the <see cref="WebSocketState.None"/> state.</summary>
         public WebSocketConnection()
         {
+            _sendPipeline = new WebSocketSendPipeline(this);
             _diagnostics = new WebSocketDiagnosticsDispatcher(RaiseMetricsUpdated, RaiseConnectionQualityChanged);
         }
 
@@ -214,8 +207,16 @@ namespace TurboHTTP.WebSocket
         /// <summary>Tests only (#1480): the diagnostics dispatcher's current or last worker.</summary>
         internal Task DiagnosticsWorkerTask => _diagnostics.WorkerTask;
 
-        // Tests only (#1136, #1156): the collector, null when metrics are off, and the lock publishing takes.
+        /// <summary>The transport stream frames are written to; null once the connection released it.</summary>
+        internal Stream SendStream => Volatile.Read(ref _stream);
+
+        /// <summary>The negotiated extensions; a sender reads them under its resource reference (#84).</summary>
+        internal IReadOnlyList<IWebSocketExtension> ActiveExtensions => _activeExtensions;
+
+        /// <summary>The collector, null when metrics are off (#1136).</summary>
         internal WebSocketMetricsCollector MetricsCollector => _metrics;
+
+        // Tests only (#1156): the lock publishing takes.
         internal object DiagnosticsSyncRoot => _diagnostics.SyncRoot;
 
         /// <summary>
@@ -362,8 +363,7 @@ namespace TurboHTTP.WebSocket
 
             _transport = transport;
             _options = options;
-            // FragmentationThreshold applies in WriteMessageFramesAsync; the writer's own threshold serves its test helpers.
-            _frameWriter = new WebSocketFrameWriter();
+            _sendPipeline.Open(options);
             _messageAssembler = new MessageAssembler(options.MaxMessageSize, options.MaxFragmentCount);
             _receiveQueue = WebSocketMessageQueue.Create(options);
             // #1135: Abort or Dispose during the connect cancels the transport connect and the handshake
@@ -639,13 +639,12 @@ namespace TurboHTTP.WebSocket
             CancellationToken ct)
         {
             var stream = _stream;
-            var frameWriter = _frameWriter;
-            if (stream == null || frameWriter == null)
+            if (stream == null)
                 return;
 
             try
             {
-                await frameWriter.WriteCloseAsync(
+                await _sendPipeline.WriteHandshakeCloseAsync(
                     stream,
                     closeCode,
                     reason ?? string.Empty,

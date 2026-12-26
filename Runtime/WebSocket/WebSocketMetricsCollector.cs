@@ -50,7 +50,7 @@ namespace TurboHTTP.WebSocket
             }
         }
 
-        public void RecordFrameSent(int byteCount)
+        public void RecordFrameSent(long byteCount)
         {
             lock (_gate)
             {
@@ -87,7 +87,7 @@ namespace TurboHTTP.WebSocket
         /// </returns>
         public bool RecordMessageSent(
             int frameCount,
-            int byteCount,
+            long byteCount,
             int originalSize,
             int compressedSize,
             int messageInterval,
