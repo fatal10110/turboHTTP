@@ -196,6 +196,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   source and one timer, no pool key string per request), and for HTTP/2 requests with common mixed-case header
   names, which are lowercased without a new string. An idle HTTP/2 connection no longer runs its maintenance and
   keep-alive timers (measured on .NET).
+- A request that reuses an HTTP/2 connection allocates about 18 % less: 4,648 to 3,792 bytes for a small GET
+  (ten request headers, an empty 200 response), measured on an optimized .NET 8 build, not on Mono or IL2CPP
+  (#1956).
 
 ### Added
 - `Http2Options.Enabled` (default `true`) keeps a client on HTTP/1.1. A server that answers
@@ -391,6 +394,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   connection rejects that extension's RSV bits.
 - WebSocket: sending a message of about 2 GB no longer aborts the connection after the message was written.
 - WebSocket: when every address of a connect fails, the first failure keeps its original stack trace, as over HTTP.
+- HTTP/2: a cancellation callback on a connection's token that throws (for example one the transport stream
+  registered) no longer stops the connection's disposal or failure handling half way, which could leave requests
+  open and the stream unclosed.
 
 ## [1.1.1] - 2026-12-14
 
