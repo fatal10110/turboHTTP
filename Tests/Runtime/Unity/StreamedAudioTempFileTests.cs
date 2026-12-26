@@ -106,51 +106,65 @@ namespace TurboHTTP.Tests.UnityModule
             source.Play();
 
             var maxPosition = 0;
+            var maxPositionAt = started;
             var stopped = false;
-            var playedSeconds = 0d;
+            var secondsAfterMaxPosition = 0d;
             var deadline = Time.realtimeSinceStartup + 30f;
             yield return new WaitUntil(() =>
             {
                 if (source.isPlaying)
                 {
-                    maxPosition = Math.Max(maxPosition, source.timeSamples);
+                    var position = source.timeSamples;
+                    if (position > maxPosition)
+                    {
+                        maxPosition = position;
+                        maxPositionAt = AudioSettings.dspTime;
+                    }
+
                     return Time.realtimeSinceStartup > deadline;
                 }
 
                 stopped = true;
-                playedSeconds = AudioSettings.dspTime - started;
+                secondsAfterMaxPosition = AudioSettings.dspTime - maxPositionAt;
                 return true;
             });
 
             var fileKept = File.Exists(path);
+            var sampledSeconds = (double)maxPosition / clip.frequency;
             UnityEngine.Object.Destroy(host);
             UnityEngine.Object.Destroy(clip);
 
             if (!stopped && maxPosition == 0)
                 TestRequirements.IgnoreEnvironment("the audio device did not advance");
             Assert.IsTrue(
-                PlayedToTheEnd(stopped, playedSeconds, clipSeconds: 2),
-                $"the clip played to the end: stopped {stopped} after {playedSeconds:F3} s of audio clock, " +
-                $"last sampled position {maxPosition}");
+                PlayedToTheEnd(stopped, sampledSeconds, secondsAfterMaxPosition, clipSeconds: 2),
+                $"the clip played to the end: stopped {stopped}, last sampled position {maxPosition} " +
+                $"({sampledSeconds:F3} s), stop seen {secondsAfterMaxPosition:F3} s of audio clock later");
             Assert.IsTrue(fileKept, "the file was kept while the clip played");
         }
 
         [Test]
         public void EndCheck_PassesAfterASlowFrame_AndFailsAnEarlyStop()
         {
-            Assert.IsTrue(PlayedToTheEnd(true, 2.02, 2), "stopped after the whole clip");
-            Assert.IsTrue(PlayedToTheEnd(true, 3.5, 2), "a slow frame only delays the frame that finds it stopped");
-            Assert.IsFalse(PlayedToTheEnd(true, 1.5, 2), "stopped early");
-            Assert.IsFalse(PlayedToTheEnd(true, 0.02, 2), "never played");
-            Assert.IsFalse(PlayedToTheEnd(false, 30, 2), "still playing at the deadline");
+            Assert.IsTrue(PlayedToTheEnd(true, 1.98, 0.04, 2), "stopped after the whole clip");
+            Assert.IsTrue(PlayedToTheEnd(true, 1.5, 2.0, 2), "a slow frame only delays the frame that finds it stopped");
+            Assert.IsTrue(PlayedToTheEnd(true, 0, 2.5, 2), "a slow first frame left no position sample");
+            Assert.IsFalse(PlayedToTheEnd(true, 1.48, 0.02, 2), "stopped early");
+            Assert.IsFalse(
+                PlayedToTheEnd(true, 28000d / 22050, 0.02, 2),
+                "stalled or started late, then stopped early: 1.87 s of audio clock since Play() is not the clip");
+            Assert.IsFalse(PlayedToTheEnd(true, 0, 0.02, 2), "never played");
+            Assert.IsFalse(PlayedToTheEnd(false, 1.98, 28, 2), "still playing at the deadline");
         }
 
-        // The end is judged by the audio clock between Play() and the first frame that finds the source stopped, not
-        // by the positions sampled once per frame: one slow frame near the end left no sample there (#1942). A slow
-        // frame only lengthens that time; a source that stops early is found stopped before the clip's length.
-        private static bool PlayedToTheEnd(bool stopped, double playedSeconds, double clipSeconds)
+        // The last position sampled alone cannot judge the end: one slow frame near the end leaves no sample there
+        // (#1942). The audio clock from that sample to the first frame that finds the source stopped is added to it.
+        // A slow frame only lengthens that time. Time before the sample does not count, so a stall or a late start
+        // does not hide a source that then stops early.
+        private static bool PlayedToTheEnd(
+            bool stopped, double sampledSeconds, double secondsAfterSample, double clipSeconds)
         {
-            return stopped && playedSeconds >= clipSeconds * 0.9;
+            return stopped && sampledSeconds + secondsAfterSample >= clipSeconds * 0.9;
         }
 
         [UnityTest]
