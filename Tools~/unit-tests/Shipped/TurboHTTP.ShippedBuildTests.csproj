@@ -34,6 +34,8 @@
     <Compile Include="$(RepoRoot)Tests/Runtime/Transport/Tls/ChainValidationTestCertificates.cs" />
     <!-- The Editor-only monitor registration must be absent from a release player (#1060). -->
     <Compile Include="$(RepoRoot)Tests/Runtime/Observability/MonitorRegistrationScopeTests.cs" />
+    <!-- A release player for Android or iOS refuses cleartext by default (#1917). -->
+    <Compile Include="ShippedCleartextDefaultTests.cs" />
     <Compile Include="$(RepoRoot)Tests/Runtime/AssertAsync.cs" />
     <!-- Each mobile bridge exists only for its own platform (#982): the compiled assemblies, and the source guards. -->
     <Compile Include="$(RepoRoot)Tests/Runtime/Unity/MobilePlatformTypesTests.cs" />

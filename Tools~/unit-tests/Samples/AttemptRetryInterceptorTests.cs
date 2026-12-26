@@ -310,7 +310,7 @@ namespace TurboHTTP.Tests.Samples
                 using var server = new ScriptedServer(
                     "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nbusy",
                     "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
-                var options = new UHttpClientOptions();
+                var options = new UHttpClientOptions { AllowCleartext = true };
                 options.Interceptors.Add(new AttemptRetryInterceptor(
                     2, TimeSpan.FromMinutes(2), TimeSpan.Zero, TimeSpan.Zero));
                 using var client = new UHttpClient(options);

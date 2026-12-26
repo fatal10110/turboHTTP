@@ -142,11 +142,11 @@ namespace TurboHTTP.Core
                 if (body.TryDetachBufferedBody(out detachedBody))
                 {
                     detached = true;
-                    ThrowIfOverBufferedLimit(detachedBody.Sequence.Length);
+                    RejectWholeBodyOverBufferedLimit(body, detachedBody.Sequence.Length);
                 }
                 else if (body.TryGetBufferedData(out var data))
                 {
-                    ThrowIfOverBufferedLimit(data.Length);
+                    RejectWholeBodyOverBufferedLimit(body, data.Length);
                     if (!data.IsEmpty)
                     {
                         bufferedBody = new SegmentedBuffer();
@@ -314,9 +314,25 @@ namespace TurboHTTP.Core
             return (int)length;
         }
 
+        /// <summary>
+        /// Applies the cap to a body the source handed over whole. The source saw a successful transfer, so the
+        /// rejection is reported to it (and to the interceptors observing it) as an abort (#1946). The bytes stay
+        /// the collector's to release.
+        /// </summary>
+        private void RejectWholeBodyOverBufferedLimit(IResponseBodySource body, long bufferedBytes)
+        {
+            if (IsOverBufferedLimit(bufferedBytes))
+                ResponseBodyDiscardHelper.AbortQuietly(body);
+
+            ThrowIfOverBufferedLimit(bufferedBytes);
+        }
+
+        private bool IsOverBufferedLimit(long bufferedBytes) =>
+            _maxBodyBytes > 0 && bufferedBytes > _maxBodyBytes;
+
         private void ThrowIfOverBufferedLimit(long bufferedBytes)
         {
-            if (_maxBodyBytes > 0 && bufferedBytes > _maxBodyBytes)
+            if (IsOverBufferedLimit(bufferedBytes))
             {
                 // A local policy limit, not a network failure: the same response exceeds it on every
                 // attempt, so it must not be retryable (#540).
