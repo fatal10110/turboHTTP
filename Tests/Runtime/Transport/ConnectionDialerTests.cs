@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -40,7 +41,10 @@ namespace TurboHTTP.Tests.Transport
                 () => DialAsync(webSocket, RefuseConnectionAsync), Guard);
 
             Assert.AreEqual(SocketError.ConnectionRefused, error.SocketErrorCode);
-            StringAssert.Contains(nameof(RefuseConnectionAsync), error.StackTrace);
+            // An Android IL2CPP player reports empty stack traces (#1940): there is nothing to keep there.
+            var direct = Assert.Throws<SocketException>(ThrowConnectionRefused).StackTrace ?? string.Empty;
+            if (direct.Contains(nameof(ThrowConnectionRefused)))
+                StringAssert.Contains(nameof(ThrowConnectionRefused), error.StackTrace);
         }
 
         [Test]
@@ -215,8 +219,13 @@ namespace TurboHTTP.Tests.Transport
         private static async Task<Socket> RefuseConnectionAsync(IPAddress address, int port, CancellationToken ct)
         {
             await Task.Yield();
-            throw new SocketException((int)SocketError.ConnectionRefused);
+            ThrowConnectionRefused();
+            return null;
         }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ThrowConnectionRefused() =>
+            throw new SocketException((int)SocketError.ConnectionRefused);
 
         private static async Task<Socket> NeverConnectAsync(IPAddress address, int port, CancellationToken ct)
         {
