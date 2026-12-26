@@ -196,9 +196,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   source and one timer, no pool key string per request), and for HTTP/2 requests with common mixed-case header
   names, which are lowercased without a new string. An idle HTTP/2 connection no longer runs its maintenance and
   keep-alive timers (measured on .NET).
-- A request that reuses an HTTP/2 connection allocates about 18 % less: 4,648 to 3,792 bytes for a small GET
-  (ten request headers, an empty 200 response), measured on an optimized .NET 8 build, not on Mono or IL2CPP
-  (#1956).
+- A request that reuses an HTTP/2 connection waits in fewer async layers. A small GET (ten request headers, an
+  empty 200 response) allocates 3,792 bytes, against 4,648 just before this change (#1956). Measured on an
+  optimized .NET 8 build, not on Mono or IL2CPP; 1.1.1 was not measured.
 
 ### Added
 - `Http2Options.Enabled` (default `true`) keeps a client on HTTP/1.1. A server that answers

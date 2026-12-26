@@ -130,8 +130,8 @@ recorded in the PR and in this table.
   `Http2Connection.DispatchAsync` (not `async`) sends in `SendRequestAsync`, a `ValueTask` that allocates nothing
   when it does not wait. Dials, proxies and repeats have their own methods (`DispatchAttemptAsync`,
   `DispatchViaProxyAsync`, `RepeatAttemptsAsync`). Keep it so: a layer that only forwards returns the inner task,
-  and a `catch` or `finally` still covers the whole asynchronous operation. `WarmRequestAllocationTests` holds
-  the bytes of a warm request, HTTP/1.1 included.
+  and a `catch` or `finally` still covers the whole asynchronous operation. `WarmRequestAllocationTests` (.NET 8
+  harness only, it does not run in Unity) holds the bytes of a warm request, HTTP/1.1 included.
 - Proxies: CONNECT tunnels keyed origin × proxy, the proxy host carrying a credential discriminator:
   pool key `tunnel|[cred@]proxyHost:proxyPort:|targetHost:targetPort:s`, HTTP/2 manager key
   `RouteKey.Tunnel(originHost, originPort, [cred@]proxyHost, proxyPort)` (`RouteKey.Direct(host, port)`
