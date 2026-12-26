@@ -146,37 +146,21 @@ namespace TurboHTTP.Transport.Http2
         internal const int MaxConcurrentStreamsBeforeServerSettings = 100;
 
         /// <summary>
-        /// Reserves a stream slot, waiting in FIFO order while the peer's limit is reached. The caller
-        /// owns the reservation and either registers a stream under _streamCreateLock (consuming it) or
-        /// calls <see cref="ReleaseReservedStreamSlot"/>. Throws a not-processed
-        /// <see cref="Http2RetryableRequestException"/> when the connection stops accepting streams.
+        /// Reserves a stream slot and returns null, or queues the request (FIFO) while the peer's limit is reached and
+        /// returns its waiter, which the caller awaits under <see cref="Http2AdmissionQueue.RegisterCancellation"/>:
+        /// true reserves the slot, false refuses the request. The caller owns the reservation and either registers a
+        /// stream under _streamCreateLock (consuming it) or calls <see cref="ReleaseReservedStreamSlot"/>. Throws a
+        /// not-processed <see cref="Http2RetryableRequestException"/> when the connection stopped accepting streams.
         /// </summary>
-        private ValueTask AcquireStreamSlotAsync(CancellationToken ct)
+        private LinkedListNode<Http2AdmissionQueue.Waiter> ReserveStreamSlotOrEnqueue(CancellationToken ct)
         {
-            LinkedListNode<Http2AdmissionQueue.Waiter> node;
             lock (_streamCreateLock)
             {
                 if (!AcceptsNewStreamsCore())
                     throw CreateNotAcceptingException(requestBodyUnused: true);
 
-                node = _admissions.ReserveOrEnqueueLocked(_sendMaxConcurrentStreams, ct);
+                return _admissions.ReserveOrEnqueueLocked(_sendMaxConcurrentStreams, ct);
             }
-
-            return node == null ? default : new ValueTask(WaitForStreamSlotAsync(node));
-        }
-
-        private async Task WaitForStreamSlotAsync(LinkedListNode<Http2AdmissionQueue.Waiter> node)
-        {
-            bool admitted;
-            using (Http2AdmissionQueue.RegisterCancellation(node))
-            {
-                // Completed by PumpAdmissionWaitersLocked (true: slot reserved for us; false: refused)
-                // or cancelled by the token, exactly one of them.
-                admitted = await node.Value.Task.ConfigureAwait(false);
-            }
-
-            if (!admitted)
-                throw CreateNotAcceptingException(requestBodyUnused: true);
         }
 
         /// <summary>

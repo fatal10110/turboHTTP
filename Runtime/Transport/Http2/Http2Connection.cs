@@ -435,7 +435,7 @@ namespace TurboHTTP.Transport.Http2
         /// With <paramref name="omitProxyAuthorization"/> (a request inside a CONNECT tunnel, #834) a caller
         /// <c>Proxy-Authorization</c> is not sent: it is for the proxy, never the origin (RFC 9110 Section 11.7.2).
         /// </summary>
-        public async Task DispatchAsync(
+        public Task DispatchAsync(
             UHttpRequest request,
             IHttpHandler handler,
             RequestContext context,
@@ -444,6 +444,108 @@ namespace TurboHTTP.Transport.Http2
             CancellationToken lifetimeToken = default,
             bool signalExpectationFailedRetry = false,
             bool omitProxyAuthorization = false)
+        {
+            // Two async methods, so that a request sent without waiting (the warm path) allocates only the small frame
+            // that awaits its response, not everything sending needs (#1956).
+            var sending = SendRequestAsync(
+                request,
+                handler,
+                context,
+                ct,
+                callerToken,
+                lifetimeToken,
+                signalExpectationFailedRetry,
+                omitProxyAuthorization);
+            return sending.IsCompletedSuccessfully
+                ? AwaitResponseAsync(sending.Result, null)
+                : AwaitResponseAsync(default, sending.AsTask());
+        }
+
+        /// <summary>
+        /// What <see cref="SendRequestAsync"/> leaves to <see cref="AwaitResponseAsync"/>, which owns it: it ends the
+        /// stream's dispatch lifetime and the body hold. <see cref="Failure"/> is null once the request went out.
+        /// </summary>
+        private readonly struct SentRequest
+        {
+            internal SentRequest(Http2Stream stream, UHttpRequestBody heldContent, DispatchFailure failure)
+            {
+                Stream = stream;
+                HeldContent = heldContent;
+                Failure = failure;
+            }
+
+            /// <summary>Null when the send failed before a stream was opened.</summary>
+            internal Http2Stream Stream { get; }
+
+            internal UHttpRequestBody HeldContent { get; }
+
+            internal DispatchFailure Failure { get; }
+        }
+
+        /// <summary>The exception that ended a dispatch, and how far the request had come. Only failures allocate one.</summary>
+        private sealed class DispatchFailure
+        {
+            /// <summary>A failure while the request was being sent.</summary>
+            internal DispatchFailure(
+                Exception cause,
+                bool headersSent,
+                bool endStreamSent,
+                bool slotReserved,
+                CancellationToken requestToken,
+                CancellationToken callerToken)
+            {
+                Cause = cause;
+                RequestToken = requestToken;
+                CallerToken = callerToken;
+                HeadersSent = headersSent;
+                EndStreamSent = endStreamSent;
+                SlotReserved = slotReserved;
+            }
+
+            /// <summary>
+            /// A failure of the response to a request that went out on <paramref name="stream"/>, whose dispatch
+            /// lifetime the caller holds: the stream still has the request's tokens.
+            /// </summary>
+            internal DispatchFailure(Exception cause, Http2Stream stream)
+                : this(
+                    cause,
+                    headersSent: true,
+                    endStreamSent: true,
+                    slotReserved: false,
+                    stream.RequestCancellationToken,
+                    stream.CallerCancellationToken)
+            {
+            }
+
+            internal Exception Cause { get; }
+
+            /// <summary>The token of the dispatch, which may also carry the deadline and the transport lifetime.</summary>
+            internal CancellationToken RequestToken { get; }
+
+            internal CancellationToken CallerToken { get; }
+
+            internal bool HeadersSent { get; }
+
+            /// <summary>The stream needs no RST_STREAM for the request side: END_STREAM or a reset went out.</summary>
+            internal bool EndStreamSent { get; }
+
+            /// <summary>A stream slot is still reserved for the request.</summary>
+            internal bool SlotReserved { get; }
+        }
+
+        /// <summary>
+        /// Sends the request, body included. An invalid request throws; every later failure is returned in
+        /// <see cref="SentRequest.Failure"/> with what the caller has to clean up.
+        /// </summary>
+        private async ValueTask<SentRequest> SendRequestAsync(
+            UHttpRequest request,
+            IHttpHandler handler,
+            RequestContext context,
+            CancellationToken ct,
+            CancellationToken callerToken,
+            CancellationToken lifetimeToken,
+            bool signalExpectationFailedRetry,
+            bool omitProxyAuthorization)
         {
             context.SetState(TransportBehaviorFlags.SelfDrainsResponseBody, true);
 
@@ -458,7 +560,8 @@ namespace TurboHTTP.Transport.Http2
             bool requestHeadersSent = false;
             bool requestEndStreamSent = false;
             bool slotReserved = false;
-            UHttpRequestBody heldContent = null;
+            bool contentHeld = false;
+            UHttpRequestBody content = null;
 
             try
             {
@@ -469,12 +572,10 @@ namespace TurboHTTP.Transport.Http2
                 // throws, before the upload starts. The body itself is held until this dispatch ends: the
                 // dispatch bridge holds only the body the send started with, and an interceptor may have
                 // replaced it (#1686).
-                var content = request.Content;
-                if (content != null && content.TryHoldForDispatch())
-                    heldContent = content;
+                content = request.Content;
+                contentHeld = content != null && content.TryHoldForDispatch();
                 var bodyWriteMode = RequestBodyFraming.Resolve(content);
                 bool hasBody = shouldWaitForExpectContinue || bodyWriteMode.Kind != RequestBodyWriteKind.None;
-                long contentLengthHeader = RequestBodyFraming.GetContentLengthHeaderValue(request.Method, bodyWriteMode);
                 bool hasRequestTrailers = content != null && content.TrailerProvider != null;
                 var withheldTrailers = request.WithheldTrailerNames;
 
@@ -489,7 +590,22 @@ namespace TurboHTTP.Transport.Http2
                 if (_liveness.IsDueBeforeReuse)
                     await _liveness.ProbeBeforeReuseAsync(ct).ConfigureAwait(false);
 
-                await AcquireStreamSlotAsync(ct).ConfigureAwait(false);
+                var waiter = ReserveStreamSlotOrEnqueue(ct);
+                if (waiter != null)
+                {
+                    // Awaited here: a method of its own would cost every queued request another async frame (#1956).
+                    bool admitted;
+                    using (Http2AdmissionQueue.RegisterCancellation(waiter))
+                    {
+                        // Completed by PumpAdmissionWaitersLocked (true: slot reserved for us; false: refused)
+                        // or cancelled by the token, exactly one of them.
+                        admitted = await waiter.Value.Task.ConfigureAwait(false);
+                    }
+
+                    if (!admitted)
+                        throw CreateNotAcceptingException(requestBodyUnused: true);
+                }
+
                 slotReserved = true;
 
                 // Before HEADERS and outside _writeLock (it opens a file), and after the wait for a slot, in
@@ -559,60 +675,8 @@ namespace TurboHTTP.Transport.Http2
                             ExpectContinueHelper.CanRepeatWithoutExpectation(request));
                     }
 
-                    _headerListScratch.Clear();
-                    _headerListScratch.Add((":method", request.Method.ToUpperString()));
-                    _headerListScratch.Add((":scheme", _schemeHeader));
-                    _headerListScratch.Add((":authority", authority));
-                    _headerListScratch.Add((":path", request.Uri.PathAndQuery ?? "/"));
-
-                    foreach (var field in request.Headers.Fields)
-                    {
-                        var name = field.Name;
-                        var values = field.Values;
-
-                        // content-length is transport-owned (added below), as on HTTP/1.1: a caller
-                        // value that disagrees with the DATA total makes the request malformed.
-                        if (IsHttp2ForbiddenHeader(name) ||
-                            string.Equals(name, "content-length", StringComparison.OrdinalIgnoreCase) ||
-                            (omitProxyAuthorization &&
-                             string.Equals(name, "proxy-authorization", StringComparison.OrdinalIgnoreCase)) ||
-                            (hasRequestTrailers &&
-                             string.Equals(name, "trailer", StringComparison.OrdinalIgnoreCase)))
-                        {
-                            continue;
-                        }
-
-                        if (string.Equals(name, "te", StringComparison.OrdinalIgnoreCase))
-                        {
-                            for (int i = 0; i < values.Count; i++)
-                            {
-                                if (string.Equals(values[i].Trim(), "trailers", StringComparison.OrdinalIgnoreCase))
-                                    _headerListScratch.Add(("te", "trailers"));
-                            }
-                            continue;
-                        }
-
-                        var lowerName = Http2FieldNames.ToLower(name);
-                        for (int i = 0; i < values.Count; i++)
-                            _headerListScratch.Add((lowerName, values[i]));
-                    }
-
-                    if (hasRequestTrailers)
-                        AppendRequestTrailerDeclarationHeader(
-                            _headerListScratch, content.DeclaredTrailerNames, withheldTrailers);
-
-                    if (contentLengthHeader != RequestBodyFraming.NoContentLength)
-                    {
-                        _headerListScratch.Add((
-                            "content-length",
-                            contentLengthHeader.ToString(CultureInfo.InvariantCulture)));
-                    }
-
-                    if (!request.Headers.Contains("user-agent"))
-                        _headerListScratch.Add(("user-agent", ProtocolDefaults.UserAgentProduct));
-
-                    var headerBlock = _hpackEncoder.Encode(_headerListScratch);
-
+                    var headerBlock = EncodeRequestHeaders(
+                        request, authority, content, hasRequestTrailers, withheldTrailers, bodyWriteMode, omitProxyAuthorization);
                     await SendHeadersAsync(streamId, headerBlock, endStream: !hasBody)
                         .ConfigureAwait(false);
                     requestHeadersSent = true;
@@ -696,111 +760,228 @@ namespace TurboHTTP.Transport.Http2
                 }
 
                 context.RecordEvent("TransportH2RequestSent");
-                // Request-scoped cancellation is owned by the stream's cancellation registration, which
-                // faults the stream and emits the best-effort RST_STREAM when the stream is still active.
-                await stream.CompletionTask.ConfigureAwait(false);
+                return new SentRequest(stream, contentHeld ? content : null, failure: null);
             }
-            // One clause without a filter: under IL2CPP a rethrow from an earlier clause of a filtered try
-            // is caught by the next clause (#320).
             catch (Exception ex)
             {
-                // The handler's own OnResponseError threw (#1465): it already had its terminal callback, so
-                // the fault keeps its type up to RawSocketTransport.DispatchAsync, which records
-                // RequestFailed once and surfaces the inner exception without calling the handler again
-                // (#668, architecture.md "Handler callbacks"). Never classified, so never replayed.
-                if (ex is HandlerCallbackException)
-                    throw;
+                return new SentRequest(
+                    stream,
+                    contentHeld ? content : null,
+                    new DispatchFailure(
+                        ex, requestHeadersSent, requestEndStreamSent, slotReserved, ct, callerToken));
+            }
+        }
 
-                // OnResponseStartAsync threw and the handler was not told: its own exception surfaces, and
-                // the caller reports it once (RawSocketTransport: one OnResponseError, one RequestFailed).
-                // Both faults come from the stream's completion, awaited only once the upload has ended.
-                if (ex is Http2Stream.ResponseStartFaultException startFault)
+        /// <summary>
+        /// The rest of a dispatch: awaits the response of a sent request, reports a failure of either part and cleans
+        /// up. <paramref name="sent"/> is ignored when <paramref name="pendingSend"/>, a send that had to wait, is not null.
+        /// </summary>
+        private async Task AwaitResponseAsync(SentRequest sent, Task<SentRequest> pendingSend)
+        {
+            if (pendingSend != null)
+            {
+                // Awaited as a ValueTask only to share the awaiter field with the completion below. Throws for an
+                // invalid request, which left nothing to clean up.
+                await new ValueTask(pendingSend).ConfigureAwait(false);
+#pragma warning disable RS0030 // Completed: Result never blocks.
+                sent = pendingSend.Result;
+#pragma warning restore RS0030
+            }
+
+            try
+            {
+                var failure = sent.Failure;
+                if (failure == null)
                 {
-                    ExceptionDispatchInfo.Capture(startFault.InnerException ?? startFault).Throw();
-                    throw;
+                    try
+                    {
+                        // Request-scoped cancellation is owned by the stream's cancellation registration, which
+                        // faults the stream and emits the best-effort RST_STREAM when the stream is still active.
+                        await sent.Stream.CompletionTask.ConfigureAwait(false);
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        failure = new DispatchFailure(ex, sent.Stream);
+                    }
                 }
 
-                // End the stream on the wire first: that takes it out of the active map, so the read loop
-                // delivers no further frame to it while the outcome is decided below.
-                if (stream != null && requestHeadersSent)
-                {
-                    if (ct.IsCancellationRequested)
-                    {
-                        // The registered callback does the same, but the upload may have seen the token first,
-                        // and leaving here drops a callback that has not run yet. Whichever is first resets the
-                        // stream and, once the response started, fails its body with the token's cause (the
-                        // caller's cancellation, the deadline or a transport dispose, Http2Stream.Cancel).
-                        HandleRequestCancellation(stream, ct);
-                    }
-                    else if (!requestEndStreamSent)
-                    {
-                        stream.AbortRequestBody();
-                        try
-                        {
-                            await ResetStreamIfActiveAsync(streamId, stream, Http2ErrorCode.Cancel)
-                                .ConfigureAwait(false);
-                        }
-                        catch
-                        {
-                            // Best effort only: the underlying connection may already be failing.
-                        }
-                    }
-                }
-
-                // The one decision who hears of the failure: this dispatch (thrown below, then replayed or
-                // reported through OnResponseError) only when the claim succeeds.
-                if (stream != null && !stream.TryClaimUnreportedFailure())
-                {
-                    if (stream.ResponseStarted)
-                    {
-                        // The response started before the upload ended (RFC 9113 Section 8.1) and belongs to the
-                        // handler: OnResponseError is not valid any more (#711, #1696). The failure, whatever it
-                        // is (lost connection, body source, deadline), goes to the response body, which nothing
-                        // else can reach once the stream left the active map (#716). A body that already failed
-                        // or was received completely keeps its outcome.
-                        stream.FaultResponseBody(ClassifyDispatchFailure(ex, stream));
-
-                        // Only the caller's own cancellation still leaves the dispatch, as a cancellation.
-                        callerToken.ThrowIfCancellationRequested();
-                    }
-
-                    // Otherwise Fail already queued OnResponseError for an earlier stream error: whatever ended
-                    // the dispatch since (the faulted 100-continue wait, a DATA write failed by the closing
-                    // connection, the request deadline), throwing it would report the request a second time or
-                    // replay one the caller knows as failed (#1686, #1688).
-                    // The completion says how the callback went: it returned, the handler threw (reported once,
-                    // as above), or a cancellation came before the queued report and is still to be reported
-                    // (OperationCanceledException).
-                    await AwaitHandlerOutcomeAsync(stream).ConfigureAwait(false);
-                    return;
-                }
-
-                // A request cancellation (or a cancel while the connection still runs) leaves unchanged. An
-                // OperationCanceledException raised by the connection token (the connection was failed or
-                // disposed) is a failure, mapped to a network error.
-                bool cancelled = ex is OperationCanceledException &&
-                    (ct.IsCancellationRequested || !_cts.IsCancellationRequested);
-                if (cancelled)
-                    throw;
-
-                throw ClassifyDispatchFailure(ex, stream);
+                await EndFailedDispatchAsync(failure, sent.Stream).ConfigureAwait(false);
             }
             finally
             {
-                if (slotReserved)
+                if (sent.Failure != null && sent.Failure.SlotReserved)
                     ReleaseReservedStreamSlot();
 
+                var stream = sent.Stream;
                 if (stream != null)
                 {
                     if (!stream.ResponseStarted)
-                        RemoveActiveStream(streamId, stream);
+                        RemoveActiveStream(stream.StreamId, stream);
 
                     stream.ReleaseCancellationRegistration();
                     stream.ReleaseDispatchLifetime();
                 }
 
-                heldContent?.ReleaseDispatchHold();
+                sent.HeldContent?.ReleaseDispatchHold();
             }
+        }
+
+        /// <summary>
+        /// Ends a failed dispatch on the wire and decides who hears of it: throws, unless the failure went to the
+        /// response body or the handler was told already.
+        /// </summary>
+        private async Task EndFailedDispatchAsync(DispatchFailure failure, Http2Stream stream)
+        {
+            var ex = failure.Cause;
+            var ct = failure.RequestToken;
+
+            // The handler's own OnResponseError threw (#1465): it already had its terminal callback, so
+            // the fault keeps its type up to RawSocketTransport.DispatchAsync, which records
+            // RequestFailed once and surfaces the inner exception without calling the handler again
+            // (#668, architecture.md "Handler callbacks"). Never classified, so never replayed.
+            if (ex is HandlerCallbackException)
+                ExceptionDispatchInfo.Capture(ex).Throw();
+
+            // OnResponseStartAsync threw and the handler was not told: its own exception surfaces, and
+            // the caller reports it once (RawSocketTransport: one OnResponseError, one RequestFailed).
+            // Both faults come from the stream's completion, awaited only once the upload has ended.
+            if (ex is Http2Stream.ResponseStartFaultException startFault)
+                ExceptionDispatchInfo.Capture(startFault.InnerException ?? startFault).Throw();
+
+            // End the stream on the wire first: that takes it out of the active map, so the read loop
+            // delivers no further frame to it while the outcome is decided below.
+            if (stream != null && failure.HeadersSent)
+            {
+                if (ct.IsCancellationRequested)
+                {
+                    // The registered callback does the same, but the upload may have seen the token first,
+                    // and leaving here drops a callback that has not run yet. Whichever is first resets the
+                    // stream and, once the response started, fails its body with the token's cause (the
+                    // caller's cancellation, the deadline or a transport dispose, Http2Stream.Cancel).
+                    HandleRequestCancellation(stream, ct);
+                }
+                else if (!failure.EndStreamSent)
+                {
+                    stream.AbortRequestBody();
+                    try
+                    {
+                        await ResetStreamIfActiveAsync(stream.StreamId, stream, Http2ErrorCode.Cancel)
+                            .ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // Best effort only: the underlying connection may already be failing.
+                    }
+                }
+            }
+
+            // The one decision who hears of the failure: this dispatch (thrown below, then replayed or
+            // reported through OnResponseError) only when the claim succeeds.
+            if (stream != null && !stream.TryClaimUnreportedFailure())
+            {
+                if (stream.ResponseStarted)
+                {
+                    // The response started before the upload ended (RFC 9113 Section 8.1) and belongs to the
+                    // handler: OnResponseError is not valid any more (#711, #1696). The failure, whatever it
+                    // is (lost connection, body source, deadline), goes to the response body, which nothing
+                    // else can reach once the stream left the active map (#716). A body that already failed
+                    // or was received completely keeps its outcome.
+                    stream.FaultResponseBody(ClassifyDispatchFailure(ex, stream));
+
+                    // Only the caller's own cancellation still leaves the dispatch, as a cancellation.
+                    failure.CallerToken.ThrowIfCancellationRequested();
+                }
+
+                // Otherwise Fail already queued OnResponseError for an earlier stream error: whatever ended
+                // the dispatch since (the faulted 100-continue wait, a DATA write failed by the closing
+                // connection, the request deadline), throwing it would report the request a second time or
+                // replay one the caller knows as failed (#1686, #1688).
+                // The completion says how the callback went: it returned, the handler threw (reported once,
+                // as above), or a cancellation came before the queued report and is still to be reported
+                // (OperationCanceledException).
+                await AwaitHandlerOutcomeAsync(stream).ConfigureAwait(false);
+                return;
+            }
+
+            // A request cancellation (or a cancel while the connection still runs) leaves unchanged. An
+            // OperationCanceledException raised by the connection token (the connection was failed or
+            // disposed) is a failure, mapped to a network error.
+            bool cancelled = ex is OperationCanceledException &&
+                (ct.IsCancellationRequested || !_cts.IsCancellationRequested);
+            if (cancelled)
+                ExceptionDispatchInfo.Capture(ex).Throw();
+
+            throw ClassifyDispatchFailure(ex, stream);
+        }
+
+        /// <summary>
+        /// The HPACK header block of a request (RFC 9113 Section 8.3.1). The caller holds <see cref="_writeLock"/>, which
+        /// guards the encoder and its scratch list, and keeps it until the block is written.
+        /// </summary>
+        private ReadOnlyMemory<byte> EncodeRequestHeaders(
+            UHttpRequest request,
+            string authority,
+            UHttpRequestBody content,
+            bool hasRequestTrailers,
+            IReadOnlyList<string> withheldTrailers,
+            RequestBodyWriteMode bodyWriteMode,
+            bool omitProxyAuthorization)
+        {
+            _headerListScratch.Clear();
+            _headerListScratch.Add((":method", request.Method.ToUpperString()));
+            _headerListScratch.Add((":scheme", _schemeHeader));
+            _headerListScratch.Add((":authority", authority));
+            _headerListScratch.Add((":path", request.Uri.PathAndQuery ?? "/"));
+
+            foreach (var field in request.Headers.Fields)
+            {
+                var name = field.Name;
+                var values = field.Values;
+
+                // content-length is transport-owned (added below), as on HTTP/1.1: a caller
+                // value that disagrees with the DATA total makes the request malformed.
+                if (IsHttp2ForbiddenHeader(name) ||
+                    string.Equals(name, "content-length", StringComparison.OrdinalIgnoreCase) ||
+                    (omitProxyAuthorization &&
+                     string.Equals(name, "proxy-authorization", StringComparison.OrdinalIgnoreCase)) ||
+                    (hasRequestTrailers &&
+                     string.Equals(name, "trailer", StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                if (string.Equals(name, "te", StringComparison.OrdinalIgnoreCase))
+                {
+                    for (int i = 0; i < values.Count; i++)
+                    {
+                        if (string.Equals(values[i].Trim(), "trailers", StringComparison.OrdinalIgnoreCase))
+                            _headerListScratch.Add(("te", "trailers"));
+                    }
+                    continue;
+                }
+
+                var lowerName = Http2FieldNames.ToLower(name);
+                for (int i = 0; i < values.Count; i++)
+                    _headerListScratch.Add((lowerName, values[i]));
+            }
+
+            if (hasRequestTrailers)
+                AppendRequestTrailerDeclarationHeader(
+                    _headerListScratch, content.DeclaredTrailerNames, withheldTrailers);
+
+            long contentLengthHeader = RequestBodyFraming.GetContentLengthHeaderValue(request.Method, bodyWriteMode);
+            if (contentLengthHeader != RequestBodyFraming.NoContentLength)
+            {
+                _headerListScratch.Add((
+                    "content-length",
+                    contentLengthHeader.ToString(CultureInfo.InvariantCulture)));
+            }
+
+            if (!request.Headers.Contains("user-agent"))
+                _headerListScratch.Add(("user-agent", ProtocolDefaults.UserAgentProduct));
+
+            return _hpackEncoder.Encode(_headerListScratch);
         }
 
         /// <summary>
