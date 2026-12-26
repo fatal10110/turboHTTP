@@ -181,11 +181,11 @@ App Store submission requires IPv6 support. TurboHTTP uses standard C# sockets w
 
 #### Target architecture: ARM64 only
 v1.0 supports Android on ARM64 (`arm64-v8a`) only. ARMv7 (`armeabi-v7a`, 32-bit) is not supported in
-this release (#1257). The test suite has run once as a 32-bit process on one ARM64 phone (2026-12-22,
-Unity 2022.3, IL2CPP). It found one failure specific to 32-bit: a cookie with a very large `Max-Age` was
-dropped. The code no longer relies on the exception that was missing there, but the fix has not been run on
-ARMv7 (#1718). No 32-bit-only device has been tested. In **Player Settings > Other Settings > Target
-Architectures**, select **ARM64** and clear **ARMv7** (a new Unity project may have ARMv7 selected).
+this release (#1257). The test suite has run as a 32-bit process on one ARM64 phone (2026-12-22 and
+2026-12-26, Unity 2022.3, IL2CPP). The first run found one failure specific to 32-bit, a dropped cookie with a very
+large `Max-Age`; it is fixed and passes there (#1718). No 32-bit-only device has been tested. In **Player Settings >
+Other Settings > Target Architectures**, select **ARM64** and clear **ARMv7** (a new Unity project may have ARMv7
+selected).
 
 #### Background Networking (experimental, opt-in)
 With the Android Player Settings define `TURBOHTTP_BACKGROUND_NETWORKING`, the build includes

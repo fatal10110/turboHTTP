@@ -221,6 +221,9 @@ namespace TurboHTTP.Tests.Testing
         [Test]
         public void InvalidUtf8_ThatOutgrowsTheParserLimit_IsThePlaceholder()
         {
+            if (IntPtr.Size == 4)
+                Assert.Ignore("[env] The regex of the reference implementation (TreeBodyRedaction) needs more memory for a 16 MiB text than a 32-bit process has.");
+
             // The parser's limit is 16 MiB of the decoded text, where a bad byte takes the three of U+FFFD.
             const int limit = 16 * 1024 * 1024;
             const int bad = 5_000_000;

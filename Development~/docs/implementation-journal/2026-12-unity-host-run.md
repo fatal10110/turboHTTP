@@ -543,3 +543,90 @@ Not run:
   of #717.
 - **iOS and macOS:** no Mac on this host.
 - **Samples:** last run on 2026-12-25.
+
+## 2026-12-26: Android phone (main 7c023a1d)
+
+OnePlus 7 (GM1903), Android 12 / API 31, IL2CPP, Unity 2022.3.62f3. ARMv7 ran as a 32-bit process on this arm64 phone.
+Everything ran from 7c023a1d. From the second ARMv7 run on, one test was skipped on 32-bit, and the suspend rerun used
+the fixed timer of `run-device-tests.sh`; both changes are in the PR of this record.
+
+| Run | Total | Passed | Failed | Skipped | Skip gate |
+| --- | --- | --- | --- | --- | --- |
+| arm64, High | 10610 | 10573 | 12 | 25 | pass (20 of 20) |
+| arm64, Low | 10610 | 10580 | 5 | 25 | pass (20 of 20) |
+| ARMv7, High, in three parts | 10610 | 10588 | 1 | 21 | filtered |
+| ARMv7, Low, in three parts | 10610 | 10585 | 4 | 21 | filtered |
+| ExternalNetwork, arm64 | 55 | 42 | 0 | 13 | filtered |
+| ExternalNetwork, ARMv7 | 55 | 42 | 0 | 13 | filtered |
+| UniTask adapters, arm64 | 15 | 15 | 0 | 0 | filtered |
+| Suspend cycles, arm64 (rerun) | 2 | 2 | 0 | 0 | filtered |
+
+**No full suite counts toward certification.** Both arm64 suites and the Transport part on ARMv7 are flagged
+`STALL SUSPECTED (main thread blocked)`. The 100 MB case of #1724 is no longer the cause: the flags fall in the
+`Http2ConnectionSplitReadTests` fixtures, where many synchronous tests run one after another (main probe up to 91 s on
+High and 95 s on Low), and on ARMv7 also in the `Loop384_*` tests, which the filter of the split selects.
+
+Failures:
+
+| Issue | Tests | Where |
+| --- | --- | --- |
+| #1719 | `+1 ByteArrayPool arrays outstanding` in HTTP/2 connection tests, different tests each run | arm64 High 9, arm64 Low 5, ARMv7 Low 3, ARMv7 High 0 |
+| none | 3 tests that need the internet: the phone was offline. They pass in the arm64 Low run | arm64 High |
+| none | `DeviceSuspendResumeTests` without its driver: an `[Explicit]` test the filter of the split selects | ARMv7 High and Low |
+
+**#1719, first runs with the holder named (#1949).** In all 17 failures the array is the 256-byte buffer of the
+connection's `HpackEncoder`, and the connection is disposed. In 13 it was still out about 5 s after the verdict, 10 s after
+the test. There the connection's resources were not released yet, because at least one background task had not ended: the
+read loop, the maintenance loop or the keep-alive loop. In the other 4 the array came back about 50 ms after the 5 s
+bound. The longest gap between two checks was under 100 ms, so the process was not paused. Why the loops do not end is
+not known.
+
+**ARMv7 no longer fits the whole suite in one process.** Three runs gave no result:
+- **Run 1** crashed (SIGSEGV, null) in
+  `RecordReplayRedactionParityTests.InvalidUtf8_ThatOutgrowsTheParserLimit_IsThePlaceholder`. The decoded stack ends in
+  an array allocation of the regex in `TreeBodyRedaction`, the test's reference implementation, at about 1.3 GB. The
+  package does not contain that code. The test is now skipped on 32-bit.
+- **Run 2** was stopped by the runner: the phone's Settings app was opened, which paused the player.
+- **Run 3** ended near the end of the suite: Unity's allocator ran out of memory under `JsonUtility.ToJson`, at about
+  1.4 GB. The caller is likely the Test Framework sending its results; the symbols of that build were gone. 23 HTTP/2
+  connection tests had failed by then; their messages are lost with the result file.
+
+The suite has 10610 tests, against 7894 on 2026-12-22. The three filters of the split are in testing.md; checked against
+the arm64 result file, they select every test exactly once.
+
+Player smoke, both PASS (h2 rows: download / upload / 100 streams / cancel, in ms):
+
+| Player | PASS / SKIP | h2 rows |
+| --- | --- | --- |
+| `--network` | 9 / 10 | - |
+| `--bouncycastle --network` | 14 / 5 | 939 / 775 / 170 / 1034 |
+
+The first try of both failed only in the example.com rows, because the phone was offline.
+
+**Suspend cycles (#1312):**
+- **First run, not valid:** 0 of 9 cycles froze the process. The `adb shell` call that starts the resume timer on the
+  phone did not return before the timer ended, so it hit its 10 s limit and the driver sent no `kill -STOP`. With
+  `setsid` the call returns at once (136 ms), and the timer still fires.
+- **Rerun:** 9 of 9 cycles froze the process and both tests pass. Real sockets: 4 freezes, the longest 49.8 s, the first
+  GET 200 in 285 to 350 ms, wss echo 4 of 4. Keep-alive: the connection stayed open through 5 resumes, 2 freezes with a
+  Ping outstanding.
+- **#1314:** the held HTTP/2 download failed with `NetworkError` within 3 ms of the resume in 4 of 4 cycles of the rerun.
+  It also failed in 4 of 4 cycles of the first run, where the app was only in the background and never frozen. So the
+  freeze is not needed for the failure. Which side closes the connection is still not established.
+
+By issue, on arm64 High and Low and on ARMv7 High and Low:
+- **#1950:** `TurboHTTP.Tests.RateLimit` 83 of 83 on each.
+- **#1718:** `OverflowingMaxAge_SaturatesToTheFarFuture` passes on each.
+- **#1486, #1519, #1628:** the owner probe and session sweep (16), the symlink tests (11) and the durability and exclusion
+  tests (9) pass on each.
+- **#1812:** the filter of the issue passes: 274 passed and 4 not-selected `[Explicit]` tests on arm64; 278 of 278 on
+  ARMv7, with the `Loop384_*` tests.
+- **#1940:** `LazyStartupTests` 9 of 9 on each.
+
+Not run:
+- **Wi-Fi to cellular (#1284):** the phone had no mobile service when last checked (2026-12-12).
+- **Idle HTTP/2 connection after a silent network drop (#717)** and **the rate limiter across a device sleep (#1950):**
+  they need a test of their own, and the phone does not sleep while it is attached over USB.
+- **ARMv7 player smoke (#1257):** `build-player.sh` has no ARMv7 target.
+- **Allocation per pending SAEA read (#1812)** and **the FileDownloader disk-sync trace (#1628).**
+- **iOS and macOS:** no Mac on this host.

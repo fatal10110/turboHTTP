@@ -303,6 +303,12 @@ A release candidate adds the certification matrix (item 8): the Win64 standalone
    resume is tried for about a minute, then the command that resumes the player is printed. Keep the phone
    unlocked with the screen on and do not touch it during the cycles. The `STALL SUSPECTED` heartbeat lines of
    the frozen cycles are the freezes themselves.
+   `--arch armv7`: the whole suite no longer fits in one 32-bit process (it ran out of memory at about 1.4 GB,
+   2026-12-26). Run it in three parts: `--filter 'TurboHTTP[.]Tests[.]Transport[.]'`,
+   `--filter 'TurboHTTP[.]Tests[.](Performance|Testing|UnityModule|WebSocket)[.]'`, and a third filter that lists every
+   other name after `TurboHTTP.Tests.` in the same form. Take the names from a full result file and check that the
+   three select each test once. A filter also selects `[Explicit]` tests, so `DeviceSuspendResumeTests` fails there
+   without its driver, and the `Loop384_*` tests run.
    The device-only test project (`UNITY_DEVICE_TEST_PROJECT`, never `run-tests.sh`'s `UNITY_TEST_PROJECT`)
    opts into cleartext and points `TMPDIR` at the app cache; neither touches the package. The player
    smoke runs next to it: `'./Tools~/unity/build-player.sh' --target android-il2cpp [--bouncycastle] --run
