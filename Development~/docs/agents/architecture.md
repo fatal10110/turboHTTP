@@ -134,8 +134,11 @@ recorded in the PR and in this table.
 - `WebSocketClient` (and `ResilientWebSocketClient` over it) drives the internal `WebSocketConnection`, which gets
   its stream from an `IWebSocketTransport`: `RawSocketWebSocketTransport` dials with `ConnectionDialer`, then adds
   the proxy CONNECT tunnel and TLS.
-- `WebSocketConnection` keeps the state (compare-exchange transitions), the stream, the receive loop and the
-  events. Three collaborators own the rest, each stating the owner of its fields:
+- `WebSocketConnection` keeps the state (compare-exchange transitions), the stream, the opening handshake, the
+  receive loop, the extensions, the metrics collector, the health monitor and the events (`MetricsUpdated` and
+  `ConnectionQualityChanged` are raised through `WebSocketDiagnosticsDispatcher`, off the loops that produce
+  them). Sending, closing and the keep-alive and idle timers belong to three collaborators, each stating the
+  owner of its fields:
   - `WebSocketSendPipeline`: the message lock, then the frame lock, the frame writer, fragmentation and the
     sent-frame counts.
   - `WebSocketCloseCoordinator`: the closing handshake, the failure and abort paths, the close status and the one
@@ -192,10 +195,11 @@ recorded in the PR and in this table.
 - `ConcurrencyLimiter`: global permit before per-host permit; releases the global one if the
   per-host acquire fails.
 - HTTP/2 exchanges are pooled (`Http2StreamPool`): one object holds the stream, its response body state
-  (`Http2ExchangeBody`) and queue, and is returned once (#732). It is reached only through an
-  `Http2StreamLease`: a lookup in `Http2ActiveStreams` returns a lease, never the stream, and each response gets
-  its own `Http2ResponseBodySource` handle, which leases by rental generation, so a stale handle sees an ended
-  body instead of the next request.
+  (`Http2ExchangeBody`) and queue, and is returned once, when its last reference is released (#732). The
+  dispatch, the response body and the handler callbacks the stream queues hold references of their own and use
+  it directly. Lookups go through an `Http2StreamLease` (`Http2ActiveStreams` returns a lease, never the
+  stream), and so do body handles: each response gets its own `Http2ResponseBodySource`, which leases by rental
+  generation, so a stale handle sees an ended body instead of the next request.
 - Latin-1: `Encoding.GetEncoding(28591)` cached, with a custom fallback when IL2CPP strips it
   (`Encoding.Latin1` is .NET 5+ only).
 
