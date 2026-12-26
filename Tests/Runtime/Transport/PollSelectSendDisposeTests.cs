@@ -27,10 +27,11 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync();
-                var channel = new PollSelectSocketChannel(pair.Client);
-                channel.SetDisposeJoinTimeoutForTest(50);
+                var hooks = new SocketChannelHooks();
+                var channel = new PollSelectSocketChannel(
+                    pair.Client, new SocketChannelOptions(disposeJoinTimeoutMs: 50, observer: hooks));
                 using var watch = new PollThreadWatch();
-                channel.TestHookSendServicing = watch.Hold;
+                hooks.SendServicing = watch.Hold;
 
                 // Not array-backed: the send is queued for the poll thread instead of sent inline,
                 // and the poll thread reads it through GetSpan.
@@ -44,7 +45,7 @@ namespace TurboHTTP.Tests.Transport
 
                     // A receive published after the dispose began fails every pending operation
                     // it may fail; the send the poll thread holds is not one of them.
-                    channel.TestHookBeforePublish = channel.Dispose;
+                    hooks.BeforePublish = channel.Dispose;
                     var receive = channel.ReceiveAsync(new byte[16], 0, 16, CancellationToken.None).AsTask();
                     await AssertEndsAsync(receive, "receive");
 

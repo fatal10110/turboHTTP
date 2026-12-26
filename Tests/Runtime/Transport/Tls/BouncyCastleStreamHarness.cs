@@ -46,13 +46,13 @@ namespace TurboHTTP.Tests.Transport.Tls
         }
 
         /// <summary>A SAEA channel connected to the loopback port; a <see cref="SocketChannelStream"/> over it owns the socket.</summary>
-        public static async Task<SaeaSocketChannel> ConnectSaeaAsync(int port)
+        public static async Task<SaeaSocketChannel> ConnectSaeaAsync(int port, SocketChannelOptions options = null)
         {
             var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             try
             {
                 await socket.ConnectAsync(IPAddress.Loopback, port).ConfigureAwait(false);
-                return new SaeaSocketChannel(socket);
+                return new SaeaSocketChannel(socket, options);
             }
             catch
             {

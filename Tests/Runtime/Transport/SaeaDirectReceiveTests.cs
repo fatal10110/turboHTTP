@@ -19,17 +19,10 @@ namespace TurboHTTP.Tests.Transport
         private static readonly TimeSpan Guard = TimeSpan.FromSeconds(15);
         private const int PooledBufferSize = 16 * 1024;
 
-        private bool _savedOrder;
-
-        [SetUp]
-        public void SetUp()
-        {
-            _savedOrder = SaeaSocketChannel.ShutdownBeforeClose;
-            SaeaSocketChannel.ShutdownBeforeClose = true;
-        }
-
-        [TearDown]
-        public void TearDown() => SaeaSocketChannel.ShutdownBeforeClose = _savedOrder;
+        // The selector platforms' order on every host. The hold is longer than any test here: only the end of
+        // the operation lets a channel close its socket.
+        private static SocketChannelOptions ShutdownFirst(ISocketChannelObserver observer = null) =>
+            new SocketChannelOptions(shutdownBeforeClose: true, holdTimeout: Guard + Guard, observer: observer);
 
         [Test]
         public void ArrayBackedRead_LargerThanThePooledBuffer_IsOneReceive()
@@ -37,7 +30,7 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync();
-                using var stream = new SocketChannelStream(new SaeaSocketChannel(pair.Client));
+                using var stream = new SocketChannelStream(new SaeaSocketChannel(pair.Client, ShutdownFirst()));
                 var payload = Payload(2 * PooledBufferSize);
                 pair.Server.Send(payload);
                 await AbandonedSocketIoTests.WaitUntilAsync(
@@ -62,7 +55,7 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync();
-                using var stream = new SocketChannelStream(new SaeaSocketChannel(pair.Client));
+                using var stream = new SocketChannelStream(new SaeaSocketChannel(pair.Client, ShutdownFirst()));
                 var target = new byte[64];
 
                 var first = stream.ReadAsync(target.AsMemory(), CancellationToken.None);
@@ -85,13 +78,13 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync();
-                var channel = new SaeaSocketChannel(pair.Client);
-                channel.SetDrainTimeoutForTest((int)(Guard + Guard).TotalMilliseconds);
+                var hooks = new SocketChannelHooks();
+                var channel = new SaeaSocketChannel(pair.Client, ShutdownFirst(hooks));
 
                 // The peer's bytes ended the OS wait, but its completion is held back on its own thread.
                 using var receiveMayEnd = new ManualResetEventSlim(false);
                 int ended = 0;
-                channel.TestHookReceiveEnded = _ =>
+                hooks.ReceiveEnded = _ =>
                 {
                     Volatile.Write(ref ended, 1);
                     receiveMayEnd.Wait(Guard);

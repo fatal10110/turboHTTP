@@ -52,7 +52,7 @@ namespace TurboHTTP.Transport.Tcp
     /// <para>
     /// <b>Descriptor lifetime (#384):</b> on selector platforms (kqueue/epoll) the socket is shut
     /// down on dispose and closed only once every submitted operation ended, or at
-    /// <see cref="SocketHandleHold.HoldTimeout"/>. IL2CPP's close does not remove a pending job from
+    /// <see cref="SocketChannelOptions.HoldTimeout"/>. IL2CPP's close does not remove a pending job from
     /// its selector, so a descriptor closed under a pending receive could be reused by the next
     /// socket and its first receive dispatched to the stale job.
     /// </para>
@@ -71,13 +71,9 @@ namespace TurboHTTP.Transport.Tcp
         /// <summary>
         /// Close-first platforms (Windows): how long after <see cref="Dispose"/> closed the socket an in-flight
         /// completion may take before the buffers are given up and leaked (#168). Selector platforms
-        /// hold the descriptor for <see cref="SocketHandleHold.HoldTimeout"/> instead (#384).
+        /// hold the descriptor for <see cref="SocketChannelOptions.HoldTimeout"/> instead (#384).
         /// </summary>
         internal const int DisposeDrainTimeoutMs = 500;
-
-        // Volatile: 1 = shut down, drain, then close (selector platforms end a pending operation on
-        // shutdown); 0 = close first (Windows, SaeaPlatformDetection.CloseAbortsPendingIoFor).
-        private static int s_shutdownBeforeClose = SaeaPlatformDetection.CloseAbortsPendingIo ? 0 : 1;
 
         private static long s_buffersLeakedOnDispose;
 
@@ -89,8 +85,14 @@ namespace TurboHTTP.Transport.Tcp
         private readonly byte[] _recvBuffer;
         private readonly byte[] _sendBuffer;
 
-        // True where a receive into array-backed memory bypasses _recvBuffer (selector platforms). Fixed per channel.
-        private readonly bool _receivesIntoCallerArray;
+        // The dispose order: true (selector platforms) shuts the socket down and closes it only once every
+        // submitted operation ended (#384); false (Windows) closes it first. Where it is true, a receive into
+        // array-backed memory also bypasses _recvBuffer (#845).
+        private readonly bool _shutdownBeforeClose;
+        // How long a dispose waits for an operation still in flight before it gives up on it.
+        private readonly int _releaseBoundMs;
+        // Null in production (#844).
+        private readonly ISocketChannelObserver _observer;
 
         // The current operation's caller memory. Written by the starter before the operation is submitted, then
         // owned by the thread that ends the OS operation; touched only while that thread holds the source's claim.
@@ -117,14 +119,19 @@ namespace TurboHTTP.Transport.Tcp
         private int _released;
         // The fallback bound for an operation that never ends; set by Dispose, disposed on release.
         private Timer _releaseBound;
-        // Test override of the release bound in milliseconds, or -1 for the platform default.
-        private int _boundOverrideMs = -1;
         private int _buffersReleased;
 
-        public SaeaSocketChannel(Socket socket)
+        /// <param name="socket">The connected socket; the channel owns and closes it.</param>
+        /// <param name="options">Null for <see cref="SocketChannelOptions.Default"/>.</param>
+        public SaeaSocketChannel(Socket socket, SocketChannelOptions options = null)
         {
             _socket = socket ?? throw new ArgumentNullException(nameof(socket));
-            _receivesIntoCallerArray = ShutdownBeforeClose;
+            options ??= SocketChannelOptions.Default;
+            _shutdownBeforeClose = options.ShutdownBeforeClose;
+            _releaseBoundMs = _shutdownBeforeClose
+                ? (int)options.HoldTimeout.TotalMilliseconds
+                : options.DisposeDrainTimeoutMs;
+            _observer = options.Observer;
 
             _recvBuffer = ByteArrayPool.Rent(ReceiveBufferSize);
             _sendBuffer = ByteArrayPool.Rent(SendBufferSize);
@@ -141,82 +148,14 @@ namespace TurboHTTP.Transport.Tcp
             _sendSaea.Completed += OnSendCompleted;
         }
 
-        /// <summary>
-        /// Test hook: runs right before the cancellation callback is registered, so a test can
-        /// cancel the token there and make the registration dispose the socket inline (#170).
-        /// </summary>
-        internal Action TestHookBeforeRegister { get; set; }
-
-        /// <summary>
-        /// Test hook: runs on the completing thread when a pending receive ends, with its socket error,
-        /// before the channel marks the receive as ended. <see cref="Dispose"/> cannot close the socket
-        /// on the shutdown-first path until this returned, so a test can check the descriptor's state
-        /// at the exact moment the receive ended (#410).
-        /// </summary>
-        internal Action<SocketError> TestHookReceiveEnded { get; set; }
-
-        /// <summary>
-        /// Test hook: runs on the completing thread right after the channel recorded that a pending
-        /// receive's OS completion arrived, before it resolves the caller. A <see cref="Dispose"/> from
-        /// here leaves the result to the completion, so its socket error stays the cause (#415).
-        /// </summary>
-        internal Action<SocketError> TestHookReceiveCompletionMarked { get; set; }
-
-        /// <summary>
-        /// Test hook: the send counterpart of <see cref="TestHookReceiveEnded"/>; runs on the completing
-        /// thread when a pending send ends, before the channel marks the send as ended (#384).
-        /// </summary>
-        internal Action<SocketError> TestHookSendEnded { get; set; }
-
-        /// <summary>
-        /// Test hook: runs once an operation set its in-flight flag and before it arms its completion
-        /// source (for a send, before every chunk), so a test can dispose the channel inside that window (#384).
-        /// </summary>
-        internal Action TestHookActivated { get; set; }
-
-        /// <summary>
-        /// Test hook: runs on the completing thread once a receive ended with a result, right before the
-        /// channel moves the bytes into the caller's memory, so a test can dispose the channel there (#847).
-        /// </summary>
-        internal Action TestHookBeforeReceiveCopy { get; set; }
-
-        /// <summary>
-        /// Test hook: runs on the completing thread once a send chunk ended with a result, before the
-        /// channel checks the caller's token, so a test can cancel it there (#1526).
-        /// </summary>
-        internal Action TestHookSendResult { get; set; }
-
-        /// <summary>True once <see cref="Dispose"/> returned the pooled buffers (test hook, #168).</summary>
+        /// <summary>True once <see cref="Dispose"/> returned the pooled buffers (tests read it, #168).</summary>
         internal bool BuffersReleased => Volatile.Read(ref _buffersReleased) != 0;
 
         /// <summary>Channels whose Dispose hit the drain bound and leaked their buffers (process-wide).</summary>
         internal static long BuffersLeakedOnDispose => Interlocked.Read(ref s_buffersLeakedOnDispose);
 
-        /// <summary>
-        /// The dispose order: true (selector platforms) shuts the socket down and closes it only once
-        /// every submitted operation ended (#384); false (Windows) closes it first. Tests set it.
-        /// </summary>
-        internal static bool ShutdownBeforeClose
-        {
-            get => Volatile.Read(ref s_shutdownBeforeClose) != 0;
-            set => Volatile.Write(ref s_shutdownBeforeClose, value ? 1 : 0);
-        }
-
-        /// <summary>Test hook: the bound after which a dispose with an operation still in flight gives up waiting for it.</summary>
-        internal void SetDrainTimeoutForTest(int drainTimeoutMs) => Volatile.Write(ref _boundOverrideMs, drainTimeoutMs);
-
-        /// <summary>True once the channel closed its socket and released or gave up its buffers (test hook, #384).</summary>
+        /// <summary>True once the channel closed its socket and released or gave up its buffers (tests read it, #384).</summary>
         internal bool IsReleased => Volatile.Read(ref _released) != 0;
-
-        /// <summary>
-        /// Test hook: marks a receive as submitted to the OS without submitting one, i.e. a
-        /// completion that never fires (#168). Also shortens the drain bound for the test.
-        /// </summary>
-        internal void SimulateStuckReceiveForTest(int drainTimeoutMs)
-        {
-            Volatile.Write(ref _boundOverrideMs, drainTimeoutMs);
-            _recvActive = 1;
-        }
 
         // ── Receive ───────────────────────────────────────────────────────────
 
@@ -256,17 +195,17 @@ namespace TurboHTTP.Transport.Tcp
             bool isPending;
             try
             {
-                TestHookActivated?.Invoke();
+                _observer?.Activated();
                 if (ct.CanBeCanceled)
                 {
-                    TestHookBeforeRegister?.Invoke();
+                    _observer?.BeforeRegister();
                     // Cancellation disposes the channel: the pending receive fails at once, and the
                     // descriptor stays open until the OS operation ended (#384).
                     _recvSource.RegisterCancellation(this);
                 }
 
                 _recvTarget = buffer;
-                _recvDirect = _receivesIntoCallerArray && !buffer.IsEmpty &&
+                _recvDirect = _shutdownBeforeClose && !buffer.IsEmpty &&
                               MemoryMarshal.TryGetArray((ReadOnlyMemory<byte>)buffer, out _);
 
                 claimed = false;
@@ -297,9 +236,9 @@ namespace TurboHTTP.Transport.Tcp
 
         private void OnRecvCompleted(object sender, SocketAsyncEventArgs saea)
         {
-            TestHookReceiveEnded?.Invoke(saea.SocketError);
+            _observer?.ReceiveEnded(saea.SocketError);
             _recvCompleting = 1;
-            TestHookReceiveCompletionMarked?.Invoke(saea.SocketError);
+            _observer?.ReceiveCompletionMarked(saea.SocketError);
             CompleteReceive(saea.SocketError, saea.BytesTransferred);
         }
 
@@ -323,7 +262,7 @@ namespace TurboHTTP.Transport.Tcp
             {
                 try
                 {
-                    TestHookBeforeReceiveCopy?.Invoke();
+                    _observer?.BeforeReceiveCopy();
                     // Cancellation wins over a result too (#1526), and moves nothing into the caller's memory.
                     if (!_recvSource.IsCancellationRequested)
                         count = TakeReceived(bytesTransferred, out failure);
@@ -414,10 +353,10 @@ namespace TurboHTTP.Transport.Tcp
                 bool isPending;
                 try
                 {
-                    TestHookActivated?.Invoke();
+                    _observer?.Activated();
                     if (first && ct.CanBeCanceled)
                     {
-                        TestHookBeforeRegister?.Invoke();
+                        _observer?.BeforeRegister();
                         // One registration for the whole send.
                         _sendSource.RegisterCancellation(this);
                     }
@@ -458,7 +397,7 @@ namespace TurboHTTP.Transport.Tcp
 
         private void OnSendCompleted(object sender, SocketAsyncEventArgs saea)
         {
-            TestHookSendEnded?.Invoke(saea.SocketError);
+            _observer?.SendEnded(saea.SocketError);
             _sendCompleting = 1;
             if (CompleteChunk(saea.SocketError, saea.BytesTransferred))
                 SendChunks(first: false, default);
@@ -480,7 +419,7 @@ namespace TurboHTTP.Transport.Tcp
             var failure = FailureOf(reported, SocketErrorNormalizer.CurrentTable);
             if (failure == null)
             {
-                TestHookSendResult?.Invoke();
+                _observer?.SendResult();
                 _sendRest = _sendRest.Slice(bytesTransferred);
                 // Cancellation wins over the last chunk's result too (#1526): EndSend reports it.
                 if (!_sendRest.IsEmpty && !_sendSource.IsCancellationRequested)
@@ -568,8 +507,7 @@ namespace TurboHTTP.Transport.Tcp
             if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0)
                 return;
 
-            bool shutdownFirst = ShutdownBeforeClose;
-            if (shutdownFirst)
+            if (_shutdownBeforeClose)
             {
                 // Selector platforms (Mono/IL2CPP on kqueue/epoll): shut down now, so the peer sees
                 // the close and a pending receive ends while the descriptor is still open. The
@@ -596,10 +534,7 @@ namespace TurboHTTP.Transport.Tcp
             if (TryRelease())
                 return;
 
-            int boundMs = Volatile.Read(ref _boundOverrideMs);
-            if (boundMs < 0)
-                boundMs = shutdownFirst ? (int)SocketHandleHold.HoldTimeout.TotalMilliseconds : DisposeDrainTimeoutMs;
-            var bound = new Timer(static state => ((SaeaSocketChannel)state).ReleaseAtBound(), this, boundMs, Timeout.Infinite);
+            var bound = new Timer(static state => ((SaeaSocketChannel)state).ReleaseAtBound(), this, _releaseBoundMs, Timeout.Infinite);
             // Interlocked (a full fence): TryRelease sets _released and then reads _releaseBound, so
             // one of the two disposes the timer.
             Interlocked.Exchange(ref _releaseBound, bound);
