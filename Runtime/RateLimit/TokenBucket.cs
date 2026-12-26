@@ -16,7 +16,7 @@ namespace TurboHTTP.RateLimit
     internal sealed class TokenBucket
     {
         /// <summary>
-        /// The end of a pause is waited out, even in reject mode, when it is at most this close. RetryInterceptor sleeps
+        /// The end of a pause is waited out, even by a caller that may not wait, when it is at most this close. RetryInterceptor sleeps
         /// for the same Retry-After, but Task.Delay cuts it to whole milliseconds and the system timer can fire up to
         /// one period (about 16 ms on Windows) before the monotonic clock gets there.
         /// </summary>
@@ -130,10 +130,14 @@ namespace TurboHTTP.RateLimit
         /// <param name="maxWait">Longest wait; zero to refuse instead of waiting.</param>
         /// <param name="cancellationToken">Ends the wait.</param>
         /// <param name="shutdown">Ends the wait too; not looked at unless the call waits.</param>
+        /// <param name="maxPauseWait">
+        /// Longest wait for the end of a pause, when that is all the caller waits for: a token is there for it then.
+        /// </param>
         internal ValueTask<TokenResult> AcquireAsync(
             TimeSpan maxWait,
             CancellationToken cancellationToken,
-            CancellationToken shutdown = default)
+            CancellationToken shutdown = default,
+            TimeSpan maxPauseWait = default)
         {
             if (_capacity == 0)
                 return new ValueTask<TokenResult>(TokenResult.Never);
@@ -142,7 +146,7 @@ namespace TurboHTTP.RateLimit
             while (true)
             {
                 long now = _clock.Ticks;
-                if (!TryAdmit(now, ahead, maxWait.Ticks, out long wait))
+                if (!TryAdmit(now, ahead, maxWait.Ticks, maxPauseWait.Ticks, out long wait))
                     return new ValueTask<TokenResult>(TokenResult.Refused(wait));
                 if (wait == 0)
                     return new ValueTask<TokenResult>(TokenResult.Taken(waited: 0));
@@ -150,7 +154,7 @@ namespace TurboHTTP.RateLimit
                 // The place in the queue and the decision that it is worth waiting there belong together.
                 int seen = Interlocked.CompareExchange(ref _waiters, ahead + 1, ahead);
                 if (seen == ahead)
-                    return WaitAsync(now, wait, maxWait.Ticks, cancellationToken, shutdown);
+                    return WaitAsync(now, wait, maxWait.Ticks, maxPauseWait.Ticks, cancellationToken, shutdown);
                 ahead = seen;
             }
         }
@@ -160,6 +164,7 @@ namespace TurboHTTP.RateLimit
             long started,
             long wait,
             long maxWait,
+            long maxPauseWait,
             CancellationToken cancellationToken,
             CancellationToken shutdown)
         {
@@ -176,7 +181,7 @@ namespace TurboHTTP.RateLimit
                     // Its turn has come. A new pause, an early timer or a lost race can still send it back to sleep.
                     long now = _clock.Ticks;
                     long waited = Math.Max(0, now - started);
-                    if (!TryAdmit(now, 0, maxWait - waited, out wait))
+                    if (!TryAdmit(now, 0, maxWait - waited, maxPauseWait - waited, out wait))
                         return TokenResult.Refused(wait);
                     if (wait == 0)
                         return TokenResult.Taken(waited);
@@ -189,15 +194,20 @@ namespace TurboHTTP.RateLimit
         }
 
         // True with wait 0: a token was taken. True with a wait: it is due then and that is soon enough. False: it is not.
-        private bool TryAdmit(long now, int ahead, long maxWait, out long wait)
+        private bool TryAdmit(long now, int ahead, long maxWait, long maxPauseWait, out long wait)
         {
             while (true)
             {
                 long pauseLeft = Interlocked.Read(ref _pausedUntil) - now;
-                long tokenLeft = Interlocked.Read(ref _fullAt) - _burst + ((ahead + 1L) * _interval) - now;
+                // Tokens are handed out from the end of the pause on, and the bucket holds at most _burst of them then.
+                long fullLeft = Math.Max(Interlocked.Read(ref _fullAt) - now, Math.Max(pauseLeft, 0));
+                long tokenLeft = fullLeft - _burst + ((ahead + 1L) * _interval);
                 wait = Math.Max(pauseLeft, tokenLeft);
                 if (wait > 0)
-                    return wait <= maxWait || (pauseLeft >= tokenLeft && wait <= PauseEndToleranceTicks);
+                {
+                    return wait <= maxWait ||
+                           (pauseLeft >= tokenLeft && wait <= Math.Max(maxPauseWait, PauseEndToleranceTicks));
+                }
 
                 wait = 0;
                 if (TryAcquire(now))

@@ -152,7 +152,7 @@ namespace TurboHTTP.RateLimit
         }
 
         // Explicit, so no default comparer has to be found for the struct at run time (IL2CPP).
-        private sealed class KeyComparer : IEqualityComparer<Key>
+        internal sealed class KeyComparer : IEqualityComparer<Key>
         {
             internal static readonly KeyComparer Instance = new KeyComparer();
 

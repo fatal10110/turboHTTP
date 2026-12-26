@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
@@ -25,7 +26,9 @@ namespace TurboHTTP.RateLimit
     /// <para><b>429 responses:</b> <c>Retry-After</c> pauses the bucket of the request, at most
     /// <see cref="RateLimitPolicy.MaxRetryAfterPause"/>. The response reaches the caller unchanged. When
     /// <c>RetryInterceptor</c> retries the 429 after the same <c>Retry-After</c>, the retry finds the pause over, but it
-    /// still needs a token.</para>
+    /// still needs a token. When the 429 of another request has extended the pause meanwhile, the retry waits for its
+    /// end, also with <see cref="RateLimitBehavior.Reject"/>: at most <see cref="RateLimitPolicy.MaxRetryAfterPause"/>
+    /// and its own timeout.</para>
     /// <para><b>Timeline:</b> <c>RateLimitAcquired</c>; before it <c>RateLimitWaited</c> (<c>waitedMs</c>) when the
     /// request waited; <c>RateLimitRejected</c> (<c>retryAfterMs</c>, absent when no token will ever come).</para>
     /// <para>Clients that share an instance share its buckets.</para>
@@ -40,9 +43,15 @@ namespace TurboHTTP.RateLimit
 
         private const int TooManyRequests = 429;
 
+        private static int s_nextInstanceId;
+
         private readonly RateLimitPolicy _policy;
         private readonly RateLimitClock _clock;
         private readonly TokenBucketStore _buckets;
+
+        // Context state: the TokenBucketStore.Key whose bucket a 429 to this request paused. Per instance, because
+        // another limiter in the pipeline has its own buckets.
+        private readonly string _pausedKeyStateKey;
 
         // Cancelled by Dispose and never disposed: it has no timer, and a request may link to its token at any time.
         private readonly CancellationTokenSource _shutdown = new CancellationTokenSource();
@@ -63,6 +72,8 @@ namespace TurboHTTP.RateLimit
             _policy = policy ?? new RateLimitPolicy();
             _clock = clock;
             _buckets = new TokenBucketStore(_policy, clock, maxTrackedBuckets);
+            _pausedKeyStateKey = "TurboHTTP.RateLimit.PausedKey." +
+                                 Interlocked.Increment(ref s_nextInstanceId).ToString(CultureInfo.InvariantCulture);
         }
 
         /// <summary>Wraps <paramref name="next"/> so each request takes a token before it is sent.</summary>
@@ -81,7 +92,11 @@ namespace TurboHTTP.RateLimit
                 if (!IsExempt(request) && TokenBucketStore.Key.TryCreate(_policy, request, out var key))
                 {
                     cancellationToken.ThrowIfCancellationRequested(); // A cancelled request spends no token.
-                    var result = await AcquireAsync(key, MaxWait(request, context), cancellationToken)
+                    var result = await AcquireAsync(
+                            key,
+                            MaxWait(request, context),
+                            MaxPauseWait(key, request, context),
+                            cancellationToken)
                         .ConfigureAwait(false);
                     if (!result.Acquired)
                         throw Refuse(result, context);
@@ -115,12 +130,14 @@ namespace TurboHTTP.RateLimit
         private async ValueTask<TokenBucket.TokenResult> AcquireAsync(
             TokenBucketStore.Key key,
             TimeSpan maxWait,
+            TimeSpan maxPauseWait,
             CancellationToken cancellationToken)
         {
             var entry = _buckets.Pin(key);
             try
             {
-                return await entry.Bucket.AcquireAsync(maxWait, cancellationToken, _shutdown.Token).ConfigureAwait(false);
+                return await entry.Bucket.AcquireAsync(maxWait, cancellationToken, _shutdown.Token, maxPauseWait)
+                    .ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -137,11 +154,26 @@ namespace TurboHTTP.RateLimit
 
         private TimeSpan MaxWait(UHttpRequest request, RequestContext context)
         {
-            if (_policy.BehaviorWhenLimited == RateLimitBehavior.Reject)
-                return TimeSpan.Zero;
+            return _policy.BehaviorWhenLimited == RateLimitBehavior.Reject
+                ? TimeSpan.Zero
+                : WithinTimeout(_policy.MaxWaitTime, request, context);
+        }
 
+        // A request that got a 429 slept for its own Retry-After. A 429 to another request may have paused the bucket for
+        // longer since; the retry then waits for that too, or every burst of 429s would end in refusals.
+        private TimeSpan MaxPauseWait(in TokenBucketStore.Key key, UHttpRequest request, RequestContext context)
+        {
+            // Only for the bucket of that 429: a redirect hop to another host shares the context.
+            return context.GetState<object>(_pausedKeyStateKey) is TokenBucketStore.Key pausedKey &&
+                   TokenBucketStore.KeyComparer.Instance.Equals(pausedKey, key)
+                ? WithinTimeout(_policy.MaxRetryAfterPause, request, context)
+                : TimeSpan.Zero;
+        }
+
+        private static TimeSpan WithinTimeout(TimeSpan limit, UHttpRequest request, RequestContext context)
+        {
             var timeout = context.GetEffectiveTimeout(request);
-            return timeout > TimeSpan.Zero && timeout < _policy.MaxWaitTime ? timeout : _policy.MaxWaitTime;
+            return timeout > TimeSpan.Zero && timeout < limit ? timeout : limit;
         }
 
         private RateLimitExceededException Refuse(TokenBucket.TokenResult result, RequestContext context)
@@ -154,7 +186,7 @@ namespace TurboHTTP.RateLimit
         }
 
         // By key, not by the bucket the request took its token from: that one may have been evicted since.
-        private void PauseBucket(in TokenBucketStore.Key key, HttpHeaders headers)
+        private void PauseBucket(in TokenBucketStore.Key key, HttpHeaders headers, RequestContext context)
         {
             var retryAfter = RetryAfterField.Parse(headers, _clock);
             if (retryAfter.GetValueOrDefault() <= TimeSpan.Zero || Volatile.Read(ref _disposed) != 0)
@@ -164,6 +196,7 @@ namespace TurboHTTP.RateLimit
             var entry = _buckets.Pin(key);
             entry.Bucket.Pause(pause);
             _buckets.Unpin(entry);
+            context.SetState(_pausedKeyStateKey, key);
         }
 
         private void ThrowIfDisposed()
@@ -208,7 +241,7 @@ namespace TurboHTTP.RateLimit
                 RequestContext context)
             {
                 if (statusCode == TooManyRequests)
-                    _owner.PauseBucket(_key, headers);
+                    _owner.PauseBucket(_key, headers, context);
 
                 return _inner.OnResponseStartAsync(statusCode, headers, body, context);
             }

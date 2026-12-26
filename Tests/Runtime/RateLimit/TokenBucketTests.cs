@@ -156,6 +156,71 @@ namespace TurboHTTP.Tests.RateLimit
             Assert.AreEqual(5, Drain(bucket));
         }
 
+        // The bucket has been full for an hour, but at the end of the pause it holds one token, not an hour of refill.
+        [Test]
+        public void CallersThatCannotBeServedAfterThePause_AreRefusedAtOnce()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var clock = new RateLimitTestClock();
+                var bucket = new TokenBucket(1, OneSecond, clock);
+                clock.Advance(TimeSpan.FromHours(1));
+                bucket.Pause(TimeSpan.FromSeconds(5));
+
+                var calls = new Task<TokenBucket.TokenResult>[100];
+                for (int i = 0; i < calls.Length; i++)
+                    calls[i] = bucket.AcquireAsync(TimeSpan.FromSeconds(10), CancellationToken.None).AsTask();
+
+                // Tokens come after 5, 6, ... 10 s.
+                Assert.AreEqual(6, bucket.WaiterCount);
+                for (int i = 6; i < calls.Length; i++)
+                {
+                    Assert.IsTrue(calls[i].IsCompleted, "call " + i);
+                    Assert.AreEqual(TimeSpan.FromSeconds(11), (await calls[i].ConfigureAwait(false)).RetryAfter);
+                }
+
+                clock.Advance(TimeSpan.FromSeconds(4));
+                for (int i = 0; i < 6; i++)
+                {
+                    clock.Advance(OneSecond);
+                    var result = await calls[i].ConfigureAwait(false);
+                    Assert.IsTrue(result.Acquired);
+                    Assert.AreEqual(TimeSpan.FromSeconds(5 + i), result.Waited);
+                }
+
+                Assert.AreEqual(6, clock.Delays.Length);
+            });
+        }
+
+        // Without a longest wait, the end of a pause is waited out only by callers that get a token then.
+        [TestCase(40, 0)]
+        [TestCase(5000, 5000)]
+        public void EndOfAPause_IsWaitedOut_OnlyForAFreeToken(int pauseMs, int maxPauseWaitMs)
+        {
+            AssertAsync.Run(async () =>
+            {
+                var clock = new RateLimitTestClock();
+                var bucket = new TokenBucket(2, TimeSpan.FromSeconds(2), clock);
+                clock.Advance(TimeSpan.FromHours(1));
+                var pause = TimeSpan.FromMilliseconds(pauseMs);
+                bucket.Pause(pause);
+
+                Task<TokenBucket.TokenResult> Acquire() => bucket.AcquireAsync(
+                    TimeSpan.Zero, CancellationToken.None, default, TimeSpan.FromMilliseconds(maxPauseWaitMs)).AsTask();
+
+                var first = Acquire();
+                var second = Acquire();
+                var third = Acquire();
+
+                Assert.IsTrue(third.IsCompleted);
+                Assert.AreEqual(pause + OneSecond, (await third.ConfigureAwait(false)).RetryAfter);
+                Assert.IsFalse(first.IsCompleted);
+                clock.Advance(pause);
+                Assert.IsTrue((await first.ConfigureAwait(false)).Acquired);
+                Assert.IsTrue((await second.ConfigureAwait(false)).Acquired);
+            });
+        }
+
         [Test]
         public void PauseDuringAWait_SendsTheWaiterBackToSleep()
         {
