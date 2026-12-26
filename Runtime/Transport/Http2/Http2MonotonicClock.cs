@@ -37,16 +37,23 @@ namespace TurboHTTP.Transport.Http2
         /// The delay that covers <paramref name="timestampTicks"/> in whole milliseconds, rounded up: at least 1
         /// and at most what <c>Task.Delay</c> takes, so a longer wait needs another look.
         /// </summary>
-        internal static TimeSpan ToDelay(long timestampTicks) =>
-            TimeSpan.FromMilliseconds(Math.Min(int.MaxValue,
-                Math.Max(1, Math.Ceiling(timestampTicks / TimestampTicksPerMillisecond))));
+        internal static TimeSpan ToDelay(long timestampTicks) => ToDelay(timestampTicks, TimestampTicksPerMillisecond);
 
-        private static long ToTimestampTicks(double milliseconds)
+        /// <summary><see cref="ToDelay(long)"/> at a given clock rate (tests: the rate differs per runtime).</summary>
+        internal static TimeSpan ToDelay(long timestampTicks, double ticksPerMillisecond) =>
+            TimeSpan.FromMilliseconds(Math.Min(int.MaxValue,
+                Math.Max(1, Math.Ceiling(timestampTicks / ticksPerMillisecond))));
+
+        private static long ToTimestampTicks(double milliseconds) =>
+            ToTimestampTicks(milliseconds, TimestampTicksPerMillisecond);
+
+        /// <summary><see cref="ToTimestampTicks(TimeSpan)"/> at a given clock rate (tests, as above).</summary>
+        internal static long ToTimestampTicks(double milliseconds, double ticksPerMillisecond)
         {
             if (milliseconds <= 0)
                 return 0;
 
-            double timestampTicks = milliseconds * TimestampTicksPerMillisecond;
+            double timestampTicks = milliseconds * ticksPerMillisecond;
             if (timestampTicks >= long.MaxValue)
                 return long.MaxValue;
 

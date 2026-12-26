@@ -103,15 +103,17 @@ namespace TurboHTTP.Tests.Transport.Http2.Helpers
         private Task DelayAsync(TimeSpan interval, CancellationToken ct)
         {
             Interlocked.Increment(ref _delaysStarted);
-            PendingDelay delay;
             lock (_gate)
             {
-                delay = new PendingDelay(interval, _now + interval);
-                _pending.Add(delay);
+                var delay = new PendingDelay(interval, _now + interval);
+                // Registered before the delay becomes visible (#1941): a test that sees it and cancels finds it gone
+                // when Cancel returns. A Cancel on another thread waits in Remove until the delay was added; a token
+                // that is already cancelled runs the callback here, and the delay is never added.
+                delay.CancelWith(ct, Remove);
+                if (!delay.Task.IsCompleted)
+                    _pending.Add(delay);
+                return delay.Task;
             }
-
-            delay.CancelWith(ct, Remove);
-            return delay.Task;
         }
 
         private void Remove(PendingDelay delay)

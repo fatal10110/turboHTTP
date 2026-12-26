@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -185,14 +186,28 @@ namespace TurboHTTP.Tests.Transport.Http2
         }
 
         [Test]
-        public void IdleTimers_StalledReader_IsResetByMaintenance()
+        public void IdleTimers_StalledReader_IsResetByMaintenance() =>
+            AssertStalledReaderIsReset(holdPingAck: false);
+
+        /// <summary>The peer has the PING ACK while its writer is still inside the write (#1941).</summary>
+        [Test]
+        public void IdleTimers_StalledReader_WhileAPingAckIsStillBeingWritten_IsResetByMaintenance() =>
+            AssertStalledReaderIsReset(holdPingAck: true);
+
+        private void AssertStalledReaderIsReset(bool holdPingAck)
         {
+            const int pingFrameBytes = Http2Constants.FrameHeaderSize + 8;
             AssertAsync.Run(async () =>
             {
                 using var cts = new CancellationTokenSource(10000);
                 var clock = new VirtualTimerClock();
+                GatedWriteStream gate = null;
+                Func<Stream, Stream> addGate = inner => gate = new GatedWriteStream(inner);
                 var (conn, serverStream, _) = await CreateInitializedConnectionAsync(
-                    cts.Token, new Http2Options { PingInterval = TimeSpan.Zero }, testTuning: clock.Tune());
+                    cts.Token,
+                    new Http2Options { PingInterval = TimeSpan.Zero },
+                    wrapClientStream: holdPingAck ? addGate : null,
+                    testTuning: clock.Tune());
                 var serverCodec = new Http2FrameCodec(serverStream);
                 await ServeOneAndGoIdleAsync(conn, serverCodec, clock, cts.Token);
 
@@ -202,7 +217,17 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await serverCodec.WriteFrameAsync(BuildResponseHeadersFrame(streamId, 200), cts.Token);
                 await serverCodec.WriteFrameAsync(BuildDataFrame(streamId, "unread", endStream: false), cts.Token);
                 await using var response = await responseTask;
+                if (holdPingAck)
+                    _ = gate.HoldAfterWrite(count => count == pingFrameBytes); // not a WINDOW_UPDATE for the DATA
                 await Http2TestSync.ReadLoopBarrierAsync(serverCodec, cts.Token);
+                var ackWritten = WaitForNoWriteAsync(conn, cts.Token);
+                if (holdPingAck)
+                {
+                    Assert.IsFalse(ackWritten.IsCompleted, "the PING ACK is still being written");
+                    gate.Release();
+                }
+
+                await ackWritten;
                 await WaitForConditionAsync(() => clock.Pending(MaintenanceInterval) == 1, cts.Token);
                 Assert.IsFalse(conn.IsKeepAliveRunning, "TimeSpan.Zero disables PINGs");
 
@@ -333,6 +358,18 @@ namespace TurboHTTP.Tests.Transport.Http2
                       (!conn.IsKeepAliveRunning || clock.Pending(Http2Options.DefaultPingInterval) == 1),
                 ct);
             await EndCountedStreamAsync(serverCodec, streamId, request, ct);
+        }
+
+        /// <summary>
+        /// Waits until the client writes nothing. The peer can read a frame before its writer returned, and a write
+        /// in flight looks stalled once the clock is past the stall timeout (<see cref="VirtualTimerClock.Tune"/>).
+        /// This waits for the write lock, not for the codec's in-flight mark, which is cleared first: a RST_STREAM
+        /// sent in between waits for the lock and can still be in flight at the next tick.
+        /// </summary>
+        private static Task WaitForNoWriteAsync(Http2Connection conn, CancellationToken ct)
+        {
+            var writeLock = GetWriteLock(conn);
+            return WaitForConditionAsync(() => writeLock.CurrentCount == 1, ct);
         }
 
         private static void AdvancePastStallTimeout(Http2Connection conn, VirtualTimerClock clock) =>
