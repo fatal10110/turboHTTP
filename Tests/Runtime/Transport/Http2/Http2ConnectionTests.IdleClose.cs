@@ -178,7 +178,25 @@ namespace TurboHTTP.Tests.Transport.Http2
         {
             Assert.AreEqual(TimeSpan.FromMilliseconds(int.MaxValue), Http2MonotonicClock.ToDelay(long.MaxValue));
             Assert.AreEqual(TimeSpan.FromMilliseconds(1), Http2MonotonicClock.ToDelay(1));
-            Assert.AreEqual(long.MaxValue, Http2MonotonicClock.ToTimestampTicks(TimeSpan.MaxValue));
+            long longest = Http2MonotonicClock.ToTimestampTicks(TimeSpan.MaxValue);
+            Assert.Greater(longest, 0);
+            Assert.AreEqual(TimeSpan.FromMilliseconds(int.MaxValue), Http2MonotonicClock.ToDelay(longest));
+        }
+
+        /// <summary>
+        /// The clock rate differs per runtime (#1938): 10 MHz in Unity, where the longest timeout stays just below
+        /// long.MaxValue ticks, and 1 GHz on .NET on Linux, where it is clamped to it.
+        /// </summary>
+        [Test]
+        public void IdleClose_LongestTimeout_IsWaitedForInSteps_AtAnyClockRate(
+            [Values(1000000L, 10000000L, 24000000L, 1000000000L)] long ticksPerSecond)
+        {
+            double ticksPerMillisecond = ticksPerSecond / 1000d;
+            long longest = Http2MonotonicClock.ToTimestampTicks(
+                TimeSpan.MaxValue.TotalMilliseconds, ticksPerMillisecond);
+            Assert.Greater(longest, 0);
+            Assert.AreEqual(
+                TimeSpan.FromMilliseconds(int.MaxValue), Http2MonotonicClock.ToDelay(longest, ticksPerMillisecond));
         }
 
 #if NETCOREAPP
