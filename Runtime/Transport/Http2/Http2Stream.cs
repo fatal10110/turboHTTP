@@ -10,7 +10,10 @@ using TurboHTTP.Transport.Internal;
 namespace TurboHTTP.Transport.Http2
 {
     /// <summary>
-    /// Represents a single HTTP/2 request/response exchange on a multiplexed connection.
+    /// Represents a single HTTP/2 request/response exchange on a multiplexed connection. One pooled object per
+    /// exchange (<see cref="Http2StreamPool"/>), with its response body state (<see cref="Http2ExchangeBody"/>). It is
+    /// returned once, when the last lifetime reference is released, and <see cref="RentalGeneration"/> tells one
+    /// rental from the next (#732).
     /// </summary>
     internal sealed class Http2Stream : IValueTaskSource
     {
@@ -62,8 +65,9 @@ namespace TurboHTTP.Transport.Http2
         private int _outcome;
         private int _completionSignaled;
         private int _lifetimeRefCount;
-        // Incremented by every Initialize: a completion signal raised for one rental is dropped when the
-        // object was recycled and rented again meanwhile (#731), a second line of defence behind the
+        // Incremented by every Initialize, before the first lifetime reference is published. A response body handle
+        // takes a lease only for its own rental (#732), and a completion signal raised for one rental is dropped
+        // when the object was recycled and rented again meanwhile (#731), a second line of defence behind the
         // lifetime references.
         private int _rentalGeneration;
         private int _responseErrorQueued;
@@ -88,6 +92,7 @@ namespace TurboHTTP.Transport.Http2
         internal Http2Stream()
         {
             _handler = TurboHTTP.Transport.NullHandler.Instance;
+            Body = new Http2ExchangeBody(this);
             _completionSource = new ManualResetValueTaskSourceCore<VoidResult>
             {
                 RunContinuationsAsynchronously = true
@@ -97,6 +102,16 @@ namespace TurboHTTP.Transport.Http2
         }
 
         public int StreamId => _streamId;
+
+        /// <summary>Identifies this rental of the pooled object; the caller holds a lifetime reference.</summary>
+        internal int RentalGeneration => Volatile.Read(ref _rentalGeneration);
+
+        /// <summary>
+        /// The pooled state of the response body. Open for the current response only while
+        /// <see cref="ResponseBodySource"/> is set, and used only under a lifetime reference.
+        /// </summary>
+        internal Http2ExchangeBody Body { get; }
+
         public UHttpRequest Request => _request;
         public RequestContext Context => _context;
         public long ResponseBodyLength => Interlocked.Read(ref _responseBodyLength);
@@ -154,6 +169,8 @@ namespace TurboHTTP.Transport.Http2
         public bool IsStreamingResponseRequested =>
             _context != null &&
             _context.GetState(TransportBehaviorFlags.StreamingResponseRequested, false);
+
+        /// <summary>The handle of the response body that was handed out; null before the response started.</summary>
         public Http2ResponseBodySource ResponseBodySource
         {
             get => Volatile.Read(ref _responseBodySource);
@@ -214,6 +231,8 @@ namespace TurboHTTP.Transport.Http2
             int initialRecvWindowSize,
             Http2Connection connection)
         {
+            // First: the count is still zero, so no stale body handle can take a lease that sees the new state.
+            Interlocked.Increment(ref _rentalGeneration);
             _streamId = streamId;
             _request = request ?? throw new ArgumentNullException(nameof(request));
             _handler = handler ?? throw new ArgumentNullException(nameof(handler));
@@ -247,19 +266,20 @@ namespace TurboHTTP.Transport.Http2
             Interlocked.Exchange(ref _responseErrorQueued, 0);
             _pendingResponseError = null;
             Volatile.Write(ref _peerRefusal, null);
-            Interlocked.Exchange(ref _lifetimeRefCount, 1);
             Interlocked.Exchange(ref _responseBodyLength, 0);
             // A signal that reached the pooled object after PrepareForPool must not complete this
             // rental's CompletionTask (#731).
             _completionSource.Reset();
-            Interlocked.Increment(ref _rentalGeneration);
             Volatile.Write(ref _disposed, 0);
+            // Last: a positive count publishes the new rental to TryAcquireLease.
+            Interlocked.Exchange(ref _lifetimeRefCount, 1);
         }
 
         public void PrepareForPool()
         {
             Volatile.Write(ref _disposed, 1);
             ReleaseCancellationRegistration();
+            Body.Reset();
             lock (_registrationGate)
                 _cancellationRegistrationReleased = false;
             _streamId = 0;
@@ -335,7 +355,7 @@ namespace TurboHTTP.Transport.Http2
                 // Fail, Cancel or the failed dispatch (TryClaimUnreportedFailure) already took this attempt's
                 // outcome, after the stream left the active map: the handler must not also get
                 // OnResponseStart. The body source was never handed out and holds no buffers or lifetime
-                // references, so it is just dropped.
+                // references, so it is just dropped; the body state is reset with the stream.
                 Interlocked.CompareExchange(ref _responseBodySource, null, bodySource);
                 return false;
             }
@@ -424,17 +444,11 @@ namespace TurboHTTP.Transport.Http2
         /// was re-rented for another (connection, stream id), so a recycled object is never mutated.
         /// The caller releases it with <see cref="ReleaseLease"/>.
         /// </summary>
+        /// <remarks>Lookups go through <see cref="Http2StreamLease"/>, which calls this (#732).</remarks>
         public bool TryAcquireLease(int expectedStreamId, Http2Connection expectedConnection)
         {
-            while (true)
-            {
-                int current = Volatile.Read(ref _lifetimeRefCount);
-                if (current <= 0)
-                    return false;
-
-                if (Interlocked.CompareExchange(ref _lifetimeRefCount, current + 1, current) == current)
-                    break;
-            }
+            if (!TryAddLifetimeReference())
+                return false;
 
             // Read after the increment: a re-rented stream has its new identity published before its
             // reference count became positive again (Initialize).
@@ -446,6 +460,38 @@ namespace TurboHTTP.Transport.Http2
 
             ReleaseLifetime();
             return false;
+        }
+
+        /// <summary>
+        /// The same for a response body handle: fails once the exchange of <paramref name="rentalGeneration"/> was
+        /// returned to the pool, whether or not the object was rented again (#732).
+        /// </summary>
+        public bool TryAcquireLease(int rentalGeneration)
+        {
+            if (Volatile.Read(ref _rentalGeneration) != rentalGeneration || !TryAddLifetimeReference())
+                return false;
+
+            // Read after the increment, as above: the object may have been returned and rented in between. Then the
+            // reference taken here only delays the return of that rental and is released at once.
+            if (Volatile.Read(ref _rentalGeneration) == rentalGeneration)
+                return true;
+
+            ReleaseLifetime();
+            return false;
+        }
+
+        // Never revives an exchange: a count of zero means that it is being returned or idle in the pool.
+        private bool TryAddLifetimeReference()
+        {
+            while (true)
+            {
+                int current = Volatile.Read(ref _lifetimeRefCount);
+                if (current <= 0)
+                    return false;
+
+                if (Interlocked.CompareExchange(ref _lifetimeRefCount, current + 1, current) == current)
+                    return true;
+            }
         }
 
         public void ReleaseLease()

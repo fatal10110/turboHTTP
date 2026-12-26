@@ -98,11 +98,8 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         internal bool RemoveActiveStream(int streamId, Http2Stream stream)
         {
-            if (!((ICollection<KeyValuePair<int, Http2Stream>>)_activeStreams)
-                    .Remove(new KeyValuePair<int, Http2Stream>(streamId, stream)))
-            {
+            if (!_activeStreams.Remove(streamId, stream))
                 return false;
-            }
 
             UncountActiveStream();
             OnActiveStreamRemoved();
@@ -126,7 +123,7 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         private bool TrackAndRemoveActiveStreamForReset(int streamId, Http2Stream stream)
         {
-            if (!_activeStreams.TryGetValue(streamId, out var active) || !ReferenceEquals(active, stream))
+            if (!_activeStreams.Contains(streamId, stream))
                 return false;
 
             TrackRecentlyResetStream(streamId);
@@ -134,11 +131,12 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// Removes whatever stream is registered under <paramref name="streamId"/> and frees its slot.
+        /// Removes whatever stream is registered under <paramref name="streamId"/> and frees its slot. The caller
+        /// that got true passes the lease to <see cref="FailTakenStream"/>.
         /// </summary>
-        private bool TryRemoveActiveStream(int streamId, out Http2Stream stream)
+        private bool TryRemoveActiveStream(int streamId, out Http2StreamLease lease)
         {
-            if (!TryTakeActiveStream(streamId, out stream))
+            if (!TryTakeActiveStream(streamId, out lease))
                 return false;
 
             OnActiveStreamRemoved();
@@ -169,35 +167,26 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// Fails a stream found through a lookup (already removed by the caller) under a lease, so a
-        /// stream that was returned to the pool or re-rented in the meantime is never touched.
+        /// Fails a stream the caller took out of the active map and releases its lease. Nothing to fail when the
+        /// exchange was already on its way back to the pool (an empty lease).
         /// </summary>
-        private void FailStreamUnderLease(int streamId, Http2Stream stream, Exception error)
+        private static void FailTakenStream(Http2StreamLease lease, Exception error)
         {
-            if (stream == null || !stream.TryAcquireLease(streamId, this))
-                return;
-
-            try
-            {
-                stream.Fail(error);
-            }
-            finally
-            {
-                stream.ReleaseLease();
-            }
+            using (lease)
+                lease.Stream?.Fail(error);
         }
 
         /// <summary>
         /// Records <see cref="Http2Stream.PeerRefusal"/> under a lease. Call before the stream leaves the
-        /// active map; <see cref="FailStreamUnderLease"/> follows once it left.
+        /// active map; <see cref="FailTakenStream"/> follows once it left.
         /// </summary>
-        private void RecordPeerRefusalUnderLease(int streamId, Http2Stream stream, Http2RetryableRequestException refusal)
+        private void RecordPeerRefusal(int streamId, Http2RetryableRequestException refusal)
         {
-            if (!stream.TryAcquireLease(streamId, this))
+            if (!_activeStreams.TryLease(streamId, out var lease))
                 return;
 
-            stream.PeerRefusal = refusal;
-            stream.ReleaseLease();
+            using (lease)
+                lease.Stream.PeerRefusal = refusal;
         }
 
         internal void HandleRequestCancellation(Http2Stream stream, CancellationToken cancellationToken)
@@ -238,7 +227,11 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         internal bool IsStreamClosedForReceive(int streamId)
         {
-            return !_activeStreams.TryGetValue(streamId, out var stream) || stream.IsRemoteClosed;
+            if (!_activeStreams.TryLease(streamId, out var lease))
+                return true;
+
+            using (lease)
+                return lease.Stream.IsRemoteClosed;
         }
 
         internal void TrackRecentlyResetStream(int streamId)
@@ -335,14 +328,17 @@ namespace TurboHTTP.Transport.Http2
         /// </summary>
         internal void OnStreamBytesConsumed(Http2Stream stream, int streamId, int flowControlledLength)
         {
-            if (stream == null || flowControlledLength <= 0 || !stream.TryAcquireLease(streamId, this))
+            if (stream == null || flowControlledLength <= 0 ||
+                !Http2StreamLease.TryAcquire(stream, streamId, this, out var lease))
+            {
                 return;
+            }
 
             try
             {
                 // A cheap early exit only: the stream can still be reset before the frame is written, so the
                 // writer checks again under the write lock (TryTakeStreamCredit, #1565, #1572).
-                if (IsStreamClosedForReceive(streamId))
+                if (stream.IsRemoteClosed || !_activeStreams.Contains(streamId, stream))
                     return;
 
                 Volatile.Read(ref TestHookBeforeStreamWindowUpdate)?.Invoke(streamId);
@@ -355,7 +351,7 @@ namespace TurboHTTP.Transport.Http2
             }
             finally
             {
-                stream.ReleaseLease();
+                lease.Dispose();
             }
         }
 
@@ -497,14 +493,14 @@ namespace TurboHTTP.Transport.Http2
         internal void ScanForStalledStreams(long nowTick)
         {
             long stallTimeoutMs = _stallTimeoutMs;
-            foreach (var kvp in _activeStreams)
+            foreach (int streamId in _activeStreams)
             {
-                var stream = kvp.Value;
-                if (!stream.TryAcquireLease(kvp.Key, this))
+                if (!_activeStreams.TryLease(streamId, out var lease))
                     continue;
 
-                try
+                using (lease)
                 {
+                    var stream = lease.Stream;
                     var bodySource = stream.ResponseBodySource;
                     if (bodySource != null && stream.IsStalled(nowTick, stallTimeoutMs))
                     {
@@ -514,10 +510,6 @@ namespace TurboHTTP.Transport.Http2
                         bodySource.Fault(CreateStallTimeoutError(stallTimeoutMs));
                         bodySource.Abort();
                     }
-                }
-                finally
-                {
-                    stream.ReleaseLease();
                 }
             }
         }
@@ -615,10 +607,10 @@ namespace TurboHTTP.Transport.Http2
             // connection when it is idempotent (RawSocketTransport.ShouldRetryH2Request). Except the one whose
             // response header block was over the hard limit: a replay would only meet the limit again (#1754).
             var streamError = new Http2RetryableRequestException(failure, requestNotProcessed: false);
-            foreach (var kvp in _activeStreams)
+            foreach (int streamId in _activeStreams)
             {
-                if (TryTakeActiveStream(kvp.Key, out var stream))
-                    FailStreamUnderLease(kvp.Key, stream, GetOverLimitError(kvp.Key) ?? streamError);
+                if (TryTakeActiveStream(streamId, out var lease))
+                    FailTakenStream(lease, GetOverLimitError(streamId) ?? streamError);
             }
 
             // After _cts.Cancel(): blocked senders re-check and leave with a network error.

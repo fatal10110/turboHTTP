@@ -858,11 +858,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await serverCodec.WriteFrameAsync(
                     BuildResponseHeadersFrame(streamId, 200), cts.Token);
 
-                var activeStreamsField = typeof(Http2Connection).GetField(
-                    "_activeStreams", BindingFlags.Instance | BindingFlags.NonPublic);
-                Assert.IsNotNull(activeStreamsField);
-                var activeStreams = (System.Collections.Concurrent.ConcurrentDictionary<int, Http2Stream>)
-                    activeStreamsField.GetValue(conn);
+                var activeStreams = Http2ActiveStreamTable.Of(conn);
                 Assert.IsTrue(activeStreams.TryGetValue(streamId, out var stream));
                 stream.RecvWindowSize = 16;
 
@@ -905,11 +901,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var requestHeaders = await serverCodec.ReadFrameAsync(16384, cts.Token);
                 int streamId = requestHeaders.StreamId;
 
-                var activeStreamsField = typeof(Http2Connection).GetField(
-                    "_activeStreams", BindingFlags.Instance | BindingFlags.NonPublic);
-                Assert.IsNotNull(activeStreamsField);
-                var activeStreams = (System.Collections.Concurrent.ConcurrentDictionary<int, Http2Stream>)
-                    activeStreamsField.GetValue(conn);
+                var activeStreams = Http2ActiveStreamTable.Of(conn);
                 Assert.IsTrue(activeStreams.TryGetValue(streamId, out var stream));
                 stream.SendWindowSize = int.MaxValue;
 
