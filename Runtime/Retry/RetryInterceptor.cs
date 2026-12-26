@@ -49,8 +49,12 @@ namespace TurboHTTP.Retry
         /// From the second attempt on, the attempt number is in the context state <c>RetryAttempt</c> and in the
         /// <c>attempt</c> data of a <c>RetryAttempt</c> timeline event; the first attempt records neither.
         /// <c>RetryExhausted</c> is in the timeline before the last attempt's error or response reaches the caller.
-        /// <c>RetrySucceeded</c> is recorded when the dispatch ends: before a buffered response is returned, but
-        /// possibly after a streamed one is.
+        /// <c>RetrySucceeded</c> and <c>RetryAfterExceedsMaxDelay</c> are recorded when the dispatch ends: before a
+        /// buffered response is returned, but possibly after a streamed one is (over HTTP/2 the dispatch lasts until
+        /// the request body is sent), so a timeline read right after a streamed response arrives may lack them.
+        /// <c>RetrySucceeded</c> is not recorded when the body of a buffered response fails while it is read. For a
+        /// streamed response it says only that a retried attempt got a response, not that its body was read; it may
+        /// be missing when that body fails or is dropped before the response-start callback returns.
         /// </remarks>
         /// <param name="next">The next pipeline stage.</param>
         /// <returns>The retrying dispatch delegate.</returns>
@@ -90,6 +94,7 @@ namespace TurboHTTP.Retry
                         await next(request, terminalObserver, context, cancellationToken).ConfigureAwait(false);
                         if (terminalObserver.WasCommitted &&
                             !terminalObserver.WasRetryableFailure &&
+                            !terminalObserver.BodyFailed &&
                             !terminalObserver.DeliveredError)
                         {
                             RecordAttemptCountEvent(context, "RetrySucceeded", attempt);
@@ -119,7 +124,7 @@ namespace TurboHTTP.Retry
 
                     if (!detector.WasRetryable)
                     {
-                        if (attempt > 1 && detector.WasCommitted)
+                        if (attempt > 1 && detector.WasCommitted && !detector.BodyFailed)
                             RecordAttemptCountEvent(context, "RetrySucceeded", attempt);
 
                         return;
@@ -206,13 +211,14 @@ namespace TurboHTTP.Retry
             internal bool WasRetryableFailure { get; private set; }
             internal bool WasCommitted { get; private set; }
             internal bool DeliveredError { get; private set; }
+            internal bool BodyFailed { get; private set; }
 
             public void OnRequestStart(UHttpRequest request, RequestContext context)
             {
                 // The detector forwarded the request start on the first attempt.
             }
 
-            public ValueTask OnResponseStartAsync(
+            public async ValueTask OnResponseStartAsync(
                 int statusCode,
                 HttpHeaders headers,
                 IResponseBodySource body,
@@ -220,8 +226,15 @@ namespace TurboHTTP.Retry
             {
                 WasCommitted = true;
                 if (_policy.IsRetryableStatus(statusCode))
+                {
                     ReportExhausted();
-                return _inner.OnResponseStartAsync(statusCode, headers, body, context);
+                    await _inner.OnResponseStartAsync(statusCode, headers, body, context).ConfigureAwait(false);
+                    return;
+                }
+
+                BodyFailed = await RetryObservedBodySource
+                    .DeliverAsync(_inner, statusCode, headers, body, context)
+                    .ConfigureAwait(false);
             }
 
             public void OnResponseError(UHttpException error, RequestContext context)
