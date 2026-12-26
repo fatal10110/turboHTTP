@@ -22,6 +22,7 @@ namespace TurboHTTP.Tests.Transport
     [TestFixture]
     public sealed class ConnectionDialerTests
     {
+        // Only for the tests that expect it to expire; every other dial runs under Guard.
         private static readonly TimeSpan ShortConnectTimeout = TimeSpan.FromMilliseconds(200);
 
         // Guard only: every await finishes long before this, it never synchronizes the test.
@@ -66,7 +67,7 @@ namespace TurboHTTP.Tests.Transport
         public void WebSocket_ConnectTimeout_StaysTimeoutException()
         {
             AssertAsync.ThrowsAsync<TimeoutException>(
-                () => DialAsync(webSocket: true, NeverConnectAsync), Guard);
+                () => DialAsync(webSocket: true, NeverConnectAsync, connectTimeout: ShortConnectTimeout), Guard);
         }
 
         [Test]
@@ -75,7 +76,7 @@ namespace TurboHTTP.Tests.Transport
             var proxy = new WebSocketProxySettings(new Uri("http://proxy.test:3128"));
 
             var error = AssertAsync.ThrowsAsync<WebSocketException>(
-                () => DialAsync(webSocket: true, NeverConnectAsync, proxy), Guard);
+                () => DialAsync(webSocket: true, NeverConnectAsync, proxy, ShortConnectTimeout), Guard);
 
             Assert.AreEqual(WebSocketError.ProxyConnectionFailed, error.Error, error.ToString());
             Assert.IsInstanceOf<TimeoutException>(error.InnerException);
@@ -182,11 +183,12 @@ namespace TurboHTTP.Tests.Transport
             }, Guard);
         }
 
-        private static WebSocketConnectionOptions Options(WebSocketProxySettings proxy = null) =>
+        private static WebSocketConnectionOptions Options(
+            WebSocketProxySettings proxy = null, TimeSpan? connectTimeout = null) =>
             new WebSocketConnectionOptions
             {
                 AllowCleartext = true,
-                ConnectTimeout = ShortConnectTimeout,
+                ConnectTimeout = connectTimeout ?? Guard,
                 ProxySettings = proxy
             };
 
@@ -194,7 +196,8 @@ namespace TurboHTTP.Tests.Transport
         private static async Task DialAsync(
             bool webSocket,
             Func<IPAddress, int, CancellationToken, Task<Socket>> connector,
-            WebSocketProxySettings proxy = null)
+            WebSocketProxySettings proxy = null,
+            TimeSpan? connectTimeout = null)
         {
             if (webSocket)
             {
@@ -204,7 +207,7 @@ namespace TurboHTTP.Tests.Transport
                     SocketConnectHook = connector
                 };
                 using var stream = await transport.ConnectAsync(
-                    new Uri("ws://dial.test/"), Options(proxy), CancellationToken.None);
+                    new Uri("ws://dial.test/"), Options(proxy, connectTimeout), CancellationToken.None);
                 return;
             }
 
