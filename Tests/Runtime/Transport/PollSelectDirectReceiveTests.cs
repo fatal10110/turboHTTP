@@ -33,9 +33,10 @@ namespace TurboHTTP.Tests.Transport
                 const int reads = 64;
                 const int size = 256;
                 using var pair = await LoopbackPair.CreateAsync();
-                using var channel = new PollSelectSocketChannel(pair.Client);
+                var hooks = new SocketChannelHooks();
+                using var channel = new PollSelectSocketChannel(pair.Client, new SocketChannelOptions(observer: hooks));
                 int pollThreadReceives = 0;
-                channel.TestHookReceiveServiced = () => Interlocked.Increment(ref pollThreadReceives);
+                hooks.ReceiveServiced = () => Interlocked.Increment(ref pollThreadReceives);
 
                 var expected = Send.Pattern(reads * size, 7);
                 pair.Server.Send(expected);
@@ -91,7 +92,8 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync(bufferSize: 256 * 1024);
-                using var channel = new PollSelectSocketChannel(pair.Client);
+                var hooks = new SocketChannelHooks();
+                using var channel = new PollSelectSocketChannel(pair.Client, new SocketChannelOptions(observer: hooks));
                 using var watch = new PollThreadWatch();
                 var target = new byte[LargeRead];
 
@@ -101,7 +103,7 @@ namespace TurboHTTP.Tests.Transport
                     () => channel.ReceiveAsync(new byte[1], 0, 1, CancellationToken.None), "one receive at a time");
 
                 // Hold the poll thread before its read until the whole payload is buffered.
-                channel.TestHookReceiveServicing = watch.Hold;
+                hooks.ReceiveServicing = watch.Hold;
                 var expected = Send.Pattern(LargeRead, 13);
                 pair.Server.Send(expected);
                 await watch.WaitHeldAsync();
@@ -119,13 +121,14 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync();
-                using var channel = new PollSelectSocketChannel(pair.Client);
+                var hooks = new SocketChannelHooks();
+                using var channel = new PollSelectSocketChannel(pair.Client, new SocketChannelOptions(observer: hooks));
                 var target = new byte[16];
                 var receive = channel.ReceiveAsync(target, 0, target.Length, CancellationToken.None).AsTask();
 
                 // The poll thread saw the socket readable; take the byte away before it reads.
                 var drained = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
-                channel.TestHookReceiveServicing = () =>
+                hooks.ReceiveServicing = () =>
                 {
                     if (drained.Task.IsCompleted) return;
                     pair.Client.Receive(new byte[1]);
@@ -152,10 +155,11 @@ namespace TurboHTTP.Tests.Transport
             {
                 const int reads = 256;
                 using var pair = await LoopbackPair.CreateAsync();
-                using var channel = new PollSelectSocketChannel(pair.Client);
+                var hooks = new SocketChannelHooks();
+                using var channel = new PollSelectSocketChannel(pair.Client, new SocketChannelOptions(observer: hooks));
                 using var data = new NonArrayMemory(8); // not array-backed: always queued for the poll thread
                 int done = 0, doneAtService = -1;
-                channel.TestHookSendServicing = () =>
+                hooks.SendServicing = () =>
                     Interlocked.CompareExchange(ref doneAtService, Volatile.Read(ref done), -1);
 
                 Task send = null;
@@ -213,11 +217,12 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync();
-                using var channel = new PollSelectSocketChannel(pair.Client);
+                var hooks = new SocketChannelHooks();
+                using var channel = new PollSelectSocketChannel(pair.Client, new SocketChannelOptions(observer: hooks));
                 using var cts = new CancellationTokenSource();
                 var token = cancellable ? cts.Token : CancellationToken.None;
 
-                channel.TestHookReceiveServicing = () => throw new SocketException((int)SocketError.ConnectionReset);
+                hooks.ReceiveServicing = () => throw new SocketException((int)SocketError.ConnectionReset);
                 Task<int> receive = null;
                 Assert.DoesNotThrow(() => receive = channel.ReceiveAsync(new byte[16], 0, 16, token).AsTask(),
                     "a socket failure surfaces through the task, as from the poll thread");
@@ -225,7 +230,7 @@ namespace TurboHTTP.Tests.Transport
                 Assert.AreEqual(SocketError.ConnectionReset,
                     ((SocketException)receive.Exception.InnerException).SocketErrorCode);
 
-                channel.TestHookReceiveServicing = null;
+                hooks.ReceiveServicing = null;
                 pair.Server.Send(new byte[] { 5 });
                 Assert.AreEqual(1, await channel.ReceiveAsync(new byte[16], 0, 16, token), "the direction is free again");
             }, Guard);
@@ -237,12 +242,13 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync();
-                using var channel = new PollSelectSocketChannel(pair.Client);
+                var hooks = new SocketChannelHooks();
+                using var channel = new PollSelectSocketChannel(pair.Client, new SocketChannelOptions(observer: hooks));
                 using var cts = new CancellationTokenSource();
                 pair.Server.Send(new byte[] { 1, 2, 3 });
                 await WaitReadableAsync(pair.Client);
 
-                channel.TestHookReceiveServicing = cts.Cancel;
+                hooks.ReceiveServicing = cts.Cancel;
                 var receive = channel.ReceiveAsync(new byte[16], 0, 16, cts.Token).AsTask();
 
                 // The bytes are gone from the socket, so the channel must not be usable afterwards.
@@ -260,14 +266,15 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync();
-                var channel = new PollSelectSocketChannel(pair.Client);
-                channel.SetDisposeJoinTimeoutForTest(50);
+                var hooks = new SocketChannelHooks();
+                var channel = new PollSelectSocketChannel(
+                    pair.Client, new SocketChannelOptions(disposeJoinTimeoutMs: 50, observer: hooks));
                 using var cts = new CancellationTokenSource();
                 using var watch = new PollThreadWatch();
 
                 var receive = channel.ReceiveAsync(
                     new byte[16], 0, 16, cancel ? cts.Token : CancellationToken.None).AsTask();
-                channel.TestHookReceiveServicing = watch.Hold;
+                hooks.ReceiveServicing = watch.Hold;
                 pair.Server.Send(new byte[] { 1, 2, 3 });
 
                 try
@@ -276,7 +283,7 @@ namespace TurboHTTP.Tests.Transport
 
                     // The dispose begins between this send's checks and its publish, whose abort then
                     // runs on this thread while the poll thread is about to write the target.
-                    channel.TestHookBeforePublish = cancel ? cts.Cancel : (Action)channel.Dispose;
+                    hooks.BeforePublish = cancel ? cts.Cancel : (Action)channel.Dispose;
                     using var data = new NonArrayMemory(8);
                     await CanceledAsync(channel.SendAsync(data.Memory, CancellationToken.None).AsTask());
 

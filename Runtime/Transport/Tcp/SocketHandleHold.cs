@@ -10,7 +10,7 @@ namespace TurboHTTP.Transport.Tcp
     /// Single owner of one socket's handle for the stream that wraps it (#384). Closing shuts the
     /// socket down at once, so the peer sees the close and a pending receive ends (end of stream, or
     /// <c>Interrupted</c> on Mono and IL2CPP, #410), but releases the handle (closes the descriptor)
-    /// only once every operation that was pending on it ended, or after <see cref="HoldTimeout"/>
+    /// only once every operation that was pending on it ended, or after <see cref="SocketChannelOptions.HoldTimeout"/>
     /// for an operation that never ends.
     /// <para>
     /// IL2CPP's socket close does not remove a pending receive from the runtime's I/O selector,
@@ -23,15 +23,15 @@ namespace TurboHTTP.Transport.Tcp
     /// </para>
     /// <para>
     /// Trade-off of the fallback: where an operation never ends (Mono #293), its descriptor (a
-    /// socket already shut down, so no traffic) stays open for <see cref="HoldTimeout"/> before it
+    /// socket already shut down, so no traffic) stays open for <see cref="SocketChannelOptions.HoldTimeout"/> before it
     /// is closed anyway. Nothing is held when no operation was pending at close, which is every
     /// close outside a cancellation.
     /// </para>
     /// <para>
-    /// Only selector platforms hold (<see cref="HoldsPendingIo"/>). On Windows a shutdown does not end
+    /// Only selector platforms hold (<see cref="SocketChannelOptions.ShutdownBeforeClose"/>). On Windows a shutdown does not end
     /// a pending receive (measured in the Windows Editor, #405, and in Windows Mono and IL2CPP
     /// players, #843), so a hold would keep the request's abandoned read (and the connection gate
-    /// waiting on it) until <see cref="HoldTimeout"/>; there the close itself ends the pending
+    /// waiting on it) until <see cref="SocketChannelOptions.HoldTimeout"/>; there the close itself ends the pending
     /// operation and leaves no stale selector job behind (#843), as before #384.
     /// </para>
     /// <para>
@@ -47,9 +47,6 @@ namespace TurboHTTP.Transport.Tcp
 
         private static readonly TimerCallback s_bound = static state => ((SocketHandleHold)state).Release(atBound: true);
 
-        // Ticks, so a 32-bit runtime never reads a torn value (Interlocked.Read/Exchange).
-        private static long s_holdTimeoutTicks = TimeSpan.FromSeconds(30).Ticks;
-
         /// <summary><see cref="ReleaseKind"/>: the handle is still open.</summary>
         internal const int NotReleased = 0;
 
@@ -59,11 +56,8 @@ namespace TurboHTTP.Transport.Tcp
         /// <summary><see cref="ReleaseKind"/>: held, then released when the pending operations ended.</summary>
         internal const int ReleasedAfterEnd = 2;
 
-        /// <summary><see cref="ReleaseKind"/>: held, then released by <see cref="HoldTimeout"/> with an operation still pending.</summary>
+        /// <summary><see cref="ReleaseKind"/>: held, then released by <see cref="SocketChannelOptions.HoldTimeout"/> with an operation still pending.</summary>
         internal const int ReleasedAtBound = 3;
-
-        // Volatile: 1 = hold the handle for pending operations (selector platforms), 0 = close at once.
-        private static int s_holdsPendingIo = SaeaPlatformDetection.CloseAbortsPendingIo ? 0 : 1;
 
         // Interlocked: handles held past their close, and how each hold ended.
         private static int s_heldCount;
@@ -71,6 +65,9 @@ namespace TurboHTTP.Transport.Tcp
         private static long s_releasedAtBoundCount;
 
         private readonly Socket _socket;
+        // True on the selector platforms: hold the handle for pending operations. False: close at once.
+        private readonly bool _holdsPendingIo;
+        private readonly TimeSpan _holdTimeout;
         private readonly object _lock = new object();
 
         // Guarded by _lock.
@@ -89,33 +86,14 @@ namespace TurboHTTP.Transport.Tcp
         // Written once by Close (Volatile); disposed by whichever of Close/Release runs last.
         private Timer _bound;
 
-        internal SocketHandleHold(Socket socket)
+        /// <param name="socket">The connected socket whose handle this owns.</param>
+        /// <param name="options">Null for <see cref="SocketChannelOptions.Default"/>.</param>
+        internal SocketHandleHold(Socket socket, SocketChannelOptions options = null)
         {
             _socket = socket ?? throw new ArgumentNullException(nameof(socket));
-        }
-
-        /// <summary>
-        /// How long a closed socket's handle is held for an operation that never ended. Longer than
-        /// <see cref="TurboHTTP.Core.Internal.AbandonedSocketIo.SettleTimeout"/> (the gate on new
-        /// sockets), because releasing the handle is what lets the descriptor number be reused.
-        /// Tests set it.
-        /// </summary>
-        internal static TimeSpan HoldTimeout
-        {
-            get => new TimeSpan(Interlocked.Read(ref s_holdTimeoutTicks));
-            set => Interlocked.Exchange(ref s_holdTimeoutTicks, value.Ticks);
-        }
-
-        /// <summary>
-        /// True where a close keeps the handle until the pending operations ended: the selector
-        /// platforms (kqueue/epoll), where a shutdown ends a pending receive and IL2CPP's selector
-        /// keys jobs by descriptor. False on Windows, where the shutdown does not end the receive and
-        /// the close aborts it. Tests set it.
-        /// </summary>
-        internal static bool HoldsPendingIo
-        {
-            get => Volatile.Read(ref s_holdsPendingIo) != 0;
-            set => Volatile.Write(ref s_holdsPendingIo, value ? 1 : 0);
+            options ??= SocketChannelOptions.Default;
+            _holdsPendingIo = options.ShutdownBeforeClose;
+            _holdTimeout = options.HoldTimeout;
         }
 
         /// <summary>Handles closed with an operation pending that are still held.</summary>
@@ -124,7 +102,7 @@ namespace TurboHTTP.Transport.Tcp
         /// <summary>Held handles released because their pending operations ended.</summary>
         internal static long ReleasedAfterEndCount => Interlocked.Read(ref s_releasedAfterEndCount);
 
-        /// <summary>Held handles released by <see cref="HoldTimeout"/> while an operation was still pending.</summary>
+        /// <summary>Held handles released by <see cref="SocketChannelOptions.HoldTimeout"/> while an operation was still pending.</summary>
         internal static long ReleasedAtBoundCount => Interlocked.Read(ref s_releasedAtBoundCount);
 
         /// <summary>True once the handle was released (the socket disposed).</summary>
@@ -196,11 +174,10 @@ namespace TurboHTTP.Transport.Tcp
 
         /// <summary>
         /// Shuts the socket down now and releases its handle once every pending operation ended, or
-        /// after <see cref="HoldTimeout"/>. Idempotent.
+        /// after <see cref="SocketChannelOptions.HoldTimeout"/>. Idempotent.
         /// </summary>
         internal void Close()
         {
-            bool holdsPendingIo = HoldsPendingIo;
             Task read;
             Task write;
             int holders;
@@ -215,7 +192,7 @@ namespace TurboHTTP.Transport.Tcp
                 write = Incomplete(_pendingWrite);
                 _pendingRead = null;
                 _pendingWrite = null;
-                holders = holdsPendingIo ? _starting + (read != null ? 1 : 0) + (write != null ? 1 : 0) : 0;
+                holders = _holdsPendingIo ? _starting + (read != null ? 1 : 0) + (write != null ? 1 : 0) : 0;
                 _holders = holders;
 
                 if (holders != 0)
@@ -247,7 +224,7 @@ namespace TurboHTTP.Transport.Tcp
                 return;
             }
 
-            var bound = HoldTimeout;
+            var bound = _holdTimeout;
             if (bound != Timeout.InfiniteTimeSpan)
             {
                 var timer = new Timer(s_bound, this, bound < TimeSpan.Zero ? TimeSpan.Zero : bound, Timeout.InfiniteTimeSpan);

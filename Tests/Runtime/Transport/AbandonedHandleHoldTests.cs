@@ -14,7 +14,7 @@ namespace TurboHTTP.Tests.Transport
     /// #384: on IL2CPP the gate's settle bound could expire before an abandoned read ended, and the
     /// next socket then reused the descriptor behind the read's stale selector job. The socket stream
     /// now shuts the socket down at once but keeps its handle (the descriptor number) until every
-    /// operation pending at disposal ended, or until <see cref="SocketHandleHold.HoldTimeout"/> for one
+    /// operation pending at disposal ended, or until <see cref="SocketChannelOptions.HoldTimeout"/> for one
     /// that never ends. The operation doubles here are completion sources that ignore token and
     /// disposal, as an IL2CPP read can.
     /// </summary>
@@ -27,31 +27,25 @@ namespace TurboHTTP.Tests.Transport
         // Longer than any test: only the end of the pending operation can release the handle.
         private static readonly TimeSpan LongHold = TimeSpan.FromSeconds(30);
 
-        private TimeSpan _savedHold;
         private TimeSpan _savedSettle;
-        private bool _savedHoldsPendingIo;
+
+        // The selector-platform behavior under test, on every host (Windows does not hold).
+        private static SocketChannelOptions Holding(TimeSpan holdTimeout) =>
+            new SocketChannelOptions(shutdownBeforeClose: true, holdTimeout: holdTimeout);
 
         [SetUp]
         public void SetUp()
         {
-            _savedHold = SocketHandleHold.HoldTimeout;
-            _savedHoldsPendingIo = SocketHandleHold.HoldsPendingIo;
             _savedSettle = AbandonedSocketIo.SettleTimeout;
             AssertAsync.Run(async () =>
                 await AbandonedSocketIoTests.WaitUntilAsync(
                     () => AbandonedSocketIo.PendingCount == 0, "earlier abandoned operations never settled"),
                 Guard);
-            SocketHandleHold.HoldTimeout = LongHold;
-
-            // The selector-platform behavior under test, on every host (Windows does not hold).
-            SocketHandleHold.HoldsPendingIo = true;
         }
 
         [TearDown]
         public void TearDown()
         {
-            SocketHandleHold.HoldTimeout = _savedHold;
-            SocketHandleHold.HoldsPendingIo = _savedHoldsPendingIo;
             AbandonedSocketIo.SettleTimeout = _savedSettle;
         }
 
@@ -63,7 +57,7 @@ namespace TurboHTTP.Tests.Transport
                 var (client, server) = await ConnectPairAsync();
                 using (server)
                 {
-                    var hold = new SocketHandleHold(client);
+                    var hold = new SocketHandleHold(client, Holding(LongHold));
                     var read = new TaskCompletionSource<int>();
 
                     Assert.IsTrue(hold.EnterIo());
@@ -91,11 +85,10 @@ namespace TurboHTTP.Tests.Transport
             // would keep the abandoned read, and the connection gate waiting on it, until the bound.
             AssertAsync.Run(async () =>
             {
-                SocketHandleHold.HoldsPendingIo = false;
                 var (client, server) = await ConnectPairAsync();
                 using (server)
                 {
-                    var hold = new SocketHandleHold(client);
+                    var hold = new SocketHandleHold(client, new SocketChannelOptions(shutdownBeforeClose: false));
                     var read = new TaskCompletionSource<int>();
 
                     Assert.IsTrue(hold.EnterIo());
@@ -126,7 +119,7 @@ namespace TurboHTTP.Tests.Transport
                 var (client, server) = await ConnectPairAsync();
                 using (server)
                 {
-                    var hold = new SocketHandleHold(client);
+                    var hold = new SocketHandleHold(client, Holding(LongHold));
                     var read = new TaskCompletionSource<int>();
 
                     Assert.IsTrue(hold.EnterIo());
@@ -153,11 +146,10 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 var bound = TimeSpan.FromMilliseconds(100);
-                SocketHandleHold.HoldTimeout = bound;
                 var (client, server) = await ConnectPairAsync();
                 using (server)
                 {
-                    var hold = new SocketHandleHold(client);
+                    var hold = new SocketHandleHold(client, Holding(bound));
                     var read = new TaskCompletionSource<int>();
 
                     Assert.IsTrue(hold.EnterIo());
@@ -192,7 +184,7 @@ namespace TurboHTTP.Tests.Transport
                 var (client, server) = await ConnectPairAsync();
                 using (server)
                 {
-                    var hold = new SocketHandleHold(client);
+                    var hold = new SocketHandleHold(client, Holding(LongHold));
 
                     // A completed operation leaves nothing to wait for.
                     Assert.IsTrue(hold.EnterIo());
@@ -215,7 +207,7 @@ namespace TurboHTTP.Tests.Transport
                 var (client, server) = await ConnectPairAsync();
                 using (server)
                 {
-                    var hold = new SocketHandleHold(client);
+                    var hold = new SocketHandleHold(client, Holding(LongHold));
                     var read = new TaskCompletionSource<int>();
                     var write = new TaskCompletionSource<bool>();
 
@@ -248,7 +240,7 @@ namespace TurboHTTP.Tests.Transport
                 var (client, server) = await ConnectPairAsync();
                 using (server)
                 {
-                    var hold = new SocketHandleHold(client);
+                    var hold = new SocketHandleHold(client, Holding(LongHold));
 
                     Assert.IsTrue(hold.EnterIo());
                     hold.Close();
@@ -269,7 +261,7 @@ namespace TurboHTTP.Tests.Transport
                 var (client, server) = await ConnectPairAsync();
                 using (server)
                 {
-                    var stream = new HoldingNetworkStream(client);
+                    var stream = new HoldingNetworkStream(client, Holding(LongHold));
                     var read = stream.ReadAsync(new byte[16].AsMemory(), CancellationToken.None).AsTask();
                     Assert.IsFalse(read.IsCompleted, "nothing was sent: the read is pending");
 
@@ -297,7 +289,7 @@ namespace TurboHTTP.Tests.Transport
                 var (client, server) = await ConnectPairAsync();
                 using (server)
                 {
-                    var stream = new HoldingNetworkStream(client);
+                    var stream = new HoldingNetworkStream(client, Holding(LongHold));
                     var payload = new byte[] { 1, 2, 3 };
                     await stream.WriteAsync(payload, 0, payload.Length);
                     var echo = new byte[3];

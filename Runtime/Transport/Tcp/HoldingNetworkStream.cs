@@ -9,7 +9,7 @@ namespace TurboHTTP.Transport.Tcp
     /// The <see cref="NetworkStream"/> of the NetworkStream socket mode: it owns its socket through a
     /// <see cref="SocketHandleHold"/> instead of closing it in <see cref="Dispose(bool)"/>. Disposal
     /// shuts the socket down at once; the handle is released once a read or write that was pending on
-    /// it ended (or after <see cref="SocketHandleHold.HoldTimeout"/>), so IL2CPP cannot hand the
+    /// it ended (or after <see cref="SocketChannelOptions.HoldTimeout"/>), so IL2CPP cannot hand the
     /// descriptor number to a new socket while its selector still holds the abandoned read's job
     /// (#384). Every caller that abandons a read (the HTTP/1.1 head and body reads, the 407 drain,
     /// the CONNECT reply, the TLS and WebSocket handshakes, the first-byte watchdog) and every loop
@@ -25,10 +25,12 @@ namespace TurboHTTP.Transport.Tcp
     {
         private readonly SocketHandleHold _hold;
 
-        internal HoldingNetworkStream(Socket socket)
+        /// <param name="socket">The connected socket; the stream owns and closes it through its hold.</param>
+        /// <param name="options">Null for <see cref="SocketChannelOptions.Default"/>.</param>
+        internal HoldingNetworkStream(Socket socket, SocketChannelOptions options = null)
             : base(socket, ownsSocket: false)
         {
-            _hold = new SocketHandleHold(socket);
+            _hold = new SocketHandleHold(socket, options);
         }
 
         /// <summary>The hold that owns the socket handle. Tests read it.</summary>

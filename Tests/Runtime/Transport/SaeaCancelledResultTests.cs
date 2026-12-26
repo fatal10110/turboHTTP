@@ -28,13 +28,14 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync();
-                var channel = new SaeaSocketChannel(pair.Client);
+                var hooks = new SocketChannelHooks();
+                var channel = new SaeaSocketChannel(pair.Client, new SocketChannelOptions(observer: hooks));
                 using var cts = new CancellationTokenSource();
                 try
                 {
                     // The interleaving of #1526: the OS completion is marked first, so the dispose
                     // run by the cancellation leaves the receive to that completion's result.
-                    channel.TestHookReceiveCompletionMarked = _ => cts.Cancel();
+                    hooks.ReceiveCompletionMarked = _ => cts.Cancel();
                     var buffer = new byte[16];
                     var receive = channel.ReceiveAsync(buffer, 0, buffer.Length, cts.Token).AsTask();
                     Assert.IsFalse(receive.IsCompleted, "nothing was sent: the receive is pending");
@@ -63,13 +64,14 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync();
-                var channel = new SaeaSocketChannel(pair.Client);
+                var hooks = new SocketChannelHooks();
+                var channel = new SaeaSocketChannel(pair.Client, new SocketChannelOptions(observer: hooks));
                 using var cts = new CancellationTokenSource();
                 try
                 {
                     // Runs on the awaiting thread with the result in hand, whether the receive
                     // completed synchronously or through its completion.
-                    channel.TestHookBeforeReceiveCopy = () => cts.Cancel();
+                    hooks.BeforeReceiveCopy = () => cts.Cancel();
                     pair.Server.Send(new byte[] { 1, 2, 3, 4 });
 
                     var buffer = new byte[16];
@@ -94,13 +96,14 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync();
-                var channel = new SaeaSocketChannel(pair.Client);
+                var hooks = new SocketChannelHooks();
+                var channel = new SaeaSocketChannel(pair.Client, new SocketChannelOptions(observer: hooks));
                 using var cts = new CancellationTokenSource();
                 try
                 {
                     // The last chunk's result is in hand when the cancellation disposes the channel:
                     // no later loop check would see it.
-                    channel.TestHookSendResult = () => cts.Cancel();
+                    hooks.SendResult = () => cts.Cancel();
                     var send = channel.SendAsync(new byte[16], cts.Token).AsTask();
 
                     await AssertEndsAsync(send, "the send never ended");

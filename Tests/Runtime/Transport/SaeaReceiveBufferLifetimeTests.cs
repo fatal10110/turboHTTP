@@ -20,14 +20,6 @@ namespace TurboHTTP.Tests.Transport
         // Guard only: every awaited step ends long before this; it never synchronizes the test.
         private static readonly TimeSpan Guard = TimeSpan.FromSeconds(15);
 
-        private bool _savedOrder;
-
-        [SetUp]
-        public void SetUp() => _savedOrder = SaeaSocketChannel.ShutdownBeforeClose;
-
-        [TearDown]
-        public void TearDown() => SaeaSocketChannel.ShutdownBeforeClose = _savedOrder;
-
         [TestCase(true, true)]
         [TestCase(true, false)]
         [TestCase(false, true)]
@@ -36,9 +28,10 @@ namespace TurboHTTP.Tests.Transport
         {
             AssertAsync.Run(async () =>
             {
-                SaeaSocketChannel.ShutdownBeforeClose = shutdownFirst;
                 using var pair = await LoopbackPair.CreateAsync();
-                var channel = new SaeaSocketChannel(pair.Client);
+                var hooks = new SocketChannelHooks();
+                var channel = new SaeaSocketChannel(
+                    pair.Client, new SocketChannelOptions(shutdownBeforeClose: shutdownFirst, observer: hooks));
                 var payload = new byte[32];
                 for (int i = 0; i < payload.Length; i++)
                     payload[i] = (byte)(i + 1);
@@ -53,7 +46,7 @@ namespace TurboHTTP.Tests.Transport
                 }
 
                 int releasedAtCopy = -1;
-                channel.TestHookBeforeReceiveCopy = () =>
+                hooks.BeforeReceiveCopy = () =>
                 {
                     channel.Dispose();
                     Volatile.Write(ref releasedAtCopy, channel.BuffersReleased ? 1 : 0);
@@ -79,17 +72,17 @@ namespace TurboHTTP.Tests.Transport
         {
             AssertAsync.Run(async () =>
             {
-                SaeaSocketChannel.ShutdownBeforeClose = true;
                 using var pair = await LoopbackPair.CreateAsync();
-                var channel = new SaeaSocketChannel(pair.Client);
-                // Longer than the test: only the end of the receive may release the buffers.
-                channel.SetDrainTimeoutForTest((int)(Guard + Guard).TotalMilliseconds);
+                var hooks = new SocketChannelHooks();
+                // A hold longer than the test: only the end of the receive may release the buffers.
+                var channel = new SaeaSocketChannel(pair.Client, new SocketChannelOptions(
+                    shutdownBeforeClose: true, holdTimeout: Guard + Guard, observer: hooks));
 
                 // The OS completion is held on its own thread until the test lets it go: an operation
                 // that has not ended yet when the cancellation callback runs.
                 using var receiveMayEnd = new ManualResetEventSlim(false);
                 int ended = 0;
-                channel.TestHookReceiveEnded = _ =>
+                hooks.ReceiveEnded = _ =>
                 {
                     Volatile.Write(ref ended, 1);
                     receiveMayEnd.Wait(Guard);

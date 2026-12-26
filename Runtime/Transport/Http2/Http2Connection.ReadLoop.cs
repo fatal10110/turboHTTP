@@ -1206,12 +1206,14 @@ namespace TurboHTTP.Transport.Http2
                 if (_remoteSettings.MaxFrameSize < _sendMaxFrameSize)
                     Volatile.Write(ref _sendMaxFrameSize, _remoteSettings.MaxFrameSize);
 
-                // Before the pump: the peer's own limit replaces the one assumed until now.
                 _serverSettingsApplied = true;
 
-                // A raised MAX_CONCURRENT_STREAMS admits queued requests; a lowered one only affects new
-                // streams (RFC 9113 Section 6.5.2: open streams above the limit are not closed).
-                PumpAdmissionWaitersLocked();
+                // A lower MAX_CONCURRENT_STREAMS applies to new streams at once (RFC 9113 Section 6.5.2: open
+                // streams above it are not closed). A higher one admits queued requests at its ACK: a peer that
+                // enforces its settings from the ACK on, as nghttp2 does, ends the connection for a stream
+                // above the old limit (#1948).
+                if (_remoteSettings.MaxConcurrentStreams < _sendMaxConcurrentStreams)
+                    _sendMaxConcurrentStreams = _remoteSettings.MaxConcurrentStreams;
 
                 int newInitialWindowSize = _remoteSettings.InitialWindowSize;
                 if (newInitialWindowSize != oldInitialWindowSize)
@@ -1252,7 +1254,8 @@ namespace TurboHTTP.Transport.Http2
                 _pendingSettingsAcks.Enqueue(new PendingSettingsAck(
                     _remoteSettings.MaxFrameSize,
                     _remoteSettings.InitialWindowSize,
-                    _remoteSettings.HeaderTableSize));
+                    _remoteSettings.HeaderTableSize,
+                    _remoteSettings.MaxConcurrentStreams));
             }
 
             // RFC 9113 Section 6.5.3: acknowledged once applied. Queued, never awaited (#686). Raised values
@@ -1266,21 +1269,25 @@ namespace TurboHTTP.Transport.Http2
             public readonly int MaxFrameSize;
             public readonly int InitialWindowSize;
             public readonly int HeaderTableSize;
+            public readonly int MaxConcurrentStreams;
 
-            public PendingSettingsAck(int maxFrameSize, int initialWindowSize, int headerTableSize)
+            public PendingSettingsAck(
+                int maxFrameSize, int initialWindowSize, int headerTableSize, int maxConcurrentStreams)
             {
                 MaxFrameSize = maxFrameSize;
                 InitialWindowSize = initialWindowSize;
                 HeaderTableSize = headerTableSize;
+                MaxConcurrentStreams = maxConcurrentStreams;
             }
         }
 
         /// <summary>
         /// Makes the values of the oldest unacknowledged peer SETTINGS frame usable by senders. Called by
         /// the <see cref="_writeLock"/> holder right before it writes that frame's ACK, so a raised
-        /// MAX_FRAME_SIZE, INITIAL_WINDOW_SIZE or HEADER_TABLE_SIZE is used only by frames after the ACK
-        /// (RFC 9113 Section 6.5.3; RFC 7541 Section 4.2: the table size update follows the ACK). A later
-        /// frame still unacknowledged may have lowered a value again; that lower value stays in force.
+        /// MAX_FRAME_SIZE, INITIAL_WINDOW_SIZE, HEADER_TABLE_SIZE or MAX_CONCURRENT_STREAMS is used only by
+        /// frames after the ACK (RFC 9113 Section 6.5.3; RFC 7541 Section 4.2: the table size update follows
+        /// the ACK). A later frame still unacknowledged may have lowered a value again; that lower value stays
+        /// in force.
         /// </summary>
         private void ApplyAcknowledgedSettingsLocked()
         {
@@ -1294,11 +1301,13 @@ namespace TurboHTTP.Transport.Http2
                 int maxFrameSize = acked.MaxFrameSize;
                 int initialWindowSize = acked.InitialWindowSize;
                 int headerTableSize = acked.HeaderTableSize;
+                int maxConcurrentStreams = acked.MaxConcurrentStreams;
                 foreach (var later in _pendingSettingsAcks)
                 {
                     maxFrameSize = Math.Min(maxFrameSize, later.MaxFrameSize);
                     initialWindowSize = Math.Min(initialWindowSize, later.InitialWindowSize);
                     headerTableSize = Math.Min(headerTableSize, later.HeaderTableSize);
+                    maxConcurrentStreams = Math.Min(maxConcurrentStreams, later.MaxConcurrentStreams);
                 }
 
                 if (maxFrameSize > _sendMaxFrameSize)
@@ -1312,6 +1321,13 @@ namespace TurboHTTP.Transport.Http2
 
                 if (initialWindowSize > _sendInitialWindowSize)
                     _sendInitialWindowSize = initialWindowSize;
+
+                if (maxConcurrentStreams > _sendMaxConcurrentStreams)
+                {
+                    // The requests admitted here wait for the write lock, so their HEADERS follow the ACK.
+                    _sendMaxConcurrentStreams = maxConcurrentStreams;
+                    PumpAdmissionWaitersLocked();
+                }
 
                 int holdback = _remoteSettings.InitialWindowSize - _sendInitialWindowSize;
                 windowRaised = holdback < _initialWindowHoldback;

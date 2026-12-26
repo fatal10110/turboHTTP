@@ -27,17 +27,10 @@ namespace TurboHTTP.Tests.Transport
         // Guard only: every awaited step ends long before this; it never synchronizes the test.
         private static readonly TimeSpan Guard = TimeSpan.FromSeconds(15);
 
-        private bool _savedOrder;
-
-        [SetUp]
-        public void SetUp()
-        {
-            _savedOrder = SaeaSocketChannel.ShutdownBeforeClose;
-            SaeaSocketChannel.ShutdownBeforeClose = true;
-        }
-
-        [TearDown]
-        public void TearDown() => SaeaSocketChannel.ShutdownBeforeClose = _savedOrder;
+        // The selector platforms' order on every host. The hold is longer than any test here: only the end of
+        // the operation lets a channel close its socket.
+        private static SocketChannelOptions ShutdownFirst(ISocketChannelObserver observer = null) =>
+            new SocketChannelOptions(shutdownBeforeClose: true, holdTimeout: Guard + Guard, observer: observer);
 
         [Test]
         public void Saea_CancelReceivePending_PeerSeesTheShutdownBeforeTheReceiveEndsAndTheSocketCloses()
@@ -45,14 +38,13 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await SocketChannelLifecycleTests.LoopbackPair.CreateAsync();
-                var channel = new SaeaSocketChannel(pair.Client);
-                // Longer than the test: only the end of the receive lets the channel close the socket.
-                channel.SetDrainTimeoutForTest((int)(Guard + Guard).TotalMilliseconds);
+                var hooks = new SocketChannelHooks();
+                var channel = new SaeaSocketChannel(pair.Client, ShutdownFirst(hooks));
 
                 // Not disposed: a hook still running after a failed assertion must not throw on it.
                 var receiveMayEnd = new ManualResetEventSlim(false);
                 var ended = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                channel.TestHookReceiveEnded = _ =>
+                hooks.ReceiveEnded = _ =>
                 {
                     ended.TrySetResult(IsOpen(pair.Client));
                     receiveMayEnd.Wait(Guard);
@@ -100,15 +92,15 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await SocketChannelLifecycleTests.LoopbackPair.CreateAsync(bufferSize: 4096);
-                var channel = new SaeaSocketChannel(pair.Client);
-                channel.SetDrainTimeoutForTest((int)(Guard + Guard).TotalMilliseconds);
+                var hooks = new SocketChannelHooks();
+                var channel = new SaeaSocketChannel(pair.Client, ShutdownFirst(hooks));
 
                 // Every OS completion of a send is held back on its own thread: once a chunk went
                 // pending it stays in flight for the channel until the hook returns.
                 // Not disposed: a hook still running after a failed assertion must not throw on it.
                 var sendMayEnd = new ManualResetEventSlim(false);
                 var ended = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                channel.TestHookSendEnded = _ =>
+                hooks.SendEnded = _ =>
                 {
                     ended.TrySetResult(IsOpen(pair.Client));
                     sendMayEnd.Wait(Guard);
@@ -167,11 +159,12 @@ namespace TurboHTTP.Tests.Transport
             {
                 using var pair = await SocketChannelLifecycleTests.LoopbackPair.CreateAsync();
                 using var cts = new CancellationTokenSource();
-                using var channel = new PollSelectSocketChannel(pair.Client);
+                var hooks = new SocketChannelHooks();
+                using var channel = new PollSelectSocketChannel(pair.Client, new SocketChannelOptions(observer: hooks));
                 // Not disposed: a hook still running after a failed assertion must not throw on it.
                 var mayClose = new ManualResetEventSlim(false);
                 var atClose = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                channel.TestHookBeforeClose = () =>
+                hooks.BeforeClose = () =>
                 {
                     atClose.TrySetResult(IsOpen(pair.Client));
                     mayClose.Wait(Guard);

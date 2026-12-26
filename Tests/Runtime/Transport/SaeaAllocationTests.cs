@@ -64,12 +64,12 @@ namespace TurboHTTP.Tests.Transport
         [TestCase(false)]
         public void PendingRead_OneObjectPerRead_IsOverTheBudget(bool completing)
         {
-            var rounds = MeasureReads(selectorPlatform: true, cancellable: true, prepare: channel =>
+            var rounds = MeasureReads(selectorPlatform: true, cancellable: true, prepare: hooks =>
             {
                 if (completing)
-                    channel.TestHookBeforeReceiveCopy = AllocateOneObject;
+                    hooks.BeforeReceiveCopy = AllocateOneObject;
                 else
-                    channel.TestHookActivated = AllocateOneObject;
+                    hooks.Activated = AllocateOneObject;
             });
 
             Assert.GreaterOrEqual(rounds.BytesPerUnit, SmallestObjectBytes, rounds.Describe());
@@ -79,12 +79,12 @@ namespace TurboHTTP.Tests.Transport
         [TestCase(false)]
         public void PendingWrite_OneObjectPerWrite_IsOverTheBudget(bool completing)
         {
-            var rounds = MeasureWrites(cancellable: true, prepare: channel =>
+            var rounds = MeasureWrites(cancellable: true, prepare: hooks =>
             {
                 if (completing)
-                    channel.TestHookSendResult = AllocateOneObject;
+                    hooks.SendResult = AllocateOneObject;
                 else
-                    channel.TestHookActivated = AllocateOneObject;
+                    hooks.Activated = AllocateOneObject;
             });
 
             Assert.GreaterOrEqual(rounds.BytesPerUnit, SmallestObjectBytes, rounds.Describe());
@@ -100,43 +100,43 @@ namespace TurboHTTP.Tests.Transport
         }
 
         private static AllocationRounds MeasureReads(
-            bool selectorPlatform, bool cancellable, AllocatingThread foreign = null, Action<SaeaSocketChannel> prepare = null)
+            bool selectorPlatform, bool cancellable, AllocatingThread foreign = null, Action<SocketChannelHooks> prepare = null)
         {
-            bool savedOrder = SaeaSocketChannel.ShutdownBeforeClose;
-            SaeaSocketChannel.ShutdownBeforeClose = selectorPlatform;
-            try
+            var rounds = new AllocationRounds();
+            AssertAsync.Run(async () =>
             {
-                var rounds = new AllocationRounds();
-                AssertAsync.Run(async () =>
-                {
-                    using var pair = await LoopbackPair.CreateAsync().ConfigureAwait(false);
-                    var channel = new SaeaSocketChannel(pair.Client);
-                    using var stream = new SocketChannelStream(channel);
-                    prepare?.Invoke(channel);
-                    using var cts = new CancellationTokenSource();
-                    var token = cancellable ? cts.Token : CancellationToken.None;
-                    var message = new byte[128];
-                    var target = new byte[1024];
-                    await MeasureAsync(rounds, foreign, count => ReadAsync(pair.Server, message, stream, target, token, count)).ConfigureAwait(false);
-                }, Guard);
-                return rounds;
-            }
-            finally
-            {
-                SaeaSocketChannel.ShutdownBeforeClose = savedOrder;
-            }
+                using var pair = await LoopbackPair.CreateAsync().ConfigureAwait(false);
+                var options = new SocketChannelOptions(shutdownBeforeClose: selectorPlatform, observer: HooksOf(prepare));
+                using var stream = new SocketChannelStream(new SaeaSocketChannel(pair.Client, options));
+                using var cts = new CancellationTokenSource();
+                var token = cancellable ? cts.Token : CancellationToken.None;
+                var message = new byte[128];
+                var target = new byte[1024];
+                await MeasureAsync(rounds, foreign, count => ReadAsync(pair.Server, message, stream, target, token, count)).ConfigureAwait(false);
+            }, Guard);
+            return rounds;
+        }
+
+        // Without a hook the channel has no observer, as in production.
+        private static SocketChannelHooks HooksOf(Action<SocketChannelHooks> prepare)
+        {
+            if (prepare == null)
+                return null;
+
+            var hooks = new SocketChannelHooks();
+            prepare(hooks);
+            return hooks;
         }
 
         private static AllocationRounds MeasureWrites(
-            bool cancellable, AllocatingThread foreign = null, Action<SaeaSocketChannel> prepare = null)
+            bool cancellable, AllocatingThread foreign = null, Action<SocketChannelHooks> prepare = null)
         {
             var rounds = new AllocationRounds();
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync(bufferSize: 64 * 1024).ConfigureAwait(false);
-                var channel = new SaeaSocketChannel(pair.Client);
-                using var stream = new SocketChannelStream(channel);
-                prepare?.Invoke(channel);
+                var options = new SocketChannelOptions(observer: HooksOf(prepare));
+                using var stream = new SocketChannelStream(new SaeaSocketChannel(pair.Client, options));
                 using var cts = new CancellationTokenSource();
                 var token = cancellable ? cts.Token : CancellationToken.None;
                 // More than both socket buffers hold, in several chunks, so a chunk of every write goes pending.
