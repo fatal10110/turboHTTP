@@ -53,7 +53,8 @@ namespace TurboHTTP.Retry
         /// buffered response is returned, but possibly after a streamed one is (over HTTP/2 the dispatch lasts until
         /// the request body is sent), so a timeline read right after a streamed response arrives may lack them.
         /// <c>RetrySucceeded</c> is not recorded when the body of a buffered response fails while it is read. For a
-        /// streamed response it says only that a retried attempt got a response, not that its body was read.
+        /// streamed response it says only that a retried attempt got a response, not that its body was read; it may
+        /// be missing when that body fails or is dropped before the response-start callback returns.
         /// </remarks>
         /// <param name="next">The next pipeline stage.</param>
         /// <returns>The retrying dispatch delegate.</returns>

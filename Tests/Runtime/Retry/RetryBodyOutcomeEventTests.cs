@@ -33,6 +33,12 @@ namespace TurboHTTP.Tests.Retry
             Dispose
         }
 
+        public enum WholeBody
+        {
+            Detached,
+            BufferedData
+        }
+
         [Test]
         public void BufferedBodyFailure_RecordsNoRetrySucceeded(
             [Values] BodyFault fault,
@@ -55,6 +61,42 @@ namespace TurboHTTP.Tests.Retry
             Assert.IsInstanceOf<UHttpException>(run.Error);
             Assert.AreEqual(UHttpErrorType.LimitExceeded, ((UHttpException)run.Error).HttpError.Type);
             CollectionAssert.AreEqual(None, OutcomeEvents(run.Context));
+        }
+
+        // #1946: the body arrives intact and in one piece, and only the collector's limit rejects it.
+        [Test]
+        public void WholeBodyOverTheSizeLimit_RecordsNoRetrySucceededAndReleasesTheBodyOnce(
+            [Values] WholeBody handOver,
+            [Values(1, 2)] int maxRetries,
+            [Values] bool abortThrows)
+        {
+            var body = new ScriptedBody(handOver: handOver, abortThrows: abortThrows);
+
+            var run = SendBuffered(maxRetries, body, maxBodyBytes: BodyLength - 1);
+
+            Assert.IsInstanceOf<UHttpException>(run.Error);
+            Assert.AreEqual(UHttpErrorType.LimitExceeded, ((UHttpException)run.Error).HttpError.Type);
+            CollectionAssert.AreEqual(None, OutcomeEvents(run.Context));
+            Assert.AreEqual(1, body.Aborts);
+            var detached = handOver == WholeBody.Detached;
+            Assert.AreEqual(detached ? 1 : 0, body.OwnerReleases, "detached owner");
+            Assert.AreEqual(detached ? 0 : 1, body.Disposals, "source");
+        }
+
+        [Test]
+        public void WholeBodyWithinTheSizeLimit_RecordsRetrySucceeded(
+            [Values] WholeBody handOver,
+            [Values(1, 2)] int maxRetries)
+        {
+            var body = new ScriptedBody(handOver: handOver);
+
+            var run = SendBuffered(maxRetries, body, maxBodyBytes: BodyLength);
+
+            Assert.IsNull(run.Error);
+            Assert.AreEqual(BodyLength, run.ReceivedBytes);
+            Assert.AreEqual(0, body.Aborts);
+            Assert.AreEqual(handOver == WholeBody.Detached ? 1 : 0, body.OwnerReleases);
+            CollectionAssert.AreEqual(Succeeded, run.EventsAtCompletion);
         }
 
         [TestCase(1)]
@@ -279,19 +321,30 @@ namespace TurboHTTP.Tests.Retry
             }
         }
 
-        /// <summary>One chunk, then the end; the chosen step throws <see cref="Failure"/> instead.</summary>
-        private sealed class ScriptedBody : IResponseBodySource
+        /// <summary>
+        /// One chunk, then the end, or the whole body at once; the chosen step throws <see cref="Failure"/> instead.
+        /// Also the owner of the bytes it detaches.
+        /// </summary>
+        private sealed class ScriptedBody : IResponseBodySource, IDisposable
         {
             internal static readonly UHttpException Failure =
                 new UHttpException(new UHttpError(UHttpErrorType.NetworkError, "Connection reset"));
 
             private readonly BodyFault? _fault;
+            private readonly WholeBody? _handOver;
+            private readonly bool _abortThrows;
             private int _reads;
 
-            internal ScriptedBody(BodyFault? fault = null)
+            internal ScriptedBody(BodyFault? fault = null, WholeBody? handOver = null, bool abortThrows = false)
             {
                 _fault = fault;
+                _handOver = handOver;
+                _abortThrows = abortThrows;
             }
+
+            internal int Aborts { get; private set; }
+
+            internal int OwnerReleases { get; private set; }
 
             internal int Disposals { get; private set; }
 
@@ -300,15 +353,17 @@ namespace TurboHTTP.Tests.Retry
             public bool TryGetBufferedData(out ReadOnlyMemory<byte> data)
             {
                 ThrowOn(BodyFault.BufferedData);
-                data = default;
-                return false;
+                var whole = _handOver == WholeBody.BufferedData;
+                data = whole ? new byte[BodyLength] : default;
+                return whole;
             }
 
             public bool TryDetachBufferedBody(out DetachedBufferedBody body)
             {
                 ThrowOn(BodyFault.Detach);
-                body = default;
-                return false;
+                var whole = _handOver == WholeBody.Detached;
+                body = whole ? new DetachedBufferedBody(new byte[BodyLength], this) : default;
+                return whole;
             }
 
             public ValueTask<int> ReadAsync(Memory<byte> destination, CancellationToken ct)
@@ -322,7 +377,12 @@ namespace TurboHTTP.Tests.Retry
 
             public void Abort()
             {
+                Aborts++;
+                if (_abortThrows)
+                    throw new InvalidOperationException("Abort failed");
             }
+
+            public void Dispose() => OwnerReleases++;
 
             public ValueTask<HttpHeaders> GetTrailersAsync(CancellationToken ct)
             {

@@ -91,6 +91,8 @@ namespace TurboHTTP.Retry
 
         public void Abort()
         {
+            // Also how the buffered collector rejects a body that was handed over whole but is over the size
+            // limit (#1946), so this can follow a successful detach.
             _failed = true;
             _inner.Abort();
         }
