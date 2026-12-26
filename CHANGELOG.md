@@ -385,6 +385,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HTTP/2: a request whose body can be sent only once goes to another connection when its connection refuses it
   before it gets a stream (for example a GOAWAY while it waits for a free one) or does not answer the reuse PING.
   1.1.1 failed it with `NetworkError`.
+- HTTP/2: when a server raises `SETTINGS_MAX_CONCURRENT_STREAMS`, queued requests now open their streams after
+  the SETTINGS ACK. A server that enforces its settings from the ACK on could end the connection.
+- WebSocket: the buffer returned by `IWebSocketExtension.TransformOutbound` is now disposed also when the
+  connection rejects that extension's RSV bits.
+- WebSocket: sending a message of about 2 GB no longer aborts the connection after the message was written.
+- WebSocket: when every address of a connect fails, the first failure keeps its original stack trace, as over HTTP.
 
 ## [1.1.1] - 2026-12-14
 
