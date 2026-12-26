@@ -27,88 +27,24 @@ namespace TurboHTTP.WebSocket
 
         private readonly RandomNumberGenerator _rng;
         private readonly byte[] _maskKeyBatchBuffer;
-
-        // Used only by the message helpers below (tests and the test server); the connection fragments through
-        // its own path (WebSocketConnection.WriteMessageFramesAsync) so control frames interleave (#86, #1134).
-        private readonly int _fragmentationThreshold;
         private int _maskKeyBatchOffset;
         private int _disposed;
 
-        public WebSocketFrameWriter(
-            int fragmentationThreshold = WebSocketConstants.DefaultFragmentationThreshold)
+        public WebSocketFrameWriter()
         {
-            if (fragmentationThreshold < 1)
-            {
-                throw new ArgumentOutOfRangeException(
-                    nameof(fragmentationThreshold),
-                    fragmentationThreshold,
-                    "Fragmentation threshold must be at least 1 byte.");
-            }
-
             _rng = RandomNumberGenerator.Create();
             if (_rng == null)
                 throw new PlatformNotSupportedException("Random number generator is unavailable.");
 
-            _fragmentationThreshold = fragmentationThreshold;
             _maskKeyBatchBuffer = new byte[MaskKeyBatchByteSize];
             _maskKeyBatchOffset = _maskKeyBatchBuffer.Length;
         }
 
-        /// <summary>Test helper: writes a text message through <see cref="WriteMessageAsync"/>.</summary>
-        public async Task WriteTextAsync(Stream stream, string message, CancellationToken ct)
-        {
-            ThrowIfDisposed();
-
-            if (stream == null)
-                throw new ArgumentNullException(nameof(stream));
-            if (message == null)
-                throw new ArgumentNullException(nameof(message));
-
-            int byteCount;
-            try
-            {
-                byteCount = WebSocketConstants.StrictUtf8.GetByteCount(message);
-            }
-            catch (Exception ex)
-            {
-                throw new ArgumentException("Message is not valid UTF-8 encodable text.", nameof(message), ex);
-            }
-
-            if (byteCount == 0)
-            {
-                await WriteMessageAsync(stream, WebSocketOpcode.Text, ReadOnlyMemory<byte>.Empty, ct)
-                    .ConfigureAwait(false);
-                return;
-            }
-
-            byte[] payloadBuffer = ByteArrayPool.Rent(byteCount);
-            try
-            {
-                int written = WebSocketConstants.StrictUtf8.GetBytes(
-                    message,
-                    0,
-                    message.Length,
-                    payloadBuffer,
-                    0);
-
-                await WriteMessageAsync(
-                    stream,
-                    WebSocketOpcode.Text,
-                    new ReadOnlyMemory<byte>(payloadBuffer, 0, written),
-                    ct).ConfigureAwait(false);
-            }
-            finally
-            {
-                ByteArrayPool.Return(payloadBuffer);
-            }
-        }
-
-        /// <summary>Test helper: writes a binary message through <see cref="WriteMessageAsync"/>.</summary>
-        public Task WriteBinaryAsync(Stream stream, ReadOnlyMemory<byte> payload, CancellationToken ct)
-        {
-            ThrowIfDisposed();
-            return WriteMessageAsync(stream, WebSocketOpcode.Binary, payload, ct);
-        }
+        /// <summary>
+        /// Wire length (header, mask key and payload) of the last frame started: valid once its write completed and
+        /// until the next one starts, so the caller reads it before it lets go of the frame lock.
+        /// </summary>
+        public long LastFrameLength { get; private set; }
 
         public Task WritePingAsync(Stream stream, ReadOnlyMemory<byte> payload, CancellationToken ct)
         {
@@ -186,57 +122,6 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <summary>
-        /// Writes a text or binary message, fragmenting when payload exceeds the configured threshold.
-        /// Test helper: the connection does not call it (#1134).
-        /// </summary>
-        public async Task WriteMessageAsync(
-            Stream stream,
-            WebSocketOpcode opcode,
-            ReadOnlyMemory<byte> payload,
-            CancellationToken ct,
-            byte rsvBits = 0)
-        {
-            ThrowIfDisposed();
-
-            if (stream == null)
-                throw new ArgumentNullException(nameof(stream));
-
-            if (opcode != WebSocketOpcode.Text && opcode != WebSocketOpcode.Binary)
-            {
-                throw new ArgumentException(
-                    "Only text or binary opcodes are valid for message writes.",
-                    nameof(opcode));
-            }
-
-            if (payload.Length <= _fragmentationThreshold)
-            {
-                await WriteFrameAsync(stream, opcode, isFinal: true, payload, ct, rsvBits)
-                    .ConfigureAwait(false);
-                return;
-            }
-
-            int offset = 0;
-            bool first = true;
-            while (offset < payload.Length)
-            {
-                int fragmentLength = Math.Min(_fragmentationThreshold, payload.Length - offset);
-                bool isFinal = offset + fragmentLength >= payload.Length;
-                var fragmentOpcode = first ? opcode : WebSocketOpcode.Continuation;
-
-                await WriteFrameAsync(
-                    stream,
-                    fragmentOpcode,
-                    isFinal,
-                    payload.Slice(offset, fragmentLength),
-                    ct,
-                    first ? rsvBits : (byte)0).ConfigureAwait(false);
-
-                offset += fragmentLength;
-                first = false;
-            }
-        }
-
-        /// <summary>
         /// Writes a single frame; client frames are always masked. The header leaves with the first payload chunk, any
         /// payload beyond <see cref="MaxPayloadBytesPerWrite"/> follows in further chunks, and the write buffer is held
         /// until the last chunk is written. One async method, so a pending write boxes one state machine (#1120).
@@ -257,6 +142,7 @@ namespace TurboHTTP.WebSocket
             try
             {
                 int start = BuildHeader(buffer, opcode, isFinal, rsvBits, payload.Length, maskKey);
+                LastFrameLength = (long)start + payload.Length;
                 int offset = 0;
                 do
                 {

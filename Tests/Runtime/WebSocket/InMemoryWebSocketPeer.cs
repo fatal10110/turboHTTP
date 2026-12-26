@@ -49,6 +49,9 @@ namespace TurboHTTP.Tests.WebSocket
         /// <summary>Optional Sec-WebSocket-Extensions value sent in the handshake response.</summary>
         public string HandshakeExtensionsHeader { get; set; }
 
+        /// <summary>RSV bits the server accepts (0x40 with permessage-deflate); any other is a framing violation.</summary>
+        public byte AllowedRsvMask { get; set; }
+
         /// <summary>
         /// When true (the default) the server closes its side of the transport once both Close frames were
         /// exchanged, as RFC 6455 section 7.1.1 expects of a server. Set false to hold the transport open and
@@ -154,7 +157,7 @@ namespace TurboHTTP.Tests.WebSocket
             {
                 await CompleteHandshakeAsync(stream, ct).ConfigureAwait(false);
 
-                using var reader = new WebSocketFrameReader(rejectMaskedServerFrames: false);
+                using var reader = new WebSocketFrameReader(allowedRsvMask: AllowedRsvMask, rejectMaskedServerFrames: false);
                 bool fragmentInProgress = false;
 
                 while (!ct.IsCancellationRequested)

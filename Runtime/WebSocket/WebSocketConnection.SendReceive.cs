@@ -25,7 +25,7 @@ namespace TurboHTTP.WebSocket
                 return Task.FromException(ex);
             }
 
-            return SendMessageAsync(
+            return _sendPipeline.SendMessageAsync(
                 WebSocketOpcode.Text,
                 new ReadOnlyMemory<byte>(pooledPayload, 0, length),
                 ct,
@@ -63,11 +63,11 @@ namespace TurboHTTP.WebSocket
         public Task SendTextAsync(ReadOnlyMemory<byte> utf8Payload, CancellationToken ct)
         {
             if (utf8Payload.IsEmpty)
-                return SendMessageAsync(WebSocketOpcode.Text, utf8Payload, ct);
+                return _sendPipeline.SendMessageAsync(WebSocketOpcode.Text, utf8Payload, ct);
 
             byte[] pooledPayload = ByteArrayPool.Rent(utf8Payload.Length);
             utf8Payload.CopyTo(pooledPayload);
-            return SendMessageAsync(
+            return _sendPipeline.SendMessageAsync(
                 WebSocketOpcode.Text,
                 new ReadOnlyMemory<byte>(pooledPayload, 0, utf8Payload.Length),
                 ct,
@@ -76,7 +76,7 @@ namespace TurboHTTP.WebSocket
 
         public Task SendBinaryAsync(ReadOnlyMemory<byte> payload, CancellationToken ct)
         {
-            return SendMessageAsync(WebSocketOpcode.Binary, payload, ct);
+            return _sendPipeline.SendMessageAsync(WebSocketOpcode.Binary, payload, ct);
         }
 
         public async ValueTask<WebSocketMessage> ReceiveAsync(CancellationToken ct)
@@ -521,16 +521,12 @@ namespace TurboHTTP.WebSocket
 
                 if (frame.Opcode == WebSocketOpcode.Ping)
                 {
-                    // Takes only the frame lock, so it goes out between the fragments of a large
-                    // in-flight message instead of waiting for all of it (RFC 6455 section 5.4, #86).
-                    await WriteFrameLockedAsync(
-                        OutboundFrame.Control(WebSocketOpcode.Pong, frame.Payload),
+                    await _sendPipeline.SendControlFrameAsync(
+                        WebSocketOpcode.Pong,
+                        frame.Payload,
                         allowClosingState: true,
-                        applicationMessage: false,
-                        messageStarted: false,
                         ct).ConfigureAwait(false);
 
-                    _metrics?.RecordFrameSent(CalculateFrameWireLength(frame.Payload.Length, masked: true));
                     TryPublishMetricsUpdate();
                     return false;
                 }
@@ -764,272 +760,7 @@ namespace TurboHTTP.WebSocket
             if (Interlocked.CompareExchange(ref _closeFrameSent, 1, 0) != 0)
                 return Task.CompletedTask;
 
-            return SendCloseFrameAsync(code, reason, ct);
-        }
-
-        private async Task SendCloseFrameAsync(WebSocketCloseCode? code, string reason, CancellationToken ct)
-        {
-            // The Close frame waits for an in-flight data message instead of cutting it short: no data frame
-            // may follow it (RFC 6455 section 5.5.1), and the current message may be finished first.
-            await _messageLock.WaitAsync(ct).ConfigureAwait(false);
-            try
-            {
-                await WriteFrameLockedAsync(
-                    OutboundFrame.Close(code, reason),
-                    allowClosingState: true,
-                    applicationMessage: false,
-                    messageStarted: false,
-                    ct).ConfigureAwait(false);
-            }
-            finally
-            {
-                _messageLock.Release();
-            }
-
-            int closePayloadLength = code.HasValue ? GetClosePayloadLength(reason) : 0;
-            _metrics?.RecordFrameSent(CalculateFrameWireLength(closePayloadLength, masked: true));
-            TryPublishMetricsUpdate();
-        }
-
-        /// <summary>
-        /// Sends one message. <paramref name="pooledPayload"/>, when given, is the pooled buffer behind
-        /// <paramref name="payload"/>: it is owned from here on and returned once, when the send is over.
-        /// </summary>
-        private async Task SendMessageAsync(
-            WebSocketOpcode opcode,
-            ReadOnlyMemory<byte> payload,
-            CancellationToken ct,
-            byte[] pooledPayload = null)
-        {
-            try
-            {
-                ThrowIfDisposed();
-                ThrowIfCannotSend(allowClosingState: false);
-
-                // The caller token may cancel the wait for the message lock and anything before the first byte.
-                await _messageLock.WaitAsync(ct).ConfigureAwait(false);
-                bool resourcesHeld = false;
-                bool publishDue;
-                try
-                {
-                    ThrowIfCannotSend(allowClosingState: false);
-
-                    if (!TryAcquireResources())
-                        throw CreateClosedException();
-                    resourcesHeld = true;
-
-                    publishDue = await WriteMessageWithExtensionsAsync(opcode, payload, ct).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (
-                    (ex is WebSocketException failed &&
-                     (failed.Error == WebSocketError.CompressionFailed ||
-                      failed.Error == WebSocketError.ProtocolViolation)) ||
-                    (resourcesHeld &&
-                     !(ex is WebSocketException) &&
-                     !(ex is ArgumentException) &&
-                     !(ex is OperationCanceledException)))
-                {
-                    // One clause: under IL2CPP an exception thrown by an earlier clause of a filtered try is
-                    // caught by a later one (#320).
-                    if (ex is WebSocketException extensionFailure)
-                    {
-                        // The outbound extension state can no longer be trusted.
-                        FinalizeClose(new WebSocketCloseStatus(WebSocketCloseCode.AbnormalClosure), extensionFailure);
-                        throw;
-                    }
-
-                    var wsEx = new WebSocketException(
-                        WebSocketError.SendFailed,
-                        "Unexpected error while sending message; the connection was aborted.",
-                        ex);
-                    FinalizeClose(new WebSocketCloseStatus(WebSocketCloseCode.AbnormalClosure), wsEx);
-                    throw wsEx;
-                }
-                finally
-                {
-                    if (resourcesHeld)
-                        ReleaseResources();
-
-                    _messageLock.Release();
-                }
-
-                // #1118: raised after the message lock is released and outside the send's failure handling, so a slow
-                // handler holds no other sender and a handler cannot turn a sent message into a failed send.
-                if (publishDue)
-                    TryPublishMetricsUpdate();
-            }
-            finally
-            {
-                if (pooledPayload != null)
-                    ByteArrayPool.Return(pooledPayload);
-            }
-        }
-
-        /// <summary>
-        /// Writes a (possibly extension-transformed) message as one frame or as fragments, each through the
-        /// frame lock, so control frames can be injected between fragments (RFC 6455 section 5.4, #86). The
-        /// caller holds the message lock, so no other data frame can interleave.
-        /// </summary>
-        private Task WriteMessageFramesAsync(
-            WebSocketOpcode opcode,
-            ReadOnlyMemory<byte> payload,
-            byte rsvBits,
-            CancellationToken ct)
-        {
-            // With an extension active the outbound state (permessage-deflate context takeover, RFC 7692
-            // section 7.2.1) already includes this message, so it is committed before its first byte: a
-            // cancellation from here aborts instead of leaving the peer's decompressor out of step.
-            bool committed = _activeExtensions.Count > 0;
-
-            int threshold = _options.FragmentationThreshold;
-            if (payload.Length <= threshold)
-            {
-                return WriteFrameLockedAsync(
-                    OutboundFrame.Data(opcode, isFinal: true, payload, rsvBits),
-                    allowClosingState: true,
-                    applicationMessage: true,
-                    messageStarted: committed,
-                    ct);
-            }
-
-            return WriteFragmentsAsync(opcode, payload, rsvBits, threshold, committed, ct);
-        }
-
-        private async Task WriteFragmentsAsync(
-            WebSocketOpcode opcode,
-            ReadOnlyMemory<byte> payload,
-            byte rsvBits,
-            int threshold,
-            bool committed,
-            CancellationToken ct)
-        {
-            int offset = 0;
-            while (offset < payload.Length)
-            {
-                int fragmentLength = Math.Min(threshold, payload.Length - offset);
-                bool first = offset == 0;
-                bool isFinal = offset + fragmentLength >= payload.Length;
-
-                await WriteFrameLockedAsync(
-                    OutboundFrame.Data(
-                        first ? opcode : WebSocketOpcode.Continuation,
-                        isFinal,
-                        payload.Slice(offset, fragmentLength),
-                        first ? rsvBits : (byte)0),
-                    allowClosingState: true,
-                    applicationMessage: true,
-                    messageStarted: committed || !first,
-                    ct).ConfigureAwait(false);
-
-                offset += fragmentLength;
-            }
-        }
-
-        /// <summary>
-        /// The single frame-write funnel: every frame goes through the frame lock and a resource reference,
-        /// so FinalizeClose on another thread never disposes the writer under it (#84).
-        /// </summary>
-        private async Task WriteFrameLockedAsync(
-            OutboundFrame frame,
-            bool allowClosingState,
-            bool applicationMessage,
-            bool messageStarted,
-            CancellationToken ct)
-        {
-            // The caller token may cancel the wait for the frame lock and anything before the first byte of a
-            // message. Once bytes are on the wire a partial frame or message cannot be recovered (RFC 6455
-            // 5.2, 5.4), so any failure from that point aborts the connection instead of leaving it Open (#79).
-            bool lockHeld = false;
-            bool resourcesHeld = false;
-            bool writeStarted = messageStarted;
-            try
-            {
-                if (applicationMessage)
-                {
-                    await _sendLock.WaitAsync(ct).ConfigureAwait(false);
-                }
-                else
-                {
-                    Interlocked.Increment(ref _controlFramesWaiting);
-                    try
-                    {
-                        await _sendLock.WaitAsync(ct).ConfigureAwait(false);
-                    }
-                    finally
-                    {
-                        Interlocked.Decrement(ref _controlFramesWaiting);
-                    }
-                }
-
-                lockHeld = true;
-
-                ThrowIfCannotSend(allowClosingState);
-
-                if (!TryAcquireResources())
-                    throw CreateClosedException();
-                resourcesHeld = true;
-
-                var stream = Volatile.Read(ref _stream);
-                var writer = Volatile.Read(ref _frameWriter);
-                if (stream == null || writer == null)
-                {
-                    throw new WebSocketException(WebSocketError.ConnectionClosed, "WebSocket stream is unavailable.");
-                }
-
-                ct.ThrowIfCancellationRequested();
-                writeStarted = true;
-                await frame.WriteAsync(writer, stream, ct).ConfigureAwait(false);
-                TouchActivity(applicationMessage);
-            }
-            catch (Exception ex) when (
-                ex is IOException ||
-                ex is SocketException ||
-                (writeStarted && !(ex is WebSocketException) && !(ex is ArgumentException)))
-            {
-                // One clause: under IL2CPP an exception thrown by an earlier clause of a filtered try is
-                // caught by a later one, which mapped a control-frame cancellation to SendFailed (#320).
-                // ArgumentException is argument validation before any byte is written; a stream disposed
-                // by a concurrent abort surfaces here as ObjectDisposedException and is mapped (#84).
-                WebSocketException wsEx;
-                if (ex is IOException)
-                {
-                    wsEx = new WebSocketException(WebSocketError.SendFailed, "I/O error while sending frame.", ex);
-                }
-                else if (ex is SocketException)
-                {
-                    wsEx = new WebSocketException(WebSocketError.SendFailed, "Socket error while sending frame.", ex);
-                }
-                else if (ex is OperationCanceledException)
-                {
-                    wsEx = new WebSocketException(
-                        WebSocketError.SendFailed,
-                        "Send was cancelled after the frame was started; the connection was aborted.",
-                        ex);
-                }
-                else
-                {
-                    wsEx = new WebSocketException(
-                        WebSocketError.SendFailed,
-                        "Unexpected error while sending frame; the connection was aborted.",
-                        ex);
-                }
-
-                FinalizeClose(new WebSocketCloseStatus(WebSocketCloseCode.AbnormalClosure), wsEx);
-
-                // Control-frame callers (close handshake timeout, keep-alive shutdown) handle cancellation.
-                if (ex is OperationCanceledException && !applicationMessage)
-                    throw;
-
-                throw wsEx;
-            }
-            finally
-            {
-                if (resourcesHeld)
-                    ReleaseResources();
-
-                if (lockHeld)
-                    _sendLock.Release();
-            }
+            return _sendPipeline.SendCloseAsync(code, reason, ct);
         }
 
         /// <summary>
@@ -1037,7 +768,7 @@ namespace TurboHTTP.WebSocket
         /// closed fails sends with <see cref="WebSocketException"/>, whichever side of a concurrent abort,
         /// pong timeout or close the send lands on (#84).
         /// </summary>
-        private void ThrowIfCannotSend(bool allowClosingState)
+        internal void ThrowIfCannotSend(bool allowClosingState)
         {
             var state = State;
             if (state == WebSocketState.None || state == WebSocketState.Connecting)
@@ -1055,7 +786,7 @@ namespace TurboHTTP.WebSocket
             }
         }
 
-        private WebSocketException CreateClosedException()
+        internal WebSocketException CreateClosedException()
         {
             var closeStatus = ReadCloseStatus();
             return new WebSocketException(
@@ -1064,57 +795,6 @@ namespace TurboHTTP.WebSocket
                 null,
                 closeStatus?.Code,
                 closeStatus?.Reason);
-        }
-
-        /// <summary>One frame for <see cref="WriteFrameLockedAsync"/>; no per-frame closure allocation.</summary>
-        private readonly struct OutboundFrame
-        {
-            private OutboundFrame(
-                WebSocketOpcode opcode,
-                bool isFinal,
-                ReadOnlyMemory<byte> payload,
-                byte rsvBits,
-                WebSocketCloseCode? closeCode,
-                string closeReason)
-            {
-                Opcode = opcode;
-                IsFinal = isFinal;
-                Payload = payload;
-                RsvBits = rsvBits;
-                CloseCode = closeCode;
-                CloseReason = closeReason;
-            }
-
-            public WebSocketOpcode Opcode { get; }
-            public bool IsFinal { get; }
-            public ReadOnlyMemory<byte> Payload { get; }
-            public byte RsvBits { get; }
-            public WebSocketCloseCode? CloseCode { get; }
-            public string CloseReason { get; }
-
-            public static OutboundFrame Data(WebSocketOpcode opcode, bool isFinal, ReadOnlyMemory<byte> payload, byte rsvBits)
-            {
-                return new OutboundFrame(opcode, isFinal, payload, rsvBits, null, null);
-            }
-
-            public static OutboundFrame Control(WebSocketOpcode opcode, ReadOnlyMemory<byte> payload)
-            {
-                return new OutboundFrame(opcode, isFinal: true, payload, 0, null, null);
-            }
-
-            /// <summary>A Close frame; a null code sends a Close without a body.</summary>
-            public static OutboundFrame Close(WebSocketCloseCode? code, string reason)
-            {
-                return new OutboundFrame(WebSocketOpcode.Close, isFinal: true, ReadOnlyMemory<byte>.Empty, 0, code, reason);
-            }
-
-            public Task WriteAsync(WebSocketFrameWriter writer, Stream stream, CancellationToken ct)
-            {
-                if (Opcode == WebSocketOpcode.Close && CloseCode.HasValue)
-                    return writer.WriteCloseAsync(stream, CloseCode.Value, CloseReason ?? string.Empty, ct);
-
-                return writer.WriteFrameAsync(stream, Opcode, IsFinal, Payload, ct, RsvBits);
-            }
         }
 
         /// <summary>
@@ -1291,10 +971,7 @@ namespace TurboHTTP.WebSocket
                                 ct).ConfigureAwait(false);
 
                             if (pingWritten)
-                            {
-                                _metrics?.RecordFrameSent(CalculateFrameWireLength(8, masked: true));
                                 _metrics?.RecordPingSent();
-                            }
                         }
                         catch (Exception ex) when (
                             (ex is InvalidOperationException || ex is WebSocketException) &&
@@ -1362,11 +1039,10 @@ namespace TurboHTTP.WebSocket
         /// </summary>
         private async Task<bool> WriteKeepAlivePingAsync(ReadOnlyMemory<byte> payload, long pingTimestamp, CancellationToken ct)
         {
-            var writeTask = WriteFrameLockedAsync(
-                OutboundFrame.Control(WebSocketOpcode.Ping, payload),
+            var writeTask = _sendPipeline.SendControlFrameAsync(
+                WebSocketOpcode.Ping,
+                payload,
                 allowClosingState: false,
-                applicationMessage: false,
-                messageStarted: false,
                 ct);
 
             var timeout = _options.PongTimeout;
