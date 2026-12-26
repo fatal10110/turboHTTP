@@ -67,8 +67,10 @@ in `tooling.md`.
   (#321). Every test that connects to `ws://` opts in, mock transports included, because the connection
   checks the policy before it calls the transport (#1649): call `AllowLoopbackCleartext()` on its
   `WebSocketConnectionOptions`, or on the `UHttpClientOptions` when it connects through the client. Only
-  tests of the policy itself set `AllowCleartext` directly on WebSocket options. Without the opt-in the
-  test fails only on iOS and Android players, and CI does not catch it: the default is true everywhere else.
+  tests of the policy itself set `AllowCleartext` directly on WebSocket options. The default is true
+  everywhere else, so a missing opt-in shows only on a device or, for a Unity-free test, in the
+  mobile-cleartext run of the `unit` job (#1917, "Unity-free unit job"). A `[UnityTest]` or a test that names
+  an engine type is not in that run: check its opt-in by hand.
 - Player-safe test data (#321): write files under `TestTempPath.Root` or `TestTempPath.NewDirectory`
   (`Tests/Runtime/Support/TestTempPath.cs`), never `Path.GetTempPath()`, which is the unwritable
   `/data/local/tmp` in an Android player. A member a test reaches by
@@ -161,6 +163,13 @@ The required check `ci` needs the `unit` job, which runs the engine-free part of
 - **Two CI jobs:** `unit (http2)` runs the `TurboHTTP.Tests.Transport.Http2` namespace, about half of the test
   time; `unit (rest)` runs every other test and the shipped-build project. `rest` is the complement of `http2`,
   so a new test always runs in one of them.
+- **Mobile cleartext default (#1917):** `unit (rest)` then runs `run.sh --mobile-cleartext`: only the tests that use
+  a socket or a `ws://` URL (`socket_tests.py` selects them from the file text; `--files` lists them), against the
+  `editor-mobile-cleartext` shadow variant, where `AllowCleartext` defaults to false as on iOS and Android. A failure
+  "Cleartext http:// request is not permitted" means the test needs the opt-in ("Writing tests"); do not exclude it.
+  `excluded-mobile-cleartext.txt` holds only the policy's own tests. The variant's define,
+  `TURBOHTTP_TEST_MOBILE_CLEARTEXT`, works only together with `UNITY_INCLUDE_TESTS` and only turns the default off,
+  so no release build changes (`Tools~/ci/test_mobile_cleartext.py`).
 - **Not covered here:** `[UnityTest]` coroutines, engine objects, Mono- or IL2CPP-specific behavior, the
   `ExternalNetwork` category and the `Tests/Editor` assembly. The asmdef and `link.xml` text invariants in
   `Tests/Editor` (`ModuleAutoReferenceTests`, `TurboHttpLinkerProcessorTests`) stay host-editor only; `check_repo.py`
