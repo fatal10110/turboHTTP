@@ -76,6 +76,14 @@ namespace TurboHTTP.Tests.UnityModule
             if (AudioSettings.outputSampleRate <= 0)
                 TestRequirements.IgnoreEnvironment("no audio output in this player");
 
+            // Without a running audio clock neither the playback nor its duration can be observed.
+            var clock = AudioSettings.dspTime;
+            var clockBound = Time.realtimeSinceStartup + 5f;
+            yield return new WaitUntil(
+                () => AudioSettings.dspTime > clock || Time.realtimeSinceStartup > clockBound);
+            if (AudioSettings.dspTime <= clock)
+                TestRequirements.IgnoreEnvironment("the audio clock does not run");
+
             AudioClipHandler.Configure(new AudioClipPipelineOptions
             {
                 EnableThreadedDecode = false,
@@ -94,25 +102,55 @@ namespace TurboHTTP.Tests.UnityModule
             var source = host.AddComponent<AudioSource>();
             source.volume = 0f;
             source.clip = clip;
+            var started = AudioSettings.dspTime;
             source.Play();
 
             var maxPosition = 0;
-            var deadline = Time.realtimeSinceStartup + 8f;
+            var stopped = false;
+            var playedSeconds = 0d;
+            var deadline = Time.realtimeSinceStartup + 30f;
             yield return new WaitUntil(() =>
             {
                 if (source.isPlaying)
+                {
                     maxPosition = Math.Max(maxPosition, source.timeSamples);
-                return !source.isPlaying || Time.realtimeSinceStartup > deadline;
+                    return Time.realtimeSinceStartup > deadline;
+                }
+
+                stopped = true;
+                playedSeconds = AudioSettings.dspTime - started;
+                return true;
             });
 
             var fileKept = File.Exists(path);
             UnityEngine.Object.Destroy(host);
             UnityEngine.Object.Destroy(clip);
 
-            if (maxPosition == 0)
+            if (!stopped && maxPosition == 0)
                 TestRequirements.IgnoreEnvironment("the audio device did not advance");
-            Assert.That(maxPosition, Is.GreaterThanOrEqualTo(clip.samples * 9 / 10), "the clip played to the end");
+            Assert.IsTrue(
+                PlayedToTheEnd(stopped, playedSeconds, clipSeconds: 2),
+                $"the clip played to the end: stopped {stopped} after {playedSeconds:F3} s of audio clock, " +
+                $"last sampled position {maxPosition}");
             Assert.IsTrue(fileKept, "the file was kept while the clip played");
+        }
+
+        [Test]
+        public void EndCheck_PassesAfterASlowFrame_AndFailsAnEarlyStop()
+        {
+            Assert.IsTrue(PlayedToTheEnd(true, 2.02, 2), "stopped after the whole clip");
+            Assert.IsTrue(PlayedToTheEnd(true, 3.5, 2), "a slow frame only delays the frame that finds it stopped");
+            Assert.IsFalse(PlayedToTheEnd(true, 1.5, 2), "stopped early");
+            Assert.IsFalse(PlayedToTheEnd(true, 0.02, 2), "never played");
+            Assert.IsFalse(PlayedToTheEnd(false, 30, 2), "still playing at the deadline");
+        }
+
+        // The end is judged by the audio clock between Play() and the first frame that finds the source stopped, not
+        // by the positions sampled once per frame: one slow frame near the end left no sample there (#1942). A slow
+        // frame only lengthens that time; a source that stops early is found stopped before the clip's length.
+        private static bool PlayedToTheEnd(bool stopped, double playedSeconds, double clipSeconds)
+        {
+            return stopped && playedSeconds >= clipSeconds * 0.9;
         }
 
         [UnityTest]
