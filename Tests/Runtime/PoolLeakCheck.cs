@@ -23,6 +23,7 @@ namespace TurboHTTP.Tests
         public readonly long Http2Streams;
         public readonly long UndisposedStreamingResponses;
         public readonly long AbandonedByteArrays;
+        public readonly long ByteArrayRents;
 
         private PoolCounters(
             ByteArrayPoolDiagnostics byteArrays,
@@ -31,6 +32,7 @@ namespace TurboHTTP.Tests
         {
             ByteArrays = byteArrays.ActiveCount;
             AbandonedByteArrays = byteArrays.AbandonCount;
+            ByteArrayRents = byteArrays.RentCount;
             Http2Streams = http2Streams;
             UndisposedStreamingResponses = undisposedStreamingResponses;
         }
@@ -60,6 +62,33 @@ namespace TurboHTTP.Tests
             long earlierTestsArrays = Math.Max(0, begin.ByteArrays - ByteArrays);
             return Math.Max(0, AbandonedByteArrays - begin.AbandonedByteArrays - earlierTestsArrays);
         }
+
+        /// <summary>
+        /// Who rented the arrays that were rented since <paramref name="begin"/> and are still outstanding (#1719):
+        /// size, thread, the test whose execution flow made the rent, and its stack. The list is read after the counters:
+        /// an array that came back in between is missing. Null when rents are not recorded.
+        /// </summary>
+        public static string DescribeOutstandingRentsSince(PoolCounters begin)
+        {
+            var outstanding = ByteArrayPool.GetOutstandingRentsAfter(begin.ByteArrayRents);
+            if (outstanding == null)
+                return null;
+
+            var text = new StringBuilder();
+            text.Append("Arrays rented since SetUp and still outstanding: ").Append(outstanding.Count);
+            for (int i = 0; i < outstanding.Count && i < MaxDescribedRents; i++)
+            {
+                var rent = outstanding[i];
+                text.Append("\n#").Append(rent.RentNumber - begin.ByteArrayRents).Append(" since SetUp, ")
+                    .Append(rent.Length).Append(" bytes, thread ").Append(rent.ThreadId)
+                    .Append(", started by ").Append(rent.Scope ?? "a flow without a test name").Append(", rented\n")
+                    .Append(rent.Site.ToString().TrimEnd());
+            }
+
+            return text.ToString();
+        }
+
+        private const int MaxDescribedRents = 8;
 
         private static void Append(ref StringBuilder growth, string what, long delta)
         {
@@ -117,32 +146,112 @@ namespace TurboHTTP.Tests
         }
 
         /// <summary>
+        /// <see cref="Begin"/> for a [SetUp]: also records who rents each array from here on (#1719), so a failure
+        /// names the holder. The fixture's [TearDown] ends it with <see cref="AssertNoLeakSince"/> or
+        /// <see cref="EndRecording"/>.
+        /// </summary>
+        internal static PoolCounters BeginRecordingRents()
+        {
+            CollectAndFinalize();
+            // Before the snapshot, so every array rented after it is recorded.
+            ByteArrayPool.StartRecordingRents();
+            ByteArrayPool.RentScope = TestContext.CurrentContext.Test.FullName;
+            return PoolCounters.Capture();
+        }
+
+        /// <summary>Ends <see cref="BeginRecordingRents"/>: the records keep their arrays reachable, and a recorded rent allocates.</summary>
+        internal static void EndRecording()
+        {
+            ByteArrayPool.StopRecordingRents();
+            ByteArrayPool.RentScope = null;
+        }
+
+        /// <summary>How a settle wait went: a long gap between two checks means the process hardly ran.</summary>
+        private sealed class SettleTrace
+        {
+            internal int Checks;
+            internal long ElapsedMs;
+            internal long LongestGapMs;
+        }
+
+        /// <summary>
         /// Polls until no counter is above <paramref name="begin"/>; returns null then, or the growth still left
         /// after <paramref name="settleTimeoutMs"/> (0: check once).
         /// </summary>
-        internal static async Task<string> FindLeaksSinceAsync(PoolCounters begin, int settleTimeoutMs = DefaultSettleTimeoutMs)
+        internal static Task<string> FindLeaksSinceAsync(PoolCounters begin, int settleTimeoutMs = DefaultSettleTimeoutMs) =>
+            FindLeaksSinceAsync(begin, settleTimeoutMs, new SettleTrace());
+
+        private static async Task<string> FindLeaksSinceAsync(PoolCounters begin, int settleTimeoutMs, SettleTrace trace)
         {
             var elapsed = Stopwatch.StartNew();
             while (true)
             {
                 CollectAndFinalize();
                 string growth = PoolCounters.Capture().DescribeGrowthSince(begin);
+                long now = elapsed.ElapsedMilliseconds;
+                trace.Checks++;
+                trace.LongestGapMs = Math.Max(trace.LongestGapMs, now - trace.ElapsedMs);
+                trace.ElapsedMs = now;
                 if (growth == null || elapsed.ElapsedMilliseconds >= settleTimeoutMs)
                     return growth;
                 await Task.Delay(5).ConfigureAwait(false);
             }
         }
 
-        /// <summary>Fails the running test when a counter is still above <paramref name="begin"/> after the settle bound.</summary>
-        internal static void AssertNoLeakSince(PoolCounters begin, int settleTimeoutMs = DefaultSettleTimeoutMs)
+        /// <summary>
+        /// Null when no counter is above <paramref name="begin"/> within the settle bound, else the failure message.
+        /// The verdict is final at the bound. Only then does the message look on for up to the same time, to say
+        /// whether the counters came back late or stay up (#1719), and add <paramref name="describeHolders"/>.
+        /// </summary>
+        internal static async Task<string> DescribeLeakSinceAsync(
+            PoolCounters begin, int settleTimeoutMs = DefaultSettleTimeoutMs, Func<string> describeHolders = null)
         {
-            string growth = null;
-            AssertAsync.Run(async () => growth = await FindLeaksSinceAsync(begin, settleTimeoutMs).ConfigureAwait(false));
-            if (growth != null)
+            var trace = new SettleTrace();
+            string growth = await FindLeaksSinceAsync(begin, settleTimeoutMs, trace).ConfigureAwait(false);
+            if (growth == null)
+                return null;
+
+            // Read first: whatever is held right now is the closest to what the verdict saw.
+            string rents = PoolCounters.DescribeOutstandingRentsSince(begin);
+            string holders = describeHolders?.Invoke();
+            var late = new SettleTrace();
+            string left = await FindLeaksSinceAsync(begin, settleTimeoutMs, late).ConfigureAwait(false);
+
+            var message = new StringBuilder("Pooled resources this test did not give back (#894): ").Append(growth)
+                .Append(". Dispose every client, transport, connection and response on every path, and return every rented buffer once (testing.md).")
+                .Append("\nSettle wait: ").Append(trace.Checks).Append(" checks in ").Append(trace.ElapsedMs)
+                .Append(" ms, longest gap ").Append(trace.LongestGapMs).Append(" ms. ");
+            if (left == null)
+                message.Append("Late, not lost: the counters were back ").Append(late.ElapsedMs).Append(" ms after the verdict.");
+            else
+                message.Append("Still there ").Append(late.ElapsedMs).Append(" ms after the verdict: ").Append(left).Append('.');
+            if (rents != null)
+                message.Append('\n').Append(rents);
+            if (!string.IsNullOrEmpty(holders))
+                message.Append('\n').Append(holders);
+            return message.ToString();
+        }
+
+        /// <summary>
+        /// Fails the running test when a counter is still above <paramref name="begin"/> after the settle bound, and
+        /// ends the recording of <see cref="BeginRecordingRents"/>.
+        /// </summary>
+        internal static void AssertNoLeakSince(
+            PoolCounters begin, int settleTimeoutMs = DefaultSettleTimeoutMs, Func<string> describeHolders = null)
+        {
+            string leak = null;
+            try
             {
-                Assert.Fail("Pooled resources this test did not give back (#894): " + growth
-                    + ". Dispose every client, transport, connection and response on every path, and return every rented buffer once (testing.md).");
+                AssertAsync.Run(async () =>
+                    leak = await DescribeLeakSinceAsync(begin, settleTimeoutMs, describeHolders).ConfigureAwait(false));
             }
+            finally
+            {
+                EndRecording();
+            }
+
+            if (leak != null)
+                Assert.Fail(leak);
         }
 
         /// <summary>
@@ -185,7 +294,7 @@ namespace TurboHTTP.Tests
         [SetUp]
         public void CapturePoolCounters()
         {
-            _poolCountersAtSetUp = PoolLeakCheck.Begin();
+            _poolCountersAtSetUp = PoolLeakCheck.BeginRecordingRents();
         }
 
         [TearDown]
@@ -193,7 +302,10 @@ namespace TurboHTTP.Tests
         {
             var properties = TestContext.CurrentContext.Test.Properties;
             if (properties.ContainsKey(PoolLeakCheck.KnownLeakProperty))
+            {
+                PoolLeakCheck.EndRecording();
                 return;
+            }
 
             PoolLeakCheck.AssertNoLeakSince(_poolCountersAtSetUp);
             if (!properties.ContainsKey(PoolLeakCheck.DeliberateAbandonProperty))

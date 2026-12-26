@@ -729,6 +729,27 @@ namespace TurboHTTP.Transport.Http2
             _writeLock.Release();
         }
 
+#if UNITY_INCLUDE_TESTS
+        /// <summary>
+        /// Test builds only (#1719): what the release of the connection's pooled buffers waits for. The encoder buffer
+        /// is returned once every background task ended (<see cref="CollectBackgroundTasks"/>) and
+        /// <see cref="_writeLock"/> was free. A snapshot for a failure message, not synchronized as a whole.
+        /// </summary>
+        internal string DescribeReleaseStateForTest()
+        {
+            lock (_streamCreateLock)
+            {
+                return $"disposed={Volatile.Read(ref _disposed)}, resources disposed={Volatile.Read(ref _resourcesDisposed)}, "
+                    + $"encoder release={Volatile.Read(ref _encoderReleaseState)} (2: returned), write lock free={_writeLock.CurrentCount == 1}, "
+                    + $"frame write in flight={_codec.IsWriteInFlight}, open streams={_activeStreams.Count}, "
+                    + $"tasks: read loop {Status(_readLoopTask)}, SETTINGS ACK {Status(_settingsAckTask)}, "
+                    + $"maintenance {Status(_maintenanceTask)}, keep-alive {Status(_keepAliveTask)}, idle close {Status(_idleCloseTask)}";
+            }
+
+            static string Status(Task task) => task == null ? "none" : task.Status.ToString();
+        }
+#endif
+
         private void DisposeStreamOnce()
         {
             if (Interlocked.Exchange(ref _streamDisposed, 1) == 0)
