@@ -17,6 +17,7 @@ namespace TurboHTTP.Retry
         private readonly Func<DateTimeOffset> _utcNow;
         private bool _committed;
         private bool _forwardRequestStart;
+        private bool _observeBody;
 
         internal RetryDetectorHandler(
             IHttpHandler inner,
@@ -39,6 +40,13 @@ namespace TurboHTTP.Retry
         internal bool WasRetryable { get; private set; }
         internal bool WasCommitted => _committed;
         internal bool DeliveredError { get; private set; }
+
+        /// <summary>
+        /// True when the body of the committed response failed before the response-start callback completed.
+        /// Always false for the first attempt, which records no outcome.
+        /// </summary>
+        internal bool BodyFailed { get; private set; }
+
         internal TimeSpan? RetryAfterDelay { get; private set; }
 
         /// <summary>
@@ -52,9 +60,12 @@ namespace TurboHTTP.Retry
             WasRetryable = false;
             _committed = false;
             DeliveredError = false;
+            BodyFailed = false;
             RetryAfterDelay = null;
             RetryAfterExceededCap = false;
             _forwardRequestStart = forwardRequestStart;
+            // Only the first attempt forwards the request start, and it never reports RetrySucceeded.
+            _observeBody = !forwardRequestStart;
         }
 
         public void OnRequestStart(UHttpRequest request, RequestContext context)
@@ -98,6 +109,14 @@ namespace TurboHTTP.Retry
             }
 
             _committed = true;
+            if (_observeBody)
+            {
+                BodyFailed = await RetryObservedBodySource
+                    .DeliverAsync(_inner, statusCode, headers, body, context)
+                    .ConfigureAwait(false);
+                return;
+            }
+
             await _inner.OnResponseStartAsync(statusCode, headers, body, context).ConfigureAwait(false);
         }
 
