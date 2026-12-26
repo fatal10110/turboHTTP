@@ -103,7 +103,7 @@ namespace TurboHTTP.Tests.UnityModule
                     MainThreadDispatcherLifecycleState.Ready, MainThreadDispatcher.LifecycleState,
                     "the removed hook ran in the frame that removed it");
                 Assert.AreEqual(1, creations.Count, creations.ToString());
-                StringAssert.Contains("PlayerLoopDispatch", creations.ToString(), "the hook created the dispatcher");
+                AssertCreator("PlayerLoopDispatch", creations.Stacks, "the hook created the dispatcher" + creations);
             }
             finally
             {
@@ -208,6 +208,22 @@ namespace TurboHTTP.Tests.UnityModule
             }
         }
 
+        [Test]
+        public void CreatorCheck_IsSkipped_OnlyWithoutAStackTrace()
+        {
+            Assert.DoesNotThrow(() => AssertCreator("PlayerLoopDispatch", string.Empty, "no stack"));
+            Assert.DoesNotThrow(() => AssertCreator("PlayerLoopDispatch", "at X.PlayerLoopDispatch ()", "named"));
+            Assert.Throws<AssertionException>(() => AssertCreator("PlayerLoopDispatch", "at X.Update ()", "other"));
+        }
+
+        // Android IL2CPP gives an empty Environment.StackTrace (#1940): there the creator cannot be named, and only
+        // this check is skipped.
+        private static void AssertCreator(string method, string stacks, string message)
+        {
+            if (!string.IsNullOrWhiteSpace(stacks))
+                StringAssert.Contains(method, stacks, message);
+        }
+
         private static Task Start(string feature, UHttpClient client, UHttpResponse response)
         {
             switch (feature)
@@ -305,6 +321,7 @@ namespace TurboHTTP.Tests.UnityModule
         private sealed class CreationLog : IDisposable
         {
             private readonly List<string> _entries = new List<string>();
+            private readonly List<string> _stacks = new List<string>();
 
             public CreationLog()
             {
@@ -317,6 +334,16 @@ namespace TurboHTTP.Tests.UnityModule
                 {
                     lock (_entries)
                         return _entries.Count;
+                }
+            }
+
+            // The stack traces alone; empty where the platform provides none.
+            public string Stacks
+            {
+                get
+                {
+                    lock (_entries)
+                        return string.Join("\n", _stacks);
                 }
             }
 
@@ -338,10 +365,13 @@ namespace TurboHTTP.Tests.UnityModule
             // Runs on the thread that creates or requests the dispatcher.
             private void Record(string what)
             {
-                var entry = "dispatcher " + what + ", thread " + Thread.CurrentThread.ManagedThreadId + ":\n" +
-                            Environment.StackTrace;
+                var stack = Environment.StackTrace;
+                var entry = "dispatcher " + what + ", thread " + Thread.CurrentThread.ManagedThreadId + ":\n" + stack;
                 lock (_entries)
+                {
                     _entries.Add(entry);
+                    _stacks.Add(stack);
+                }
             }
         }
     }

@@ -20,13 +20,30 @@ UNITY_DIR = REPO / "Tools~" / "unity"
 UNITY = PRELUDE + r"""printf '%s\n' "$*" >> "$FAKE_WSL.unity.calls"
 log=""; xml=""
 while [ $# -gt 0 ]; do
-  case "$1" in -logFile) log="$2"; shift ;; -testResults) xml="$2"; shift ;; esac
+  case "$1" in
+    -logFile) log="$2"; shift ;;
+    -testResults) xml="$2"; shift ;;
+    -createProject)
+      mkdir -p "$2/ProjectSettings" "$2/Packages"
+      printf 'PlayerSettings:\n  scriptingDefineSymbols: {}\n' > "$2/ProjectSettings/ProjectSettings.asset"
+      cp "$FAKE_QUALITY" "$2/ProjectSettings/QualitySettings.asset"
+      printf '{}' > "$2/Packages/manifest.json"
+      shift ;;
+  esac
   shift
 done
 [ -z "$log" ] || printf '%s\n' "${FAKE_LOG:-fake unity log}" > "$log"
 [ -z "$xml" ] || [ "${FAKE_NO_RESULTS:-0}" = 1 ] || cat "$FAKE_RESULTS" > "$xml"
 exit "${FAKE_UNITY_EXIT:-0}"
 """
+
+
+def quality_settings(*vsync_counts):
+    """A QualitySettings.asset with one quality level per value."""
+    levels = "".join(f"  - serializedVersion: 3\n    name: Level{i}\n    vSyncCount: {value}\n    lodBias: 1\n"
+                     for i, value in enumerate(vsync_counts))
+    return ("%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!47 &1\nQualitySettings:\n  m_CurrentQuality: 1\n"
+            f"  m_QualitySettings:\n{levels}  m_TextureMipmapLimitGroupNames: []\n")
 
 
 def results_xml(*suites, total=None):
@@ -56,10 +73,13 @@ class StandaloneRunTests(unittest.TestCase):
         self.localappdata.mkdir()
         self.results = root / "fake-results.xml"
         self.results.write_text(results_xml())
+        self.quality = root / "fake-quality.asset"
+        self.quality.write_text(quality_settings(1, 1))
         self.host_proj = self.project("host-proj")
         self.player_proj = self.project("player-proj")
         self.env = dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", FAKE_WSL=str(self.state),
                         FAKE_LOCALAPPDATA=str(self.localappdata), FAKE_RESULTS=str(self.results), wsl_poll_s="0",
+                        FAKE_QUALITY=str(self.quality),
                         UNITY_PATH=str(self.unity), UNITY_TEST_PROJECT=str(self.host_proj),
                         UNITY_STANDALONE_TEST_PROJECT=str(self.player_proj), UNITY_PACKAGE_COPY=str(root / "pkg"))
 
@@ -74,8 +94,13 @@ class StandaloneRunTests(unittest.TestCase):
         (proj / "ProjectSettings").mkdir(parents=True)
         (proj / "Packages").mkdir()
         (proj / "ProjectSettings" / "ProjectSettings.asset").write_text("PlayerSettings:\n  scriptingDefineSymbols: {}\n")
+        (proj / "ProjectSettings" / "QualitySettings.asset").write_text(quality_settings(0, 1, 2))
         (proj / "Packages" / "manifest.json").write_text("{}")
         return proj
+
+    @staticmethod
+    def quality_of(proj):
+        return (proj / "ProjectSettings" / "QualitySettings.asset").read_text()
 
     def run_tests(self, *args, **env):
         return subprocess.run(["bash", str(UNITY_DIR / "run-tests.sh"), *args], env=dict(self.env, **env),
@@ -108,6 +133,45 @@ class StandaloneRunTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("-turbohttpBackend IL2CPP", self.unity_calls()[0])
         self.assertRegex(self.result_files()[0], r"^results-StandaloneWindows64-IL2CPP-")
+
+    def test_existing_player_project_gets_vsync_off_in_every_quality_level(self):
+        result = self.run_tests("--platform", "StandaloneWindows64", "--backend", "Mono", "--filter", "Fake")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.quality_of(self.player_proj), quality_settings(0, 0, 0), "nothing else changes")
+
+    def test_fresh_player_project_gets_vsync_off(self):
+        fresh = self.root / "fresh-proj"
+        result = self.run_tests("--platform", "StandaloneWindows64", "--backend", "IL2CPP", "--filter", "Fake",
+                                UNITY_STANDALONE_TEST_PROJECT=str(fresh))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("-createProject", self.unity_calls()[0])
+        self.assertEqual(self.quality_of(fresh), quality_settings(0, 0))
+
+    def test_macos_player_project_gets_vsync_off(self):
+        self.write_exe(self.root / "bin" / "uname", "#!/usr/bin/env bash\necho Darwin\n")
+        mac_unity = self.root / "Mac" / "Unity"
+        self.write_exe(mac_unity, UNITY)
+        result = self.run_tests("--platform", "StandaloneOSX", "--backend", "Mono", "--filter", "Fake",
+                                UNITY_PATH=str(mac_unity), XDG_CACHE_HOME=str(self.root / "cache"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.quality_of(self.player_proj), quality_settings(0, 0, 0))
+
+    def test_editor_run_leaves_vsync_alone(self):
+        result = self.run_tests("--platform", "PlayMode", "--filter", "Fake")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.quality_of(self.host_proj), quality_settings(0, 1, 2))
+
+    def test_player_project_without_a_vsync_setting_is_a_setup_error(self):
+        settings = self.player_proj / "ProjectSettings" / "QualitySettings.asset"
+        for content in ("QualitySettings:\n  m_QualitySettings: []\n", None):
+            if content is None:
+                settings.unlink()
+            else:
+                settings.write_text(content)
+            result = self.run_tests("--platform", "StandaloneWindows64", "--backend", "Mono", "--filter", "Fake")
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("run-tests: no vSyncCount in", result.stderr)
+            self.assertEqual(self.unity_calls(), [])
 
     def test_player_results_fill_the_standalone_windows_cell(self):
         self.results.write_text(results_xml("UnityReliabilitySuiteTests", "UnityStressSuiteTests",
