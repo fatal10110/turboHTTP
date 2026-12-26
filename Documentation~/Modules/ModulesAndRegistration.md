@@ -4,7 +4,7 @@ This page covers what the `TurboHTTP.Complete` assembly does at startup, what to
 
 ## What `TurboHTTP.Complete` does
 
-`TurboHTTP.Complete` (`Runtime/TurboHTTP.Complete.asmdef`) is auto-referenced and excluded on WebGL. It references Core, Transport, WebSocket, WebSocket.Transport, Unity.WebSocket, Retry, Cache, Auth, Observability, Files, Unity, Testing, RateLimit, JSON and the redirect, cookie and decompression module. Its bootstrap runs at `RuntimeInitializeLoadType.SubsystemRegistration`, before any scene loads, and calls:
+`TurboHTTP.Complete` (`Runtime/TurboHTTP.Complete.asmdef`) is auto-referenced and excluded on WebGL. It references Core, Transport, WebSocket, WebSocket.Transport, Unity.WebSocket, Retry, Cache, Auth, Observability, Files, Unity, Testing, RateLimit, Parallel, JSON and the redirect, cookie and decompression module. Its bootstrap runs at `RuntimeInitializeLoadType.SubsystemRegistration`, before any scene loads, and calls:
 
 | Call | Effect |
 | --- | --- |
@@ -162,9 +162,11 @@ Every request has a `RequestContext.Timeline` (a list of `TimelineEvent`: `Name`
 | Transport | `TransportStart`, `TransportConnecting`, `TransportSending`, `TransportReceiving`, `TransportComplete`; HTTP/2 and proxy paths also `TransportH2Reuse`, `TransportH2AwaitDial`, `TransportH2Init`, `TransportH2AwaitSettingsAck`, `TransportH2RequestSent`, `TransportProxyConnecting`, `TransportProxyH2Reuse`, `TransportProxyH2AwaitDial`, `TransportProxyAuthRetry`, `TransportRetryStale`, `TransportH2DialFallback`, `TransportH2ExtraDialFallback`, `TransportExpectContinueBodySendFailed`, `TransportRequestTrailerOmitted` (request trailer names left out of the `Trailer` header), `TransportExpectationFailedRetry`, `TransportProxyConnect`, `TransportProxyConnectTunnelEstablished`, `TransportProxyConnectAuthReconnect`, `TransportProxyAuthChallenge`, `TransportProxyH1Dispatch`, `TransportProxyH2Init` |
 | Cache | `CacheHit`, `CacheMiss`, `CacheRevalidate`, `CacheRevalidateModified`, `CacheRevalidateNotModified`, `CacheRevalidateKept`, `CacheRevalidateValidatorMismatch`, `CacheInvalidated` |
 | Redirects and cookies | `CookieAttached`, `CookieStored`, `Redirect` |
-| Retry | `RetryAttempt` (from the second attempt on; for a request that needs no retry there is no such event and `context.GetState<int>("RetryAttempt")` returns 0), `RetryScheduled`, `RetryAfterExceedsMaxDelay` |
-| Rate limit | `ConcurrencyAcquire`, `ConcurrencyAcquired`, `ConcurrencyReleased` |
+| Retry | `RetryAttempt` (from the second attempt on; for a request that needs no retry there is no such event and `context.GetState<int>("RetryAttempt")` returns 0), `RetryScheduled`, `RetryAfterExceedsMaxDelay`, `RetrySucceeded`, `RetryExhausted` |
+| Rate limit | `ConcurrencyAcquire`, `ConcurrencyAcquired`, `ConcurrencyReleased`, `RateLimitAcquired`, `RateLimitWaited` (`waitedMs`), `RateLimitRejected` (`retryAfterMs`, absent when no token will ever come) |
 | Unity mobile | `adaptive.applied`; with background networking `mobile.bg.acquire.start`, `mobile.bg.acquire.success`, `mobile.bg.expired`, `mobile.bg.deferred.enqueued`, `mobile.bg.release` |
+
+`RetrySucceeded` (a retried attempt got a response that is not retried, whatever its status) and `RetryAfterExceedsMaxDelay` are recorded when the dispatch ends: before a buffered response is returned, but possibly after a streamed one is. `RetrySucceeded` is not recorded when the body of a buffered response fails while it is read. `RetryExhausted` is recorded before the last attempt's error or response reaches the caller.
 
 `CacheRevalidateKept`: the answer to a validation request was outside 2xx, 404 and 410, so it is forwarded to the caller and the stored entry is kept. `CacheRevalidateValidatorMismatch`: a 304 whose `ETag` does not match the stored entry drops the entry and refetches unconditionally.
 

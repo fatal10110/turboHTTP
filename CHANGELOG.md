@@ -275,6 +275,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `UHttpClient.WebSocket(...)` and returns `Task<UnityWebSocketBridge>`. To migrate, replace
   `(UnityWebSocketBridge)await client.WebSocket(url)` with `await client.WebSocketBridge(url)`; `WebSocket(...)`
   is unchanged and still returns `Task<IWebSocketClient>`.
+- `RateLimitInterceptor` (`TurboHTTP.RateLimit`, added with `options.WithRateLimit(...)`): a token bucket limit on
+  requests per time window, per host, route or client. A request without a token fails with
+  `RateLimitExceededException` or waits, and a 429 with `Retry-After` pauses the bucket (#118).
+- `TurboHTTP.Parallel`: `BatchAsync`, `RaceAsync` and `AllOrNoneAsync` on `UHttpClient` send several requests at
+  once (#119). In code declared inside a `TurboHTTP` namespace, `Parallel` now means this namespace: write
+  `System.Threading.Tasks.Parallel` there.
 
 ### Fixed
 - `PooledBuffer<T>.Memory` throws `ObjectDisposedException` after `Dispose` in release builds.
@@ -372,6 +378,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not been run on ARMv7 (#1718).
 - `RetryExhausted` is recorded in the request timeline before the last attempt's error or response reaches the
   caller.
+- `RetrySucceeded` is no longer recorded when the body of a retried buffered response fails or exceeds
+  `MaxBufferedResponseBodySize` (#1921, #1946).
 - HTTP/2: cancelling a request during its upload, after the response started, always ends the request at once. It
   could wait for the response handler when a frame write or a body read was in progress.
 - HTTP/2: a request whose body can be sent only once goes to another connection when its connection refuses it

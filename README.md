@@ -14,7 +14,7 @@
 *   **Authentication:** OAuth 2.0 & OIDC support with PKCE and automated token refresh.
 *   **Mobile Readiness:** IL2CPP-safe on iOS and Android; experimental, opt-in background networking.
 *   **Observability:** Request phase events (transport start, connecting, sending, receiving, redirects, retries) in the Editor HTTP Monitor and through `RequestContext.Timeline` for interceptors.
-*   **Reliability:** Interceptors for retries with idempotency awareness, RFC 9111 caching, redirects, cookies and concurrency limits.
+*   **Reliability:** Interceptors for retries with idempotency awareness, RFC 9111 caching, redirects, cookies, rate limits and concurrency limits.
 *   **Performance:** Zero-allocation focused design with memory pooling and native `ValueTask` / `UniTask` support.
 *   **Unity Integration:** `Texture2D`, `Sprite` and `AudioClip` decoding, downloads to Unity paths, coroutine helpers.
 *   **WebSockets:** RFC 6455 compliant WebSocket client with automatic reconnection and framing.
@@ -151,7 +151,7 @@ The default HTTP and WebSocket transports register themselves at startup; no ini
 
 ## Assembly References
 
-Scripts without an assembly definition (`Assembly-CSharp`) see every user-facing TurboHTTP module (Core, Transport, JSON, Retry, Auth, Cache, `TurboHTTP.Middleware` (redirects, cookies, decompression), RateLimit, Observability, Files, Unity, WebSocket). Code inside your own `.asmdef` must list the modules it uses (for example `TurboHTTP.Core`, `TurboHTTP.JSON`) in its references. `TurboHTTP.Testing`, `TurboHTTP.UniTask`, `TurboHTTP.UniTask.WebSocket` and `TurboHTTP.Transport.BouncyCastle` are always referenced explicitly. The package's Samples each ship an assembly definition with the references they need. The BouncyCastle TLS provider is opt-in: add `TURBOHTTP_BOUNCYCASTLE` to Player Settings > Scripting Define Symbols to compile it (it then registers itself at startup and `TlsBackend.BouncyCastle` resolves); without the define it is not compiled.
+Scripts without an assembly definition (`Assembly-CSharp`) see every user-facing TurboHTTP module (Core, Transport, JSON, Retry, Auth, Cache, `TurboHTTP.Middleware` (redirects, cookies, decompression), RateLimit, Parallel, Observability, Files, Unity, WebSocket). Code inside your own `.asmdef` must list the modules it uses (for example `TurboHTTP.Core`, `TurboHTTP.JSON`) in its references. `TurboHTTP.Testing`, `TurboHTTP.UniTask`, `TurboHTTP.UniTask.WebSocket` and `TurboHTTP.Transport.BouncyCastle` are always referenced explicitly. The package's Samples each ship an assembly definition with the references they need. The BouncyCastle TLS provider is opt-in: add `TURBOHTTP_BOUNCYCASTLE` to Player Settings > Scripting Define Symbols to compile it (it then registers itself at startup and `TlsBackend.BouncyCastle` resolves); without the define it is not compiled.
 
 ## Documentation
 
@@ -162,7 +162,7 @@ Comprehensive documentation is available in the `Documentation~` folder (visible
 *   **Module Deep Dives**:
     *   [Core](Documentation~/Modules/Core.md), [Transport](Documentation~/Modules/Transport.md), [WebSocket](Documentation~/Modules/WebSocket.md)
     *   [Unity Integration](Documentation~/Modules/Unity.md), [Modules and manual registration](Documentation~/Modules/ModulesAndRegistration.md), [UniTask Support](Documentation~/Modules/UniTask.md)
-    *   [Auth](Documentation~/Modules/Auth.md), [Interceptors](Documentation~/Modules/Interceptors.md), [Testing](Documentation~/Modules/Testing.md)
+    *   [Auth](Documentation~/Modules/Auth.md), [Interceptors](Documentation~/Modules/Interceptors.md), [Parallel requests](Documentation~/Modules/Parallel.md), [Testing](Documentation~/Modules/Testing.md)
 *   [**Platform Notes**](Documentation~/PlatformNotes.md): Platform-specific configuration (iOS, Android, IL2CPP).
 *   [**Troubleshooting**](Documentation~/Troubleshooting.md): Common issues and solutions.
 *   [**Migration Guide**](Documentation~/MigrationGuide.md): Moving from UnityWebRequest or BestHTTP.
