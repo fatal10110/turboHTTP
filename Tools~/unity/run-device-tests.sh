@@ -871,13 +871,15 @@ suspend_signal() {
 # For an adb that is lost while the player is stopped (cable, adb server): a timer on the device resumes process $1
 # 60 s after its $2 s in the background. The token keeps an earlier cycle's timer from resuming a later cycle, and
 # the device prints it once the timer is started: fails when no try brought it back.
+# setsid: a timer in the session of the adb shell keeps that call open until the timer ends (Android 12), so the
+# call would hit its time limit and its answer would be lost.
 suspend_guard() {
   local try token out guard=turbohttp-suspend-guard end=$((SECONDS + suspend_stop_s))
   for ((try = 0; try < suspend_tries && SECONDS < end; try++)); do
     suspend_guards=$((suspend_guards + 1))
     token="$ts-$$-$suspend_guards"
-    out="$(suspend_adb shell "run-as $pkg_id sh -c 'echo $token > $guard || exit; trap \"\" HUP; (sleep $(($2 + 60));\
- read t < $guard; [ x\$t = x$token ] && kill -CONT $1) </dev/null >/dev/null 2>&1 & echo $token'")" || out=""
+    out="$(suspend_adb shell "run-as $pkg_id sh -c 'echo $token > $guard || exit; setsid sh -c \"sleep $(($2 + 60));\
+ read t < $guard; [ x\\\$t = x$token ] && kill -CONT $1\" </dev/null >/dev/null 2>&1 & echo $token'")" || out=""
     [[ $out != *"$token"* ]] || return 0
     sleep "$launch_poll_s"
   done

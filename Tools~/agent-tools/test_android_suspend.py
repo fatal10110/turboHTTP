@@ -343,8 +343,10 @@ PS4='$(signal_once $BASH_SUBSHELL)+ '
         prefix = f"shell run-as {dev.PKG} sh -c '"
         first, second = [g[len(prefix):-1] for g in guards]
         self.assertIn("sleep 60;", first)
+        self.assertIn("|| exit; setsid sh -c ", first, "in the adb shell's session the timer keeps that call open")
         # The scripts as the device's sh gets them, with sleep and kill recorded instead of run.
-        stubs = 'sleep() { :; }; kill() { echo "$@" >> killed; }; '
+        # setsid runs its sh -c script in place, so the stubs reach it.
+        stubs = 'sleep() { :; }; kill() { echo "$@" >> killed; }; setsid() { eval "$3"; }; '
         data = self.root / "appdata"
         data.mkdir()
         started = subprocess.run(["sh", "-c", stubs + first + "; wait"], cwd=data, check=True, timeout=60,
@@ -353,8 +355,9 @@ PS4='$(signal_once $BASH_SUBSHELL)+ '
         self.assertEqual((data / "killed").read_text(), "-CONT 26650\n")
         (data / "killed").unlink()
         # A later cycle armed its own timer while the first one still slept: the first one does nothing.
-        later = first.replace("sleep 60;", "sh -c \"echo later > turbohttp-suspend-guard\";")
+        later = first.replace("sleep 60;", "echo later > turbohttp-suspend-guard;")
         subprocess.run(["sh", "-c", stubs + later + "; wait"], cwd=data, check=True, timeout=60, capture_output=True)
+        self.assertEqual((data / "turbohttp-suspend-guard").read_text(), "later\n", "the later cycle's token was there")
         self.assertFalse((data / "killed").exists())
         self.assertNotEqual(first, second)
 
