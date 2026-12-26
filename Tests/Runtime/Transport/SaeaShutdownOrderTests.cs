@@ -24,17 +24,10 @@ namespace TurboHTTP.Tests.Transport
         // Guard only: every awaited step ends long before this; it never synchronizes the test.
         private static readonly TimeSpan Guard = TimeSpan.FromSeconds(15);
 
-        private bool _savedOrder;
-
-        [SetUp]
-        public void SetUp()
-        {
-            _savedOrder = SaeaSocketChannel.ShutdownBeforeClose;
-            SaeaSocketChannel.ShutdownBeforeClose = true;
-        }
-
-        [TearDown]
-        public void TearDown() => SaeaSocketChannel.ShutdownBeforeClose = _savedOrder;
+        // The selector platforms' order on every host. The hold is longer than any test here: only the end of
+        // the operation lets a channel close its socket.
+        private static SocketChannelOptions ShutdownFirst(ISocketChannelObserver observer = null) =>
+            new SocketChannelOptions(shutdownBeforeClose: true, holdTimeout: Guard + Guard, observer: observer);
 
         [Test]
         public void Dispose_ReceivePending_ShutsDownFirstAndClosesOnlyAfterTheReceiveEnded()
@@ -42,17 +35,15 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await SocketChannelLifecycleTests.LoopbackPair.CreateAsync();
-                var channel = new SaeaSocketChannel(pair.Client);
-
-                // Longer than the test: only the end of the receive lets the channel close the socket.
-                channel.SetDrainTimeoutForTest((int)(Guard + Guard).TotalMilliseconds);
+                var hooks = new SocketChannelHooks();
+                var channel = new SaeaSocketChannel(pair.Client, ShutdownFirst(hooks));
                 long leakedBefore = SaeaSocketChannel.BuffersLeakedOnDispose;
 
                 // The order is asserted where it is decided: at the moment the receive ends, the
                 // channel's socket must still be open. Its error code differs per runtime.
                 int endedWith = NotEnded;
                 int openWhenEnded = NotEnded;
-                channel.TestHookReceiveEnded = error =>
+                hooks.ReceiveEnded = error =>
                 {
                     Volatile.Write(ref openWhenEnded, IsOpen(pair.Client) ? 1 : 0);
                     Volatile.Write(ref endedWith, (int)error);
@@ -107,14 +98,14 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await SocketChannelLifecycleTests.LoopbackPair.CreateAsync();
-                var channel = new SaeaSocketChannel(pair.Client);
-                channel.SetDrainTimeoutForTest((int)(Guard + Guard).TotalMilliseconds);
+                var hooks = new SocketChannelHooks();
+                var channel = new SaeaSocketChannel(pair.Client, ShutdownFirst(hooks));
 
                 // The OS completion is held back on its own thread: a receive that has not ended yet,
                 // as IL2CPP leaves some after a dispose (#384).
                 using var receiveMayEnd = new ManualResetEventSlim(false);
                 int ended = 0;
-                channel.TestHookReceiveEnded = _ =>
+                hooks.ReceiveEnded = _ =>
                 {
                     Volatile.Write(ref ended, 1);
                     receiveMayEnd.Wait(Guard);
@@ -156,9 +147,11 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await SocketChannelLifecycleTests.LoopbackPair.CreateAsync();
-                var channel = new SaeaSocketChannel(pair.Client);
                 var bound = TimeSpan.FromMilliseconds(200);
-                channel.SimulateStuckReceiveForTest(drainTimeoutMs: (int)bound.TotalMilliseconds);
+                using var stuck = new StuckReceive();
+                var channel = new SaeaSocketChannel(pair.Client, new SocketChannelOptions(
+                    shutdownBeforeClose: true, holdTimeout: bound, observer: stuck.Hooks));
+                stuck.Start(channel);
                 long leakedBefore = SaeaSocketChannel.BuffersLeakedOnDispose;
 
                 TurboDiagnostics.SetSink(null);
@@ -193,14 +186,14 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await SocketChannelLifecycleTests.LoopbackPair.CreateAsync(bufferSize: 4096);
-                var channel = new SaeaSocketChannel(pair.Client);
-                channel.SetDrainTimeoutForTest((int)(Guard + Guard).TotalMilliseconds);
+                var hooks = new SocketChannelHooks();
+                var channel = new SaeaSocketChannel(pair.Client, ShutdownFirst(hooks));
 
                 // Every OS completion of a send is held back on its own thread. Once a chunk went pending
                 // it stays in flight for the channel, whether or not the OS already ended it.
                 using var sendMayEnd = new ManualResetEventSlim(false);
                 int ended = 0;
-                channel.TestHookSendEnded = _ =>
+                hooks.SendEnded = _ =>
                 {
                     Volatile.Write(ref ended, 1);
                     sendMayEnd.Wait(Guard);
@@ -256,8 +249,8 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await SocketChannelLifecycleTests.LoopbackPair.CreateAsync();
-                var channel = new SaeaSocketChannel(pair.Client);
-                channel.SetDrainTimeoutForTest((int)(Guard + Guard).TotalMilliseconds);
+                var hooks = new SocketChannelHooks();
+                var channel = new SaeaSocketChannel(pair.Client, ShutdownFirst(hooks));
 
                 // A receive that ended through its OS completion leaves the "completion arrived" mark
                 // of the previous operation behind until the next one resets it.
@@ -267,7 +260,7 @@ namespace TurboHTTP.Tests.Transport
                 Assert.AreEqual(1, await first);
 
                 // Dispose lands after the receive set its in-flight flag, before it reset its source.
-                channel.TestHookActivated = () => channel.Dispose();
+                hooks.Activated = () => channel.Dispose();
                 var second = channel.ReceiveAsync(new byte[16], 0, 16, CancellationToken.None).AsTask();
                 await AssertCompletesAsync(second, "the receive armed under Dispose was never failed");
                 await AssertDisposedAsync(second);
@@ -285,14 +278,14 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await SocketChannelLifecycleTests.LoopbackPair.CreateAsync();
-                var channel = new SaeaSocketChannel(pair.Client);
-                channel.SetDrainTimeoutForTest((int)(Guard + Guard).TotalMilliseconds);
+                var hooks = new SocketChannelHooks();
+                var channel = new SaeaSocketChannel(pair.Client, ShutdownFirst(hooks));
 
                 var first = channel.SendAsync(new byte[16], CancellationToken.None).AsTask();
                 await AssertCompletesAsync(first, "the first send never completed");
                 await first;
 
-                channel.TestHookActivated = () => channel.Dispose();
+                hooks.Activated = () => channel.Dispose();
                 var second = channel.SendAsync(new byte[16], CancellationToken.None).AsTask();
                 await AssertCompletesAsync(second, "the send armed under Dispose was never failed");
                 await AssertDisposedAsync(second);

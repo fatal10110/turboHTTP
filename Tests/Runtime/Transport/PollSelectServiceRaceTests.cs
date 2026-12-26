@@ -25,10 +25,11 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync();
-                var channel = new PollSelectSocketChannel(pair.Client);
-                channel.SetDisposeJoinTimeoutForTest(50);
+                var hooks = new SocketChannelHooks();
+                var channel = new PollSelectSocketChannel(
+                    pair.Client, new SocketChannelOptions(disposeJoinTimeoutMs: 50, observer: hooks));
                 using var watch = new PollThreadWatch();
-                channel.TestHookReceiveServiced = watch.Hold;
+                hooks.ReceiveServiced = watch.Hold;
 
                 var target = new byte[16];
                 var receive = channel.ReceiveAsync(target, 0, target.Length, CancellationToken.None).AsTask();
@@ -40,7 +41,7 @@ namespace TurboHTTP.Tests.Transport
 
                     // A send that passed its checks before the dispose publishes after it, and its
                     // publish fails every pending operation.
-                    channel.TestHookBeforePublish = channel.Dispose;
+                    hooks.BeforePublish = channel.Dispose;
                     using var data = new NonArrayMemory(8);
                     var send = channel.SendAsync(data.Memory, CancellationToken.None).AsTask();
 
@@ -65,10 +66,11 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync();
-                var channel = new PollSelectSocketChannel(pair.Client);
-                channel.SetDisposeJoinTimeoutForTest(50);
+                var hooks = new SocketChannelHooks();
+                var channel = new PollSelectSocketChannel(
+                    pair.Client, new SocketChannelOptions(disposeJoinTimeoutMs: 50, observer: hooks));
                 using var watch = new PollThreadWatch();
-                channel.TestHookSendServiced = watch.Hold;
+                hooks.SendServiced = watch.Hold;
 
                 // Not array-backed: the send is queued for the poll thread instead of sent inline.
                 using var data = new NonArrayMemory(8);
@@ -79,7 +81,7 @@ namespace TurboHTTP.Tests.Transport
                     await watch.WaitHeldAsync();
 
                     // A receive published after the dispose began fails every pending operation.
-                    channel.TestHookBeforePublish = channel.Dispose;
+                    hooks.BeforePublish = channel.Dispose;
                     var receive = channel.ReceiveAsync(new byte[16], 0, 16, CancellationToken.None).AsTask();
 
                     await AssertCanceledAsync(receive, "receive");

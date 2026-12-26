@@ -65,12 +65,12 @@ namespace TurboHTTP.Tests.Transport
             AssertAsync.Run(async () =>
             {
                 using var pair = await LoopbackPair.CreateAsync();
-                var channel = new PollSelectSocketChannel(pair.Client);
-                var pending = channel.ReceiveAsync(new byte[16], 0, 16, CancellationToken.None).AsTask();
-
                 // The assertion below must not depend on the poll thread exiting within the
                 // production join bound on a loaded machine.
-                channel.SetDisposeJoinTimeoutForTest((int)Guard.TotalMilliseconds);
+                var channel = new PollSelectSocketChannel(
+                    pair.Client, new SocketChannelOptions(disposeJoinTimeoutMs: (int)Guard.TotalMilliseconds));
+                var pending = channel.ReceiveAsync(new byte[16], 0, 16, CancellationToken.None).AsTask();
+
                 channel.Dispose();
 
                 Assert.AreEqual(PollSelectSocketChannel.BuffersReturned, channel.BufferState,
@@ -87,9 +87,10 @@ namespace TurboHTTP.Tests.Transport
             {
                 using var pair = await LoopbackPair.CreateAsync();
                 using var gate = new ManualResetEventSlim(false);
-                var channel = new PollSelectSocketChannel(pair.Client);
-                channel.TestHookBeforeClose = () => gate.Wait(Guard);
-                channel.SetDisposeJoinTimeoutForTest(50);
+                var hooks = new SocketChannelHooks();
+                var channel = new PollSelectSocketChannel(
+                    pair.Client, new SocketChannelOptions(disposeJoinTimeoutMs: 50, observer: hooks));
+                hooks.BeforeClose = () => gate.Wait(Guard);
                 var pending = channel.ReceiveAsync(new byte[16], 0, 16, CancellationToken.None).AsTask();
 
                 try
@@ -119,9 +120,10 @@ namespace TurboHTTP.Tests.Transport
                 using var pair = await LoopbackPair.CreateAsync();
                 using var gate = new ManualResetEventSlim(false);
                 using var cts = new CancellationTokenSource();
-                using var channel = new PollSelectSocketChannel(pair.Client);
+                var hooks = new SocketChannelHooks();
+                using var channel = new PollSelectSocketChannel(pair.Client, new SocketChannelOptions(observer: hooks));
                 var atClose = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                channel.TestHookBeforeClose = () =>
+                hooks.BeforeClose = () =>
                 {
                     atClose.TrySetResult(IsOpen(pair.Client));
                     gate.Wait(Guard);
@@ -156,9 +158,10 @@ namespace TurboHTTP.Tests.Transport
                 using var pair = await LoopbackPair.CreateAsync(bufferSize: 4096);
                 using var gate = new ManualResetEventSlim(false);
                 using var cts = new CancellationTokenSource();
-                using var channel = new PollSelectSocketChannel(pair.Client);
+                var hooks = new SocketChannelHooks();
+                using var channel = new PollSelectSocketChannel(pair.Client, new SocketChannelOptions(observer: hooks));
                 var atClose = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                channel.TestHookBeforeClose = () =>
+                hooks.BeforeClose = () =>
                 {
                     atClose.TrySetResult(IsOpen(pair.Client));
                     gate.Wait(Guard);

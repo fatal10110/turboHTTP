@@ -25,11 +25,12 @@ namespace TurboHTTP.Tests.Transport.Tls
         {
             BouncyCastleStreamHarness.RunWithServer(BouncyCastleStreamHarness.Drain, async (provider, port) =>
             {
-                var channel = await BouncyCastleStreamHarness.ConnectSaeaAsync(port);
+                var hooks = new SocketChannelHooks();
+                var channel = await BouncyCastleStreamHarness.ConnectSaeaAsync(port, new SocketChannelOptions(observer: hooks));
                 using var secure = await BouncyCastleStreamHarness.HandshakeAsync(provider, new SocketChannelStream(channel));
 
                 int sends = 0;
-                channel.TestHookSendResult = () => Interlocked.Increment(ref sends);
+                hooks.SendResult = () => Interlocked.Increment(ref sends);
 
                 var data = new byte[writeBytes];
                 const int Writes = OneMiB / 16384;
@@ -46,11 +47,12 @@ namespace TurboHTTP.Tests.Transport.Tls
         {
             BouncyCastleStreamHarness.RunWithServer(BouncyCastleStreamHarness.Drain, async (provider, port) =>
             {
-                var channel = await BouncyCastleStreamHarness.ConnectSaeaAsync(port);
+                var hooks = new SocketChannelHooks();
+                var channel = await BouncyCastleStreamHarness.ConnectSaeaAsync(port, new SocketChannelOptions(observer: hooks));
                 using var secure = await BouncyCastleStreamHarness.HandshakeAsync(provider, new SocketChannelStream(channel));
 
                 int sends = 0;
-                channel.TestHookSendResult = () => Interlocked.Increment(ref sends);
+                hooks.SendResult = () => Interlocked.Increment(ref sends);
                 await secure.WriteAsync(new byte[OneMiB], 0, OneMiB, CancellationToken.None);
 
                 TestContext.WriteLine($"[#908] SAEA send operations for one 1 MiB write: {Volatile.Read(ref sends)}");
