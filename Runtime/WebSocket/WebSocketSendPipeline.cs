@@ -211,6 +211,14 @@ namespace TurboHTTP.WebSocket
                         continue;
 
                     var transformed = extension.TransformOutbound(transformedPayload, opcode, out byte extensionRsvBits);
+                    if (transformed != null)
+                    {
+                        // Owned before the checks below, so a rejected transform is disposed too.
+                        var previousOwner = currentOwner;
+                        currentOwner = transformed;
+                        previousOwner?.Dispose();
+                        transformedPayload = transformed.Memory;
+                    }
 
                     if ((extensionRsvBits & ~extension.RsvBitMask) != 0)
                     {
@@ -227,13 +235,6 @@ namespace TurboHTTP.WebSocket
                     }
 
                     rsvBits |= extensionRsvBits;
-
-                    if (transformed == null)
-                        continue;
-
-                    currentOwner?.Dispose();
-                    currentOwner = transformed;
-                    transformedPayload = transformed.Memory;
                 }
 
                 _messageFrames = 0;
