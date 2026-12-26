@@ -11,7 +11,8 @@ namespace TurboHTTP.WebSocket
     {
         public void Abort()
         {
-            AbortCore(validateDisposed: true);
+            ThrowIfDisposed();
+            _close.Abort();
 
             // #1117: an aborted connection's backlog is never read; its pooled buffers go back now.
             DrainReceiveQueue();
@@ -25,7 +26,7 @@ namespace TurboHTTP.WebSocket
             // The send locks are not disposed: a send racing Dispose must still release or acquire them
             // and then fail with WebSocketException, not ObjectDisposed/SemaphoreFull (#84). SemaphoreSlim
             // holds no unmanaged resource unless AvailableWaitHandle is used, which it never is here.
-            AbortCore(validateDisposed: false);
+            _close.Abort();
             DrainReceiveQueue();
         }
 
@@ -41,7 +42,7 @@ namespace TurboHTTP.WebSocket
         {
             WebSocketReceiveFrontEnd.CompleteAndDrain(
                 Volatile.Read(ref _receiveQueue),
-                Volatile.Read(ref _terminalError));
+                _close.TerminalError);
         }
 
         /// <summary>
@@ -88,17 +89,17 @@ namespace TurboHTTP.WebSocket
                     // wait for the peer's Close and FIN; when it expires the canceled close aborts (#86), also
                     // under a Close write stalled on backpressure that ignores its token (#1374).
                     using var cts = new CancellationTokenSource(GetDisposeCloseBudget(_options));
-                    await CloseCoreAsync(WebSocketCloseCode.NormalClosure, "Disposing connection.", cts.Token)
+                    await _close.CloseAsync(WebSocketCloseCode.NormalClosure, "Disposing connection.", cts.Token)
                         .ConfigureAwait(false);
                 }
                 else
                 {
-                    AbortCore(validateDisposed: false);
+                    _close.Abort();
                 }
             }
             catch
             {
-                AbortCore(validateDisposed: false);
+                _close.Abort();
             }
             finally
             {
@@ -106,20 +107,7 @@ namespace TurboHTTP.WebSocket
             }
         }
 
-        private void AbortCore(bool validateDisposed)
-        {
-            if (validateDisposed)
-                ThrowIfDisposed();
-
-            if (State == WebSocketState.Closed)
-                return;
-
-            FinalizeClose(
-                new WebSocketCloseStatus(WebSocketCloseCode.AbnormalClosure),
-                new WebSocketException(WebSocketError.ConnectionClosed, "WebSocket connection aborted."));
-        }
-
-        private bool TryTransitionState(WebSocketState expected, WebSocketState next)
+        internal bool TryTransitionState(WebSocketState expected, WebSocketState next)
         {
             if (!TrySetState(expected, next))
                 return false;
@@ -150,52 +138,35 @@ namespace TurboHTTP.WebSocket
         /// close-handshake timeout, <see cref="FinalizeClose"/>); records the loop once. A loop that has
         /// not started or has ended is not recorded.
         /// </summary>
-        private void TrackAbandonedReceiveLoop()
+        internal void TrackAbandonedReceiveLoop()
         {
             if (Interlocked.Exchange(ref _receiveLoopTracked, 1) == 0)
                 AbandonedSocketIo.Track(Volatile.Read(ref _receiveLoopTask));
         }
 
+        /// <summary>Entry point of the send pipeline, the receive loop and ConnectAsync to the one finalization.</summary>
         internal void FinalizeClose(WebSocketCloseStatus status, Exception terminalError)
         {
-            if (Interlocked.CompareExchange(ref _finalized, 1, 0) != 0)
-                return;
+            _close.FinalizeClose(status, terminalError);
+        }
 
-            // #1480: pending diagnostics are dropped and later posts refused; a value the worker already took
-            // may still be raised once.
+        /// <summary>First step of the finalization: called once, by <see cref="WebSocketCloseCoordinator.FinalizeClose"/>.</summary>
+        internal void StopDiagnostics()
+        {
             _diagnostics.Stop();
+        }
 
-            // RFC 6455 section 7.1.5 (#1127): once a valid Close frame was received its status is the connection
-            // close code, whatever ends the connection afterwards (a failed or timed-out reply, a reset before the
-            // server's FIN, an abort). The peer closed cleanly, so none of those is a connection failure: no
-            // terminal error and no Error event.
-            var received = Volatile.Read(ref _receivedCloseStatus);
-            if (received != null)
-            {
-                status = received.Value;
-                terminalError = null;
-            }
-
-            // #1126: one immutable holder, published whole; FinalizeClose runs once (_finalized).
-            Volatile.Write(ref _closeStatus, new CloseStatusHolder(status));
-
-            if (terminalError != null)
-                Volatile.Write(ref _terminalError, terminalError);
-
-            // #1116: Error and StateChanged(Closed) are raised once the teardown below is done, so a
-            // throwing (or re-entrant) handler cannot leave the connection half finalized.
-            _remoteCloseTcs.TrySetResult(status);
-
-            // #1138: each source is taken before its owner task is read. ConnectAsync publishes the timer task
-            // before the timer source, so a source taken here comes with its task; one published after this
-            // ran is released by ConnectAsync's finalization re-check.
-            CancelAndDisposeAfterTaskCompletion(
-                Interlocked.Exchange(ref _keepAliveCts, null),
-                Volatile.Read(ref _keepAliveTask));
+        /// <summary>
+        /// Releases what the connection owns once the close status is published, then raises the close events. Called
+        /// once, by <see cref="WebSocketCloseCoordinator.FinalizeClose"/>, on any thread.
+        /// </summary>
+        internal void ReleaseAfterClose(Exception terminalError)
+        {
+            _keepAlive.StopTimers();
             CancelAndDisposeAfterTaskCompletion(
                 Interlocked.Exchange(ref _lifecycleCts, null),
                 Volatile.Read(ref _receiveLoopTask));
-            Interlocked.Exchange(ref _pongWaiter, null)?.TrySetCanceled();
+            _keepAlive.CancelPongWait();
 
             _receiveQueue?.Complete(terminalError);
 
@@ -291,7 +262,7 @@ namespace TurboHTTP.WebSocket
         /// <summary>Number of control frames waiting for the frame lock (test observation, #86).</summary>
         internal int ControlFramesWaitingForSendLock => _sendPipeline.ControlFramesWaiting;
 
-        private static void SafeDispose(IDisposable disposable)
+        internal static void SafeDispose(IDisposable disposable)
         {
             if (disposable == null)
                 return;
@@ -313,7 +284,7 @@ namespace TurboHTTP.WebSocket
             CancelAndDisposeAfterTaskCompletion(Interlocked.Exchange(ref ctsField, null), ownerTask);
         }
 
-        private static void CancelAndDisposeAfterTaskCompletion(CancellationTokenSource cts, Task ownerTask)
+        internal static void CancelAndDisposeAfterTaskCompletion(CancellationTokenSource cts, Task ownerTask)
         {
             if (cts == null)
                 return;
@@ -404,34 +375,10 @@ namespace TurboHTTP.WebSocket
 
         internal void TouchActivity(bool applicationMessage)
         {
-            long nowStopwatch = System.Diagnostics.Stopwatch.GetTimestamp();
-            long nowUtcTicks = DateTimeOffset.UtcNow.UtcTicks;
-
-            Interlocked.Exchange(ref _lastActivityStopwatchTimestamp, nowStopwatch);
-            Interlocked.Exchange(ref _lastActivityUtcTicks, nowUtcTicks);
-
-            if (applicationMessage || Volatile.Read(ref _lastApplicationMessageStopwatchTimestamp) == 0)
-                Interlocked.Exchange(ref _lastApplicationMessageStopwatchTimestamp, nowStopwatch);
+            _keepAlive.TouchActivity(applicationMessage);
         }
 
-        private static TimeSpan ElapsedSinceStopwatch(long fromTimestamp)
-        {
-            if (fromTimestamp <= 0)
-                return TimeSpan.MaxValue;
-
-            long now = System.Diagnostics.Stopwatch.GetTimestamp();
-            return WebSocketMetricsCollector.StopwatchDeltaToTimeSpan(now - fromTimestamp);
-        }
-
-        private static TimeSpan ElapsedBetweenStopwatch(long startTimestamp, long endTimestamp)
-        {
-            if (startTimestamp <= 0 || endTimestamp <= startTimestamp)
-                return TimeSpan.Zero;
-
-            return WebSocketMetricsCollector.StopwatchDeltaToTimeSpan(endTimestamp - startTimestamp);
-        }
-
-        private static async Task AwaitWithCancellation(Task task, CancellationToken ct)
+        internal static async Task AwaitWithCancellation(Task task, CancellationToken ct)
         {
             if (task.IsCompleted)
             {
@@ -449,6 +396,25 @@ namespace TurboHTTP.WebSocket
                 throw new OperationCanceledException(ct);
 
             await task.ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// True when <paramref name="task"/> completed within <paramref name="timeout"/>; false on timeout or when
+        /// <paramref name="ct"/> was cancelled first. Never throws for the task's own fault (the caller awaits it).
+        /// </summary>
+        internal static async Task<bool> CompletesWithinAsync(Task task, TimeSpan timeout, CancellationToken ct)
+        {
+            if (task.IsCompleted)
+                return true;
+
+            if (timeout <= TimeSpan.Zero)
+                return false;
+
+            using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var delay = Task.Delay(timeout, delayCts.Token);
+            var first = await Task.WhenAny(task, delay).ConfigureAwait(false);
+            delayCts.Cancel();
+            return ReferenceEquals(first, task);
         }
 
         private async Task ObserveReceiveLoopTerminationAsync()
@@ -505,164 +471,6 @@ namespace TurboHTTP.WebSocket
             // the wrapper it took. A sender that already read the wrapper writes through it to the same stream.
             Interlocked.CompareExchange(ref _stream, prefetched.Inner, prefetched);
             return prefetched.Inner;
-        }
-
-        /// <summary>
-        /// Read-through wrapper that drains prefetched bytes before delegating to the inner stream. The receive loop,
-        /// its only reader, replaces it with <see cref="Inner"/> once it <see cref="IsDrained"/> (#1119).
-        /// </summary>
-        private sealed class PrefetchedStream : Stream
-        {
-            private readonly Stream _inner;
-            private readonly byte[] _prefetched;
-            private int _prefetchedOffset;
-            private int _disposed;
-
-            public PrefetchedStream(Stream inner, byte[] prefetched)
-            {
-                _inner = inner ?? throw new ArgumentNullException(nameof(inner));
-                _prefetched = prefetched ?? Array.Empty<byte>();
-            }
-
-            public Stream Inner => _inner;
-
-            public bool IsDrained => _prefetchedOffset >= _prefetched.Length;
-
-            public override bool CanRead => _inner.CanRead;
-
-            public override bool CanSeek => false;
-
-            public override bool CanWrite => _inner.CanWrite;
-
-            public override long Length => throw new NotSupportedException();
-
-            public override long Position
-            {
-                get => throw new NotSupportedException();
-                set => throw new NotSupportedException();
-            }
-
-            public override void Flush()
-            {
-                _inner.Flush();
-            }
-
-            public override Task FlushAsync(CancellationToken cancellationToken)
-            {
-                return _inner.FlushAsync(cancellationToken);
-            }
-
-            public override int Read(byte[] buffer, int offset, int count)
-            {
-                if (TryReadPrefetched(buffer, offset, count, out var read))
-                    return read;
-
-                return _inner.Read(buffer, offset, count);
-            }
-
-            public override Task<int> ReadAsync(
-                byte[] buffer,
-                int offset,
-                int count,
-                CancellationToken cancellationToken)
-            {
-                if (TryReadPrefetched(buffer, offset, count, out var read))
-                    return Task.FromResult(read);
-
-                return _inner.ReadAsync(buffer, offset, count, cancellationToken);
-            }
-
-            public override ValueTask<int> ReadAsync(
-                Memory<byte> buffer,
-                CancellationToken cancellationToken = default)
-            {
-                if (TryReadPrefetched(buffer.Span, out var read))
-                    return new ValueTask<int>(read);
-
-                return _inner.ReadAsync(buffer, cancellationToken);
-            }
-
-            public override void Write(byte[] buffer, int offset, int count)
-            {
-                _inner.Write(buffer, offset, count);
-            }
-
-            public override Task WriteAsync(
-                byte[] buffer,
-                int offset,
-                int count,
-                CancellationToken cancellationToken)
-            {
-                return _inner.WriteAsync(buffer, offset, count, cancellationToken);
-            }
-
-            public override ValueTask WriteAsync(
-                ReadOnlyMemory<byte> buffer,
-                CancellationToken cancellationToken = default)
-            {
-                return _inner.WriteAsync(buffer, cancellationToken);
-            }
-
-            public override long Seek(long offset, SeekOrigin origin)
-            {
-                throw new NotSupportedException();
-            }
-
-            public override void SetLength(long value)
-            {
-                throw new NotSupportedException();
-            }
-
-            protected override void Dispose(bool disposing)
-            {
-                if (Interlocked.Exchange(ref _disposed, 1) != 0)
-                {
-                    base.Dispose(disposing);
-                    return;
-                }
-
-                if (disposing)
-                    _inner.Dispose();
-
-                base.Dispose(disposing);
-            }
-
-            public override async ValueTask DisposeAsync()
-            {
-                if (Interlocked.Exchange(ref _disposed, 1) != 0)
-                    return;
-
-                await _inner.DisposeAsync().ConfigureAwait(false);
-                await base.DisposeAsync().ConfigureAwait(false);
-            }
-
-            private bool TryReadPrefetched(byte[] buffer, int offset, int count, out int read)
-            {
-                if (_prefetchedOffset >= _prefetched.Length)
-                {
-                    read = 0;
-                    return false;
-                }
-
-                read = Math.Min(count, _prefetched.Length - _prefetchedOffset);
-                Buffer.BlockCopy(_prefetched, _prefetchedOffset, buffer, offset, read);
-                _prefetchedOffset += read;
-                return true;
-            }
-
-            private bool TryReadPrefetched(Span<byte> destination, out int read)
-            {
-                if (_prefetchedOffset >= _prefetched.Length)
-                {
-                    read = 0;
-                    return false;
-                }
-
-                read = Math.Min(destination.Length, _prefetched.Length - _prefetchedOffset);
-                _prefetched.AsSpan(_prefetchedOffset, read).CopyTo(destination);
-                _prefetchedOffset += read;
-                return true;
-            }
         }
     }
 }

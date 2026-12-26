@@ -1,6 +1,4 @@
 using System;
-using System.Buffers;
-using System.Buffers.Binary;
 using System.IO;
 using System.Net.Sockets;
 using System.Threading;
@@ -102,7 +100,7 @@ namespace TurboHTTP.WebSocket
             }
             catch (AsyncQueueCompletedException ex)
             {
-                var closeStatus = ReadCloseStatus();
+                var closeStatus = _close.ReadStatus();
                 throw new WebSocketException(
                     WebSocketError.ConnectionClosed,
                     "WebSocket connection is closed.",
@@ -134,7 +132,7 @@ namespace TurboHTTP.WebSocket
                     "CloseAsync requires Open, Closing, or Closed state. Current state: " + state + ".");
             }
 
-            await CloseCoreAsync(code, reason, ct).ConfigureAwait(false);
+            await _close.CloseAsync(code, reason, ct).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -155,112 +153,6 @@ namespace TurboHTTP.WebSocket
             {
                 throw new ArgumentException("Close reason is not valid UTF-8 encodable text.", nameof(reason), ex);
             }
-        }
-
-        /// <summary>
-        /// The closing handshake (RFC 6455 section 7.1.2) behind <see cref="CloseAsync"/> and
-        /// <see cref="DisposeAsync"/>. It does not check <c>_disposed</c>: <see cref="DisposeAsync"/> marks the
-        /// connection disposed first, so concurrent sends fail, and then still sends its Close frame (#301).
-        /// The caller validated <paramref name="code"/>. A None or Connecting connection is left to the caller.
-        /// </summary>
-        private async Task CloseCoreAsync(WebSocketCloseCode code, string reason, CancellationToken ct)
-        {
-            var state = State;
-            if (state == WebSocketState.Closed || state == WebSocketState.None || state == WebSocketState.Connecting)
-                return;
-
-            if (state == WebSocketState.Open)
-            {
-                _ = TryTransitionState(WebSocketState.Open, WebSocketState.Closing);
-            }
-
-            // #1123: from here the receive loop stops waiting for room in a full receive queue, so it reaches the
-            // peer's Close instead of holding the closing handshake until CloseHandshakeTimeout.
-            _localCloseStarted.TrySetResult(true);
-
-            // Zero means no limit, as on the reply and protocol-error paths (#1122): only ct bounds the close.
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(GetCloseHandshakeLimit(_options));
-            var closeToken = timeoutCts.Token;
-
-            bool timedOut = false;
-            try
-            {
-                // A Close write stalled on TCP backpressure can ignore its token, and so can the frame lock held by
-                // a stalled data write (#1374). When the close token fires (the handshake timeout, or the caller's
-                // token, which carries DisposeAsync's budget) the connection is aborted, as SendCloseAndFinalizeAsync
-                // does: disposing the stream faults the write (RFC 6455 section 7.1.1). Only the send is covered;
-                // the wait for the peer's Close below honours the token itself.
-                using (closeToken.Register(
-                    static state =>
-                    {
-                        var (connection, callerToken) = ((WebSocketConnection, CancellationToken))state;
-                        if (callerToken.IsCancellationRequested)
-                            connection.AbortCanceledClose();
-                        else
-                            connection.AbortCore(validateDisposed: false);
-                    },
-                    (this, ct)))
-                {
-                    await SendCloseFrameIfNeededAsync(code, reason, closeToken).ConfigureAwait(false);
-                }
-
-                await AwaitWithCancellation(_remoteCloseTcs.Task, closeToken).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is OperationCanceledException || closeToken.IsCancellationRequested)
-            {
-                // One clause (IL2CPP filtered-try behavior, #320). A write faulted by the abort above surfaces as a
-                // SendFailed WebSocketException; once the close token fired it means the same as a cancellation.
-                if (!ct.IsCancellationRequested)
-                {
-                    timedOut = true;
-                }
-                else
-                {
-                    // A canceled close must not leave the connection half-closed in Closing (#86).
-                    AbortCanceledClose();
-                    if (ex is OperationCanceledException)
-                        throw;
-
-                    throw new OperationCanceledException(
-                        "WebSocket close was canceled; the connection was aborted.", ex, ct);
-                }
-            }
-
-            if (timedOut)
-            {
-                AbortCore(validateDisposed: false);
-                return;
-            }
-
-            // The peer's Close arrived. The receive loop now waits, bounded by CloseHandshakeTimeout, for
-            // the server to close TCP first (RFC 6455 section 7.1.1) and then finalizes.
-            var receiveLoopTask = Volatile.Read(ref _receiveLoopTask);
-            if (receiveLoopTask != null)
-            {
-                try
-                {
-                    await AwaitWithCancellation(receiveLoopTask, ct).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    AbortCanceledClose();
-                    throw;
-                }
-            }
-
-            var closeStatus = ReadCloseStatus() ?? new WebSocketCloseStatus(code, reason ?? string.Empty);
-
-            FinalizeClose(closeStatus, null);
-        }
-
-        private void AbortCanceledClose()
-        {
-            FinalizeClose(
-                new WebSocketCloseStatus(WebSocketCloseCode.AbnormalClosure),
-                new WebSocketException(
-                    WebSocketError.ConnectionClosed,
-                    "WebSocket close was canceled; the connection was aborted."));
         }
 
         private async Task ReceiveLoopAsync(CancellationToken ct)
@@ -451,9 +343,9 @@ namespace TurboHTTP.WebSocket
                 }
 
                 if (closeFrameReceived)
-                    await AwaitServerTransportCloseAsync(ct).ConfigureAwait(false);
+                    await _close.AwaitServerTransportCloseAsync(ct).ConfigureAwait(false);
 
-                var finalStatus = ReadCloseStatus() ?? new WebSocketCloseStatus(WebSocketCloseCode.NormalClosure);
+                var finalStatus = _close.ReadStatus() ?? new WebSocketCloseStatus(WebSocketCloseCode.NormalClosure);
                 FinalizeClose(finalStatus, null);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -462,7 +354,7 @@ namespace TurboHTTP.WebSocket
             }
             catch (WebSocketProtocolException ex)
             {
-                await TryHandleProtocolErrorAsync(ex, ct).ConfigureAwait(false);
+                await _close.FailAsync(ex, ct).ConfigureAwait(false);
             }
             catch (WebSocketException ex) when (
                 ex.Error == WebSocketError.DecompressionFailed ||
@@ -478,7 +370,7 @@ namespace TurboHTTP.WebSocket
                         : WebSocketCloseCode.InvalidPayload,
                     ex);
 
-                await TryHandleProtocolErrorAsync(protocolEx, ct).ConfigureAwait(false);
+                await _close.FailAsync(protocolEx, ct).ConfigureAwait(false);
             }
             catch (SocketException ex)
             {
@@ -533,73 +425,14 @@ namespace TurboHTTP.WebSocket
 
                 if (frame.Opcode == WebSocketOpcode.Pong)
                 {
-                    // #1130: the Ping this Pong may answer is read before the Pong is published (_lastPongTimestamp,
-                    // _pongWaiter): the keep-alive loop publishes its next Ping only after it saw this Pong, so a
-                    // timely echo is always matched against its own Ping, however late this thread runs on.
-                    var lastPing = Volatile.Read(ref _lastPing);
-                    long pongTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
-                    Interlocked.Exchange(ref _lastPongTimestamp, pongTimestamp);
-                    // RFC 6455 section 5.5.3: a Pong echoes its Ping's payload, here the 8-byte keep-alive counter.
-                    bool hasPongCounter = frame.Payload.Length == 8;
-                    long pongCounter = hasPongCounter
-                        ? unchecked((long)BinaryPrimitives.ReadUInt64BigEndian(frame.Payload.Span))
-                        : 0;
-
-                    Interlocked.Exchange(ref _pongWaiter, null)?.TrySetResult(pongTimestamp);
-                    _metrics?.RecordPongReceived();
-
-                    // #1126: read once; FinalizeClose (an Abort on another thread) clears the field.
-                    // #1130: an RTT sample only for the Pong that echoes the last Ping's counter, against that Ping's
-                    // timestamp; an unsolicited Pong or a stale echo is no measurement.
-                    var healthMonitor = Volatile.Read(ref _healthMonitor);
-                    if (healthMonitor != null &&
-                        hasPongCounter &&
-                        lastPing != null &&
-                        lastPing.Counter == pongCounter &&
-                        pongTimestamp >= lastPing.Timestamp)
-                    {
-                        var rtt = ElapsedBetweenStopwatch(lastPing.Timestamp, pongTimestamp);
-                        healthMonitor.RecordRttSample(rtt);
-                    }
-
+                    _keepAlive.OnPong(frame.Payload);
                     TryPublishMetricsUpdate();
-
                     return false;
                 }
 
                 if (frame.Opcode == WebSocketOpcode.Close)
                 {
-                    var remoteStatus = ParseCloseStatus(frame.Payload);
-
-                    // RFC 6455 section 7.1.5: the first valid Close received is the connection close code, also
-                    // when the reply below fails or times out (#1127). Published whole (#1126) before a waiting
-                    // CloseAsync is released, so it reads this status.
-                    Interlocked.CompareExchange(ref _receivedCloseStatus, new CloseStatusHolder(remoteStatus), null);
-                    _remoteCloseTcs.TrySetResult(remoteStatus);
-
-                    if (State == WebSocketState.Open)
-                        _ = TryTransitionState(WebSocketState.Open, WebSocketState.Closing);
-
-                    // RFC 6455 section 5.5.1: the reply echoes the received status code; a Close without
-                    // a body (1005 locally, never sent on the wire, 7.4.1) is answered with an empty one.
-                    WebSocketCloseCode? replyCode = remoteStatus.Code == WebSocketCloseCode.NoStatusReceived
-                        ? (WebSocketCloseCode?)null
-                        : remoteStatus.Code;
-
-                    using var replyCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    replyCts.CancelAfter(GetCloseHandshakeLimit(_options));
-
-                    // The reply can stall on TCP backpressure and ignore its token like CloseAsync's own Close
-                    // write (#1374): when the reply budget expires the connection is aborted, which disposes the
-                    // stream and faults the write, so this loop ends and a CloseAsync waiting on it returns.
-                    using (replyCts.Token.Register(
-                        static state => ((WebSocketConnection)state).AbortCore(validateDisposed: false),
-                        this))
-                    {
-                        await SendCloseFrameIfNeededAsync(replyCode, string.Empty, replyCts.Token)
-                            .ConfigureAwait(false);
-                    }
-
+                    await _close.AnswerPeerCloseAsync(frame.Payload, ct).ConfigureAwait(false);
                     return true;
                 }
 
@@ -611,156 +444,6 @@ namespace TurboHTTP.WebSocket
             {
                 frameLease.Dispose();
             }
-        }
-
-        private WebSocketCloseStatus ParseCloseStatus(ReadOnlyMemory<byte> payload)
-        {
-            if (payload.Length == 0)
-                return new WebSocketCloseStatus(WebSocketCloseCode.NoStatusReceived);
-
-            if (payload.Length == 1)
-            {
-                throw new WebSocketProtocolException(
-                    WebSocketError.InvalidFrame,
-                    "Close frame payload of 1 byte is invalid.",
-                    WebSocketCloseCode.ProtocolError);
-            }
-
-            ushort code = BinaryPrimitives.ReadUInt16BigEndian(payload.Span.Slice(0, 2));
-            if (!WebSocketConstants.ValidateCloseCode(code, allowReservedLocal: false))
-            {
-                throw new WebSocketProtocolException(
-                    WebSocketError.InvalidCloseCode,
-                    "Received invalid close status code.",
-                    WebSocketCloseCode.ProtocolError);
-            }
-
-            string reason = string.Empty;
-            if (payload.Length > 2)
-            {
-                try
-                {
-                    reason = WebSocketConstants.StrictUtf8.GetString(payload.Slice(2).Span);
-                }
-                catch (Exception ex)
-                {
-                    throw new WebSocketProtocolException(
-                        WebSocketError.InvalidUtf8,
-                        "Close frame reason is not valid UTF-8.",
-                        WebSocketCloseCode.InvalidPayload,
-                        ex);
-                }
-            }
-
-            return new WebSocketCloseStatus((WebSocketCloseCode)code, reason);
-        }
-
-        private async Task TryHandleProtocolErrorAsync(WebSocketProtocolException ex, CancellationToken ct)
-        {
-            // The specific error the reader or assembler raised stays observable (#1139).
-            var error = new WebSocketException(
-                ex.Error,
-                ex.Message,
-                ex,
-                ex.CloseCode);
-
-            await SendCloseAndFinalizeAsync(new WebSocketCloseStatus(ex.CloseCode), error, ct).ConfigureAwait(false);
-        }
-
-        /// <summary>
-        /// Fails the connection with <paramref name="error"/> after a best-effort Close frame carrying
-        /// <paramref name="status"/> (RFC 6455 section 7.1.7): used on protocol violations and on an idle timeout.
-        /// </summary>
-        private async Task SendCloseAndFinalizeAsync(
-            WebSocketCloseStatus status,
-            WebSocketException error,
-            CancellationToken ct)
-        {
-            // The Close waits for an in-flight message and the frame lock, either of which a data write stalled
-            // on TCP backpressure can hold indefinitely: bound it by CloseHandshakeTimeout (#1129). On timeout
-            // the connection is finalized, and disposing the stream faults a write that ignores the token.
-            using var closeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            closeCts.CancelAfter(GetCloseHandshakeLimit(_options));
-
-            using var finalizeOnTimeout = closeCts.Token.Register(
-                static state =>
-                {
-                    var (connection, closeStatus, terminal) =
-                        ((WebSocketConnection, WebSocketCloseStatus, WebSocketException))state;
-                    connection.FinalizeClose(closeStatus, terminal);
-                },
-                (this, status, error));
-
-            try
-            {
-                if (State == WebSocketState.Open)
-                    _ = TryTransitionState(WebSocketState.Open, WebSocketState.Closing);
-
-                await SendCloseFrameIfNeededAsync(status.Code, status.Reason ?? string.Empty, closeCts.Token)
-                    .ConfigureAwait(false);
-            }
-            catch
-            {
-                // Best effort: the connection is finalized below either way.
-            }
-
-            FinalizeClose(status, error);
-        }
-
-        /// <summary>
-        /// Waits, bounded by <c>CloseHandshakeTimeout</c> (zero: no limit), for the server to close the TCP connection after
-        /// the Close exchange (RFC 6455 section 7.1.1: the server closes first; the client may close after a
-        /// timeout). Anything the server still sends is discarded.
-        /// </summary>
-        private async Task AwaitServerTransportCloseAsync(CancellationToken ct)
-        {
-            var stream = Volatile.Read(ref _stream);
-            if (stream == null)
-                return;
-
-            // Zero means no limit, as in CloseCoreAsync (#1122): only ct (close or dispose) ends the wait.
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var timerHook = TransportCloseTimerTestHook;
-            if (timerHook != null)
-                timerHook(timeoutCts);
-            else
-                timeoutCts.CancelAfter(GetCloseHandshakeLimit(_options));
-
-            // Disposing the stream faults a read the platform does not cancel (#226), so the read below
-            // always completes before its buffer is returned. The read is the receive loop's: it is
-            // recorded until the loop ended before the stream closes under it (#375).
-            using var closeOnTimeout = timeoutCts.Token.Register(
-                static state =>
-                {
-                    var (connection, closing) = ((WebSocketConnection, Stream))state;
-                    connection.TrackAbandonedReceiveLoop();
-                    SafeDispose(closing);
-                },
-                (this, stream));
-
-            byte[] buffer = ByteArrayPool.Rent(256);
-            try
-            {
-                while (await stream.ReadAsync(buffer, 0, buffer.Length, timeoutCts.Token).ConfigureAwait(false) > 0)
-                {
-                }
-            }
-            catch (Exception)
-            {
-                // Timeout, abort or reset: the close handshake itself already completed.
-            }
-            finally
-            {
-                ByteArrayPool.Return(buffer);
-            }
-        }
-
-        private Task SendCloseFrameIfNeededAsync(WebSocketCloseCode? code, string reason, CancellationToken ct)
-        {
-            if (Interlocked.CompareExchange(ref _closeFrameSent, 1, 0) != 0)
-                return Task.CompletedTask;
-
-            return _sendPipeline.SendCloseAsync(code, reason, ct);
         }
 
         /// <summary>
@@ -778,7 +461,7 @@ namespace TurboHTTP.WebSocket
                 throw CreateClosedException();
 
             if (!allowClosingState &&
-                (state != WebSocketState.Open || Volatile.Read(ref _closeFrameSent) != 0))
+                (state != WebSocketState.Open || _close.CloseFrameSent))
             {
                 throw new WebSocketException(
                     WebSocketError.ConnectionClosed,
@@ -788,7 +471,7 @@ namespace TurboHTTP.WebSocket
 
         internal WebSocketException CreateClosedException()
         {
-            var closeStatus = ReadCloseStatus();
+            var closeStatus = _close.ReadStatus();
             return new WebSocketException(
                 WebSocketError.ConnectionClosed,
                 "WebSocket connection is closed.",
@@ -799,8 +482,8 @@ namespace TurboHTTP.WebSocket
 
         /// <summary>
         /// Waits for space in the delivery queue when the application is not draining it. The socket is
-        /// not read meanwhile (TCP backpressure), so the keep-alive loop must not treat the missing pong
-        /// as a dead peer; it checks <c>_receiveParked</c> and <c>_receiveUnparkedTimestamp</c>.
+        /// not read meanwhile (TCP backpressure), so the keep-alive monitor is told about the wait and does not treat
+        /// the missing pong as a dead peer.
         /// </summary>
         /// <returns>
         /// True when the message was enqueued. False when a local close started (#1123): the message was
@@ -808,13 +491,13 @@ namespace TurboHTTP.WebSocket
         /// </returns>
         private async ValueTask<bool> EnqueueWhileParkedAsync(WebSocketMessage message, CancellationToken ct)
         {
-            if (_localCloseStarted.Task.IsCompleted)
+            if (_close.LocalCloseStarted.IsCompleted)
             {
                 DiscardWhileClosing(message);
                 return false;
             }
 
-            Interlocked.Exchange(ref _receiveParked, 1);
+            _keepAlive.OnReceiveParked();
             try
             {
                 // Parked path only (the loop is blocked anyway): a local close that starts during the wait
@@ -822,7 +505,7 @@ namespace TurboHTTP.WebSocket
                 using var parkCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 var enqueue = _receiveQueue.EnqueueAsync(message, parkCts.Token).AsTask();
                 if (!enqueue.IsCompleted &&
-                    await Task.WhenAny(enqueue, _localCloseStarted.Task).ConfigureAwait(false) != enqueue)
+                    await Task.WhenAny(enqueue, _close.LocalCloseStarted).ConfigureAwait(false) != enqueue)
                 {
                     parkCts.Cancel();
                 }
@@ -840,8 +523,7 @@ namespace TurboHTTP.WebSocket
             }
             finally
             {
-                Interlocked.Exchange(ref _receiveUnparkedTimestamp, System.Diagnostics.Stopwatch.GetTimestamp());
-                Interlocked.Exchange(ref _receiveParked, 0);
+                _keepAlive.OnReceiveUnparked();
             }
         }
 
@@ -849,383 +531,6 @@ namespace TurboHTTP.WebSocket
         {
             message.Dispose();
             Interlocked.Increment(ref _closingDiscardedMessages);
-        }
-
-        private bool ReceiveLoopParkedSince(long timestamp)
-        {
-            return Volatile.Read(ref _receiveParked) != 0 ||
-                Volatile.Read(ref _receiveUnparkedTimestamp) >= timestamp;
-        }
-
-        private const string IdleTimeoutCloseReason = "Idle timeout";
-
-        /// <summary>
-        /// Enforces <see cref="WebSocketConnectionOptions.IdleTimeout"/> on its own timer, whatever PingInterval is
-        /// (#1137). Once no application message was sent or received for the timeout, a Close frame with 1001
-        /// (Going Away) is sent and the connection is finalized with <see cref="WebSocketError.ConnectionClosed"/>;
-        /// a Close that cannot be written within CloseHandshakeTimeout falls back to an abort.
-        /// </summary>
-        private async Task RunIdleTimeoutLoopAsync(CancellationToken ct)
-        {
-            var idleTimeout = _options.IdleTimeout;
-            try
-            {
-                while (!ct.IsCancellationRequested)
-                {
-                    var idleFor = ElapsedSinceStopwatch(
-                        Volatile.Read(ref _lastApplicationMessageStopwatchTimestamp));
-                    if (idleFor < idleTimeout)
-                    {
-                        await Task.Delay(ClampTimerDelay(idleTimeout - idleFor), ct).ConfigureAwait(false);
-                        continue;
-                    }
-
-                    if (State != WebSocketState.Open)
-                        break;
-
-                    if (Volatile.Read(ref _receiveParked) != 0)
-                    {
-                        // Received messages wait for the application to read them: the connection is in use.
-                        await Task.Delay(ClampTimerDelay(idleTimeout), ct).ConfigureAwait(false);
-                        continue;
-                    }
-
-                    var idleError = new WebSocketException(
-                        WebSocketError.ConnectionClosed,
-                        "WebSocket idle timeout elapsed.",
-                        null,
-                        WebSocketCloseCode.GoingAway,
-                        IdleTimeoutCloseReason);
-
-                    await SendCloseAndFinalizeAsync(
-                        new WebSocketCloseStatus(WebSocketCloseCode.GoingAway, IdleTimeoutCloseReason),
-                        idleError,
-                        ct).ConfigureAwait(false);
-                    break;
-                }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                // Expected during shutdown.
-            }
-            catch (Exception ex)
-            {
-                var wsEx = ex as WebSocketException ??
-                    new WebSocketException(WebSocketError.ConnectionClosed, ex.Message, ex);
-
-                FinalizeClose(new WebSocketCloseStatus(WebSocketCloseCode.AbnormalClosure), wsEx);
-            }
-        }
-
-        // Task.Delay rejects delays above int.MaxValue milliseconds (about 24.8 days).
-        private static TimeSpan ClampTimerDelay(TimeSpan delay)
-        {
-            return delay.TotalMilliseconds > int.MaxValue
-                ? TimeSpan.FromMilliseconds(int.MaxValue)
-                : delay;
-        }
-
-        private async Task RunKeepAliveLoopAsync(CancellationToken ct)
-        {
-            try
-            {
-                while (!ct.IsCancellationRequested)
-                {
-                    var dueIn = _options.PingInterval - ElapsedSinceStopwatch(
-                        Volatile.Read(ref _lastActivityStopwatchTimestamp));
-                    if (dueIn > TimeSpan.Zero)
-                        await Task.Delay(dueIn, ct).ConfigureAwait(false);
-
-                    if (State != WebSocketState.Open)
-                        break;
-
-                    if (Volatile.Read(ref _receiveParked) != 0)
-                    {
-                        // The application is applying backpressure; a pong could not be read anyway.
-                        Interlocked.Increment(ref _keepAliveBackpressureSkips);
-                        await Task.Delay(_options.PingInterval, ct).ConfigureAwait(false);
-                        continue;
-                    }
-
-                    long pingCounter = Interlocked.Increment(ref _pingCounter);
-                    long pingTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
-
-                    // #1130: published before the write, so a Pong that arrives while the write (or anything
-                    // after it) is still running is matched to this Ping.
-                    var ping = new KeepAlivePing(pingCounter, pingTimestamp);
-                    Volatile.Write(ref _lastPing, ping);
-
-                    bool pingWritten = false;
-                    byte[] pingPayload = ByteArrayPool.Rent(8);
-                    try
-                    {
-                        BinaryPrimitives.WriteUInt64BigEndian(
-                            new Span<byte>(pingPayload, 0, 8),
-                            unchecked((ulong)pingCounter));
-
-                        try
-                        {
-                            pingWritten = await WriteKeepAlivePingAsync(
-                                new ReadOnlyMemory<byte>(pingPayload, 0, 8),
-                                pingTimestamp,
-                                ct).ConfigureAwait(false);
-
-                            if (pingWritten)
-                                _metrics?.RecordPingSent();
-                        }
-                        catch (Exception ex) when (
-                            (ex is InvalidOperationException || ex is WebSocketException) &&
-                            State != WebSocketState.Open)
-                        {
-                            // Closing or closed meanwhile: not a keep-alive failure.
-                            break;
-                        }
-                    }
-                    finally
-                    {
-                        // WriteKeepAlivePingAsync returns only once the write ended, so the payload is free.
-                        ByteArrayPool.Return(pingPayload);
-
-                        // A Ping that was never written gets no Pong: withdraw it unless a newer one replaced it.
-                        if (!pingWritten)
-                            Interlocked.CompareExchange(ref _lastPing, null, ping);
-                    }
-
-                    if (!pingWritten)
-                        break;
-
-                    // #1118: diagnostics are raised after the write's try blocks, never inside them.
-                    TryPublishMetricsUpdate();
-
-                    bool gotPong = await WaitForPeerLivenessAsync(pingTimestamp, ct).ConfigureAwait(false);
-                    if (!gotPong)
-                    {
-                        if (ReceiveLoopParkedSince(pingTimestamp))
-                        {
-                            // The pong may sit unread behind backpressured data: not evidence of a dead peer.
-                            Interlocked.Increment(ref _keepAliveBackpressureSkips);
-                            continue;
-                        }
-
-                        var timeoutEx = new WebSocketException(
-                            WebSocketError.PongTimeout,
-                            "Pong timeout elapsed.");
-
-                        FinalizeClose(new WebSocketCloseStatus(WebSocketCloseCode.AbnormalClosure), timeoutEx);
-                        break;
-                    }
-                }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                // Expected during shutdown.
-            }
-            catch (Exception ex)
-            {
-                var wsEx = ex as WebSocketException ??
-                    new WebSocketException(WebSocketError.PongTimeout, ex.Message, ex);
-
-                FinalizeClose(new WebSocketCloseStatus(WebSocketCloseCode.AbnormalClosure), wsEx);
-            }
-        }
-
-        /// <summary>
-        /// Writes the keep-alive Ping, bounded by PongTimeout (#1129): a Ping that cannot reach the wire within
-        /// PongTimeout (the frame lock is held by a data write stalled on TCP backpressure, or the Ping write
-        /// itself stalls) means the peer is not reading, so the connection is finalized with PongTimeout.
-        /// Disposing the stream there faults the stalled write, which releases the frame lock and fails the
-        /// stalled send. Returns false when the connection was finalized; it returns only after the write
-        /// ended, so the caller may return the payload buffer.
-        /// </summary>
-        private async Task<bool> WriteKeepAlivePingAsync(ReadOnlyMemory<byte> payload, long pingTimestamp, CancellationToken ct)
-        {
-            var writeTask = _sendPipeline.SendControlFrameAsync(
-                WebSocketOpcode.Ping,
-                payload,
-                allowClosingState: false,
-                ct);
-
-            var timeout = _options.PongTimeout;
-            if (timeout > TimeSpan.Zero && !writeTask.IsCompleted)
-            {
-                long windowStart = pingTimestamp;
-                while (!await CompletesWithinAsync(writeTask, timeout, ct).ConfigureAwait(false))
-                {
-                    if (ct.IsCancellationRequested)
-                        break;
-
-                    // A suspension during the window froze the write, not the peer: restart the deadline (#1132).
-                    if (ApplicationResumedSince(windowStart))
-                    {
-                        windowStart = System.Diagnostics.Stopwatch.GetTimestamp();
-                        Interlocked.Increment(ref _keepAliveLivenessExtensions);
-                        continue;
-                    }
-
-                    // Grace re-check (#1132): after a resume the expired timer can run before the write completion.
-                    Interlocked.Increment(ref _keepAlivePongGraceWaits);
-                    if (await CompletesWithinAsync(writeTask, GetKeepAliveGracePeriod(), ct).ConfigureAwait(false))
-                        break;
-
-                    if (ApplicationResumedSince(windowStart))
-                    {
-                        windowStart = System.Diagnostics.Stopwatch.GetTimestamp();
-                        Interlocked.Increment(ref _keepAliveLivenessExtensions);
-                        continue;
-                    }
-
-                    if (ct.IsCancellationRequested)
-                        break;
-
-                    FinalizeClose(
-                        new WebSocketCloseStatus(WebSocketCloseCode.AbnormalClosure),
-                        new WebSocketException(
-                            WebSocketError.PongTimeout,
-                            "Keep-alive ping could not be written within the pong timeout; the peer is not reading."));
-
-                    try
-                    {
-                        // The disposed stream faults the stalled write; observe it before the buffer is returned.
-                        await writeTask.ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                        // The connection is already finalized with PongTimeout.
-                    }
-
-                    return false;
-                }
-            }
-
-            await writeTask.ConfigureAwait(false);
-            return true;
-        }
-
-        /// <summary>
-        /// Waits for the Pong to a keep-alive Ping (RFC 6455 5.5.2). Any bytes read from the peer during a
-        /// PongTimeout window count as liveness and extend the wait by another window (#1131): a Pong cannot
-        /// interleave a frame in transit (5.4 interleaves control frames only between frames), so a large frame
-        /// arriving over a slow link delays it. An application resume during a window restarts it, and a window
-        /// that elapsed silently gets a bounded grace re-check before the peer is declared dead (#1132). A
-        /// silent peer still ends after PongTimeout plus the grace period.
-        /// </summary>
-        private async Task<bool> WaitForPeerLivenessAsync(long pingTimestamp, CancellationToken ct)
-        {
-            var timeout = _options.PongTimeout;
-            long windowStart = pingTimestamp;
-            while (true)
-            {
-                if (await WaitForPongAfterAsync(pingTimestamp, timeout, ct).ConfigureAwait(false))
-                    return true;
-
-                // Shutdown is not a pong timeout: the caller's cancellation handler ends the loop.
-                ct.ThrowIfCancellationRequested();
-
-                if (PeerLivenessSince(windowStart))
-                {
-                    windowStart = System.Diagnostics.Stopwatch.GetTimestamp();
-                    Interlocked.Increment(ref _keepAliveLivenessExtensions);
-                    continue;
-                }
-
-                // Local backpressure: the caller forgives it without a grace wait.
-                if (ReceiveLoopParkedSince(pingTimestamp))
-                    return false;
-
-                // WaitForPongAfterAsync treats a zero timeout as "pong checking disabled": skip a zero grace.
-                Interlocked.Increment(ref _keepAlivePongGraceWaits);
-                var grace = GetKeepAliveGracePeriod();
-                if (grace > TimeSpan.Zero &&
-                    await WaitForPongAfterAsync(pingTimestamp, grace, ct).ConfigureAwait(false))
-                {
-                    return true;
-                }
-
-                ct.ThrowIfCancellationRequested();
-                if (!PeerLivenessSince(windowStart))
-                    return false;
-
-                windowStart = System.Diagnostics.Stopwatch.GetTimestamp();
-                Interlocked.Increment(ref _keepAliveLivenessExtensions);
-            }
-        }
-
-        private bool PeerLivenessSince(long timestamp)
-        {
-            var reader = Volatile.Read(ref _frameReader);
-            return (reader != null && reader.LastBytesReceivedTimestamp >= timestamp) ||
-                ApplicationResumedSince(timestamp);
-        }
-
-        private static bool ApplicationResumedSince(long timestamp)
-        {
-            return Interlocked.Read(ref s_applicationResumedTimestamp) >= timestamp;
-        }
-
-        private TimeSpan GetKeepAliveGracePeriod()
-        {
-            var overridden = KeepAliveGracePeriodOverride;
-            if (overridden.HasValue)
-                return overridden.Value;
-
-            var pongTimeout = _options.PongTimeout;
-            return pongTimeout < WebSocketConstants.KeepAliveTimeoutGracePeriod
-                ? pongTimeout
-                : WebSocketConstants.KeepAliveTimeoutGracePeriod;
-        }
-
-        /// <summary>
-        /// True when <paramref name="task"/> completed within <paramref name="timeout"/>; false on timeout or when
-        /// <paramref name="ct"/> was cancelled first. Never throws for the task's own fault (the caller awaits it).
-        /// </summary>
-        private static async Task<bool> CompletesWithinAsync(Task task, TimeSpan timeout, CancellationToken ct)
-        {
-            if (task.IsCompleted)
-                return true;
-
-            if (timeout <= TimeSpan.Zero)
-                return false;
-
-            using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var delay = Task.Delay(timeout, delayCts.Token);
-            var first = await Task.WhenAny(task, delay).ConfigureAwait(false);
-            delayCts.Cancel();
-            return ReferenceEquals(first, task);
-        }
-
-        private async Task<bool> WaitForPongAfterAsync(long pingTimestamp, TimeSpan timeout, CancellationToken ct)
-        {
-            if (timeout <= TimeSpan.Zero)
-                return true;
-
-            if (Volatile.Read(ref _lastPongTimestamp) >= pingTimestamp)
-                return true;
-
-            var waiter = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
-            Interlocked.Exchange(ref _pongWaiter, waiter);
-
-            if (Volatile.Read(ref _lastPongTimestamp) >= pingTimestamp)
-            {
-                Interlocked.CompareExchange(ref _pongWaiter, null, waiter);
-                return true;
-            }
-
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(timeout);
-
-            try
-            {
-                await AwaitWithCancellation(waiter.Task, timeoutCts.Token).ConfigureAwait(false);
-                return Volatile.Read(ref _lastPongTimestamp) >= pingTimestamp;
-            }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-            {
-                return Volatile.Read(ref _lastPongTimestamp) >= pingTimestamp;
-            }
-            finally
-            {
-                Interlocked.CompareExchange(ref _pongWaiter, null, waiter);
-            }
         }
     }
 }
